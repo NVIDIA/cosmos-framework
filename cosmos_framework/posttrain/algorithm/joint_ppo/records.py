@@ -11,6 +11,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, TypedDict
 
+from typing_extensions import NotRequired  # typing.NotRequired needs Python 3.11; the package supports 3.10
+
 from cosmos_framework.posttrain.schema import FINAL_REWARD_KEY, ObsBundle, SampleSource, Status, Trajectory, Transition
 
 STATS_KEY = "joint_ppo"
@@ -141,3 +143,6 @@ class JointUpdateReceipt(TypedDict):
     optimizer_metrics: list[dict[str, float]]
     learning_rates: dict[str, float]
     parameter_update_l2: dict[str, float]
+    # Rank-ordered CUDA caching-allocator receipts (None off-device); present only with the opt-in
+    # rl.cuda_allocator_receipts diagnostics, absent from default receipts.
+    cuda_allocator: NotRequired[list[dict[str, Any]] | None]
