@@ -432,6 +432,25 @@ def test_zero_grad_drops_a_finite_note_whose_step_never_ran():
     assert not opt._gradients_checked
 
 
+def test_a_payload_of_another_layout_is_an_identity_mismatch_but_a_nonfinite_master_is_corruption():
+    from cosmos_framework.utils.optimizer_master import ResumeIdentityMismatchError
+
+    net, opt = _master()
+    _gradients(net)
+    opt.step()
+    saved = opt.state_dict()
+    # Lenient resumes start fresh on a structural difference ...
+    with pytest.raises(ResumeIdentityMismatchError, match="missing master weights"):
+        opt.stage_state_dict({**saved, "masters": saved["masters"][:1]})
+    with pytest.raises(ResumeIdentityMismatchError, match="shape/dtype"):
+        opt.stage_state_dict({**saved, "masters": (saved["masters"][0][:1], *saved["masters"][1:])})
+    # ... but a damaged value in the right layout is refused in every mode.
+    damaged = (torch.full_like(saved["masters"][0], float("nan")), *saved["masters"][1:])
+    with pytest.raises(ValueError, match="nonfinite") as refused:
+        opt.stage_state_dict({**saved, "masters": damaged})
+    assert not isinstance(refused.value, ResumeIdentityMismatchError)
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_a_backend_step_that_fails_partway_refuses_until_restored_or_reset(dtype, monkeypatch):
     net, opt = _master(dtype)

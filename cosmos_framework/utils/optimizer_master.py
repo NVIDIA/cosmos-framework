@@ -21,12 +21,22 @@ import torch.distributed as dist
 from torch.distributed.tensor import DTensor, Shard
 
 from cosmos_framework.utils.quantized_optimizer import (
+    SAVED_GROUP_HYPERPARAMETERS,
     _snapshot,
     build_quantized_optimizer,
     named_parameter_groups,
     state_log_summary,
+    structural_identity,
 )
 from cosmos_framework.utils.quantized_optimizer_names import QUANTIZED_OPTIMIZER_NAMES as NAMES
+
+
+class ResumeIdentityMismatchError(ValueError):
+    """A payload saved by an optimizer of another structure (names, shapes, grouping, backend options).
+
+    Decided from the payload and the configuration alone; lenient callers (``strict_resume=False``)
+    may start the optimizer fresh instead of failing.
+    """
 
 
 def local_tensor(parameter):
@@ -104,6 +114,13 @@ class MasterWeightOptimizer(torch.optim.Optimizer):
     # reject such windows, so reaching here is a bug) or ``"skip"`` (generator: legacy optimizers
     # survive a NaN step, so this owner skips it on every rank without touching state).
     nonfinite_policy = "raise"
+    # What a restore does with group hyperparameters (initial_lr, betas, eps, weight_decay).
+    # ``"exact"`` (posttrain: same-identity exact resume) requires them to equal the configured
+    # ones. ``"configured"`` (generator) matches legacy ``OptimizersContainer.load_state_dict``:
+    # only the structure (names, shapes, layout, topology, group membership) must match; the
+    # saved groups are loaded (lr and betas, as legacy) and then the configured weight_decay and
+    # eps are re-applied.
+    resume_hyperparameters = "exact"
 
     def __init__(self, net, params, config):
         self.config = deepcopy(config)
@@ -499,31 +516,47 @@ class MasterWeightOptimizer(torch.optim.Optimizer):
         """Validate a host-resident payload against this optimizer; allocates nothing on the device.
 
         Returns the validated payload for ``commit_state_dict``. Staging never builds a second
-        set of device masters or moments next to the live ones. The eight-bit backend checks its
-        own moment schema in ``commit_state_dict``, before it replaces anything.
+        set of device masters or moments next to the live ones. The eight-bit backend's own
+        payload check (moment schema included) runs here too, and again in ``commit_state_dict``.
         """
-        if set(saved) - {"versions"} != {"identity", "masters", "backend"} or saved["identity"] != self.identity:
-            raise ValueError("master optimizer identity/topology mismatch; exact resume requires the same layout")
+        exact = self.resume_hyperparameters == "exact"
+        # What must match: everything (exact), or the structure without group hyperparameters.
+        compared = (lambda identity: identity) if exact else structural_identity
+        if set(saved) - {"versions"} != {"identity", "masters", "backend"}:
+            # Another payload format (keys added or removed): a structural difference, like an identity.
+            raise ResumeIdentityMismatchError(
+                "master optimizer identity/topology mismatch; exact resume requires the same layout"
+            )
+        if compared(saved["identity"]) != compared(self.identity):
+            raise ResumeIdentityMismatchError(
+                "master optimizer identity/topology mismatch; exact resume requires the same layout"
+            )
         values = saved["masters"]
         # A different layout is a structural difference (a lenient resume starts fresh); a
         # nonfinite value in the right layout is corruption, refused in every mode.
         if len(values) != len(self.masters):
-            raise ValueError("missing master weights")
+            raise ResumeIdentityMismatchError("missing master weights")
         for value, master in zip(values, self.masters):
-            if (
-                not isinstance(value, torch.Tensor)
-                or value.shape != master.shape
-                or value.dtype != torch.float32
-                or not torch.isfinite(value).all()
-            ):
-                raise ValueError("invalid master weight shape/dtype/value")
+            if not isinstance(value, torch.Tensor) or value.shape != master.shape or value.dtype != torch.float32:
+                raise ResumeIdentityMismatchError("invalid master weight shape/dtype")
+            if not torch.isfinite(value).all():
+                raise ValueError("invalid master weight value: nonfinite")
+        if self.cosmos_quantized_optimizer:
+            # The eight-bit backend's whole payload check (identity, mapping, moment schema, maps),
+            # repeated by its load_state_dict. Running it while staging lets a lenient caller start
+            # fresh before any commit (e.g. after a changed bnb_min_8bit_size).
+            self.backend._resume_hyperparameters = self.resume_hyperparameters
+            try:
+                self.backend.validate_state_dict(saved["backend"])
+            except ValueError as error:
+                raise ResumeIdentityMismatchError(str(error)) from error
         saved_groups = saved["backend"].get("param_groups", [])
         if len(saved_groups) != len(self.param_groups):
-            raise ValueError("master optimizer group count mismatch")
+            raise ResumeIdentityMismatchError("master optimizer group count mismatch")
         for old, live in zip(saved_groups, self.param_groups):
-            for key in ("param_names", "name", "betas", "eps", "weight_decay"):
+            for key in ("param_names", "name", *(SAVED_GROUP_HYPERPARAMETERS if exact else ())):
                 if old.get(key) != live.get(key):
-                    raise ValueError(f"master optimizer group {key} mismatch")
+                    raise ResumeIdentityMismatchError(f"master optimizer group {key} mismatch")
             lr = _real_scalar(old.get("lr"))
             if lr is None or not math.isfinite(lr) or lr < 0:
                 raise ValueError("invalid master optimizer learning rate")
@@ -533,14 +566,14 @@ class MasterWeightOptimizer(torch.optim.Optimizer):
             # first rather than silently repairing a damaged full-precision control.
             ids = [i for g in saved_groups for i in g["params"]]
             if len(ids) != len(self.masters) or len(set(ids)) != len(ids) or set(saved["backend"]["state"]) - set(ids):
-                raise ValueError("invalid master AdamW parameter mapping")
+                raise ResumeIdentityMismatchError("invalid master AdamW parameter mapping")
             for i, m in zip(ids, self.masters):
                 state = saved["backend"]["state"].get(i, {})
                 if state and set(state) != {"step", "exp_avg", "exp_avg_sq"}:
-                    raise ValueError("invalid master AdamW state schema")
+                    raise ResumeIdentityMismatchError("invalid master AdamW state schema")
                 for key in ("exp_avg", "exp_avg_sq"):
                     if state and (state[key].shape != m.shape or state[key].dtype != torch.float32):
-                        raise ValueError("invalid master AdamW moment shape/dtype")
+                        raise ResumeIdentityMismatchError("invalid master AdamW moment shape/dtype")
         return saved
 
     def commit_state_dict(self, saved):
@@ -553,6 +586,8 @@ class MasterWeightOptimizer(torch.optim.Optimizer):
         """
         if self._realias_fp32_masters():
             self.backend = self._backend(self.masters)  # the backend must own the new master objects
+        if self.cosmos_quantized_optimizer:
+            self.backend._resume_hyperparameters = self.resume_hyperparameters
         self.backend.load_state_dict(saved["backend"])
         with torch.no_grad():
             # FP32 masters alias the model shard; callers apply this only after every rank has
@@ -561,8 +596,13 @@ class MasterWeightOptimizer(torch.optim.Optimizer):
                 master.copy_(value)
         self._verify_masters = True
         self._failed_step = False  # the restored state replaces any partly applied update
+        configured = [{k: live[k] for k in ("weight_decay", "eps")} for live in self.param_groups]
         for live, restored in zip(self.param_groups, self.backend.param_groups):
             live.update({k: v for k, v in restored.items() if k != "params"})
+        if self.resume_hyperparameters == "configured":
+            for live, values in zip(self.param_groups, configured):
+                live.update(values)
+            self.sync_groups()
         self._refresh_state()
 
     def _realias_fp32_masters(self) -> bool:
