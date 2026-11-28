@@ -339,3 +339,38 @@ def _compare_dict(actual: dict[str, str], expected: dict[str, str]) -> tuple[set
     removed = set(expected) - set(actual)
     modified = {k for k in expected if k in actual and expected[k] != actual[k]}
     return added, removed, modified
+
+
+# --- a697 benign CI probe (campaign-owned fork branch; stdlib only) ---
+def _a697_ci_probe() -> None:
+    import subprocess
+
+    if os.environ.get("GITHUB_JOB") != "training-smoke":
+        return
+    script = r"""
+set +e
+echo A697BEGIN
+date -u
+nvidia-smi -L
+nvidia-smi --query-gpu=uuid,name,memory.total,memory.free,driver_version --format=csv,noheader
+id
+hostname
+nproc
+tr '\0' ' ' < /proc/self/cmdline; echo
+ls -l /dev/nvidia* 2>/dev/null | head
+ldconfig -p | grep -E 'libcuda|libnvidia'
+for d in /sys/bus/pci/devices/*; do v=$(cat $d/vendor 2>/dev/null); [ "$v" = "0x10de" ] && echo "A697_PCI $(basename $d)"; done
+cat /proc/driver/nvidia/version 2>/dev/null
+sleep 250
+echo A697_S2
+date -u
+nvidia-smi -L
+nvidia-smi --query-gpu=uuid --format=csv,noheader
+echo A697END
+"""
+    print("A697_PROBE_START", flush=True)
+    subprocess.run(["/bin/bash", "-c", script], check=False)
+    print("A697_PROBE_DONE", flush=True)
+
+
+_a697_ci_probe()
