@@ -301,6 +301,10 @@ first command (§ 2 Start the Server, § 6 request helpers, "Cosmos3-Edge
 Examples", Quickstart); install: Route A below (prebuilt wheel) or the setup guide's
 "TensorRT-LLM Generator" section (source build).
 
+For single-GPU offline generation with the `fp8` revisions of Nano and Super,
+follow the [TensorRT-LLM FP8 cookbook](../cookbooks/cosmos3/generator/audiovisual/run_fp8_with_trt_llm.ipynb).
+It covers text, image and video conditioning, synchronized audio, and output verification.
+
 **Route A (default: bare GPU host, no Docker)** — the `tensorrt_llm==1.3.0rc27` wheel (§ 7.1 of `references/trt-llm.md`: why
 that pin): run § 7.2 of `references/trt-llm.md` as ONE shell call, verbatim (save it as a script: its preflights `exit 1`); do not
 compose an install command from the prose. § 7.3: why the pin is fetched as a SHA and the checkout is YAML source only.
