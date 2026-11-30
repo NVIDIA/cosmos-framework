@@ -43,7 +43,7 @@ from cosmos_framework.inference.common.public_model_config import (
     model_config_uses_public_aliases,
     restore_model_config_from_public_model_config,
 )
-from cosmos_framework.utils import misc
+from cosmos_framework.utils import log, misc
 from cosmos_framework.utils.flags import SMOKE
 from cosmos_framework.utils.generator.quantization import (
     apply_modelopt_fp8_checkpoint_inplace,
@@ -321,9 +321,7 @@ def _resolve_mixed_precision_config(checkpoint_path: Path, override: Quantizatio
     return attrs.evolve(override, **values)
 
 
-def _validate_mixed_precision_load(
-    quantization_config: QuantizationConfig, *, modelopt_checkpoint: bool, use_cuda_graphs: bool
-) -> None:
+def _validate_mixed_precision_load(quantization_config: QuantizationConfig, *, modelopt_checkpoint: bool) -> None:
     """Fail fast on unsupported mixed-precision-step combinations."""
     if not quantization_config.mixed_precision_enabled:
         return
@@ -331,11 +329,6 @@ def _validate_mixed_precision_load(
         raise ValueError(
             "mixed_precision_first_steps/last_steps require a ModelOpt FP8 checkpoint "
             "(hf_quant_config.json with quant_method='modelopt', quant_algo='FP8')."
-        )
-    if use_cuda_graphs:
-        raise ValueError(
-            "Mixed-precision diffusion steps are incompatible with use_cuda_graphs: "
-            "per-step precision switching cannot be captured/replayed."
         )
 
 
@@ -732,7 +725,6 @@ class Cosmos3OmniModel(transformers.PreTrainedModel):
             quantization_config = QuantizationConfig()
         quantization_config = _resolve_mixed_precision_config(checkpoint_path, quantization_config)
         config.parallelism = attrs.asdict(parallelism_config)
-        config.compile = attrs.asdict(compile_config)
         config.quantization = attrs.asdict(quantization_config)
 
         # ModelOpt FP8 checkpoints ship already-quantized E4M3 weights plus static
@@ -749,8 +741,11 @@ class Cosmos3OmniModel(transformers.PreTrainedModel):
         _validate_mixed_precision_load(
             quantization_config,
             modelopt_checkpoint=modelopt_checkpoint,
-            use_cuda_graphs=compile_config.use_cuda_graphs,
         )
+        if quantization_config.mixed_precision_enabled and compile_config.use_cuda_graphs:
+            log.warning("Detected mixed-precision activation steps enabled. Disabling CUDA graphs.")
+            compile_config = attrs.evolve(compile_config, use_cuda_graphs=False)
+        config.compile = attrs.asdict(compile_config)
         if modelopt_checkpoint:
             # Resolve which linears the checkpoint quantizes here, where the
             # diffusers key mapping lives, and hand the plain FQN list to the

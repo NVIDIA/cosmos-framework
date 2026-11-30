@@ -437,7 +437,10 @@ def test_invalid_checkpoint_mixed_precision_count(tmp_path, count):
         _resolve_mixed_precision_config(tmp_path, QuantizationConfig())
 
 
-def test_inherited_mixed_precision_validated_before_model_loading(tmp_path):
+@pytest.mark.parametrize(
+    "first_steps,graphs,expected_graphs", [(None, True, False), (None, False, False), (0, True, True)]
+)
+def test_mixed_precision_disables_requested_cuda_graphs(tmp_path, first_steps, graphs, expected_graphs):
     (tmp_path / "hf_quant_config.json").write_text(json.dumps({"quant_method": "modelopt", "quant_algo": "FP8"}))
     transformer = tmp_path / "transformer"
     transformer.mkdir()
@@ -456,10 +459,29 @@ def test_inherited_mixed_precision_validated_before_model_loading(tmp_path):
             }
         )
     )
+    compile_config = CompileConfig(enabled=True, use_cuda_graphs=graphs)
+    config = Cosmos3OmniConfig()
     with (
         patch("cosmos_framework.inference.model._is_diffusers_checkpoint", return_value=True),
-        pytest.raises(ValueError, match="incompatible with use_cuda_graphs"),
+        patch("cosmos_framework.inference.model._diffusers_weight_map", return_value={}),
+        patch("cosmos_framework.inference.model.plan_modelopt_fp8_targets", return_value=[]),
+        patch("cosmos_framework.inference.model.log.warning") as warning,
+        patch.object(LightweightDcpModel, "__init__", side_effect=RuntimeError("model construction reached")),
+        pytest.raises(RuntimeError, match="model construction reached"),
     ):
         LightweightDcpModel.from_pretrained_dcp(
-            tmp_path, config=Cosmos3OmniConfig(), compile_config=CompileConfig(use_cuda_graphs=True)
+            tmp_path,
+            config=config,
+            compile_config=compile_config,
+            quantization_config=QuantizationConfig(mixed_precision_first_steps=first_steps),
         )
+    assert config.compile["enabled"] is True
+    assert config.compile["use_cuda_graphs"] is expected_graphs
+    assert config.quantization["mixed_precision_first_steps"] == (3 if first_steps is None else first_steps)
+    assert compile_config.use_cuda_graphs is graphs
+    if graphs and not expected_graphs:
+        warning.assert_called_once_with(
+            "Detected mixed-precision activation steps enabled. Disabling CUDA graphs."
+        )
+    else:
+        warning.assert_not_called()

@@ -417,24 +417,13 @@ def test_validate_mixed_precision_load_rejects_non_fp8_checkpoint() -> None:
     from cosmos_framework.inference.model import _validate_mixed_precision_load
 
     with pytest.raises(ValueError, match="ModelOpt FP8"):
-        _validate_mixed_precision_load(
-            _enabled_config(), modelopt_checkpoint=False, use_cuda_graphs=False
-        )
-
-
-def test_validate_mixed_precision_load_rejects_cuda_graphs() -> None:
-    from cosmos_framework.inference.model import _validate_mixed_precision_load
-
-    with pytest.raises(ValueError, match="cuda_graphs"):
-        _validate_mixed_precision_load(
-            _enabled_config(), modelopt_checkpoint=True, use_cuda_graphs=True
-        )
+        _validate_mixed_precision_load(_enabled_config(), modelopt_checkpoint=False)
 
 
 def test_validate_mixed_precision_load_noop_when_disabled() -> None:
     from cosmos_framework.inference.model import _validate_mixed_precision_load
 
-    _validate_mixed_precision_load(QuantizationConfig(), modelopt_checkpoint=False, use_cuda_graphs=True)
+    _validate_mixed_precision_load(QuantizationConfig(), modelopt_checkpoint=False)
 
 
 # --- Regression coverage for the real-checkpoint W8A16 dtype bug -----------
