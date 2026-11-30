@@ -285,9 +285,9 @@ no `--visual_gen_args` override. Edge text-to-image goes to
 `/v1/images/generations` with `"output_type": "image"` in `extra_params` (video
 mode would otherwise apply Cosmos3's video negative prompt to a still); the two
 video modes go to `/v1/videos/generations`. TensorRT-LLM serves Edge for
-text-to-image, text-to-video, and image-to-video only: Edge has no audio tower, its action
-weights are not served by this pipeline, and video-to-video is validated for Nano
-and Super. Requests outside the model card's validated envelope (256p/480p,
+text-to-image, text-to-video, image-to-video, and Action (forward and inverse
+dynamics, see the Action paragraph below): Edge has no audio tower, and
+video-to-video is validated for Nano and Super. Requests outside the model card's validated envelope (256p/480p,
 50-150 frames, 12-30 FPS) still run and log an advisory line.
 
 **Cosmos3-Edge-FP8** (single GPU, static FP8). `nvidia/Cosmos3-Edge-FP8` is its own repository, so do not pass `--revision`. Edge-FP8 needs a TensorRT-LLM that contains the Cosmos3 static-FP8 path, which `release:1.4.0rc4` includes. Without `--visual_gen_args`, `trtllm-serve` starts the LLM path and image requests return 404. The YAML below turns off torch.compile, because the default warm-up fails in the static-FP8 quantization kernel:
@@ -391,6 +391,15 @@ AVI, `format=auto` resolves to `safetensors`; the payload contains named `video`
 `action`, and `frame_rate` tensors. The asynchronous `/v1/videos` route also
 supports this payload: poll `GET /v1/videos/{id}`, then download it from
 `GET /v1/videos/{id}/content`.
+
+Action also runs on `nvidia/Cosmos3-Edge` and `nvidia/Cosmos3-Edge-FP8`. Serve
+either one as described under Edge above and send the same forward- and
+inverse-dynamics requests; the response payload and tensor shapes are the same as
+for Nano. Verified on `release:1.4.0rc4` with a single RTX PRO 6000 Blackwell on the
+checked-in AV (`av` domain) inputs, for both checkpoints: forward dynamics returns
+`video` (61, 480, 832, 3) and `action` (60, 9), and inverse dynamics returns
+`action` (60, 9). Only the `av` domain was run, and the outputs were checked for
+shape and plausibility, not scored against ground truth.
 
 ## TensorRT-LLM Reasoner
 

@@ -10,7 +10,7 @@ This notebook calls already-running TensorRT-LLM VisualGen servers with direct `
 
 The examples are split into Cosmos3-Nano, Cosmos3-Super, and Cosmos3-Edge sections. Each section is self-contained, so you can run just one. The notebook covers TensorRT-LLM's stable server flow for text-to-image, text-to-video and image-to-video with or without synchronized audio, and video-to-video generation.
 
-`Cosmos3-Edge` is the compact single-GPU checkpoint. TensorRT-LLM serves it for text-to-image, text-to-video, and image-to-video only: Edge has no audio tower, its action weights are not served by this pipeline, and video-to-video is validated for Nano and Super only.
+`Cosmos3-Edge` is the compact single-GPU checkpoint. TensorRT-LLM serves it for text-to-image, text-to-video, image-to-video, and action forward/inverse dynamics (the action skills cover the latter): Edge has no audio tower, and video-to-video is validated for Nano and Super only.
 
 ## 1. Prerequisites
 
@@ -63,11 +63,11 @@ torchrun --nproc_per_node=4 -m tensorrt_llm.commands.serve \
 trtllm-serve nvidia/Cosmos3-Edge --port 8000
 ```
 
-TensorRT-LLM serves Edge for text-to-image, text-to-video, and image-to-video. Text-to-image goes to `/v1/images/generations` with `output_type="image"`; the two video modes go to `/v1/videos/sync`. Edge has no audio tower, so `enable_audio` is unavailable, and the checkpoint's action weights are not served by this pipeline. Requests outside the model card's validated envelope (256p/480p, 50-150 frames, 12-30 FPS) still run and log an advisory line.
+TensorRT-LLM serves Edge for text-to-image, text-to-video, and image-to-video. Text-to-image goes to `/v1/images/generations` with `output_type="image"`; the two video modes go to `/v1/videos/sync`. Edge has no audio tower, so `enable_audio` is unavailable. Action forward and inverse dynamics also run on Edge through `/v1/videos/sync` (see the action skills). Requests outside the model card's validated envelope (256p/480p, 50-150 frames, 12-30 FPS) still run and log an advisory line.
 
 #### Cosmos3-Edge-FP8 (static FP8, single GPU)
 
-`nvidia/Cosmos3-Edge-FP8` is a separate Hugging Face repository, not an `fp8` revision of `nvidia/Cosmos3-Edge`. Pass its ID to `trtllm-serve` and do not set `--revision`. It is the same static ModelOpt FP8 recipe on the Edge Nemotron-dense backbone, has no audio tower, and serves text-to-image, text-to-video, and image-to-video only. Its `diffusion_step_policy` runs W8A16 on the first three and last three denoising steps and W8A8 in between; the reasoner stays W8A16. Sampling stays on the Edge defaults above. The checkpoint's `quantization_metadata.json` records the calibration sampler, which is not the inference recipe.
+`nvidia/Cosmos3-Edge-FP8` is a separate Hugging Face repository, not an `fp8` revision of `nvidia/Cosmos3-Edge`. Pass its ID to `trtllm-serve` and do not set `--revision`. It is the same static ModelOpt FP8 recipe on the Edge Nemotron-dense backbone, has no audio tower, and serves text-to-image, text-to-video, image-to-video, and action forward/inverse dynamics. Its `diffusion_step_policy` runs W8A16 on the first three and last three denoising steps and W8A8 in between; the reasoner stays W8A16. Sampling stays on the Edge defaults above. The checkpoint's `quantization_metadata.json` records the calibration sampler, which is not the inference recipe.
 
 Skill note (not in the notebook; verified on `release:1.4.0rc4`, single RTX PRO 6000 Blackwell): `trtllm-serve nvidia/Cosmos3-Edge-FP8 --port 8000` without a VisualGen flag starts the LLM path, and `/v1/images/generations` returns 404. Adding `--enable_visual_gen` reaches VisualGen, but the default torch.compile warm-up then fails with a Triton `NameError: tldevice is not defined` in the static-FP8 quantization kernel. Pass a `--visual_gen_args` YAML that turns compile off:
 
@@ -443,7 +443,7 @@ Super video-to-video generation using the same reference-video request shape and
 
 Use cases for the compact single-GPU `Cosmos3-Edge` checkpoint. This section is self-contained; you can run it without the Cosmos3-Nano and Cosmos3-Super sections above.
 
-TensorRT-LLM serves Edge for text-to-image, text-to-video, and image-to-video. There is no audio variant (Edge has no audio tower), no action mode (the checkpoint's action weights are not served by this pipeline), and no video-to-video case (validated for Nano and Super only).
+TensorRT-LLM serves Edge for text-to-image, text-to-video, and image-to-video. There is no audio variant (Edge has no audio tower) and no video-to-video case (validated for Nano and Super only); action runs on Edge too, but its cases live in the action skills.
 
 Edge runs a different shape from Nano and Super: video requests use 832x480 with 121 frames, 50 UniPC steps and guidance 5.0, and text-to-image uses Edge's native 640x640 with guidance 4.0. These come from `EDGE_VIDEO_SAMPLING` and `EDGE_T2I_SAMPLING` in the helper cell above.
 
@@ -594,9 +594,9 @@ server runs video mode and defaults the negative prompt to Cosmos3's video
 negative prompt, whose motion and frame-to-frame artifact terms do not apply to
 a still. The images API carries no frame or frame-rate fields. Flow shift (3.0)
 rides the checkpoint-declared native flow schedule, so requests do not send it.
-TensorRT-LLM serves Edge for text-to-image, text-to-video, and image-to-video
-only: Edge has no audio tower, so `enable_audio` is unavailable, its action
-weights are not served by this pipeline, and video-to-video is validated for Nano
+TensorRT-LLM serves Edge for text-to-image, text-to-video, image-to-video, and
+action forward/inverse dynamics (the action skills): Edge has no audio tower, so
+`enable_audio` is unavailable, and video-to-video is validated for Nano
 and Super. Edge support landed in TensorRT-LLM PR
 [#16773](https://github.com/NVIDIA/TensorRT-LLM/pull/16773).
 
