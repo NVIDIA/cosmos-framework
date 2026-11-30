@@ -244,8 +244,8 @@ configured.
 
 Nano and Super publish calibrated weights and activation scales on the `fp8`
 revision of their Hugging Face repositories. Use the source-build steps above
-with TensorRT-LLM [`fc0876cf`](https://github.com/NVIDIA/TensorRT-LLM/commit/fc0876cfd6c5d661f186707857a4e5bfeb12bc6f),
-the revision tested with this notebook. Set `TRTLLM_ROOT` to that checkout and
+with [TensorRT-LLM `v1.4.0rc2`](https://github.com/NVIDIA/TensorRT-LLM/releases/tag/v1.4.0rc2),
+which supports the two distilled Super FP8 checkpoints. Set `TRTLLM_ROOT` to that checkout and
 run the Nano text-to-video example from the Cosmos Framework repository root:
 
 ```bash
@@ -260,7 +260,10 @@ python3 "$TRTLLM_ROOT/examples/visual_gen/models/cosmos3/cosmos3.py" \
 
 The [Nano and Super FP8 notebook](generator/audiovisual/run_fp8_with_trt_llm.ipynb)
 runs text-to-image, text-to-video, image-to-video and video-to-video generation,
-including synchronized audio for text and image inputs. It decodes every output.
+including synchronized audio for text and image inputs. It also runs the `fp8`
+revisions of `nvidia/Cosmos3-Super-Text2Image-4Step` and
+`nvidia/Cosmos3-Super-Image2Video-4Step` with their checkpoint-defined schedules.
+It decodes every output.
 The examples use one GPU per model. Allow room for activations in addition to
 the weights (about 21 GB for Nano and 70 GB for Super).
 
