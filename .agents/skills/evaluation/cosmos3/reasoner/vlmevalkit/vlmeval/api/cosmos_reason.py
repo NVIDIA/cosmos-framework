@@ -302,6 +302,13 @@ class CosmosReason(BaseAPI):
         self.execution_processor_profile = kwargs.pop('execution_processor_profile', None)
         # Separate opt-in directory for unredacted model identities; never share it.
         self.execution_identity_dir = kwargs.pop('execution_identity_dir', None)
+        if self.execution_evidence_dir is not None and self.execution_identity_dir is not None:
+            from pathlib import Path
+            evidence, identity = (Path(path).expanduser().resolve()
+                                  for path in (self.execution_evidence_dir, self.execution_identity_dir))
+            # Sharing either tree must never include the other's files.
+            if evidence == identity or evidence in identity.parents or identity in evidence.parents:
+                raise ValueError('execution_identity_dir must not be, contain, or be inside execution_evidence_dir')
         self._last_execution_record = None
         # Default Qwen3 / Reason2 setup.
         self.image_patch_size = kwargs.pop('image_patch_size', None)

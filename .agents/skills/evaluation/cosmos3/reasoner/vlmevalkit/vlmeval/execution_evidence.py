@@ -248,8 +248,19 @@ def build_execution_record(payload: dict, response_json: dict, *, media=None, pr
                                       'generation settings and model revision are requested/configured, not server-attested']}}
 
 
+def _sanitized(record):
+    """Copy with identities re-filtered under the current policy (older or reused records)."""
+    requested = dict(record['requested'])
+    if 'model' in requested:
+        requested['model'] = _model_identity(requested['model'])
+    if 'model_revision' in requested:
+        requested['model_revision'] = _revision_identity(requested['model_revision'])
+    observed = dict(record['observed'], model=_model_identity(record['observed'].get('model')))
+    return dict(record, requested=requested, observed=observed)
+
+
 def aggregate_execution_records(records, expected_requests=None):
-    records = [record for record in records if isinstance(record, dict) and
+    records = [_sanitized(record) for record in records if isinstance(record, dict) and
                isinstance(record.get('requested'), dict) and isinstance(record.get('observed'), dict)]
     counts = Counter(record.get('verification', {}).get('status', 'unknown') for record in records)
     return {'requests_recorded': len(records), 'expected_requests': expected_requests,
