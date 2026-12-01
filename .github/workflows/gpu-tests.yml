@@ -14,13 +14,25 @@
 # jobs wait on both, so the self-hosted runner is never spent on a lint-failing
 # commit or on a change limited to ``.agents/**`` and Markdown files. The
 # relevant docs, cookbook, and WSM workflows still validate those changes.
-# The six GPU jobs then run (one at a time on the single runner):
+# The GPU jobs then run on the four self-hosted runners:
 #   * training-smoke                — Nano SFT pipeline (convert -> train 5 -> export -> t2i)
 #   * generator-training-regression — vision_sft_nano loss vs goldens
 #   * generator-inference-smoke     — Nano + Edge multi-modality inference (t2vs/t2v + policy + forward_dynamics) + Nano ModelOpt FP8
 #   * distilled-inference-smoke     — Super 4-step T2I + I2V inference
 #   * reasoner-inference-smoke      — Nano reasoner golden + Edge reasoner smoke + Qwen conversion coverage
 #   * reasoner-training-regression  — llava_ov loss vs goldens
+#
+# Seven jobs share four runners, so three of them always wait. Left alone, the
+# order they are picked up in is arbitrary, and the run ends late whenever a long
+# job starts behind a short one. Each short job therefore also ``needs`` one long
+# job, which makes four lanes of roughly equal length:
+#   * training-smoke
+#   * generator-inference-smoke     -> reasoner-training-regression
+#   * generator-training-regression -> distilled-inference-smoke
+#   * unittest                      -> reasoner-inference-smoke
+# The extra ``needs`` only orders the jobs: every ``if`` starts with ``always()``
+# and does not read the long job's result, so a short job still runs and reports
+# on its own when the job ahead of it fails.
 #
 # Requires:
 #   * a self-hosted runner labelled [self-hosted, gpu, h200] with at least 4
@@ -260,7 +272,7 @@ jobs:
           rm -rf "$PYTEST_DEBUG_TEMPROOT" || true
 
   distilled-inference-smoke:
-    needs: [pre-commit, changes]
+    needs: [pre-commit, changes, generator-training-regression]
     if: ${{ always() && !cancelled() && needs.pre-commit.result == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.run_gpu != 'false') }}
     runs-on: [self-hosted, gpu, h200]
     timeout-minutes: 120
@@ -304,7 +316,7 @@ jobs:
           rm -rf "$PYTEST_DEBUG_TEMPROOT" || true
 
   reasoner-inference-smoke:
-    needs: [pre-commit, changes]
+    needs: [pre-commit, changes, unittest]
     if: ${{ always() && !cancelled() && needs.pre-commit.result == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.run_gpu != 'false') }}
     runs-on: [self-hosted, gpu, h200]
     timeout-minutes: 60
@@ -377,7 +389,7 @@ jobs:
           rm -rf "$PYTEST_DEBUG_TEMPROOT" || true
 
   reasoner-training-regression:
-    needs: [pre-commit, changes]
+    needs: [pre-commit, changes, generator-inference-smoke]
     if: ${{ always() && !cancelled() && needs.pre-commit.result == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.run_gpu != 'false') }}
     runs-on: [self-hosted, gpu, h200]
     timeout-minutes: 60
