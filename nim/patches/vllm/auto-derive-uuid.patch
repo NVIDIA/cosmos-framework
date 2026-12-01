@@ -1,0 +1,390 @@
+diff --git a/vllm/envs.py b/vllm/envs.py
+index cb5925b62d..616aa7b75f 100755
+--- a/vllm/envs.py
++++ b/vllm/envs.py
+@@ -77,6 +77,7 @@ if TYPE_CHECKING:
+     VLLM_MEDIA_CACHE_MAX_SIZE_MB: int = 5120
+     VLLM_MEDIA_CACHE_TTL_HOURS: float = 24
+     VLLM_EARLY_UUID_LOOKUPS: bool = False
++    VLLM_UUID_AUTO_DERIVE: bool = False
+     VLLM_MEDIA_FETCH_MAX_RETRIES: int = 3
+     VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB: int = 256
+     VLLM_MEDIA_URL_ALLOW_REDIRECTS: bool = True
+@@ -1001,6 +1002,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "VLLM_EARLY_UUID_LOOKUPS": lambda: bool(
+         int(os.getenv("VLLM_EARLY_UUID_LOOKUPS", "0"))
+     ),
++    # Whether to derive multimodal UUIDs from media URLs when none are provided.
++    "VLLM_UUID_AUTO_DERIVE": lambda: bool(int(os.getenv("VLLM_UUID_AUTO_DERIVE", "0"))),
+     # Maximum number of retries for fetching media (images, audio, video)
+     # from URLs. Each retry quadruples the timeout. Default is 3.
+     "VLLM_MEDIA_FETCH_MAX_RETRIES": lambda: int(
+@@ -2418,6 +2421,7 @@ def compile_factors() -> dict[str, object]:
+         "VLLM_MEDIA_CACHE_MAX_SIZE_MB",
+         "VLLM_MEDIA_CACHE_TTL_HOURS",
+         "VLLM_EARLY_UUID_LOOKUPS",
++        "VLLM_UUID_AUTO_DERIVE",
+         "VLLM_MEDIA_FETCH_MAX_RETRIES",
+         "VLLM_MEDIA_URL_ALLOW_REDIRECTS",
+         "VLLM_MEDIA_LOADING_THREAD_COUNT",
+diff --git a/vllm/multimodal/media/__init__.py b/vllm/multimodal/media/__init__.py
+index 94b08c4848..003d1cf564 100644
+--- a/vllm/multimodal/media/__init__.py
++++ b/vllm/multimodal/media/__init__.py
+@@ -2,7 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ from .audio import AudioEmbeddingMediaIO, AudioMediaIO
+ from .base import MediaIO, MediaWithBytes
+-from .connector import MEDIA_CONNECTOR_REGISTRY, MediaConnector
++from .connector import MEDIA_CONNECTOR_REGISTRY, MediaConnector, derive_media_uuid
+ from .image import ImageEmbeddingMediaIO, ImageMediaIO
+ from .video import VIDEO_LOADER_REGISTRY, VideoMediaIO
+ 
+@@ -17,4 +17,5 @@ __all__ = [
+     "VideoMediaIO",
+     "MEDIA_CONNECTOR_REGISTRY",
+     "MediaConnector",
++    "derive_media_uuid",
+ ]
+diff --git a/vllm/multimodal/media/connector.py b/vllm/multimodal/media/connector.py
+index 297dc91af2..66a655ea79 100644
+--- a/vllm/multimodal/media/connector.py
++++ b/vllm/multimodal/media/connector.py
+@@ -55,6 +55,10 @@ MODALITY_IO_MAP: dict[str, type[MediaIO]] = {
+ }
+ 
+ 
++def derive_media_uuid(url: str) -> str:
++    return hashlib.sha256(url.encode()).hexdigest()
++
++
+ def _wrap_media_fetch_error(
+     url: str, exc: Exception
+ ) -> VLLMUnprocessableEntityError | Exception:
+@@ -230,11 +234,11 @@ class MediaConnector:
+                     media_cache,
+                 )
+ 
+-    def _get_cached_bytes(self, url: str) -> bytes | None:
+-        """Return cached bytes for a URL, or None if not cached/expired."""
++    def _get_cached_bytes(self, cache_key: str) -> bytes | None:
++        """Return cached bytes for a key, or None if not cached/expired."""
+         if not self._media_cache_dir:
+             return None
+-        cache_path = self._media_cache_path(url)
++        cache_path = self._media_cache_path(cache_key)
+         # Check TTL
+         try:
+             age = time.time() - cache_path.stat().st_mtime
+@@ -250,11 +254,11 @@ class MediaConnector:
+         except OSError:
+             return None
+ 
+-    def _put_cached_bytes(self, url: str, data: bytes) -> None:
++    def _put_cached_bytes(self, cache_key: str, data: bytes) -> None:
+         """Store downloaded bytes and evict if over budget."""
+         if not self._media_cache_dir:
+             return
+-        cache_path = self._media_cache_path(url)
++        cache_path = self._media_cache_path(cache_key)
+         # Atomic write via temp file + rename
+         tmp_path = None
+         try:
+@@ -306,10 +310,10 @@ class MediaConnector:
+         for f in expired:
+             f.unlink(missing_ok=True)
+ 
+-    def _media_cache_path(self, url: str) -> Path:
+-        url_hash = hashlib.sha256(url.encode()).hexdigest()[:20]
+-        ext = Path(url.split("?", 1)[0]).suffix or ""
+-        return Path(self._media_cache_dir) / f"{url_hash}{ext}"  # type: ignore[arg-type]
++    def _media_cache_path(self, cache_key: str) -> Path:
++        key_hash = hashlib.sha256(cache_key.encode()).hexdigest()[:20]
++        ext = Path(cache_key.split("?", 1)[0]).suffix or ""
++        return Path(self._media_cache_dir) / f"{key_hash}{ext}"  # type: ignore[arg-type]
+ 
+     def _load_data_url(
+         self,
+@@ -369,6 +373,7 @@ class MediaConnector:
+         url: str,
+         media_io: MediaIO[_M],
+         *,
++        uuid: str | None = None,
+         fetch_timeout: int | None = None,
+     ) -> _M:  # type: ignore[type-var]
+         if url[:5].lower() == "data:":
+@@ -380,7 +385,9 @@ class MediaConnector:
+             self._assert_url_in_allowed_media_domains(url_spec)
+             max_bytes = media_io.get_max_bytes()
+ 
+-            cached = self._get_cached_bytes(url)
++            cache_key = uuid if uuid is not None else url
++
++            cached = self._get_cached_bytes(cache_key)
+             if cached is not None:
+                 return media_io.load_bytes(cached)
+ 
+@@ -398,7 +405,7 @@ class MediaConnector:
+                     raise wrapped from e
+                 raise
+ 
+-            self._put_cached_bytes(url, data)
++            self._put_cached_bytes(cache_key, data)
+             return media_io.load_bytes(data)
+ 
+         if url_spec.scheme == "file":
+@@ -412,6 +419,7 @@ class MediaConnector:
+         url: str,
+         media_io: MediaIO[_M],
+         *,
++        uuid: str | None = None,
+         fetch_timeout: int | None = None,
+     ) -> _M:
+         loop = asyncio.get_running_loop()
+@@ -428,8 +436,10 @@ class MediaConnector:
+             self._assert_url_in_allowed_media_domains(url_spec)
+             max_bytes = media_io.get_max_bytes()
+ 
++            cache_key = uuid if uuid is not None else url
++
+             cached = await loop.run_in_executor(
+-                global_thread_pool, self._get_cached_bytes, url
++                global_thread_pool, self._get_cached_bytes, cache_key
+             )
+             if cached is not None:
+                 future = loop.run_in_executor(
+@@ -452,7 +462,7 @@ class MediaConnector:
+                 raise
+ 
+             await loop.run_in_executor(
+-                global_thread_pool, self._put_cached_bytes, url, data
++                global_thread_pool, self._put_cached_bytes, cache_key, data
+             )
+             future = loop.run_in_executor(global_thread_pool, media_io.load_bytes, data)
+             return await future
+@@ -468,6 +478,8 @@ class MediaConnector:
+     def fetch_audio(
+         self,
+         audio_url: str,
++        *,
++        uuid: str | None = None,
+     ) -> tuple[np.ndarray, int | float]:
+         """Load audio from a URL."""
+         audio_io = AudioMediaIO(**self.media_io_kwargs.get("audio", {}))
+@@ -475,12 +487,15 @@ class MediaConnector:
+         return self.load_from_url(
+             audio_url,
+             audio_io,
++            uuid=uuid,
+             fetch_timeout=envs.VLLM_AUDIO_FETCH_TIMEOUT,
+         )
+ 
+     async def fetch_audio_async(
+         self,
+         audio_url: str,
++        *,
++        uuid: str | None = None,
+     ) -> tuple[np.ndarray, int | float]:
+         """Asynchronously fetch audio from a URL."""
+         audio_io = AudioMediaIO(**self.media_io_kwargs.get("audio", {}))
+@@ -488,6 +503,7 @@ class MediaConnector:
+         return await self.load_from_url_async(
+             audio_url,
+             audio_io,
++            uuid=uuid,
+             fetch_timeout=envs.VLLM_AUDIO_FETCH_TIMEOUT,
+         )
+ 
+@@ -496,6 +512,7 @@ class MediaConnector:
+         image_url: str,
+         *,
+         image_mode: str | None = "RGB",
++        uuid: str | None = None,
+     ) -> Image.Image:
+         """Load a PIL image from an HTTP or base64 data URL.
+ 
+@@ -511,6 +528,7 @@ class MediaConnector:
+             return self.load_from_url(
+                 image_url,
+                 image_io,
++                uuid=uuid,
+                 fetch_timeout=envs.VLLM_IMAGE_FETCH_TIMEOUT,
+             )
+         except UnidentifiedImageError as e:
+@@ -522,6 +540,7 @@ class MediaConnector:
+         image_url: str,
+         *,
+         image_mode: str | None = "RGB",
++        uuid: str | None = None,
+     ) -> Image.Image:
+         """Asynchronously load a PIL image from an HTTP or base64 data URL.
+ 
+@@ -537,6 +556,7 @@ class MediaConnector:
+             return await self.load_from_url_async(
+                 image_url,
+                 image_io,
++                uuid=uuid,
+                 fetch_timeout=envs.VLLM_IMAGE_FETCH_TIMEOUT,
+             )
+         except UnidentifiedImageError as e:
+@@ -549,6 +569,7 @@ class MediaConnector:
+         *,
+         image_mode: str | None = "RGB",
+         video_processor: str | None = None,
++        uuid: str | None = None,
+     ) -> MediaWithBytes[tuple[npt.NDArray, dict[str, Any]]]:
+         """Load video from an HTTP or base64 data URL."""
+         image_io = ImageMediaIO(
+@@ -564,6 +585,7 @@ class MediaConnector:
+         return self.load_from_url(
+             video_url,
+             video_io,
++            uuid=uuid,
+             fetch_timeout=envs.VLLM_VIDEO_FETCH_TIMEOUT,
+         )
+ 
+@@ -573,6 +595,7 @@ class MediaConnector:
+         *,
+         image_mode: str | None = "RGB",
+         video_processor: str | None = None,
++        uuid: str | None = None,
+     ) -> MediaWithBytes[tuple[npt.NDArray, dict[str, Any]]]:
+         """Asynchronously load video from an HTTP or base64 data URL.
+ 
+@@ -593,6 +616,7 @@ class MediaConnector:
+         return await self.load_from_url_async(
+             video_url,
+             video_io,
++            uuid=uuid,
+             fetch_timeout=envs.VLLM_VIDEO_FETCH_TIMEOUT,
+         )
+ 
+diff --git a/vllm/renderers/chat_utils.py b/vllm/renderers/chat_utils.py
+index 77633873a0..bf15a1917a 100644
+--- a/vllm/renderers/chat_utils.py
++++ b/vllm/renderers/chat_utils.py
+@@ -67,7 +67,11 @@ from vllm.multimodal.inputs import (
+     VisionChunkImage,
+     VisionChunkVideo,
+ )
+-from vllm.multimodal.media import MEDIA_CONNECTOR_REGISTRY, MediaConnector
++from vllm.multimodal.media import (
++    MEDIA_CONNECTOR_REGISTRY,
++    MediaConnector,
++    derive_media_uuid,
++)
+ from vllm.multimodal.processing import BaseMultiModalProcessor, ProcessorInputs
+ from vllm.renderers.embed_utils import (
+     safe_load_prompt_embeds,
+@@ -104,6 +108,12 @@ MODALITY_PLACEHOLDERS_MAP = {
+ }
+ 
+ 
++def _resolve_media_uuid(url: str | None, uuid: str | None) -> str | None:
++    if uuid is None and url is not None and envs.VLLM_UUID_AUTO_DERIVE:
++        return derive_media_uuid(url)
++    return uuid
++
++
+ PROMPT_EMBEDS_PLACEHOLDER_TOKEN: Final[str] = "<prompt_embeds>"
+ """The special token used as a placeholder for each embedding
+ position during chat template rendering.
+@@ -1109,11 +1119,12 @@ class MultiModalContentParser(BaseMultiModalContentParser):
+         self._add_placeholder("prompt_embeds", PROMPT_EMBEDS_PLACEHOLDER_TOKEN)
+ 
+     def parse_image(self, image_url: str | None, uuid: str | None = None) -> None:
++        uuid = _resolve_media_uuid(image_url, uuid)
+         if self._tracker.is_mm_item_cached(
+             "image", uuid, self._mm_processor_kwargs
+         ):
+             image_url = None
+-        image = self._connector.fetch_image(image_url) if image_url else None
++        image = self._connector.fetch_image(image_url, uuid=uuid) if image_url else None
+ 
+         placeholder = self._tracker.add("image", (image, uuid))
+         self._add_placeholder("image", placeholder)
+@@ -1179,7 +1190,8 @@ class MultiModalContentParser(BaseMultiModalContentParser):
+         self._add_placeholder("image", placeholder)
+ 
+     def parse_audio(self, audio_url: str | None, uuid: str | None = None) -> None:
+-        audio = self._connector.fetch_audio(audio_url) if audio_url else None
++        uuid = _resolve_media_uuid(audio_url, uuid)
++        audio = self._connector.fetch_audio(audio_url, uuid=uuid) if audio_url else None
+ 
+         placeholder = self._tracker.add("audio", (audio, uuid))
+         self._add_placeholder("audio", placeholder)
+@@ -1201,6 +1213,7 @@ class MultiModalContentParser(BaseMultiModalContentParser):
+         return self.parse_audio(audio_url, uuid)
+ 
+     def parse_video(self, video_url: str | None, uuid: str | None = None) -> None:
++        uuid = _resolve_media_uuid(video_url, uuid)
+         video_url_to_fetch = (
+             None
+             if self._tracker.is_mm_item_cached(
+@@ -1212,6 +1225,7 @@ class MultiModalContentParser(BaseMultiModalContentParser):
+             self._connector.fetch_video(
+                 video_url=video_url_to_fetch,
+                 video_processor=self._tracker.video_processor_name,
++                uuid=uuid,
+             )
+             if video_url_to_fetch
+             else None
+@@ -1226,7 +1240,9 @@ class MultiModalContentParser(BaseMultiModalContentParser):
+             and self._mm_processor_kwargs
+             and self._mm_processor_kwargs.get("use_audio_in_video", False)
+         ):
+-            audio = self._connector.fetch_audio(video_url) if video_url else None
++            audio = (
++                self._connector.fetch_audio(video_url, uuid=uuid) if video_url else None
++            )
+             audio_placeholder = self._tracker.add("audio", (audio, uuid))
+             self._add_placeholder("audio", audio_placeholder)
+ 
+@@ -1314,11 +1330,14 @@ class AsyncMultiModalContentParser(BaseMultiModalContentParser):
+ 
+     async def _image_with_uuid_async(self, image_url: str | None, uuid: str | None):
+         image = (
+-            await self._connector.fetch_image_async(image_url) if image_url else None
++            await self._connector.fetch_image_async(image_url, uuid=uuid)
++            if image_url
++            else None
+         )
+         return image, uuid
+ 
+     def parse_image(self, image_url: str | None, uuid: str | None = None) -> None:
++        uuid = _resolve_media_uuid(image_url, uuid)
+         if self._tracker.is_mm_item_cached(
+             "image", uuid, self._mm_processor_kwargs
+         ):
+@@ -1406,11 +1425,14 @@ class AsyncMultiModalContentParser(BaseMultiModalContentParser):
+ 
+     async def _audio_with_uuid_async(self, audio_url: str | None, uuid: str | None):
+         audio = (
+-            await self._connector.fetch_audio_async(audio_url) if audio_url else None
++            await self._connector.fetch_audio_async(audio_url, uuid=uuid)
++            if audio_url
++            else None
+         )
+         return audio, uuid
+ 
+     def parse_audio(self, audio_url: str | None, uuid: str | None = None) -> None:
++        uuid = _resolve_media_uuid(audio_url, uuid)
+         placeholder = self._tracker.add(
+             "audio", partial(self._audio_with_uuid_async, audio_url, uuid)
+         )
+@@ -1437,6 +1459,7 @@ class AsyncMultiModalContentParser(BaseMultiModalContentParser):
+             await self._connector.fetch_video_async(
+                 video_url,
+                 video_processor=self._tracker.video_processor_name,
++                uuid=uuid,
+             )
+             if video_url
+             else None
+@@ -1444,6 +1467,7 @@ class AsyncMultiModalContentParser(BaseMultiModalContentParser):
+         return video, uuid
+ 
+     def parse_video(self, video_url: str | None, uuid: str | None = None) -> None:
++        uuid = _resolve_media_uuid(video_url, uuid)
+         video_url_to_fetch = (
+             None
+             if self._tracker.is_mm_item_cached(

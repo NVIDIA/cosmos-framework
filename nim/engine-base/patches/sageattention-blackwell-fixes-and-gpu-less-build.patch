@@ -1,0 +1,627 @@
+From: Rahul Steiger
+Subject: [PATCH] Fix SageAttention 3 on Blackwell and support GPU-less builds
+
+Applies to thu-ml/SageAttention 01be8ec (upstream PR #401). This patch includes two changes:
+
+Fix Blackwell attention masking, accumulation and FP4 preprocessing
+  Map packed K columns to logical sequence positions before masking and include
+  all causal tiles in the output accumulator. Initialize probability-group
+  maxima explicitly and handle zero-probability groups without division by
+  zero. Normalize V per KV head to avoid FP8 scale underflow/overflow.
+  Accumulate query block means and compute their grouped correction matrix
+  directly in FP32. Add 42 regression cases.
+
+Support GPU-less per-kernel architecture builds for SageAttention 2 and 3
+
+diff --git a/README.md b/README.md
+index 88a3fb78f881eb8253d842a31be91912dd5ede9b..a4512f0f020bab39073e9770d1e8b61f789f1bf0 100644
+--- a/README.md
++++ b/README.md
+@@ -217,3 +217,28 @@ We provide a benchmarking script to compare the speed of different kernels inclu
+   year={2025}
+ }
+ ```
++
++### Cosmos3 native container builds
++
++GPU-less build workers can select targets explicitly:
++
++```bash
++TORCH_CUDA_ARCH_LIST='8.0;8.6;8.9;9.0;12.0;12.1' \
++  EXT_PARALLEL=1 MAX_JOBS=4 NVCC_APPEND_FLAGS='--threads 2' \
++  python -m pip wheel --no-build-isolation --no-deps .
++```
++
++Each attention extension compiles only for its supported GPU family; the
++shared fused kernels include every requested target. A Hopper-only build
++(`9.0`) produces the Hopper attention extension and shared kernels, without
++empty architecture lists for other extensions. SM100 is rejected because
++SageAttention 2's dispatcher has no SM100 implementation.
++
++The build-configuration tests use the real Torch/setuptools extension
++configuration, with compilation intercepted at the packaging boundary:
++
++```bash
++python -m unittest discover -s tests -v
++```
++
++They require the CUDA toolkit and Torch build dependencies, but no GPU.
+diff --git a/sageattention3_blackwell/README.md b/sageattention3_blackwell/README.md
+index 9fe2781201f5a3cf735b490d3421797348808960..7c4479ba94e4c2b01c239c84d5a33854d075dc7c 100644
+--- a/sageattention3_blackwell/README.md
++++ b/sageattention3_blackwell/README.md
+@@ -85,3 +85,23 @@ attn_output = sageattn3_blackwell(q, k, v, is_causal=False)
+   year={2025}
+ }
+ ```
++
++### Cosmos3 container builds and GPU support
++
++This fork's FP4 attention kernel uses CUTLASS SM120 block-scaled instructions.
++Supported execution targets are **SM120 and SM121**. SM90 (Hopper) and SM100
++(B200/GB200) are not supported by this implementation. Setup and the Python API
++reject unsupported hardware explicitly. Head dimensions above 128 and explicit
++attention masks are rejected instead of silently falling back to SDPA.
++
++Build both supported targets on a CPU-only worker with the CUDA toolkit:
++
++```bash
++TORCH_CUDA_ARCH_LIST='12.0;12.1' MAX_JOBS=4 NVCC_APPEND_FLAGS='--threads 2' \
++  python -m pip wheel --no-build-isolation --no-deps .
++```
++
++If `TORCH_CUDA_ARCH_LIST` is unset, setup detects visible GPUs. For reproducible
++builds, populate `csrc/cutlass` with a pinned CUTLASS checkout before building;
++Cosmos3 pins it in the engine-base Dockerfile. Building does not execute the
++kernels; the GPU correctness suite still requires SM120 or SM121 hardware.
+diff --git a/sageattention3_blackwell/sageattn3/api.py b/sageattention3_blackwell/sageattn3/api.py
+index daf270016b1a565a8542162ff99eeba9bee49d00..02f308e90a27b9197acb8f6f15c37944358a4da0 100644
+--- a/sageattention3_blackwell/sageattn3/api.py
++++ b/sageattention3_blackwell/sageattn3/api.py
+@@ -41,7 +41,9 @@ def group_mean_kernel(
+     offsets = group_start + tl.arange(0, GROUP_SIZE)
+     
+     q_offsets = pid_b * stride_qb + pid_h * stride_qh + offsets[:, None] * stride_ql + tl.arange(0, D)[None, :] * stride_qd
+-    q_group = tl.load(q_ptr + q_offsets)
++    # Explicitly promote before reduction: recent Triton preserves the input
++    # dtype for tl.sum, so BF16/FP16 accumulation corrupts the block mean.
++    q_group = tl.load(q_ptr + q_offsets).to(tl.float32)
+     
+     qm_group = tl.sum(q_group, axis=0) / GROUP_SIZE
+     
+@@ -94,20 +96,13 @@ def preprocess_qkv(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, per_block_
+     num_kv_heads = k.size(1)
+     if num_q_heads % num_kv_heads:
+         raise ValueError("the number of Q heads must be divisible by KV heads")
+-    if num_q_heads == num_kv_heads:
+-        delta_s = torch.matmul(qm, k.transpose(-2, -1))
+-    else:
+-        # GQA: compute the mean correction with grouped indexing instead of
+-        # materializing K num_q_heads / num_kv_heads times.
+-        q_per_kv = num_q_heads // num_kv_heads
+-        grouped_qm = qm.reshape(
+-            qm.size(0), num_kv_heads, q_per_kv, qm.size(-2), qm.size(-1)
+-        )
+-        grouped_kt = k.transpose(-2, -1).unsqueeze(2)
+-        delta_s = torch.matmul(grouped_qm, grouped_kt).reshape(
+-            qm.size(0), num_q_heads, qm.size(-2), k.size(-2)
+-        )
+-    delta_s = delta_s.to(torch.float32).contiguous()
++    # Compute the correction directly into FP32 instead of rounding through BF16.
++    b, _, m, d = qm.shape
++    groups = num_q_heads // num_kv_heads
++    q_group = qm.reshape(b * num_kv_heads, groups * m, d)
++    k_group = k.transpose(-2, -1).reshape(b * num_kv_heads, d, k.size(-2))
++    delta_s = torch.bmm(q_group, k_group, out_dtype=torch.float32).reshape(
++        b, num_q_heads, m, k.size(-2)).contiguous()
+     return q, k, v, delta_s
+ 
+ def scale_and_quant_fp4(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+@@ -151,9 +146,12 @@ def blockscaled_fp4_attn(qlist: Tuple,
+ 
+ 
+ def sageattn3_blackwell(q, k, v, attn_mask = None, is_causal = False, per_block_mean = True, **kwargs):
+-    if q.size(-1) >= 256:
+-        print(f"Unsupported Headdim {q.size(-1)}")
+-        return sdpa(q, k, v, is_causal = is_causal)
++    if attn_mask is not None:
++        raise ValueError("SageAttention3 does not support an explicit attention mask")
++    if not q.is_cuda or torch.cuda.get_device_capability(q.device) not in ((12, 0), (12, 1)):
++        raise RuntimeError("This SageAttention3 implementation requires an SM120 or SM121 GPU")
++    if q.size(-1) > 128:
++        raise ValueError(f"SageAttention3 supports head dimensions up to 128, got {q.size(-1)}")
+     QL = q.size(2)
+     KL = k.size(2)
+     head_dim = q.size(-1)
+@@ -172,6 +170,14 @@ def sageattn3_blackwell(q, k, v, attn_mask = None, is_causal = False, per_block_
+         pad = padded_head_dim - head_dim
+         q, k, v = (F.pad(x, (0, pad)) for x in (q, k, v))
+     is_bf16 = q.dtype == torch.bfloat16
++    # NVFP4 uses an FP8 block scale plus an FP32 tensor scale. Without
++    # the latter, small V blocks round their scales to zero (and large
++    # blocks can overflow E4M3). Normalize each KV head into the usable
++    # FP8 range, then restore its scale after attention. This is exact
++    # before quantization because attention is linear in V.
++    v_tensor_scale = v.abs().amax(dim=(-2, -1), keepdim=True).float() / (448.0 * 6.0)
++    v_tensor_scale = torch.where(v_tensor_scale > 0, v_tensor_scale, torch.ones_like(v_tensor_scale))
++    v = (v / v_tensor_scale).to(v.dtype)
+     q, k, v, delta_s = preprocess_qkv(q, k, v, per_block_mean)
+     qlist_from_cuda = scale_and_quant_fp4(q)
+     klist_from_cuda = scale_and_quant_fp4_permute(k)
+@@ -190,4 +196,5 @@ def sageattn3_blackwell(q, k, v, attn_mask = None, is_causal = False, per_block_
+     # current device's SM count instead of a hardcoded value.
+     kwargs.get("num_sms", 0),
+     )[0][:, :, :QL, :head_dim].contiguous()
+-    return o_fp4
+\ No newline at end of file
++    output_scale = v_tensor_scale.repeat_interleave(q.size(1) // v.size(1), dim=1)
++    return (o_fp4.float() * output_scale).to(o_fp4.dtype)
+\ No newline at end of file
+diff --git a/sageattention3_blackwell/sageattn3/blackwell/mainloop_tma_ws.h b/sageattention3_blackwell/sageattn3/blackwell/mainloop_tma_ws.h
+index 4e5bba9d6f533b90a3358875f2ddc5a66a2c3697..12d9199573e0e39eae818fb821b34a16375b3e4c 100644
+--- a/sageattention3_blackwell/sageattn3/blackwell/mainloop_tma_ws.h
++++ b/sageattention3_blackwell/sageattn3/blackwell/mainloop_tma_ws.h
+@@ -735,6 +735,13 @@ struct CollectiveMainloopFwd {
+         }
+         
+          
++        // K is packed in 32-token groups by scaled_fp4_quant_permute.
++        // Mask in original sequence coordinates, not packed MMA coordinates.
++        auto logical_key_col = [](int col) {
++            int lane = col % 32;
++            return (col / 32) * 32 + (lane / 8) * 2
++                 + ((lane % 8) / 2) * 8 + lane % 2;
++        };
+         auto col_limit_causal = [&](int row, int n_block) {
+             return row + 1 + seqlen_k - n_block * kBlockN - seqlen_q + m_block * kBlockM;
+         };
+@@ -744,9 +751,9 @@ struct CollectiveMainloopFwd {
+             CUTLASS_PRAGMA_UNROLL
+             for (int i = 0; i < size(tSrS); ++i) {
+                 if constexpr (!Is_causal) {  // Just masking based on col
+-                    if (int(get<1>(tScS(i))) >= int(unpadded_seqlen_k - n_block * kBlockN)) { tSrS(i) = -INFINITY; }
++                    if (logical_key_col(int(get<1>(tScS(i)))) >= int(unpadded_seqlen_k - n_block * kBlockN)) { tSrS(i) = -INFINITY; }
+                 } else { 
+-                    if (int(get<1>(tScS(i))) >= std::min(seqlen_k - n_block * kBlockN,
++                    if (logical_key_col(int(get<1>(tScS(i)))) >= std::min(seqlen_k - n_block * kBlockN,
+                                                         col_limit_causal(int(get<0>(tScS(i))), n_block))) {
+                         tSrS(i) = -INFINITY;
+                     }
+@@ -844,7 +851,7 @@ struct CollectiveMainloopFwd {
+             Tensor tScS = thread_mma_qk.partition_C(cS);
+             #pragma unroll
+             for (int i = 0; i < size(tSrS); ++i) {
+-                if (int(get<1>(tScS(i))) >= col_limit_causal(int(get<0>(tScS(i))), n_block - 1)) {
++                if (logical_key_col(int(get<1>(tScS(i)))) >= col_limit_causal(int(get<0>(tScS(i))), n_block)) {
+                     tSrS(i) = -INFINITY;
+                 }
+             }
+@@ -864,7 +871,8 @@ struct CollectiveMainloopFwd {
+             }
+             pipeline_v.consumer_release(smem_pipe_read_v);
+             ++smem_pipe_read_v;
+-            if (masking_step > 0) { softmax_fused.rescale_o(tOrO_store, tOrO); }
++            // Every consumed tile contributes to both the softmax denominator and output.
++            softmax_fused.rescale_o(tOrO_store, tOrO);
+         }
+ 
+         #pragma unroll 1
+diff --git a/sageattention3_blackwell/sageattn3/blackwell/softmax_fused.h b/sageattention3_blackwell/sageattn3/blackwell/softmax_fused.h
+index 25b1b46a3d4ae841b015b20c467a3abb96953c32..eaa4d08e0e140101d9fc847b305709282c52d2e8 100644
+--- a/sageattention3_blackwell/sageattn3/blackwell/softmax_fused.h
++++ b/sageattention3_blackwell/sageattn3/blackwell/softmax_fused.h
+@@ -48,6 +48,7 @@ struct SoftmaxFused{
+         
+         if constexpr (FirstTile) {
+             fill(row_max, -INFINITY);
++            fill(AbsMaxP, -INFINITY);
+             clear(row_sum);
+             fill(scores_scale, 1.f);
+ 
+@@ -132,7 +133,9 @@ struct SoftmaxFused{
+         for (int i = 0; i < size(AbsMaxP); ++i) {
+             CUTLASS_PRAGMA_UNROLL
+             for (int j = 0; j < size<0>(acc_conversion_flatten); ++j)
+-                acc_conversion_flatten(j, i) /= AbsMaxP(i);
++                // Fully masked groups have zero probability and a zero FP4 scale.
++                acc_conversion_flatten(j, i) = AbsMaxP(i) > 0.f
++                    ? acc_conversion_flatten(j, i) / AbsMaxP(i) : 0.f;
+         }
+     }
+ 
+diff --git a/sageattention3_blackwell/setup.py b/sageattention3_blackwell/setup.py
+index 04e3888bdf1b10d0c73a2e8628f0d48db8556b23..ea16b729504296a80db731913f22f7596c180c0b 100644
+--- a/sageattention3_blackwell/setup.py
++++ b/sageattention3_blackwell/setup.py
+@@ -44,7 +44,7 @@ def check_if_cuda_home_none(global_option: str) -> None:
+ 
+ 
+ def append_nvcc_threads(nvcc_extra_args):
+-    return nvcc_extra_args + ["--threads", "4"]
++    return nvcc_extra_args + os.environ.get("NVCC_APPEND_FLAGS", "--threads 4").split()
+ 
+ 
+ cmdclass = {}
+@@ -59,18 +59,26 @@ if not SKIP_CUDA_BUILD:
+     _, bare_metal_version = get_cuda_bare_metal_version(CUDA_HOME)
+     if bare_metal_version < Version("12.8"):
+         raise RuntimeError("Sage3 is only supported on CUDA 12.8 and above")
+-    cc_major, cc_minor = torch.cuda.get_device_capability()
+-    if (cc_major, cc_minor) == (10, 0):  # sm_100
+-        cc_flag.append("-gencode")
+-        cc_flag.append("arch=compute_100a,code=sm_100a")
+-    elif (cc_major, cc_minor) == (12, 0):  # sm_120
+-        cc_flag.append("-gencode")
+-        cc_flag.append("arch=compute_120a,code=sm_120a")
+-    elif (cc_major, cc_minor) == (12, 1):  # sm_121
+-        cc_flag.append("-gencode")
+-        cc_flag.append("arch=compute_121a,code=sm_121a")
++    arch_list = os.environ.get("TORCH_CUDA_ARCH_LIST", "").strip()
++    if arch_list:
++        targets = set()
++        for entry in arch_list.replace(",", ";").replace(" ", ";").split(";"):
++            target = entry.strip().lower().removeprefix("sm_").removeprefix("compute_").removesuffix("a")
++            if target:
++                targets.add({"120": "12.0", "121": "12.1"}.get(target, target))
+     else:
+-        raise RuntimeError("Unsupported GPU")
++        targets = {"%d.%d" % torch.cuda.get_device_capability(i)
++                   for i in range(torch.cuda.device_count())}
++    supported_targets = {"12.0": "120a", "12.1": "121a"}
++    if not targets or targets - supported_targets.keys():
++        raise RuntimeError(
++            "SageAttention3 requires SM120/SM121 targets 12.0 or 12.1; "
++            "set TORCH_CUDA_ARCH_LIST explicitly when building without a GPU. "
++            f"Requested: {sorted(targets)}"
++        )
++    for target in sorted(targets):
++        arch = supported_targets[target]
++        cc_flag += ["-gencode", f"arch=compute_{arch},code=sm_{arch}"]
+ 
+     # HACK: The compiler flag -D_GLIBCXX_USE_CXX11_ABI is set to be the same as
+     # torch._C._GLIBCXX_USE_CXX11_ABI
+diff --git a/sageattention3_blackwell/tests/README.md b/sageattention3_blackwell/tests/README.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..38d1405a9a8960a1c36479333d91dd99a68d74f5
+--- /dev/null
++++ b/sageattention3_blackwell/tests/README.md
+@@ -0,0 +1,29 @@
++# Blackwell correctness regressions
++
++These tests accompany the correctness fixes on top of SageAttention PR401
++(commit `01be8ec90e41bbf00766d4ee1b37865e558e8a18`). They cover:
++
++- causal and padding masks in logical token order after K permutation;
++- accumulation of every causal P×V tile;
++- finite outputs for masked probability groups;
++- native GQA, head dimensions 64/128, and preservation of caller inputs;
++- small, large, and zero V values with per-KV-head tensor scaling;
++- FP32 query-mean accumulation and FP32 mean-correction matrix output.
++
++Build and install the extension from this branch before testing. From the
++repository root:
++
++```bash
++python -m pip install --no-build-isolation --no-deps ./sageattention3_blackwell
++python -m pytest -q sageattention3_blackwell/tests/test_causal_correctness.py
++```
++
++The fixed implementation passed all 42 cases on an RTX PRO 6000 Blackwell
++Server Edition (SM120), CUDA 13.0, and PyTorch 2.13.0+cu130. Exact-support tests
++use identity V; accuracy tests compare against FP32 SDPA with tolerances that
++account for FP4 approximation. The tests do not assert BF16-equivalent accuracy.
++
++These changes do not solve every model's sensitivity to FP4. In Cosmos3-Nano,
++real attention inputs in some diffusion layers still produce large errors when
++K is quantized. Selective BF16 attention is configured in the calling framework,
++not hardcoded into this package. PR394 query chunking is not part of this change.
+diff --git a/sageattention3_blackwell/tests/test_causal_correctness.py b/sageattention3_blackwell/tests/test_causal_correctness.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..482a5bb287204274140ecccd08a918c244c8cd00
+--- /dev/null
++++ b/sageattention3_blackwell/tests/test_causal_correctness.py
+@@ -0,0 +1,126 @@
++"""SM120 regressions for masking, tile accumulation, and FP4 value scaling."""
++
++import pytest
++import torch
++from sageattn3 import sageattn3_blackwell
++
++pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
++
++
++@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
++def test_causal_mask_uses_sequence_order(dtype):
++    # Identity V exposes each attention probability directly. Tiny QK makes all
++    # permitted probabilities comfortably nonzero, despite FP4 approximation.
++    torch.manual_seed(7)
++    q = torch.randn(1, 4, 128, 128, device="cuda", dtype=dtype) * 0.01
++    k = torch.randn(1, 1, 128, 128, device="cuda", dtype=dtype) * 0.01
++    v = torch.eye(128, device="cuda", dtype=dtype)[None, None]
++    out = sageattn3_blackwell(q, k, v, is_causal=True).float()
++    allowed = torch.ones(128, 128, device="cuda", dtype=torch.bool).tril()
++    assert out.masked_select(~allowed).abs().max().item() == 0
++    assert (out.masked_select(allowed) > 0).all()
++
++
++@pytest.mark.parametrize("n", [256, 257, 1024])
++def test_causal_accumulates_previous_tile(n):
++    torch.manual_seed(9)
++    q = torch.randn(1, 4, n, 128, device="cuda", dtype=torch.bfloat16) * 0.01
++    k = torch.randn(1, 1, n, 128, device="cuda", dtype=torch.bfloat16) * 0.01
++    v = torch.zeros_like(k)
++    v[:, :, :128] = 1
++    out = sageattn3_blackwell(q, k, v, is_causal=True).float()
++    ref = torch.nn.functional.scaled_dot_product_attention(
++        q.float(), k.float(), v.float(), is_causal=True, enable_gqa=True
++    )
++    # The old masking loop drops the entire first tile for the second Q tile.
++    assert ((out - ref).norm() / ref.norm()).item() < 0.10
++    assert (
++        (out[:, :, 128:256] - ref[:, :, 128:256]).norm() / ref[:, :, 128:256].norm()
++    ).item() < 0.10
++
++
++@pytest.mark.parametrize("causal", [False, True])
++@pytest.mark.parametrize("n", [128, 256, 257, 1024])
++@pytest.mark.parametrize("head_dim", [64, 128])
++def test_gqa_accuracy_and_input_preservation(causal, n, head_dim):
++    torch.manual_seed(42)
++    q = torch.randn(1, 4, n, head_dim, device="cuda", dtype=torch.bfloat16)
++    k = torch.randn(
++        1, 1, n if causal else n + 17, head_dim, device="cuda", dtype=q.dtype
++    )
++    v = torch.randn_like(k)
++    saved = [x.clone() for x in (q, k, v)]
++    out = sageattn3_blackwell(q, k, v, is_causal=causal).float()
++    ref = torch.nn.functional.scaled_dot_product_attention(
++        q.float(), k.float(), v.float(), is_causal=causal, enable_gqa=True
++    )
++    assert torch.isfinite(out).all()
++    # FP4 is approximate; this catches the previous ~0.7 causal error without
++    # pretending it has the accuracy of BF16 attention.
++    assert ((out - ref).norm() / ref.norm()).item() < 0.30
++    for x, original in zip((q, k, v), saved):
++        assert torch.equal(x, original)
++
++
++@pytest.mark.parametrize("klen", [1, 7, 17, 33, 63, 65, 97])
++def test_padding_mask_uses_sequence_order(klen):
++    torch.manual_seed(11)
++    q = torch.randn(1, 4, 32, 128, device="cuda", dtype=torch.bfloat16) * 0.01
++    k = torch.randn(1, 1, klen, 128, device="cuda", dtype=q.dtype) * 0.01
++    v = torch.eye(128, device="cuda", dtype=q.dtype)[:klen][None, None]
++    out = sageattn3_blackwell(q, k, v, is_causal=False).float()
++    assert (out[..., :klen] > 0).all()
++    assert out[..., klen:].abs().max().item() == 0
++    assert (out.sum(-1) - 1).abs().max().item() < 0.10
++
++
++@pytest.mark.parametrize("v_scale", [1.0, 1e-2, 1e-3, 1e-4, 1e3])
++@pytest.mark.parametrize("causal", [False, True])
++def test_value_quantization_preserves_small_and_large_scales(v_scale, causal):
++    torch.manual_seed(42)
++    q = torch.randn(1, 4, 256, 128, device="cuda", dtype=torch.bfloat16)
++    k = torch.randn(1, 1, 256, 128, device="cuda", dtype=q.dtype)
++    v = torch.randn_like(k) * v_scale
++    out = sageattn3_blackwell(q, k, v, is_causal=causal).float()
++    ref = torch.nn.functional.scaled_dot_product_attention(
++        q.float(), k.float(), v.float(), is_causal=causal, enable_gqa=True
++    )
++    assert torch.isfinite(out).all()
++    assert ((out - ref).norm() / ref.norm()).item() < 0.30
++
++
++def test_zero_values_stay_zero():
++    torch.manual_seed(3)
++    q = torch.randn(1, 4, 129, 128, device="cuda", dtype=torch.bfloat16)
++    k = torch.randn(1, 1, 129, 128, device="cuda", dtype=q.dtype)
++    for causal in (False, True):
++        out = sageattn3_blackwell(q, k, torch.zeros_like(k), is_causal=causal)
++        assert torch.equal(out, torch.zeros_like(out))
++
++
++def test_mean_correction_does_not_round_close_logits_to_bf16():
++    # Q is constant, so its FP4 residual is zero and the entire score comes
++    # from delta_s. BF16 output rounding used to collapse the top two scores.
++    q = torch.full((1, 4, 128, 128), 128.0, device="cuda", dtype=torch.bfloat16)
++    k = torch.full((1, 1, 512, 128), -10.0, device="cuda", dtype=q.dtype)
++    k[:, :, :2] = 10.0
++    k[:, :, 0, 0] += 0.25
++    v = torch.zeros_like(k)
++    v[:, :, 0] = 1
++    ref = torch.nn.functional.scaled_dot_product_attention(
++        q.float(), k.float(), v.float(), enable_gqa=True
++    )
++    out = sageattn3_blackwell(q, k, v).float()
++    assert ((out - ref).norm() / ref.norm()).item() < 0.02
++
++
++@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
++def test_constant_query_has_exact_zero_residual(dtype):
++    from sageattn3.api import triton_group_mean
++
++    torch.manual_seed(7)
++    row = torch.randn(1, 4, 1, 128, device="cuda", dtype=dtype)
++    q = row.expand(1, 4, 1024, 128).contiguous()
++    residual, mean = triton_group_mean(q)
++    assert torch.equal(residual, torch.zeros_like(residual))
++    assert torch.equal(mean, row.expand_as(mean))
+diff --git a/setup.py b/setup.py
+index 6b2c5b43efd134d045ebb12b373ab7843b4e9755..6c856ffb2c3e32352324fb1f7e2726c9a176cdd3 100644
+--- a/setup.py
++++ b/setup.py
+@@ -40,12 +40,11 @@ if not SKIP_CUDA_BUILD:
+     HAS_SM86 = False
+     HAS_SM89 = False
+     HAS_SM90 = False
+-    HAS_SM100 = False
+     HAS_SM120 = False
+     HAS_SM121 = False
+ 
+     # Supported NVIDIA GPU architectures.
+-    SUPPORTED_ARCHS = {"8.0", "8.6", "8.9", "9.0", "10.0", "12.0", "12.1"}
++    SUPPORTED_ARCHS = {"8.0", "8.6", "8.9", "9.0", "12.0", "12.1"}
+ 
+     # Compiler flags.
+     CXX_FLAGS = ["-g", "-O3", "-fopenmp", "-lgomp", "-std=c++17", "-DENABLE_BF16"]
+@@ -139,8 +138,14 @@ if not SKIP_CUDA_BUILD:
+         raise RuntimeError(
+             "CUDA 12.8 or higher is required for compute capability 12.0.")
+ 
++    unsupported = {cc.removesuffix("+PTX") for cc in compute_capabilities} - SUPPORTED_ARCHS
++    if unsupported:
++        raise RuntimeError(f"Unsupported SageAttention 2 GPU targets: {sorted(unsupported)}")
++
++    # Keep architecture flags separate: Hopper WGMMA cannot compile for Blackwell.
++    arch_flags = {}
+     # Add target compute capabilities to NVCC flags.
+-    for capability in compute_capabilities:
++    for capability in sorted(compute_capabilities):
+         if capability.startswith("8.0"):
+             HAS_SM80 = True
+             num = "80"
+@@ -153,9 +158,6 @@ if not SKIP_CUDA_BUILD:
+         elif capability.startswith("9.0"):
+             HAS_SM90 = True
+             num = "90a"
+-        elif capability.startswith("10.0"):
+-            HAS_SM100 = True
+-            num = "100a"
+         elif capability.startswith("12.0"):
+             HAS_SM120 = True
+             num = "120a"
+@@ -164,14 +166,17 @@ if not SKIP_CUDA_BUILD:
+             num = "121a"
+         else:
+             continue
+-        NVCC_FLAGS += ["-gencode", f"arch=compute_{num},code=sm_{num}"]
++        arch_flags[capability.removesuffix("+PTX")] = ["-gencode", f"arch=compute_{num},code=sm_{num}"]
+         if capability.endswith("+PTX"):
+-            NVCC_FLAGS += ["-gencode", f"arch=compute_{num},code=compute_{num}"]
++            arch_flags[capability.removesuffix("+PTX")] += ["-gencode", f"arch=compute_{num},code=compute_{num}"]
++
++    def flags_for(*targets):
++        return NVCC_FLAGS + [flag for target in targets for flag in arch_flags.get(target, [])]
+ 
+     # Fused kernels and QAttn variants
+     from torch.utils.cpp_extension import CUDAExtension
+ 
+-    if HAS_SM80 or HAS_SM86 or HAS_SM89 or HAS_SM90 or HAS_SM100 or HAS_SM120 or HAS_SM121:
++    if HAS_SM80 or HAS_SM86:
+         ext_modules.append(
+             CUDAExtension(
+                 name="sageattention._qattn_sm80",
+@@ -179,11 +184,11 @@ if not SKIP_CUDA_BUILD:
+                     "csrc/qattn/pybind_sm80.cpp",
+                     "csrc/qattn/qk_int_sv_f16_cuda_sm80.cu",
+                 ],
+-                extra_compile_args={"cxx": CXX_FLAGS, "nvcc": NVCC_FLAGS},
++                extra_compile_args={"cxx": CXX_FLAGS, "nvcc": flags_for("8.0", "8.6")},
+             )
+         )
+ 
+-    if HAS_SM89 or HAS_SM90 or HAS_SM100 or HAS_SM120 or HAS_SM121:
++    if HAS_SM89 or HAS_SM120 or HAS_SM121:
+         ext_modules.append(
+             CUDAExtension(
+                 name="sageattention._qattn_sm89",
+@@ -197,7 +202,7 @@ if not SKIP_CUDA_BUILD:
+                     "csrc/qattn/sm89_qk_int8_sv_f8_accum_f32_fuse_v_scale_attn_inst_buf.cu",
+                     "csrc/qattn/sm89_qk_int8_sv_f8_accum_f16_fuse_v_scale_attn_inst_buf.cu",
+                 ],
+-                extra_compile_args={"cxx": CXX_FLAGS, "nvcc": NVCC_FLAGS},
++                extra_compile_args={"cxx": CXX_FLAGS, "nvcc": flags_for("8.9", "12.0", "12.1")},
+             )
+         )
+ 
+@@ -209,7 +214,7 @@ if not SKIP_CUDA_BUILD:
+                     "csrc/qattn/pybind_sm90.cpp",
+                     "csrc/qattn/qk_int_sv_f8_cuda_sm90.cu",
+                 ],
+-                extra_compile_args={"cxx": CXX_FLAGS, "nvcc": NVCC_FLAGS},
++                extra_compile_args={"cxx": CXX_FLAGS, "nvcc": flags_for("9.0")},
+                 extra_link_args=['-lcuda'],
+             )
+         )
+@@ -218,7 +223,7 @@ if not SKIP_CUDA_BUILD:
+         CUDAExtension(
+             name="sageattention._fused",
+             sources=["csrc/fused/pybind.cpp", "csrc/fused/fused.cu"],
+-            extra_compile_args={"cxx": CXX_FLAGS, "nvcc": NVCC_FLAGS},
++            extra_compile_args={"cxx": CXX_FLAGS, "nvcc": flags_for(*arch_flags)},
+         )
+     )
+ 
+diff --git a/tests/test_build_configuration.py b/tests/test_build_configuration.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..193cdde29e030a097c415dc0f278a86c19cbf505
+--- /dev/null
++++ b/tests/test_build_configuration.py
+@@ -0,0 +1,66 @@
++"""Exercise real setuptools extension plans without compiling or requiring a GPU."""
++import os
++from pathlib import Path
++import runpy
++import shutil
++import tempfile
++import unittest
++from unittest.mock import patch
++
++ROOT = Path(__file__).resolve().parents[1]
++
++
++def extensions(setup_path, targets):
++    with tempfile.TemporaryDirectory() as directory:
++        root = Path(directory)
++        shutil.copy2(setup_path, root / 'setup.py')
++        (root / 'README.md').write_text('build configuration test')
++        (root / 'csrc/cutlass').mkdir(parents=True)
++        previous = Path.cwd()
++        try:
++            os.chdir(root)
++            with patch.dict(os.environ, {'TORCH_CUDA_ARCH_LIST': targets}), \
++                 patch('torch.cuda.get_device_capability', side_effect=AssertionError('GPU probing in explicit build')), \
++                 patch('torch.cuda.device_count', side_effect=AssertionError('GPU probing in explicit build')), \
++                 patch('setuptools.setup') as setup:
++                runpy.run_path(str(root / 'setup.py'), run_name='__main__')
++            return {extension.name: extension.extra_compile_args['nvcc']
++                    for extension in setup.call_args.kwargs['ext_modules']}
++        finally:
++            os.chdir(previous)
++
++
++def gpu_targets(flags):
++    return {flag.split('code=')[1] for flag in flags if flag.startswith('arch=')}
++
++
++class BuildConfigurationTests(unittest.TestCase):
++    def test_sage2_scopes_architectures_per_extension(self):
++        plan = extensions(ROOT / 'setup.py', '8.0;8.6;8.9;9.0;12.0;12.1')
++        self.assertEqual(gpu_targets(plan['sageattention._qattn_sm80']), {'sm_80', 'sm_86'})
++        self.assertEqual(gpu_targets(plan['sageattention._qattn_sm89']), {'sm_89', 'sm_120a', 'sm_121a'})
++        self.assertEqual(gpu_targets(plan['sageattention._qattn_sm90']), {'sm_90a'})
++        self.assertEqual(gpu_targets(plan['sageattention._fused']), {'sm_80', 'sm_86', 'sm_89', 'sm_90a', 'sm_120a', 'sm_121a'})
++
++    def test_sage2_hopper_only_has_no_empty_architecture_extensions(self):
++        plan = extensions(ROOT / 'setup.py', '9.0')
++        self.assertEqual(set(plan), {'sageattention._qattn_sm90', 'sageattention._fused'})
++        self.assertTrue(all(gpu_targets(flags) == {'sm_90a'} for flags in plan.values()))
++
++    def test_sage2_rejects_unsupported_architecture(self):
++        with self.assertRaisesRegex(RuntimeError, 'Unsupported SageAttention 2'):
++            extensions(ROOT / 'setup.py', '10.0')
++
++    def test_sage3_builds_both_supported_architectures_without_a_gpu(self):
++        plan = extensions(ROOT / 'sageattention3_blackwell/setup.py', '12.0;12.1')
++        self.assertEqual(set(plan), {'fp4attn_cuda', 'fp4quant_cuda'})
++        self.assertTrue(all(gpu_targets(flags) == {'sm_120a', 'sm_121a'} for flags in plan.values()))
++
++    def test_sage3_rejects_architectures_without_kernel_support(self):
++        for target in ('9.0', '10.0', '12.0;10.0'):
++            with self.subTest(target=target), self.assertRaisesRegex(RuntimeError, 'SM120/SM121'):
++                extensions(ROOT / 'sageattention3_blackwell/setup.py', target)
++
++
++if __name__ == '__main__':
++    unittest.main()

@@ -1,0 +1,45 @@
+diff --git a/vllm/entrypoints/openai/chat_completion/serving.py b/vllm/entrypoints/openai/chat_completion/serving.py
+--- a/vllm/entrypoints/openai/chat_completion/serving.py
++++ b/vllm/entrypoints/openai/chat_completion/serving.py
+@@ -311,6 +311,11 @@ class OpenAIServingChat(GenerateBaseServing):
+                     max_tokens,
+                     self.default_sampling_params,
+                 )
++                # Cosmos3: check the speculative-decoding limits before a stream starts;
++                # the engine checks them only once the response is already streaming.
++                sampling_params._validate_spec_decode(
++                    self.engine_client.vllm_config.speculative_config
++                )
+ 
+             self._log_inputs(
+                 sub_request_id,
+diff --git a/vllm/entrypoints/openai/completion/serving.py b/vllm/entrypoints/openai/completion/serving.py
+--- a/vllm/entrypoints/openai/completion/serving.py
++++ b/vllm/entrypoints/openai/completion/serving.py
+@@ -177,6 +177,11 @@ class OpenAIServingCompletion(GenerateBaseServing):
+                     max_tokens,
+                     self.default_sampling_params,
+                 )
++                # Cosmos3: check the speculative-decoding limits before a stream starts;
++                # the engine checks them only once the response is already streaming.
++                sampling_params._validate_spec_decode(
++                    self.engine_client.vllm_config.speculative_config
++                )
+ 
+             request_id_item = f"{request_id}-{i}"
+ 
+diff --git a/vllm/entrypoints/openai/responses/serving.py b/vllm/entrypoints/openai/responses/serving.py
+--- a/vllm/entrypoints/openai/responses/serving.py
++++ b/vllm/entrypoints/openai/responses/serving.py
+@@ -445,6 +445,11 @@ class OpenAIServingResponses(GenerateBaseServing):
+             sampling_params = request.to_sampling_params(
+                 default_max_tokens, self.default_sampling_params
+             )
++            # Cosmos3: check the speculative-decoding limits before a stream starts;
++            # the engine checks them only once the response is already streaming.
++            sampling_params._validate_spec_decode(
++                self.engine_client.vllm_config.speculative_config
++            )
+ 
+             trace_headers = (
+                 None

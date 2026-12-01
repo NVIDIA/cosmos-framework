@@ -1,0 +1,75 @@
+From: Cosmos3 maintainers
+Subject: [PATCH] Fix DFlash KV writes for rejected and discarded requests
+
+Padded speculative decoding marks a request discarded by reporting zero valid
+sampled tokens. The resulting rejected-token count can cover the request's
+entire verification span. DFlash then reads target_positions[-1] and derives
+KV slots from unrelated memory. It also writes rejected suffix hidden states
+into the draft KV cache.
+
+Mask the last-position load when no valid context remains and use padding slots
+for rejected context rows and for the synthetic query of a discarded request.
+
+---
+ vllm/v1/spec_decode/dflash.py |  1 +
+ vllm/v1/spec_decode/utils.py  | 32 ++++++++++++++++++++++++--------
+ 2 files changed, 25 insertions(+), 8 deletions(-)
+diff --git a/vllm/v1/spec_decode/utils.py b/vllm/v1/spec_decode/utils.py
+index 2acade97c5..3f7ae498cd 100644
+--- a/vllm/v1/spec_decode/utils.py
++++ b/vllm/v1/spec_decode/utils.py
+@@ -662,6 +662,7 @@ def copy_and_expand_dflash_inputs_kernel(
+     total_input_tokens,  # tl.int32
+     BLOCK_SIZE: tl.constexpr,
+     HAS_NUM_REJECTED: tl.constexpr = False,
++    PAD_SLOT_ID: tl.constexpr = -1,
+ ):
+     """Fused kernel for DFlash first-pass input setup.
+ 
+@@ -703,14 +704,26 @@ def copy_and_expand_dflash_inputs_kernel(
+         valid_ctx_end = ctx_end - num_rejected
+     else:
+         valid_ctx_end = ctx_end
+-    last_pos = tl.load(target_positions_ptr + valid_ctx_end - 1)
+-    query_pos = last_pos + 1 + query_off
++    num_valid_ctx = valid_ctx_end - ctx_start
++    has_valid_ctx = num_valid_ctx > 0
++    is_valid_ctx = is_ctx & (j < num_valid_ctx)
++    last_pos = tl.load(
++        target_positions_ptr + valid_ctx_end - 1,
++        mask=has_valid_ctx,
++        other=0,
++    )
++    query_pos = tl.where(has_valid_ctx, last_pos + 1 + query_off, 0)
+ 
+-    positions = tl.where(is_ctx, ctx_pos, query_pos)
++    positions = tl.where(is_valid_ctx, ctx_pos, query_pos)
+ 
+     # Context and query positions go to separate buffers.
+     ctx_pos_out = ctx_start + j
+-    tl.store(out_context_positions_ptr + ctx_pos_out, ctx_pos, mask=is_ctx)
++    context_position = tl.where(is_valid_ctx, ctx_pos, 0)
++    tl.store(
++        out_context_positions_ptr + ctx_pos_out,
++        context_position,
++        mask=is_ctx,
++    )
+     query_out = req_idx * num_query_per_req + query_off
+     tl.store(out_query_positions_ptr + query_out, query_pos, mask=is_query)
+ 
+@@ -718,12 +731,14 @@ def copy_and_expand_dflash_inputs_kernel(
+     block_num = positions // block_size
+     # # Clamp block_number to avoid OOB when position is at max
+     block_num = tl.minimum(block_num, block_table_stride - 1)
++    has_slot = is_valid_ctx | (is_query & has_valid_ctx)
+     block_id = tl.load(
+         block_table_ptr + req_idx * block_table_stride + block_num,
+-        mask=in_bounds,
++        mask=has_slot,
+         other=0,
+     ).to(tl.int64)
+     slot = block_id * block_size + (positions % block_size)
++    slot = tl.where(has_slot, slot, PAD_SLOT_ID)
+     tl.store(out_context_slot_mapping_ptr + ctx_pos_out, slot, mask=is_ctx)
+     tl.store(out_query_slot_mapping_ptr + query_out, slot, mask=is_query)
+ 
