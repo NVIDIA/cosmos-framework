@@ -7,14 +7,15 @@ from __future__ import annotations
 
 import argparse
 import time
+from functools import partial
 from pathlib import Path
 from typing import Any, Sequence
 
 import requests
 
 from examples import multiview
-from examples.common import DEFAULT_TIMEOUT_SECONDS, SERVER_URL
-from examples.generator_artifacts import begin_case, complete_case, fail_case
+from examples.common import DEFAULT_TIMEOUT_SECONDS, SERVER_URL, ExampleRequest, new_output_root
+from examples.generator_artifacts import complete_case, fail_case, prepare_generator_request
 from examples.generator_cases import (
     DEFAULT_CASE_ID,
     EXPLICIT_ONLY_GENERATOR_CASES,
@@ -22,7 +23,8 @@ from examples.generator_cases import (
     GENERATOR_CASE_TIMEOUT_SECONDS,
     GENERATOR_CASES,
     GENERATOR_RESOLUTION_TIERS,
-    select_generator_cases,
+    build_generator_request,
+    select_generator_case_ids,
 )
 
 
@@ -58,7 +60,7 @@ def _is_guardrail_block(response: requests.Response) -> bool:
 
 def run_case(
     case_id: str,
-    request: dict[str, Any],
+    request: ExampleRequest,
     *,
     server_url: str = SERVER_URL,
     output_root: Path = DEFAULT_OUTPUT_ROOT,
@@ -69,7 +71,16 @@ def run_case(
     Returns ``None`` when a tolerated case is blocked by guardrails.
     """
 
-    output_dir, payload = begin_case(case_id, request, output_root=output_root)
+    output_dir = output_root / case_id
+    request, payload = prepare_generator_request(output_dir, request)
+    return _submit_case(output_dir, request, payload, server_url=server_url, timeout=timeout)
+
+
+def _submit_case(
+    output_dir: Path, request: dict[str, Any], payload: bytes, *,
+    server_url: str, timeout: float | None = None,
+) -> dict[str, Any] | None:
+    case_id = output_dir.name
     url = f"{server_url.rstrip('/')}/v1/infer"
     start = time.perf_counter()
     status: int | None = None
@@ -160,8 +171,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument(
         "--output-root",
         type=Path,
-        default=DEFAULT_OUTPUT_ROOT,
-        help=f"Artifact root (default: {DEFAULT_OUTPUT_ROOT}).",
+        help=f"Artifact root (default: a fresh directory under {DEFAULT_OUTPUT_ROOT}).",
     )
     args = parser.parse_args(argv)
     if args.list:
@@ -177,20 +187,21 @@ def main(argv: Sequence[str] | None = None) -> None:
             print(f"  {case_id}")
         return
 
-    blocked: list[str] = []
-    for case_id, request in select_generator_cases(
-        args.selector,
-        resolution=args.resolution,
-    ):
-        print(f"\nRunning Generator case: {case_id}")
-        result = run_case(
-            case_id,
-            request,
-            server_url=args.url,
-            output_root=args.output_root,
+    output_root = args.output_root or new_output_root(DEFAULT_OUTPUT_ROOT)
+    # Resolve every input in a group before submitting the first inference request.
+    prepared = []
+    for case_id in select_generator_case_ids(args.selector):
+        output_dir = output_root / case_id
+        request, payload = prepare_generator_request(
+            output_dir, partial(build_generator_request, case_id, args.resolution)
         )
-        if result is None:
-            blocked.append(case_id)
+        prepared.append((output_dir, request, payload))
+
+    blocked: list[str] = []
+    for output_dir, request, payload in prepared:
+        print(f"\nRunning Generator case: {output_dir.name}")
+        if _submit_case(output_dir, request, payload, server_url=args.url) is None:
+            blocked.append(output_dir.name)
     if blocked:
         print(
             "\nWARNING: tolerated guardrail blocks (not counted as failures): "

@@ -60,11 +60,12 @@ EXTRA_RUN_DOCKER_ARGS ?=
 CASE ?= t2v
 REASONER_CASE ?= all
 RESOLUTION ?= 480
-TEST_OUTPUT_ROOT ?= examples/outputs
+TEST_OUTPUT_ROOT ?=
 SMOKE_READY_TIMEOUT ?= 1800
 RC ?=
-CONTAINER ?= cosmos3-oss-smoke
-CLIENT := uv run -q --no-project --with requests --with openai --with 'numpy<2' --with av --with safetensors --with pillow python
+# Leave empty to let Docker assign a unique name.
+CONTAINER ?=
+CLIENT := uv run -q --no-config --no-project --python 3.12 --with requests --with openai --with 'numpy<2' --with av --with safetensors --with pillow python
 
 gen-smoke-e2e: MODEL_TYPE := generator
 gen-smoke-e2e: READY_PATH := /v1/health/ready
@@ -79,23 +80,36 @@ gen-smoke-e2e reasoner-smoke-e2e: $(if $(RC),,build)
 	@set -eu; \
 	if [ -z "$(MODEL_ROOT)" ]; then \
 		echo "Error: MODEL_ROOT is not set (a directory with room for the checkpoints)." >&2; exit 1; fi; \
+	output_base="$(or $(TEST_OUTPUT_ROOT),examples/outputs)"; \
+	mkdir -p "$$output_base"; \
+	if [ -n "$(TEST_OUTPUT_ROOT)" ] && [ -z "$$(ls -A "$$output_base")" ] && \
+		(set -C; : > "$$output_base/readiness.http") 2>/dev/null; then \
+		output_root="$$output_base"; \
+	else \
+		output_root=$$(mktemp -d "$$output_base/smoke.XXXXXX"); \
+	fi; \
+	echo "Smoke output directory: $$output_root"; \
 	workspace=$$(uv run -q --script scripts/download_checkpoints.py --root "$(MODEL_ROOT)" \
 		--model-type $(MODEL_TYPE) --variant "$(VARIANT)" --precision "$(PRECISION)"); \
 	mkdir -p "$(MODEL_ROOT)/home"; \
+	run_dir=$$(mktemp -d); \
 	cleanup() { \
 		status=$$?; \
 		trap - EXIT HUP INT TERM; \
-		if [ "$$status" -ne 0 ] && docker inspect $(CONTAINER) >/dev/null 2>&1; then \
-			echo "Smoke failed; final container logs:" >&2; \
-			docker logs --tail 200 $(CONTAINER) >&2 || true; \
+		if [ -s "$$run_dir/cid" ]; then \
+			container_id=$$(cat "$$run_dir/cid"); \
+			if [ "$$status" -ne 0 ]; then \
+				echo "Smoke failed; final container logs:" >&2; \
+				docker logs --tail 200 "$$container_id" >&2 || true; \
+			fi; \
+			docker rm -f "$$container_id" >/dev/null || true; \
 		fi; \
-		docker rm -f $(CONTAINER) >/dev/null 2>&1 || true; \
+		rm -f "$$run_dir/cid"; rmdir "$$run_dir"; \
 		exit "$$status"; \
 	}; \
 	trap cleanup EXIT; \
 	trap 'exit 130' HUP INT TERM; \
-	docker rm -f $(CONTAINER) >/dev/null 2>&1 || true; \
-	docker run -d --name $(CONTAINER) \
+	docker run -d --cidfile "$$run_dir/cid" $(if $(CONTAINER),--name "$(CONTAINER)") \
 		--user $$(id -u):$$(id -g) \
 		-e HOME=/models/home \
 		$(if $(filter all,$(GPUS)),--gpus all,--gpus '"device=$(GPUS)"') \
@@ -109,18 +123,20 @@ gen-smoke-e2e reasoner-smoke-e2e: $(if $(RC),,build)
 		-e COSMOS3_MODEL__WORKSPACE=/models/$$workspace \
 		$(RUN_ENV) $(EXTRA_RUN_DOCKER_ARGS) \
 		$(or $(RC),$(IMAGE)) >/dev/null; \
-	test_url="http://$$(docker port $(CONTAINER) 8000/tcp)"; \
+	container_id=$$(cat "$$run_dir/cid"); \
+	test_url="http://$$(docker port "$$container_id" 8000/tcp)"; \
 	started_at=$$(date +%s); \
 	echo "Waiting up to $(SMOKE_READY_TIMEOUT)s for the $(MODEL_TYPE) at $$test_url ..."; \
-	while ! curl -fsS --max-time 5 "$$test_url$(READY_PATH)" >/dev/null 2>&1; do \
-		if [ "$$(docker inspect --format '{{.State.Status}}' $(CONTAINER))" != "running" ]; then \
+	while ! curl -sS --max-time 5 -o /dev/null -w '%{http_code}\n' "$$test_url$(READY_PATH)" \
+		>"$$output_root/readiness.http" 2>/dev/null || [ "$$(cat "$$output_root/readiness.http")" != 200 ]; do \
+		if [ "$$(docker inspect --format '{{.State.Status}}' "$$container_id")" != "running" ]; then \
 			echo "Error: the container stopped during startup." >&2; exit 1; fi; \
 		if [ $$(($$(date +%s) - started_at)) -ge "$(SMOKE_READY_TIMEOUT)" ]; then \
 			echo "Error: the $(MODEL_TYPE) was not ready in time." >&2; exit 1; fi; \
 		sleep 5; \
 	done; \
 	echo "The $(MODEL_TYPE) is ready after $$(($$(date +%s) - started_at))s."; \
-	EXAMPLES_HEALTH_PATH=$(READY_PATH) $(CLIENT) $(CLIENT_ARGS) --url "$$test_url" --output-root "$(TEST_OUTPUT_ROOT)"
+	EXAMPLES_HEALTH_PATH=$(READY_PATH) $(CLIENT) $(CLIENT_ARGS) --url "$$test_url" --output-root "$$output_root"
 
 smoke-e2e:
 	$(MAKE) --no-print-directory REASONER_CASE=all reasoner-smoke-e2e

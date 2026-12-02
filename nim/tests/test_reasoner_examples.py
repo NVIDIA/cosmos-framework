@@ -7,6 +7,10 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import os
+import shutil
+import subprocess
+import urllib.error
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -63,10 +67,10 @@ def test_reasoner_runner_routes_all_public_api_cases(
     calls = []
 
     def run_chat(request, output_name, **kwargs):
-        calls.append(("chat", request, output_name, kwargs))
+        calls.append(("chat", request(), output_name, kwargs))
 
     def run_responses(request, output_name, **kwargs):
-        calls.append(("responses", request, output_name, kwargs))
+        calls.append(("responses", request(), output_name, kwargs))
 
     def run_stream(request, **kwargs):
         calls.append(("stream", request, None, kwargs))
@@ -161,14 +165,14 @@ def test_request_artifacts_keep_exact_json_and_safe_console_summary(
         ],
     }
 
-    output_dir, payload = reasoner_client._prepare_request_artifacts(
+    output_dir, prepared = reasoner_client._prepare_request_artifacts(
         request,
         "image_caption",
         tmp_path,
     )
 
-    assert (output_dir / "request.json").read_bytes() == payload
-    assert json.loads(payload) == request
+    assert prepared == request
+    assert (output_dir / "request.json").read_bytes() == common.json_bytes(request)
     printed = capsys.readouterr().out
     assert "aGVsbG8=" not in printed
 
@@ -266,7 +270,7 @@ def _stub_chat_http(monkeypatch, replies):
                     "finish_reason": "stop",
                 }],
             }
-            if status == 200 else {"error": {"message": message}}
+            if 200 <= status < 300 else {"error": {"message": message}}
         )
         return httpx.Response(status, json=body)
 
@@ -280,6 +284,122 @@ def _stub_chat_http(monkeypatch, replies):
     monkeypatch.setattr(reasoner_client, "OpenAI", client)
     monkeypatch.setattr(reasoner_client, "check_health", lambda url: None)
     return requests
+
+
+@pytest.mark.parametrize("reply", ["", "  \n\t", "Robot arms on a workbench."])
+def test_caption_records_received_http_status(monkeypatch, tmp_path, reply):
+    _stub_chat_http(monkeypatch, [(201, reply)])
+    case = tmp_path / "caption"
+    request = {"model": "model", "messages": []}
+    if reply.strip():
+        reasoner_client.run_chat_completion_request(request, "caption", outputs_root=tmp_path)
+        assert (case / "response.txt").read_text().strip() == reply
+    else:
+        with pytest.raises(common.ExampleRequestError, match="blank caption"):
+            reasoner_client.run_chat_completion_request(request, "caption", outputs_root=tmp_path)
+        assert not (case / "response.txt").exists()
+        assert "error" in json.loads((case / "result.json").read_text())
+    assert json.loads((case / "result.json").read_text())["http_status"] == 201
+
+
+def test_unhydrated_media_fails_with_path_and_recovery(tmp_path):
+    image = tmp_path / "robot_153.jpg"
+    image.write_text("version https://git-lfs.github.com/spec/v1\noid sha256:" + "0" * 64 + "\nsize 100\n")
+    with pytest.raises(common.ExampleRequestError) as failure:
+        common.media_to_data_url(image)
+    assert str(image) in str(failure.value)
+    assert 'git lfs pull --include="nim/examples/assets/*"' in str(failure.value)
+
+
+def test_first_cases_in_a_pointer_only_checkout(tmp_path):
+    examples = tmp_path / "examples"
+    shutil.copytree(ROOT / "examples", examples, ignore=shutil.ignore_patterns("outputs", "__pycache__"))
+    for pattern in ("*.jpg", "*.mp4"):
+        for asset in (examples / "assets").glob(pattern):
+            asset.write_text("version https://git-lfs.github.com/spec/v1\n")
+    # Text-to-video and case discovery do not need any local sample image.
+    subprocess.run([sys.executable, "-c",
+                    "from examples.generator_cases import select_generator_cases; "
+                    "assert select_generator_cases('t2v')[0][0] == 't2v'"], cwd=tmp_path, check=True)
+    subprocess.run([sys.executable, "-m", "examples.run_reasoner", "--list"], cwd=tmp_path, check=True)
+    for _ in range(2):
+        run = subprocess.run([sys.executable, "-m", "examples.run_reasoner", "image_caption"],
+                             cwd=tmp_path, capture_output=True, text=True)
+        assert run.returncode != 0
+        assert 'git lfs pull --include="nim/examples/assets/*"' in run.stderr
+        assert str(examples / "assets/robot_153.jpg") in run.stderr
+    attempts = list((examples / "outputs").glob("attempt.*"))
+    assert len(attempts) == 2
+    for attempt in attempts:
+        result = json.loads((attempt / "reasoner_image_caption/result.json").read_text())
+        assert result["stage"] == "preparation" and "Git LFS pointer" in result["error"]
+        assert "http_status" not in result
+
+
+def test_unready_caption_records_received_status(monkeypatch, tmp_path):
+    def unready(url, **kwargs):
+        raise urllib.error.HTTPError(url, 503, "loading", {}, None)
+
+    monkeypatch.setattr(reasoner_client.urllib.request, "urlopen", unready)
+    with pytest.raises(common.ExampleRequestError, match="503"):
+        reasoner_client.run_chat_completion_request({}, "caption", outputs_root=tmp_path)
+    assert json.loads((tmp_path / "caption/result.json").read_text())["http_status"] == 503
+
+
+@pytest.mark.parametrize(("runtime", "case"), [("reasoner", "reasoner_image_caption"), ("generator", "t2v")])
+def test_first_request_isolates_failed_readiness_from_previous_success(tmp_path, runtime, case):
+    root = tmp_path / "outputs"
+    previous = root / case
+    previous.mkdir(parents=True)
+    (previous / "result.json").write_text('{"http_status": 200}')
+    (previous / "response.txt").write_text("previous caption")
+    curl = tmp_path / "curl"
+    curl.write_text("#!/bin/sh\necho 503\n")
+    curl.chmod(0o755)
+    run = subprocess.run(
+        ["bash", "examples/first_request.sh", runtime], cwd=ROOT, capture_output=True, text=True,
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "OUTPUT_DIR": str(root)},
+    )
+    assert run.returncode != 0
+    attempt = Path(run.stdout.split("Attempt directory: ")[1].strip())
+    assert attempt.parent.parent == root and attempt != previous
+    assert (attempt / "readiness.http").read_text().strip() == "503"
+    assert not (attempt / "response.txt").exists() and not (attempt / "result.json").exists()
+    assert "previous caption" not in run.stdout
+
+
+def test_failed_caption_retry_replaces_previous_success(monkeypatch, tmp_path):
+    _stub_chat_http(monkeypatch, [(200, "First caption"), (400, "Rejected")])
+    request = {"model": "model", "messages": []}
+    case = tmp_path / "caption"
+    run = reasoner_client.run_chat_completion_request
+    run(request, "caption", outputs_root=tmp_path)
+    assert (case / "response.txt").read_text().strip() == "First caption"
+    with pytest.raises(common.ExampleRequestError, match="Rejected"):
+        run(request, "caption", outputs_root=tmp_path)
+    assert json.loads((case / "result.json").read_text())["http_status"] == 400
+    assert not (case / "response.txt").exists()
+    assert not (case / "response.json").exists()
+
+
+@pytest.mark.parametrize("run", [
+    reasoner_client.run_chat_completion_request, reasoner_client.run_responses_request,
+])
+def test_unready_caption_records_current_failure(monkeypatch, tmp_path, run):
+    case = tmp_path / "caption"
+    case.mkdir()
+    for name in ("response.txt", "response.json", "result.json"):
+        (case / name).write_text("previous success")
+
+    def unready(url):
+        raise common.ExampleRequestError("Server is not ready")
+
+    monkeypatch.setattr(reasoner_client, "check_health", unready)
+    with pytest.raises(common.ExampleRequestError, match="not ready"):
+        run({"model": "model"}, "caption", outputs_root=tmp_path)
+    assert json.loads((case / "result.json").read_text()) == {"error": "Server is not ready"}
+    assert not (case / "response.txt").exists()
+    assert not (case / "response.json").exists()
 
 
 @pytest.mark.parametrize("early_lookup", [False, True])

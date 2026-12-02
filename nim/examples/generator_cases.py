@@ -5,15 +5,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Iterable, Mapping
+from functools import partial
+from operator import getitem
 from typing import Any
 
-from examples import action, i2v, multiview, policy_droid, t2i, t2v, transfer, v2v
+from examples import action, i2v, multiview, t2i, t2v, transfer, v2v
+from examples.common import ExampleRequest, LocalMediaRequests
 
 
 # A callable request is built only when its case is selected (multiview reads
 # its fixture from Git LFS).
-GeneratorRequest = dict[str, Any] | Callable[[], dict[str, Any]]
+GeneratorRequest = ExampleRequest
 GeneratorCases = Mapping[str, GeneratorRequest]
 
 DEFAULT_CASE_ID = "t2v"
@@ -37,13 +40,16 @@ def build_generator_catalog(
     catalog: dict[str, GeneratorRequest] = {}
     owners: dict[str, str] = {}
     for group_name, cases in case_groups:
-        for case_id, request in cases.items():
+        for case_id in cases:
             if case_id in catalog:
                 raise ValueError(
                     f"Duplicate generator case ID {case_id!r} in groups "
                     f"{owners[case_id]!r} and {group_name!r}"
                 )
-            catalog[case_id] = request
+            if isinstance(cases, LocalMediaRequests):
+                catalog[case_id] = partial(getitem, cases, case_id)
+            else:
+                catalog[case_id] = cases[case_id]
             owners[case_id] = group_name
     return catalog
 
@@ -55,19 +61,26 @@ _FOUR_STEP_SAMPLING_CONTROLS = {
     "guidance_scale",
     "flow_shift",
 }
+
+
+def _droid_request() -> dict[str, Any]:
+    from examples.policy_droid import REQUEST
+
+    return REQUEST
+
+
+def _four_step_request(cases: Mapping[str, dict], case: str) -> dict[str, Any]:
+    return {
+        key: value for key, value in cases[case].items()
+        if key not in _FOUR_STEP_SAMPLING_CONTROLS
+    }
+
+
 EXPLICIT_ONLY_GENERATOR_CASES: dict[str, GeneratorRequest] = {
-    "edge-droid": policy_droid.REQUEST,
-    "nano-droid": policy_droid.REQUEST,
-    "t2i-4step": {
-        key: value
-        for key, value in GENERATOR_CASES["t2i"].items()
-        if key not in _FOUR_STEP_SAMPLING_CONTROLS
-    },
-    "i2v-4step": {
-        key: value
-        for key, value in GENERATOR_CASES["i2v"].items()
-        if key not in _FOUR_STEP_SAMPLING_CONTROLS
-    },
+    "edge-droid": _droid_request,
+    "nano-droid": _droid_request,
+    "t2i-4step": partial(_four_step_request, t2i.CASES, "t2i"),
+    "i2v-4step": partial(_four_step_request, i2v.CASES, "i2v"),
     multiview.CASE_ID: multiview.camera_request,
     multiview.LIDAR_CASE_ID: multiview.lidar_request,
 }
@@ -99,44 +112,42 @@ GENERATOR_GROUP_ALIASES: dict[str, str] = {
 }
 
 
-def select_generator_cases(
-    selector: str | None,
-    *,
-    resolution: str = "480",
-) -> list[tuple[str, GeneratorRequest]]:
-    """Resolve a selector and apply one output-resolution tier."""
-
-    if selector is None or selector == "":
-        selector = DEFAULT_CASE_ID
-
+def select_generator_case_ids(selector: str | None) -> tuple[str, ...]:
+    """Select case IDs without opening any of their local inputs."""
+    selector = selector or DEFAULT_CASE_ID
     if selector == "all":
-        selected = GENERATOR_CASES.items()
-    elif selector in SELECTABLE_GENERATOR_CASES:
-        selected = ((selector, SELECTABLE_GENERATOR_CASES[selector]),)
-    elif selector in GENERATOR_GROUP_ALIASES:
-        selected = GENERATOR_CASE_GROUPS[
-            GENERATOR_GROUP_ALIASES[selector]
-        ].items()
-    else:
-        raise ValueError(
-            f"Unknown generator selector {selector!r}; choose a case ID, "
-            "registered example file, or 'all'"
-        )
+        return tuple(GENERATOR_CASES)
+    if selector in SELECTABLE_GENERATOR_CASES:
+        return (selector,)
+    if selector in GENERATOR_GROUP_ALIASES:
+        return tuple(GENERATOR_CASE_GROUPS[GENERATOR_GROUP_ALIASES[selector]])
+    raise ValueError(
+        f"Unknown generator selector {selector!r}; choose a case ID, "
+        "registered example file, or 'all'"
+    )
 
+
+def build_generator_request(case_id: str, resolution: str) -> dict[str, Any]:
     if resolution not in GENERATOR_RESOLUTION_TIERS:
         raise ValueError(
             f"Unknown Generator resolution {resolution!r}; choose "
             f"{' or '.join(GENERATOR_RESOLUTION_TIERS)}"
         )
+    source = SELECTABLE_GENERATOR_CASES[case_id]
+    request = (source() if callable(source) else source).copy()
+    if request.get("resolution") is not None:
+        _, separator, aspect = request["resolution"].partition("_")
+        request["resolution"] = resolution + separator + aspect
+    return request
 
-    cases = []
-    for case_id, request in selected:
-        effective_request = (request() if callable(request) else request).copy()
-        request_resolution = effective_request.get("resolution")
-        if request_resolution is not None:
-            _, separator, aspect = request_resolution.partition("_")
-            effective_request["resolution"] = (
-                resolution + separator + aspect
-            )
-        cases.append((case_id, effective_request))
-    return cases
+
+def select_generator_cases(
+    selector: str | None,
+    *,
+    resolution: str = "480",
+) -> list[tuple[str, dict[str, Any]]]:
+    """Resolve a selector and apply one output-resolution tier."""
+    return [
+        (case_id, build_generator_request(case_id, resolution))
+        for case_id in select_generator_case_ids(selector)
+    ]

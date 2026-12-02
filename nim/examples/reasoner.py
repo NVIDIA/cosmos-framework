@@ -3,7 +3,6 @@
 
 """Run canonical Cosmos3 Reasoner image and video caption requests."""
 
-from copy import deepcopy
 from pathlib import Path
 from uuid import uuid4
 
@@ -12,7 +11,7 @@ from openai import APIStatusError
 from examples.common import (
     ExampleRequestError,
     SERVER_URL,
-    media_to_data_url,
+    LocalMediaRequests,
     write_json,
 )
 from examples.reasoner_client import run_chat_completion_request
@@ -21,7 +20,7 @@ from examples.reasoner_client import run_chat_completion_request
 MODEL = "nvidia/cosmos3-nano-reasoner"
 ASSETS = Path(__file__).resolve().parent / "assets"
 
-REQUESTS = {
+REQUESTS = LocalMediaRequests({
     "image_caption": {
         "model": MODEL,
         "messages": [
@@ -30,9 +29,7 @@ REQUESTS = {
                 "content": [
                     {
                         "type": "image_url",
-                        "image_url": {
-                            "url": media_to_data_url(ASSETS / "robot_153.jpg")
-                        },
+                        "image_url": {"url": ASSETS / "robot_153.jpg"},
                     },
                     {"type": "text", "text": "Caption the image in detail."},
                 ],
@@ -49,9 +46,7 @@ REQUESTS = {
                 "content": [
                     {
                         "type": "video_url",
-                        "video_url": {
-                            "url": media_to_data_url(ASSETS / "video_caption.mp4")
-                        },
+                        "video_url": {"url": ASSETS / "video_caption.mp4"},
                     },
                     {"type": "text", "text": "Describe the video in detail."},
                 ],
@@ -60,7 +55,7 @@ REQUESTS = {
         "max_tokens": 4096,
         "media_io_kwargs": {"video": {"fps": 4.0}},
     },
-}
+})
 
 OUTPUT_NAMES = {case: f"reasoner_{case}" for case in REQUESTS}
 
@@ -87,7 +82,7 @@ def run_video_uuid_cache(
     output_dir.mkdir(parents=True, exist_ok=True)
     summary_path = output_dir / "result.json"
     summary_path.unlink(missing_ok=True)
-    request = deepcopy(REQUESTS["video_caption"])
+    request = REQUESTS["video_caption"]
     request.update(max_tokens=64, temperature=0, seed=0)
     media = request["messages"][0]["content"][0]
     media["uuid"] = uuid4().hex

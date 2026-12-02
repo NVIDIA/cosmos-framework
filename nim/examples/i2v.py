@@ -5,19 +5,19 @@
 
 from pathlib import Path
 
-from examples.common import media_to_data_url
+from examples.common import LocalMediaRequests
 
 
 ASSET = Path(__file__).resolve().parent / "assets" / "car_driving.jpg"
 
-CASES = {
+CASES = LocalMediaRequests({
     "i2v": {
         "model_mode": "image2video",
         "prompt": (
             "Seen through the windshield, the road curves around the mountain "
             "as the car drives steadily forward."
         ),
-        "input_reference": media_to_data_url(ASSET),
+        "input_reference": ASSET,
         "resolution": "720",
         "num_frames": 189,
         "fps": 24.0,
@@ -26,4 +26,4 @@ CASES = {
         "flow_shift": 10.0,
         "seed": 0,
     },
-}
+})

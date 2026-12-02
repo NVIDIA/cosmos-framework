@@ -26,12 +26,13 @@
 
 ## Framework Documentation
 
-- [Quickstart](#setup)
+- [Quickstart — generate your first video](./docs/get_started/quickstart.md)
 - [Setup](./docs/setup.md)
 - [Training (Supervised Fine-Tuning)](./docs/training.md)
   - [JSONL Dataset](./docs/dataset_jsonl.md)
 - [Inference](./docs/inference.md)
   - [Evaluation](./docs/evaluation.md)
+- [Cosmos3 OSS serving container](./nim/README.md) — [run one smoke test on your GPU](./nim/README.md#run-a-smoke-test) or [call an existing endpoint](./nim/examples/README.md).
 - [Policy Server](./docs/action_policy_droid_server.md)
 - [Post-training and RL](./docs/posttrain/index.md)
   - [Step-by-step container run guide](./docs/posttrain/howto/run-posttrain.md)
@@ -44,9 +45,11 @@
 
 ## Setup
 
+For your first Framework video, follow the [Nano text-to-video walkthrough](./docs/get_started/quickstart.md). Before installing or building, check the [GPU, driver and roughly 150 GiB disk requirement](./docs/get_started/quickstart.md#requirements) and [verify your Hugging Face read token and guardrail license](./docs/get_started/quickstart.md#sign-in-to-hugging-face). The native Ubuntu commands require administrator access.
+
 For more details and alternative installation methods, see [Setup](./docs/setup.md#installation). Before installing, make sure your machine meets the [System Requirements](./docs/setup.md#system-requirements). If you want a curated PyTorch + CUDA environment, start from the [recommended NVIDIA NGC base image](./docs/setup.md#recommended-base-image).
 
-Install system dependencies:
+If you lack host `sudo` access, use the [Framework Docker build](./docs/setup.md#docker-container) on a GPU-enabled Docker host or ask the host operator for a prepared environment. For a native Ubuntu install, install the system packages below.
 
 ```shell
 sudo apt-get install -y --no-install-recommends curl ffmpeg git-lfs libgl1 libglib2.0-0 libx11-dev tree wget
@@ -146,11 +149,12 @@ tools) can load task-specific instructions for this repo from the bundled
 AgentSkills. Each skill is a self-contained `SKILL.md` that the agent
 invokes automatically when the user's request matches its description.
 
-Skills live in [`.agents/skills/`](./.agents/skills) (canonical) and are
+Framework skills live in [`.agents/skills/`](./.agents/skills) (canonical) and are
 mirrored under [`.claude/skills/`](./.claude/skills) for Claude Code:
 
 | Skill                                                                            | When it activates                                                                                                                        |
 | -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| [`cosmos3-serving`](./nim/.agents/skills/cosmos3-serving/SKILL.md) | Build and run the standalone OSS container, or send a first caption or video request to an existing endpoint. |
 | [`cosmos3-setup`](./.agents/skills/cosmos3-setup/SKILL.md)                       | Installation, environment setup, checkpoint downloads, Docker.                                                                           |
 | [`cosmos3-codebase-nav`](./.agents/skills/cosmos3-codebase-nav/SKILL.md)         | "Where is X" / "where do I change parameter Y" questions across `cosmos_framework/`.                                                     |
 | [`cosmos3-inference`](./.agents/skills/cosmos3-inference/SKILL.md)               | Running offline or online inference, parallelism, sampling parameters.                                                                   |
@@ -172,4 +176,5 @@ first; the skills above are referenced from there.
 | [Policy Server](./docs/action_policy_droid_server.md)        | Running the server-client pipeline for Cosmos3-Policy-DROID.                                                                              |
 | [Post-training and RL](./docs/posttrain/index.md)            | SFT, preference optimization, online RL, distillation, diffusion RL, embodied policies, and extension guides.                             |
 | [FAQ](./docs/faq.md)                                         | Troubleshooting (OOM, NCCL hangs, slow training), environment variables, and common pitfalls.                                             |
+| [Contributing](./CONTRIBUTING.md) | How to contribute to the Framework repository. |
 | [AGENTS.md](./AGENTS.md) + [Agent Skills](#agent-skills)     | Repo map and task-specific `SKILL.md` files loaded automatically by AGENTS.md-aware coding agents (Claude Code, Codex CLI, Cursor, etc.). |

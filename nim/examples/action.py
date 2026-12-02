@@ -6,7 +6,7 @@
 import json
 from pathlib import Path
 
-from examples.common import ExampleRequestError, media_to_data_url
+from examples.common import ExampleRequestError, LocalMediaRequests
 
 
 ASSETS = Path(__file__).resolve().parent / "assets"
@@ -32,13 +32,13 @@ def _load_trajectory(path: Path) -> list[list[float]]:
         raise ExampleRequestError(f"Trajectory contains a non-numeric value: {path}") from exc
 
 
-ACTION_IMAGE = media_to_data_url(ASSETS / "av_action.jpg")
+ACTION_IMAGE = ASSETS / "av_action.jpg"
 FORWARD_TRAJECTORIES = {
     direction: _load_trajectory(ASSETS / f"av_{direction}_trajectory.json")
     for direction in ("forward", "left", "right")
 }
 
-CASES = {
+CASES = LocalMediaRequests({
     "action_forward_dynamics_left": {
         "model_mode": "forward_dynamics",
         "prompt": "You are an autonomous vehicle planning system.",
@@ -132,4 +132,4 @@ CASES = {
         "flow_shift": 10.0,
         "seed": 0,
     },
-}
+})

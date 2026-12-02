@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import time
 import urllib.error
@@ -20,9 +19,9 @@ from openai.types.responses import Response as OpenAIResponse
 from examples.common import (
     DEFAULT_TIMEOUT_SECONDS,
     SERVER_URL,
+    ExampleRequest,
     ExampleRequestError,
-    json_bytes,
-    summarize_data_urls,
+    prepare_request,
     write_json,
 )
 
@@ -44,15 +43,16 @@ def check_health(server_url: str, *, timeout: float = 10) -> None:
     try:
         with urllib.request.urlopen(url, timeout=timeout) as response:
             response.read()
-    except (OSError, urllib.error.URLError) as exc:
-        raise ExampleRequestError(f"Server is not ready at {url}: {exc}") from exc
+    except OSError as exc:
+        status = exc.code if isinstance(exc, urllib.error.HTTPError) else None
+        raise ExampleRequestError(f"Server is not ready at {url}: {exc}", http_status=status) from exc
 
 
 def _prepare_request_artifacts(
-    request_data: dict[str, Any],
+    request_data: ExampleRequest,
     output_name: str,
     outputs_root: Path | None = None,
-) -> tuple[Path, bytes]:
+) -> tuple[Path, dict[str, Any]]:
     """Validate, serialize, log, and save one example request."""
 
     if Path(output_name).name != output_name or output_name in {"", ".", ".."}:
@@ -62,26 +62,15 @@ def _prepare_request_artifacts(
     if outputs_root is None:
         outputs_root = Path(__file__).resolve().parent / "outputs"
     output_dir = outputs_root / output_name
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    try:
-        payload = json_bytes(request_data)
-    except (TypeError, ValueError) as exc:
-        raise ExampleRequestError(f"Request is not JSON serializable: {exc}") from exc
-    request_path = output_dir / "request.json"
-    request_path.write_bytes(payload)
-
-    print("Request:")
-    print(json.dumps(summarize_data_urls(request_data), indent=2, sort_keys=True))
-    print(f"Saved exact request body to {request_path}")
-    return output_dir, payload
+    request, _ = prepare_request(output_dir, request_data, ("response.json", "response.txt"))
+    return output_dir, request
 
 
 def _error_result(
     output_dir: Path,
     *,
-    status: int | None,
-    elapsed: float | None,
+    status: int | None = None,
+    elapsed: float | None = None,
     error: str,
 ) -> None:
     result: dict[str, Any] = {"error": error}
@@ -108,6 +97,9 @@ def write_chat_completion_artifacts(
         raise ExampleRequestError(
             "Chat response choices[0].message has no string content"
         )
+
+    if not content.strip():
+        raise ExampleRequestError("The Reasoner returned a blank caption")
 
     response_data = response.model_dump(mode="json")
     response_path = output_dir / "response.json"
@@ -144,6 +136,9 @@ def write_responses_artifacts(
     content = response.output_text
     if not isinstance(content, str):
         raise ExampleRequestError("Responses API result has no string output_text")
+
+    if not content.strip():
+        raise ExampleRequestError("The Reasoner returned a blank caption")
 
     response_data = response.model_dump(mode="json")
     response_path = output_dir / "response.json"
@@ -184,7 +179,7 @@ def prepare_chat_completion_request(
 
 
 def run_chat_completion_request(
-    request_data: dict[str, Any],
+    request_data: ExampleRequest,
     output_name: str,
     *,
     server_url: str = SERVER_URL,
@@ -192,31 +187,38 @@ def run_chat_completion_request(
     timeout: float | None = DEFAULT_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     """Run one reasoner request through the OpenAI client and save artifacts."""
-    output_dir, _ = _prepare_request_artifacts(
+    output_dir, request_data = _prepare_request_artifacts(
         request_data,
         output_name,
         outputs_root,
     )
 
-    if request_data.get("stream") is True:
-        raise ExampleRequestError(
-            "Use examples/reasoner_stream.py for streaming requests"
-        )
+    try:
+        if request_data.get("stream") is True:
+            raise ExampleRequestError(
+                "Use examples/reasoner_stream.py for streaming requests"
+            )
 
-    check_health(server_url)
-    openai_request = prepare_chat_completion_request(request_data)
+        check_health(server_url)
+        openai_request = prepare_chat_completion_request(request_data)
+    except ExampleRequestError as exc:
+        _error_result(output_dir, status=exc.http_status, error=str(exc))
+        raise
 
     start = time.perf_counter()
+    status = None
     try:
         with OpenAI(
             base_url=f"{server_url.rstrip('/')}/v1",
             api_key="not-used",
             timeout=timeout,
         ) as client:
-            response = client.chat.completions.create(**openai_request)
-    except (OpenAIError, TypeError) as exc:
+            raw = client.chat.completions.with_raw_response.create(**openai_request)
+            status = raw.status_code
+            response = raw.parse()
+    except (OpenAIError, TypeError, ValueError) as exc:
         elapsed = time.perf_counter() - start
-        status = getattr(exc, "status_code", None)
+        status = getattr(exc, "status_code", status)
         message = f"Reasoner request failed: {exc}"
         _error_result(output_dir, status=status, elapsed=elapsed, error=message)
         raise ExampleRequestError(message) from exc
@@ -226,18 +228,18 @@ def run_chat_completion_request(
         result = write_chat_completion_artifacts(
             output_dir,
             response,
-            status=200,
+            status=status,
             elapsed=elapsed,
         )
     except ExampleRequestError as exc:
-        _error_result(output_dir, status=200, elapsed=elapsed, error=str(exc))
+        _error_result(output_dir, status=status, elapsed=elapsed, error=str(exc))
         raise
     print(f"Saved response artifacts to {output_dir}")
     return result
 
 
 def run_responses_request(
-    request_data: dict[str, Any],
+    request_data: ExampleRequest,
     output_name: str,
     *,
     server_url: str = SERVER_URL,
@@ -245,29 +247,37 @@ def run_responses_request(
     timeout: float | None = DEFAULT_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     """Run one reasoner request through the OpenAI Responses API."""
-    output_dir, _ = _prepare_request_artifacts(
+    output_dir, request_data = _prepare_request_artifacts(
         request_data,
         output_name,
         outputs_root,
     )
 
-    if request_data.get("stream") is True:
-        raise ExampleRequestError(
-            "This example helper supports non-streaming Responses requests only"
-        )
+    try:
+        if request_data.get("stream") is True:
+            raise ExampleRequestError(
+                "This example helper supports non-streaming Responses requests only"
+            )
 
-    check_health(server_url)
+        check_health(server_url)
+    except ExampleRequestError as exc:
+        _error_result(output_dir, status=exc.http_status, error=str(exc))
+        raise
+
     start = time.perf_counter()
+    status = None
     try:
         with OpenAI(
             base_url=f"{server_url.rstrip('/')}/v1",
             api_key="not-used",
             timeout=timeout,
         ) as client:
-            response = client.responses.create(**request_data)
-    except (OpenAIError, TypeError) as exc:
+            raw = client.responses.with_raw_response.create(**request_data)
+            status = raw.status_code
+            response = raw.parse()
+    except (OpenAIError, TypeError, ValueError) as exc:
         elapsed = time.perf_counter() - start
-        status = getattr(exc, "status_code", None)
+        status = getattr(exc, "status_code", status)
         message = f"Reasoner Responses API request failed: {exc}"
         _error_result(output_dir, status=status, elapsed=elapsed, error=message)
         raise ExampleRequestError(message) from exc
@@ -277,11 +287,11 @@ def run_responses_request(
         result = write_responses_artifacts(
             output_dir,
             response,
-            status=200,
+            status=status,
             elapsed=elapsed,
         )
     except ExampleRequestError as exc:
-        _error_result(output_dir, status=200, elapsed=elapsed, error=str(exc))
+        _error_result(output_dir, status=status, elapsed=elapsed, error=str(exc))
         raise
     print(f"Saved response artifacts to {output_dir}")
     return result
@@ -321,6 +331,8 @@ def run_streaming_request(
         raise ExampleRequestError(f"Streaming reasoner request failed: {exc}") from exc
 
     final_output = "".join(parts)
+    if not final_output.strip():
+        raise ExampleRequestError("The Reasoner returned a blank caption")
     print("\n\nFinal output:")
     print(final_output)
     return final_output

@@ -15,9 +15,10 @@ directory. Symlinks are relative, so the tree is valid at any mount path.
 
 import argparse
 import contextlib
+import fcntl
 import os
-import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 # Load the dependency-free contract without importing the serving runtime.
@@ -28,51 +29,81 @@ from profile_contract import MODEL_WORKSPACE, checkpoint_artifacts  # noqa: E402
 NGC_MODEL = "nim/nvidia/cosmos3"
 
 
+@contextlib.contextmanager
+def publication_lock(path: Path):
+    """Serialize writers for one cache entry. Keep the lock inode across runs."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_name(f".{path.name}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def download(version: str, root: Path) -> Path:
-    """Return the downloaded artifact directory, fetching it first if it is missing."""
+    """Return a complete cached version, downloading it once across concurrent runs."""
     downloads = root / "dl"
     final = downloads / f"{NGC_MODEL.rsplit('/', 1)[-1]}_v{version}"
-    if final.exists():
+    if final.is_dir():
         return final
-    partial = downloads / ".partial"
-    shutil.rmtree(partial, ignore_errors=True)
-    partial.mkdir(parents=True)
-    with contextlib.redirect_stdout(sys.stderr):  # stdout carries only the workspace path
-        # Download as a guest: ngcsdk would log in with a key from the environment
-        # and then require that key's own org.
-        for name in ("NGC_API_KEY", "NGC_CLI_API_KEY"):
-            os.environ.pop(name, None)
-        from ngcsdk import Client
+    with publication_lock(final):
+        if final.is_dir():
+            return final
+        with tempfile.TemporaryDirectory(dir=downloads, prefix=".partial-") as staging:
+            with contextlib.redirect_stdout(sys.stderr):  # stdout carries only the workspace path
+                # A key would select its own org instead of the public guest model.
+                for name in ("NGC_API_KEY", "NGC_CLI_API_KEY"):
+                    os.environ.pop(name, None)
+                from ngcsdk import Client
 
-        client = Client()
-        result = client.registry.model.download_version(f"{NGC_MODEL}:{version}", destination=str(partial))
-    if result.status != "Completed":
-        raise SystemExit(f"Download of {NGC_MODEL}:{version} ended as {result.status!r}")
-    Path(result.path).rename(final)
-    shutil.rmtree(partial)
+                result = Client().registry.model.download_version(f"{NGC_MODEL}:{version}", destination=staging)
+            if result.status != "Completed":
+                raise SystemExit(f"Download of {NGC_MODEL}:{version} ended as {result.status!r}")
+            Path(result.path).rename(final)
     return final
 
 
-def link(source: Path, destination: Path) -> None:
-    os.symlink(os.path.relpath(source, destination.parent), destination)
-
-
 def build_workspace(root: Path, name: str, artifacts: list[dict]) -> Path:
+    root = root.resolve()
     workspace = root / "workspace" / name
-    shutil.rmtree(workspace, ignore_errors=True)
-    # Parents first: the model checkpoint root contains the nested guardrail paths.
-    for artifact in sorted(artifacts, key=lambda a: len(Path(a["workspace_path"]).parts)):
+    # Finish all downloads before changing an existing workspace. The main model
+    # exposes its entries individually so the draft and guardrails can nest beside them.
+    links = {}
+    for artifact in artifacts:
         source = download(artifact["ngc_version"], root)
-        target = workspace / artifact["workspace_path"]
-        if target.parent.is_symlink():
-            raise SystemExit(f"{artifact['workspace_path']} would be written through a symlink")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if artifact["workspace_path"] == MODEL_WORKSPACE:
-            target.mkdir()
-            for entry in source.iterdir():
-                link(entry, target / entry.name)
+        target = Path(artifact["workspace_path"])
+        if target == Path(MODEL_WORKSPACE):
+            links.update((target / entry.name, entry) for entry in source.iterdir())
         else:
-            link(source, target)
+            links[target] = source
+    for target in links:
+        if any(parent in links for parent in target.parents):
+            raise SystemExit(f"{target} would be written through a symlink")
+
+    with publication_lock(workspace), tempfile.TemporaryDirectory(dir=workspace.parent) as temp:
+        staging = Path(temp)
+        fresh = not workspace.exists()
+        tree = staging / "workspace" if fresh else workspace
+        tree.mkdir(exist_ok=True)
+        # Older workspaces are ordinary directories already mounted by servers.
+        # Keep matching links in place and replace changed ones with a single rename.
+        for relative, source in links.items():
+            dest = tree / relative
+            if dest.parent.resolve() != dest.parent.absolute():
+                raise SystemExit(f"{relative} would be written through a symlink")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            value = os.path.relpath(source, (workspace / relative).parent)
+            if dest.is_symlink() and os.readlink(dest) == value:
+                continue
+            pending = staging / ".pending-link"
+            pending.symlink_to(value)
+            pending.replace(dest)
+        if fresh:
+            tree.rename(workspace)
+        else:
+            # Drop obsolete checkpoint links when the selected artifact versions change.
+            for old in workspace.rglob("*"):
+                if old.is_symlink() and old.relative_to(workspace) not in links:
+                    if old.resolve(strict=False).is_relative_to(root / "dl"):
+                        old.unlink()
     return workspace
 
 

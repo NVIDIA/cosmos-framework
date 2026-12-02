@@ -7,23 +7,27 @@ from __future__ import annotations
 
 import base64
 import binascii
-import json
 from pathlib import Path
 import re
 from typing import Any
 
-from examples.common import json_bytes, summarize_data_urls, write_json
+from examples.common import ExampleRequest, prepare_request, write_json
 
 
-_ARTIFACT_NAMES = (
-    "request.json",
+_RESPONSE_FILES = (
     "vision.jpg",
     "vision.mp4",
     "action.json",
     "multiview.json",
     "lidar.safetensors",
-    "result.json",
+    "vision_view*.mp4",
 )
+
+
+def prepare_generator_request(
+    output_dir: Path, request: ExampleRequest,
+) -> tuple[dict[str, Any], bytes]:
+    return prepare_request(output_dir, request, _RESPONSE_FILES)
 
 
 def begin_case(
@@ -35,17 +39,7 @@ def begin_case(
     """Clear stale files and save the exact request for one case."""
 
     output_dir = output_root / case_id
-    output_dir.mkdir(parents=True, exist_ok=True)
-    for name in _ARTIFACT_NAMES:
-        (output_dir / name).unlink(missing_ok=True)
-    for path in output_dir.glob("vision_view*.mp4"):
-        path.unlink()
-
-    payload = json_bytes(request)
-    (output_dir / "request.json").write_bytes(payload)
-    print("Request:")
-    print(json.dumps(summarize_data_urls(request), indent=2, sort_keys=True))
-    print(f"Saved exact request body to {output_dir / 'request.json'}")
+    _, payload = prepare_generator_request(output_dir, request)
     return output_dir, payload
 
 
