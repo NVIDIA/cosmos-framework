@@ -28,16 +28,16 @@ Prepare aligned spatial controls, RGB targets and captions for Cosmos3-Nano-Sim-
   convert the pinned Cosmos3-Nano weights, run Stages 0 to 3 on eight GPUs, resume a stage from its full-state
   checkpoint, and run inference from your Stage 3 checkpoint.
 - Not for inference with the released checkpoint, see
-  [the Sim-Transfer inference skill](../cosmos3-inference-simulation-transfer/SKILL.md); not for Generator or Reasoner
+  [the Sim-Transfer inference skill](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/SKILL.md); not for Generator or Reasoner
   supervised fine-tuning, see `../cosmos3-post-training/SKILL.md`.
 
 ## Choose your starting point
 
-| Goal                         | Start with                                                      | Follow                                                         |
-| ---------------------------- | --------------------------------------------------------------- | -------------------------------------------------------------- |
-| Start a new training chain   | Compatible base regular weights and a prepared local bundle     | [Stage 0 Quickstart](#quickstart-train-stage-0)                |
-| Continue your training chain | Your completed stage checkpoints and saved configuration        | [Continue training](#continue-training)                        |
-| Generate RGB video           | Matched release checkpoint or your selected Stage 3 student EMA | [Inference](../cosmos3-inference-simulation-transfer/SKILL.md) |
+| Goal                         | Start with                                                      | Follow                                                                                                        |
+| ---------------------------- | --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| Start a new training chain   | Compatible base regular weights and a prepared local bundle     | [Stage 0 Quickstart](#quickstart-train-stage-0)                                                               |
+| Continue your training chain | Your completed stage checkpoints and saved configuration        | [Continue training](#continue-training)                                                                       |
+| Generate RGB video           | Matched release checkpoint or your selected Stage 3 student EMA | [Inference](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/SKILL.md) |
 
 ## Prerequisites
 
@@ -55,18 +55,19 @@ below and the requirements that these references state:
 
 ### Set up the environment
 
-Export `FRAMEWORK_DIR` as the absolute Framework checkout root and
-`SIM_TRANSFER_SKILL` as the absolute location of this skill bundle. Follow
-the [Sim-Transfer setup guide](../cosmos3-inference-simulation-transfer/references/setup.md) to prepare
-Python 3.13 and CUDA in the Framework checkout containing this skill. Run
-training commands from `FRAMEWORK_DIR`.
-
-> **Skill note (not in the source):** "this skill bundle" in the sentence above was the folder of the Sim-Transfer skill family in the source. The setup guide sets `SIM_TRANSFER_SKILL` to the Sim-Transfer inference skill folder (`.agents/skills/cosmos3-inference-simulation-transfer` under `FRAMEWORK_DIR`), which holds the sample-preparation script; keep that value, not the folder of this skill. The commands of this skill address its own scripts (`scripts/qa_transfer_stage.py`, `scripts/prepare_nano_dcp.py` and `scripts/paibench_local_bundle.py`) from `FRAMEWORK_DIR`, under `.agents/skills/cosmos3-post-train-simulation-transfer`.
+Run training in the Framework checkout. Sample preparation uses the inference helper and its
+request defaults in [the Cosmos Sim-Transfer skill](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/SKILL.md).
+Use an existing Cosmos checkout, or fetch just the skill in a sibling directory:
 
 ```bash
-# Skill note (not in the source): the setup guide's block for an existing checkout, from its first line to its install line, without the clone. "Activate the Framework environment" below holds the activation and the other exports of that guide.
-export FRAMEWORK_DIR="${FRAMEWORK_DIR:?set it to the absolute root of the existing Framework checkout}"
-export SIM_TRANSFER_SKILL="$FRAMEWORK_DIR/.agents/skills/cosmos3-inference-simulation-transfer"
+export FRAMEWORK_DIR="${FRAMEWORK_DIR:?Set the absolute path to the Framework checkout}"
+export COSMOS_DIR="${COSMOS_DIR:-$(dirname "$FRAMEWORK_DIR")/cosmos}"
+if [ ! -d "$COSMOS_DIR" ]; then
+  GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --filter=blob:none --sparse https://github.com/NVIDIA/cosmos.git "$COSMOS_DIR"
+  GIT_LFS_SKIP_SMUDGE=1 git -C "$COSMOS_DIR" sparse-checkout set skills/cosmos3-inference-simulation-transfer
+fi
+export SIM_TRANSFER_SKILL="$COSMOS_DIR/skills/cosmos3-inference-simulation-transfer"
+test -f "$SIM_TRANSFER_SKILL/scripts/prepare_hf_sample.py" && test -f "$SIM_TRANSFER_SKILL/assets/sample_args.json" || exit 1
 cd "$FRAMEWORK_DIR"
 uvx --from uv==0.11.29 uv sync --locked --python 3.13 --all-extras --group cu130-train
 ```
@@ -100,7 +101,7 @@ export OMP_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false
    resized RGB. Use equal weights for the four controls.
 3. Review each structured caption and its nonempty `temporal_caption` against
    first, middle and last RGB frames. Retained captions use the same-window
-   93% structured / 7% dense mixture. See [caption preparation](../cosmos3-inference-simulation-transfer/references/caption-guide.md).
+   93% structured / 7% dense mixture. See [caption preparation](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/references/caption-guide.md).
 4. Follow the [data contract](references/data-contract.md) and
    [local bundle layout](references/local-dataset.md). Inspect aligned decoded
    controls, RGB and packed tensors. Normalize pixels to `pixels / 127.5 - 1`;
@@ -109,7 +110,7 @@ export OMP_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false
    [local training walkthrough](references/local-training.md). Stage 0 also
    initializes its inherited audio tokenizer and needs both audio assets.
 
-Use **[Hugging Face example2](../cosmos3-inference-simulation-transfer/references/hf-sample.md)** for this workflow.
+Use **[Hugging Face example2](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/references/hf-sample.md)** for this workflow.
 Download its RGB, depth, segmentation, short prompt and structured caption, then
 follow [bundle preparation](references/local-dataset.md) to create the training
 manifest and add the tokenizer.
@@ -266,7 +267,7 @@ the full checkpoint for further training.
 
 ## Run inference from your trained checkpoint
 
-> **Skill note (not in the source):** this section is the Stage 3 DCP route of the Sim-Transfer inference skill, moved here because its block reads variables of the training shell. In the source it follows the Hugging Face download block of [1. Select the matched inference checkpoint](../cosmos3-inference-simulation-transfer/SKILL.md#1-select-the-matched-inference-checkpoint), which defines `SIM_TRANSFER_RESOURCE_OVERRIDES` ("the HF resource overrides") and the checkpoint argument array that the block below replaces, and it precedes [2. Prepare the example2 controls and prompt](../cosmos3-inference-simulation-transfer/SKILL.md#2-prepare-the-example2-controls-and-prompt) and the generation commands of that skill.
+> **Skill note (not in the source):** this section is the Stage 3 DCP route of the Sim-Transfer inference skill, moved here because its block reads variables of the training shell. In the source it follows the Hugging Face download block of [1. Select the matched inference checkpoint](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/SKILL.md#1-select-the-matched-inference-checkpoint), which defines `SIM_TRANSFER_RESOURCE_OVERRIDES` ("the HF resource overrides") and the checkpoint argument array that the block below replaces, and it precedes [2. Prepare the example2 controls and prompt](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/SKILL.md#2-prepare-the-example2-controls-and-prompt) and the generation commands of that skill.
 
 For a **Stage 3 DCP produced by the training walkthrough**, replace only the
 checkpoint argument array below. Keep the HF resource overrides:
@@ -291,7 +292,7 @@ loaders, parent initialization and teacher/score-model construction. The native
 route selects EMA from the checkpoint's `model/` child. Earlier stages use
 their own [inference profiles](references/canonical-recipe.md#check-intermediate-training-models).
 
-> **Skill note (not in the source):** the block below adds one override for this route. Framework inference sets the key `_auto_camera_fps` on the model configuration of every checkpoint it loads; here that configuration comes from the recipe (`--config-file` with `--experiment`), which does not declare the key. In a Framework checkout without `attach_auto_camera_fps` in `cosmos_framework/inference/common/auto_fps.py`, the run stops before generation with `Key '_auto_camera_fps' not in 'SelfForcingDMDConfig'` unless the override adds the key (measured on H200 GPUs with a Stage 3 checkpoint of the training walkthrough: the run stops without the override and completes with `+model.config._auto_camera_fps=null`). In a checkout with that function, Framework adds the key itself and the run completes without the override (measured with a second Stage 3 checkpoint and the depth request). There the override is redundant: `++` adds the key the same way as `+` and replaces it where it already exists, and Framework then sets the value. Not measured on GPUs: the `++` form together with that function. Run the block after the Hugging Face block of [1. Select the matched inference checkpoint](../cosmos3-inference-simulation-transfer/SKILL.md#1-select-the-matched-inference-checkpoint), in the same shell, and for this route only: the release directory is loaded with its own `config.json` and needs no such override.
+> **Skill note (not in the source):** the block below adds one override for this route. Framework inference sets the key `_auto_camera_fps` on the model configuration of every checkpoint it loads; here that configuration comes from the recipe (`--config-file` with `--experiment`), which does not declare the key. In a Framework checkout without `attach_auto_camera_fps` in `cosmos_framework/inference/common/auto_fps.py`, the run stops before generation with `Key '_auto_camera_fps' not in 'SelfForcingDMDConfig'` unless the override adds the key (measured on H200 GPUs with a Stage 3 checkpoint of the training walkthrough: the run stops without the override and completes with `+model.config._auto_camera_fps=null`). In a checkout with that function, Framework adds the key itself and the run completes without the override (measured with a second Stage 3 checkpoint and the depth request). There the override is redundant: `++` adds the key the same way as `+` and replaces it where it already exists, and Framework then sets the value. Not measured on GPUs: the `++` form together with that function. Run the block after the Hugging Face block of [1. Select the matched inference checkpoint](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/SKILL.md#1-select-the-matched-inference-checkpoint), in the same shell, and for this route only: the release directory is loaded with its own `config.json` and needs no such override.
 
 ```bash
 : "${SIM_TRANSFER_RESOURCE_OVERRIDES:?Run the Hugging Face block of step 1 of the Sim-Transfer inference skill in this shell first}" &&
@@ -303,8 +304,8 @@ their own [inference profiles](references/canonical-recipe.md#check-intermediate
 Start with [`references/troubleshooting.md`](references/troubleshooting.md): the training-state symptoms (full-state
 resume against a new warm start, a run that restarts at an old iteration, parent bindings, nonfinite loss) and their
 failure table. Setup, model-loading, media and inference symptoms are in the Sim-Transfer inference skill's
-[troubleshooting reference](../cosmos3-inference-simulation-transfer/references/troubleshooting.md), and the
-environment diagnostics in its [environment reference](../cosmos3-inference-simulation-transfer/references/environment.md).
+[troubleshooting reference](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/references/troubleshooting.md), and the
+environment diagnostics in its [environment reference](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/references/environment.md).
 For CUDA, import and container failures that are not specific to this model, use
 `../cosmos3-env-troubleshoot/SKILL.md`.
 
@@ -329,12 +330,12 @@ For CUDA, import and container failures that are not specific to this model, use
 
 The reference list of the source skill, carried over:
 
-- [Framework environment setup](../cosmos3-inference-simulation-transfer/references/setup.md)
+- [Framework environment setup](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/references/setup.md)
 - [Control video and caption contract](references/data-contract.md)
-- [Caption preparation and review](../cosmos3-inference-simulation-transfer/references/caption-guide.md)
+- [Caption preparation and review](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/references/caption-guide.md)
 - [Local training bundle preparation](references/local-dataset.md)
 - [Complete Stage 0–3 training walkthrough](references/local-training.md)
-- [Hugging Face examples](../cosmos3-inference-simulation-transfer/references/hf-sample.md)
+- [Hugging Face examples](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/references/hf-sample.md)
 - [Nano checkpoint conversion](references/nano-conversion.md)
 - [Two-node training launcher](references/multinode-training.md)
 - [Training method and stage settings](references/canonical-recipe.md)
@@ -343,10 +344,10 @@ The reference list of the source skill, carried over:
 
 ## Related skills
 
-| Skill                                               | When to use                                                                                                     |
-| --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `../cosmos3-post-train-simulation/SKILL.md`         | Entry skill of the Simulation post-training row: routes to the Auto, Sim-Bimanual and Sim-Transfer block skills |
-| `../cosmos3-inference-simulation-transfer/SKILL.md` | Inference with the released Sim-Transfer checkpoint; setup, example data and captioning                         |
-| `../cosmos3-setup/SKILL.md`                         | Framework checkout and environment                                                                              |
-| `../cosmos3-env-troubleshoot/SKILL.md`              | CUDA, import and container failures                                                                             |
-| `../cosmos3-post-training/SKILL.md`                 | Generator and Reasoner supervised fine-tuning                                                                   |
+| Skill                                                                                                                                           | When to use                                                                                                     |
+| ----------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `../cosmos3-post-train-simulation/SKILL.md`                                                                                                     | Entry skill of the Simulation post-training row: routes to the Auto, Sim-Bimanual and Sim-Transfer block skills |
+| [cosmos3-inference-simulation-transfer skill](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/SKILL.md) | Inference with the released Sim-Transfer checkpoint; setup, example data and captioning                         |
+| `../cosmos3-setup/SKILL.md`                                                                                                                     | Framework checkout and environment                                                                              |
+| `../cosmos3-env-troubleshoot/SKILL.md`                                                                                                          | CUDA, import and container failures                                                                             |
+| `../cosmos3-post-training/SKILL.md`                                                                                                             | Generator and Reasoner supervised fine-tuning                                                                   |

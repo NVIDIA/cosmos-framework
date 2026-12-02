@@ -10,7 +10,7 @@
 | First batch stalls or iteration 3 cannot load compiled packages | Decode/materialization or shared output root | [Inspect training progress](#4-inspect-training-progress)                     |
 | Missing EMA keys, inherited iteration, or wrong teacher         | Checkpoint operation and stage roles         | [Check checkpoint identity and state](#5-check-checkpoint-identity-and-state) |
 
-> **Skill note (not in the source):** the opening guidance, the symptom rows and procedures for runtime and access (1), input validation (2), generation (6) and evaluation (7), with the matching failure-playbook sections, and "Return to the workflow" are now the Sim-Bimanual inference skill's [troubleshooting reference](../../cosmos3-inference-simulation-bimanual/references/troubleshooting.md).
+> **Skill note (not in the source):** the opening guidance, the symptom rows and procedures for runtime and access (1), input validation (2), generation (6) and evaluation (7), with the matching failure-playbook sections, and "Return to the workflow" are now the Sim-Bimanual inference skill's [troubleshooting reference](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-bimanual/references/troubleshooting.md).
 
 ## 3. Inspect staged launch
 
@@ -75,21 +75,21 @@
 
 ## References
 
-- [Model contract](../../cosmos3-inference-simulation-bimanual/references/model-contract.md)
+- [Model contract](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-bimanual/references/model-contract.md)
 - [Environment and workflow](environment.md)
-- [Unified action schema](../../cosmos3-inference-simulation-bimanual/references/unified-v1-action-schema.md)
+- [Unified action schema](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-bimanual/references/unified-v1-action-schema.md)
 - [Multi-node Framework launcher](multinode-launcher.md)
 - [Failure playbook](#failure-playbook)
 - [Four-stage reference recipe](canonical-recipe.md)
 - [Checkpoint handoffs and resume](checkpoint-and-resume.md)
-- [Evaluation guide](../../cosmos3-inference-simulation-bimanual/references/evaluation.md)
+- [Evaluation guide](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-bimanual/references/evaluation.md)
 
 ## Failure playbook
 
 Use the [main troubleshooting steps](#find-the-symptom) to find the first failing
 operation. Preserve the selected checkpoint, inputs and first traceback.
 
-> **Skill note (not in the source):** the sections "Environment or model access", "Inference failures" and "Evaluation failures" and the first two paragraphs of "Data failures" are now the Sim-Bimanual inference skill's [troubleshooting reference](../../cosmos3-inference-simulation-bimanual/references/troubleshooting.md).
+> **Skill note (not in the source):** the sections "Environment or model access", "Inference failures" and "Evaluation failures" and the first two paragraphs of "Data failures" are now the Sim-Bimanual inference skill's [troubleshooting reference](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-bimanual/references/troubleshooting.md).
 
 ### Launcher or allocation failure
 
