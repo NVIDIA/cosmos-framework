@@ -334,6 +334,8 @@ Checkpoints are downloaded on demand during training and evaluation. To change t
 
 ## Troubleshooting
 
+For a reproducible checkout or install failure, include the failing command, its error and the revision from `git rev-parse HEAD` in a [Framework issue](https://github.com/NVIDIA/cosmos-framework/issues).
+
 ### PyTorch Import Issue
 
 Errors:

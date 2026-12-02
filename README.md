@@ -47,7 +47,7 @@
 
 For your first Framework video, follow the [Nano text-to-video walkthrough](./docs/get_started/quickstart.md). Before installing or building, check the [GPU, driver and roughly 150 GiB disk requirement](./docs/get_started/quickstart.md#requirements) and [verify your Hugging Face read token and guardrail license](./docs/get_started/quickstart.md#sign-in-to-hugging-face). The native Ubuntu commands require administrator access.
 
-For more details and alternative installation methods, see [Setup](./docs/setup.md#installation). Before installing, make sure your machine meets the [System Requirements](./docs/setup.md#system-requirements). If you want a curated PyTorch + CUDA environment, start from the [recommended NVIDIA NGC base image](./docs/setup.md#recommended-base-image).
+For an installation failure, see [setup troubleshooting](./docs/setup.md#troubleshooting) or [report a Framework issue](https://github.com/NVIDIA/cosmos-framework/issues). For alternative installation methods, see [Setup](./docs/setup.md#installation). Before installing, make sure your machine meets the [System Requirements](./docs/setup.md#system-requirements). If you want a curated PyTorch + CUDA environment, start from the [recommended NVIDIA NGC base image](./docs/setup.md#recommended-base-image).
 
 If you lack host `sudo` access, use the [Framework Docker build](./docs/setup.md#docker-container) on a GPU-enabled Docker host or ask the host operator for a prepared environment. For a native Ubuntu install, install the system packages below.
 

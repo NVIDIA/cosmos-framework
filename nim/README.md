@@ -21,11 +21,14 @@ This directory contains the open-source serving code used by the Cosmos3 NIM. Bu
 
 Start at the root of the checkout that supplied this guide. If you already have it, skip cloning. On GitHub, the [repository root for this guide](../) opens the matching revision. From an existing Framework clone, you can also run `gh pr checkout` with the pull request’s URL.
 
-For a fresh clone of the **combined review branch** after it is pushed, run:
+For a fresh GitHub clone, use the default branch when it includes the reviewed helper. Until the PR is merged, switch to its combined branch after it is pushed:
 
 ```bash
-git clone --branch bfalk/oss-container-docs --single-branch https://github.com/NVIDIA/cosmos-framework.git
+git clone https://github.com/NVIDIA/cosmos-framework.git
 cd cosmos-framework
+if [ ! -f nim/examples/first_request.sh ]; then
+    git switch bfalk/oss-container-docs
+fi
 ```
 
 The [published serving source at 3a55d7b](https://github.com/NVIDIA/cosmos-framework/tree/3a55d7b60fd6746bc8061e852c07ce2dbbd17620/nim) is also available on branch `bfalk/cosmos3-oss-serving`. It includes the serving Makefile and its own build instructions. Use the combined checkout for the reviewed smoke tests, `examples/first_request.sh` and the serving skill.
@@ -36,13 +39,14 @@ Before building, run these checks from the Framework checkout root. For a first 
 (
     set -eu
     test -f nim/Makefile || { echo "Open the serving checkout linked above and retry from its root." >&2; exit 1; }
+    test -f nim/examples/first_request.sh || { echo "Use the combined review checkout for this guide." >&2; exit 1; }
     photo=nim/examples/assets/robot_153.jpg
     if [ "$(file -b --mime-type "$photo")" != image/jpeg ]; then
         git lfs install --local
         git lfs pull --include="nim/examples/assets/*"
     fi
     test "$(file -b --mime-type "$photo")" = image/jpeg || { echo "Robot JPEG is missing. Check sparse-checkout and LFS access." >&2; exit 1; }
-    echo "Serving Makefile and robot JPEG are present."
+    echo "Serving Makefile, endpoint helper and robot JPEG are present."
 )
 ```
 
@@ -170,4 +174,4 @@ Under the printed smoke output directory, open `t2v/vision.mp4`. Its sibling `re
 UV_NO_CONFIG=1 make reasoner-smoke-e2e RC=cosmos3-oss:local MODEL_ROOT="$HOME/cosmos3-models" REASONER_CASE=image_caption
 ```
 
-After a successful run, open `reasoner_image_caption/response.txt` under the printed smoke output directory. If the robot photo is a Git LFS pointer, run `git lfs pull --include="nim/examples/assets/*"` from the Framework checkout root and retry. Each smoke gets a fresh output directory by default. To choose the location, pass an empty `TEST_OUTPUT_ROOT`. Reusing an occupied root creates a fresh subdirectory. A failed readiness check leaves its last HTTP status in `readiness.http` in the printed directory. For broader coverage, `UV_NO_CONFIG=1 make smoke-e2e RC=cosmos3-oss:local MODEL_ROOT="$HOME/cosmos3-models"` exercises the Reasoner, Generator, and Multiview on real checkpoints. For development, `make unit` runs the host tests without a GPU. [Make targets](Makefile)
+After a successful run, open `reasoner_image_caption/response.txt` under the printed smoke output directory. If the robot photo is a Git LFS pointer, run `git lfs pull --include="nim/examples/assets/*"` from the Framework checkout root and retry. Each smoke gets a fresh output directory by default. To choose the location, pass a path such as `TEST_OUTPUT_ROOT=examples/outputs/first-caption`. A new or empty directory is used directly. Reusing an occupied root creates a fresh subdirectory. A failed readiness check leaves its last HTTP status in `readiness.http` in the printed directory. For broader coverage, `UV_NO_CONFIG=1 make smoke-e2e RC=cosmos3-oss:local MODEL_ROOT="$HOME/cosmos3-models"` exercises the Reasoner, Generator, and Multiview on real checkpoints. For development, `make unit` runs the host tests without a GPU. [Make targets](Makefile)
