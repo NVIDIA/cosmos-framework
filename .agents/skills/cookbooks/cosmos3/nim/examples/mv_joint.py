@@ -23,7 +23,7 @@ from mv_rgb import (
     save_cameras,
 )
 
-# mv_rgb puts the Auto cookbook helpers on sys.path.
+# mv_rgb puts the Auto skill helpers on sys.path.
 from helpers.lidar_rangemap import convert_control  # noqa: E402
 
 NIM_URL = os.environ.get("NIM_URL", "http://localhost:8000").rstrip("/")

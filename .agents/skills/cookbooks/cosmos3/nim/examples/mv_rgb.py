@@ -13,16 +13,15 @@ from common import decode_video, media_to_data_url, raise_for_http_error, requir
 
 NIM_URL = os.environ.get("NIM_URL", "http://localhost:8000").rstrip("/")
 SKILLS_ROOT = Path(__file__).resolve().parents[4]
-AUTO_ROOT = SKILLS_ROOT / "cookbooks" / "cosmos3" / "simulation" / "auto"
-NEGATIVE_PROMPT_PATH = (
-    SKILLS_ROOT / "cosmos3-nano-transfer-auto" / "inference" / "assets" / "negative-prompt.txt"
-)
+AUTO_SKILL = SKILLS_ROOT / "cosmos3-inference-simulation-auto"
+AUTO_ROOT = AUTO_SKILL / "scripts"
+NEGATIVE_PROMPT_PATH = AUTO_SKILL / "assets" / "negative-prompt.txt"
 OUTPUTS = Path(__file__).parent / "outputs"
 NUM_FRAMES = 201
 # One seven-camera joint request can run longer than an hour on a single GPU.
 DEFAULT_TIMEOUT_SECONDS = 7200
 
-# Reuse the Auto cookbook's sample download, checksum check, and caption windows.
+# Reuse the Auto skill's sample download, checksum check, and caption windows.
 sys.path.insert(0, str(AUTO_ROOT))
 from helpers.daytime_sample import (  # noqa: E402
     CAPTION_FOLDERS,
