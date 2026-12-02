@@ -86,21 +86,14 @@ profiles therefore default `NIM_TRITON_REQUEST_TIMEOUT` to four hours instead
 of the 30 minutes used by other variants; set it at launch, in microseconds,
 only to change that. The examples use a two-hour client timeout (`--timeout`).
 See [Generator configuration](configuration.md#generator-configuration).
-- **One request at a time.** A multiview container runs one `/v1/infer`
+- **One request at a time.** A multiview container with latency profile runs one `/v1/infer`
 request at a time; concurrent requests queue, and the wait counts toward each
-request's timeout. Health checks, `/v1/metadata`, and invalid requests,
-which are rejected with HTTP 422 before they reach the queue, still get an
-immediate response meanwhile. Run more containers for parallel generation. See
-[Long-Running Requests](operations.md#long-running-requests).
-- **Attention backend.** `VLLM_OMNI_COSMOS3_MULTIVIEW_BACKEND` accepts
-`maskless` or `triton`. Leave it unset normally: the runtime then selects
-`maskless` when its bundled FlashAttention is available and `triton`
-otherwise.
+request's timeout. Health checks and `/v1/metadata` still get an
+immediate response meanwhile.
 - **Text guardrail.** The command disables the text guardrail
 (`NIM_ENABLE_TEXT_GUARDRAILS=0`) because the sample captions used by the
 examples have not been qualified against the text blocklist. The output video
-guardrails stay enabled. Disabling a guardrail reduces safety protections: do it only for
-an approved, isolated evaluation. See [Guardrails](#guardrails).
+guardrails stay enabled. Disabling a guardrail reduces safety protections. See [Guardrails](#guardrails).
 - **Warmup.** `NIM_ENABLE_WARMUP=1` runs a synthetic multiview request before
 readiness. Warmup is off by default.
 - **Unsupported for multiview.** Prompt upsampling is not used by this variant.
@@ -163,7 +156,7 @@ Input rules for your own data:
 - **Synchronized.** Every control must cover the same scene and time interval,
 starting at the same instant. WSM clips are consumed from their first frame.
 - **Long enough.** Each WSM control needs at least as many frames as the
-requested output; shorter controls return HTTP 422 naming the camera.
+requested output rounded up to `4k + 1`; shorter controls return HTTP 422 naming the camera.
 - **Encoded.** Controls use the same raw base64, MIME-aware data URL, or
 allowed HTTP(S) URL contract as other Generator media, up to 100,000,000
 encoded characters per video. A server-local path is not accepted.
@@ -515,15 +508,12 @@ output, you can turn these reductions off with override environment variables
 to recover speed. The overrides keep the selected `layer` profile and change
 only what runs on it; each reduction has its own variable. See
 [Multiview configuration](configuration.md#multiview). For example, to keep the
-transformer on the GPU and process whole frames, add these to the launch
+transformer on the GPU, add these to the launch
 command:
 
 ```bash
   -e NIM_MULTIVIEW_LAYER_OFFLOAD=false \
 ```
-
-`NIM_MULTIVIEW_LAYER_OFFLOAD=false` turns off transformer layer offload and VAE
-tiling together.
 
 Turning a reduction off raises peak GPU memory, and a request that no longer
 fits fails with an out-of-memory error. Validate each change with your largest
@@ -549,8 +539,7 @@ frames before the response is split per camera, so face blurring and content
 checks apply to every camera.
 
 When the text guardrail is enabled, it checks every camera caption in
-`views[].prompt`. `per_view_negative_prompt` only steers generation and is not
-checked. A request that a text check blocks is stopped before
+`views[].prompt`. A request that a text check blocks is stopped before
 generation starts and returns HTTP 422. The sample captions have not been
 qualified against the blocklist, so with the check enabled, review a blocked
 caption and reword it. See [Guardrails](operations.md#guardrails).
