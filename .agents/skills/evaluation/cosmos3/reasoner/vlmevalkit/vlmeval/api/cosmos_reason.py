@@ -298,14 +298,16 @@ class CosmosReason(BaseAPI):
         # Generic payload passthrough for vLLM-specific fields (e.g. structured_outputs).
         self.extra_body = kwargs.pop('extra_body', None)
         # Opt-in; never forward evidence configuration to BaseAPI or the endpoint.
-        self.execution_evidence_dir = kwargs.pop('execution_evidence_dir', None)
+        # Both directories are resolved once (~ expanded, absolute) and those exact paths are
+        # used for the overlap check and every write, so the check matches where files land.
+        from pathlib import Path
+        resolve = lambda path: None if path is None else Path(path).expanduser().resolve()
+        self.execution_evidence_dir = resolve(kwargs.pop('execution_evidence_dir', None))
         self.execution_processor_profile = kwargs.pop('execution_processor_profile', None)
         # Separate opt-in directory for unredacted model identities; never share it.
-        self.execution_identity_dir = kwargs.pop('execution_identity_dir', None)
+        self.execution_identity_dir = resolve(kwargs.pop('execution_identity_dir', None))
         if self.execution_evidence_dir is not None and self.execution_identity_dir is not None:
-            from pathlib import Path
-            evidence, identity = (Path(path).expanduser().resolve()
-                                  for path in (self.execution_evidence_dir, self.execution_identity_dir))
+            evidence, identity = self.execution_evidence_dir, self.execution_identity_dir
             # Sharing either tree must never include the other's files.
             if evidence == identity or evidence in identity.parents or identity in evidence.parents:
                 raise ValueError('execution_identity_dir must not be, contain, or be inside execution_evidence_dir')
@@ -549,7 +551,6 @@ class CosmosReason(BaseAPI):
     def _record_execution(self, payload, raw, media=None):
         if self.execution_evidence_dir is None:
             return
-        from pathlib import Path
         import tempfile
         from vlmeval.execution_evidence import build_execution_record, private_identity_record
 
@@ -560,8 +561,7 @@ class CosmosReason(BaseAPI):
         writes = [(self.execution_evidence_dir, record)]
         if self.execution_identity_dir is not None:
             writes.append((self.execution_identity_dir, private_identity_record(payload, raw, revision)))
-        for target, content in writes:
-            directory = Path(target)
+        for directory, content in writes:
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
             # O_EXCL + mode 0600 from mkstemp, unique across processes/threads/retries.
             fd, path = tempfile.mkstemp(prefix='response-', suffix='.json', dir=directory)
