@@ -86,7 +86,7 @@ profiles therefore default `NIM_TRITON_REQUEST_TIMEOUT` to four hours instead
 of the 30 minutes used by other variants; set it at launch, in microseconds,
 only to change that. The examples use a two-hour client timeout (`--timeout`).
 See [Generator configuration](configuration.md#generator-configuration).
-- **One request at a time.** A multiview container with latency profile runs one `/v1/infer`
+- **One request at a time.** A multiview container with a latency profile runs one `/v1/infer`
 request at a time; concurrent requests queue, and the wait counts toward each
 request's timeout. Health checks and `/v1/metadata` still get an
 immediate response meanwhile.
@@ -156,7 +156,7 @@ Input rules for your own data:
 - **Synchronized.** Every control must cover the same scene and time interval,
 starting at the same instant. WSM clips are consumed from their first frame.
 - **Long enough.** Each WSM control needs at least as many frames as the
-requested output rounded up to `4k + 1`; shorter controls return HTTP 422 naming the camera.
+requested output rounded up to `4k`; shorter controls return HTTP 422 naming the camera.
 - **Encoded.** Controls use the same raw base64, MIME-aware data URL, or
 allowed HTTP(S) URL contract as other Generator media, up to 100,000,000
 encoded characters per video. A server-local path is not accepted.
@@ -268,7 +268,7 @@ view's `vision` conditions the first frame of its camera, and can be either:
 encoded characters. (Recommended)
 - **an RGB video:** the NIM decodes it and uses only its first frame. Send
 the synchronized RGB clip unchanged; its length and FPS need not match the
-WSM control. Up to 100,000,000 encoded characters. Sending video insted of
+WSM control. Up to 100,000,000 encoded characters. Sending video instead of
 image may impact performance.
 
 Run the RGB-conditioned case, which sends the sample's RGB clips as `vision`
