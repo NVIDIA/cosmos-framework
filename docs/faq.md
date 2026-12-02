@@ -306,17 +306,7 @@ python -m cosmos_framework.scripts.upsample_prompts -i "inputs/omni/*.json" -o o
 
 ### Batch inference resume
 
-Framework inference writes each named sample under `<output directory>/<sample name>/`. Rerunning the same inputs with the same `-o` can overwrite matching files, including `vision.mp4` and `sample_outputs.json`.
-
-To preserve a partial batch, keep the original directory. Pass only the inputs you want to retry and give the retry a fresh output directory. For the [first-video example](./get_started/quickstart.md#generate-your-first-video), run this from the checkout root:
-
-```bash
-mkdir -p outputs &&
-retry_dir=$(mktemp -d outputs/omni_nano_retry.XXXXXX) &&
-python -m cosmos_framework.scripts.inference \
-    --parallelism-preset=latency -i inputs/omni/t2v.json \
-    -o "$retry_dir" --checkpoint-path Cosmos3-Nano --seed=0
-```
+The inference script automatically skips samples whose output files already exist. If a run is interrupted, re-run the same command to resume.
 
 ### Generate all modalities at once
 

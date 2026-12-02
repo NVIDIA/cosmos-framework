@@ -37,7 +37,7 @@ ______________________________________________________________________
 - [NVIDIA CUDA >=12.8](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/#ubuntu)
 - Linux x86-64/aarch64
 - glibc >=2.35 (e.g. Ubuntu >=22.04)
-- Python >=3.10 and <3.14. The first-video quickstart uses Python 3.13 and uv 0.11.29.
+- Python >=3.10
 - Multi-node training additionally requires a working NCCL setup (IB/RoCE recommended) and a shared filesystem visible to all ranks for checkpoint I/O
 - Free disk: ~150 GiB recommended for a first-run inference or training workflow (Hugging Face cache ~90 GiB, uv cache ~20 GiB, run outputs ~30 GiB). See [FAQ → Expected disk footprint](./faq.md#q-how-much-disk-space-do-i-need) for the breakdown and how to relocate caches.
 
@@ -56,8 +56,6 @@ For CUDA 12.8 builds, pin to an earlier NGC tag (e.g. `nvcr.io/nvidia/pytorch:25
 </details>
 
 ## Installation
-
-For a first video, check the GPU, disk, host privileges and access to the gated guardrail checkpoint before installing or building. [First-video preflight](get_started/quickstart.md#requirements)
 
 If you encounter issues, see [Troubleshooting](#troubleshooting).
 
@@ -107,24 +105,20 @@ host driver may depend on the container's CUDA compatibility libraries.
 
 Please make sure you have access to Docker on your machine and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html) is installed.
 
-For inference, run the [gated checkpoint access check](get_started/quickstart.md#sign-in-to-hugging-face) first. Then run one build command from the checkout root. The inference-only build skips compiling the optional Apex extensions.
+Build the container:
 
 ```bash
-docker build --progress=plain --build-arg INSTALL_APEX=0 -t cosmos-framework:local .
+image_tag=$(docker build -q .)
 ```
 
-For the full environment with Apex, use `docker build --progress=plain -t cosmos-framework:local .`. The output names the active layer and shows compiler messages. If the build is interrupted, rerun the same command with the same builder to reuse completed layers.
-
-Run the container from the checkout root. The following mount uses a cache directory owned by your host account. Set `framework_cache` to a directory on a larger writable volume if needed.
+Run the container:
 
 ```bash
-framework_cache="${XDG_CACHE_HOME:-$HOME/.cache}/cosmos-framework"
-mkdir -p "$framework_cache" &&
 docker run -it --runtime=nvidia --ipc=host --rm \
   -v .:/workspace -v /workspace/.venv \
-  -v "$framework_cache:/root/.cache" \
-  -e HF_TOKEN \
-  cosmos-framework:local
+  -v /root/.cache:/root/.cache \
+  -e HF_TOKEN="$HF_TOKEN" \
+  $image_tag
 ```
 
 For multi-node training, also bind-mount your shared dataset and checkpoint directories so all ranks see the same filesystem.
@@ -132,7 +126,7 @@ For multi-node training, also bind-mount your shared dataset and checkpoint dire
 Optional arguments:
 
 - `--ipc=host`: Use host system's shared memory, since parallel torchrun consumes a large amount of shared memory. If not allowed by security policy, increase `--shm-size` ([documentation](https://docs.docker.com/engine/containers/run/#runtime-constraints-on-resources)).
-- The cache mount persists downloaded files across container runs. Reserve room for it on the host filesystem.
+- `-v /root/.cache:/root/.cache`: Mount host cache to avoid re-downloading cache entries.
 
 If you get `docker: Error response from daemon: unknown or invalid runtime name: nvidia`, you need to [configure docker](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html#configuring-docker):
 
@@ -155,7 +149,7 @@ Use these paths only when the recommended base image or Docker container are not
 
 #### Virtual Environment
 
-For a native Ubuntu environment, the system packages below require `sudo`. With GPU-enabled Docker access, you can use the [Docker build](#docker-container) instead.
+Install system dependencies:
 
 ```shell
 sudo apt-get install -y --no-install-recommends curl ffmpeg git-lfs libgl1 libglib2.0-0 libx11-dev tree wget
@@ -323,7 +317,12 @@ Training in this repo typically starts from a pretrained base checkpoint that yo
    - **`HF_TOKEN` environment variable** — preferred for Docker and non-interactive shells. Export it once and any `huggingface_hub` call (CLI or library) picks it up.
    - **`uvx hf auth login`** — preferred for local interactive use. Writes the token to `~/.cache/huggingface/token`, persisted across sessions (and across Docker runs if you bind-mount `/root/.cache`).
 3. Accept the license for any gated model you intend to use (e.g. the [NVIDIA Open Model License Agreement](https://huggingface.co/nvidia/Cosmos-Guardrail1) where applicable).
-4. Run the [first-video access check](get_started/quickstart.md#sign-in-to-hugging-face) with the inference account's read token. It checks the gated face-blur checkpoint at the pinned revision.
+4. Test access:
+
+   ```shell
+   uvx hf@latest download --repo-type model nvidia/Cosmos-Guardrail1 \
+     --revision d6d4bfa899a71454a700907664f3e88f503950cf --include "README.md"
+   ```
 
 If you encounter issues:
 
@@ -333,8 +332,6 @@ If you encounter issues:
 Checkpoints are downloaded on demand during training and evaluation. To change the cache location, set [`HF_HOME`](https://huggingface.co/docs/huggingface_hub/en/package_reference/environment_variables#hfhome). See [training.md](training.md) for [DCP conversion](training.md#step-2--prepare-checkpoint) and [Hugging Face safetensors export](training.md#export-checkpoint-to-hugging-face-safetensors).
 
 ## Troubleshooting
-
-For a reproducible checkout or install failure, include the failing command, its error and the revision from `git rev-parse HEAD` in a [Framework issue](https://github.com/NVIDIA/cosmos-framework/issues).
 
 ### PyTorch Import Issue
 
