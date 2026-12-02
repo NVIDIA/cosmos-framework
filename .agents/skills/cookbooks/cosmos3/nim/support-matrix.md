@@ -247,23 +247,12 @@ They run slower but fit GPUs with less memory.
 Where BF16 and FP8 floors differ, the table lists BF16 / FP8. The floors come
 from per-GPU peaks measured on B200 for a 720p, 200-frame, eleven-camera joint
 LiDAR request, plus the resident guardrails and headroom, and
-were checked on every listed GPU class. Profile selection checks both floors,
-so the host or container memory limit must meet the system-memory floor as well
-as the GPUs meeting the VRAM floor.
+were checked on every listed GPU class.
 
 The system-memory floor grows with the GPU count because every GPU runs its own
 engine process with its own host buffers. `layer` profiles keep a pinned copy of
-the transformer weights and the SeaCache history in host memory on every GPU,
-so they need far more than resident profiles. This memory is pinned: it counts
-toward the container memory limit, not toward `--shm-size`, and stays allocated
-between requests.
-
-Layouts without Ulysses or tensor parallelism (one GPU, CFG 2 on two GPUs, and
-`throughput` replicas) run the whole sequence on every GPU, so their resident
-profiles need B200-class GPUs. Two-GPU `latency` deployments have both a CFG 2
-and a Ulysses 2 profile. To require Ulysses, set
-`NIM_TAGS_SELECTOR='n_gpus=2,nim_up=2'`. Each `throughput` replica runs a full
-one-GPU engine and serves its own requests.
+the transformer weights and the SeaCache history in host memory for every GPU,
+so they need far more than resident profiles.
 
 ## Reasoner Profiles
 
