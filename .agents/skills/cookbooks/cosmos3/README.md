@@ -13,7 +13,7 @@ local Framework environment below with ModelOpt, datasets, and notebook tooling.
 | --- | --- | --- |
 | [Cosmos Framework](#cosmos-framework) | Native PyTorch inference, launched with `torchrun` | Reasoner, Generator (Audiovisual, Action, **Transfer**), Simulation (Bimanual, Auto, Sim-Auto, Sim-Transfer) |
 | [Diffusers](#diffusers) | Direct generation with `Cosmos3OmniPipeline` | Generator (Audiovisual) |
-| [TensorRT-LLM Generator](#tensorrt-llm-generator) | Offline FP8 generation and OpenAI-compatible VisualGen server (image/video/audio/action/transfer generation) | Generator (Audiovisual, Action, **Transfer**) |
+| [TensorRT-LLM Generator](#tensorrt-llm-generator) | OpenAI-compatible VisualGen server (image/video/audio/action/transfer generation) | Generator (Audiovisual, Action, **Transfer**) |
 | [TensorRT-LLM Reasoner](#tensorrt-llm-reasoner) | OpenAI-compatible image/video reasoning server | Reasoner |
 | [TensorRT-Edge-LLM](#tensorrt-edge-llm) | On-device TensorRT runtime for Cosmos3-Edge reasoning and DROID policy | Reasoner (Edge), Generator (Action / Policy) |
 | [Transformers](#transformers) | Hugging Face Transformers inference | Reasoner |
@@ -179,7 +179,7 @@ uv pip install --torch-backend=cu130 \
 
 ## TensorRT-LLM Generator
 
-TensorRT-LLM supports offline FP8 generation and an OpenAI-compatible **VisualGen** server for text-to-image,
+OpenAI-compatible **VisualGen** server for Generator audiovisual text-to-image,
 text-to-video, image-to-video, video-to-video, synchronized audio, Transfer, and
 Action examples.
 Use a TensorRT-LLM build that includes the Cosmos3 VisualGen backend and the
@@ -224,7 +224,7 @@ For Python-only changes, the upstream guide also documents
 installing the checkout in editable mode.
 
 Then install the Cosmos3 guardrail package in the same environment unless you
-explicitly disable guardrails before generation:
+explicitly disable guardrails before starting the server:
 
 ```bash
 pip install cosmos_guardrail==0.3.2
@@ -239,35 +239,6 @@ on first use, so the server needs no separate NLTK data setup. Its
 `No safety models found, returning safe` warning refers to the intentionally
 empty video-content classifier list; text checks and face blurring remain
 configured.
-
-### Offline generation with Nano and Super FP8
-
-Nano and Super publish calibrated weights and activation scales on the `fp8`
-revision of their Hugging Face repositories. Use the source-build steps above
-with [TensorRT-LLM `v1.4.0rc2`](https://github.com/NVIDIA/TensorRT-LLM/releases/tag/v1.4.0rc2),
-which supports the two distilled Super FP8 checkpoints. Set `TRTLLM_ROOT` to that checkout and
-run the Nano text-to-video example from the Cosmos Framework repository root:
-
-```bash
-assets=.agents/skills/cookbooks/cosmos3/generator/audiovisual/assets
-python3 "$TRTLLM_ROOT/examples/visual_gen/models/cosmos3/cosmos3.py" \
-  --model nvidia/Cosmos3-Nano --revision fp8 \
-  --visual_gen_args "$TRTLLM_ROOT/examples/visual_gen/configs/cosmos3-nano-1gpu.yaml" \
-  --prompt_file "$assets/prompts/text2video/robot_kitchen.json" \
-  --negative_prompt_file "$assets/negative_prompts/text2video/neg_prompt.json" \
-  --output_path nano_fp8_t2v.mp4
-```
-
-The [Nano and Super FP8 notebook](generator/audiovisual/run_fp8_with_trt_llm.ipynb)
-runs text-to-image, text-to-video, image-to-video and video-to-video generation,
-including synchronized audio for text and image inputs. It also runs the `fp8`
-revisions of `nvidia/Cosmos3-Super-Text2Image-4Step` and
-`nvidia/Cosmos3-Super-Image2Video-4Step` with their checkpoint-defined schedules.
-It decodes every output.
-The examples use one GPU per model. Allow room for activations in addition to
-the weights (about 21 GB for Nano and 70 GB for Super).
-
-### VisualGen server
 
 Set the TensorRT-LLM source root for the shared VisualGen config YAMLs. Run this
 from inside the TensorRT-LLM checkout — the directory the `git clone` above
@@ -440,24 +411,6 @@ trtllm-serve nvidia/Cosmos3-Super \
   --tensor_parallel_size 4 \
   --max_num_tokens 32768
 ```
-
-**Cosmos3-Nano and Cosmos3-Super FP8** (single GPU, port 8001). Use the same
-[TensorRT-LLM source revision as the offline notebook](#offline-generation-with-nano-and-super-fp8).
-The server reads the quantization settings from the checkpoint.
-
-```bash
-CUDA_VISIBLE_DEVICES=0 \
-trtllm-serve nvidia/Cosmos3-Nano \
-  --hf_revision fp8 \
-  --host 127.0.0.1 \
-  --port 8001 \
-  --max_num_tokens 32768
-```
-
-Use `nvidia/Cosmos3-Super` for Super. The
-[FP8 notebook](generator/audiovisual/run_fp8_with_trt_llm.ipynb) includes the
-Slurm MPI launch command and tests image captioning, video captioning and 2D
-grounding on both models.
 
 **Cosmos3-Edge** (single GPU, port 8001) — run inside `release:1.4.0rc2`:
 
