@@ -203,6 +203,16 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     config.hook.pytest_deselected(items=deselected_items)
 
 
+def pytest_collection_finish(session: pytest.Session):
+    # Collection imports most of the package, and those objects live until the
+    # process exits. Moving them to the permanent generation keeps the
+    # gc.collect() after every test (see init_torch_test) from rescanning them,
+    # which otherwise dominates the runtime of short tests. Objects created by
+    # the tests themselves are still collected as before.
+    gc.collect()
+    gc.freeze()
+
+
 def pytest_runtest_setup(item: pytest.Item):
     import torch
 
