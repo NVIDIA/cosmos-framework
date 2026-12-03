@@ -301,6 +301,10 @@ first command (§ 2 Start the Server, § 6 request helpers, "Cosmos3-Edge
 Examples", Quickstart); install: Route A below (prebuilt wheel) or the setup guide's
 "TensorRT-LLM Generator" section (source build).
 
+For the published FP8 revisions of Nano, Super and the two distilled Super
+four-step checkpoints, use the [FP8 TensorRT-LLM reference](references/fp8-trt-llm.md).
+It includes the offline generation commands, output checks and base FP8 Reasoner examples.
+
 **Route A (default: bare GPU host, no Docker)** — the `tensorrt_llm==1.3.0rc27` wheel (§ 7.1 of `references/trt-llm.md`: why
 that pin): run § 7.2 of `references/trt-llm.md` as ONE shell call, verbatim (save it as a script: its preflights `exit 1`); do not
 compose an install command from the prose. § 7.3: why the pin is fetched as a SHA and the checkout is YAML source only.
@@ -334,6 +338,9 @@ to `false` (`TRTLLM_EXTRA_PARAMS` sends `true`; § 1 names the per-request switc
 ```
 
 ## Variant 6 — distilled TensorRT-LLM (4-step Super students)
+
+For offline generation with either distilled FP8 checkpoint, follow the
+[distilled Super FP8 instructions](references/fp8-trt-llm.md#distilled-super-fp8-checkpoints).
 
 Reference: [`references/distilled-trt-llm.md`](references/distilled-trt-llm.md)
 — read it before the first command (§ 1 Prerequisites, § 2 Start the Server,
@@ -486,6 +493,7 @@ conditioning, audio, multi-GPU, the complete request contracts and helper code) 
 | `references/vllm-omni.md`                                         | Variant 3 — vLLM-Omni                                                                                                                                       |
 | `references/sglang.md`                                            | Variant 4 — SGLang                                                                                                                                          |
 | `references/trt-llm.md`                                           | Variant 5 — TensorRT-LLM                                                                                                                                    |
+| [`references/fp8-trt-llm.md`](references/fp8-trt-llm.md)          | TensorRT-LLM FP8 — base Nano/Super and distilled Super Text2Image-4Step and Image2Video-4Step                                                               |
 | `references/distilled-trt-llm.md`                                 | Variant 6 — distilled 4-step students                                                                                                                       |
 | [`../cookbooks/cosmos3/nim/`](../cookbooks/cosmos3/nim/README.md) | Variant 7 — NIM: the Cosmos3 NIM cookbook (deployment, generation, api-reference, operations); its skill is `cosmos3-inference-nim`; not part of this skill |
 
