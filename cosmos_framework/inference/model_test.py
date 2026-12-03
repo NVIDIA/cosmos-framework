@@ -377,7 +377,14 @@ def test_bundled_lidar_vae_is_resolved_before_model_construction(
 
 @pytest.mark.parametrize(
     "first,last,expected",
-    [(None, None, (3, 3)), (1, None, (1, 3)), (None, 0, (3, 0)), (0, 0, (0, 0))],
+    [
+        (None, None, (3, 3)),
+        (1, None, (1, 3)),
+        (None, 1, (3, 1)),
+        (0, None, (0, 3)),
+        (None, 0, (3, 0)),
+        (0, 0, (0, 0)),
+    ],
 )
 def test_checkpoint_mixed_precision_overrides(tmp_path, first, last, expected):
     (tmp_path / "hf_quant_config.json").write_text(json.dumps({"quant_method": "modelopt", "quant_algo": "FP8"}))
@@ -399,17 +406,22 @@ def test_checkpoint_mixed_precision_overrides(tmp_path, first, last, expected):
             }
         )
     )
-    original = QuantizationConfig(mixed_precision_first_steps=first, mixed_precision_last_steps=last)
-    resolved = _resolve_mixed_precision_config(tmp_path, original)
+    overrides = {
+        field: value
+        for field, value in (("mixed_precision_first_steps", first), ("mixed_precision_last_steps", last))
+        if value is not None
+    }
+    original = overrides.copy()
+    resolved = _resolve_mixed_precision_config(tmp_path, overrides)
     assert (resolved.mixed_precision_first_steps, resolved.mixed_precision_last_steps) == expected
-    assert (original.mixed_precision_first_steps, original.mixed_precision_last_steps) == (first, last)
+    assert overrides == original
 
 
 @pytest.mark.parametrize("modelopt", [False, True])
 def test_missing_checkpoint_mixed_precision_policy(tmp_path, modelopt):
     if modelopt:
         (tmp_path / "hf_quant_config.json").write_text(json.dumps({"quant_method": "modelopt", "quant_algo": "FP8"}))
-    resolved = _resolve_mixed_precision_config(tmp_path, QuantizationConfig())
+    resolved = _resolve_mixed_precision_config(tmp_path, {})
     assert resolved.mixed_precision_first_steps == resolved.mixed_precision_last_steps == 0
 
 
@@ -434,13 +446,21 @@ def test_invalid_checkpoint_mixed_precision_count(tmp_path, count):
         )
     )
     with pytest.raises(ValueError, match="Invalid first_steps count"):
-        _resolve_mixed_precision_config(tmp_path, QuantizationConfig())
+        _resolve_mixed_precision_config(tmp_path, {})
 
 
 @pytest.mark.parametrize(
-    "first_steps,graphs,expected_graphs", [(None, True, False), (None, False, False), (0, True, True)]
+    "quantization_kwargs,expected_steps,graphs,expected_graphs",
+    [
+        ({}, 3, True, False),
+        ({"quantization_overrides": {}}, 3, False, False),
+        ({"quantization_overrides": {"mixed_precision_first_steps": 0}}, 0, True, True),
+        ({"quantization_config": QuantizationConfig()}, 0, True, True),
+    ],
 )
-def test_mixed_precision_disables_requested_cuda_graphs(tmp_path, first_steps, graphs, expected_graphs):
+def test_mixed_precision_disables_requested_cuda_graphs(
+    tmp_path, quantization_kwargs, expected_steps, graphs, expected_graphs
+):
     (tmp_path / "hf_quant_config.json").write_text(json.dumps({"quant_method": "modelopt", "quant_algo": "FP8"}))
     transformer = tmp_path / "transformer"
     transformer.mkdir()
@@ -473,15 +493,13 @@ def test_mixed_precision_disables_requested_cuda_graphs(tmp_path, first_steps, g
             tmp_path,
             config=config,
             compile_config=compile_config,
-            quantization_config=QuantizationConfig(mixed_precision_first_steps=first_steps),
+            **quantization_kwargs,
         )
     assert config.compile["enabled"] is True
     assert config.compile["use_cuda_graphs"] is expected_graphs
-    assert config.quantization["mixed_precision_first_steps"] == (3 if first_steps is None else first_steps)
+    assert config.quantization["mixed_precision_first_steps"] == expected_steps
     assert compile_config.use_cuda_graphs is graphs
     if graphs and not expected_graphs:
-        warning.assert_called_once_with(
-            "Detected mixed-precision activation steps enabled. Disabling CUDA graphs."
-        )
+        warning.assert_called_once_with("Detected mixed-precision activation steps enabled. Disabling CUDA graphs.")
     else:
         warning.assert_not_called()

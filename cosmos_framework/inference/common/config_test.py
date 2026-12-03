@@ -10,6 +10,7 @@ import omegaconf
 import pytest
 import torch
 
+from cosmos_framework.configs.base.defaults.quantization import QuantizationConfig
 from cosmos_framework.inference.common.args import DEFAULT_CONFIG_FILE
 from cosmos_framework.inference.common.config import (
     _is_type_cls,
@@ -17,6 +18,7 @@ from cosmos_framework.inference.common.config import (
     deserialize_config,
     load_config,
     serialize_config,
+    serialize_config_dict,
     structure_config,
     unstructure_config,
 )
@@ -48,6 +50,17 @@ class Config:
 @attrs.define
 class Cls:
     x: int = 5
+
+
+@pytest.mark.parametrize("first,last,expected", [(None, None, (0, 0)), (1, None, (1, 0)), (None, 1, (0, 1))])
+def test_deserialize_legacy_quantization_step_counts(tmp_path, first, last, expected):
+    config_file = tmp_path / "config.yaml"
+    serialize_config_dict(
+        {"mixed_precision_first_steps": first, "mixed_precision_last_steps": last},
+        config_file,
+    )
+    config = deserialize_config(config_file, QuantizationConfig)
+    assert (config.mixed_precision_first_steps, config.mixed_precision_last_steps) == expected
 
 
 def test_config_converter():

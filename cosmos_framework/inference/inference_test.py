@@ -1064,7 +1064,7 @@ def test_compile_config_carries_cuda_graph_scope() -> None:
 @pytest.mark.CPU
 @pytest.mark.parametrize("granularity", ["per_row", "per_tensor"])
 def test_quantization_config_carries_fp8_granularity(tmp_path: Path, granularity: str) -> None:
-    """``--quantization-fp8-granularity`` reaches the model's QuantizationConfig unchanged."""
+    """Explicit quantization options survive setup, including a zero step count."""
     from cosmos_framework.inference.args import DEFAULT_CHECKPOINT_NAME, OmniSetupOverrides
     from cosmos_framework.inference.inference import OmniInference
 
@@ -1074,12 +1074,15 @@ def test_quantization_config_carries_fp8_granularity(tmp_path: Path, granularity
         dp_shard_size=1,
         quantization_method="fp8",
         quantization_fp8_granularity=granularity,
+        mixed_precision_first_steps=0,
     ).build_setup(world_size=1, local_world_size=1, device_memory_bytes=80 * 1024**3)
 
-    quantization_config = OmniInference._get_quantization_config(setup_args)
+    overrides = OmniInference._get_quantization_overrides(setup_args)
 
-    assert quantization_config.method == "fp8"
-    assert quantization_config.fp8_granularity == granularity
+    assert overrides["method"] == "fp8"
+    assert overrides["fp8_granularity"] == granularity
+    assert overrides["mixed_precision_first_steps"] == 0
+    assert "mixed_precision_last_steps" not in overrides
 
 
 @pytest.mark.L0
@@ -1097,9 +1100,11 @@ def test_setup_defaults_keep_existing_runtime_behaviour(tmp_path: Path) -> None:
     assert setup_args.use_batched_cfg is False
     assert setup_args.attention_io_layout == "sequence_sharded"
     assert OmniInference._get_compile_config(setup_args).ar_post_saturation_mode == "default"
-    quantization_config = OmniInference._get_quantization_config(setup_args)
-    assert quantization_config.method is None
-    assert quantization_config.fp8_granularity == "per_row"
+    overrides = OmniInference._get_quantization_overrides(setup_args)
+    assert overrides["method"] is None
+    assert overrides["fp8_granularity"] == "per_row"
+    assert "mixed_precision_first_steps" not in overrides
+    assert "mixed_precision_last_steps" not in overrides
 
 
 @pytest.mark.L0

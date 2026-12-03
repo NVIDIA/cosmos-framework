@@ -4,6 +4,7 @@
 import contextlib
 import json
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -290,12 +291,12 @@ def _normalize_diffusers_target_key(name: str) -> str:
     return name.removeprefix("model.net.").replace("_orig_mod.", "").replace("_checkpoint_wrapped_module.", "")
 
 
-def _resolve_mixed_precision_config(checkpoint_path: Path, override: QuantizationConfig) -> QuantizationConfig:
+def _resolve_mixed_precision_config(checkpoint_path: Path, overrides: Mapping[str, Any]) -> QuantizationConfig:
     """Resolve omitted step counts from ModelOpt FP8 metadata, preserving explicit zeros.
 
     Order of precedence:
 
-        1. Explicit override from the config
+        1. Explicit inference override
         2. ModelOpt FP8 metadata from the checkpoint
         3. Default values
     """
@@ -307,18 +308,17 @@ def _resolve_mixed_precision_config(checkpoint_path: Path, override: Quantizatio
             policy = metadata.get("quantization_config", {}).get("runtime", {}).get("diffusion_step_policy", {})
             if policy and (policy.get("schema_version") != 1 or policy.get("type") != "first_last_n"):
                 raise ValueError(f"Unsupported diffusion step policy in {config_path}")
-    values = {}
+    values = dict(overrides)
     for field, key in (("mixed_precision_first_steps", "first_steps"), ("mixed_precision_last_steps", "last_steps")):
-        value = getattr(override, field)
-        if value is None:
+        if field not in values:
             step = policy.get(key, {})
             if step and step.get("mode") != "a16":
                 raise ValueError(f"Unsupported {key} precision mode in diffusion step policy")
             value = step.get("count", 0)
             if type(value) is not int or value < 0:
                 raise ValueError(f"Invalid {key} count in diffusion step policy: {value!r}")
-        values[field] = value
-    return attrs.evolve(override, **values)
+            values[field] = value
+    return QuantizationConfig(**values)
 
 
 def _validate_mixed_precision_load(quantization_config: QuantizationConfig, *, modelopt_checkpoint: bool) -> None:
@@ -711,7 +711,10 @@ class Cosmos3OmniModel(transformers.PreTrainedModel):
         parallelism_config: ParallelismConfig | None = None,
         compile_config: CompileConfig | None = None,
         quantization_config: QuantizationConfig | None = None,
+        *,
+        quantization_overrides: Mapping[str, Any] | None = None,
     ):
+        """Load with a resolved config or resolve inference overrides against checkpoint metadata."""
         from cosmos_framework.inference.bimanual import load_bimanual_action_contract
 
         action_contract = load_bimanual_action_contract(checkpoint_path)
@@ -722,8 +725,9 @@ class Cosmos3OmniModel(transformers.PreTrainedModel):
         if compile_config is None:
             compile_config = CompileConfig()
         if quantization_config is None:
-            quantization_config = QuantizationConfig()
-        quantization_config = _resolve_mixed_precision_config(checkpoint_path, quantization_config)
+            quantization_config = _resolve_mixed_precision_config(checkpoint_path, quantization_overrides or {})
+        elif quantization_overrides is not None:
+            raise ValueError("Pass either quantization_config or quantization_overrides.")
         config.parallelism = attrs.asdict(parallelism_config)
         config.quantization = attrs.asdict(quantization_config)
 

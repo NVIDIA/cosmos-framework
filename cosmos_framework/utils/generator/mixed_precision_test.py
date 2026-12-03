@@ -9,16 +9,24 @@ from cosmos_framework.utils.generator.mixed_precision import use_w8a16_step
 
 def test_config_defaults_disable_mixed_precision() -> None:
     config = QuantizationConfig()
-    assert config.mixed_precision_first_steps is None
-    assert config.mixed_precision_last_steps is None
+    assert config.mixed_precision_first_steps == 0
+    assert config.mixed_precision_last_steps == 0
     assert config.mixed_precision_reasoner_policy == "high_precision"
     assert config.mixed_precision_w8a16_cache == "none"
     assert not config.mixed_precision_enabled
 
 
-def test_config_enabled_when_any_width_positive() -> None:
-    assert QuantizationConfig(mixed_precision_first_steps=1).mixed_precision_enabled
-    assert QuantizationConfig(mixed_precision_last_steps=2).mixed_precision_enabled
+@pytest.mark.parametrize(
+    "overrides,expected", [({"mixed_precision_first_steps": 1}, [0]), ({"mixed_precision_last_steps": 1}, [4])]
+)
+def test_config_selects_steps_with_one_count(overrides: dict[str, int], expected: list[int]) -> None:
+    config = QuantizationConfig(**overrides)
+    assert config.mixed_precision_enabled
+    assert [
+        index
+        for index in range(5)
+        if use_w8a16_step(config.mixed_precision_first_steps, config.mixed_precision_last_steps, index, 5)
+    ] == expected
 
 
 def test_config_rejects_invalid_values() -> None:
@@ -57,9 +65,9 @@ import torch
 from torch import nn
 
 from cosmos_framework.utils.generator.mixed_precision import (
-    install_mixed_precision_runtime,
-    _unwrap_float8,
     _dequantize_w8a16_weight,
+    _unwrap_float8,
+    install_mixed_precision_runtime,
 )
 from cosmos_framework.utils.generator.quantization import _ModelOptFloat8Linear
 

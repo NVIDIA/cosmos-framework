@@ -16,8 +16,8 @@ import torch
 from torch import nn
 from torch.distributed.tensor import DTensor
 
-from cosmos_framework.utils import log
 from cosmos_framework.configs.base.defaults.quantization import QuantizationConfig
+from cosmos_framework.utils import log
 
 PRECISION_PATHS = ("reasoner", "generation")
 W8A16_CACHE_MODES = ("none", "generation", "all", "cpu_block", "gpu_block")
@@ -163,8 +163,8 @@ class MixedPrecisionRuntime:
     def set_step(self, step_index: int, num_steps: int) -> None:
         """Select one precision at the sampler-step boundary and record the trace."""
         self._generation_high_precision = use_w8a16_step(
-            self.config.mixed_precision_first_steps or 0,
-            self.config.mixed_precision_last_steps or 0,
+            self.config.mixed_precision_first_steps,
+            self.config.mixed_precision_last_steps,
             step_index,
             num_steps,
         )
