@@ -14,13 +14,25 @@
 # jobs wait on both, so the self-hosted runner is never spent on a lint-failing
 # commit or on a change limited to ``.agents/**`` and Markdown files. The
 # relevant docs, cookbook, and WSM workflows still validate those changes.
-# The six GPU jobs then run (one at a time on the single runner):
+# The GPU jobs then run on the four self-hosted runners:
 #   * training-smoke                — Nano SFT pipeline (convert -> train 5 -> export -> t2i)
 #   * generator-training-regression — vision_sft_nano loss vs goldens
 #   * generator-inference-smoke     — Nano + Edge multi-modality inference (t2vs/t2v + policy + forward_dynamics) + Nano ModelOpt FP8
 #   * distilled-inference-smoke     — Super 4-step T2I + I2V inference
 #   * reasoner-inference-smoke      — Nano reasoner golden + Edge reasoner smoke + Qwen conversion coverage
 #   * reasoner-training-regression  — llava_ov loss vs goldens
+#   * unittest                      — co-located *_test.py under cosmos_framework/
+#
+# Seven jobs share four runners, so three of them always wait. Left alone, the
+# order they are picked up in is arbitrary, and the run ends late whenever a long
+# job starts behind a short one. The three short jobs (distilled-inference-smoke,
+# reasoner-inference-smoke, reasoner-training-regression) therefore also ``needs``
+# the ``short-jobs-gate`` job, which only waits for a moment on a GitHub-hosted
+# runner: the four long jobs are queued first, and each short job then takes
+# whichever runner frees up first. The gate only orders the queue: every ``if``
+# starts with ``always()`` and does not read the gate's result, so a short job
+# still runs and reports on its own. With seven or more runners the gate costs
+# the short jobs its own duration and can be removed.
 #
 # Requires:
 #   * a self-hosted runner labelled [self-hosted, gpu, h200] with at least 4
@@ -94,6 +106,16 @@ jobs:
 
           echo "run_gpu=$run_gpu" >> "$GITHUB_OUTPUT"
           echo "Run GPU tests: \`$run_gpu\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # Queues the long GPU jobs ahead of the short ones (see the header).
+  short-jobs-gate:
+    name: Queue the long GPU jobs first
+    needs: [pre-commit, changes]
+    if: ${{ always() && !cancelled() && needs.pre-commit.result == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.run_gpu != 'false') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: sleep 30
 
   training-smoke:
     needs: [pre-commit, changes]
@@ -260,7 +282,7 @@ jobs:
           rm -rf "$PYTEST_DEBUG_TEMPROOT" || true
 
   distilled-inference-smoke:
-    needs: [pre-commit, changes]
+    needs: [pre-commit, changes, short-jobs-gate]
     if: ${{ always() && !cancelled() && needs.pre-commit.result == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.run_gpu != 'false') }}
     runs-on: [self-hosted, gpu, h200]
     timeout-minutes: 120
@@ -304,7 +326,7 @@ jobs:
           rm -rf "$PYTEST_DEBUG_TEMPROOT" || true
 
   reasoner-inference-smoke:
-    needs: [pre-commit, changes]
+    needs: [pre-commit, changes, short-jobs-gate]
     if: ${{ always() && !cancelled() && needs.pre-commit.result == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.run_gpu != 'false') }}
     runs-on: [self-hosted, gpu, h200]
     timeout-minutes: 60
@@ -377,7 +399,7 @@ jobs:
           rm -rf "$PYTEST_DEBUG_TEMPROOT" || true
 
   reasoner-training-regression:
-    needs: [pre-commit, changes]
+    needs: [pre-commit, changes, short-jobs-gate]
     if: ${{ always() && !cancelled() && needs.pre-commit.result == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.run_gpu != 'false') }}
     runs-on: [self-hosted, gpu, h200]
     timeout-minutes: 60
