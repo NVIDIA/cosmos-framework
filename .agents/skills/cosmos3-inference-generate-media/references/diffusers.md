@@ -737,6 +737,7 @@ pipe = Cosmos3OmniPipeline.from_pretrained("nvidia/Cosmos3-Edge", torch_dtype=to
 pipe.scheduler = UniPCMultistepScheduler.from_config(pipe.scheduler.config, flow_shift=8.0)
 pipe.to(device)
 gen = torch.Generator(device=device).manual_seed(1234)   # FIXED_SAMPLING seed, as in the Nano snippet
+num_frames = 17 if device == "xpu" else 121
 ```
 
 ```python
@@ -753,7 +754,7 @@ result.video[0].save("outputs/diffusers/t2i_edge/t2i_edge.png")
 gen.manual_seed(1234)   # fresh seed per run — the notebook's run_diffusers_payload seeds a generator per call
 result = pipe(prompt=compact("assets/prompts/text2video/robot_kitchen.json"),
               negative_prompt=compact("assets/negative_prompts/text2video/neg_prompt.json"),
-              image=None, num_frames=121, height=480, width=832, fps=24,
+              image=None, num_frames=num_frames, height=480, width=832, fps=24,
               num_inference_steps=20, guidance_scale=5.0, enable_sound=False,
               add_resolution_template=False, add_duration_template=False, generator=gen)
 os.makedirs("outputs/diffusers/t2v_edge_noaudio", exist_ok=True)
