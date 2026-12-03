@@ -38,6 +38,11 @@ extra_body={"media_io_kwargs": {"video": {"num_frames": -1, "fps": 4}}}
 
 This is the same sampling configuration shown in the Reasoner vLLM quickstart.
 
+For vLLM versions that enforce request-level multimodal trust (including
+vLLM 0.34.0), this requires the server-side `--trust-request-mm-kwargs` opt-in.
+See [Run with vLLM](./reasoner-readme.md#run-with-vllm) for the launch requirement
+and trusted-client precautions.
+
 ### System Prompt
 
 ```text

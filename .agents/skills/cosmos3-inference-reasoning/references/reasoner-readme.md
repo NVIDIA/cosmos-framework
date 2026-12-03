@@ -133,6 +133,15 @@ response = client.chat.completions.create(
 print(response.choices[0].message.content)
 ```
 
+For the video examples below, vLLM versions that require explicit trust for
+request-level multimodal overrides (including vLLM 0.34.0) must be started with
+`--trust-request-mm-kwargs` before sending either video request. Otherwise the server
+rejects `media_io_kwargs` with HTTP 400. Enable this option only for trusted
+clients, because request-level overrides can increase CPU, GPU, and memory
+use. For a local server, bind to loopback (`--host 127.0.0.1`); configure
+access controls before exposing it to remote clients. Older images that do
+not enforce this opt-in do not need the flag.
+
 For video requests, the accompanying [`run_with_vllm.ipynb`](./vllm.md) reference samples
 video frames through vLLM's media loader. If `messages` contains the video
 content for your request, pass the same options via `extra_body` when using
