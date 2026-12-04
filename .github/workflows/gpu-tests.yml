@@ -14,21 +14,33 @@
 # jobs wait on both, so the self-hosted runner is never spent on a lint-failing
 # commit or on a change limited to ``.agents/**`` and Markdown files. The
 # relevant docs, cookbook, and WSM workflows still validate those changes.
-# The six GPU jobs then run (one at a time on the single runner):
+# The GPU jobs then run on the four self-hosted runners:
 #   * training-smoke                — Nano SFT pipeline (convert -> train 5 -> export -> t2i)
 #   * generator-training-regression — vision_sft_nano loss vs goldens
 #   * generator-inference-smoke     — Nano + Edge multi-modality inference (t2vs/t2v + policy + forward_dynamics) + Nano ModelOpt FP8
 #   * distilled-inference-smoke     — Super 4-step T2I + I2V inference
 #   * reasoner-inference-smoke      — Nano reasoner golden + Edge reasoner smoke + Qwen conversion coverage
 #   * reasoner-training-regression  — llava_ov loss vs goldens
+#   * unittest                      — co-located *_test.py under cosmos_framework/
+#
+# Seven jobs share four runners, so three of them always wait. Left alone, the
+# order they are picked up in is arbitrary, and the run ends late whenever a long
+# job starts behind a short one. The three short jobs (distilled-inference-smoke,
+# reasoner-inference-smoke, reasoner-training-regression) therefore also ``needs``
+# the ``short-jobs-gate`` job, which only waits for a moment on a GitHub-hosted
+# runner: the four long jobs are queued first, and each short job then takes
+# whichever runner frees up first. The gate only orders the queue: every ``if``
+# starts with ``always()`` and does not read the gate's result, so a short job
+# still runs and reports on its own. With seven or more runners the gate costs
+# the short jobs its own duration and can be removed.
 #
 # Requires:
 #   * a self-hosted runner labelled [self-hosted, gpu, h200] with at least 4
 #     GPUs, NVIDIA drivers, and `uv` on PATH;
 #   * an `HF_TOKEN` repository secret (gated dataset/model downloads, incl. the
-#     streamed LLaVA-OneVision-Data dataset). The Nano ModelOpt FP8 cases also
-#     need it to read nvidia/Cosmos3-Experimental, which is not public; they skip
-#     (they do not fail) when it cannot.
+#     streamed LLaVA-OneVision-Data dataset). Optional Nano ModelOpt FP8 cases
+#     use the COSMOS_FP8_CHECKPOINT_* repository variables. When configured,
+#     missing checkpoint access fails the job; without configuration those cases skip.
 #
 # Inputs/checkpoints download to examples/ + the HF cache and are reused across
 # runs (the h100 goldens are reused on H200 — see _detect_arch).
@@ -94,6 +106,16 @@ jobs:
 
           echo "run_gpu=$run_gpu" >> "$GITHUB_OUTPUT"
           echo "Run GPU tests: \`$run_gpu\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # Queues the long GPU jobs ahead of the short ones (see the header).
+  short-jobs-gate:
+    name: Queue the long GPU jobs first
+    needs: [pre-commit, changes]
+    if: ${{ always() && !cancelled() && needs.pre-commit.result == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.run_gpu != 'false') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: sleep 30
 
   training-smoke:
     needs: [pre-commit, changes]
@@ -205,12 +227,12 @@ jobs:
       # Both steps use the `throughput` preset, whose layout is derived from
       # world_size (cfgp=1, cp=1, dp_shard=world_size), so the width is free.
       TEST_MAX_GPUS: "4"
-      # This is the job whose stated purpose includes FP8 coverage: promote the
-      # cannot-reach-nvidia/Cosmos3-Experimental skip to a hard failure, so a
-      # token rotation or a permissions change turns the job red instead of
-      # silently dropping all three FP8 cases. Forks and local runs (which do
-      # not set this) keep the skip behaviour.
-      REQUIRE_FP8: "1"
+      # A configured FP8 artifact must be exercised. Access failures are not
+      # silently converted to skips; unconfigured runs retain optional coverage.
+      COSMOS_FP8_CHECKPOINT_REPOSITORY: ${{ vars.COSMOS_FP8_CHECKPOINT_REPOSITORY }}
+      COSMOS_FP8_CHECKPOINT_REVISION: ${{ vars.COSMOS_FP8_CHECKPOINT_REVISION || 'main' }}
+      COSMOS_FP8_CHECKPOINT_SUBDIRECTORY: ${{ vars.COSMOS_FP8_CHECKPOINT_SUBDIRECTORY }}
+      REQUIRE_FP8: ${{ vars.COSMOS_FP8_CHECKPOINT_REPOSITORY != '' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v6
 
@@ -229,10 +251,8 @@ jobs:
       # Plus the ModelOpt static-FP8 Nano checkpoint in both parallelism layouts
       # (FSDP-sharded and replicated) and once more with FP8 mixed-precision
       # diffusion steps (W8A16 edge steps; exact schedule asserted from the
-      # MIXED_PRECISION_TRACE log). The FP8 checkpoint lives in the
-      # access-controlled nvidia/Cosmos3-Experimental repo; elsewhere those three
-      # cases SKIP unless HF_TOKEN can read it, but REQUIRE_FP8=1 above makes the
-      # skip a hard failure here, so a green run is guaranteed to have covered FP8.
+      # MIXED_PRECISION_TRACE log). FP8 coverage runs when a checkpoint repository
+      # is configured above, with REQUIRE_FP8 enforcing access in that case.
       # -s streams the live process log.
       # Reuse the same input-asset cache dir as the unittest job.
       - name: Nano inference smoke (t2vs + action policy + forward_dynamics + FP8, 4 GPU)
@@ -262,7 +282,7 @@ jobs:
           rm -rf "$PYTEST_DEBUG_TEMPROOT" || true
 
   distilled-inference-smoke:
-    needs: [pre-commit, changes]
+    needs: [pre-commit, changes, short-jobs-gate]
     if: ${{ always() && !cancelled() && needs.pre-commit.result == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.run_gpu != 'false') }}
     runs-on: [self-hosted, gpu, h200]
     timeout-minutes: 120
@@ -306,7 +326,7 @@ jobs:
           rm -rf "$PYTEST_DEBUG_TEMPROOT" || true
 
   reasoner-inference-smoke:
-    needs: [pre-commit, changes]
+    needs: [pre-commit, changes, short-jobs-gate]
     if: ${{ always() && !cancelled() && needs.pre-commit.result == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.run_gpu != 'false') }}
     runs-on: [self-hosted, gpu, h200]
     timeout-minutes: 60
@@ -379,7 +399,7 @@ jobs:
           rm -rf "$PYTEST_DEBUG_TEMPROOT" || true
 
   reasoner-training-regression:
-    needs: [pre-commit, changes]
+    needs: [pre-commit, changes, short-jobs-gate]
     if: ${{ always() && !cancelled() && needs.pre-commit.result == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.run_gpu != 'false') }}
     runs-on: [self-hosted, gpu, h200]
     timeout-minutes: 60

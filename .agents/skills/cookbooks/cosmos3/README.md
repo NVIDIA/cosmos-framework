@@ -5,8 +5,8 @@ Simulation).
 Each cookbook README links back here for the backend(s) it supports — pick the
 backend you want to run and follow that one section.
 
-For static checkpoint FP8 export of Nano/Super video and Super base/distilled
-T2I/I2V, see the [quantization walkthroughs](quantization/README.md). They use the
+For static checkpoint FP8 export of Edge/Nano/Super video and Super base/distilled
+T2I/I2V, see the [quantization walkthroughs](../../cosmos3-quantization/SKILL.md). They use the
 local Framework environment below with ModelOpt, datasets, and notebook tooling.
 
 | Backend | Use it for | Used by |
@@ -18,7 +18,7 @@ local Framework environment below with ModelOpt, datasets, and notebook tooling.
 | [TensorRT-Edge-LLM](#tensorrt-edge-llm) | On-device TensorRT runtime for Cosmos3-Edge reasoning and DROID policy | Reasoner (Edge), Generator (Action / Policy) |
 | [Transformers](#transformers) | Hugging Face Transformers inference | Reasoner |
 | [vLLM](#vllm) | OpenAI-compatible reasoning server (image/video understanding) | Reasoner |
-| [vLLM-Omni](#vllm-omni) | OpenAI-compatible generation server (image/video/audio/action/transfer) | Generator (Audiovisual, Action, **Transfer**), Simulation ([Transfer-Auto](simulation/auto/auto.md), [Sim-Auto](simulation/auto/run_sim_auto_with_vllm_omni.ipynb), [Sim-Transfer](simulation/transfer/transfer.md#vllm-omni)) |
+| [vLLM-Omni](#vllm-omni) | OpenAI-compatible generation server (image/video/audio/action/transfer) | Generator (Audiovisual, Action, **Transfer**), Simulation ([Transfer-Auto](../../cosmos3-inference-simulation-auto/references/transfer-auto-guide.md), [Sim-Auto](../../cosmos3-inference-simulation-auto/references/sim-auto-vllm-omni.md), [Sim-Transfer](../../cosmos3-inference-simulation-transfer/references/transfer-guide.md#vllm-omni)) |
 | [Cosmos3 NIM](#cosmos3-nim) | Prebuilt NGC container serving either the Generator (image/video/action/transfer) or the Reasoner from one image | Reasoner, Generator (Audiovisual, Action, Transfer) |
 
 ## Prerequisites
@@ -41,7 +41,7 @@ local Framework environment below with ModelOpt, datasets, and notebook tooling.
   `extra_params` (TensorRT-LLM), `guardrails: false` (vLLM-Omni
   `extra_params`/`extra_args`), or `--no-guardrails` (Cosmos Framework). For the Cosmos3 NIM Generator, set `NIM_ENABLE_TEXT_GUARDRAILS=0 NIM_ENABLE_VIDEO_GUARDRAILS=0 NIM_ENABLE_SIGLIP_GUARDRAILS=0`.
 - The NIM doesn't need Hugging Face access; instead, an NGC API key is required
-  (used as `NGC_API_KEY`). You can generate one on [build.nvidia.com](https://build.nvidia.com/) or [NGC](https://catalog.ngc.nvidia.com/), then run `docker login nvcr.io` once (username `$oauthtoken`, password = your key). This repository uses the Cosmos3 NIM image `nvcr.io/nim/nvidia/cosmos3:2.1.0` for both the Generator and the Reasoner.
+  (used as `NGC_API_KEY`). You can generate one on [build.nvidia.com](https://build.nvidia.com/) or [NGC](https://catalog.ngc.nvidia.com/), then run `docker login nvcr.io` once (username `$oauthtoken`, password = your key). This repository uses the Cosmos3 NIM image `nvcr.io/nim/nvidia/cosmos3:2.2.0` for both the Generator and the Reasoner.
 - For the Cosmos Framework backend: access to `git@github.com:NVIDIA/cosmos-framework.git`.
 - Enough local disk for the venv/image, the uv cache, and the model cache. Nano
   downloads plus CUDA dependencies can take tens of GiB.
@@ -285,10 +285,47 @@ no `--visual_gen_args` override. Edge text-to-image goes to
 `/v1/images/generations` with `"output_type": "image"` in `extra_params` (video
 mode would otherwise apply Cosmos3's video negative prompt to a still); the two
 video modes go to `/v1/videos/generations`. TensorRT-LLM serves Edge for
-text-to-image, text-to-video, and image-to-video only: Edge has no audio tower, its action
-weights are not served by this pipeline, and video-to-video is validated for Nano
-and Super. Requests outside the model card's validated envelope (256p/480p,
+text-to-image, text-to-video, image-to-video, and Action (forward and inverse
+dynamics, see the Action paragraph below): Edge has no audio tower, and
+video-to-video is validated for Nano and Super. Requests outside the model card's validated envelope (256p/480p,
 50-150 frames, 12-30 FPS) still run and log an advisory line.
+
+**Cosmos3-Edge-FP8** (single GPU, static FP8). `nvidia/Cosmos3-Edge-FP8` is its own repository, so do not pass `--revision`. Edge-FP8 needs a TensorRT-LLM that contains the Cosmos3 static-FP8 path, which `release:1.4.0rc4` includes. Without `--visual_gen_args`, `trtllm-serve` starts the LLM path and image requests return 404. The YAML below turns off torch.compile, because the default warm-up fails in the static-FP8 quantization kernel:
+
+```bash
+cat > "$PWD/cosmos3-edge-fp8-1gpu.yaml" <<'EOF'
+torch_compile_config:
+  enable: false
+EOF
+
+trtllm-serve nvidia/Cosmos3-Edge-FP8 \
+  --visual_gen_args "$PWD/cosmos3-edge-fp8-1gpu.yaml" \
+  --port "$COSMOS3_TRTLLM_PORT"
+```
+
+The step policy, sampling defaults, and supported tasks are the same as Edge above: W8A16 on the first and last three denoising steps, W8A8 in between, no audio or video-to-video. The offline entry point takes the same Hub ID, run from the TensorRT-LLM checkout where the YAML above was written:
+
+```bash
+python3 examples/visual_gen/models/cosmos3/cosmos3.py \
+  --model nvidia/Cosmos3-Edge-FP8 \
+  --visual_gen_args cosmos3-edge-fp8-1gpu.yaml \
+  --prompt_file examples/visual_gen/models/cosmos3/prompts/t2v.json \
+  --output_path edge_fp8_t2v.mp4
+```
+
+MP4 output needs `ffmpeg` on the `PATH`. The requests in the VisualGen server section above can be sent to this server unchanged.
+
+Guardrails are on by default, and `release:1.4.0rc4` does not ship `cosmos_guardrail`, so the command above exits at startup with
+`Cosmos Guardrail is not installed` until you do one of two things. Either install the package, which needs access to the gated
+`nvidia/Cosmos-1.0-Guardrail` repository:
+
+```bash
+pip install cosmos_guardrail==0.3.2 && pip uninstall -y opencv-python && pip install opencv-python-headless==5.0.0.93
+```
+
+or start the server with `TRTLLM_DISABLE_COSMOS3_GUARDRAILS=1`, in which case you are responsible for deploying the model
+without guardrails. Both were verified on one RTX PRO 6000 Blackwell with text-to-image, text-to-video (832x480, 121 frames, 24 fps)
+and image-to-video requests.
 
 **Cosmos3-Super-Text2Image-4Step** (single GPU; DMD2-distilled text-to-image):
 
@@ -314,7 +351,7 @@ both out of the request. `Cosmos3-Super-Image2Video-4Step` also declares
 `use_system_prompt` unset. The text-to-image student deploys at 1024x1024, the
 shape `cosmos3-t2i-1gpu.yaml` warms; the image-to-video student deploys at the
 default 720p x 189-frame omni shape and needs no config file. The
-[distilled 4-step reference](../../cosmos3-generate-media/references/distilled-trt-llm.md)
+[distilled 4-step reference](../../cosmos3-inference-generate-media/references/distilled-trt-llm.md)
 runs both against a running server. These students cover text-to-image and
 image-to-video only; use the base checkpoints for text-to-video, video-to-video,
 and synchronized audio.
@@ -355,18 +392,42 @@ AVI, `format=auto` resolves to `safetensors`; the payload contains named `video`
 supports this payload: poll `GET /v1/videos/{id}`, then download it from
 `GET /v1/videos/{id}/content`.
 
+Action also runs on `nvidia/Cosmos3-Edge` and `nvidia/Cosmos3-Edge-FP8`. Serve
+either one as described under Edge above and send the same forward- and
+inverse-dynamics requests; the response payload and tensor shapes are the same as
+for Nano. Verified on `release:1.4.0rc4` with a single RTX PRO 6000 Blackwell on the
+checked-in AV (`av` domain) inputs, for both checkpoints: forward dynamics returns
+`video` (61, 480, 832, 3) and `action` (60, 9), and inverse dynamics returns
+`action` (60, 9). Only the `av` domain was run, and the outputs were checked for
+shape and plausibility, not scored against ground truth.
+
 ## TensorRT-LLM Reasoner
 
-OpenAI-compatible **reasoning** server for image and video understanding. Run
-TensorRT-LLM in the prebuilt
-[`nvcr.io/nvidia/tensorrt-llm/release:1.3.0rc22`](https://catalog.ngc.nvidia.com/orgs/nvidia/tensorrt-llm/containers/release)
-container, or follow the
-[TensorRT-LLM Generator source-build instructions](#tensorrt-llm-generator) to
-install TensorRT-LLM from source.
+OpenAI-compatible **reasoning** server for image and video understanding.
 Authenticate with Hugging Face before loading gated checkpoints.
 
-Install headless OpenCV in the environment that runs the server. Cosmos3
-Reasoner uses it to process vision inputs:
+**Cosmos3-Nano** and **Cosmos3-Super** run in the prebuilt
+[`nvcr.io/nvidia/tensorrt-llm/release:1.3.0rc22`](https://catalog.ngc.nvidia.com/orgs/nvidia/tensorrt-llm/containers/release)
+container.
+
+**Cosmos3-Edge** requires TensorRT-LLM >=
+[`v1.4.0rc2`](https://github.com/NVIDIA/TensorRT-LLM/releases/tag/v1.4.0rc2).
+That release includes `Cosmos3EdgeForConditionalGeneration`. `v1.4.0rc1` and
+`release:1.3.0rc22` do not. Run Edge in
+[`nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc2`](https://catalog.ngc.nvidia.com/orgs/nvidia/tensorrt-llm/containers/release/1.4.0rc2/tags).
+
+If that image is not available, build from the
+[TensorRT-LLM Generator source-build instructions](#tensorrt-llm-generator)
+and run this checkout instead of the `git checkout` line in that block. A newer
+`main` commit also includes Edge:
+
+```bash
+git checkout 39a44fab74f4cfc0d4d498be385e746fdd182872
+```
+
+Install headless OpenCV with the same `python` that provides `trtllm-serve`.
+Inside a release container, that is the container's `python`. Cosmos3 Reasoner
+uses OpenCV to process vision inputs:
 
 ```bash
 python -m pip install opencv-python-headless
@@ -374,8 +435,7 @@ python -m pip install opencv-python-headless
 
 ### Start the server
 
-Run one of these commands inside the release container or activated local
-environment.
+**Cosmos3-Nano** and **Cosmos3-Super** — run inside the release container above.
 
 **Cosmos3-Nano** (single GPU, port 8001):
 
@@ -398,11 +458,55 @@ trtllm-serve nvidia/Cosmos3-Super \
   --max_num_tokens 32768
 ```
 
+**Cosmos3-Edge** (single GPU, port 8001) — run inside `release:1.4.0rc2`:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 \
+trtllm-serve nvidia/Cosmos3-Edge \
+  --host 0.0.0.0 \
+  --port 8001 \
+  --max_num_tokens 32768
+```
+
+**Cosmos3-Edge-FP8** (single GPU, port 8001, static FP8). `nvidia/Cosmos3-Edge-FP8` is its own
+Hugging Face repository, so pass its ID to `trtllm-serve` and do not set `--revision`. The
+checkpoint carries a root `hf_quant_config.json`, so no quantization flag is needed. Run it inside
+`nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc4`, which contains the Cosmos3 static-FP8 path
+(`release:1.4.0rc2` is the BF16 minimum above and is not tested with FP8). Use a larger token budget
+than the BF16 line, and set `TRTLLM_MEDIA_ALLOWED_LOCAL_PATH` if you send `file://` media (see the
+notes below). Video requests also need the headless OpenCV install above; without it they fail with
+HTTP 400 `OpenCV (cv2) is required for video decoding`:
+
+```bash
+export TRTLLM_MEDIA_ALLOWED_LOCAL_PATH=/path/to/media   # only for file:// requests
+CUDA_VISIBLE_DEVICES=0 \
+trtllm-serve nvidia/Cosmos3-Edge-FP8 \
+  --host 0.0.0.0 \
+  --port 8001 \
+  --max_num_tokens 131072
+```
+
 The server exposes `/health` and the OpenAI-compatible API at
 `http://localhost:8001/v1`. See the
-[Reasoner TensorRT-LLM notebook](reasoner/run_with_tensorrt_llm.ipynb) for image
+[Reasoner TensorRT-LLM notebook](../../cosmos3-inference-reasoning/references/tensorrt-llm.md) for image
 and video requests.
 
+Notes for Edge on `release:1.4.0rc4` (verified on one RTX PRO 6000 Blackwell with both
+`nvidia/Cosmos3-Edge` and `nvidia/Cosmos3-Edge-FP8`):
+
+- **Local media.** The server rejects `file://` and plain-path media with
+  `Local media paths are not accepted by this server` unless it is started with
+  `TRTLLM_MEDIA_ALLOWED_LOCAL_PATH=<directory>`; files under that directory are then accepted. Alternatively send
+  `http(s)` or base64 `data:` URLs. The refusal was observed on the FP8 server; the check lives in the
+  TensorRT-LLM server, not in the checkpoint.
+- **Token budget.** With `--max_num_tokens 32768` the effective startup limit was 65,536 encoder tokens, and the
+  long Temporal Localization videos (88,000-93,600 encoder tokens) failed with HTTP 400
+  `Multimodal item requires ... encoder tokens, exceeding the effective startup maximum 65536`. With
+  `--max_num_tokens 131072`, all 19 request examples in the Reasoner notebook ran on both checkpoints.
+- **FP8 versus BF16.** FP8 is not bit-identical to BF16, and `temperature=0` is not reproducible on this setup: two
+  BF16 runs differed too (2D-grounding box, "interval" question, several trajectory points). Across one FP8 run and two
+  BF16 runs, the timestamp query and the multiple-choice answer (`A`) were the same. Treat FP8-versus-BF16 differences
+  as run-to-run variation unless a benchmark shows otherwise. Accuracy was not benchmarked.
 
 ## TensorRT-Edge-LLM
 
@@ -440,9 +544,9 @@ export ENGINE_DIR="${ENGINE_DIR:-$HOME/tensorrt-edgellm-workspace/Cosmos3-Edge/e
 
 Runnable cookbooks:
 
-- Reasoner: [`reasoner/run_with_trt_edge_llm.ipynb`](reasoner/run_with_trt_edge_llm.ipynb)
+- Reasoner: [`reasoner/run_with_trt_edge_llm.ipynb`](../../cosmos3-inference-reasoning/references/trt-edge-llm.md)
   (engines under `$ENGINE_DIR/reasoning`)
-- Policy: [`generator/action/run_policy_with_trt_edge_llm.ipynb`](generator/action/run_policy_with_trt_edge_llm.ipynb)
+- Policy: [`generator/action/run_policy_with_trt_edge_llm.ipynb`](../../cosmos3-inference-action-policy/references/trt-edge-llm.md)
   (engines under `$ENGINE_DIR/policy`)
 
 Upstream references:
@@ -491,7 +595,7 @@ uv pip install "transformers @ git+https://github.com/huggingface/transformers.g
 ```
 
 See the
-[Reasoner Transformers quickstart](reasoner/README.md#run-with-transformers)
+[Reasoner Transformers quickstart](../../cosmos3-inference-reasoning/references/reasoner-readme.md#run-with-transformers)
 for runnable Nano, Super, and Edge image examples and video input notes.
 
 ## vLLM
@@ -530,7 +634,7 @@ export VLLM_USE_DEEP_GEMM=0
 All Reasoner cookbooks talk to an OpenAI-compatible chat-completions API. After
 [installing vLLM](#vllm), run the commands below from
 `.agents/skills/cookbooks/cosmos3/reasoner` (same working directory as
-[`run_with_vllm.ipynb`](reasoner/run_with_vllm.ipynb)). That sets
+[`run_with_vllm.ipynb`](../../cosmos3-inference-reasoning/references/vllm.md)). That sets
 `$(dirname "$(pwd)")` to `<cosmos>/.agents/skills/cookbooks/cosmos3`, which matches the
 notebook's `COSMOS3_MEDIA_ROOT`.
 
@@ -547,7 +651,7 @@ vllm serve nvidia/Cosmos3-Nano \
   --port 8000
 ```
 
-**Cosmos3-Super** (four GPUs; default in [`run_with_vllm.ipynb`](reasoner/run_with_vllm.ipynb), port 8001):
+**Cosmos3-Super** (four GPUs; default in [`run_with_vllm.ipynb`](../../cosmos3-inference-reasoning/references/vllm.md), port 8001):
 
 ```bash
 export COSMOS3_MEDIA_ROOT="$(dirname "$(pwd)")"
@@ -589,13 +693,13 @@ graphs compile.
 ## vLLM-Omni
 
 OpenAI-compatible **generation** server (image/video/audio/action/transfer) for the
-Generator cookbooks and the [Transfer-Auto](simulation/auto/auto.md),
-[Sim-Auto](simulation/auto/run_sim_auto_with_vllm_omni.ipynb), and
-[Sim-Transfer](simulation/transfer/transfer.md#vllm-omni) Simulation cookbooks. For the
-Sim-Transfer model, use its [Docker setup and server instructions](simulation/transfer/transfer.md#vllm-omni)
-or the [runnable notebook](simulation/transfer/run_transfer_with_vllm_omni.ipynb).
+Generator cookbooks and the [Transfer-Auto](../../cosmos3-inference-simulation-auto/references/transfer-auto-guide.md),
+[Sim-Auto](../../cosmos3-inference-simulation-auto/references/sim-auto-vllm-omni.md), and
+[Sim-Transfer](../../cosmos3-inference-simulation-transfer/references/transfer-guide.md#vllm-omni) Simulation cookbooks. For the
+Sim-Transfer model, use its [Docker setup and server instructions](../../cosmos3-inference-simulation-transfer/references/transfer-guide.md#vllm-omni)
+or the [runnable notebook](../../cosmos3-inference-simulation-transfer/references/vllm-omni.md).
 
-For Sim-Auto, use the [dedicated notebook](simulation/auto/run_sim_auto_with_vllm_omni.ipynb)
+For Sim-Auto, use the [dedicated notebook](../../cosmos3-inference-simulation-auto/references/sim-auto-vllm-omni.md)
 for its Docker runtime, HTTP server setup, the shared seven-camera daytime sample,
 and output validation. It generates 297 frames per camera at 30 FPS with seed 0 and
 tensor parallel size 1, alone or with joint LiDAR.
@@ -839,7 +943,7 @@ docker run -d --name cosmos3-generator \
   -e NIM_MODEL_VARIANT=nano \
   -e NIM_PERF_PROFILE=latency \
   -v "$LOCAL_NIM_CACHE:/opt/nim/.cache" \
-  nvcr.io/nim/nvidia/cosmos3:2.1.0
+  nvcr.io/nim/nvidia/cosmos3:2.2.0
 ```
 
 Set `NIM_MODEL_TYPE=reasoner` for the Reasoner runtime. `NIM_MODEL_VARIANT`

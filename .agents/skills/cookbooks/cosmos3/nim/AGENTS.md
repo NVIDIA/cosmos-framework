@@ -5,7 +5,7 @@ SPDX-License-Identifier: OpenMDW-1.1 -->
 
 These instructions help customers deploy, call, and troubleshoot the Cosmos3
 NIM from this public documentation directory. For the guided
-workflow, load `.agents/skills/cosmos3-nim-user/SKILL.md`.
+workflow, load the repository skill `../../../cosmos3-inference-nim/SKILL.md` (`cosmos3-inference-nim`).
 
 ## Default behavior
 
@@ -19,6 +19,10 @@ workflow, load `.agents/skills/cosmos3-nim-user/SKILL.md`.
 - Say whether a conclusion comes from the documentation or from output observed
   on the customer's endpoint. A single run or a timeout value is not expected
   service latency.
+
+For Reasoner tuning, use `configuration.md`: shared speculation controls apply
+to ordinary and streaming requests. Start video decoding at one process and
+compare TTFT, ITL, and memory before increasing concurrency.
 
 ## Safety
 
