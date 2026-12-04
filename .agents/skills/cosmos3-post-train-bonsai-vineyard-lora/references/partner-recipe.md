@@ -15,6 +15,16 @@ the partner’s original results. The commands under Pipeline are the partner’
 [pull request #424](https://github.com/NVIDIA/cosmos-framework/pull/424), kept for reference only.
 The skill packages the equivalent commands for stock Framework, and no other clone of the Framework is needed.
 
+> **Skill note (not in the source):** this page is the partner’s recipe page from
+> [pull request #424](https://github.com/NVIDIA/cosmos-framework/pull/424) (`docs/transfer_multicontrol_lora_nano.md`
+> there). The paragraph above, the notes marked like this one and the table under Media requirements are additions.
+> Changed in place: the status line; the two Framework rows, where the source had a placeholder for the recipe
+> commit; relative link targets; and the names of the experiment file, the TOML, `make_specs.py`, `score.py` and
+> `make_media.py` and the dry-run command, which now name this skill’s files. The notes under Pipeline and
+> Prerequisites replace the two sentences that introduced the Pipeline commands and the two command blocks under
+> Prerequisites (clone, checkout, `uv sync` and an `LD_LIBRARY_PATH` reset; the `COSMOS_FRAMEWORK_DIR` export and
+> the old launcher line).
+
 You post-train one LoRA on Cosmos3-Nano that turns a seed image, a segmentation video, a depth video, or
 segmentation + depth together into a 720p driving video of an agricultural field. You train on 50 ten-second
 clips from a front camera on a farm robot in a vineyard, and score the held-out day against the released
@@ -66,13 +76,14 @@ run down a row; the Results tables are the aggregate.
 | 5     | Generate the held-out panel (48) and the stretch clips (16) with base and post-trained checkpoints, score them, regenerate the media. | ~3 h on 1 GPU                |
 
 > **Skill note (not in the source):** the block below is the partner’s original command sequence from
-> [pull request #424](https://github.com/NVIDIA/cosmos-framework/pull/424), kept for reference. Do not run it on a stock
-> checkout: the launcher and the `examples/transfer_multicontrol_lora_nano/` helpers it names were part of that
-> submission and now live in this skill. To run a stage, use [training and export](training.md) for stages 1, 3
-> and 4, the [one-clip comparison](held-out-evaluation.md) for the stage 2 and stage 4 checks, and the
+> [pull request #424](https://github.com/NVIDIA/cosmos-framework/pull/424), quoted as text for reference. Do not run
+> it on a stock checkout: the launcher and the `examples/transfer_multicontrol_lora_nano/` helpers it names were part
+> of that submission. Their counterparts in this skill are [`scripts/train.sh`](../scripts/train.sh) and the helpers
+> under `scripts/benchmark/`. To run a stage, use [training and export](training.md) for stages 1, 3 and 4, the
+> [one-clip comparison](held-out-evaluation.md) for the stage 2 and stage 4 checks, and the
 > [full benchmark](full-benchmark.md) for stage 5.
 
-```bash
+```text
 R=examples/transfer_multicontrol_lora_nano
 RUN_DIR=outputs/train/cosmos3/sft/transfer_multicontrol_lora_nano
 INFER="python -m cosmos_framework.scripts.inference --parallelism-preset=latency --no-guardrails --seed 2026"
@@ -135,12 +146,13 @@ install it (see the guide's [CUDA Issue](../../../../docs/setup.md#cuda-issue)).
 | ~200 GB disk                      | Base weights + DCP conversion (~35 GB each), dataset (1.9 GB), 6 LoRA checkpoints, one export (~31 GB)                                                                                                                                                                                                                                                            |
 | `/dev/shm` ≥ 200 GB               | The seg/depth loaders pass ~1.35 GB samples through shared memory (the launcher warns below that)                                                                                                                                                                                                                                                                 |
 
-> **Skill note (not in the source):** plan more disk than the ~200 GB above. On current Framework one training
-> checkpoint is about 58 GB (measured on a three-GPU, 10-step run of this recipe), and the default run saves six.
-> Training starts with the skill launcher, [`scripts/train.sh`](../scripts/train.sh). `DATASET_PATH` (default
-> `examples/data/bonsai-vineyard-sample`) is the downloaded dataset as is, and `BASE_CHECKPOINT_PATH` defaults to
-> `examples/checkpoints/Cosmos3-Nano`. Export either to override. The [training guide](training.md) lists every
-> setting.
+> **Skill note (not in the source):** plan more disk than the ~200 GB above. One training checkpoint is about
+> 58 GB (measured 2026-12-03 on three H100 GPUs, 10-step run, Framework `a2e0cc1`; the eight-GPU size was not
+> measured), and a `--full` run saves six. Training starts with the skill launcher,
+> [`scripts/train.sh`](../scripts/train.sh), which keeps the two defaults the source states here: `DATASET_PATH`
+> (default `examples/data/bonsai-vineyard-sample`) is the downloaded dataset as is, and `BASE_CHECKPOINT_PATH`
+> defaults to `examples/checkpoints/Cosmos3-Nano`. Export either to override. See the
+> [training guide](training.md) for the launcher settings.
 
 ## Dataset
 
@@ -159,7 +171,7 @@ frames, resolution and conditioning.
 
 | Split      | Content                                                                                                                                                                                                                                                                                        |
 | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Smoke      | One held-out clip, `vineyard_test_021`, seg + depth only (`scripts/benchmark/make_specs.py --set smoke`).                                                                                                                                                                                      |
+| Smoke      | One held-out clip, `vineyard_test_021`, seg + depth only (`scripts/benchmark/make_specs.py --set smoke` in this skill). An install check, not a result.                                                                                                                                        |
 | Train      | 50 clips from 18 recordings on three days: 25 straight, 20 turns, 5 curves.                                                                                                                                                                                                                    |
 | Validation | 32 clips from 8 other recordings on two of the same days, chosen turn-rich.                                                                                                                                                                                                                    |
 | Held-out   | 50 clips from every recording of a fourth day, never seen in training. The eval panel is 6 of them (3 straight, 3 turn), `vineyard_test_000`, `002`, `005`, `009`, `021`, `027`, chosen before any output was generated and pinned by the `eval_panel` column of the dataset's `metadata.csv`. |
@@ -278,8 +290,10 @@ Top: seg control, ground truth. Bottom: base, post-trained. Same settings as the
 
 ### Media requirements
 
-- Every media file regenerates with Stage 5 above (`scripts/benchmark/make_media.py`): MP4 source, poster JPG and GIF fallback
-  (480 px, 7.5 fps), 15 fps, the same 61-frame trim and encoding on every panel.
+- Every media file regenerates with Stage 5 above
+  ([`scripts/benchmark/make_media.py`](../scripts/benchmark/make_media.py) in this skill, run by the
+  [full benchmark](full-benchmark.md)): MP4 source, poster JPG and GIF fallback (480 px, 7.5 fps), 15 fps, the same
+  61-frame trim and encoding on every panel.
 - All clips come from the released dataset; none of the media uses data outside it.
 
 | Comparison                          | Animation                                                         | Video                                                             | Still                                                                       |
