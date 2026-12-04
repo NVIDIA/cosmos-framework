@@ -885,3 +885,95 @@ def test_action_prompt_json_formatter_matches_video_json_common_metadata() -> No
     assert action_prompt["actions"][0]["time"] == video_prompt["actions"][0]["time"]
     assert action_prompt["actions"][0]["description"] == video_prompt["actions"][0]["description"]
     assert action_prompt["actions"][0]["idle_frame"] == "3 out of 22."
+
+
+def _assert_dicts_equal(actual: dict, expected: dict) -> None:
+    assert actual.keys() == expected.keys()
+    for key in expected:
+        left, right = actual[key], expected[key]
+        if isinstance(left, torch.Tensor):
+            assert isinstance(right, torch.Tensor)
+            assert torch.equal(left, right), f"key '{key}' differs"
+        else:
+            assert left == right, f"key '{key}' differs"
+
+
+def _zero_tail_video(num_frames: int = 33, h: int = 270, w: int = 368) -> torch.Tensor:
+    video = torch.zeros(3, num_frames, h, w, dtype=torch.uint8)
+    video[:, 0] = torch.randint(0, 256, (3, h, w), dtype=torch.uint8)
+    return video
+
+
+def _spy_video_resize(monkeypatch: pytest.MonkeyPatch, pipeline: ActionTransformPipeline) -> list[torch.Size]:
+    seen: list[torch.Size] = []
+    original = pipeline.video_resize
+
+    def spy(data_dict, resolution):
+        seen.append(data_dict["video"].shape)
+        return original(data_dict, resolution)
+
+    monkeypatch.setattr(pipeline, "video_resize", spy)
+    return seen
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("num_frames", [3, 4, 33])
+def test_prepare_video_zero_placeholder_frames_match_full_resize(
+    monkeypatch: pytest.MonkeyPatch, num_frames: int
+) -> None:
+    # RoboLab-style clip (one real frame plus zero placeholders, at a size that
+    # needs both resize and reflection padding) must equal the full per-frame path.
+    pipeline = ActionTransformPipeline()
+    full_resize = pipeline.video_resize
+    seen = _spy_video_resize(monkeypatch, pipeline)
+
+    video = _zero_tail_video(num_frames=num_frames)
+    fast, num_views = pipeline._prepare_video({"video": video}, "256")
+    full = full_resize({"video": video.clone()}, "256")
+
+    assert num_views is None
+    assert len(seen) == 1 and seen[0][1] == 2
+    _assert_dicts_equal(fast, full)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_prepare_video_nonzero_tail_takes_full_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    pipeline = ActionTransformPipeline()
+    full_resize = pipeline.video_resize
+    seen = _spy_video_resize(monkeypatch, pipeline)
+
+    video = _zero_tail_video()
+    video[:, 5] = 1
+    result, _ = pipeline._prepare_video({"video": video}, "256")
+    expected = full_resize({"video": video.clone()}, "256")
+    assert seen[0][1] == video.shape[1]
+    _assert_dicts_equal(result, expected)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("video_kind", ["short_clip", "single_frame"])
+def test_prepare_video_without_zero_tail_shape_takes_full_path(
+    monkeypatch: pytest.MonkeyPatch, video_kind: str
+) -> None:
+    pipeline = ActionTransformPipeline()
+    full_resize = pipeline.video_resize
+    calls: list[int] = []
+    original = ActionTransformPipeline._resize_zero_tail_video
+
+    def spy(self, data_dict, v, resolution):
+        calls.append(v.shape[1])
+        return original(self, data_dict, v, resolution)
+
+    monkeypatch.setattr(ActionTransformPipeline, "_resize_zero_tail_video", spy)
+
+    if video_kind == "short_clip":
+        video = _zero_tail_video(num_frames=2)
+    else:
+        video = torch.randint(0, 256, (3, 270, 368), dtype=torch.uint8)
+    result, _ = pipeline._prepare_video({"video": video}, "256")
+    expected = full_resize({"video": video.clone()}, "256")
+    assert not calls
+    _assert_dicts_equal(result, expected)

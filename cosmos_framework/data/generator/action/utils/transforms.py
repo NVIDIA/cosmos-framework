@@ -717,6 +717,9 @@ class ActionTransformPipeline:
         """Resize camera clips onto one canvas while preserving the full prompt horizon."""
         camera_videos = data_dict.pop("camera_videos", None)
         if camera_videos is None:
+            video = data_dict.get("video")
+            if isinstance(video, torch.Tensor) and video.ndim == 4 and video.shape[1] >= 3 and not video[:, 1:].any():
+                return self._resize_zero_tail_video(data_dict, video, resolution), None
             return self.video_resize(data_dict, resolution), None
 
         if not camera_videos or any(view.ndim != 4 for view in camera_videos):
@@ -737,6 +740,25 @@ class ActionTransformPipeline:
         data_dict["image_size"] = torch.tensor([target_h, target_w, target_h, target_w], dtype=torch.float)
         data_dict["video_num_frames"] = frames_per_view
         return data_dict, num_views
+
+    def _resize_zero_tail_video(self, data_dict: dict, video: torch.Tensor, resolution: str | None) -> dict:
+        """Resize a [C,T,H,W] clip whose frames after the first are all zeros.
+
+        Policy servers send clips with one real frame plus zero placeholder
+        frames (e.g. RoboLab's 1 + 32 zeros). Resize and reflection pad are
+        per-frame, so every zero frame resizes to the same output; resizing
+        frame 0 and one zero frame and repeating the latter is identical to
+        resizing all T.
+
+        The video tensor is the only T-dependent output of ``video_resize``.
+        """
+        num_frames = video.shape[1]
+        head = dict(data_dict)
+        head["video"] = video[:, :2]
+        result = self.video_resize(head, resolution)
+        resized = result["video"]
+        result["video"] = torch.cat([resized[:, :1], resized[:, 1:2].expand(-1, num_frames - 1, -1, -1)], dim=1)
+        return result
 
     def _finalize_video_layout(self, data_dict: dict, mode: object, num_views: int | None) -> int:
         """Select Policy observations after prompt formatting and attach the camera layout."""
