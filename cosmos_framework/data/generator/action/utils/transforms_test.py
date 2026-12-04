@@ -888,6 +888,7 @@ def test_action_prompt_json_formatter_matches_video_json_common_metadata() -> No
 
 
 def _assert_dicts_equal(actual: dict, expected: dict) -> None:
+    """Assert both dicts have the same keys and equal values, comparing tensors exactly."""
     assert actual.keys() == expected.keys()
     for key in expected:
         left, right = actual[key], expected[key]
@@ -899,12 +900,18 @@ def _assert_dicts_equal(actual: dict, expected: dict) -> None:
 
 
 def _zero_tail_video(num_frames: int = 33, h: int = 270, w: int = 368) -> torch.Tensor:
+    """Return a uint8 [3,T,H,W] clip with a random frame 0 and zeros in every later frame."""
     video = torch.zeros(3, num_frames, h, w, dtype=torch.uint8)
     video[:, 0] = torch.randint(0, 256, (3, h, w), dtype=torch.uint8)
     return video
 
 
 def _spy_video_resize(monkeypatch: pytest.MonkeyPatch, pipeline: ActionTransformPipeline) -> list[torch.Size]:
+    """Wrap ``pipeline.video_resize`` and return the list of video shapes it receives.
+
+    The fast path and the full path give identical outputs, so comparing results can't show
+    which one ran. The recorded frame counts can: 2 frames for the fast path, all T for the full one.
+    """
     seen: list[torch.Size] = []
     original = pipeline.video_resize
 
@@ -922,8 +929,10 @@ def _spy_video_resize(monkeypatch: pytest.MonkeyPatch, pipeline: ActionTransform
 def test_prepare_video_zero_placeholder_frames_match_full_resize(
     monkeypatch: pytest.MonkeyPatch, num_frames: int
 ) -> None:
-    # RoboLab-style clip (one real frame plus zero placeholders, at a size that
-    # needs both resize and reflection padding) must equal the full per-frame path.
+    """A clip with one real frame and zero placeholders takes the fast path and matches the full resize.
+
+    The spy checks that only 2 frames were resized, so the test fails if the fast path stops being taken.
+    """
     pipeline = ActionTransformPipeline()
     full_resize = pipeline.video_resize
     seen = _spy_video_resize(monkeypatch, pipeline)
@@ -940,6 +949,7 @@ def test_prepare_video_zero_placeholder_frames_match_full_resize(
 @pytest.mark.L0
 @pytest.mark.CPU
 def test_prepare_video_nonzero_tail_takes_full_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A clip with a non-zero frame after the first resizes all frames and matches the full resize."""
     pipeline = ActionTransformPipeline()
     full_resize = pipeline.video_resize
     seen = _spy_video_resize(monkeypatch, pipeline)
@@ -958,6 +968,10 @@ def test_prepare_video_nonzero_tail_takes_full_path(monkeypatch: pytest.MonkeyPa
 def test_prepare_video_without_zero_tail_shape_takes_full_path(
     monkeypatch: pytest.MonkeyPatch, video_kind: str
 ) -> None:
+    """Clips with fewer than 3 frames and 3-D inputs never reach the fast-path helper.
+
+    For a 2-frame clip both paths resize 2 frames, so the spy is on the helper, not on ``video_resize``.
+    """
     pipeline = ActionTransformPipeline()
     full_resize = pipeline.video_resize
     calls: list[int] = []
