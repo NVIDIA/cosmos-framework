@@ -13,7 +13,7 @@
 # A single ``pre-commit`` (lint) job and a changed-path check run first. The GPU
 # jobs wait on both, so the self-hosted runner is never spent on a lint-failing
 # commit or on a change limited to ``.agents/**`` and Markdown files. The
-# relevant docs, cookbook, and WSM workflows still validate those changes.
+# docs and cookbook workflows still validate those changes.
 # The GPU jobs then run on the four self-hosted runners:
 #   * training-smoke                — Nano SFT pipeline (convert -> train 5 -> export -> t2i)
 #   * generator-training-regression — vision_sft_nano loss vs goldens
