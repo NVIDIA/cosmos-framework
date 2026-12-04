@@ -8,8 +8,8 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "failuregen"
 version = "0.1.0"
-description = "Generate matched robot failure and control rollouts with a Cosmos3 forward-dynamics model"
-readme = {text = "Generate robot failure videos with the adapted Cosmos3-Nano forward-dynamics checkpoint. See the recipe README two directories above this package.", content-type = "text/markdown"}
+description = "Generate candidate robot video continuations from transferred actions with a Cosmos3 forward-dynamics model"
+readme = {text = "Generate candidate robot video continuations with the adapted Cosmos3-Nano forward-dynamics checkpoint. See the recipe README two directories above this package.", content-type = "text/markdown"}
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",

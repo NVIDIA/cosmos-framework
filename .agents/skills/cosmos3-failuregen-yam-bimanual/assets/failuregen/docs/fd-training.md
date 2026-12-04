@@ -1,10 +1,13 @@
 # Optional FD adaptation for new data
 
-The README workflow uses the adapted FD checkpoint supplied with the HF release.
-**FD training is needed only when using new or different data.** No training is
-needed for the supplied example dataset and matching adapted checkpoint. The README workflow
-includes the original YAM EEF adaptation commands in one fully commented block. This is dynamics-model adaptation, separate from
-any downstream failure-detector training.
+The README workflow uses the supplied adapted FD checkpoint.
+**The default inference examples require no training.** The README includes a
+commented YAM EEF adaptation template for compatible training data. Use it when
+the supplied checkpoint is unsuitable for another robot, scene, or action
+representation, or when conducting a separate adaptation experiment. This
+FD/ID dynamics-model adaptation is separate from downstream failure-detector
+training. The compact inference bundle omits the original annotations and full
+EEF training export; it is not a complete training-reproduction package.
 
 ## Prepare the new data
 
@@ -38,9 +41,9 @@ It executes the following stages in order:
 5. Validate the completed checkpoint and switch the dataset, prepared bundle,
    checkpoint, and generation output paths together.
 
-For the original 4,970-window bundle, four passes require
+With 4,970 training windows, four passes require
 `ceil(4 * 4970 / 16) = 1243` updates. New data changes the window count and budget.
-The original recipe uses BF16, four-way data sharding, selective activation
+The training configuration uses BF16, four-way data sharding, selective activation
 checkpointing, and seeded 50/50 FD/ID sampling. Failure generation uses FD.
 Compilation and unsupported trainer diagnostics are disabled in this recipe.
 

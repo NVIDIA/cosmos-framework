@@ -1,7 +1,5 @@
 {
   "version": 1,
-  "source_batch": "job3218072",
-  "labeling_set": "labeler-job3218072",
   "families": [
     {
       "id": "handover_drop_eval_ep42",

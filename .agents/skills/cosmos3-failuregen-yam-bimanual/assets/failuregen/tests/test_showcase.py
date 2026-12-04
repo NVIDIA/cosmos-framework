@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 from failuregen import showcase
 from failuregen.plan import load
+from failuregen.release import label_free_metadata
 from failuregen.yam_training.contract import EEF_CONTRACT, file_sha256
 from PIL import Image
 
@@ -161,4 +162,31 @@ def test_fixed_examples_still_require_matching_prepared_bundle(bundle):
 def test_fixed_examples_still_check_state_hashes(bundle):
     (bundle["prepared"] / "42.npz").write_bytes(b"changed states")
     with pytest.raises(ValueError, match="Prepared states changed"):
+        showcase.prepare(**bundle)
+
+
+def test_label_free_release_prepares_without_episode_annotations(bundle):
+    manifest_path = bundle["prepared"] / "manifest.json"
+    contract_path = bundle["run_dir"] / "yam_training_contract.json"
+    manifest, contract = label_free_metadata(manifest_path.read_bytes(), contract_path.read_bytes())
+    manifest_path.write_bytes(manifest)
+    contract_path.write_bytes(contract)
+    result = showcase.prepare(**bundle)
+    assert result["n_clips"] == 3
+    for job in result["jobs"]:
+        generated = json.loads((bundle["output"] / job["manifest"]).read_text())
+        assert all("annotations_sha256" not in r["provenance"] for r in generated["runs"])
+
+
+def test_label_free_release_rejects_reintroduced_episode_labels(bundle):
+    manifest_path = bundle["prepared"] / "manifest.json"
+    contract_path = bundle["run_dir"] / "yam_training_contract.json"
+    manifest_bytes, contract_bytes = label_free_metadata(manifest_path.read_bytes(), contract_path.read_bytes())
+    manifest = json.loads(manifest_bytes)
+    manifest["episodes"][0]["outcome"] = "failed_pickup"
+    manifest_path.write_text(json.dumps(manifest))
+    contract = json.loads(contract_bytes)
+    contract["prepared_manifest_sha256"] = file_sha256(manifest_path)
+    contract_path.write_text(json.dumps(contract))
+    with pytest.raises(ValueError, match="Invalid label-free inference metadata"):
         showcase.prepare(**bundle)

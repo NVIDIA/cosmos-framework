@@ -117,9 +117,10 @@ def prepare(
         seed=seed,
         stats_sha256=manifest["stats_sha256"],
         states_sha256=ep["states_sha256"],
-        annotations_sha256=manifest["annotations_sha256"],
         timing_verified_visually=manifest["timing_verified_visually"],
     )
+    if "annotations_sha256" in manifest:
+        record["annotations_sha256"] = manifest["annotations_sha256"]
     (output / "replay.json").write_text(json.dumps(record, indent=2) + "\n")
     (output / "telemetry.json").write_text(
         json.dumps(

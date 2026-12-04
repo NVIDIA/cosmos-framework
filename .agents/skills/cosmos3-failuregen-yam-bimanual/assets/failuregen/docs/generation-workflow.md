@@ -9,7 +9,8 @@ bundle. Preparing new recordings and selecting new pairs are separate workflows.
 
 ## Workflow components
 
-Paths below are relative to this repository.
+Code and configuration paths below are relative to `assets/failuregen/`;
+documentation links are relative to this guide.
 
 | Stage                 | Component                                                                       | Purpose                                                                              |
 | --------------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
@@ -20,7 +21,7 @@ Paths below are relative to this repository.
 | Prepare the examples  | `src/failuregen/showcase.py` and `configs/showcase.json`                        | Use the three supplied pairs and timestamps without reading annotation documents.    |
 | Generate video        | `src/failuregen/adapters/cosmos.py`                                             | Run Cosmos with prepared 20-D actions and the adapted checkpoint.                    |
 
-[Code provenance](code-provenance.json) records source revisions and file hashes.
+[Package checksums](code-provenance.json) list the source and configuration files.
 
 ## Prepare robot actions
 
@@ -43,7 +44,8 @@ Normalize each action dimension using
 `2 * (a - q01) / max(q99 - q01, 1e-8) - 1`, without clipping. Generation must
 reuse the statistics associated with its checkpoint.
 
-FD training is needed only when using new or different data. See the
+The supplied checkpoint needs no additional training for the three examples.
+For a separate dynamics-adaptation experiment, see the
 [FD training guide](fd-training.md) for the required export contents, preparation,
 and optional adaptation commands. The README workflow downloads an already adapted
 checkpoint and matching inputs from Hugging Face.
@@ -52,11 +54,11 @@ checkpoint and matching inputs from Hugging Face.
 
 The README workflow uses these fixed windows, all with seed 0:
 
-| Failure type  | Donor episode · start | Host episode · start |
-| ------------- | --------------------- | -------------------- |
-| Handover drop | 42 · 10.6 s           | 79 · 10.8 s          |
-| Pickup miss   | 40 · 7.2 s            | 43 · 4.4 s           |
-| Pickup slip   | 61 · 8.6 s            | 46 · 7.6 s           |
+| Intended failure transfer | Donor episode · start | Host episode · start |
+| ------------------------- | --------------------- | -------------------- |
+| Handover drop             | 42 · 10.6 s           | 79 · 10.8 s          |
+| Pickup miss               | 40 · 7.2 s            | 43 · 4.4 s           |
+| Pickup slip               | 61 · 8.6 s            | 46 · 7.6 s           |
 
 For automatic selection, reviewed failure intervals identify donor events, and
 task phases locate the motion preceding each event. A donor window must contain
@@ -67,7 +69,9 @@ and enough recorded actions for a complete window. The EEF planner compares
 end-effector position, orientation, and gripper state at the transfer point to
 rank compatible windows. This geometric score is not a prediction of generation
 success. The README workflow validates its supplied windows instead of rerunning this
-selection process.
+selection process. The inference export omits episode outcome annotations, so
+the fixed-example path checks the saved windows, training splits, and input
+hashes; it does not independently certify a host's outcome from labels.
 
 ## Keep inputs and checkpoint compatible
 
@@ -79,6 +83,11 @@ statistics, model configuration, and checkpoint. See the
 20-D EEF contract, and the 32-domain model configuration. Preparation also checks
 the selected state files and checkpoint metadata. Use the checkpoint's matching
 prepared bundle; do not rewrite its contract to accept different inputs.
+
+The inference manifest contains technical episode metadata without outcome
+annotations. Fixed donor/host windows are supplied in the example recipes and
+used without consulting episode outcomes. Keep the checkpoint, prepared state
+archives, and normalization statistics together to preserve action compatibility.
 
 Use Cosmos framework revision `cf5d68c00d97ccd2480a2320ed652b92dec63102`, recorded
 in the training contract. A different revision may have an incompatible model
@@ -97,8 +106,9 @@ actions, 30 sampling steps, guidance 1.0, shift 10.0, and throughput parallelism
 
 The camera canvas is 960×960, with the overhead view above the two wrist views;
 the framework resolution tier is `image_size=720`. Each example has 16 actions
-and 17 observation frames at 5 Hz, covering a 3.2-second continuation. Running
-the README workflow requires a machine with four GB200 GPUs.
+and 17 observation frames at 5 Hz, covering timestamps 0–3.2 seconds. At 5 FPS,
+the encoded video plays for 3.4 seconds. The reference configuration uses four
+GB200 GPUs; other configurations have not been validated.
 
 ## Inspect the results
 
@@ -107,8 +117,6 @@ consistency, visual validity, and the event that actually occurs. A generated
 clip can show the intended failure, a different failure, or no failure.
 Use the [annotation guide](annotation-format.md) when labeling those outcomes.
 
-The three example inputs were checked against their reference action sequences,
-and the notebook author confirmed successful generation of all three examples
-on October 14, 2026. [Source notebook validation](notebook-validation.md) records
-additional execution and playback checks for the upstream presentation changes.
-Regenerated videos need not be bit-identical across hardware or framework versions.
+See [Validate your run](notebook-validation.md) for input checks, expected
+outputs, and troubleshooting. Generated videos can vary across hardware or
+framework versions.
