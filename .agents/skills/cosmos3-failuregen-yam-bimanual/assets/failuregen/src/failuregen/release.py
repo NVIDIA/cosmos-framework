@@ -11,6 +11,52 @@ from pathlib import Path
 
 import yaml
 
+LABEL_FREE_INFERENCE = {"format_version": 1, "episode_labels_removed": True}
+INFERENCE_EPISODE_FIELDS = frozenset(
+    {
+        "episode",
+        "split",
+        "states",
+        "states_sha256",
+        "source_sha256",
+        "source_rows",
+        "frames",
+        "videos",
+        "timestamp_grid_max_error_seconds",
+        "video_sizes",
+        "valid_starts",
+        "caption",
+        "eef_source",
+        "eef_source_sha256",
+    }
+)
+
+
+def label_free_metadata(manifest_bytes: bytes, contract_bytes: bytes) -> tuple[bytes, bytes]:
+    """Export inference metadata without copying episode annotations.
+
+    Keep the training inputs intact and record this release-only migration in
+    the exported contract. Weights, action archives, and statistics are unchanged.
+    """
+    manifest = json.loads(manifest_bytes)
+    contract = json.loads(contract_bytes)
+    source_hash = hashlib.sha256(manifest_bytes).hexdigest()
+    if contract["prepared_manifest_sha256"] != source_hash:
+        raise ValueError("Source manifest differs from the training contract")
+    manifest.pop("annotations", None)
+    manifest.pop("annotations_sha256", None)
+    manifest["episodes"] = [
+        {key: value for key, value in episode.items() if key in INFERENCE_EPISODE_FIELDS}
+        for episode in manifest["episodes"]
+    ]
+    manifest["inference_export"] = dict(LABEL_FREE_INFERENCE)
+    clean_manifest = (json.dumps(manifest, indent=2) + "\n").encode()
+    contract["inference_export"] = dict(LABEL_FREE_INFERENCE)
+    contract["source_prepared_manifest_sha256"] = source_hash
+    contract["source_training_contract_sha256"] = hashlib.sha256(contract_bytes).hexdigest()
+    contract["prepared_manifest_sha256"] = hashlib.sha256(clean_manifest).hexdigest()
+    return clean_manifest, (json.dumps(contract, indent=2) + "\n").encode()
+
 
 def materialize_run(bundle: Path, output: Path) -> Path:
     """Write a local runtime config while preserving the original data contract."""

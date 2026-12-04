@@ -8,9 +8,10 @@
 
 **Description.** FailureGen reuses motion from a real robot failure in another
 recorded scene, then uses a post-trained Cosmos3-Nano forward-dynamics (FD) model
-to predict what happens. This recipe generates three continuations for a dual-arm
-YAM robot: handover drop, pickup miss, and pickup slip. Each generated video is
-compared with its recorded donor and host.
+to predict a video continuation. This recipe demonstrates three intended failure
+transfers for a dual-arm YAM robot: handover drop, pickup miss, and pickup slip.
+Each generated video is compared with its recorded donor and host to inspect
+the event that actually occurs.
 
 **Value.** A reader gets three synthetic videos, the actions that conditioned
 them, and source/checkpoint provenance for review. The supplied adapted checkpoint
@@ -32,9 +33,9 @@ and object appearance.
 | [Watch pickup-miss donor](assets/examples/pickup_miss/donor.mp4) · [host](assets/examples/pickup_miss/host.mp4)       | Donor 40 at 7.2 s → host 43 at 4.4 s; transfer the left arm. |
 | [Watch pickup-slip donor](assets/examples/pickup_slip/donor.mp4) · [host](assets/examples/pickup_slip/host.mp4)       | Donor 61 at 8.6 s → host 46 at 7.6 s; transfer the left arm. |
 
-| Model                                                                                                                                                                                                                      | Workload                              | Use case                                                                                |
-| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- | --------------------------------------------------------------------------------------- |
-| Adapted Cosmos3-Nano FD checkpoint, [`nvidia/failure-gen-yam-bimanual` @ `eb236695a05af0c4977554baf004162159a7bb99`](https://huggingface.co/nvidia/failure-gen-yam-bimanual/tree/eb236695a05af0c4977554baf004162159a7bb99) | Three fixed failure transfers, seed 0 | Host image, transferred robot actions, and neutral task text in; video continuation out |
+| Model                                                                                                                                                                                                                                          | Workload                              | Use case                                                                                |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- | --------------------------------------------------------------------------------------- |
+| Adapted Cosmos3-Nano FD checkpoint, [`nvidia/failure-gen-yam-bimanual-inference` @ `97c2dd19d639232c38d25a9c129a17b83239c770`](https://huggingface.co/nvidia/failure-gen-yam-bimanual-inference/tree/97c2dd19d639232c38d25a9c129a17b83239c770) | Three fixed failure transfers, seed 0 | Host image, transferred robot actions, and neutral task text in; video continuation out |
 
 ## What You'll Build
 
@@ -64,14 +65,15 @@ neutral. The generated outcome can be the intended failure, another failure, or 
 | 4     | Generate the three continuations with the adapted Cosmos FD checkpoint.       | four GB200 GPUs   |
 | 5     | Compare donor → host → generated and inspect the actual outcomes.             | no                |
 
-For new or different data, labeling, action preparation, and FD post-training come
-before this pipeline. Those steps are already complete for the supplied examples.
+For other recordings, prepare compatible actions and reviewed annotations, and
+adapt the dynamics model when the existing checkpoint is unsuitable. The supplied
+examples already have matching prepared inputs and an adapted checkpoint.
 
 ## Prerequisites
 
 ### Hardware
 
-The recorded generation run used **four NVIDIA GB200 GPUs on one node**.
+Use **four NVIDIA GB200 GPUs on one node** for the reference configuration.
 
 ### Run the example
 
@@ -80,19 +82,20 @@ The runtime and model loader must match framework revision
 `cf5d68c00d97ccd2480a2320ed652b92dec63102`, as recorded in the checkpoint's
 training contract.
 
-From the cosmos-framework repository root, enter the recipe’s
-`assets/failuregen/` directory, install the package into that Cosmos environment,
-and point it at the compatible framework checkout:
+From the cosmos-framework repository root, enter the recipe's package directory
+and install it into the compatible Cosmos environment. Set `FAILUREGEN_FRAMEWORK`
+to a checkout of the pinned revision above; it can be a separate checkout or
+worktree from the repository containing this recipe:
 
 ```bash
 cd .agents/skills/cosmos3-failuregen-yam-bimanual/assets/failuregen
-export FAILUREGEN_FRAMEWORK=$(git rev-parse --show-toplevel)
+export FAILUREGEN_FRAMEWORK=/path/to/cosmos-framework-at-cf5d68c
 python -m pip install -e ".[cosmos,notebook]"
 jupyter lab
 ```
 
-Run `hf auth login` with an account that has access to the private inference
-bundle. Allow space for the approximately **63.6 GB** download, the Hugging Face
+When repository access is restricted, run `hf auth login` with an account that
+can read the inference bundle. Allow space for the approximately **63.6 GB** download, the Hugging Face
 cache, and generated outputs.
 
 The [Commands](#commands) section contains the Python blocks for this workflow.
@@ -105,11 +108,11 @@ All supporting files live under `assets/`, with this README as the walkthrough:
 ```text
 README.md
 assets/
-├── examples/             # Source previews and the handover-drop hero
+├── examples/             # Source previews and the handover-drop example
 └── failuregen/
     ├── configs/          # Fixed pairs and training configuration
-    ├── docs/             # Supporting guides and validation evidence
-    ├── scripts/          # Labeling, release, and Slurm scripts
+    ├── docs/             # Usage guides, licenses, and output checks
+    ├── scripts/          # Data tools and cluster launchers
     ├── src/failuregen/   # Python package, generation, and training modules
     ├── tests/            # Existing validation checks
     └── pyproject.toml    # Package installation metadata
@@ -117,47 +120,65 @@ assets/
 
 ### Resources
 
-| What                                      | Address                                                                                                                                                                                |
-| ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Framework revision                        | [`cf5d68c00d97ccd2480a2320ed652b92dec63102`](https://github.com/NVIDIA/cosmos-framework/commit/cf5d68c00d97ccd2480a2320ed652b92dec63102)                                               |
-| Inference bundle                          | [`nvidia/failure-gen-yam-bimanual` @ `eb236695a05af0c4977554baf004162159a7bb99`](https://huggingface.co/nvidia/failure-gen-yam-bimanual/tree/eb236695a05af0c4977554baf004162159a7bb99) |
-| Full dataset for new preparation/training | [`nvidia/yam-bimanual-failuregen-unannotated`](https://huggingface.co/datasets/nvidia/yam-bimanual-failuregen-unannotated)                                                             |
-| Application                               | [`assets/failuregen/src/failuregen/`](assets/failuregen/src/failuregen/) and [`assets/failuregen/scripts/`](assets/failuregen/scripts/)                                                |
-| Fixed donor/host pairs                    | [`assets/failuregen/configs/showcase.json`](assets/failuregen/configs/showcase.json)                                                                                                   |
-| Labeling and preparation                  | [Annotation guide](assets/failuregen/docs/annotation-format.md) and [generation workflow](assets/failuregen/docs/generation-workflow.md)                                               |
-| Optional FD post-training                 | [Training guide](assets/failuregen/docs/fd-training.md) and [`assets/failuregen/configs/yam_eef_gb200.toml`](assets/failuregen/configs/yam_eef_gb200.toml)                             |
-| Cluster launch                            | [Slurm guide](assets/failuregen/docs/slurm-notebook.md)                                                                                                                                |
-| Recorded execution evidence               | [Source notebook validation](assets/failuregen/docs/notebook-validation.md)                                                                                                            |
+| What                                      | Address                                                                                                                                                                                                    |
+| ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Framework revision                        | [`cf5d68c00d97ccd2480a2320ed652b92dec63102`](https://github.com/NVIDIA/cosmos-framework/commit/cf5d68c00d97ccd2480a2320ed652b92dec63102)                                                                   |
+| Inference bundle                          | [`nvidia/failure-gen-yam-bimanual-inference` @ `97c2dd19d639232c38d25a9c129a17b83239c770`](https://huggingface.co/nvidia/failure-gen-yam-bimanual-inference/tree/97c2dd19d639232c38d25a9c129a17b83239c770) |
+| Full dataset for new preparation/training | [`nvidia/yam-bimanual-failuregen-unannotated`](https://huggingface.co/datasets/nvidia/yam-bimanual-failuregen-unannotated)                                                                                 |
+| Application                               | [`assets/failuregen/src/failuregen/`](assets/failuregen/src/failuregen/) and [`assets/failuregen/scripts/`](assets/failuregen/scripts/)                                                                    |
+| Fixed donor/host pairs                    | [`assets/failuregen/configs/showcase.json`](assets/failuregen/configs/showcase.json)                                                                                                                       |
+| Labeling and preparation                  | [Annotation guide](assets/failuregen/docs/annotation-format.md) and [generation workflow](assets/failuregen/docs/generation-workflow.md)                                                                   |
+| Optional FD post-training                 | [Training guide](assets/failuregen/docs/fd-training.md) and [`assets/failuregen/configs/yam_eef_gb200.toml`](assets/failuregen/configs/yam_eef_gb200.toml)                                                 |
+| Cluster launch                            | [Slurm guide](assets/failuregen/docs/slurm-notebook.md)                                                                                                                                                    |
+| Validate outputs                          | [Run checks and troubleshooting](assets/failuregen/docs/notebook-validation.md)                                                                                                                            |
+| Asset licenses and attribution            | [Component inventory](assets/failuregen/docs/asset-licenses.json) and [notices](assets/failuregen/docs/THIRD_PARTY_NOTICES.md)                                                                             |
 
 ## Dataset
 
-| Name                    | Source                                                                                                                          | Contents                                                                                 |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| Prepared example inputs | Pinned [inference bundle](https://huggingface.co/nvidia/failure-gen-yam-bimanual/tree/eb236695a05af0c4977554baf004162159a7bb99) | Episodes 40, 42, 43, 46, 61, and 79; overhead and two wrist views; prepared EEF actions. |
-| Full YAM recordings     | [Unannotated dataset](https://huggingface.co/datasets/nvidia/yam-bimanual-failuregen-unannotated)                               | Recordings for separate labeling, FD training, or batch generation.                      |
+| Name                    | Source                                                                                                                                    | Contents                                                                                 |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| Prepared example inputs | Pinned [inference bundle](https://huggingface.co/nvidia/failure-gen-yam-bimanual-inference/tree/97c2dd19d639232c38d25a9c129a17b83239c770) | Episodes 40, 42, 43, 46, 61, and 79; overhead and two wrist views; prepared EEF actions. |
+| Full YAM recordings     | [Unannotated dataset](https://huggingface.co/datasets/nvidia/yam-bimanual-failuregen-unannotated)                                         | Recordings for separate labeling, FD training, or batch generation.                      |
 
 The six example episodes come from the training data used to adapt the supplied
 Cosmos3-Nano **forward-dynamics (FD) checkpoint**.
 
-The source data was annotated during preparation. The compact bundle carries the
-selected windows in [`assets/failuregen/configs/showcase.json`](assets/failuregen/configs/showcase.json), plus videos
-and prepared actions; annotation documents are not included. The three fixed
-examples require no new labeling. For the full dataset, follow the
+NVIDIA collected the recordings and prepared the example actions from them.
+Episode outcome labels and annotation documents are not included. The recipe provides
+the three named demonstrations and their fixed windows in
+[`assets/failuregen/configs/showcase.json`](assets/failuregen/configs/showcase.json).
+These demonstrations are separate from the omitted episode annotation set.
+The three fixed examples require no new labeling. For the full dataset, follow the
 [labeling and preparation guide](assets/failuregen/docs/annotation-format.md) before training or batch generation.
+
+### Licenses and attribution
+
+The NVIDIA-collected recordings, robot telemetry, dataset metadata, and prepared
+actions are licensed under **CC BY 4.0**. Credit NVIDIA Corporation,
+*YAM Bimanual FailureGen*, link to the source and license, and indicate changes
+when sharing the data or adaptations. See the
+[data license notice](assets/failuregen/docs/LICENSE-DATA.md).
+The Cosmos3-Nano base model uses OpenMDW 1.1; the Wan VAE and Qwen tokenizer
+use Apache 2.0. See the [component notices](assets/failuregen/docs/THIRD_PARTY_NOTICES.md)
+for the corresponding license texts and source attribution.
 
 ### Dataset and checkpoint contents
 
 The download contains the following layout:
 
 ```text
-failure-gen-yam-bimanual/
+failure-gen-yam-bimanual-inference/
 ├── config.yaml                           # portable model config template
-├── yam_training_contract.json            # original prepared-data contract
-├── release.json                          # paths and export provenance
+├── yam_training_contract.json            # action and normalization compatibility
+├── release.json                          # asset paths and component references
 ├── SHA256SUMS.json
+├── asset-licenses.json                   # component licenses and source references
+├── THIRD_PARTY_NOTICES.md
+├── LICENSE-DATA.md                       # scope and attribution for CC BY 4.0 data
+├── licenses/                             # complete component license texts
 ├── checkpoints/
 │   └── iter_000001243/                    # CHECKPOINT
-│       ├── export.json                   # lossless export validation
+│       ├── export.json                   # export checks and tensor-payload hashes
 │       └── model/
 │           ├── .metadata
 │           └── __[0-3]_0.distcp           # four FP32 regular-weight shards
@@ -178,16 +199,22 @@ failure-gen-yam-bimanual/
 ```
 
 The bundle includes episodes **40, 42, 43, 46, 61, and 79** with all three camera
-views. The original prepared manifest is retained unchanged for checkpoint
-compatibility; state archives and videos are included only for these six examples.
+views. The inference manifest contains technical episode metadata without outcome
+annotations. The action contract and saved hashes keep the checkpoint, prepared
+actions, and normalization statistics matched.
+State archives and videos are included only for these six examples.
+The manifest and `meta/info.json` describe the full 80-episode collection.
+This is a compact inference subset; the full
+collection's raw episode Parquet files are not included.
 Each archive contains `actions_raw`, `observations_eef_20d`, `source_indices`,
-and `source_timestamps`. No annotation documents, synthetic output videos,
+and `source_timestamps`. No episode outcome labels, annotation documents, synthetic output videos,
 optimizer state, or EMA weights are included.
 
 `failuregen.release.materialize_run` writes a small runtime directory under
 `OUTPUT`, resolving the bundled VAE/tokenizer paths for the current machine.
-The walkthrough uses that directory as `RUN_DIR`. The downloaded files and saved
-data contract remain unchanged. Model weights are preserved in FP32; this
+The walkthrough uses that directory as `RUN_DIR`. Materialization leaves the
+downloaded files unchanged. Model weights are stored in FP32 and the reference
+configuration uses BF16 compute; this
 checkpoint is for inference, not resuming training.
 
 A compatible Cosmos framework environment, PyTorch/CUDA, `ffmpeg`, and four
@@ -213,12 +240,14 @@ import sys
 
 REPO = Path.cwd().resolve()  # launch Jupyter from assets/failuregen/
 assert (REPO / "src/failuregen/workflow.py").is_file(), "Set REPO to the assets/failuregen directory"
-FRAMEWORK = Path(os.environ.get("FAILUREGEN_FRAMEWORK", REPO.parent / "cosmos-framework")).expanduser().resolve()
+FRAMEWORK_PATH = os.environ.get("FAILUREGEN_FRAMEWORK")
+assert FRAMEWORK_PATH, "Set FAILUREGEN_FRAMEWORK to the compatible framework checkout"
+FRAMEWORK = Path(FRAMEWORK_PATH).expanduser().resolve()
 OUTPUT = Path(os.environ.get("FAILUREGEN_OUTPUT", REPO / "outputs/three-failures")).expanduser().resolve()
 NPROC = 4  # generation uses four GB200 GPUs
 
-HF_REPO_ID = "nvidia/failure-gen-yam-bimanual"
-HF_REVISION = "eb236695a05af0c4977554baf004162159a7bb99"  # verified inference bundle
+HF_REPO_ID = "nvidia/failure-gen-yam-bimanual-inference"
+HF_REVISION = "97c2dd19d639232c38d25a9c129a17b83239c770"  # inference bundle without episode outcome annotations
 
 EXAMPLES_DIR = OUTPUT / "showcase"
 EXAMPLE_RECIPES = REPO / "configs/showcase.json"
@@ -240,10 +269,8 @@ weights and saved data contract stay unchanged. Read the pipeline and dataset
 sections while the download runs.
 
 ```python
-from huggingface_hub import get_token, snapshot_download
+from huggingface_hub import snapshot_download
 from failuregen.release import materialize_run
-if not get_token():
-    raise RuntimeError("Authenticate with hf auth login before downloading this private repository")
 print("Downloading the pinned inference bundle. Read section 1 while this cell runs.")
 BUNDLE = Path(snapshot_download(repo_id=HF_REPO_ID, repo_type="model", revision=HF_REVISION))
 release = json.loads((BUNDLE / "release.json").read_text())
@@ -255,7 +282,7 @@ print({"dataset": str(DATASET), "prepared": str(PREPARED),
        "checkpoint_bundle": str(RUN_DIR), "checkpoint": str(CHECKPOINT)})
 ```
 
-**3. Optional: FD training for new or different data.** Skip this block for the
+**3. Optional: adapt the dynamics model.** Skip this block for the
 supplied examples; all its lines remain commented. Forward-dynamics training
 adapts Cosmos to the robot and scene using recorded videos paired with actions.
 Post-training uses video–motion pairs for forward dynamics (motion → video) and
@@ -273,11 +300,11 @@ set the paths in this block. Choose new compatible donor/host windows before
 continuing. See the [FD training guide](assets/failuregen/docs/fd-training.md) for prerequisites.
 
 ```python
-# # OPTIONAL: FD training is needed only when using new or different data.
+# # OPTIONAL: adapt the dynamics model with compatible training inputs.
 # # The published example already has an adapted checkpoint; leave this cell commented.
 # # To adapt new data, prepare reviewed recordings and a robot-compatible EEF export
 # # first (docs/annotation-format.md), then uncomment this entire cell and set paths.
-# # Run this before section 2b, with a fresh work/output directory and no generation running.
+# # Run this before step 4, with a fresh work/output directory and no generation running.
 #
 # from failuregen.fd_training import prepare_dataset_view, completed_checkpoint
 # SOURCE_DATASET = Path("/path/to/new/reviewed-recordings")
@@ -319,7 +346,7 @@ print("Kernel Python:", sys.executable)
 for name, path in {"dataset": DATASET, "prepared": PREPARED, "framework": FRAMEWORK,
                    "checkpoint bundle": RUN_DIR, "checkpoint": CHECKPOINT, "output": OUTPUT}.items():
     print(f"{name}: {path}")
-assert RUN_DIR is not None and CHECKPOINT is not None, "Run the download cell in section 0 first"
+assert RUN_DIR is not None and CHECKPOINT is not None, "Run the download cell in step 2 first"
 required = [REPO / "src/failuregen/workflow.py", DATASET / "meta/info.json",
             PREPARED / "manifest.json",
             PREPARED / "action_stats.json", RUN_DIR / "config.yaml",
@@ -460,26 +487,29 @@ include optimizer state or EMA weights for resuming training.
 
 ## Results
 
-The adapted Cosmos3-Nano **forward-dynamics (FD) checkpoint** generated three
-clips: handover drop, pickup miss, and pickup slip. Each clip contains **17 frames
-at 5 FPS and 960×960 resolution**, conditioned on 16 actions with 20 values each.
-All three used seed 0 and 30 sampling steps on four NVIDIA GB200 GPUs.
+The recipe generates three candidate continuations: handover drop, pickup miss,
+and pickup slip. Each video contains **17 frames at 5 FPS and 960×960 resolution**,
+conditioned on 16 actions with 20 values each. All three examples use seed 0 and
+30 sampling steps.
 
-Generating all three clips took approximately **98 seconds**, with the model and
-data already downloaded.
+Inspect each continuation alongside its donor and host to determine the observed
+outcome. See [Validate your run](assets/failuregen/docs/notebook-validation.md)
+for expected files and [Review generated continuations](assets/failuregen/docs/run-results.md)
+for visual review criteria. Runtime depends on the GPU configuration, storage,
+and whether the model and data are already cached.
 
 ## Examples
 
 These pairs are fixed in [`assets/failuregen/configs/showcase.json`](assets/failuregen/configs/showcase.json).
 Each window spans 3.2 seconds. The source previews are included in the repository;
-the handover-drop hero includes an existing synthetic continuation. Running the
+the handover-drop comparison shows a generated continuation. Running the
 recipe generates all three synthetic videos locally.
 
-| Failure type  | Donor episode · start | Host episode · start | Transferred arms | Seed |
-| ------------- | --------------------- | -------------------- | ---------------- | ---: |
-| Handover drop | 42 · 10.6 s           | 79 · 10.8 s          | left and right   |    0 |
-| Pickup miss   | 40 · 7.2 s            | 43 · 4.4 s           | left             |    0 |
-| Pickup slip   | 61 · 8.6 s            | 46 · 7.6 s           | left             |    0 |
+| Intended failure transfer | Donor episode · start | Host episode · start | Transferred arms | Seed |
+| ------------------------- | --------------------- | -------------------- | ---------------- | ---: |
+| Handover drop             | 42 · 10.6 s           | 79 · 10.8 s          | left and right   |    0 |
+| Pickup miss               | 40 · 7.2 s            | 43 · 4.4 s           | left             |    0 |
+| Pickup slip               | 61 · 8.6 s            | 46 · 7.6 s           | left             |    0 |
 
 ### How you know it worked
 
@@ -509,15 +539,15 @@ The caption is preserved in each prepared run manifest.
 
 ## Known limitations
 
-- **Private inference release.** Downloading the bundle requires repository access.
-- **Four-GB200 configuration.** The recorded execution does not validate other hardware configurations.
-- **Framework compatibility.** A different checkout can fail model initialization;
-  the recorded first attempt failed with `Missing key flex_attention`.
+- **Hardware configuration.** The reference configuration uses four GB200 GPUs;
+  other hardware configurations have not been validated.
+- **Framework compatibility.** Use the pinned framework revision to match the
+  model configuration and checkpoint loader.
 - **Three fixed pairs, one seed.** This is a generation walkthrough, not a failure-rate benchmark.
 - **Candidate outcomes.** Failure-associated donor motion does not guarantee the
   intended failure; generated outcomes can vary across framework and hardware versions.
-- **Compact prepared subset.** The bundle preserves the original manifest but
-  supplies videos and states for only six episodes, without annotation documents.
+- **Compact prepared subset.** The inference manifest retains technical episode
+  metadata without outcome labels; videos and states are supplied for only six episodes.
 - **New data needs preparation.** New robots or scenes require compatible actions,
   model settings, and potentially FD post-training.
 - **Downstream use is separate.** Labeling generated clips and training a detector
@@ -525,13 +555,12 @@ The caption is preserved in each prepared run manifest.
 
 ## Document Information
 
-|                        |                                                                                                                                                                                                                |
-| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Application            | [`assets/failuregen/`](assets/failuregen/), containing the scripts, package, configuration, and supporting guides.                                                                                             |
-| Framework              | [`cf5d68c00d97ccd2480a2320ed652b92dec63102`](https://github.com/NVIDIA/cosmos-framework/commit/cf5d68c00d97ccd2480a2320ed652b92dec63102).                                                                      |
-| Model and example data | [`nvidia/failure-gen-yam-bimanual` @ `eb236695a05af0c4977554baf004162159a7bb99`](https://huggingface.co/nvidia/failure-gen-yam-bimanual/tree/eb236695a05af0c4977554baf004162159a7bb99), approximately 63.6 GB. |
-| Full dataset           | [`nvidia/yam-bimanual-failuregen-unannotated`](https://huggingface.co/datasets/nvidia/yam-bimanual-failuregen-unannotated); separate labeling and preparation required.                                        |
-| Use                    | Generate three synthetic robot continuations and inspect their outcomes.                                                                                                                                       |
-| Status                 | Private inference release.                                                                                                                                                                                     |
-| Recorded on            | Four NVIDIA GB200 GPUs; see [Results](#results) and [validation evidence](assets/failuregen/docs/notebook-validation.md).                                                                                      |
-| Walkthrough            | This README contains the complete generation workflow as Python blocks.                                                                                                                                        |
+|                        |                                                                                                                                                                                                                                    |
+| ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Application            | [`assets/failuregen/`](assets/failuregen/), containing the scripts, package, configuration, and supporting guides.                                                                                                                 |
+| Framework              | [`cf5d68c00d97ccd2480a2320ed652b92dec63102`](https://github.com/NVIDIA/cosmos-framework/commit/cf5d68c00d97ccd2480a2320ed652b92dec63102).                                                                                          |
+| Model and example data | [`nvidia/failure-gen-yam-bimanual-inference` @ `97c2dd19d639232c38d25a9c129a17b83239c770`](https://huggingface.co/nvidia/failure-gen-yam-bimanual-inference/tree/97c2dd19d639232c38d25a9c129a17b83239c770), approximately 63.6 GB. |
+| Full dataset           | [`nvidia/yam-bimanual-failuregen-unannotated`](https://huggingface.co/datasets/nvidia/yam-bimanual-failuregen-unannotated); separate labeling and preparation required.                                                            |
+| Use                    | Generate three synthetic robot continuations and inspect their outcomes.                                                                                                                                                           |
+| Hardware               | Four NVIDIA GB200 GPUs on one node.                                                                                                                                                                                                |
+| Walkthrough            | This README contains the complete generation workflow as Python blocks.                                                                                                                                                            |

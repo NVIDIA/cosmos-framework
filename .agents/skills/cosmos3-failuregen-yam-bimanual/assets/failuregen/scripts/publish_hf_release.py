@@ -114,7 +114,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--repo", default="nvidia/failure-gen-yam-bimanual")
+    parser.add_argument("--repo", default="nvidia/failure-gen-yam-bimanual-inference")
     parser.add_argument("--token-file", type=Path, required=True)
     parser.add_argument("--cookbook", type=Path, required=True)
     args = parser.parse_args()
@@ -140,8 +140,7 @@ def main():
         else:
             shutil.copy2(source, dest)
 
-    for name in ("manifest.json", "action_stats.json"):
-        copy_file(work / "prepared" / name, Path("example_data/prepared") / name)
+    copy_file(work / "prepared/action_stats.json", Path("example_data/prepared/action_stats.json"))
     copy_file(work / "dataset/meta/info.json", Path("example_data/dataset/meta/info.json"))
     manifest = json.loads((work / "prepared/manifest.json").read_text())
     for ep in manifest["episodes"]:
@@ -150,7 +149,14 @@ def main():
         copy_file(work / "prepared" / ep["states"], Path("example_data/prepared") / ep["states"])
         for name in ep["videos"].values():
             copy_file(work / "dataset" / name, Path("example_data/dataset") / name)
-    copy_file(run / "yam_training_contract.json", Path("yam_training_contract.json"))
+    sys.path.insert(0, str(args.cookbook / "src"))
+    from failuregen.release import label_free_metadata
+
+    clean_manifest, clean_contract = label_free_metadata(
+        (work / "prepared/manifest.json").read_bytes(), (run / "yam_training_contract.json").read_bytes()
+    )
+    (out / "example_data/prepared/manifest.json").write_bytes(clean_manifest)
+    (out / "yam_training_contract.json").write_bytes(clean_contract)
     copy_file(root / "checkpoints/wan22_vae/Wan2.2_VAE.pth", Path("auxiliary/Wan2.2_VAE.pth"))
     tokenizer_repo = "Qwen/Qwen3-VL-8B-Instruct"
     tokenizer_info = api.repo_info(tokenizer_repo, repo_type="model")
@@ -193,33 +199,23 @@ def main():
         tokenizer_revision=tokenizer_info.sha,
         example_episodes=[40, 42, 43, 46, 61, 79],
         generation_seed=0,
-        original_prepared_manifest_preserved=True,
+        contains_episode_outcome_annotations=False,
         model_export=report,
-        framework="Compatible Cosmos framework and four GB200 GPUs required.",
+        framework="Reference configuration: four NVIDIA GB200 GPUs on one node.",
+        framework_commit=json.loads(clean_contract)["framework_commit"],
+        license_inventory="asset-licenses.json",
+        data_license="CC-BY-4.0",
+        data_license_notice="LICENSE-DATA.md",
+        component_notices="THIRD_PARTY_NOTICES.md",
     )
     (out / "release.json").write_text(json.dumps(release, indent=2) + "\n")
-    (out / "README.md").write_text("""---
-tags:
-- robotics
-- video-generation
-- cosmos
----
-# FailureGen YAM bimanual inference bundle
-
-Private inference release adapted from Cosmos3-Nano, iteration 1243.
-Contains regular FP32 weights only; EMA and optimizer/trainer state are omitted.
-Tensor payloads are unchanged. This is not a training-resume checkpoint.
-
-Includes the Wan 2.2 VAE, tokenizer files, and source videos/prepared actions for
-three donor/host pairs: 42/79, 40/43, and 61/46. All examples use seed 0.
-No synthetic output videos or annotation documents are included.
-The frozen prepared manifest is preserved for checkpoint compatibility; only the
-six example episodes' state archives and videos are included.
-
-Use the FailureGen cookbook's release downloader to resolve asset paths locally.
-A compatible Cosmos framework environment with four GB200 GPUs is required.
-The source model and auxiliary assets retain their respective license terms.
-""")
+    (out / "README.md").write_text((args.cookbook / "docs/model-card.md").read_text())
+    copy_file(args.cookbook / "docs/asset-licenses.json", Path("asset-licenses.json"))
+    copy_file(args.cookbook / "docs/LICENSE-DATA.md", Path("LICENSE-DATA.md"))
+    copy_file(args.cookbook / "docs/licenses/CC-BY-4.0.txt", Path("licenses/CC-BY-4.0.txt"))
+    copy_file(args.cookbook / "docs/THIRD_PARTY_NOTICES.md", Path("THIRD_PARTY_NOTICES.md"))
+    for name in ("OpenMDW-1.1.txt", "Apache-2.0.txt"):
+        copy_file(args.cookbook / "docs/licenses" / name, Path("licenses") / name)
     # CPU preflight using only staged files; no source dataset or annotation reads.
     sys.path.insert(0, str(args.cookbook / "src"))
     from failuregen.release import materialize_run
@@ -236,7 +232,13 @@ The source model and auxiliary assets retain their respective license terms.
         validation / "showcase",
     )
     print("THREE_EXAMPLE_CPU_PREFLIGHT_OK", flush=True)
-    files = [p for p in out.rglob("*") if p.is_file() and ".cache" not in p.parts]
+    files = [
+        p
+        for p in out.rglob("*")
+        if p.is_file()
+        and ".cache" not in p.parts
+        and p.relative_to(out).as_posix() not in ("SHA256SUMS.json", ".gitattributes")
+    ]
     hashes = {str(p.relative_to(out)): digest(p) for p in files}
     (out / "SHA256SUMS.json").write_text(json.dumps(hashes, indent=2) + "\n")
     print("UPLOAD_START", len(files) + 1, sum(p.stat().st_size for p in files), flush=True)

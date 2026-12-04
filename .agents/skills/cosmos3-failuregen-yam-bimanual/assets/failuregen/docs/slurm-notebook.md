@@ -22,7 +22,7 @@ On the login node, set:
 ```bash
 export ROOT=/path/to/shared/workspace
 export COOKBOOK="$ROOT/repos/cosmos-framework/.agents/skills/cosmos3-failuregen-yam-bimanual/assets/failuregen"
-export FAILUREGEN_FRAMEWORK="$ROOT/repos/cosmos-framework"
+export FAILUREGEN_FRAMEWORK="$ROOT/repos/cosmos-framework-failuregen"
 export CONTAINER_IMAGE="$ROOT/containers/cosmos-notebook.sqsh"
 export PYTHON_BIN=/path/inside/container/to/python
 export SLURM_ACCOUNT=YOUR_ACCOUNT
@@ -171,13 +171,13 @@ terminal or job log. If laptop port 8888 is busy, change the first port in `-L`
 to 8889 and open `http://127.0.0.1:8889/lab` instead.
 
 Jupyter serves the shared workspace. Create a new notebook in
-`repos/cosmos-framework/.agents/skills/cosmos3-failuregen-yam-bimanual/assets/failuregen/`
-and copy the Python blocks from the [recipe README](../../../README.md#commands)
+`repos/cosmos-framework/.agents/skills/cosmos3-failuregen-yam-bimanual/assets/failuregen/` and
+copy the Python blocks from the [recipe README](../../../README.md#commands)
 into it in order. Select the **FailureGen Cluster** kernel, which uses the
 container's Cosmos interpreter.
 
-In a JupyterLab terminal, authenticate with an account that can read the private
-`nvidia/failure-gen-yam-bimanual` repository:
+If access to `nvidia/failure-gen-yam-bimanual-inference` is restricted,
+authenticate in a JupyterLab terminal with an account that can read it:
 
 ```bash
 "$PYTHON_BIN" -c 'from huggingface_hub import login; login()'

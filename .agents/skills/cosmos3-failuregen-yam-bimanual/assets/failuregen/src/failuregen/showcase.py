@@ -15,6 +15,7 @@ import yaml
 from .config import Profile
 from .plan import load as load_manifest
 from .prepared import load_inputs
+from .release import INFERENCE_EPISODE_FIELDS, LABEL_FREE_INFERENCE
 from .yam_training.contract import CHUNK, EEF_CONTRACT, file_sha256, load_prepared, normalize
 from .yam_training.failure_test import grid_index, transplant
 from .yam_training.failure_types import profile_dict, read_recipes, valid_window
@@ -24,7 +25,7 @@ from .yam_training.prepare_replay import prepare as prepare_replay
 def load_context(prepared: Path, run_dir: Path):
     """Validate model inputs without requiring the original annotation document.
 
-    The frozen manifest retains its original annotation hash and eligible windows.
+    Label-free releases record a metadata migration in the exported contract.
     This path uses explicit reference timestamps, not annotation-based selection.
     """
     manifest, stats = load_prepared(prepared)
@@ -36,6 +37,16 @@ def load_context(prepared: Path, run_dir: Path):
         or training["prepared_manifest_sha256"] != file_sha256(prepared / "manifest.json")
     ):
         raise ValueError("Prepared EEF dataset/normalizer differs from the training run")
+    export = manifest.get("inference_export")
+    if export is not None:
+        if (
+            export != LABEL_FREE_INFERENCE
+            or training.get("inference_export") != export
+            or "annotations" in manifest
+            or "annotations_sha256" in manifest
+            or any(set(ep) - INFERENCE_EPISODE_FIELDS for ep in manifest["episodes"])
+        ):
+            raise ValueError("Invalid label-free inference metadata")
     config = yaml.safe_load((run_dir / "config.yaml").read_text())
     if config["model"]["config"]["num_embodiment_domains"] != 32:
         raise ValueError("Expected the adapted 32-domain model config")
@@ -63,11 +74,12 @@ def select_examples(manifest, families):
             or not valid_window(donor_episode, donor_frame, 1)
         ):
             raise ValueError(f"Requested donor/host window unavailable: {family['id']}")
+        label_free = manifest.get("inference_export") == LABEL_FREE_INFERENCE
         if (
             host["episode"] == donor_episode["episode"]
             or host["split"] != "train"
             or donor_episode["split"] != "train"
-            or host["outcome"] != "success_clean"
+            or (not label_free and host.get("outcome") != "success_clean")
         ):
             raise ValueError("Use a distinct clean training host and training failure donor")
         window = dict(
@@ -150,7 +162,11 @@ def prepare(
         return result
 
     output.mkdir(parents=True)
-    profile = profile_dict(prepared, dataset, run_dir, manifest, families)
+    # The precomputed-input path never reads annotations; the generic profile
+    # retains an empty filename for label-free inference releases.
+    profile = profile_dict(
+        prepared, dataset, run_dir, {**manifest, "annotations": manifest.get("annotations", "")}, families
+    )
     Profile.from_dict(profile)
     (output / "profile.yaml").write_text(yaml.safe_dump(profile, sort_keys=False))
     by_id = {ep["episode"]: ep for ep in manifest["episodes"]}
@@ -192,9 +208,10 @@ def prepare(
             injection_frame=4,
             blend_frames=2,
             seed=seed,
-            annotations_sha256=manifest["annotations_sha256"],
             manual_failure_confirmation_required=True,
         )
+        if "annotations_sha256" in manifest:
+            provenance["annotations_sha256"] = manifest["annotations_sha256"]
         run = dict(
             name=name,
             recipe=family["id"] + "__failure_donor",

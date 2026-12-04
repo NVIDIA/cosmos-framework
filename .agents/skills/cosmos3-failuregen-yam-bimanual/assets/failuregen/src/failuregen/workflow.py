@@ -27,7 +27,7 @@ CAUSAL_PHASES = {
 
 
 def build_recipes(manifest: dict, annotations: dict) -> tuple[list[dict], list[dict]]:
-    """Derive training-donor windows with the timing rules used in job3218072."""
+    """Derive training-donor windows using the motion-transfer timing rules."""
     families, skipped = [], []
     for episode in manifest["episodes"]:
         if episode["split"] != "train":
