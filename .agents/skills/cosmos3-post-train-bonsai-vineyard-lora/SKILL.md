@@ -3,7 +3,7 @@ name: cosmos3-post-train-bonsai-vineyard-lora
 description: >
   Post-train a rank-32 Cosmos3-Nano LoRA on Bonsai Robotics vineyard videos, or compare the released vineyard
   checkpoint with base Nano on a held-out clip. Use when a user asks to reproduce the Bonsai vineyard recipe,
-  prepare its seed-image, segmentation or depth requests, or score base and tuned vineyard video against real footage.
+  prepare its seed-image, segmentation or depth requests, score base and tuned vineyard video against real footage, or reproduce the held-out panel and stretch gallery.
 ---
 
 # Post-train and evaluate the Bonsai vineyard LoRA
@@ -18,6 +18,7 @@ against the RGB recording. The source recipe is by Sandeep Sam Zachariah (Bonsai
 | Prepare the four native inference requests and inspect their conditioning | Step 1. Python standard library only.                                 |
 | Compare the published checkpoint with base Nano                           | Step 2. The partner measured inference on one 96 GB RTX PRO 6000.     |
 | Train a new vineyard LoRA and export it                                   | Step 3. The reference allocation is eight A100-80GB GPUs on one node. |
+| Recreate the six-clip panel and four out-of-domain comparisons            | [Full benchmark and gallery](references/full-benchmark.md)            |
 
 For generic Cosmos SFT on a different dataset, use [Cosmos post-training](../cosmos3-post-training/SKILL.md).
 For the four-stage simulation distillation pipeline, use [Simulation Transfer](../cosmos3-post-train-simulation-transfer/SKILL.md).
@@ -72,5 +73,5 @@ the eight ranks between RGB, segmentation and depth in a 3:3:2 ratio. Do the sin
 
 Credit the partner authors and retain the license notices. The [Bonsai data](https://huggingface.co/datasets/BonsaiRobotics/bonsai-vineyard-sample)
 and [released model](https://huggingface.co/BonsaiRobotics/bonsai-vineyard-sample-lora) carry CC BY-NC 4.0
-terms. The quick fixture contains synthetic geometry. The [original partner recipe](https://github.com/NVIDIA/cosmos-framework/pull/424)
-includes the six-clip panel, optional out-of-domain comparisons and measurements from the partner's training branch.
+terms. The quick fixture contains synthetic geometry. Read the [partner’s illustrated recipe](references/partner-recipe.md) for the original videos, stills, metrics and limitations.
+To reproduce the six vineyard clips and four out-of-domain clips, follow the [full benchmark](references/full-benchmark.md).
