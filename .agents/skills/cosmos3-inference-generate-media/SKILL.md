@@ -97,10 +97,13 @@ the first command (Quickstart; § 7 `get_pipe` / `run_diffusers_payload`; use-ca
 
 The notebook's venv, with the torch backend matching the driver's CUDA major
 version (13.x → `cu130`, 12.x → `cu128`; check `nvidia-smi`), plus the setup guide's
-headless OpenCV swap:
+headless OpenCV swap. For Cosmos3-Edge on an Intel GPU, set
+`COSMOS3_TORCH_BACKEND=xpu` (validated stack: setup guide, Diffusers section). XPU
+is Edge-only; Nano, Super, and the distilled checkpoints stay on CUDA.
 
 ```bash
 export COSMOS3_DIFFUSERS_VENV="${COSMOS3_DIFFUSERS_VENV:-$PWD/.venv-cosmos3-diffusers}"
+export COSMOS3_TORCH_BACKEND="${COSMOS3_TORCH_BACKEND:-cu130}"
 # This skill sits inside the cosmos-framework checkout, whose pyproject.toml pins uv ==0.11.29 for the
 # framework venv; --no-config (or UV_NO_CONFIG=1) keeps that pin, and the framework's other [tool.uv]
 # settings, away from this standalone venv. UV_* environment variables still apply. Running the two
@@ -117,7 +120,7 @@ source "$COSMOS3_DIFFUSERS_VENV/bin/activate"
 # cosmos_guardrail pulls the GUI opencv-python wheel (needs libxcb/libGL). The headless swap (setup guide,
 # TensorRT-LLM section) is part of this install step — one compound command, so the import check below cannot
 # run before it (eval run 2026-10-24: an agent ran the check before the separate swap lines -> libxcb ImportError).
-uv pip install --no-config --python "$COSMOS3_DIFFUSERS_VENV" --torch-backend=cu130 \
+uv pip install --no-config --python "$COSMOS3_DIFFUSERS_VENV" --torch-backend="$COSMOS3_TORCH_BACKEND" \
   "diffusers @ git+https://github.com/huggingface/diffusers.git" \
   accelerate av cosmos_guardrail huggingface_hub imageio imageio-ffmpeg \
   torch torchvision transformers \
@@ -301,13 +304,17 @@ first command (§ 2 Start the Server, § 6 request helpers, "Cosmos3-Edge
 Examples", Quickstart); install: Route A below (prebuilt wheel) or the setup guide's
 "TensorRT-LLM Generator" section (source build).
 
+For the published FP8 revisions of Nano, Super and the two distilled Super
+four-step checkpoints, use the [FP8 TensorRT-LLM reference](references/fp8-trt-llm.md).
+It includes the offline generation commands, output checks and base FP8 Reasoner examples.
+
 **Route A (default: bare GPU host, no Docker)** — the `tensorrt_llm==1.3.0rc27` wheel (§ 7.1 of `references/trt-llm.md`: why
 that pin): run § 7.2 of `references/trt-llm.md` as ONE shell call, verbatim (save it as a script: its preflights `exit 1`); do not
 compose an install command from the prose. § 7.3: why the pin is fetched as a SHA and the checkout is YAML source only.
 
 **Route B (source build in the devel container)** — the setup guide's path: run § 7.4 of `references/trt-llm.md` as ONE shell
 call inside the devel container, verbatim. § 7.5: why the `TRTLLM_USE_PRECOMPILED=1` shortcut must not be used on this
-checkout. § 7.6: only if you keep guardrails on (not the smoke path).
+checkout. § 7.6: only if you keep guardrails on (not the smoke path). Edge-FP8 (`nvidia/Cosmos3-Edge-FP8`) is not a § 7.7 line and not a Route A/B install: use the Docker form in the `Cosmos3-Edge-FP8` subsection of § 2 in `references/trt-llm.md` (`release:1.4.0rc4`, a `--visual_gen_args` YAML with `torch_compile_config.enable: false`, `TRTLLM_DISABLE_COSMOS3_GUARDRAILS=1` for the smoke path), then the Edge request below.
 
 Serve: run the Edge or Nano line of § 7.7 of `references/trt-llm.md`, verbatim, from the Route A venv — in the same shell call, first repeat the
 `TRTLLM_VENV` export, the `source "$TRTLLM_VENV/bin/activate"` and the `CUDA_HOME` export of § 7.2 (a new shell call has none of them; Route B's
@@ -334,6 +341,9 @@ to `false` (`TRTLLM_EXTRA_PARAMS` sends `true`; § 1 names the per-request switc
 ```
 
 ## Variant 6 — distilled TensorRT-LLM (4-step Super students)
+
+For offline generation with either distilled FP8 checkpoint, follow the
+[distilled Super FP8 instructions](references/fp8-trt-llm.md#distilled-super-fp8-checkpoints).
 
 Reference: [`references/distilled-trt-llm.md`](references/distilled-trt-llm.md)
 — read it before the first command (§ 1 Prerequisites, § 2 Start the Server,
@@ -389,7 +399,7 @@ and its skill [`cosmos3-inference-nim`](../cosmos3-inference-nim/SKILL.md); read
 generation.md before the first command. Upstream replaced `run_with_nim.ipynb` with this cookbook and its example scripts (`../cookbooks/cosmos3/nim/examples/`)
 (cosmos-framework #296), so this skill keeps only the README quickstart, the request it sends from the bundled assets, and its own additions (marked). The
 checkout's copy is the 2.0.0 edition (it pins `cosmos3:2.0.0`; quotes below are the pinned 2.1.0 wording) — flags, selectors, switches
-and the `/v1/infer` contract are identical in both; keep `NIM_IMAGE` at `cosmos3:2.1.0`.
+and the `/v1/infer` contract are identical in both; keep `NIM_IMAGE` at `cosmos3:2.2.0`.
 
 NIMs use NGC auth, not Hugging Face. One runtime per container (`NIM_MODEL_TYPE=generator`); explicit selection, as the cookbook
 documents it, is the selector triple `NIM_MODEL_VARIANT` (`nano` — the support matrix's recommendation on H100) / `NIM_PRECISION`
@@ -402,7 +412,7 @@ pass-through, the `CONTAINER_NAME` / `NIM_PORT` / `NIM_IMAGE` parameters, and th
 ```bash
 echo "$NGC_API_KEY" | docker login nvcr.io --username '$oauthtoken' --password-stdin   # NGC_API_KEY must be exported: the launch passes it by name
 export CONTAINER_NAME="${CONTAINER_NAME:-cosmos3-generator}"; export NIM_PORT="${NIM_PORT:-8000}"   # name or port "already in use" = a previous container: docker logs it, then docker rm -f it or change these
-export NIM_IMAGE="${NIM_IMAGE:-nvcr.io/nim/nvidia/cosmos3:2.1.0}"; docker pull "$NIM_IMAGE"
+export NIM_IMAGE="${NIM_IMAGE:-nvcr.io/nim/nvidia/cosmos3:2.2.0}"; docker pull "$NIM_IMAGE"
 export NIM_MODEL_VARIANT="${NIM_MODEL_VARIANT:-nano}"; export NIM_PERF_PROFILE="${NIM_PERF_PROFILE:-latency}"
 export LOCAL_NIM_CACHE="${LOCAL_NIM_CACHE:-$HOME/.cache/nim}"
 mkdir -p "$LOCAL_NIM_CACHE"   # deployment.md "Prepare the Model Cache"; its chmod 777 step is replaced by the writability check below — a shared cache is not modified
@@ -486,6 +496,7 @@ conditioning, audio, multi-GPU, the complete request contracts and helper code) 
 | `references/vllm-omni.md`                                         | Variant 3 — vLLM-Omni                                                                                                                                       |
 | `references/sglang.md`                                            | Variant 4 — SGLang                                                                                                                                          |
 | `references/trt-llm.md`                                           | Variant 5 — TensorRT-LLM                                                                                                                                    |
+| [`references/fp8-trt-llm.md`](references/fp8-trt-llm.md)          | TensorRT-LLM FP8 — base Nano/Super and distilled Super Text2Image-4Step and Image2Video-4Step                                                               |
 | `references/distilled-trt-llm.md`                                 | Variant 6 — distilled 4-step students                                                                                                                       |
 | [`../cookbooks/cosmos3/nim/`](../cookbooks/cosmos3/nim/README.md) | Variant 7 — NIM: the Cosmos3 NIM cookbook (deployment, generation, api-reference, operations); its skill is `cosmos3-inference-nim`; not part of this skill |
 
