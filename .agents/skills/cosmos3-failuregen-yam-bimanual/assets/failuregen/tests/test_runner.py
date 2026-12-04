@@ -13,7 +13,7 @@ from __future__ import annotations
 import os
 import time
 
-from failuregen.runner import agree, all_ok, decide
+from failuregen.runner import agree, all_ok, decide, run_manifest
 
 
 def test_a_free_run_is_taken_and_claimed(tmp_path):
@@ -25,7 +25,8 @@ def test_a_free_run_is_taken_and_claimed(tmp_path):
 def test_a_finished_run_is_skipped_as_done(tmp_path):
     run = tmp_path / "run"
     run.mkdir()
-    (run / "synth.mp4").write_bytes(b"")
+    (run / "synth.mp4").write_bytes(b"finished video")
+    (run / ".complete").touch()
     assert decide(run, claim_timeout_s=900) == "done"
     assert not (run / ".claim").exists()  # no need to claim what is already rendered
 
@@ -53,7 +54,8 @@ def test_a_claim_from_a_dead_worker_is_stolen(tmp_path):
 def test_a_stale_claim_on_a_finished_run_is_still_done(tmp_path):
     run = tmp_path / "run"
     decide(run, claim_timeout_s=900)
-    (run / "synth.mp4").write_bytes(b"")
+    (run / "synth.mp4").write_bytes(b"finished video")
+    (run / ".complete").touch()
     stale = time.time() - 3600
     os.utime(run / ".claim", (stale, stale))
     assert decide(run, claim_timeout_s=900) == "done"  # output wins over an expired claim
@@ -66,3 +68,42 @@ def test_the_agreement_helpers_pass_through_without_a_process_group():
     assert agree(None) is None
     assert all_ok(True) is True
     assert all_ok(False) is False
+
+
+def test_interrupted_video_is_retried_then_skipped_after_success(tmp_path, monkeypatch):
+    from failuregen import rollout
+
+    run = tmp_path / "interrupted"
+    run.mkdir()
+    (run / "synth.mp4").write_bytes(b"partial video")
+    (run / ".claim").touch()
+    stale = time.time() - 3600
+    os.utime(run / ".claim", (stale, stale))
+    calls = []
+
+    def render(profile, model, entry, run_dir, donor, **kwargs):
+        calls.append(entry["name"])
+        (run_dir / "synth.mp4").write_bytes(b"finished video")
+
+    monkeypatch.setattr(rollout, "render", render)
+    runs = [{"name": "interrupted"}]
+    result = run_manifest(None, None, runs, {}, tmp_path)
+    assert result["rendered"] == 1 and result["failed"] == []
+    assert calls == ["interrupted"]
+    assert (run / ".complete").is_file()
+    assert decide(run, 900) == "done"
+    assert run_manifest(None, None, runs, {}, tmp_path)["attempted"] == 0
+
+
+def test_failed_video_write_is_not_marked_complete(tmp_path, monkeypatch):
+    from failuregen import rollout
+
+    def render(profile, model, entry, run_dir, donor, **kwargs):
+        (run_dir / "synth.mp4").touch()
+        raise RuntimeError("interrupted encode")
+
+    monkeypatch.setattr(rollout, "render", render)
+    result = run_manifest(None, None, [{"name": "interrupted"}], {}, tmp_path)
+    assert result["failed"] == ["interrupted"]
+    assert not (tmp_path / "interrupted" / ".complete").exists()
+    assert decide(tmp_path / "interrupted", 900) == "take"
