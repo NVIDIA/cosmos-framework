@@ -6,7 +6,7 @@ This skill-local port is based on the [Sandeep Sam Zachariah (Bonsai Robotics) a
 
 Use a Linux training environment built with the Framework `train` extra and the CUDA group matching the driver. The partner used `uv sync --extra train --group cu128-train` on A100 with driver r575. See [Framework setup](https://github.com/NVIDIA/cosmos-framework/blob/a2e0cc187de14e87418a10a668f20044ae32555d/docs/setup.md). Start each block in the root of the Framework checkout containing this skill. The commands use its `.venv/bin/python`; for a prepared container set `COSMOS_PYTHON` to the absolute path of its training Python.
 
-The partner used one node with eight A100-80GB GPUs, approximately 200 GB of disk, and at least 200 GB of available shared memory in the container. The eight ranks split across RGB, segmentation and depth in a 3:3:2 ratio. Ten optimizer steps took about 25 minutes including startup and validation on that node; 150 took about 3.5 hours. The one-GPU released-checkpoint workflow in the [skill](../SKILL.md) skips training.
+The partner used one node with eight A100-80GB GPUs, approximately 200 GB of disk, and at least 200 GB of available shared memory in the container. Plan more disk on current Framework: one training checkpoint is about 58 GB (measured on a three-GPU, 10-step run) and the default run saves six. The eight ranks split across RGB, segmentation and depth in a 3:3:2 ratio. Ten optimizer steps took about 25 minutes including startup and validation on that node; 150 took about 3.5 hours. The one-GPU released-checkpoint workflow in the [skill](../SKILL.md) skips training.
 
 ## Compose the experiment
 
