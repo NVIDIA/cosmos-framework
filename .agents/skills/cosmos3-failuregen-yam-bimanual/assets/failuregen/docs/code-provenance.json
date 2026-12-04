@@ -1,0 +1,203 @@
+{
+  "description": "SHA-256 checksums for the packaged Python modules, configurations, and command-line scripts.",
+  "framework_repository": "https://github.com/NVIDIA/cosmos-framework",
+  "framework_revision": "cf5d68c00d97ccd2480a2320ed652b92dec63102",
+  "files": [
+    {
+      "path": "assets/failuregen/configs/generated_labeling.json",
+      "sha256": "76a6892f2cfcfbd0e75a25ca4dca2f0743885cc14f1187d186c318c084624b45"
+    },
+    {
+      "path": "assets/failuregen/configs/run_yam_eef.json",
+      "sha256": "6399adb473d1b484a56b5df34a0eaae7fe7b2aeef6b4fa491c20a7d3aee084a7"
+    },
+    {
+      "path": "assets/failuregen/configs/showcase.json",
+      "sha256": "c7e64fa922c6569661705662c507d80f60f2667bbaed25a86ffa9c38cdf0eef7"
+    },
+    {
+      "path": "assets/failuregen/configs/source_labeling.json",
+      "sha256": "ea6b5d33dd0bc3b3b7156d54ede922389b2a8c1ba92e2d98a76e7b0bcfdcc46b"
+    },
+    {
+      "path": "assets/failuregen/configs/yam_eef_gb200.toml",
+      "sha256": "815c3f83882448e1dea32e58bbb0c57a797a995d4c4c477e7b84f2156c8fa29a"
+    },
+    {
+      "path": "assets/failuregen/pyproject.toml",
+      "sha256": "e8c466d4f1e6c59acd2e0163032ba6f6b3d63b7b3a7a6a5afd8912b3b3304fb4"
+    },
+    {
+      "path": "assets/failuregen/scripts/check_hf_release.py",
+      "sha256": "a3cc42b5689abf246e48a73a5b773922578a4f865b3239ef325dc48fcd5c7d99"
+    },
+    {
+      "path": "assets/failuregen/scripts/prepare_labeling.py",
+      "sha256": "7b55b514d65e0f6adc62bd5dbfba64d84d9f392055c84d86ef1b5b2348335268"
+    },
+    {
+      "path": "assets/failuregen/scripts/publish_hf_release.py",
+      "sha256": "9846f6542c87385cf1d67b2ffc1f2d2368c3610004cf94aaa80b884330a0e756"
+    },
+    {
+      "path": "assets/failuregen/scripts/slurm_notebook.sbatch",
+      "sha256": "67f3c80ecc9b73cc1ea6db862745c4ff93f80ccbbe34e81dabe526245aafcbf9"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/__init__.py",
+      "sha256": "e09a63457482815e31cc03d9f6c49fd96813f506740e8f040e6da935e7ff74c0"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/adapters/__init__.py",
+      "sha256": "6460dccff5aa7e663f378ef40b05b6c98abcf999c8ac4ba2dc385387fe6bc181"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/adapters/base.py",
+      "sha256": "9d399166dcfeb8fd2840b7abb554de8a525453b870b622514146218ebf9b17cc"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/adapters/cosmos.py",
+      "sha256": "88d9ef613f5ed0d316be73aef6f2355531097b3358fe783c89c4f7991e01ea11"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/annotations.py",
+      "sha256": "5238d2fe08f19be9b181dbbdcd302289b78ee33e3e2f2f08304a8c8a42c6db75"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/balance.py",
+      "sha256": "29564ed101ef2d75c7ae2669c9ec7c74ff5dc622242b296f9a8a4b858a4c6e41"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/cli.py",
+      "sha256": "0f8aaeb367591142d9d00d57599fcc8bf2a2325de02690b1f83a2525f170b197"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/config.py",
+      "sha256": "313bb0cf1a0fbc82a162cb5531996a881477e4419a0489ff758de07bfb907449"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/donors.py",
+      "sha256": "23ab752610ff4129a39fe1f7b7873c43d3749093d7f415b47719fb9aaf69724f"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/export.py",
+      "sha256": "c0265635dc91f82e7f711c4403ba5ad20b605afd49037a6f10795f6035d274c1"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/export_check.py",
+      "sha256": "1aeb0e0e26cf05f7285e4f0f9d1eea1ab43ce35a4cc975c70d5ffa3b358ede65"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/fd_training.py",
+      "sha256": "2ffdb496dc5af541e53f1050a6e82b3a4fbc0e9a02e5762829b6177860c32c5c"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/hosts.py",
+      "sha256": "b5e6d8e99e0a8154f39581ffc1e2a9200b6006de551412dff7dbb0d916350a95"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/legacy.py",
+      "sha256": "71a61664040449b959097c3484eabecf01e86371b5b58741d3a256392cfd4cc8"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/notebook.py",
+      "sha256": "5ff7043be0d978f399594e7fee9830c595bf2e1ea4cbe7479e21a196d0331c62"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/plan.py",
+      "sha256": "d73b8bfb0301b4d12c0c6f62b2abc20ee1f4b84be7983bbddd4b4f9135b907df"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/prepared.py",
+      "sha256": "24dcff369ac8b81c4ea2c1ee56c8ebf41da7a606db70e4ae5452c47bfe83a717"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/release.py",
+      "sha256": "64b7f639a710bf5421c0f7d9a4d34d0cedfcb27722b27b21a3bad96184839913"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/review.py",
+      "sha256": "c3893d5a0f4ed8a675b24e27ade00d3a069b33f944731f430be9f9c6d8e63b0d"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/rollout.py",
+      "sha256": "05837cd5c27154ee1a67faf7e47eb39f2ec5a0297ec101ae519de985707ec44a"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/runner.py",
+      "sha256": "eb74282057673d1e57fc2ced264df5e9f62656423a0a41a41a5b077927bde1b0"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/scoring.py",
+      "sha256": "c305f66f76f1aa9022ca51ae67f24b1dcbea2771d2e236978e1cfe50bb458f4f"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/showcase.py",
+      "sha256": "a0ad63d802d8c7a9db8d2359fb586a5e5d6b5a2e17ed3d8c9cf191b9e3ecdb96"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/splice.py",
+      "sha256": "e6d4d0cf1394f1958b26dd894b33754d2d6f41587aabc2fa90bafb5cab2d1fa6"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/workflow.py",
+      "sha256": "bf835f84c5047a298643ea3700702769e23b7d7960cd364082c0d12b90f217eb"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/yam_training/__init__.py",
+      "sha256": "8a71c4b8e5b69886d7adbcdd87c4de77ebe7ecd4f3b3fbe3f21454817131ae2c"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/yam_training/contract.py",
+      "sha256": "3d1d6db20906a45917eb9e56c837435be49998384254900f601264582e33fde6"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/yam_training/convert.py",
+      "sha256": "2d06f40cb7ffaea914fc25e0f436f2df09dac1fdd03ae0146eb664b0e1181d35"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/yam_training/dataset.py",
+      "sha256": "f2fa33bb5fc72bd1e99030f489451854fa1fb1c499915313cf1d1f63cac0ecae"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/yam_training/expand.py",
+      "sha256": "16570aca9cf7d4eda679024c622e9071c36c230eb0c1d02893f4e7f59c716744"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/yam_training/experiment.py",
+      "sha256": "fe8519b84b9cd84d8a05d0e97e2f3b4cae7d32bf96975fec5ab923b659852e95"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/yam_training/failure_test.py",
+      "sha256": "76bb0c78656111a9540e1563cfd104bd574dce318929ecf6a7651fbbbb7cbef1"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/yam_training/failure_types.py",
+      "sha256": "b86901ab586c6c9e597a51798016dceefaec50ef46a978203a9c2a6dbd8c587a"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/yam_training/failure_types_review.py",
+      "sha256": "2765121c5c070208349b621266220c7669ec8f7d83cb0fa9b94260f9ecbc2146"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/yam_training/launch.py",
+      "sha256": "7bc479a257ce521b263a2f99811212d0647eb4a7f2d74ca8a25f54084657ac29"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/yam_training/prepare.py",
+      "sha256": "86371c9106fa36ba37769135bfc5aa343c2845733192bd8132683e75d37f732a"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/yam_training/prepare_eef.py",
+      "sha256": "a4bf177390ba29845b07dd28f2c3bf273d00e5d5294fd2c9214ea73fc2121742"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/yam_training/prepare_replay.py",
+      "sha256": "94f5adb35ce4bc7c4873d8e8a6daf9c8ea448df9de113a4d5d91dacae96a12de"
+    },
+    {
+      "path": "assets/failuregen/src/failuregen/yam_training/train.py",
+      "sha256": "91c6ce53aeadd123c76a5a16c06ffcd84a69f8c38da18df061f1db46d2937a91"
+    }
+  ]
+}
