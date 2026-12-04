@@ -18,8 +18,10 @@ import pydantic
 import tomllib
 import torch
 import yaml
+from cattrs.gen import make_dict_structure_fn, override
 from typing_extensions import assert_never
 
+from cosmos_framework.configs.base.defaults.quantization import QuantizationConfig
 from cosmos_framework.inference.common.init import is_rank0
 from cosmos_framework.utils import log
 from cosmos_framework.utils.flags import TRAINING
@@ -264,6 +266,22 @@ def _unstructure(obj: Any, prefix: tuple[Any, ...], options: _UnstructureOptions
 
 
 config_converter = cattrs.preconf.json.make_converter()
+
+
+def _structure_quantization_step_count(value: Any, _: Any) -> int:
+    """Read legacy null step counts as disabled in saved runtime configs."""
+    return 0 if value is None else int(value)
+
+
+config_converter.register_structure_hook(
+    QuantizationConfig,
+    make_dict_structure_fn(
+        QuantizationConfig,
+        config_converter,
+        mixed_precision_first_steps=override(struct_hook=_structure_quantization_step_count),
+        mixed_precision_last_steps=override(struct_hook=_structure_quantization_step_count),
+    ),
+)
 
 
 # NoneType

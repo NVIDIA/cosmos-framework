@@ -25,7 +25,6 @@ from typing_extensions import Self
 
 from cosmos_framework.configs.base.defaults.compile import CompileConfig
 from cosmos_framework.configs.base.defaults.parallelism import ParallelismConfig
-from cosmos_framework.configs.base.defaults.quantization import QuantizationConfig
 from cosmos_framework.inference.args import (
     ModelMode,
     MultiviewCameraArgs,
@@ -1578,17 +1577,21 @@ class OmniInference(Inference):
         )
 
     @classmethod
-    def _get_quantization_config(cls, setup_args: SetupArgs) -> QuantizationConfig:
-        return QuantizationConfig(
+    def _get_quantization_overrides(cls, setup_args: SetupArgs) -> dict[str, Any]:
+        """Forward supplied step counts, including zeros, for checkpoint policy resolution."""
+        overrides = dict(
             method=setup_args.quantization_method,
             fp8_granularity=setup_args.quantization_fp8_granularity,
             include_regex=list(setup_args.quantization_include_regex),
             exclude_regex=list(setup_args.quantization_exclude_regex),
-            mixed_precision_first_steps=setup_args.mixed_precision_first_steps,
-            mixed_precision_last_steps=setup_args.mixed_precision_last_steps,
             mixed_precision_reasoner_policy=setup_args.mixed_precision_reasoner_policy,
             mixed_precision_w8a16_cache=setup_args.mixed_precision_w8a16_cache,
         )
+        if setup_args.mixed_precision_first_steps is not None:
+            overrides["mixed_precision_first_steps"] = setup_args.mixed_precision_first_steps
+        if setup_args.mixed_precision_last_steps is not None:
+            overrides["mixed_precision_last_steps"] = setup_args.mixed_precision_last_steps
+        return overrides
 
     @override
     @classmethod
@@ -1600,7 +1603,7 @@ class OmniInference(Inference):
         parallelism_config = cls._get_parallelism_config(setup_args)
         attention_io_layout = setup_args.attention_io_layout
         compile_config = cls._get_compile_config(setup_args)
-        quantization_config = cls._get_quantization_config(setup_args)
+        quantization_overrides = cls._get_quantization_overrides(setup_args)
         if setup_args.enable_cpu_offload and setup_args.enable_layerwise_offload:
             raise ValueError("Choose either component CPU offload or layerwise offload, not both")
         cpu_offload = setup_args.enable_cpu_offload or setup_args.enable_layerwise_offload
@@ -1636,7 +1639,7 @@ class OmniInference(Inference):
                 credential_path=setup_args.credential_path or None,
                 parallelism_config=attrs.asdict(parallelism_config),
                 compile_config=attrs.asdict(compile_config),
-                quantization_config=attrs.asdict(quantization_config),
+                quantization_config=quantization_overrides,
                 load_ema_to_reg=setup_args.use_ema_weights,
                 experiment_opts=[
                     *setup_args.experiment_overrides,
@@ -1748,7 +1751,7 @@ class OmniInference(Inference):
                 config=config,
                 parallelism_config=parallelism_config,
                 compile_config=compile_config,
-                quantization_config=quantization_config,
+                quantization_overrides=quantization_overrides,
             )
             # The training dataloaders that carry the caption layout do not travel with an
             # exported checkpoint, so the exporter records the answer as top-level keys in

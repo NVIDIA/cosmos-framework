@@ -95,4 +95,4 @@ class QuantizationConfig:
     @property
     def mixed_precision_enabled(self) -> bool:
         """Whether mixed-precision diffusion steps are requested."""
-        return self.mixed_precision_first_steps + self.mixed_precision_last_steps > 0
+        return bool(self.mixed_precision_first_steps or self.mixed_precision_last_steps)

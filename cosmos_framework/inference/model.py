@@ -4,6 +4,7 @@
 import contextlib
 import json
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -43,7 +44,7 @@ from cosmos_framework.inference.common.public_model_config import (
     model_config_uses_public_aliases,
     restore_model_config_from_public_model_config,
 )
-from cosmos_framework.utils import misc
+from cosmos_framework.utils import log, misc
 from cosmos_framework.utils.flags import SMOKE
 from cosmos_framework.utils.generator.quantization import (
     apply_modelopt_fp8_checkpoint_inplace,
@@ -290,9 +291,37 @@ def _normalize_diffusers_target_key(name: str) -> str:
     return name.removeprefix("model.net.").replace("_orig_mod.", "").replace("_checkpoint_wrapped_module.", "")
 
 
-def _validate_mixed_precision_load(
-    quantization_config: QuantizationConfig, *, modelopt_checkpoint: bool, use_cuda_graphs: bool
-) -> None:
+def _resolve_mixed_precision_config(checkpoint_path: Path, overrides: Mapping[str, Any]) -> QuantizationConfig:
+    """Resolve omitted step counts from ModelOpt FP8 metadata, preserving explicit zeros.
+
+    Order of precedence:
+
+        1. Explicit inference override
+        2. ModelOpt FP8 metadata from the checkpoint
+        3. Default values
+    """
+    policy = {}
+    if is_modelopt_fp8_checkpoint(checkpoint_path):
+        config_path = checkpoint_path / "transformer" / "config.json"
+        if config_path.is_file():
+            metadata = json.loads(config_path.read_text(encoding="utf-8"))
+            policy = metadata.get("quantization_config", {}).get("runtime", {}).get("diffusion_step_policy", {})
+            if policy and (policy.get("schema_version") != 1 or policy.get("type") != "first_last_n"):
+                raise ValueError(f"Unsupported diffusion step policy in {config_path}")
+    values = dict(overrides)
+    for field, key in (("mixed_precision_first_steps", "first_steps"), ("mixed_precision_last_steps", "last_steps")):
+        if field not in values:
+            step = policy.get(key, {})
+            if step and step.get("mode") != "a16":
+                raise ValueError(f"Unsupported {key} precision mode in diffusion step policy")
+            value = step.get("count", 0)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"Invalid {key} count in diffusion step policy: {value!r}")
+            values[field] = value
+    return QuantizationConfig(**values)
+
+
+def _validate_mixed_precision_load(quantization_config: QuantizationConfig, *, modelopt_checkpoint: bool) -> None:
     """Fail fast on unsupported mixed-precision-step combinations."""
     if not quantization_config.mixed_precision_enabled:
         return
@@ -300,11 +329,6 @@ def _validate_mixed_precision_load(
         raise ValueError(
             "mixed_precision_first_steps/last_steps require a ModelOpt FP8 checkpoint "
             "(hf_quant_config.json with quant_method='modelopt', quant_algo='FP8')."
-        )
-    if use_cuda_graphs:
-        raise ValueError(
-            "Mixed-precision diffusion steps are incompatible with use_cuda_graphs: "
-            "per-step precision switching cannot be captured/replayed."
         )
 
 
@@ -687,7 +711,10 @@ class Cosmos3OmniModel(transformers.PreTrainedModel):
         parallelism_config: ParallelismConfig | None = None,
         compile_config: CompileConfig | None = None,
         quantization_config: QuantizationConfig | None = None,
+        *,
+        quantization_overrides: Mapping[str, Any] | None = None,
     ):
+        """Load with a resolved config or resolve inference overrides against checkpoint metadata."""
         from cosmos_framework.inference.bimanual import load_bimanual_action_contract
 
         action_contract = load_bimanual_action_contract(checkpoint_path)
@@ -698,9 +725,10 @@ class Cosmos3OmniModel(transformers.PreTrainedModel):
         if compile_config is None:
             compile_config = CompileConfig()
         if quantization_config is None:
-            quantization_config = QuantizationConfig()
+            quantization_config = _resolve_mixed_precision_config(checkpoint_path, quantization_overrides or {})
+        elif quantization_overrides is not None:
+            raise ValueError("Pass either quantization_config or quantization_overrides.")
         config.parallelism = attrs.asdict(parallelism_config)
-        config.compile = attrs.asdict(compile_config)
         config.quantization = attrs.asdict(quantization_config)
 
         # ModelOpt FP8 checkpoints ship already-quantized E4M3 weights plus static
@@ -717,8 +745,11 @@ class Cosmos3OmniModel(transformers.PreTrainedModel):
         _validate_mixed_precision_load(
             quantization_config,
             modelopt_checkpoint=modelopt_checkpoint,
-            use_cuda_graphs=compile_config.use_cuda_graphs,
         )
+        if quantization_config.mixed_precision_enabled and compile_config.use_cuda_graphs:
+            log.warning("Detected mixed-precision activation steps enabled. Disabling CUDA graphs.")
+            compile_config = attrs.evolve(compile_config, use_cuda_graphs=False)
+        config.compile = attrs.asdict(compile_config)
         if modelopt_checkpoint:
             # Resolve which linears the checkpoint quantizes here, where the
             # diffusers key mapping lives, and hand the plain FQN list to the
