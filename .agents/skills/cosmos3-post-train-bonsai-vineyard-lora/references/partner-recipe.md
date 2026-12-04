@@ -5,15 +5,15 @@
 
 > **Authors:** Sandeep Sam Zachariah (Bonsai Robotics), Paula Ramos (NVIDIA)
 > **Organization:** Bonsai Robotics, NVIDIA
-> **Status:** draft, 2026-10-20. Training measured on 8× A100-80GB, inference on 1× RTX PRO 6000 (96 GB).
+> **Status:** partner recipe dated 2026-10-20. Training measured on 8× A100-80GB, inference on 1× RTX PRO 6000 (96 GB).
 > Reference run written into this file: yes.
 
 **Run this recipe on current Framework.** Start with the [skill](../SKILL.md), then follow the
 [training and export procedure](training.md), the [one-clip comparison](held-out-evaluation.md), or
 the [full benchmark and gallery workflow](full-benchmark.md). The figures and measurements below are
-the partner’s original results. The historical commands under Pipeline and Prerequisites describe the
-[partner branch at submission](https://github.com/sandeepzachariah/cosmos-framework/tree/81ca1de28966a4dff1d43af0bf787470481b6740).
-The skill packages the equivalent commands for stock Framework.
+the partner’s original results. The commands under Pipeline are the partner’s original commands from
+[pull request #424](https://github.com/NVIDIA/cosmos-framework/pull/424), kept for reference only.
+The skill packages the equivalent commands for stock Framework, and no other clone of the Framework is needed.
 
 You post-train one LoRA on Cosmos3-Nano that turns a seed image, a segmentation video, a depth video, or
 segmentation + depth together into a 720p driving video of an agricultural field. You train on 50 ten-second
@@ -65,8 +65,12 @@ run down a row; the Results tables are the aggregate.
 | 4     | Export iteration 150 to safetensors. Smoke test it: it loads, and the smoke clip generates and scores finite numbers.                 | ~15 min CPU + ~10 min, 1 GPU |
 | 5     | Generate the held-out panel (48) and the stretch clips (16) with base and post-trained checkpoints, score them, regenerate the media. | ~3 h on 1 GPU                |
 
-The following historical commands run from the partner checkout root. In that checkout, the evaluation helpers live in
-`examples/transfer_multicontrol_lora_nano/`.
+> **Skill note (not in the source):** the block below is the partner’s original command sequence from
+> [pull request #424](https://github.com/NVIDIA/cosmos-framework/pull/424), kept for reference. Do not run it on a stock
+> checkout: the launcher and the `examples/transfer_multicontrol_lora_nano/` helpers it names were part of that
+> submission and now live in this skill. To run a stage, use [training and export](training.md) for stages 1, 3
+> and 4, the [one-clip comparison](held-out-evaluation.md) for the stage 2 and stage 4 checks, and the
+> [full benchmark](full-benchmark.md) for stage 5.
 
 ```bash
 R=examples/transfer_multicontrol_lora_nano
@@ -119,13 +123,9 @@ Install cosmos-framework once, following the
 image or the Docker container; on a machine without the CUDA toolkit, `transformer_engine` fails to import until you
 install it (see the guide's [CUDA Issue](../../../../docs/setup.md#cuda-issue)).
 
-```bash
-git clone https://github.com/sandeepzachariah/cosmos-framework.git
-cd cosmos-framework
-git checkout 81ca1de28966a4dff1d43af0bf787470481b6740   # partner submission
-uv sync --extra train --group cu128-train    # A100 on driver r575; cu130-train on newer drivers
-export LD_LIBRARY_PATH=''
-```
+> **Skill note (not in the source):** this recipe runs from a stock NVIDIA/cosmos-framework checkout that contains
+> this skill. No other clone, branch or commit of the Framework is needed. Set up the environment and run the
+> commands in the [training guide](training.md).
 
 | Requirement                       | Why                                                                                                                                                                                                                                                                                                                                                               |
 | --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -135,13 +135,12 @@ export LD_LIBRARY_PATH=''
 | ~200 GB disk                      | Base weights + DCP conversion (~35 GB each), dataset (1.9 GB), 6 LoRA checkpoints, one export (~31 GB)                                                                                                                                                                                                                                                            |
 | `/dev/shm` ≥ 200 GB               | The seg/depth loaders pass ~1.35 GB samples through shared memory (the launcher warns below that)                                                                                                                                                                                                                                                                 |
 
-```bash
-export COSMOS_FRAMEWORK_DIR=/path/to/cosmos-framework
-cd "$COSMOS_FRAMEWORK_DIR"
-# Post-training: bash examples/launch_sft_transfer_multicontrol_lora_nano.sh
-#   DATASET_PATH (default examples/data/bonsai-vineyard-sample) is the downloaded dataset as is;
-#   BASE_CHECKPOINT_PATH defaults to examples/checkpoints/Cosmos3-Nano. Export either to override.
-```
+> **Skill note (not in the source):** plan more disk than the ~200 GB above. On current Framework one training
+> checkpoint is about 58 GB (measured on a three-GPU, 10-step run of this recipe), and the default run saves six.
+> Training starts with the skill launcher, [`scripts/train.sh`](../scripts/train.sh). `DATASET_PATH` (default
+> `examples/data/bonsai-vineyard-sample`) is the downloaded dataset as is, and `BASE_CHECKPOINT_PATH` defaults to
+> `examples/checkpoints/Cosmos3-Nano`. Export either to override. The [training guide](training.md) lists every
+> setting.
 
 ## Dataset
 
@@ -155,12 +154,12 @@ near = bright) and one caption describing the scene, the motion (straight, turn,
 at the dataset root and follow [docs/dataset_jsonl.md](../../../../docs/dataset_jsonl.md):
 `vision.jsonl` (the RGB clips) and `seg.jsonl` / `depth.jsonl` (the same clips with `control_path`), with `val_`,
 `test_` and `stretch_` versions. Clip paths are relative to the root, so `DATASET_PATH` is the downloaded folder. The
-experiment file `cosmos_framework/configs/base/experiment/sft/transfer_multicontrol_lora_nano.py` is the authority for
+experiment file, [`scripts/bonsai_experiment.py`](../scripts/bonsai_experiment.py) in this skill, is the authority for
 frames, resolution and conditioning.
 
 | Split      | Content                                                                                                                                                                                                                                                                                        |
 | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Smoke      | One held-out clip, `vineyard_test_021`, seg + depth only (`make_specs.py --set smoke`). An install check, not a result.                                                                                                                                                                        |
+| Smoke      | One held-out clip, `vineyard_test_021`, seg + depth only (`scripts/benchmark/make_specs.py --set smoke`).                                                                                                                                                                                      |
 | Train      | 50 clips from 18 recordings on three days: 25 straight, 20 turns, 5 curves.                                                                                                                                                                                                                    |
 | Validation | 32 clips from 8 other recordings on two of the same days, chosen turn-rich.                                                                                                                                                                                                                    |
 | Held-out   | 50 clips from every recording of a fourth day, never seen in training. The eval panel is 6 of them (3 straight, 3 turn), `vineyard_test_000`, `002`, `005`, `009`, `021`, `027`, chosen before any output was generated and pinned by the `eval_panel` column of the dataset's `metadata.csv`. |
@@ -176,7 +175,7 @@ validation clips are cut from different recordings. Clips within one recording c
 | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Framework                    | cosmos-framework base `7306dc9c2f99ffecc065006c9813482f70f030e9` (partner-reported)                                                                                                                                                                                                                                                                                                                                    |
 | Checkpoint revision          | `nvidia/Cosmos3-Nano` @ `e59a53c25979a090fa8706c9acc0c254a6e89b92`                                                                                                                                                                                                                                                                                                                                                     |
-| Config                       | `examples/toml/sft_config/transfer_multicontrol_lora_nano.toml`                                                                                                                                                                                                                                                                                                                                                        |
+| Config                       | [`configs/vineyard.toml`](../configs/vineyard.toml) in this skill                                                                                                                                                                                                                                                                                                                                                      |
 | Training                     | LoRA rank 32 / alpha 64 on the generation tower (attention q/k/v/o + MLP); lr 5e-4, 50 warm-up steps, cosine schedule over 200 iterations, stopped at 150; 3 streams on 8 GPUs in ratio 3:3:2 (RGB 150 frames: 70% image→video, 20% text→video, 10% video→video; seg and depth 61 frames, 50% with the first frame given); 720p; checkpoint every 25, validation every 50 (12 batches, `trainer.validation_seed` 2026) |
 | Chosen checkpoint            | Iteration 150, the final one: the lowest validation loss over a 200-iteration run on the same schedule                                                                                                                                                                                                                                                                                                                 |
 | Denoising steps / guidance   | 35 steps, shift 10. Seed image → video: guidance 6. Control modes: guidance 3, control guidance 0.9, weight 1.0 per control                                                                                                                                                                                                                                                                                            |
@@ -206,7 +205,7 @@ The control is the released base checkpoint with identical inputs and settings. 
 
 PSNR and SSIM on 640×360 grey frames, LPIPS (AlexNet) on 448×256 colour frames, every 2nd frame, generated
 vs ground-truth frame by frame (61 frames for control modes, 149 for seed image). Script:
-`examples/transfer_multicontrol_lora_nano/score.py`; per-clip numbers in `metrics.csv`, summary in
+[`scripts/benchmark/score.py`](../scripts/benchmark/score.py) in this skill; per-clip numbers in `metrics.csv`, summary in
 [`metrics_panel.json`](assets/transfer_multicontrol_lora_nano/metrics_panel.json) and
 [`metrics_stretch.json`](assets/transfer_multicontrol_lora_nano/metrics_stretch.json).
 
@@ -279,7 +278,7 @@ Top: seg control, ground truth. Bottom: base, post-trained. Same settings as the
 
 ### Media requirements
 
-- Every media file regenerates with Stage 5 above (`make_media.py`): MP4 source, poster JPG and GIF fallback
+- Every media file regenerates with Stage 5 above (`scripts/benchmark/make_media.py`): MP4 source, poster JPG and GIF fallback
   (480 px, 7.5 fps), 15 fps, the same 61-frame trim and encoding on every panel.
 - All clips come from the released dataset; none of the media uses data outside it.
 
@@ -294,7 +293,7 @@ Top: seg control, ground truth. Bottom: base, post-trained. Same settings as the
 
 ## How you know it worked
 
-- The launcher's config composes on CPU (`python -m cosmos_framework.scripts.train --sft-toml=… --dryrun`), and
+- The launcher's config composes on CPU (`bash .agents/skills/cosmos3-post-train-bonsai-vineyard-lora/scripts/train.sh --dryrun`), and
   training logs three streams (video, seg, depth) and a validation loss at iterations 0, 50, 100 and 150
   (`avg_final_loss`, about 0.132 at iteration 0).
 - Smoke clip `vineyard_test_021`, seg + depth: the base checkpoint scores about PSNR 12.2 dB / LPIPS 0.44 against the
