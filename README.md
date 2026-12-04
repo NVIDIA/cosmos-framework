@@ -146,7 +146,7 @@ tools) can load task-specific instructions for this repo from the bundled
 AgentSkills. Each skill is a self-contained `SKILL.md` that the agent
 invokes automatically when the user's request matches its description.
 
-Find Generate Media, Reasoning, Transfer, NIM, Action and Simulation inference recipes in [the Cosmos skills directory](https://github.com/NVIDIA/cosmos/tree/main/skills). Framework setup and Simulation post-training recipes live in this repository.
+Skills that moved out of this repository are listed under [Skills migrated to Cosmos](#skills-migrated-to-cosmos).
 
 Framework skills live in [`.agents/skills/`](./.agents/skills) (canonical) and are
 mirrored under [`.claude/skills/`](./.claude/skills) for Claude Code:
@@ -162,6 +162,25 @@ mirrored under [`.claude/skills/`](./.claude/skills) for Claude Code:
 
 See [`AGENTS.md`](./AGENTS.md) for the canonical repo map that agents load
 first; the skills above are referenced from there.
+
+### Skills migrated to Cosmos
+
+These skills now live in [NVIDIA/cosmos](https://github.com/NVIDIA/cosmos/tree/main/skills). Open the linked `SKILL.md` to use one:
+
+| Recipe family  | Skill                                                                                                                                               |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Generate Media | [`cosmos3-inference-generate-media`](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-generate-media/SKILL.md)                   |
+| Reasoning      | [`cosmos3-inference-reasoning`](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-reasoning/SKILL.md)                             |
+| Transfer       | [`cosmos3-inference-transfer`](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-transfer/SKILL.md)                               |
+| NIM            | [`cosmos3-inference-nim`](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-nim/SKILL.md)                                         |
+| Action         | [`cosmos3-inference-action`](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-action/SKILL.md)                                   |
+|                | [`cosmos3-inference-action-forward-dynamics`](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-action-forward-dynamics/SKILL.md) |
+|                | [`cosmos3-inference-action-inverse-dynamics`](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-action-inverse-dynamics/SKILL.md) |
+|                | [`cosmos3-inference-action-policy`](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-action-policy/SKILL.md)                     |
+| Simulation     | [`cosmos3-inference-simulation`](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation/SKILL.md)                           |
+|                | [`cosmos3-inference-simulation-auto`](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/SKILL.md)                 |
+|                | [`cosmos3-inference-simulation-bimanual`](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-bimanual/SKILL.md)         |
+|                | [`cosmos3-inference-simulation-transfer`](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/SKILL.md)         |
 
 ## Reference
 
