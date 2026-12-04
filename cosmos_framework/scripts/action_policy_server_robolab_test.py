@@ -492,7 +492,7 @@ def test_policy_server_cli_cudnn_deterministic_defaults_and_opt_out(tmp_path: Pa
         assert srv_opt_out.build_setup_overrides().cudnn_deterministic is False
 
 
-def test_policy_servers_report_effective_post_load_cudnn_flags(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_policy_servers_report_effective_post_load_cudnn_flags(tmp_path: Path) -> None:
     from types import SimpleNamespace
 
     libero_server, robocasa_server = _load_http_policy_servers()
@@ -515,6 +515,7 @@ def test_policy_servers_report_effective_post_load_cudnn_flags(monkeypatch: pyte
 
             with (
                 patch.object(robolab_server.torch.cuda, "is_available", return_value=True),
+                patch("cosmos_framework.inference.args._get_device_memory_bytes", return_value=128 * 1024**3),
                 patch.object(robolab_server, "maybe_init_distributed"),
                 patch.object(robolab_server.OmniInference, "create", side_effect=fake_create),
                 patch.object(robolab_server, "_load_training_config", return_value=None),
@@ -557,14 +558,14 @@ def test_policy_servers_report_effective_post_load_cudnn_flags(monkeypatch: pyte
             for k, v in extra_attrs.items():
                 setattr(svc_http, k, v)
 
-            monkeypatch.setattr(torch.backends.cudnn, "deterministic", True)
-            monkeypatch.setattr(torch.backends.cudnn, "benchmark", False)
+            torch.backends.cudnn.deterministic = True
+            torch.backends.cudnn.benchmark = False
             info_det = svc_http.get_info()
             assert info_det["cudnn_deterministic"] is True
             assert info_det["cudnn_benchmark"] is False
 
-            monkeypatch.setattr(torch.backends.cudnn, "deterministic", False)
-            monkeypatch.setattr(torch.backends.cudnn, "benchmark", True)
+            torch.backends.cudnn.deterministic = False
+            torch.backends.cudnn.benchmark = True
             info_bench = svc_http.get_info()
             assert info_bench["cudnn_deterministic"] is False
             assert info_bench["cudnn_benchmark"] is True
