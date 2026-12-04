@@ -112,11 +112,12 @@ cs.store(
 
 
 if __name__ == "__main__":
+    import os
+
     import torch.multiprocessing
 
     from cosmos_framework.scripts.train import main
 
-    # torchrun runs this module in each rank. Register the skill's experiment
-    # in this process before the standard TOML entry point composes it.
-    torch.multiprocessing.set_sharing_strategy("file_system")
+    # torchrun runs this file in every rank before the stock TOML entry point.
+    torch.multiprocessing.set_sharing_strategy(os.environ.get("COSMOS_TORCH_SHARING_STRATEGY", "file_system"))
     raise SystemExit(main())

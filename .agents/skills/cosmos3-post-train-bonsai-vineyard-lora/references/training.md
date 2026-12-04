@@ -53,6 +53,20 @@ hf="${COSMOS_HF_CLI:-$(dirname "$python")/hf}"
   -o "$PWD/examples/checkpoints/Cosmos3-Nano"
 ```
 
+## Launch settings
+
+The partner launcher accepts `EXTRA_TAIL_OVERRIDES`, a space-separated list such as `trainer.max_iter=10 checkpoint.save_iter=10`. You may also pass individual Hydra `key=value` arguments after the mode. Explicit arguments take precedence over the environment and mode defaults. Use a single quoted argument for a value containing spaces. Relative input paths are resolved from the Framework checkout.
+
+| Setting                                                               | Default and effect                                                                                                                                                                                                                                                                                                                   |
+| --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `trainer.validation_seed=2026`                                        | Reset Python, NumPy and PyTorch CPU/CUDA RNGs at validation entry using the seed plus the global rank, then restore them. Set `trainer.validation_seed=null` to let the ordinary training RNG stream advance during validation. The skill handles this particular partner override locally and writes the effective seed to the log. |
+| `trainer.prefetch_validation=false`                                   | Start validation with a fresh iterator for every call, as in the reference. The stock prefetch option advances a cached iterator when explicitly enabled and therefore changes which samples are compared.                                                                                                                           |
+| `NPROC_PER_NODE`, `NNODES`, `NODE_RANK`, `MASTER_ADDR`, `MASTER_PORT` | Eight ranks, one node, port 50012 by default. Multi-node launches require a distinct node rank on each host and a shared rendezvous address. Only the partner's single-node eight-rank topology has source training measurements; other topologies change per-stream rank allocation.                                                |
+| `OUTPUT_ROOT`, `IMAGINAIRE_OUTPUT_ROOT`, `LOG_FILENAME`               | `OUTPUT_ROOT` holds the launch log in its `logs/` directory and, by default, the training run. `IMAGINAIRE_OUTPUT_ROOT` overrides the Framework checkpoint/config root independently. `LOG_FILENAME` overrides the log name.                                                                                                         |
+| `COSMOS_TORCH_SHARING_STRATEGY`                                       | The worker sets PyTorch multiprocessing sharing to `file_system` before creating loaders, as in the partner launcher. An explicit value is passed to PyTorch.                                                                                                                                                                        |
+
+The three data streams require at least three total ranks. Lower shared-memory capacity than the 200 GB partner reference triggers a launcher warning; inspect `df -h /dev/shm` before proceeding. The loader passes about 1.35 GB per transfer sample.
+
 ## Train and export
 
 On the eight-GPU node, start with the ten-step integration check. The resolved TOML is [vineyard.toml](../configs/vineyard.toml). The dry run, ten-step job and full job use separate output roots. To move data or outputs, set absolute `DATASET_PATH`, `BASE_CHECKPOINT_PATH`, `WAN_VAE_PATH`, or `OUTPUT_ROOT` when running the launcher. Use a fresh output root for an independent run.
@@ -65,7 +79,7 @@ Verify that all three streams load, validation logs a finite loss at startup and
 
 ```bash
 set -e
-run="${OUTPUT_ROOT:-$PWD/outputs/bonsai-smoke}/cosmos3/sft/transfer_multicontrol_lora_nano"
+run="${IMAGINAIRE_OUTPUT_ROOT:-${OUTPUT_ROOT:-$PWD/outputs/bonsai-smoke}}/cosmos3/sft/transfer_multicontrol_lora_nano"
 PYTHONPATH="$PWD/.agents/skills/cosmos3-post-train-bonsai-vineyard-lora/scripts:$PWD${PYTHONPATH:+:$PYTHONPATH}" \
   "${COSMOS_PYTHON:-$PWD/.venv/bin/python}" -m cosmos_framework.scripts.export_model \
     --checkpoint-path "$run/checkpoints/iter_000000010" --config-file "$run/config.yaml" \
@@ -75,3 +89,14 @@ PYTHONPATH="$PWD/.agents/skills/cosmos3-post-train-bonsai-vineyard-lora/scripts:
 Check that the exported `config.json`, model safetensors index and shards exist. Run the [held-out generation and scoring workflow](../SKILL.md) using that export as the tuned checkpoint. A passing export generates a decodable video and finite metrics. Ten steps establish the pipeline; the partner's quality reference is iteration 150.
 
 For the full job, repeat the launch with `--full` and export from `outputs/bonsai-full/cosmos3/sft/transfer_multicontrol_lora_nano/checkpoints/iter_000000150` using its own `config.yaml`. The 200-step cosine schedule is preserved when the recipe stops at 150. The original partner run measured its lowest validation loss at iteration 150 in a 200-step comparison. The default 150-step job does not itself measure iteration 200.
+
+### Reproduce the checkpoint selection
+
+To reproduce the full comparison that selected step 150, keep the 200-step cosine schedule and increase only the run length in a fresh output root. This is a separate training run on the eight-GPU allocation. Composition can be checked first by substituting `--dryrun` for `--full`.
+
+```bash
+OUTPUT_ROOT="$PWD/outputs/bonsai-selection-200" \
+  bash .agents/skills/cosmos3-post-train-bonsai-vineyard-lora/scripts/train.sh --full trainer.max_iter=200
+```
+
+Read `avg_final_loss` at steps 0, 50, 100, 150 and 200 in the launch log. The partner measured 0.1322, 0.1289, 0.1321, 0.1206 and 0.1243 respectively. Select the minimum from **your** run, and pass its nine-digit checkpoint directory and corresponding `config.yaml` to the exporter shown above. Exporting the partner's selected iteration uses `iter_000000150`. Their export contained 504 LoRA tensors. Count the tensor keys containing `lora_` in the safetensors index and record the count alongside the held-out scores. These measured counts and losses are reference values for investigating differences, rather than validated tolerances across hardware.
