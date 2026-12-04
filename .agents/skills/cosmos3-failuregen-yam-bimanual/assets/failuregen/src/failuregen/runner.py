@@ -53,7 +53,7 @@ def run_manifest(
     # because a preempted or slow worker would otherwise strand its share.
     stride = runs[shard :: max(1, shards)]
     order = stride + [r for r in runs if r not in stride]
-    todo = [r for r in order if not (out_root / r["name"] / "synth.mp4").is_file()]
+    todo = [r for r in order if not is_complete(out_root / r["name"])]
     say(f"{len(todo)} runs to attempt of {len(runs)} in the manifest")
 
     done, failed, skipped = 0, [], 0
@@ -81,6 +81,21 @@ def run_manifest(
             # errors, which inherits from BaseException and would otherwise kill the worker.
             log(f"  failed: {type(exc).__name__}: {exc}")
             ok = False
+        if all_ok(ok):
+            try:
+                if is_rank0():
+                    if not (run_dir / "synth.mp4").is_file() or (run_dir / "synth.mp4").stat().st_size == 0:
+                        raise RuntimeError("render produced no video")
+                    # Publish only after rendering has returned successfully on every rank.
+                    (run_dir / ".complete").touch()
+            except OSError as exc:
+                log(f"  failed to mark complete: {exc}")
+                ok = False
+            except RuntimeError as exc:
+                log(f"  failed: {exc}")
+                ok = False
+        else:
+            ok = False
         if not all_ok(ok):
             failed.append(run["name"])
             if is_rank0():
@@ -94,12 +109,20 @@ def run_manifest(
     return {"rendered": done, "failed": failed, "skipped": skipped, "attempted": len(todo)}
 
 
+def is_complete(run_dir: Path) -> bool:
+    """A finalized run has a video and a marker published after successful rendering.
+
+    Videos without a marker, including outputs from older versions, are retried.
+    """
+    return (run_dir / ".complete").is_file() and (run_dir / "synth.mp4").is_file()
+
+
 def decide(run_dir: Path, claim_timeout_s: float) -> str:
     """One run's verdict: ``take`` it, skip it as ``done``, or leave it to its ``claimed`` owner.
 
     Only rank 0 should call this; the others receive the answer through :func:`agree`.
     """
-    if (run_dir / "synth.mp4").is_file():
+    if is_complete(run_dir):
         return "done"
     run_dir.mkdir(parents=True, exist_ok=True)
     claim = run_dir / ".claim"
