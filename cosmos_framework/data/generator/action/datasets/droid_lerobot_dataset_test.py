@@ -29,6 +29,7 @@ from cosmos_framework.data.generator.action.datasets.action_sft_dataset import (
 )
 from cosmos_framework.data.generator.action.datasets.droid_lerobot_dataset import DROIDLeRobotDataset
 from cosmos_framework.data.generator.action.datasets.droid_merged_lerobot_dataset import DROIDMergedLeRobotDataset
+from cosmos_framework.utils.lazy_config.registry import convert_target_to_string, locate
 
 _IMAGE_FEATURES = {"wrist": "wrist_key", "left": "left_key", "right": "right_key"}
 
@@ -262,7 +263,10 @@ def test_sft_builders_forward_filter_dict_source_prefix(
 )
 def test_droid_experiment_configs_match_sft_builder_signatures(exp_cfg: object, expected_target: object) -> None:
     ds_cfg = exp_cfg["dataloader_train"]["dataloader"]["datasets"]["droid"]["dataset"]
-    assert ds_cfg["_target_"] is expected_target
+    target = ds_cfg["_target_"]
+    resolved_target = locate(target) if isinstance(target, str) else target
+    assert resolved_target is expected_target
+    assert locate(convert_target_to_string(expected_target)) is expected_target
     cfg_kwargs = {k for k in ds_cfg.keys() if k != "_target_"}
     assert "filter_dict_source_prefix" in cfg_kwargs
     accepted_params = set(inspect.signature(expected_target).parameters.keys())
