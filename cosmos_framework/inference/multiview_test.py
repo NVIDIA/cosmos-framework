@@ -22,7 +22,7 @@ import torch
 
 from cosmos_framework.data.generator.multiview.caption_chunks import MultiviewCaptionChunk
 from cosmos_framework.inference import multiview
-from cosmos_framework.inference.args import ConditionVisionMode
+from cosmos_framework.inference.args import ConditionVisionMode, MultiviewArgs, MultiviewCameraArgs, OmniSampleArgs
 from cosmos_framework.inference.multiview import (
     generate_multiview_caption_chunks,
     load_multiview_caption_chunks,
@@ -351,41 +351,51 @@ def test_the_system_prompt_follows_the_caption_layout() -> None:
     assert _SYSTEM_PROMPT_AV_MULTIVIEW_TRANSFER != _SYSTEM_PROMPT_TRANSFER
 
 
-def _decode_to_pixels(latent_value: float) -> float:
-    """The normalisation the caption-chunk path applies to the decoder's output."""
-    import torch
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_decoder_output_is_mapped_from_minus_one_one_to_zero_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The caption-chunk output maps decoder pixels to [0, 1] and clips outliers."""
+    caption_path = _write(tmp_path, _structured((0, 5)))
+    sample_args = OmniSampleArgs.model_construct(
+        multiview=MultiviewArgs(
+            views=[MultiviewCameraArgs(camera_key="camera_front_wide_120fov")],
+            caption_path=caption_path,
+            load_caption_from_data=True,
+        ),
+        resolution="256",
+        aspect_ratio="1,1",
+        num_frames=5,
+        num_video_frames_per_chunk=5,
+        condition_frame_indexes_vision=[],
+        seed=0,
+        guidance=1.0,
+        guidance_interval=None,
+        num_steps=1,
+        shift=3.0,
+        sigma_max=1.0,
+        normalize_cfg=False,
+    )
+    latent = torch.zeros(1, 1, 2, 1, 1)
+    decoded = torch.tensor([-2.0, -1.0, 0.0, 1.0, 2.0]).view(1, 1, 5, 1, 1).expand(1, 3, 5, 1, 1)
+    model = SimpleNamespace(
+        config=SimpleNamespace(fixed_step_sampler_config=None),
+        input_caption_key="caption",
+        generate_samples_from_batch=lambda *args, **kwargs: {"vision": [latent]},
+        decode=lambda _: decoded,
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(multiview, "get_multiview_sample_data", lambda *args, **kwargs: {})
 
-    decoded = torch.full((1, 3, 2, 4, 4), latent_value)
-    return float((((1.0 + decoded) / 2).clamp(0, 1))[0, 0, 0, 0, 0])
+    output = generate_multiview_caption_chunks(sample_args, model)
+    expected = torch.tensor([0.0, 0.0, 0.5, 1.0, 1.0]).view(1, 5, 1, 1).expand(3, 5, 1, 1)
+    torch.testing.assert_close(output.vision_cthw, expected)
 
 
-def test_decoder_output_is_mapped_from_minus_one_one_to_zero_one() -> None:
-    """The Wan decoder emits [-1, 1]; every consumer downstream of here works in [0, 1].
-
-    Handing a [-1, 1] tensor to a [0, 1] consumer crushes everything the model put below 0.5 to
-    black. Measured on an 11-camera run before this was fixed: 70.7% of all pixels were exactly
-    zero, and the saved video cf related to the upstream run's output u by cf = clamp(2*u - 255, 0, 255) to within
-    0.61/255.
-    """
-    assert _decode_to_pixels(-1.0) == pytest.approx(0.0)
-    assert _decode_to_pixels(0.0) == pytest.approx(0.5)
-    assert _decode_to_pixels(1.0) == pytest.approx(1.0)
-
-
-def test_the_normalisation_is_the_one_the_rest_of_the_repo_uses() -> None:
-    """inference.py applies ((1 + v) / 2).clamp(0, 1) on its other decode paths.
-
-    Pinned as source, because the multiview path diverging from it silently is exactly the bug
-    this test exists for: nothing about the output says the range is wrong, it just looks dark.
-    """
-    from pathlib import Path
-
+def test_other_decode_paths_use_zero_one_normalisation() -> None:
     inference_py = (Path(__file__).parent / "inference.py").read_text()
     assert inference_py.count("((1.0 + vision) / 2).clamp(0, 1)") >= 2
-
-    multiview_py = (Path(__file__).parent / "multiview.py").read_text()
-    assert ".clamp(0, 1)" in multiview_py
-    assert ".clamp(-1, 1)" not in multiview_py
 
 
 def _emphasis_batch(prompt_entry: list, *, hint: str = "wsm") -> tuple[list, str]:
