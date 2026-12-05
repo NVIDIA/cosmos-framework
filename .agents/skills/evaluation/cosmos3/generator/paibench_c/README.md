@@ -55,6 +55,13 @@ SKIP_GEN=1 bash run_paibench_c.sh
 Alternatively, open `run_with_cosmos_framework.ipynb` for an interactive step-by-step walkthrough
 with inline video previews and metric display.
 
+Before scoring, the shell launcher checks that each modality's `videos/` directory
+contains exactly one MP4 per task in its `input.jsonl`. For evaluation-only runs
+without that manifest, the launcher uses the first `PAIBENCH_C_NUM_SAMPLES` tasks
+in sorted task-ID order. It rejects missing, extra, or duplicate task IDs
+and MP4s below the same 50 KB threshold used during generation. Each task
+also needs its reference video and caption in the evaluation dataset.
+
 ## Files
 
 - `run_paibench_c.sh` — self-contained bash script; mirrors every step of the notebook.
