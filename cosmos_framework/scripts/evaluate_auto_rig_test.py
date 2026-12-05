@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import json
+import shlex
 import tarfile
 from pathlib import Path
 
@@ -15,11 +16,19 @@ import pytest
 
 from cosmos_framework.evaluation.auto_rig.correspondences import (
     CORRESPONDENCE_SCHEMA_VERSION,
+    CorrespondenceDataset,
+    PairCorrespondences,
+    ViewMetadata,
     _DecodedFrame,
     _DecodedViewStream,
     _synchronize_decoded_streams,
+    load_correspondences,
 )
-from cosmos_framework.evaluation.auto_rig.rig import resize_and_center_crop_affine_np
+from cosmos_framework.evaluation.auto_rig.rig import (
+    load_rig_json,
+    resize_and_center_crop_affine_np,
+    resolve_pair_relative_pose,
+)
 from cosmos_framework.evaluation.auto_rig.sampson import IdealPinholeTarget
 from cosmos_framework.scripts.evaluate_auto_rig import run_cli
 
@@ -817,3 +826,292 @@ def test_manifest_aggregation_and_exit_codes(tmp_path: Path) -> None:
     assert m_rep["pair_macro"]["scored_pairs"] == 1
     assert m_rep["match_micro"]["total_scored_matches"] == 45
     assert m_rep["sample_macro"]["requested_rig_mean_px"] < 1e-4
+
+
+def test_replay_preserves_duplicate_affine_reason_and_unrectified_match_counts(tmp_path: Path) -> None:
+    # Two 960x540 calibrations (calibration_in_media_domain=False) scored with --media-size 1280x720 and no mapping:
+    # both cameras share the specific failure 'unresolved_calibration_to_media_mapping', and input has 12 finite + 2 NaN rows.
+    rig_p = tmp_path / "rig_960.json"
+    target = _write_pinhole_rig(rig_p, width=960, height=540, in_media=False)
+    kp0_12, kp1_12 = _make_synthetic_matches(target, n=12, seed=42)
+    kp0_in = np.vstack([kp0_12, [[float("nan"), 1.0], [2.0, float("inf")]]])
+    kp1_in = np.vstack([kp1_12, [[3.0, 4.0], [5.0, 6.0]]])
+
+    in_npz = tmp_path / "in_unres.npz"
+    in_meta = {
+        "schema_version": CORRESPONDENCE_SCHEMA_VERSION,
+        "sample_id": "dup_aff_err",
+        "views": {
+            "cam0": {"camera_id": "cam0", "image_size": [640, 360]},
+            "cam1": {"camera_id": "cam1", "image_size": [640, 360]},
+        },
+        "pairs": [
+            {
+                "camera_0": "cam0",
+                "camera_1": "cam1",
+                "frames": [{"frame_index": 0, "array_prefix": "p0_f0", "pre_dropped_nonfinite_matches": 0}],
+            }
+        ],
+    }
+    np.savez_compressed(
+        in_npz,
+        metadata_json=np.array(json.dumps(in_meta)),
+        p0_f0_kp0=kp0_in,
+        p0_f0_kp1=kp1_in,
+    )
+
+    exp_npz = tmp_path / "exp_unres.npz"
+    exp_json = tmp_path / "exp_unres.json"
+    rep0_p = tmp_path / "rep0.json"
+    rep1_p = tmp_path / "rep1.json"
+    rep2_p = tmp_path / "rep2.json"
+
+    assert (
+        run_cli(
+            [
+                "--correspondences",
+                str(in_npz),
+                "--rig",
+                str(rig_p),
+                "--media-size",
+                "1280x720",
+                "--save-correspondences",
+                str(exp_npz),
+                "--output-json",
+                str(rep0_p),
+                "--quiet",
+            ]
+        )
+        == 2
+    )
+    assert (
+        run_cli(
+            [
+                "--correspondences",
+                str(exp_npz),
+                "--rig",
+                str(rig_p),
+                "--save-correspondences",
+                str(exp_json),
+                "--output-json",
+                str(rep1_p),
+                "--quiet",
+            ]
+        )
+        == 2
+    )
+    assert (
+        run_cli(
+            [
+                "--correspondences",
+                str(exp_json),
+                "--rig",
+                str(rig_p),
+                "--output-json",
+                str(rep2_p),
+                "--quiet",
+            ]
+        )
+        == 2
+    )
+
+    expected_frame_counts = [
+        {
+            "frame_index": 0,
+            "raw_matches": 14,
+            "dropped_nonfinite_matches": 2,
+            "dropped_out_of_domain_matches": 0,
+            "dropped_grazing_matches": 0,
+            "eligible_matches": 0,
+        }
+    ]
+    for rp in (rep0_p, rep1_p, rep2_p):
+        rep = json.loads(rp.read_text(encoding="utf-8"))
+        pair = rep["pairs"][0]
+        assert pair["status"] == "unscorable"
+        assert pair["unscorable_reasons"] == ["unresolved_calibration_to_media_mapping"]
+        assert pair["evaluated_frames"] == 1
+        assert pair["raw_matches"] == 14
+        assert pair["dropped_nonfinite_matches"] == 2
+        assert pair["eligible_matches"] == 0
+        assert pair["per_frame_counts"] == expected_frame_counts
+
+
+def test_correspondences_reject_duplicate_reversed_and_self_pairs(tmp_path: Path) -> None:
+    rig_p = tmp_path / "rig.json"
+    target = _write_pinhole_rig(rig_p, width=960, height=540, in_media=True)
+    kp0, kp1 = _make_synthetic_matches(target, n=12, seed=7)
+
+    invalid_pair_lists = [
+        # Direct duplicate
+        [
+            {
+                "camera_0": "cam0",
+                "camera_1": "cam1",
+                "frames": [{"frame_index": 0, "kp0": kp0.tolist(), "kp1": kp1.tolist()}],
+            },
+            {
+                "camera_0": "cam0",
+                "camera_1": "cam1",
+                "frames": [{"frame_index": 0, "kp0": kp0.tolist(), "kp1": kp1.tolist()}],
+            },
+        ],
+        # Reversed duplicate (would double-weight the physical pair if accepted!)
+        [
+            {
+                "camera_0": "cam0",
+                "camera_1": "cam1",
+                "frames": [{"frame_index": 0, "kp0": kp0.tolist(), "kp1": kp1.tolist()}],
+            },
+            {
+                "camera_0": "cam1",
+                "camera_1": "cam0",
+                "frames": [{"frame_index": 0, "kp0": kp1.tolist(), "kp1": kp0.tolist()}],
+            },
+        ],
+        # Self-pair
+        [
+            {
+                "camera_0": "cam0",
+                "camera_1": "cam0",
+                "frames": [{"frame_index": 0, "kp0": kp0.tolist(), "kp1": kp0.tolist()}],
+            },
+        ],
+    ]
+    for idx, pairs_payload in enumerate(invalid_pair_lists):
+        bad_json = tmp_path / f"bad_pairs_{idx}.json"
+        bad_json.write_text(
+            json.dumps(
+                {
+                    "schema_version": CORRESPONDENCE_SCHEMA_VERSION,
+                    "sample_id": f"bad_{idx}",
+                    "views": {
+                        "cam0": {"camera_id": "cam0", "image_size": [960, 540]},
+                        "cam1": {"camera_id": "cam1", "image_size": [960, 540]},
+                    },
+                    "pairs": pairs_payload,
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError):
+            load_correspondences(bad_json)
+        assert run_cli(["--correspondences", str(bad_json), "--rig", str(rig_p), "--quiet"]) == 1
+
+    # Also verify in-memory CorrespondenceDataset constructor rejects reversed and self pairs.
+    views_mem = {"cam0": ViewMetadata("cam0", 960, 540), "cam1": ViewMetadata("cam1", 960, 540)}
+    with pytest.raises(ValueError, match="Duplicate or reversed"):
+        CorrespondenceDataset(
+            sample_id="rev_mem",
+            views=views_mem,
+            pairs={
+                ("cam0", "cam1"): PairCorrespondences("cam0", "cam1", ()),
+                ("cam1", "cam0"): PairCorrespondences("cam1", "cam0", ()),
+            },
+        )
+    with pytest.raises(ValueError, match="self-pair"):
+        CorrespondenceDataset(
+            sample_id="self_mem",
+            views=views_mem,
+            pairs={("cam0", "cam0"): PairCorrespondences("cam0", "cam0", ())},
+        )
+
+
+def test_docs_quickstart_commands_and_rig_execute_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cv2 = pytest.importorskip("cv2")
+    monkeypatch.chdir(tmp_path)
+
+    doc_path = Path(__file__).resolve().parents[2] / "docs" / "auto_rig_adherence_evaluation.md"
+    doc_text = doc_path.read_text(encoding="utf-8")
+
+    # 1. Materialize exact configs/custom_rig.json from the documentation.
+    json_fence = doc_text.split("```json\n", 1)[1].split("\n```", 1)[0]
+    cfg_rig_p = tmp_path / "configs" / "custom_rig.json"
+    cfg_rig_p.parent.mkdir(parents=True, exist_ok=True)
+    cfg_rig_p.write_text(json_fence, encoding="utf-8")
+    doc_rig = load_rig_json(cfg_rig_p)
+    cams = list(doc_rig.cameras.keys())
+    assert cams == ["camera_front_wide_120fov", "camera_cross_left_120fov"]
+    t_01, err_pose = resolve_pair_relative_pose(doc_rig, cams[0], cams[1])
+    assert err_pose is None and t_01 is not None
+
+    # 2. Render a matching 2-camera native SampleOutputs directory at outputs/transfer_auto/custom_rig_2cam.
+    out_w, out_h = 640, 360
+    aff0 = resize_and_center_crop_affine_np((1080, 1920), (out_h, out_w))
+    rng = np.random.Generator(np.random.PCG64(777))
+    vis0 = np.full((out_h, out_w), 128, dtype=np.uint8)
+    vis1 = np.full((out_h, out_w), 128, dtype=np.uint8)
+    r_10 = np.linalg.inv(t_01)[:3, :3]
+    t_01_vec = t_01[:3, 3]
+    bw1 = 0.0010416667
+    bw2 = -1e-8
+
+    def _proj_doc_ftheta(ray: np.ndarray) -> tuple[int, int]:
+        r_xy = float(np.hypot(ray[0], ray[1]))
+        theta = float(np.arctan2(r_xy, ray[2]))
+        r_pix = theta / bw1
+        for _ in range(12):
+            f_val = bw1 * r_pix + bw2 * (r_pix**2) - theta
+            df_val = bw1 + 2.0 * bw2 * r_pix
+            r_pix -= f_val / df_val
+        s = r_pix / r_xy if r_xy > 1e-12 else 0.0
+        cal_uv = np.array([ray[0] * s + 960.0, ray[1] * s + 540.0, 1.0])
+        obs_uv = aff0 @ cal_uv
+        return int(round(obs_uv[0])), int(round(obs_uv[1]))
+
+    for _ in range(130):
+        p_c0 = np.array([rng.uniform(-2.2, 1.2), rng.uniform(-1.0, 1.0), rng.uniform(3.5, 10.0)])
+        p_c1 = r_10 @ (p_c0 - t_01_vec)
+        if p_c1[2] <= 0.5:
+            continue
+        x0, y0 = _proj_doc_ftheta(p_c0 / np.linalg.norm(p_c0))
+        x1, y1 = _proj_doc_ftheta(p_c1 / np.linalg.norm(p_c1))
+        rad = int(rng.integers(6, 12))
+        val = int(rng.integers(25, 235))
+        if rad + 2 <= x0 < out_w - rad - 2 and rad + 2 <= y0 < out_h - rad - 2:
+            if rad + 2 <= x1 < out_w - rad - 2 and rad + 2 <= y1 < out_h - rad - 2:
+                for img, cx, cy in ((vis0, x0, y0), (vis1, x1, y1)):
+                    cv2.circle(img, (cx, cy), rad, val, -1, lineType=cv2.LINE_AA)
+                    cv2.rectangle(img, (cx - rad // 2, cy - rad // 2), (cx + 1, cy + 1), 255 - val, -1)
+
+    sdir = tmp_path / "outputs" / "transfer_auto" / "custom_rig_2cam"
+    sdir.mkdir(parents=True, exist_ok=True)
+    mp4_0 = sdir / "vision_0.mp4"
+    mp4_1 = sdir / "vision_1.mp4"
+    _write_mp4(mp4_0, [vis0, vis0])
+    _write_mp4(mp4_1, [vis1, vis1])
+    (sdir / "sample_outputs.json").write_text(
+        json.dumps(
+            {
+                "args": {"name": "custom_rig_2cam", "multiview": {"camera_keys": cams, "views": []}},
+                "outputs": [
+                    {
+                        "content": {
+                            "multiview_cameras": cams,
+                            "vision_files_by_camera": {cams[0]: [str(mp4_0)], cams[1]: [str(mp4_1)]},
+                        }
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 3. Extract and execute the exact shell commands from Quick Start Step 2 (doctor + score) and Step 4 (replay)!
+    shell_blocks = [blk.split("\n```", 1)[0] for blk in doc_text.split("```shell\n")[1:]]
+    step2_cmds = [
+        shlex.split(cmd.replace("\\\n", " "))[3:] for cmd in shell_blocks[0].strip().split("\n\n") if cmd.strip()
+    ]
+    step4_argv = shlex.split(shell_blocks[2].strip().replace("\\\n", " "))[3:]
+
+    # Append --frame-sync index --quiet only if OpenCV VideoWriter lacks container PTS in this environment.
+    assert run_cli([*step2_cmds[0], "--frame-sync", "index", "--quiet"]) == 0
+    assert run_cli([*step2_cmds[1], "--frame-sync", "index", "--quiet"]) == 0
+    assert run_cli([*step4_argv, "--quiet"]) == 0
+
+    score_rep = json.loads((sdir / "rig_sampson_report.json").read_text(encoding="utf-8"))
+    replay_rep = json.loads((sdir / "replay_report.json").read_text(encoding="utf-8"))
+    assert score_rep["sample_status"] == "scored"
+    assert replay_rep["sample_status"] == "scored"
+    assert score_rep["pairs"][0]["requested_rig_sampson"] == replay_rep["pairs"][0]["requested_rig_sampson"]
+    assert score_rep["pairs"][0]["fitted_sampson"] == replay_rep["pairs"][0]["fitted_sampson"]

@@ -70,29 +70,31 @@ rig can still achieve a low \(F_{\text{fit}}\) error. Comparing \(F_{\text{req}}
 
 `--sample-dir` reads `sample_outputs.json` (`outputs[0].content.vision_files_by_camera`) and probes
 pre-crop WSM source video headers from `args.multiview.views[*].control_path` (never substituting
-`vision_path` or output-sized `control_files_by_camera`):
+`vision_path` or output-sized `control_files_by_camera`). Every camera listed in
+`sample_outputs.json` must be present in the supplied rig (to score a subset of views from a larger
+sample against a partial rig, pass `--view CAM=PATH` or `--views-map`):
 
 ```shell
 python -m cosmos_framework.scripts.evaluate_auto_rig doctor \
-  --sample-dir outputs/transfer_auto/daytime_scene \
+  --sample-dir outputs/transfer_auto/custom_rig_2cam \
   --rig configs/custom_rig.json
 
 python -m cosmos_framework.scripts.evaluate_auto_rig \
-  --sample-dir outputs/transfer_auto/daytime_scene \
+  --sample-dir outputs/transfer_auto/custom_rig_2cam \
   --rig configs/custom_rig.json \
-  --save-correspondences outputs/transfer_auto/daytime_scene/correspondences.npz \
-  --output-json outputs/transfer_auto/daytime_scene/rig_sampson_report.json
+  --save-correspondences outputs/transfer_auto/custom_rig_2cam/correspondences.npz \
+  --output-json outputs/transfer_auto/custom_rig_2cam/rig_sampson_report.json
 ```
 
-### 3. Score RDS-HQ `.ftheta_intrinsic.tar` / `.pose.tar` or Parquet camera sidecars
+### 3. Score 7-view RDS-HQ `.ftheta_intrinsic.tar` / `.pose.tar` or Parquet camera sidecars
 
 ```shell
 python -m cosmos_framework.scripts.evaluate_auto_rig \
-  --sample-dir outputs/auto_multiview \
+  --sample-dir outputs/transfer_auto/daytime_scene \
   --ftheta-tar clip.ftheta_intrinsic.tar \
   --pose-tar clip.pose.tar \
   --resize-policy mads_center_crop \
-  --output-json outputs/auto_multiview/rig_sampson_report.json
+  --output-json outputs/transfer_auto/daytime_scene/rig_sampson_report.json
 
 python -m cosmos_framework.scripts.evaluate_auto_rig \
   --views-map views.json \
@@ -115,9 +117,9 @@ affines, and selected pairs unless explicitly overridden on the CLI:
 
 ```shell
 python -m cosmos_framework.scripts.evaluate_auto_rig \
-  --correspondences outputs/transfer_auto/daytime_scene/correspondences.npz \
+  --correspondences outputs/transfer_auto/custom_rig_2cam/correspondences.npz \
   --rig configs/custom_rig.json \
-  --output-json outputs/transfer_auto/daytime_scene/replay_report.json
+  --output-json outputs/transfer_auto/custom_rig_2cam/replay_report.json
 ```
 
 Pass `--manifest samples.jsonl` for multi-sample evaluation (`sample_macro`, `pair_macro`, and

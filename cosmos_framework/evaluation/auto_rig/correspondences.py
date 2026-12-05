@@ -306,6 +306,22 @@ class CorrespondenceDataset:
     frame_sync_used: str = "external"
     evaluation_config: dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        seen_undirected: set[frozenset[str]] = set()
+        for (c0, c1), pair_corr in self.pairs.items():
+            if c0 == c1:
+                raise ValueError(f"Correspondence self-pair ({c0!r}, {c1!r}) is invalid")
+            if (pair_corr.camera_0, pair_corr.camera_1) != (c0, c1):
+                raise ValueError(
+                    f"Correspondence pair key ({c0!r}, {c1!r}) mismatches entry ({pair_corr.camera_0!r}, {pair_corr.camera_1!r})"
+                )
+            undirected = frozenset((c0, c1))
+            if undirected in seen_undirected:
+                raise ValueError(
+                    f"Duplicate or reversed camera pair ({c0!r}, {c1!r}) in correspondence dataset; physical pair already present"
+                )
+            seen_undirected.add(undirected)
+
 
 def save_correspondences(dataset: CorrespondenceDataset, path: Path | str) -> None:
     """Write a ``CorrespondenceDataset`` to ``.json`` (strict JSON) or ``.npz``."""
@@ -451,11 +467,20 @@ def load_correspondences(path: Path | str) -> CorrespondenceDataset:
             )
 
         pairs: dict[tuple[str, str], PairCorrespondences] = {}
+        seen_undirected_pairs: set[frozenset[str]] = set()
         for p_obj in raw_pairs:
             if not isinstance(p_obj, Mapping):
                 raise ValueError(f"Invalid pair entry in {in_path}")
             c0 = str(p_obj["camera_0"])
             c1 = str(p_obj["camera_1"])
+            if c0 == c1:
+                raise ValueError(f"Self-pair ({c0!r}, {c1!r}) is invalid in {in_path}")
+            undirected = frozenset((c0, c1))
+            if undirected in seen_undirected_pairs:
+                raise ValueError(
+                    f"Duplicate or reversed camera pair ({c0!r}, {c1!r}) in {in_path}; physical pair already declared"
+                )
+            seen_undirected_pairs.add(undirected)
             if c0 not in views or c1 not in views:
                 raise ValueError(f"Pair ({c0!r}, {c1!r}) references camera missing from views {sorted(views)}")
             frames_list: list[FrameCorrespondences] = []
@@ -1319,7 +1344,14 @@ def _resolve_saved_pairs_geometry(
     """Validate and resolve pair geometry for the ordered pairs saved inside a correspondence bundle."""
     selected: list[tuple[str, str]] = []
     pair_geom: dict[tuple[str, str], tuple[np.ndarray | None, list[str]]] = {}
+    seen_undirected: set[frozenset[str]] = set()
     for c0, c1 in saved_pairs:
+        if c0 == c1:
+            raise ValueError(f"Saved correspondence self-pair ({c0!r}, {c1!r}) is invalid")
+        undirected = frozenset((c0, c1))
+        if undirected in seen_undirected:
+            raise ValueError(f"Duplicate or reversed saved correspondence pair ({c0!r}, {c1!r})")
+        seen_undirected.add(undirected)
         if c0 not in rig.cameras or c1 not in rig.cameras:
             raise ValueError(
                 f"Saved correspondence pair ({c0!r}, {c1!r}) references camera absent from rig {sorted(rig.cameras)}"
@@ -1328,11 +1360,14 @@ def _resolve_saved_pairs_geometry(
         for cid in (c0, c1):
             cam = rig.cameras[cid]
             aff, aff_err, _ = resolved_affines[cid]
-            err = cam.calibration_error if (cam.calibration_error is not None or cam.calibration is None) else aff_err
-            if err is not None and err not in reasons:
-                reasons.append(err)
-            elif aff is None and "unresolved_calibration_to_output_mapping" not in reasons:
-                reasons.append("unresolved_calibration_to_output_mapping")
+            if cam.calibration_error is not None or cam.calibration is None:
+                chosen_err: str | None = cam.calibration_error or "invalid_camera_calibration"
+            elif aff_err is not None or aff is None:
+                chosen_err = aff_err or "unresolved_calibration_to_output_mapping"
+            else:
+                chosen_err = None
+            if chosen_err is not None and chosen_err not in reasons:
+                reasons.append(chosen_err)
 
         t01, pose_err = resolve_pair_relative_pose(
             rig,
@@ -1550,7 +1585,13 @@ def evaluate_sample(
             )
         else:
             sanitized_frames: list[FrameCorrespondences] = []
+            unrect_frame_counts: list[dict[str, int]] = []
+            unrect_eval_frames: list[int] = []
+            unrect_raw_total = 0
+            unrect_dropped_nonfinite_total = 0
             for sl in slices:
+                f_idx = int(sl.frame_index)
+                unrect_eval_frames.append(f_idx)
                 kp0_arr = (
                     np.asarray(sl.kp0, dtype=np.float64).reshape(-1, 2)
                     if len(sl.kp0)
@@ -1561,20 +1602,50 @@ def evaluate_sample(
                     if len(sl.kp1)
                     else np.empty((0, 2), dtype=np.float64)
                 )
+                if kp0_arr.shape != kp1_arr.shape:
+                    raise ValueError(f"Mismatched kp0/kp1 shapes at frame {f_idx}: {kp0_arr.shape} vs {kp1_arr.shape}")
+                n_ser = len(kp0_arr)
                 fmask = np.isfinite(kp0_arr).all(axis=1) & np.isfinite(kp1_arr).all(axis=1)
-                newly_dropped = int(len(kp0_arr) - int(np.sum(fmask)))
+                n_fin = int(np.sum(fmask))
+                newly_dropped = n_ser - n_fin
+                frame_dropped_nonfinite = int(sl.pre_dropped_nonfinite_matches) + newly_dropped
+                frame_raw = n_fin + frame_dropped_nonfinite
+                unrect_raw_total += frame_raw
+                unrect_dropped_nonfinite_total += frame_dropped_nonfinite
                 sanitized_frames.append(
                     FrameCorrespondences(
-                        frame_index=sl.frame_index,
+                        frame_index=f_idx,
                         kp0=kp0_arr[fmask],
                         kp1=kp1_arr[fmask],
-                        pre_dropped_nonfinite_matches=int(sl.pre_dropped_nonfinite_matches) + newly_dropped,
+                        pre_dropped_nonfinite_matches=frame_dropped_nonfinite,
                         pts_sec_0=sl.pts_sec_0,
                         pts_sec_1=sl.pts_sec_1,
                         frame_id=sl.frame_id,
                     )
                 )
+                unrect_frame_counts.append(
+                    {
+                        "frame_index": f_idx,
+                        "raw_matches": frame_raw,
+                        "dropped_nonfinite_matches": frame_dropped_nonfinite,
+                        "dropped_out_of_domain_matches": 0,
+                        "dropped_grazing_matches": 0,
+                        "eligible_matches": 0,
+                    }
+                )
             export_frames = tuple(sanitized_frames)
+            rectified = RectifiedPairCorrespondences(
+                rect0=np.empty((0, 2), dtype=np.float64),
+                rect1=np.empty((0, 2), dtype=np.float64),
+                frame_indices_per_match=np.empty(0, dtype=np.int64),
+                evaluated_frame_indices=tuple(unrect_eval_frames),
+                raw_matches=unrect_raw_total,
+                dropped_nonfinite_matches=unrect_dropped_nonfinite_total,
+                dropped_out_of_domain_matches=0,
+                dropped_grazing_matches=0,
+                unique_indices=np.empty(0, dtype=np.int64),
+                per_frame_counts=tuple(unrect_frame_counts),
+            )
 
         export_pairs[(c0, c1)] = PairCorrespondences(camera_0=c0, camera_1=c1, frames=export_frames)
 
@@ -1655,6 +1726,8 @@ def doctor_sample(
     *,
     rig: RigSpec,
     config: EvaluationConfig,
+    config_overrides: Mapping[str, Any] | None = None,
+    override_saved_pairs: bool = False,
     sample_id: str = "sample",
     correspondences_path: Path | str | None = None,
     sample_outputs_path: Path | str | None = None,
@@ -1682,9 +1755,16 @@ def doctor_sample(
     view_checks: dict[str, Any] = {}
     sync_used: str | None = None
     synced_frame_count: int | None = None
+    effective_config = config
+    ds: CorrespondenceDataset | None = None
 
     if correspondences_path is not None:
         ds = load_correspondences(correspondences_path)
+        if config_overrides is not None:
+            effective_config = EvaluationConfig.from_saved_and_overrides(
+                ds.evaluation_config,
+                overrides=config_overrides,
+            )
         sync_used = ds.frame_sync_used
         for cid, vm in ds.views.items():
             if cid not in rig.cameras:
@@ -1693,16 +1773,18 @@ def doctor_sample(
             aff, aff_err, policy_lbl = resolve_view_affine(
                 rig.cameras[cid],
                 (vm.width, vm.height),
-                resize_policy=config.resize_policy,
-                override_camera_resize_policy=config.override_camera_resize_policy,
-                assume_calibration_is_media=config.assume_calibration_is_media,
-                cli_media_size=config.media_size,
-                cli_media_mapping=config.media_mapping,
+                resize_policy=effective_config.resize_policy,
+                override_camera_resize_policy=effective_config.override_camera_resize_policy,
+                assume_calibration_is_media=effective_config.assume_calibration_is_media,
+                cli_media_size=effective_config.media_size,
+                cli_media_mapping=effective_config.media_mapping,
                 wsm_control_header_wh=vm.control_header_size,
                 saved_output_from_calibration=vm.output_from_calibration,
                 saved_affine_unscorable_reason=vm.affine_unscorable_reason,
-                recompute_calibration_affine=config.recompute_calibration_affine,
+                recompute_calibration_affine=effective_config.recompute_calibration_affine,
             )
+            if policy_lbl in ("explicit_saved", "saved_unscorable") and vm.resolved_resize_policy:
+                policy_lbl = vm.resolved_resize_policy
             resolved_affines[cid] = (aff, aff_err, policy_lbl)
             view_checks[cid] = replace(
                 vm,
@@ -1722,11 +1804,11 @@ def doctor_sample(
         )
         sync_used, synced_frames = _synchronize_decoded_streams(
             streams,
-            frame_sync=config.frame_sync,
-            pts_tolerance_sec=config.pts_tolerance_sec,
-            start_offsets_sec=config.start_offsets_sec,
-            frame_stride=config.frame_stride,
-            max_frames=config.max_frames,
+            frame_sync=effective_config.frame_sync,
+            pts_tolerance_sec=effective_config.pts_tolerance_sec,
+            start_offsets_sec=effective_config.start_offsets_sec,
+            frame_stride=effective_config.frame_stride,
+            max_frames=effective_config.max_frames,
         )
         synced_frame_count = len(synced_frames)
         for cid, st in streams.items():
@@ -1734,13 +1816,13 @@ def doctor_sample(
             aff, aff_err, policy_lbl = resolve_view_affine(
                 rig.cameras[cid],
                 (st.width, st.height),
-                resize_policy=config.resize_policy,
-                override_camera_resize_policy=config.override_camera_resize_policy,
-                assume_calibration_is_media=config.assume_calibration_is_media,
-                cli_media_size=config.media_size,
-                cli_media_mapping=config.media_mapping,
+                resize_policy=effective_config.resize_policy,
+                override_camera_resize_policy=effective_config.override_camera_resize_policy,
+                assume_calibration_is_media=effective_config.assume_calibration_is_media,
+                cli_media_size=effective_config.media_size,
+                cli_media_mapping=effective_config.media_mapping,
                 wsm_control_header_wh=st.control_header_size,
-                recompute_calibration_affine=config.recompute_calibration_affine,
+                recompute_calibration_affine=effective_config.recompute_calibration_affine,
             )
             resolved_affines[cid] = (aff, aff_err, policy_lbl)
             view_checks[cid] = ViewMetadata(
@@ -1762,32 +1844,40 @@ def doctor_sample(
             aff, aff_err, policy_lbl = resolve_view_affine(
                 cam,
                 wh,
-                resize_policy=config.resize_policy,
-                override_camera_resize_policy=config.override_camera_resize_policy,
+                resize_policy=effective_config.resize_policy,
+                override_camera_resize_policy=effective_config.override_camera_resize_policy,
                 assume_calibration_is_media=True
                 if cam.calibration_in_media_domain
-                else config.assume_calibration_is_media,
-                cli_media_size=config.media_size,
-                cli_media_mapping=config.media_mapping,
+                else effective_config.assume_calibration_is_media,
+                cli_media_size=effective_config.media_size,
+                cli_media_mapping=effective_config.media_mapping,
                 recompute_calibration_affine=True,
             )
             resolved_affines[cid] = (aff, aff_err, policy_lbl)
 
-    selected_pairs, pair_geom = discover_candidate_pairs(
-        rig,
-        list(observed_wh.keys()),
-        observed_wh,
-        resolved_affines,
-        explicit_pairs=explicit_pairs,
-        pair_mode=config.pair_mode,
-        min_ray_z=config.min_ray_z,
-        overlap_angle_threshold_deg=config.overlap_angle_threshold_deg,
-        min_mutual_grid_rays=config.min_mutual_grid_rays,
-        pose_rig_mode=config.pose_rig_mode,
-        min_shared_pose_frames=config.min_shared_pose_frames,
-        max_translation_drift_m=config.max_translation_drift_m,
-        max_rotation_drift_rad=config.max_rotation_drift_rad,
-    )
+    if ds is not None and explicit_pairs is None and not override_saved_pairs:
+        selected_pairs, pair_geom = _resolve_saved_pairs_geometry(
+            rig,
+            list(ds.pairs.keys()),
+            resolved_affines,
+            effective_config,
+        )
+    else:
+        selected_pairs, pair_geom = discover_candidate_pairs(
+            rig,
+            list(observed_wh.keys()),
+            observed_wh,
+            resolved_affines,
+            explicit_pairs=explicit_pairs,
+            pair_mode=effective_config.pair_mode,
+            min_ray_z=effective_config.min_ray_z,
+            overlap_angle_threshold_deg=effective_config.overlap_angle_threshold_deg,
+            min_mutual_grid_rays=effective_config.min_mutual_grid_rays,
+            pose_rig_mode=effective_config.pose_rig_mode,
+            min_shared_pose_frames=effective_config.min_shared_pose_frames,
+            max_translation_drift_m=effective_config.max_translation_drift_m,
+            max_rotation_drift_rad=effective_config.max_rotation_drift_rad,
+        )
 
     pair_checks: list[dict[str, Any]] = []
     ready_count = 0
@@ -1797,7 +1887,7 @@ def doctor_sample(
         baseline_m: float | None = None
         if t01 is not None:
             baseline_m = float(np.linalg.norm(t01[:3, 3]))
-            if baseline_m < config.min_baseline_m and "near_zero_baseline" not in pair_reasons:
+            if baseline_m < effective_config.min_baseline_m and "near_zero_baseline" not in pair_reasons:
                 pair_reasons.append("near_zero_baseline")
         ready = not pair_reasons
         if ready:
