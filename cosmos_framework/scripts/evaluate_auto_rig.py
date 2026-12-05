@@ -7,12 +7,16 @@ Reports both requested-rig Sampson error (``F_req`` from user-specified camera
 intrinsics and fixed relative poses) and fitted Sampson error (``F_fit`` from
 multi-view correspondences) on a shared rectified virtual pinhole plane.
 
-Example::
+Examples::
 
     python -m cosmos_framework.scripts.evaluate_auto_rig \
-        --sample-outputs outputs/auto_multiview/sample_outputs.json \
-        --rig rig.json \
-        --output-json outputs/auto_multiview/rig_sampson_report.json
+        --sample-dir outputs/transfer_auto/daytime_scene \
+        --rig configs/custom_rig.json \
+        --output-json outputs/transfer_auto/daytime_scene/rig_sampson_report.json
+
+    python -m cosmos_framework.scripts.evaluate_auto_rig doctor \
+        --sample-dir outputs/transfer_auto/daytime_scene \
+        --rig configs/custom_rig.json
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ from typing import Any
 from cosmos_framework.evaluation.auto_rig.correspondences import (
     FRAME_SYNC_MODES,
     EvaluationConfig,
+    doctor_sample,
     evaluate_manifest,
     evaluate_sample,
 )
@@ -37,7 +42,8 @@ from cosmos_framework.evaluation.auto_rig.rig import (
     RESIZE_POLICIES,
     load_rig,
 )
-from cosmos_framework.evaluation.auto_rig.sampson import FIT_BACKENDS
+
+_UNSET = object()
 
 
 def _parse_wh_arg(raw: str, *, flag_name: str) -> tuple[int, int]:
@@ -49,6 +55,17 @@ def _parse_wh_arg(raw: str, *, flag_name: str) -> tuple[int, int]:
     if w <= 0 or h <= 0:
         raise ValueError(f"{flag_name} requires positive integer dimensions, got {raw!r}")
     return w, h
+
+
+def _parse_layout_arg(raw: str) -> tuple[int, int]:
+    sep = "x" if "x" in raw.lower() else ","
+    parts = [p.strip() for p in raw.lower().split(sep)]
+    if len(parts) != 2:
+        raise ValueError(f"--grid-layout must have format ROWSxCOLS (e.g. 2x3), got {raw!r}")
+    rows, cols = int(parts[0]), int(parts[1])
+    if rows <= 0 or cols <= 0:
+        raise ValueError(f"--grid-layout requires positive integer rows and cols, got {raw!r}")
+    return rows, cols
 
 
 def _parse_pairs_arg(raw: str) -> list[tuple[str, str]]:
@@ -68,9 +85,34 @@ def _parse_pairs_arg(raw: str) -> list[tuple[str, str]]:
     return pairs
 
 
-def _parse_kv_views(raw_views: Sequence[str]) -> dict[str, Path]:
+def _parse_views_inputs(
+    views_map_raw: str | None,
+    kv_views: Sequence[str] | None,
+) -> dict[str, Path] | None:
+    if views_map_raw is None and not kv_views:
+        return None
+    if views_map_raw is not None and kv_views:
+        raise ValueError("Specify either --views-map or repeatable --view, not both")
+
     views: dict[str, Path] = {}
-    for item in raw_views:
+    if views_map_raw is not None:
+        stripped = views_map_raw.strip()
+        if stripped.startswith("{"):
+            parsed = json.loads(stripped)
+            base_dir = Path.cwd()
+        else:
+            map_path = Path(stripped)
+            parsed = json.loads(map_path.read_text(encoding="utf-8"))
+            base_dir = map_path.parent
+        if not isinstance(parsed, dict) or len(parsed) < 2:
+            raise ValueError("--views-map must be a JSON object mapping at least 2 camera IDs to paths")
+        for k, v in parsed.items():
+            p = Path(str(v))
+            views[str(k)] = p if p.is_absolute() else (base_dir / p)
+        return views
+
+    assert kv_views is not None
+    for item in kv_views:
         if "=" not in item:
             raise ValueError(f"--view must have format CAMERA_ID=PATH, got {item!r}")
         cam_id, raw_p = item.split("=", 1)
@@ -105,9 +147,29 @@ def build_parser() -> argparse.ArgumentParser:
         prog="python -m cosmos_framework.scripts.evaluate_auto_rig",
         description="Report requested-rig (F_req) and fitted (F_fit) Sampson errors for Cosmos3 Auto multiview outputs.",
     )
+    parser.add_argument(
+        "command",
+        nargs="?",
+        choices=("score", "doctor"),
+        default="score",
+        help="Subcommand: 'score' (default) runs evaluation; 'doctor' validates rig/media/sync readiness.",
+    )
 
-    in_group = parser.add_argument_group("Input sources (choose one)")
-    in_group.add_argument("--sample-outputs", type=Path, help="Path to Auto inference sample_outputs.json.")
+    in_group = parser.add_argument_group("Input sources")
+    in_group.add_argument(
+        "--sample-dir",
+        "--sample-outputs",
+        dest="sample_dir",
+        type=Path,
+        default=None,
+        help="Auto sample output directory containing sample_outputs.json (or path to sample_outputs.json).",
+    )
+    in_group.add_argument(
+        "--views-map",
+        type=str,
+        default=None,
+        help="JSON file or inline JSON object mapping camera_id -> MP4 or image-directory path.",
+    )
     in_group.add_argument(
         "--view",
         action="append",
@@ -115,61 +177,72 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="CAMERA_ID=PATH",
         help="Repeatable explicit view MP4 or frame directory (requires >= 2 views).",
     )
+    in_group.add_argument("--grid-video", type=Path, default=None, help="Equal-tile multi-camera grid video MP4.")
+    in_group.add_argument("--grid-layout", type=str, default=None, help="Grid tile layout ROWSxCOLS (e.g. 2x3).")
+    in_group.add_argument(
+        "--grid-cameras",
+        type=str,
+        default=None,
+        help="Comma-separated row-major camera IDs for --grid-video tiles.",
+    )
     in_group.add_argument(
         "--correspondences",
         type=Path,
+        default=None,
         help="Precomputed .json or .npz correspondence bundle for matcher-free scoring.",
     )
-    in_group.add_argument("--manifest", type=Path, help="Multi-sample JSON or JSONL manifest.")
+    in_group.add_argument("--manifest", type=Path, default=None, help="Multi-sample JSON or JSONL manifest.")
 
     rig_group = parser.add_argument_group("Rig specification")
-    rig_group.add_argument("--rig", type=Path, help="WSM/Hyperion rig JSON or structured custom-rig JSON.")
-    rig_group.add_argument("--ftheta-tar", type=Path, help="RDS-HQ .ftheta_intrinsic tar archive.")
-    rig_group.add_argument("--pose-tar", type=Path, help="RDS-HQ .pose tar archive.")
+    rig_group.add_argument("--rig", type=Path, default=None, help="WSM/Hyperion or structured custom-rig JSON.")
+    rig_group.add_argument("--ftheta-tar", type=Path, default=None, help="RDS-HQ .ftheta_intrinsic tar archive.")
+    rig_group.add_argument("--pose-tar", type=Path, default=None, help="RDS-HQ .pose tar archive.")
     rig_group.add_argument(
         "--parquet-sidecars",
         type=Path,
+        default=None,
         help="Parquet sidecar manifest JSON or stream directory containing calibration/pose parquet files.",
     )
 
     pair_group = parser.add_argument_group("Pair selection and pose checks")
-    pair_group.add_argument("--pairs", type=str, help="Comma-separated ordered pairs CAM0:CAM1,CAM2:CAM3.")
-    pair_group.add_argument("--pair-mode", choices=PAIR_MODES, default="auto_overlap")
-    pair_group.add_argument("--overlap-angle-threshold-deg", type=float, default=10.0)
-    pair_group.add_argument("--min-mutual-grid-rays", type=int, default=4)
-    pair_group.add_argument("--pose-rig-mode", choices=POSE_RIG_MODES, default="verify_fixed")
-    pair_group.add_argument("--min-shared-pose-frames", type=int, default=2)
-    pair_group.add_argument("--max-pose-translation-drift-m", type=float, default=1e-3)
-    pair_group.add_argument("--max-pose-rotation-drift-rad", type=float, default=1e-3)
+    pair_group.add_argument(
+        "--pairs", type=str, default=None, help="Comma-separated ordered pairs CAM0:CAM1,CAM2:CAM3."
+    )
+    pair_group.add_argument("--pair-mode", choices=PAIR_MODES, default=_UNSET)
+    pair_group.add_argument("--overlap-angle-threshold-deg", type=float, default=_UNSET)
+    pair_group.add_argument("--min-mutual-grid-rays", type=int, default=_UNSET)
+    pair_group.add_argument("--pose-rig-mode", choices=POSE_RIG_MODES, default=_UNSET)
+    pair_group.add_argument("--min-shared-pose-frames", type=int, default=_UNSET)
+    pair_group.add_argument(
+        "--max-translation-drift-m",
+        "--max-pose-translation-drift-m",
+        dest="max_translation_drift_m",
+        type=float,
+        default=_UNSET,
+    )
+    pair_group.add_argument(
+        "--max-rotation-drift-rad",
+        "--max-pose-rotation-drift-rad",
+        dest="max_rotation_drift_rad",
+        type=float,
+        default=_UNSET,
+    )
 
     map_group = parser.add_argument_group("Calibration-to-output mapping")
-    map_group.add_argument(
-        "--resize-policy",
-        choices=RESIZE_POLICIES,
-        default=None,
-        help="Calibration-to-output mapping policy (default: auto_center_crop unless camera specifies one).",
-    )
-    map_group.add_argument(
-        "--assume-calibration-is-media",
-        action="store_true",
-        help="Declare that calibration intrinsics are already expressed in full-frame input media coordinates.",
-    )
+    map_group.add_argument("--resize-policy", choices=RESIZE_POLICIES, default=_UNSET)
+    map_group.add_argument("--assume-calibration-is-media", action="store_true", default=_UNSET)
     map_group.add_argument(
         "--media-size",
         type=str,
-        default=None,
+        default=_UNSET,
         help="Full-frame input media size WIDTHxHEIGHT before Auto resize+center-crop (e.g. 1920x1080).",
     )
-    map_group.add_argument("--media-mapping", choices=MEDIA_MAPPINGS, default=None)
-    map_group.add_argument(
-        "--recompute-calibration-affine",
-        action="store_true",
-        help="Recompute output_from_calibration from the rig instead of reusing saved correspondence affines.",
-    )
+    map_group.add_argument("--media-mapping", choices=MEDIA_MAPPINGS, default=_UNSET)
+    map_group.add_argument("--recompute-calibration-affine", action="store_true", default=_UNSET)
 
     sync_group = parser.add_argument_group("Synchronization and frame slicing")
-    sync_group.add_argument("--frame-sync", choices=FRAME_SYNC_MODES, default="auto_strict")
-    sync_group.add_argument("--pts-tolerance-sec", type=float, default=None)
+    sync_group.add_argument("--frame-sync", choices=FRAME_SYNC_MODES, default=_UNSET)
+    sync_group.add_argument("--pts-tolerance-sec", type=float, default=_UNSET)
     sync_group.add_argument(
         "--start-offset-sec",
         action="append",
@@ -177,32 +250,46 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="CAMERA_ID=SEC",
         help="Known per-camera stream start offset in seconds subtracted before PTS alignment.",
     )
-    sync_group.add_argument("--frame-stride", type=int, default=1)
-    sync_group.add_argument("--max-frames", type=int, default=None)
-    sync_group.add_argument(
-        "--reslice-correspondences",
-        action="store_true",
-        help="Explicitly allow --frame-stride / --max-frames to sub-slice precomputed --correspondences.",
-    )
+    sync_group.add_argument("--frame-stride", type=int, default=_UNSET)
+    sync_group.add_argument("--max-frames", type=int, default=_UNSET)
+    sync_group.add_argument("--reslice-correspondences", action="store_true", default=_UNSET)
 
     fit_group = parser.add_argument_group("Matching, rectification, and RANSAC")
-    fit_group.add_argument("--matcher", choices=("sift_ratio", "lightglue_aliked"), default="sift_ratio")
-    fit_group.add_argument("--sift-ratio-thresh", type=float, default=0.75)
-    fit_group.add_argument("--sift-max-features", type=int, default=4096)
-    fit_group.add_argument("--fit-backend", choices=FIT_BACKENDS, default="numpy_8point_ransac")
-    fit_group.add_argument("--rectified-fov-x-deg", type=float, default=120.0)
-    fit_group.add_argument("--rectified-size", type=str, default="960x540")
-    fit_group.add_argument("--min-ray-z", type=float, default=0.1)
-    fit_group.add_argument("--min-baseline-m", type=float, default=1e-4)
-    fit_group.add_argument("--min-matches", type=int, default=30)
-    fit_group.add_argument("--ransac-thresh-px", type=float, default=1.5)
-    fit_group.add_argument("--ransac-confidence", type=float, default=0.999)
-    fit_group.add_argument("--ransac-max-iters", type=int, default=2000)
-    fit_group.add_argument("--ransac-seed", type=int, default=0)
-    fit_group.add_argument("--min-inliers", type=int, default=16)
-    fit_group.add_argument("--min-inlier-ratio", type=float, default=0.2)
-    fit_group.add_argument("--min-design-conditioning", type=float, default=1e-5)
-    fit_group.add_argument("--epipole-grad-tol", type=float, default=1e-6)
+    fit_group.add_argument("--matcher", choices=("sift", "orb"), default=_UNSET)
+    fit_group.add_argument(
+        "--ratio-thresh",
+        "--sift-ratio-thresh",
+        dest="ratio_thresh",
+        type=float,
+        default=_UNSET,
+    )
+    fit_group.add_argument(
+        "--max-features",
+        "--sift-max-features",
+        dest="max_features",
+        type=int,
+        default=_UNSET,
+    )
+    fit_group.add_argument("--rectified-fov-x-deg", type=float, default=_UNSET)
+    fit_group.add_argument("--rectified-size", type=str, default=_UNSET)
+    fit_group.add_argument("--min-ray-z", type=float, default=_UNSET)
+    fit_group.add_argument("--min-baseline-m", type=float, default=_UNSET)
+    fit_group.add_argument("--min-matches", type=int, default=_UNSET)
+    fit_group.add_argument(
+        "--ransac-threshold-px",
+        "--ransac-thresh-px",
+        dest="ransac_threshold_px",
+        type=float,
+        default=_UNSET,
+    )
+    fit_group.add_argument("--ransac-confidence", type=float, default=_UNSET)
+    fit_group.add_argument("--ransac-max-iters", type=int, default=_UNSET)
+    fit_group.add_argument("--ransac-seed", type=int, default=_UNSET)
+    fit_group.add_argument("--min-inliers", type=int, default=_UNSET)
+    fit_group.add_argument("--min-inlier-ratio", type=float, default=_UNSET)
+    fit_group.add_argument("--min-design-conditioning", type=float, default=_UNSET)
+    fit_group.add_argument("--epipole-grad-tol-sq", type=float, default=_UNSET)
+    fit_group.add_argument("--include-per-frame-errors", action="store_true", default=_UNSET)
 
     out_group = parser.add_argument_group("Reporting and exit behavior")
     out_group.add_argument("--sample-id", type=str, default="sample")
@@ -218,12 +305,80 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _collect_explicit_overrides(args: argparse.Namespace, *, explicit_pairs_set: bool) -> dict[str, Any]:
+    overrides: dict[str, Any] = {}
+    direct_keys = (
+        "pair_mode",
+        "overlap_angle_threshold_deg",
+        "min_mutual_grid_rays",
+        "pose_rig_mode",
+        "min_shared_pose_frames",
+        "max_translation_drift_m",
+        "max_rotation_drift_rad",
+        "assume_calibration_is_media",
+        "media_mapping",
+        "recompute_calibration_affine",
+        "frame_sync",
+        "pts_tolerance_sec",
+        "frame_stride",
+        "max_frames",
+        "reslice_correspondences",
+        "matcher",
+        "ratio_thresh",
+        "max_features",
+        "rectified_fov_x_deg",
+        "min_ray_z",
+        "min_baseline_m",
+        "min_matches",
+        "ransac_threshold_px",
+        "ransac_confidence",
+        "ransac_max_iters",
+        "ransac_seed",
+        "min_inliers",
+        "min_inlier_ratio",
+        "min_design_conditioning",
+        "epipole_grad_tol_sq",
+        "include_per_frame_errors",
+    )
+    for k in direct_keys:
+        val = getattr(args, k)
+        if val is not _UNSET:
+            overrides[k] = val
+
+    if args.resize_policy is not _UNSET:
+        overrides["resize_policy"] = args.resize_policy
+        overrides["override_camera_resize_policy"] = True
+    if args.media_size is not _UNSET:
+        overrides["media_size"] = _parse_wh_arg(args.media_size, flag_name="--media-size")
+    if args.rectified_size is not _UNSET:
+        rw, rh = _parse_wh_arg(args.rectified_size, flag_name="--rectified-size")
+        overrides["rectified_width"] = rw
+        overrides["rectified_height"] = rh
+    if args.start_offsets_sec:
+        overrides["start_offsets_sec"] = _parse_start_offsets(args.start_offsets_sec)
+    if explicit_pairs_set:
+        overrides["pair_mode"] = "explicit"
+    return overrides
+
+
 def _format_num(val: float | None, fmt: str = ".3f") -> str:
     return f"{val:{fmt}}" if val is not None else "n/a"
 
 
 def _render_summary(report: dict[str, Any]) -> str:
     lines: list[str] = []
+    if report["mode"] == "doctor":
+        lines.append(
+            f"Auto Rig Doctor | sample={report['sample_id']} | status={report['doctor_status']} "
+            f"| ready_pairs={report['ready_pairs']}/{report['candidate_pairs']}"
+        )
+        for p in report["pairs"]:
+            reasons = ",".join(p["unscorable_reasons"]) if p["unscorable_reasons"] else "-"
+            lines.append(
+                f"  {p['pair_id']:<42} {p['status']:<10} baseline={_format_num(p['baseline_m'])}m  reasons={reasons}"
+            )
+        return "\n".join(lines)
+
     if report["mode"] == "single_sample":
         lines.append(
             f"Auto Rig Sampson Report | sample={report['sample_id']} | status={report['sample_status']} "
@@ -271,26 +426,44 @@ def _render_summary(report: dict[str, Any]) -> str:
 
 def run_cli(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if not raw_argv or raw_argv[0].startswith("-"):
+        raw_argv = ["score", *raw_argv]
     try:
-        args = parser.parse_args(argv)
+        args = parser.parse_args(raw_argv)
     except SystemExit as exc:
         return 1 if exc.code not in (0, None) else 0
 
     try:
+        views_dict = _parse_views_inputs(args.views_map, args.views)
         input_flags = [
-            args.sample_outputs is not None,
-            args.views is not None,
+            args.sample_dir is not None,
+            views_dict is not None,
+            args.grid_video is not None,
             args.correspondences is not None,
             args.manifest is not None,
         ]
-        if sum(input_flags) != 1:
-            raise ValueError("Specify exactly one of --sample-outputs, --view, --correspondences, or --manifest")
+        if args.command == "score" and sum(input_flags) != 1:
+            raise ValueError(
+                "Specify exactly one of --sample-dir/--sample-outputs, --views-map/--view, "
+                "--grid-video, --correspondences, or --manifest"
+            )
+        if args.command == "doctor":
+            if args.manifest is not None or args.save_correspondences is not None:
+                raise ValueError("doctor subcommand supports single-sample or rig-only checks, not --manifest")
+            if sum(input_flags) > 1:
+                raise ValueError("Specify at most one input source with doctor")
         if args.manifest is not None and args.save_correspondences is not None:
             raise ValueError("--save-correspondences is only supported in single-sample mode, not --manifest")
 
-        has_any_rig = any(
-            x is not None for x in (args.rig, args.ftheta_tar, args.pose_tar, args.parquet_sidecars)
+        grid_layout = _parse_layout_arg(args.grid_layout) if args.grid_layout is not None else None
+        if args.grid_video is not None and grid_layout is None:
+            raise ValueError("--grid-video requires --grid-layout ROWSxCOLS")
+        grid_cams = (
+            [c.strip() for c in args.grid_cameras.split(",") if c.strip()] if args.grid_cameras is not None else None
         )
+
+        has_any_rig = any(x is not None for x in (args.rig, args.ftheta_tar, args.pose_tar, args.parquet_sidecars))
         rig = (
             load_rig(
                 rig_json=args.rig,
@@ -302,74 +475,58 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             else None
         )
 
-        rect_w, rect_h = _parse_wh_arg(args.rectified_size, flag_name="--rectified-size")
-        media_wh = _parse_wh_arg(args.media_size, flag_name="--media-size") if args.media_size is not None else None
         explicit_pairs = _parse_pairs_arg(args.pairs) if args.pairs is not None else None
-        start_offsets = _parse_start_offsets(args.start_offsets_sec)
+        overrides = _collect_explicit_overrides(args, explicit_pairs_set=explicit_pairs is not None)
+        override_saved_pairs = explicit_pairs is not None or (args.pair_mode is not _UNSET)
 
-        effective_matcher = "external" if args.correspondences is not None else args.matcher
-        config = EvaluationConfig(
-            pair_mode="explicit" if explicit_pairs is not None else args.pair_mode,
-            pose_rig_mode=args.pose_rig_mode,
-            min_shared_pose_frames=args.min_shared_pose_frames,
-            max_pose_translation_drift_m=args.max_pose_translation_drift_m,
-            max_pose_rotation_drift_rad=args.max_pose_rotation_drift_rad,
-            resize_policy=args.resize_policy or "auto_center_crop",
-            override_camera_resize_policy=args.resize_policy is not None,
-            assume_calibration_is_media=bool(args.assume_calibration_is_media),
-            media_size=media_wh,
-            media_mapping=args.media_mapping,
-            recompute_calibration_affine=bool(args.recompute_calibration_affine),
-            frame_sync=args.frame_sync,
-            pts_tolerance_sec=args.pts_tolerance_sec,
-            start_offsets_sec=start_offsets,
-            frame_stride=args.frame_stride,
-            max_frames=args.max_frames,
-            reslice_correspondences=bool(args.reslice_correspondences),
-            matcher=effective_matcher,
-            sift_ratio_thresh=args.sift_ratio_thresh,
-            sift_max_features=args.sift_max_features,
-            fit_backend=args.fit_backend,
-            rectified_fov_x_deg=args.rectified_fov_x_deg,
-            rectified_width=rect_w,
-            rectified_height=rect_h,
-            min_ray_z=args.min_ray_z,
-            overlap_angle_threshold_deg=args.overlap_angle_threshold_deg,
-            min_mutual_grid_rays=args.min_mutual_grid_rays,
-            min_baseline_m=args.min_baseline_m,
-            min_matches=args.min_matches,
-            ransac_thresh_px=args.ransac_thresh_px,
-            ransac_confidence=args.ransac_confidence,
-            ransac_max_iters=args.ransac_max_iters,
-            ransac_seed=args.ransac_seed,
-            min_inliers=args.min_inliers,
-            min_inlier_ratio=args.min_inlier_ratio,
-            min_design_conditioning=args.min_design_conditioning,
-            epipole_grad_tol=args.epipole_grad_tol,
-        )
+        base_config = EvaluationConfig.from_saved_and_overrides(None, overrides)
 
-        if args.manifest is not None:
+        if args.command == "doctor":
+            assert rig is not None
+            report = doctor_sample(
+                rig=rig,
+                config=base_config,
+                sample_id=args.sample_id,
+                correspondences_path=args.correspondences,
+                sample_outputs_path=args.sample_dir,
+                explicit_views=views_dict,
+                grid_video_path=args.grid_video,
+                grid_layout=grid_layout,
+                grid_cameras=grid_cams,
+                explicit_pairs=explicit_pairs,
+            )
+            top_status = report["doctor_status"]
+            ok_status = "ready"
+        elif args.manifest is not None:
             report = evaluate_manifest(
                 args.manifest,
                 default_rig=rig,
-                config=config,
+                config=base_config,
+                config_overrides=overrides,
+                override_saved_pairs=override_saved_pairs,
                 explicit_pairs=explicit_pairs,
             )
             top_status = report["manifest_status"]
+            ok_status = "scored"
         else:
             assert rig is not None
-            views_dict = _parse_kv_views(args.views) if args.views is not None else None
             report = evaluate_sample(
                 rig=rig,
-                config=config,
+                config=None if args.correspondences is not None else base_config,
+                config_overrides=overrides if args.correspondences is not None else None,
+                override_saved_pairs=override_saved_pairs,
                 sample_id=args.sample_id,
                 correspondences_path=args.correspondences,
-                sample_outputs_path=args.sample_outputs,
+                sample_outputs_path=args.sample_dir,
                 explicit_views=views_dict,
+                grid_video_path=args.grid_video,
+                grid_layout=grid_layout,
+                grid_cameras=grid_cams,
                 explicit_pairs=explicit_pairs,
                 save_correspondences_path=args.save_correspondences,
             )
             top_status = report["sample_status"]
+            ok_status = "scored"
 
         serialized = json.dumps(report, indent=2, allow_nan=False) + "\n"
         if args.output_json is not None:
@@ -379,7 +536,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
         if not args.quiet:
             print(_render_summary(report))
 
-        if top_status != "scored" and not args.allow_unscorable:
+        if top_status != ok_status and not args.allow_unscorable:
             return 2
         return 0
     except Exception as exc:

@@ -5,8 +5,11 @@
 
 from __future__ import annotations
 
+import io
 import json
 import math
+import re
+import tarfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -32,8 +35,7 @@ from cosmos_framework.data.generator.multiview.camera_geometry_contract import (
 from cosmos_framework.data.generator.multiview.camera_geometry_native import (
     MADS_FULL_FRAME_EXPORT,
     mads_media_from_calibration,
-    parse_ftheta_intrinsic_tar,
-    parse_pose_entries,
+    parse_ftheta_intrinsic,
 )
 from cosmos_framework.model.generator.utils.camera_rays import (
     SUPPORTED_RAY_CAMERA_MODELS,
@@ -292,7 +294,9 @@ def _parse_pair_list(raw_pairs: Sequence[Any]) -> tuple[tuple[str, str], ...]:
     return tuple(parsed)
 
 
-def _parse_camera_calibration_from_json(camera_id: str, spec: Mapping[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+def _parse_camera_calibration_from_json(
+    camera_id: str, spec: Mapping[str, Any]
+) -> tuple[dict[str, Any] | None, str | None]:
     if "ftheta_intrinsics" in spec:
         raw_ftheta = spec["ftheta_intrinsics"]
         if not isinstance(raw_ftheta, Sequence) or isinstance(raw_ftheta, (str, bytes)):
@@ -392,7 +396,11 @@ def _parse_camera_calibration_from_json(camera_id: str, spec: Mapping[str, Any])
             fy = float(spec.get("fy_px", spec.get("fy")))
         cx = float(spec.get("cx_px", spec.get("cx", width / 2.0)))
         cy = float(spec.get("cy_px", spec.get("cy", height / 2.0)))
-        default_distortion = "equidistant" if model == "fisheye" else ("opencv" if "distortion_coefficients" in spec and spec["distortion_coefficients"] else "none")
+        default_distortion = (
+            "equidistant"
+            if model == "fisheye"
+            else ("opencv" if "distortion_coefficients" in spec and spec["distortion_coefficients"] else "none")
+        )
         distortion = str(spec.get("distortion_model", default_distortion))
         raw_coeffs = spec.get("distortion_coefficients", [])
         if not isinstance(raw_coeffs, Sequence) or isinstance(raw_coeffs, (str, bytes)):
@@ -424,7 +432,10 @@ def _parse_extrinsic_from_json(
     matrix_keys = [k for k in ("camera_to_rig", "camera_to_vehicle", "camera_to_world") if k in spec]
     has_pose_dict = "extrinsic" in spec
     if len(matrix_keys) + (1 if has_pose_dict else 0) != 1:
-        return None, f"{camera_id}: expected exactly one of camera_to_rig, camera_to_vehicle, camera_to_world, or extrinsic"
+        return (
+            None,
+            f"{camera_id}: expected exactly one of camera_to_rig, camera_to_vehicle, camera_to_world, or extrinsic",
+        )
 
     if matrix_keys:
         raw_mat = spec[matrix_keys[0]]
@@ -529,7 +540,9 @@ def load_rig_json(path: Path | str) -> RigSpec:
         if default_media_mapping is not None and default_media_mapping not in MEDIA_MAPPINGS:
             raise ValueError(f"Unsupported media_mapping {default_media_mapping!r} in {rig_path}")
         default_units = str(payload.get("geometry_units", "meters"))
-        explicit_pairs = _parse_pair_list(payload["pairs"]) if "pairs" in payload and payload["pairs"] is not None else None
+        explicit_pairs = (
+            _parse_pair_list(payload["pairs"]) if "pairs" in payload and payload["pairs"] is not None else None
+        )
     else:
         cameras_obj = payload
         default_in_media = False
@@ -597,7 +610,9 @@ def load_rig_json(path: Path | str) -> RigSpec:
     if explicit_pairs is not None:
         unknown = [c for pair in explicit_pairs for c in pair if c not in cameras]
         if unknown:
-            raise ValueError(f"Rig pairs reference unknown camera(s) {sorted(set(unknown))}; available: {sorted(cameras)}")
+            raise ValueError(
+                f"Rig pairs reference unknown camera(s) {sorted(set(unknown))}; available: {sorted(cameras)}"
+            )
 
     return RigSpec(
         cameras=cameras,
@@ -607,58 +622,138 @@ def load_rig_json(path: Path | str) -> RigSpec:
     )
 
 
+_RDSHQ_POSE_MEMBER = re.compile(r"\.(?P<frame>\d+)\.pose\.camera_(?P<camera>.+)\.npy$")
+_RDSHQ_FTHETA_MEMBER = re.compile(r"\.ftheta_intrinsic\.camera_(?P<camera>.+)\.npy$")
+
+
+def _load_rdshq_npy_tar_members(
+    payload: bytes,
+    *,
+    pattern: re.Pattern[str],
+    modality: str,
+) -> list[tuple[str, re.Match[str], np.ndarray]]:
+    members: list[tuple[str, re.Match[str], np.ndarray]] = []
+    try:
+        with tarfile.open(fileobj=io.BytesIO(payload), mode="r:*") as archive:
+            for info in archive.getmembers():
+                if not info.isfile():
+                    continue
+                basename = Path(info.name).name
+                match = pattern.search(basename)
+                if match is None:
+                    raise ValueError(f"Unexpected {modality} tar member {info.name!r}")
+                extracted = archive.extractfile(info)
+                if extracted is None:
+                    raise ValueError(f"Unreadable {modality} tar member {info.name!r}")
+                arr = np.load(io.BytesIO(extracted.read()), allow_pickle=False)
+                members.append((info.name, match, arr))
+    except (tarfile.TarError, OSError, ValueError) as exc:
+        raise ValueError(f"Invalid {modality} tar archive: {exc}") from exc
+    return members
+
+
 def load_rig_rdshq_tars(
     ftheta_tar_path: Path | str,
     pose_tar_path: Path | str,
     *,
     prefix_camera_names: bool = True,
 ) -> RigSpec:
-    """Load native F-theta calibrations and sparse/multi-frame poses from RDS-HQ tar archives."""
+    """Load native F-theta calibrations and sparse/multi-frame poses from RDS-HQ tar archives.
+
+    Structural archive errors raise ``ValueError``, whereas camera-local numeric
+    calibration or pose matrix validation failures are isolated on the offending
+    ``RigCamera`` so healthy pairs in 3+ camera rigs can still be scored.
+    """
     ftheta_path = Path(ftheta_tar_path)
     pose_path = Path(pose_tar_path)
-    calibrations = parse_ftheta_intrinsic_tar(ftheta_path.read_bytes())
-    poses_raw = parse_pose_entries(pose_path.read_bytes())
+
+    ftheta_raw_by_cam: dict[str, tuple[str, np.ndarray]] = {}
+    for member_name, match, arr in _load_rdshq_npy_tar_members(
+        ftheta_path.read_bytes(), pattern=_RDSHQ_FTHETA_MEMBER, modality="ftheta_intrinsic"
+    ):
+        cam = match.group("camera")
+        if cam in ftheta_raw_by_cam:
+            raise ValueError(f"Duplicate ftheta intrinsic for camera {cam!r}")
+        ftheta_raw_by_cam[cam] = (member_name, arr)
+
+    pose_raw_by_cam: dict[str, dict[int, tuple[str, np.ndarray]]] = {}
+    for member_name, match, arr in _load_rdshq_npy_tar_members(
+        pose_path.read_bytes(), pattern=_RDSHQ_POSE_MEMBER, modality="pose"
+    ):
+        cam = match.group("camera")
+        frame_idx = int(match.group("frame"))
+        cam_frames = pose_raw_by_cam.setdefault(cam, {})
+        if frame_idx in cam_frames:
+            raise ValueError(f"Duplicate pose frame {frame_idx} for camera {cam!r}")
+        cam_frames[frame_idx] = (member_name, arr)
 
     def _norm_name(short_name: str) -> str:
         if prefix_camera_names and not short_name.startswith("camera_"):
             return f"camera_{short_name}"
         return short_name
 
-    all_short_names = list(dict.fromkeys([*calibrations.keys(), *poses_raw.keys()]))
+    all_short_names = list(dict.fromkeys([*ftheta_raw_by_cam.keys(), *pose_raw_by_cam.keys()]))
     if not all_short_names:
         raise ValueError("RDS-HQ tar archives contained no cameras")
 
     cameras: dict[str, RigCamera] = {}
     for short_name in all_short_names:
         camera_id = _norm_name(short_name)
-        cal_obj = calibrations.get(short_name)
-        if cal_obj is None:
-            cal_dict, cal_err_code, cal_detail = None, "invalid_camera_calibration", f"{camera_id}: missing ftheta_intrinsic tar member"
+        cal_entry = ftheta_raw_by_cam.get(short_name)
+        if cal_entry is None:
+            cal_dict, cal_err_code, cal_detail = (
+                None,
+                "invalid_camera_calibration",
+                f"{camera_id}: missing ftheta_intrinsic tar member",
+            )
         else:
-            coeffs = list(cal_obj.distortion_coefficients)
-            fx, fy, cx, cy = cal_obj.intrinsics
-            candidate = {
-                "camera_model": cal_obj.camera_model,
-                "distortion_model": cal_obj.distortion_model,
-                "distortion_coefficients": coeffs,
-                "fx_px": fx,
-                "fy_px": fy,
-                "cx_px": cx,
-                "cy_px": cy,
-                "width_px": coeffs[2],
-                "height_px": coeffs[3],
-            }
-            cal_dict, cal_detail = validate_camera_calibration(candidate)
-            cal_err_code = "invalid_camera_calibration" if cal_detail is not None else None
+            member_name, cal_arr = cal_entry
+            try:
+                cal_obj = parse_ftheta_intrinsic(cal_arr, label=member_name)
+                coeffs = list(cal_obj.distortion_coefficients)
+                fx, fy, cx, cy = cal_obj.intrinsics
+                candidate = {
+                    "camera_model": cal_obj.camera_model,
+                    "distortion_model": cal_obj.distortion_model,
+                    "distortion_coefficients": coeffs,
+                    "fx_px": fx,
+                    "fy_px": fy,
+                    "cx_px": cx,
+                    "cy_px": cy,
+                    "width_px": coeffs[2],
+                    "height_px": coeffs[3],
+                }
+                cal_dict, cal_detail = validate_camera_calibration(candidate)
+                cal_err_code = "invalid_camera_calibration" if cal_detail is not None else None
+            except ValueError as exc:
+                cal_dict, cal_err_code, cal_detail = None, "invalid_camera_calibration", str(exc)
 
-        cam_poses_raw = poses_raw.get(short_name, {})
-        cam_poses = {int(frame_idx): np.asarray(mat, dtype=np.float64) for frame_idx, mat in sorted(cam_poses_raw.items())}
+        cam_poses_raw = pose_raw_by_cam.get(short_name, {})
+        cam_poses: dict[int, np.ndarray] = {}
+        ext_err_code: str | None = None
+        ext_detail: str | None = None
+        for frame_idx, (pose_member, pose_arr) in sorted(cam_poses_raw.items()):
+            try:
+                arr64 = np.asarray(pose_arr, dtype=np.float64)
+                if arr64.shape != (4, 4):
+                    raise ValueError(f"pose {pose_member} expected (4, 4) matrix, got {arr64.shape}")
+                mat_tuple = cast(Matrix4, tuple(tuple(float(v) for v in row) for row in arr64))
+                validate_camera_to_world_matrix(mat_tuple, label=f"pose {pose_member}")
+                cam_poses[int(frame_idx)] = arr64
+            except (TypeError, ValueError) as exc:
+                ext_err_code = "invalid_camera_extrinsic"
+                ext_detail = str(exc)
+                cam_poses = {}
+                break
+
         cameras[camera_id] = RigCamera(
             camera_id=camera_id,
             calibration=cal_dict,
             calibration_error=cal_err_code,
             calibration_error_detail=cal_detail,
             calibration_in_media_domain=False,
+            extrinsic_error=ext_err_code,
+            extrinsic_error_detail=ext_detail,
             poses_by_key=cam_poses,
         )
 
@@ -761,7 +856,12 @@ def _decode_parquet_camera(
         if matched_schema is None:
             raise ValueError(f"Unsupported calibration parquet schema for {stream_id}")
         rows = table.to_pylist()
-        if len(rows) != 1 or rows[0]["stream_id"] != stream_id or any(v is None for v in rows[0].values()) or None in rows[0].get("distortion_coefficients", ()):
+        if (
+            len(rows) != 1
+            or rows[0]["stream_id"] != stream_id
+            or any(v is None for v in rows[0].values())
+            or None in rows[0].get("distortion_coefficients", ())
+        ):
             raise ValueError(f"Invalid calibration stream identity or null values for {stream_id}")
         try:
             if matched_schema is CAMERA_CALIBRATION_SCHEMA_V1_1:
@@ -779,6 +879,8 @@ def _decode_parquet_camera(
 
     poses: dict[int, np.ndarray] = {}
     pose_times_ns: dict[int, int] = {}
+    ext_err_code: str | None = None
+    ext_detail: str | None = None
     if pose_bytes is not None:
         pose_table = pq.read_table(pa.BufferReader(pose_bytes))
         if _match_parquet_sidecar_schema("pose", pose_table.schema) is None:
@@ -794,22 +896,30 @@ def _decode_parquet_camera(
                 raise ValueError(f"Duplicate or negative pose sample_index {idx} for {stream_id}")
             seen_indices.add(idx)
             ep_ns = int(row["episode_time_ns"])
+            ordered_times.append((idx, ep_ns))
+            if ext_err_code is not None:
+                continue
             quat: QuaternionXyzw = (
                 float(row["orientation_qx"]),
                 float(row["orientation_qy"]),
                 float(row["orientation_qz"]),
                 float(row["orientation_qw"]),
             )
-            rot = quaternion_xyzw_to_rotation_matrix(normalize_quaternion_xyzw(quat, label=stream_id))
-            mat_tuple = cast(
-                Matrix4,
-                tuple((*rot[i], float(row[f"position_{axis}_m"])) for i, axis in enumerate("xyz"))
-                + ((0.0, 0.0, 0.0, 1.0),),
-            )
-            validate_camera_to_world_matrix(mat_tuple, label=f"{stream_id} sample {idx}")
-            poses[idx] = np.asarray(mat_tuple, dtype=np.float64)
-            pose_times_ns[idx] = ep_ns
-            ordered_times.append((idx, ep_ns))
+            try:
+                rot = quaternion_xyzw_to_rotation_matrix(normalize_quaternion_xyzw(quat, label=stream_id))
+                mat_tuple = cast(
+                    Matrix4,
+                    tuple((*rot[i], float(row[f"position_{axis}_m"])) for i, axis in enumerate("xyz"))
+                    + ((0.0, 0.0, 0.0, 1.0),),
+                )
+                validate_camera_to_world_matrix(mat_tuple, label=f"{stream_id} sample {idx}")
+                poses[idx] = np.asarray(mat_tuple, dtype=np.float64)
+                pose_times_ns[idx] = ep_ns
+            except ValueError as exc:
+                ext_err_code = "invalid_camera_extrinsic"
+                ext_detail = str(exc)
+                poses = {}
+                pose_times_ns = {}
         ordered_times.sort(key=lambda pair: pair[0])
         if any(b < a for (_, a), (_, b) in zip(ordered_times, ordered_times[1:])):
             raise ValueError(f"Decreasing pose episode_time_ns for {stream_id}")
@@ -841,6 +951,8 @@ def _decode_parquet_camera(
         resize_policy=resize_policy,
         media_size=media_size,
         media_mapping=media_mapping,
+        extrinsic_error=ext_err_code,
+        extrinsic_error_detail=ext_detail,
         poses_by_key=poses,
         pose_episode_time_ns=pose_times_ns,
         timestamps_episode_time_ns=ts_times_ns,
@@ -855,7 +967,11 @@ def load_rig_parquet_sidecars(path: Path | str) -> RigSpec:
 
     if target.is_file():
         manifest = json.loads(target.read_text(encoding="utf-8"))
-        if not isinstance(manifest, Mapping) or "cameras" not in manifest or not isinstance(manifest["cameras"], Mapping):
+        if (
+            not isinstance(manifest, Mapping)
+            or "cameras" not in manifest
+            or not isinstance(manifest["cameras"], Mapping)
+        ):
             raise ValueError(f"Parquet sidecar manifest at {target} must contain a 'cameras' object")
         base_dir = target.parent
         default_in_media = bool(manifest.get("calibration_in_media_domain", False))
@@ -891,7 +1007,9 @@ def load_rig_parquet_sidecars(path: Path | str) -> RigSpec:
                 timestamps_bytes=_read_opt(entry.get("timestamps")),
                 explicit_in_media_domain=bool(entry.get("calibration_in_media_domain", default_in_media)),
                 media_size=cam_media_size,
-                media_mapping=str(entry["media_mapping"]) if entry.get("media_mapping") is not None else default_media_mapping,
+                media_mapping=str(entry["media_mapping"])
+                if entry.get("media_mapping") is not None
+                else default_media_mapping,
                 resize_policy=str(entry["resize_policy"]) if entry.get("resize_policy") is not None else default_policy,
             )
     elif target.is_dir():
@@ -1157,11 +1275,14 @@ def resolve_pair_relative_pose(
     cam0 = rig.cameras[camera_0]
     cam1 = rig.cameras[camera_1]
 
+    if cam0.extrinsic_error is not None:
+        return None, cam0.extrinsic_error
+    if cam1.extrinsic_error is not None:
+        return None, cam1.extrinsic_error
+
     if rig.pose_source_kind == "static":
-        if cam0.extrinsic_error is not None or cam0.static_camera_to_rig is None:
-            return None, cam0.extrinsic_error or "invalid_camera_extrinsic"
-        if cam1.extrinsic_error is not None or cam1.static_camera_to_rig is None:
-            return None, cam1.extrinsic_error or "invalid_camera_extrinsic"
+        if cam0.static_camera_to_rig is None or cam1.static_camera_to_rig is None:
+            return None, "invalid_camera_extrinsic"
         t01 = np.linalg.inv(cam0.static_camera_to_rig) @ cam1.static_camera_to_rig
         return t01, None
 
@@ -1180,7 +1301,9 @@ def resolve_pair_relative_pose(
         for cam_obj, pose_times in ((cam0, times0), (cam1, times1)):
             if cam_obj.timestamps_episode_time_ns is not None:
                 for k in shared_keys:
-                    if k not in cam_obj.timestamps_episode_time_ns or cam_obj.timestamps_episode_time_ns[k] != pose_times.get(k):
+                    if k not in cam_obj.timestamps_episode_time_ns or cam_obj.timestamps_episode_time_ns[
+                        k
+                    ] != pose_times.get(k):
                         return None, "pose_timestamp_mismatch"
         for k in shared_keys:
             if times0.get(k) != times1.get(k):
@@ -1288,7 +1411,9 @@ def discover_candidate_pairs(
         validated = _parse_pair_list(chosen_explicit)
         for c0, c1 in validated:
             if c0 not in rig.cameras or c1 not in rig.cameras:
-                raise ValueError(f"Explicit pair ({c0!r}, {c1!r}) references camera absent from rig {sorted(rig.cameras)}")
+                raise ValueError(
+                    f"Explicit pair ({c0!r}, {c1!r}) references camera absent from rig {sorted(rig.cameras)}"
+                )
             if c0 not in avail_set or c1 not in avail_set:
                 raise ValueError(
                     f"Explicit pair ({c0!r}, {c1!r}) is missing view media/correspondences; available: {sorted(avail_set)}"
