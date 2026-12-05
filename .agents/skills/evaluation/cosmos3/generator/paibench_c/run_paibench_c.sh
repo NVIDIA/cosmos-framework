@@ -72,6 +72,7 @@
 #   SKIP_EVAL                   Set to 1 to skip evaluation step
 # =============================================================================
 set -euo pipefail
+unset CDPATH
 
 # -- helpers -------------------------------------------------------------------
 log() { echo "[$(date '+%H:%M:%S')] $*"; }
@@ -80,15 +81,34 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 # Integer min - pure bash
 int_min() { (( $1 < $2 )) && echo "$1" || echo "$2"; }
 
-# -- locate the cookbook root (contains cookbooks/cosmos3/) --------------------
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-COSMOS_ROOT="$SCRIPT_DIR"
-while [[ "$COSMOS_ROOT" != "/" ]]; do
-    [[ -d "$COSMOS_ROOT/cookbooks/cosmos3" ]] && break
-    COSMOS_ROOT="$(dirname "$COSMOS_ROOT")"
+# -- locate the Framework checkout or legacy cookbook root ---------------------
+_script_source="${BASH_SOURCE[0]}"
+_symlink_hops=0
+while [[ -L "$_script_source" ]]; do
+    (( ++_symlink_hops <= 40 )) || die "Too many symlink levels resolving ${BASH_SOURCE[0]}"
+    _script_dir="$(CDPATH= cd -P -- "$(dirname -- "$_script_source")" && pwd -P)"
+    _script_source="$(readlink -- "$_script_source")"
+    [[ "$_script_source" != /* ]] && _script_source="$_script_dir/$_script_source"
 done
-[[ -d "$COSMOS_ROOT/cookbooks/cosmos3" ]] \
-    || die "Could not locate the cosmos repo root from $SCRIPT_DIR"
+SCRIPT_DIR="$(CDPATH= cd -P -- "$(dirname -- "$_script_source")" && pwd -P)"
+
+_search_dir="$SCRIPT_DIR"
+_framework_root=""
+_legacy_root=""
+while true; do
+    if [[ -f "$_search_dir/pyproject.toml" && -d "$_search_dir/cosmos_framework" ]]; then
+        _framework_root="$_search_dir"
+        break
+    fi
+    if [[ -z "$_legacy_root" && -d "$_search_dir/cookbooks/cosmos3" ]]; then
+        _legacy_root="$_search_dir"
+    fi
+    [[ "$_search_dir" == "/" ]] && break
+    _search_dir="$(dirname -- "$_search_dir")"
+done
+COSMOS_ROOT="${_framework_root:-$_legacy_root}"
+[[ -n "$COSMOS_ROOT" ]] \
+    || die "Could not locate a Cosmos Framework checkout or legacy cookbook root from $SCRIPT_DIR"
 PAIBENCH_C_ROOT="$SCRIPT_DIR"
 log "COSMOS_ROOT=$COSMOS_ROOT"
 
@@ -109,9 +129,10 @@ fi
 : "${CUDA_VISIBLE_DEVICES:=0,1,2,3}"
 : "${COSMOS3_GIT_URL:=https://github.com/NVIDIA/cosmos-framework.git}"
 
-# Locate cosmos-framework inside the repo (packages/cosmos3 or packages/cosmos-framework)
+# Prefer the containing Framework checkout, then legacy nested checkouts.
+# An explicit COSMOS3_REPO keeps precedence, including a destination to clone.
 if [[ -z "${COSMOS3_REPO:-}" ]]; then
-    for _cand in "$COSMOS_ROOT/packages/cosmos3" "$COSMOS_ROOT/packages/cosmos-framework"; do
+    for _cand in "$COSMOS_ROOT" "$COSMOS_ROOT/packages/cosmos3" "$COSMOS_ROOT/packages/cosmos-framework"; do
         if [[ -f "$_cand/pyproject.toml" && -d "$_cand/cosmos_framework" ]]; then
             COSMOS3_REPO="$_cand"; break
         fi
@@ -206,15 +227,21 @@ log "uv: $(uv --version)"
 # STEP 2 - Clone or reuse Cosmos Framework + install Python deps
 # -----------------------------------------------------------------------------
 log "=== Step 2: Cosmos Framework ==="
-mkdir -p "$(dirname "$COSMOS3_REPO")"
-if [[ -f "$COSMOS3_REPO/pyproject.toml" && -d "$COSMOS3_REPO/cosmos_framework" ]]; then
+_cosmos3_repo_probe="$COSMOS3_REPO"
+while [[ "$_cosmos3_repo_probe" == */ && "$_cosmos3_repo_probe" != "/" ]]; do
+    _cosmos3_repo_probe="${_cosmos3_repo_probe%/}"
+done
+[[ "$_cosmos3_repo_probe" != /* ]] && _cosmos3_repo_probe="./$_cosmos3_repo_probe"
+if [[ -f "$_cosmos3_repo_probe/pyproject.toml" && -d "$_cosmos3_repo_probe/cosmos_framework" ]]; then
     log "Using existing framework checkout: $COSMOS3_REPO"
-elif [[ -e "$COSMOS3_REPO" ]]; then
+elif [[ -e "$_cosmos3_repo_probe" || -L "$_cosmos3_repo_probe" ]]; then
     die "COSMOS3_REPO exists but is not a Cosmos Framework checkout: $COSMOS3_REPO"
 else
+    mkdir -p "$(dirname -- "$_cosmos3_repo_probe")"
     log "Cloning $COSMOS3_GIT_URL into $COSMOS3_REPO ..."
-    git clone "$COSMOS3_GIT_URL" "$COSMOS3_REPO"
+    git clone "$COSMOS3_GIT_URL" "$_cosmos3_repo_probe"
 fi
+COSMOS3_REPO="$(CDPATH= cd -P -- "$_cosmos3_repo_probe" && pwd -P)"
 
 log "=== Step 3: Install Cosmos dependencies ==="
 # Healthy = python runs AND all packages needed for inference are importable.
@@ -687,7 +714,7 @@ PY
 
         log "  GPU $_gpu_id: $_pending_count tasks (starting background worker) ..."
         (
-            cd "$COSMOS3_REPO"
+            CDPATH= cd -P -- "$COSMOS3_REPO"
             CUDA_VISIBLE_DEVICES="$_gpu_id" LD_LIBRARY_PATH= \
             "$COSMOS3_UV_ENV/bin/python" \
                 -m cosmos_framework.scripts.inference \
