@@ -174,6 +174,10 @@ to confirm the resolved settings.
 When changing duration, keep caption coverage, controls and initial observations
 aligned with the requested horizon.
 
+To measure whether generated multiview outputs follow a requested custom camera rig, score
+requested-rig and fitted Sampson errors with
+[Auto custom-rig adherence evaluation](./auto_rig_adherence_evaluation.md).
+
 ## Optional VAE compilation
 
 The native CLI accepts `--use-vae-encode-compile` and
