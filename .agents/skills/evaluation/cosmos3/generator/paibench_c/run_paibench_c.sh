@@ -515,6 +515,8 @@ popd >/dev/null
 # -----------------------------------------------------------------------------
 log "=== Step 7: Generation ==="
 
+_min_valid_bytes=50000   # < 50 KB → empty/failed video stub
+
 build_jsonl_and_run() {
     local MODALITY="$1"
 
@@ -610,8 +612,6 @@ PY
     # 600 tasks run in a single process; unreleased diffusion intermediates
     # accumulate after ~200 tasks and production of empty 7 KB stubs begins.
     # -------------------------------------------------------------------------
-    local _min_valid_bytes=50000   # < 50 KB → empty/failed video stub
-
     # Unset vars that can contaminate cosmos3 Python workers when called from
     # a Jupyter/notebook environment.
     unset PYTHONPATH PYTHONSTARTUP PYTHONHOME MPLBACKEND 2>/dev/null || true
@@ -725,7 +725,7 @@ vids.mkdir(parents=True, exist_ok=True)
 copied = skipped_exists = skipped_empty = 0
 for mp4 in sorted(raw.rglob("vision.mp4")):
     dst = vids / f"{mp4.parent.name}.mp4"
-    if dst.exists():
+    if dst.is_file() and dst.stat().st_size >= min_sz:
         skipped_exists += 1
         continue
     if mp4.stat().st_size < min_sz:
@@ -760,9 +760,9 @@ unset MPLBACKEND  # prevent Jupyter's inline backend from leaking into subproces
 
 _ckpt_slug="${PAIBENCH_C_CHECKPOINT//\//-}"
 
-# Use a robust python for printing results - prefer cosmos3 venv if functional,
+# Prefer the Cosmos venv for validation and summary output if functional,
 # fall back to system python3 (only stdlib used).
-_py_for_summary() {
+_evaluation_python() {
     local _p="$COSMOS3_UV_ENV/bin/python"
     if "$_p" -c 'import sys' 2>/dev/null; then
         echo "$_p"
@@ -771,23 +771,73 @@ _py_for_summary() {
     fi
 }
 
+validate_video_coverage() {
+    "$(_evaluation_python)" - "$1" "$PAIBENCH_C_ROOT/assets/tasks.json" "$PAIBENCH_C_DATASET_ROOT" \
+        "$PAIBENCH_C_NUM_SAMPLES" "$_min_valid_bytes" <<'PY'
+import json
+import sys
+from collections import Counter
+from pathlib import Path
+
+output_dir = Path(sys.argv[1])
+tasks_file = Path(sys.argv[2])
+dataset_dir = Path(sys.argv[3])
+num_samples, min_bytes = map(int, sys.argv[4:])
+manifest = output_dir / "input.jsonl"
+if manifest.is_file():
+    task_ids = [json.loads(line)["name"] for line in manifest.read_text().splitlines() if line.strip()]
+else:
+    if num_samples <= 0:
+        sys.exit("PAIBENCH_C_NUM_SAMPLES must be positive when input.jsonl is absent")
+    task_ids = sorted(task["task_id"] for task in json.loads(tasks_file.read_text()))[:num_samples]
+
+expected = set(task_ids)
+if not expected or len(expected) != len(task_ids):
+    sys.exit(f"Expected a nonempty set of unique task IDs for {output_dir}")
+
+# Match the evaluator's nonrecursive scan and task_id__seed naming convention.
+videos_dir = output_dir / "videos"
+counts = Counter()
+invalid = set()
+for path in videos_dir.glob("*.mp4"):
+    task_id = path.stem.split("__", 1)[0]
+    counts[task_id] += 1
+    if not path.is_file() or path.stat().st_size < min_bytes:
+        invalid.add(task_id)
+
+missing = expected - counts.keys()
+extra = counts.keys() - expected
+duplicates = {task_id for task_id, count in counts.items() if count > 1}
+missing_reference = {
+    task_id for task_id in expected
+    if not (dataset_dir / "videos" / f"{task_id}.mp4").is_file()
+    or not (dataset_dir / "captions" / f"{task_id}.json").is_file()
+}
+if missing or extra or invalid or duplicates or missing_reference:
+    print(f"Video coverage mismatch in {videos_dir}: expected {len(expected)} tasks, found {sum(counts.values())} MP4 entries.",
+          file=sys.stderr)
+    for label, task_set in (
+        ("Missing", missing),
+        ("Unexpected", extra),
+        ("Duplicate", duplicates),
+        ("Invalid or undersized", invalid),
+        ("Missing reference video or caption", missing_reference),
+    ):
+        if task_set:
+            print(f"  {label} ({len(task_set)}): {', '.join(sorted(task_set)[:8])}", file=sys.stderr)
+    sys.exit(1)
+
+print(len(expected))
+PY
+}
+
 for _mod in $PAIBENCH_C_MODALITIES; do
     _videos_parent="$PAIBENCH_C_OUTPUT_ROOT/${_ckpt_slug}/$_mod"
-    _videos_dir="$_videos_parent/videos"
     _metrics_out="$_videos_parent/metrics.json"
-    _eval_ngpu="$(int_min "$PAIBENCH_C_NUM_SAMPLES" "$COSMOS3_NUM_GPUS")"
-
-    # Verify videos exist before launching torchrun to surface errors early.
-    if [[ ! -d "$_videos_dir" ]]; then
-        die "Videos directory not found: $_videos_dir
-  Run without SKIP_GEN=1, or point PAIBENCH_C_OUTPUT_ROOT at an existing output tree."
-    fi
-    _nvideos="$(find "$_videos_dir" -name '*.mp4' | wc -l)"
-    if [[ "$_nvideos" -eq 0 ]]; then
-        die "No .mp4 files found in $_videos_dir
-  Re-run generation (remove SKIP_GEN=1) to produce videos."
-    fi
-    log "  Found $_nvideos video(s) in $_videos_dir"
+    _nvideos="$(validate_video_coverage "$_videos_parent")" \
+        || die "Cannot evaluate $_mod. Check the dataset and use an output directory with one valid video per requested task."
+    _eval_ngpu="$(int_min "$_nvideos" "$COSMOS3_NUM_GPUS")"
+    log "  Found all $_nvideos requested videos in $_videos_parent/videos"
 
     _gpu_list=$(echo "$CUDA_VISIBLE_DEVICES" | tr ',' '\n' | head -n "$_eval_ngpu" | tr '\n' ',' | sed 's/,$//')
     log "  Evaluating: modality=$_mod  ngpu=$_eval_ngpu  gpus=$_gpu_list  videos=$_videos_parent ..."
@@ -815,7 +865,7 @@ for _mod in $PAIBENCH_C_MODALITIES; do
 
     log "  Results: $_metrics_out"
     _mout="$_metrics_out" \
-    "$(_py_for_summary)" - <<'PY'
+    "$(_evaluation_python)" - <<'PY'
 import json, os, pathlib
 m = json.loads(pathlib.Path(os.environ["_mout"]).read_text())
 for k, v in m["global"].items():
