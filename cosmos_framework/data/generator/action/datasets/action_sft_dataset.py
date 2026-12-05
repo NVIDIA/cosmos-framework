@@ -107,6 +107,7 @@ def get_action_droid_sft_dataset(
     jitter_after_compose: bool = False,
     use_filter_dict: bool = False,
     filter_dict_path: str | None = None,
+    filter_dict_source_prefix: str = "",
     resolution: str | int = "256",
     max_action_dim: int = 64,
     tokenizer_config: dict | None = None,
@@ -137,6 +138,7 @@ def get_action_droid_sft_dataset(
         jitter_after_compose=jitter_after_compose,
         use_filter_dict=use_filter_dict,
         filter_dict_path=filter_dict_path,
+        filter_dict_source_prefix=filter_dict_source_prefix,
         use_success_only=use_success_only,
     )
     dataset: Dataset = DROIDLeRobotDataset(root=root, **shard_kwargs)
@@ -172,6 +174,7 @@ def get_action_droid_merged_lerobot_sft_dataset(
     jitter_after_compose: bool = False,
     use_filter_dict: bool = False,
     filter_dict_path: str | None = None,
+    filter_dict_source_prefix: str = "",
     resolution: str | int = "480",
     max_action_dim: int = 64,
     tokenizer_config: dict | None = None,
@@ -199,6 +202,7 @@ def get_action_droid_merged_lerobot_sft_dataset(
         jitter_after_compose=jitter_after_compose,
         use_filter_dict=use_filter_dict,
         filter_dict_path=filter_dict_path,
+        filter_dict_source_prefix=filter_dict_source_prefix,
         split=split,
         use_success_only=use_success_only,
     )
@@ -301,6 +305,7 @@ def get_action_robocasa_sft_dataset(
     if iterable_shuffle:
         return ActionIterableShuffleDataset(sft, seed=episode_shuffle_seed)
     return sft
+
 
 def get_action_libero_sft_dataset(
     *,
