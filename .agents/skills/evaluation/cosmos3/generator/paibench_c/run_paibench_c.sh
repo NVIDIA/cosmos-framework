@@ -231,6 +231,7 @@ _cosmos3_repo_probe="$COSMOS3_REPO"
 while [[ "$_cosmos3_repo_probe" == */ && "$_cosmos3_repo_probe" != "/" ]]; do
     _cosmos3_repo_probe="${_cosmos3_repo_probe%/}"
 done
+[[ "$_cosmos3_repo_probe" != /* ]] && _cosmos3_repo_probe="./$_cosmos3_repo_probe"
 if [[ -f "$_cosmos3_repo_probe/pyproject.toml" && -d "$_cosmos3_repo_probe/cosmos_framework" ]]; then
     log "Using existing framework checkout: $COSMOS3_REPO"
 elif [[ -e "$_cosmos3_repo_probe" || -L "$_cosmos3_repo_probe" ]]; then
@@ -238,9 +239,9 @@ elif [[ -e "$_cosmos3_repo_probe" || -L "$_cosmos3_repo_probe" ]]; then
 else
     mkdir -p "$(dirname -- "$_cosmos3_repo_probe")"
     log "Cloning $COSMOS3_GIT_URL into $COSMOS3_REPO ..."
-    git clone "$COSMOS3_GIT_URL" "$COSMOS3_REPO"
+    git clone "$COSMOS3_GIT_URL" "$_cosmos3_repo_probe"
 fi
-COSMOS3_REPO="$(CDPATH= cd -- "$_cosmos3_repo_probe" && pwd)"
+COSMOS3_REPO="$(CDPATH= cd -P -- "$_cosmos3_repo_probe" && pwd -P)"
 
 log "=== Step 3: Install Cosmos dependencies ==="
 # Healthy = python runs AND all packages needed for inference are importable.
@@ -713,7 +714,7 @@ PY
 
         log "  GPU $_gpu_id: $_pending_count tasks (starting background worker) ..."
         (
-            CDPATH= cd -- "$COSMOS3_REPO"
+            CDPATH= cd -P -- "$COSMOS3_REPO"
             CUDA_VISIBLE_DEVICES="$_gpu_id" LD_LIBRARY_PATH= \
             "$COSMOS3_UV_ENV/bin/python" \
                 -m cosmos_framework.scripts.inference \
