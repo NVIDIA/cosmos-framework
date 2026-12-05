@@ -296,6 +296,37 @@ def test_diffusion_cache_max_consecutive_cached_round_trip(tmp_path: Path) -> No
     assert OmniSetupOverrides.model_validate(args.model_dump()).diffusion_cache_max_consecutive_cached == 3
 
 
+@pytest.mark.parametrize("cudnn_deterministic", [None, True, False])
+def test_cudnn_deterministic_round_trip(tmp_path: Path, cudnn_deterministic: bool | None) -> None:
+    overrides = OmniSetupOverrides(
+        checkpoint_path=DEFAULT_CHECKPOINT_NAME,
+        output_dir=tmp_path / "outputs",
+        cudnn_deterministic=cudnn_deterministic,
+    )
+
+    args = overrides.build_setup()
+
+    assert args.cudnn_deterministic is cudnn_deterministic
+    rebuilt = OmniSetupOverrides.model_validate(args.model_dump()).build_setup()
+    assert rebuilt.cudnn_deterministic is cudnn_deterministic
+
+
+def test_build_setup_normalizes_bracketed_experiment_overrides(tmp_path: Path) -> None:
+    from cosmos_framework.inference.common.args import ConfigOverrides
+
+    config_args = ConfigOverrides(experiment_overrides=["[a=b, c=d]"]).build_config()
+    assert config_args.experiment_overrides == ["a=b", "c=d"]
+
+    setup_args = OmniSetupOverrides(
+        checkpoint_path=DEFAULT_CHECKPOINT_NAME,
+        output_dir=tmp_path / "outputs",
+        experiment_overrides=["[model.config.max_action_dim=64, trainer.max_iter=10]"],
+    ).build_setup()
+    assert "model.config.max_action_dim=64" in setup_args.experiment_overrides
+    assert "trainer.max_iter=10" in setup_args.experiment_overrides
+    assert not any(item.startswith("[") for item in setup_args.experiment_overrides)
+
+
 def test_sample_args(tmp_path: Path):
     setup_args = OmniSetupOverrides(
         checkpoint_path=DEFAULT_CHECKPOINT_NAME,

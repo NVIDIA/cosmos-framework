@@ -516,6 +516,7 @@ class ConfigOverrides(OverridesBase):
     """Hydra experiment overrides."""
 
     def _build_config(self) -> None:
+        self.experiment_overrides = _normalize_dotlist_overrides(self.experiment_overrides)
         self.config_file_type = ConfigFileType.from_path(self.config_file)
 
     def build_config(self) -> ConfigArgs:
@@ -708,6 +709,7 @@ class CheckpointOverrides(ConfigOverrides):
         )
 
     def _build_checkpoint(self, checkpoints: dict[str, CheckpointConfig]):
+        self.experiment_overrides = _normalize_dotlist_overrides(self.experiment_overrides)
         # Detect checkpoint type
         if self.checkpoint_path in checkpoints:
             self.checkpoint_type = CheckpointType.HF
@@ -1018,6 +1020,7 @@ class SetupArgs(ABC, CheckpointArgs, ParallelismArgs, QuantizationArgs, Guardrai
     diffusion_cache_thresh: float | None
     diffusion_cache_residual_order: int | None
     diffusion_cache_max_consecutive_cached: pydantic.NonNegativeInt | None
+    cudnn_deterministic: bool | None
 
     # Subclass must implement these fields/methods
     # ------------------------------------------------------------
@@ -1111,6 +1114,13 @@ class SetupOverrides(ABC, CheckpointOverrides, ParallelismOverrides, Quantizatio
     """Maximum consecutive residual reuses per CFG pathway before forcing a full
     evaluation. ``0`` disables the limit and ``None`` uses the cache default (2).
     Only used when diffusion cache is enabled."""
+    cudnn_deterministic: bool | None = None
+    """Override cuDNN convolution determinism and autotuning during model setup.
+    ``True`` sets ``cudnn.deterministic=True`` and ``cudnn.benchmark=False`` for
+    reproducible kernel selection across process restarts; ``False`` enables
+    cuDNN autotuning (``cudnn.deterministic=False``, ``cudnn.benchmark=True``).
+    ``None`` keeps the loader default (autotuning for HF/frozen-config checkpoints,
+    or the experiment's ``trainer.cudnn`` settings for module-config DCP)."""
 
     def _build_setup(self):
         if self.num_iterations > 1 and not self.benchmark:
