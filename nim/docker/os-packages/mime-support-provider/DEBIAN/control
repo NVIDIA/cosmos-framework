@@ -1,0 +1,10 @@
+Package: cosmos3-mime-support-provider
+Version: 1.0.0
+Architecture: all
+Maintainer: NVIDIA <support@nvidia.com>
+Provides: mime-support
+Conflicts: mime-support
+Replaces: mime-support
+Description: Minimal MIME data dependency provider for the Cosmos3 serving image
+ The Python runtime needs media-types data, retained separately. The legacy
+ mime-support transition and mailcap viewer integration are not used by Cosmos3.

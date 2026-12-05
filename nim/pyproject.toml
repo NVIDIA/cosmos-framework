@@ -1,0 +1,44 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: OpenMDW-1.1
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cosmos3-serving"
+version = "0.1.0"
+description = "Cosmos3 Reasoner and Generator serving, configuration, and process supervision"
+requires-python = ">=3.12"
+# OpenMDW-1.1 is not an SPDX identifier yet, so ship the text instead of a `license` expression.
+license-files = ["LICENSE"]
+# The configuration API uses Pydantic settings and PyYAML. GPU serving requires the
+# prepared vLLM/Dynamo engine built by Dockerfile.
+dependencies = ["pydantic>=2.10", "pydantic-settings>=2.2", "pyyaml"]
+
+[project.scripts]
+cosmos3-serve = "cosmos3_serving.main:main"
+
+# `vllm serve` attaches the streaming API when VLLM_PLUGINS names this plugin.
+[project.entry-points."vllm.endpoint_plugins"]
+cosmos3_streaming = "cosmos3_serving.plugins.streaming:StreamingEndpointPlugin"
+
+[tool.setuptools.packages.find]
+include = ["cosmos3_serving*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+"cosmos3_serving" = ["configs/attention/*.json"]
+"cosmos3_serving.generator" = ["schemas/*.json", "api/upsampling_templates/*/*.txt", "api/upsampling_templates/*/*.json"]
+
+[project.optional-dependencies]
+generator = [
+    "fastapi", "uvicorn", "pydantic>=2", "numpy>=1.26.4,<2", "pillow", "requests>=2.31", "pyyaml",
+    "nvidia-pytriton>=0.7.0,<0.8.0", "tritonclient[grpc]==2.51.0",
+    "imageio-ffmpeg>=0.6.0,<1", "av", "iopath==0.1.10", "einops>=0.8.1,<0.9",
+    "better-profanity>=0.7", "nltk==3.10.4", "scipy>=1.17.1,<1.18",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["host_only: requires host tools unavailable in the runtime image"]

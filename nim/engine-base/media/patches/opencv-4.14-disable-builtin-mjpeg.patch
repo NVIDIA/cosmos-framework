@@ -1,0 +1,55 @@
+From: NVIDIA Cosmos3 packaging
+Subject: [PATCH] videoio: make the built-in Motion JPEG backend optional
+
+OpenCV's CV_MJPEG backend is independent of FFmpeg and is compiled into
+opencv_videoio unconditionally.  Preserve OpenCV's upstream default, but allow
+the Cosmos3 build to omit that decoder, encoder, and AVI container while retaining
+the explicitly allowlisted FFmpeg VideoIO backend.
+
+diff --git a/modules/videoio/CMakeLists.txt b/modules/videoio/CMakeLists.txt
+index c8a03e72a..034ecf11e 100644
+--- a/modules/videoio/CMakeLists.txt
++++ b/modules/videoio/CMakeLists.txt
+@@ -5,6 +5,7 @@ endif()
+
+ set(VIDEOIO_PLUGIN_LIST "" CACHE STRING "List of videoio backends to be compiled as plugins (ffmpeg, gstreamer, mfx, msmf or special value 'all')")
+ set(VIDEOIO_ENABLE_PLUGINS "${VIDEOIO_ENABLE_PLUGINS_DEFAULT}" CACHE BOOL "Allow building and using of videoio plugins")
++OCV_OPTION(VIDEOIO_ENABLE_OPENCV_MJPEG "Build the built-in OpenCV Motion JPEG backend" ON)
+ mark_as_advanced(VIDEOIO_PLUGIN_LIST VIDEOIO_ENABLE_PLUGINS)
+
+ string(REPLACE "," ";" VIDEOIO_PLUGIN_LIST "${VIDEOIO_PLUGIN_LIST}")  # support comma-separated list (,) too
+@@ -30,11 +31,16 @@ set(videoio_srcs
+   "${CMAKE_CURRENT_LIST_DIR}/src/videoio_c.cpp"
+   "${CMAKE_CURRENT_LIST_DIR}/src/cap.cpp"
+   "${CMAKE_CURRENT_LIST_DIR}/src/cap_images.cpp"
+-  "${CMAKE_CURRENT_LIST_DIR}/src/cap_mjpeg_encoder.cpp"
+-  "${CMAKE_CURRENT_LIST_DIR}/src/cap_mjpeg_decoder.cpp"
+   "${CMAKE_CURRENT_LIST_DIR}/src/backend_plugin.cpp"
+-  "${CMAKE_CURRENT_LIST_DIR}/src/backend_static.cpp"
+-  "${CMAKE_CURRENT_LIST_DIR}/src/container_avi.cpp")
++  "${CMAKE_CURRENT_LIST_DIR}/src/backend_static.cpp")
++
++if(VIDEOIO_ENABLE_OPENCV_MJPEG)
++  list(APPEND videoio_srcs
++    "${CMAKE_CURRENT_LIST_DIR}/src/cap_mjpeg_encoder.cpp"
++    "${CMAKE_CURRENT_LIST_DIR}/src/cap_mjpeg_decoder.cpp"
++    "${CMAKE_CURRENT_LIST_DIR}/src/container_avi.cpp")
++  add_definitions(-DVIDEOIO_ENABLE_OPENCV_MJPEG)
++endif()
+
+ file(GLOB videoio_ext_hdrs
+   "${CMAKE_CURRENT_LIST_DIR}/include/opencv2/*.hpp"
+diff --git a/modules/videoio/src/videoio_registry.cpp b/modules/videoio/src/videoio_registry.cpp
+index 9c599d2c7..868ef7a3c 100644
+--- a/modules/videoio/src/videoio_registry.cpp
++++ b/modules/videoio/src/videoio_registry.cpp
+@@ -130,7 +130,9 @@ static const struct VideoBackendInfo builtin_backends[] =
+
+     // OpenCV file-based only
+     DECLARE_STATIC_BACKEND(CAP_IMAGES, "CV_IMAGES", MODE_CAPTURE_BY_FILENAME | MODE_WRITER, create_Images_capture, 0, create_Images_writer)
++#ifdef VIDEOIO_ENABLE_OPENCV_MJPEG
+     DECLARE_STATIC_BACKEND(CAP_OPENCV_MJPEG, "CV_MJPEG", MODE_CAPTURE_BY_FILENAME | MODE_WRITER, createMotionJpegCapture, 0, createMotionJpegWriter)
++#endif
+
+     // special interfaces / stereo cameras / other SDKs
+ #if defined(HAVE_DC1394_2)
