@@ -149,12 +149,18 @@ class Timer(ContextDecorator):
     def __call__(self, func: Callable) -> Callable:
         @wraps(func)
         def wrapper(*args, **kwargs):  # noqa: ANN202
-            self.start()
+            # Mark the Timer region like __enter__ does, so progress_bar() is
+            # disabled the same way for the decorator form.
+            token = _timer_active.set(True)
             try:
-                return func(*args, **kwargs)
+                self.start()
+                try:
+                    return func(*args, **kwargs)
+                finally:
+                    self.end()
+                    self.report()
             finally:
-                self.end()
-                self.report()
+                _timer_active.reset(token)
 
         return wrapper  # type: ignore
 
