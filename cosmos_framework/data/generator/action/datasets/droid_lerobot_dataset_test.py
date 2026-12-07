@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 
 import huggingface_hub.constants as hf_constants
@@ -10,8 +11,25 @@ import pytest
 import torch
 import torchvision.transforms.v2 as T
 
-from cosmos_framework.data.generator.action.datasets import cosmos3_action_lerobot
+from cosmos_framework.configs.base.experiment.action.posttrain_config.action_fd_droid_posttrain import (
+    action_fd_droid_posttrain,
+)
+from cosmos_framework.configs.base.experiment.action.posttrain_config.action_policy_droid_nano import (
+    action_policy_droid_nano,
+)
+from cosmos_framework.data.generator.action.datasets import (
+    action_sft_dataset,
+    cosmos3_action_lerobot,
+    droid_lerobot_dataset_config,
+)
+from cosmos_framework.data.generator.action.datasets.action_sft_dataset import (
+    ActionSFTDataset,
+    get_action_droid_merged_lerobot_sft_dataset,
+    get_action_droid_sft_dataset,
+)
 from cosmos_framework.data.generator.action.datasets.droid_lerobot_dataset import DROIDLeRobotDataset
+from cosmos_framework.data.generator.action.datasets.droid_merged_lerobot_dataset import DROIDMergedLeRobotDataset
+from cosmos_framework.utils.lazy_config.registry import convert_target_to_string, locate
 
 _IMAGE_FEATURES = {"wrist": "wrist_key", "left": "left_key", "right": "right_key"}
 
@@ -161,3 +179,96 @@ def test_dataset_filter_is_opt_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     else:
         assert dataset._filter_dict_path is None
         assert not hasattr(dataset, "_filter_dict")
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("use_filter_dict", [False, True])
+def test_sft_builders_forward_filter_dict_source_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_filter_dict: bool
+) -> None:
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setattr(hf_constants, "HF_HUB_OFFLINE", True)
+    monkeypatch.setattr(cosmos3_action_lerobot, "_hf_offline_applied", True)
+    monkeypatch.setattr(DROIDLeRobotDataset, "_register_sources", lambda self: None)
+    monkeypatch.setattr(action_sft_dataset, "ActionTransformPipeline", lambda **kwargs: object())
+
+    filter_path = tmp_path / "uri_ranges.json"
+    filter_path.write_text('{"s3://bucket/droid/AUTOLab+ep01/recordings/MP4--cam.mp4": [[0, 32]]}')
+    droid_root = tmp_path / "droid_plus_lerobot_640x360_20260412"
+
+    sft_ds = get_action_droid_sft_dataset(
+        root=str(droid_root),
+        use_filter_dict=use_filter_dict,
+        filter_dict_path=str(filter_path) if use_filter_dict else None,
+        filter_dict_source_prefix="s3://bucket/droid" if use_filter_dict else "",
+    )
+    assert isinstance(sft_ds, ActionSFTDataset)
+    if use_filter_dict:
+        assert sft_ds._dataset._filter_dict == {"AUTOLab+ep01": [[0, 32]]}
+        with pytest.raises(ValueError, match="filter_dict_source_prefix is required"):
+            get_action_droid_sft_dataset(
+                root=str(droid_root),
+                use_filter_dict=True,
+                filter_dict_path=str(filter_path),
+            )
+    else:
+        assert not hasattr(sft_ds._dataset, "_filter_dict")
+
+    merged_name = f"Cosmos3-DROID-{tmp_path.name}"
+    merged_root = tmp_path / merged_name
+    (merged_root / "success" / "meta").mkdir(parents=True)
+    (merged_root / "success" / "meta" / "info.json").write_text("{}")
+    registry_dicts = (
+        droid_lerobot_dataset_config.LEROBOT_ROOTS,
+        droid_lerobot_dataset_config.IMAGE_FEATURES,
+        droid_lerobot_dataset_config.STATE_FEATURES,
+        droid_lerobot_dataset_config.ACTION_FEATURES,
+        droid_lerobot_dataset_config.IS_FLAT_ACTION,
+        droid_lerobot_dataset_config.HAS_MULTI_LANGUAGE_ANNOTATIONS,
+        droid_lerobot_dataset_config.IS_GRIPPER_ACTION_FLIPPED,
+    )
+    try:
+        merged_ds = get_action_droid_merged_lerobot_sft_dataset(
+            root=str(merged_root),
+            use_filter_dict=use_filter_dict,
+            filter_dict_path=str(filter_path) if use_filter_dict else None,
+            filter_dict_source_prefix="s3://bucket/droid" if use_filter_dict else "",
+        )
+        assert isinstance(merged_ds, ActionSFTDataset)
+        assert isinstance(merged_ds._dataset, DROIDMergedLeRobotDataset)
+        if use_filter_dict:
+            assert merged_ds._dataset._filter_dict == {"AUTOLab+ep01": [[0, 32]]}
+            with pytest.raises(ValueError, match="filter_dict_source_prefix is required"):
+                get_action_droid_merged_lerobot_sft_dataset(
+                    root=str(merged_root),
+                    use_filter_dict=True,
+                    filter_dict_path=str(filter_path),
+                )
+        else:
+            assert not hasattr(merged_ds._dataset, "_filter_dict")
+    finally:
+        for reg in registry_dicts:
+            reg.pop(merged_name, None)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize(
+    ("exp_cfg", "expected_target"),
+    [
+        (action_policy_droid_nano, get_action_droid_sft_dataset),
+        (action_fd_droid_posttrain, get_action_droid_merged_lerobot_sft_dataset),
+    ],
+)
+def test_droid_experiment_configs_match_sft_builder_signatures(exp_cfg: object, expected_target: object) -> None:
+    ds_cfg = exp_cfg["dataloader_train"]["dataloader"]["datasets"]["droid"]["dataset"]
+    target = ds_cfg["_target_"]
+    resolved_target = locate(target) if isinstance(target, str) else target
+    assert resolved_target is expected_target
+    assert locate(convert_target_to_string(expected_target)) is expected_target
+    cfg_kwargs = {k for k in ds_cfg.keys() if k != "_target_"}
+    assert "filter_dict_source_prefix" in cfg_kwargs
+    accepted_params = set(inspect.signature(expected_target).parameters.keys())
+    unknown_kwargs = cfg_kwargs - accepted_params
+    assert not unknown_kwargs, f"Unknown kwargs in {expected_target.__name__} LazyCall: {sorted(unknown_kwargs)}"

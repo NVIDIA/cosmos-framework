@@ -2,19 +2,54 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 
 import asyncio
-import atexit
 import base64
-import json
-import os
-import random
-import tempfile
 import threading
+import urllib.parse
 from typing import Any, Optional
-from urllib.parse import urlparse
 
 from loguru import logger
-from tqdm import tqdm
 from openai import AsyncOpenAI
+from tqdm import tqdm
+
+
+def split_gateway_url(gateway_url: str) -> tuple[str, str, Optional[dict[str, str]]]:
+    """Validate gateway_url and separate base_url from query parameters for AsyncOpenAI.
+
+    Returns ``(sdk_base_url, canonical_endpoint_identity, default_query_or_none)``.
+    Preserves meaningful path distinctions matching ``AsyncOpenAI`` (``/v1`` and ``/v1/``
+    both resolve to ``/v1/``, while ``/v1//`` remains ``/v1//``), and routes query
+    parameters through ``default_query`` so ``AsyncOpenAI`` never concatenates
+    ``/chat/completions`` onto a query string.
+    """
+    if not isinstance(gateway_url, str) or not gateway_url.strip():
+        raise ValueError("--gateway_url must be a non-empty URL")
+    parsed = urllib.parse.urlsplit(gateway_url.strip())
+    if not parsed.scheme or not parsed.hostname:
+        raise ValueError(f"--gateway_url must include scheme and host: {gateway_url!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("credentials must not be embedded in --gateway_url; pass API keys via --gateway_api")
+    if parsed.fragment:
+        raise ValueError("--gateway_url must not contain a URL fragment")
+
+    query_map: Optional[dict[str, str]] = None
+    if parsed.query:
+        pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        keys = [k for k, _ in pairs]
+        if len(keys) != len(set(keys)):
+            raise ValueError("duplicate query parameter keys in --gateway_url are not supported")
+        query_map = dict(pairs)
+
+    scheme = parsed.scheme.lower()
+    hostname = parsed.hostname.lower()
+    host_display = f"[{hostname}]" if ":" in hostname else hostname
+    port = parsed.port
+    default_port = 80 if scheme == "http" else (443 if scheme == "https" else None)
+    netloc = host_display if (port is None or port == default_port) else f"{host_display}:{port}"
+    norm_path = parsed.path if parsed.path.endswith("/") else f"{parsed.path}/"
+
+    canonical_endpoint = f"{scheme}://{netloc}{norm_path}"
+    sdk_base_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, norm_path, "", ""))
+    return sdk_base_url, canonical_endpoint, query_map
 
 
 def image_bytes_to_data_url(image_bytes: bytes, image_fmt: str = "webp") -> str:
@@ -38,8 +73,18 @@ class GatewayVLM:
         num_concurrency: int = 4,
         num_max_retry: int = 1,
         timeout: int = 100,
+        http_client: Any = None,
     ):
-        self.client = AsyncOpenAI(api_key=gateway_api, base_url=gateway_url)
+        sdk_base_url, _, default_query = split_gateway_url(gateway_url)
+        client_kwargs: dict[str, Any] = {
+            "api_key": gateway_api,
+            "base_url": sdk_base_url,
+        }
+        if default_query is not None:
+            client_kwargs["default_query"] = default_query
+        if http_client is not None:
+            client_kwargs["http_client"] = http_client
+        self.client = AsyncOpenAI(**client_kwargs)
         self.model_str = model_str
         self.num_concurrency = num_concurrency
         self.num_max_retry = num_max_retry
@@ -56,7 +101,7 @@ class GatewayVLM:
                     stream = await self.client.chat.completions.create(**request)
                     result = ""
                     async for chunk in stream:
-                        if chunk.choices[0].delta.content is not None:
+                        if chunk.choices and chunk.choices[0].delta.content is not None:
                             result += chunk.choices[0].delta.content
                     return result
 
@@ -130,5 +175,9 @@ class GatewayVLM:
         return request
 
     def close(self):
+        try:
+            asyncio.run_coroutine_threadsafe(self.client.close(), self.loop).result(timeout=5)
+        except Exception:
+            pass
         self.loop.call_soon_threadsafe(self.loop.stop)
         self.thread.join()

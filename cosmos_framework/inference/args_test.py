@@ -296,6 +296,37 @@ def test_diffusion_cache_max_consecutive_cached_round_trip(tmp_path: Path) -> No
     assert OmniSetupOverrides.model_validate(args.model_dump()).diffusion_cache_max_consecutive_cached == 3
 
 
+@pytest.mark.parametrize("cudnn_deterministic", [None, True, False])
+def test_cudnn_deterministic_round_trip(tmp_path: Path, cudnn_deterministic: bool | None) -> None:
+    overrides = OmniSetupOverrides(
+        checkpoint_path=DEFAULT_CHECKPOINT_NAME,
+        output_dir=tmp_path / "outputs",
+        cudnn_deterministic=cudnn_deterministic,
+    )
+
+    args = overrides.build_setup()
+
+    assert args.cudnn_deterministic is cudnn_deterministic
+    rebuilt = OmniSetupOverrides.model_validate(args.model_dump()).build_setup()
+    assert rebuilt.cudnn_deterministic is cudnn_deterministic
+
+
+def test_build_setup_normalizes_bracketed_experiment_overrides(tmp_path: Path) -> None:
+    from cosmos_framework.inference.common.args import ConfigOverrides
+
+    config_args = ConfigOverrides(experiment_overrides=["[a=b, c=d]"]).build_config()
+    assert config_args.experiment_overrides == ["a=b", "c=d"]
+
+    setup_args = OmniSetupOverrides(
+        checkpoint_path=DEFAULT_CHECKPOINT_NAME,
+        output_dir=tmp_path / "outputs",
+        experiment_overrides=["[model.config.max_action_dim=64, trainer.max_iter=10]"],
+    ).build_setup()
+    assert "model.config.max_action_dim=64" in setup_args.experiment_overrides
+    assert "trainer.max_iter=10" in setup_args.experiment_overrides
+    assert not any(item.startswith("[") for item in setup_args.experiment_overrides)
+
+
 def test_sample_args(tmp_path: Path):
     setup_args = OmniSetupOverrides(
         checkpoint_path=DEFAULT_CHECKPOINT_NAME,
@@ -845,6 +876,22 @@ def test_save_preview_defaults_off_and_is_resolved_on_build(tmp_path: Path) -> N
         OmniSampleOverrides(preview_crf=52)
 
 
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("quality", [1, 5, 10])
+def test_video_save_quality_accepts_encoder_range(quality: int) -> None:
+    assert OmniSampleOverrides(video_save_quality=quality).video_save_quality == quality
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("quality", [-1, 0, 11])
+def test_video_save_quality_rejects_values_the_encoder_cannot_take(quality: int) -> None:
+    # imageio-ffmpeg asserts 1 <= quality <= 10, so 0 used to fail only after a full generation.
+    with pytest.raises(pydantic.ValidationError):
+        OmniSampleOverrides(video_save_quality=quality)
+
+
 @pytest.mark.parametrize(
     ("overrides", "expected"),
     [
@@ -943,3 +990,46 @@ def test_a_valid_camera_trajectory_still_builds() -> None:
         model_config=types.SimpleNamespace(video_temporal_causal=True), sample_meta=types.SimpleNamespace()
     )
     assert overrides.camera_trajectory == "w-30,right-15,w-15"
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("seed", [0, 2025, 2**32 - 1])
+def test_seed_accepts_the_range_every_sampler_takes(seed: int) -> None:
+    assert OmniSampleOverrides(seed=seed).seed == seed
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("seed", [-1, 2**32, 2**64])
+def test_seed_rejects_values_a_sampler_cannot_take(seed: int) -> None:
+    # NumPy's RandomState (bidirectional sampler) takes 0..2**32-1, and torch overflows at 2**64,
+    # so these used to fail only after the model had loaded.
+    with pytest.raises(pydantic.ValidationError):
+        OmniSampleOverrides(seed=seed)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_seed_plus_extra_outputs_must_stay_in_range(tmp_path: Path) -> None:
+    from cosmos_framework.inference.common.args import MAX_SEED, SampleArgs
+
+    fields = dict(output_dir=tmp_path, model="", extra={}, name="s", tensors_file=None, pickle_file=None)
+    assert SampleArgs(**fields, num_outputs=2, seed=MAX_SEED - 1).seed == MAX_SEED - 1
+    with pytest.raises(pydantic.ValidationError, match="per-output seeds up to"):
+        SampleArgs(**fields, num_outputs=2, seed=MAX_SEED)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_built_sample_rejects_extra_outputs_past_the_seed_range(tmp_path: Path) -> None:
+    from cosmos_framework.inference.common.args import MAX_SEED
+
+    setup_args = OmniSetupOverrides(
+        checkpoint_path=DEFAULT_CHECKPOINT_NAME, output_dir=tmp_path / "outputs"
+    ).build_setup()
+    model_dict = structure_config(setup_args.load_model_config_dict(), omegaconf.DictConfig)
+    overrides = OmniSampleOverrides(name="s", seed=MAX_SEED, num_outputs=2)
+    overrides.output_dir = tmp_path / "inputs"
+    with pytest.raises(pydantic.ValidationError, match="per-output seeds up to"):
+        overrides.build_sample(model_config=model_dict.config)

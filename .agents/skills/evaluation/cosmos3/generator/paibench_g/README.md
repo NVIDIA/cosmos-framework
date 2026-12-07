@@ -30,7 +30,7 @@ the standard PAI-Bench-G result schema used by the final aggregation cell.
 
 - `run_with_cosmos_framework.ipynb` — main notebook (demos for both tasks + two full-sweep cells).
 - `setup_paibench_scorer.sh` — installs the isolated scoring environment and prepares scorer assets.
-- `run_motion_smoothness_sharded.py` — runs the official AMT-S metric with resumable workers across the visible GPUs.
+- `run_motion_smoothness_sharded.py` — runs the official AMT-S metric with resumable workers across the visible GPUs (`python -s` / `PYTHONNOUSERSITE=1`). Each run binds `manifest.json` (`runner_version=3`) and shard checkpoints to SHA-256 digests of the scorer tree, patches, lock/freeze files, AMT config/checkpoint, and Python environment, and rejects non-finite scores. To start a clean run after updating the scorer or migrating pre-v3 shards, delete `motion_smoothness_shards/` and `motion_smoothness_sharded_eval_results.json` (or pass new `--output-dir` and `--result-file` paths), and run final score aggregation only after `run_motion_smoothness_sharded.py` exits `0`.
 - `assets/i2v_prompts.json` — 1044 I2V entries with `json_upsampled_prompt` and `negative_prompt`.
 - `assets/t2v_prompts.json` — 1044 T2V entries with `json_upsampled_prompt` and `negative_prompt`.
 

@@ -516,6 +516,7 @@ class ConfigOverrides(OverridesBase):
     """Hydra experiment overrides."""
 
     def _build_config(self) -> None:
+        self.experiment_overrides = _normalize_dotlist_overrides(self.experiment_overrides)
         self.config_file_type = ConfigFileType.from_path(self.config_file)
 
     def build_config(self) -> ConfigArgs:
@@ -708,6 +709,7 @@ class CheckpointOverrides(ConfigOverrides):
         )
 
     def _build_checkpoint(self, checkpoints: dict[str, CheckpointConfig]):
+        self.experiment_overrides = _normalize_dotlist_overrides(self.experiment_overrides)
         # Detect checkpoint type
         if self.checkpoint_path in checkpoints:
             self.checkpoint_type = CheckpointType.HF
@@ -1018,6 +1020,7 @@ class SetupArgs(ABC, CheckpointArgs, ParallelismArgs, QuantizationArgs, Guardrai
     diffusion_cache_thresh: float | None
     diffusion_cache_residual_order: int | None
     diffusion_cache_max_consecutive_cached: pydantic.NonNegativeInt | None
+    cudnn_deterministic: bool | None
 
     # Subclass must implement these fields/methods
     # ------------------------------------------------------------
@@ -1111,6 +1114,13 @@ class SetupOverrides(ABC, CheckpointOverrides, ParallelismOverrides, Quantizatio
     """Maximum consecutive residual reuses per CFG pathway before forcing a full
     evaluation. ``0`` disables the limit and ``None`` uses the cache default (2).
     Only used when diffusion cache is enabled."""
+    cudnn_deterministic: bool | None = None
+    """Override cuDNN convolution determinism and autotuning during model setup.
+    ``True`` sets ``cudnn.deterministic=True`` and ``cudnn.benchmark=False`` for
+    reproducible kernel selection across process restarts; ``False`` enables
+    cuDNN autotuning (``cudnn.deterministic=False``, ``cudnn.benchmark=True``).
+    ``None`` keeps the loader default (autotuning for HF/frozen-config checkpoints,
+    or the experiment's ``trainer.cudnn`` settings for module-config DCP)."""
 
     def _build_setup(self):
         if self.num_iterations > 1 and not self.benchmark:
@@ -1119,6 +1129,12 @@ class SetupOverrides(ABC, CheckpointOverrides, ParallelismOverrides, Quantizatio
     @abstractmethod
     def build_setup(self) -> SetupArgs:
         """Build setup arguments."""
+
+
+# The bidirectional sampler seeds NumPy's RandomState with the sample seed, which accepts only
+# 0..2**32-1; out-of-range seeds used to fail only after the model had loaded.
+MAX_SEED = 2**32 - 1
+Seed = Annotated[int, pydantic.Field(ge=0, le=MAX_SEED)]
 
 
 class SampleArgs(ArgsBase):
@@ -1130,9 +1146,19 @@ class SampleArgs(ArgsBase):
 
     name: str
     num_outputs: pydantic.PositiveInt
-    seed: int | None
+    seed: Seed | None
     tensors_file: ResolvedFilePath | None
     pickle_file: ResolvedFilePath | None
+
+    @pydantic.model_validator(mode="after")
+    def _check_expanded_seeds(self) -> Self:
+        # Each extra output uses seed + i, so the last one must stay in range too.
+        if self.seed is not None and self.seed + self.num_outputs - 1 > MAX_SEED:
+            raise ValueError(
+                f"seed={self.seed} with num_outputs={self.num_outputs} gives per-output seeds up to "
+                f"{self.seed + self.num_outputs - 1}, above the maximum {MAX_SEED}."
+            )
+        return self
 
     def get_data(self, *, device: str | int = "cpu") -> dict[str, Any]:
         import pickle
@@ -1162,8 +1188,8 @@ class SampleOverrides(OverridesBase):
     """Name of the sample."""
     num_outputs: Training[Annotated[pydantic.PositiveInt | None, tyro.conf.arg(aliases=("-n",))]] = None
     """Number of outputs to generate per sample."""
-    seed: int | None = None
-    """Seed for the random number generator."""
+    seed: Seed | None = None
+    """Seed for the random number generator (0 to 2**32-1)."""
 
     tensors_file: ResolvedFilePath | None = None
     """Path to a data tensors file, e.g. a debug dump from an earlier run. Not accepted by the Ray server."""

@@ -56,6 +56,7 @@ nav:
               - DROID forward dynamics: action_fd_droid_posttrain.md
               - LIBERO-10 policy: action_policy_libero_posttrain.md
           - Transfer-Auto: training_transfer_auto.md
+          - Multi-control transfer LoRA: transfer_multicontrol_lora_nano.md
       # A multi-stage chain lives in the section of its final (distilled) model.
       - Distillation:
           - Sim-Auto: training_sim_auto.md
@@ -111,6 +112,7 @@ nav:
       - Security: develop/security.md
 
 sources:
+  transfer_multicontrol_lora_nano.md: .agents/skills/cosmos3-post-train-bonsai-vineyard-lora/references/partner-recipe.md
   index.md: tools/docs/site/index.md # landing page, exists only on the site
   get_started/agent_skills.md: tools/docs/site/agent_skills.md # its table is built from the SKILL.md files
   posttrain/package-overview.md: docs/posttrain/README.md # README.md would clash with index.md
@@ -141,6 +143,8 @@ hold:
 
 # Repo-only pages: links to them go to GitHub.
 not_on_site:
+  # GitHub entry point for the vineyard guide. The site renders the full skill reference above.
+  - docs/transfer_multicontrol_lora_nano.md
   # How to maintain the docs, for doc developers.
   - docs/README.md
   # Migration record: where each retired cookbook notebook and README went in its agent skill.
