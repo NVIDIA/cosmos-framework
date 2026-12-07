@@ -27,7 +27,9 @@ from cosmos_framework.utils.safe_unpickle import safe_loads
 # Globals referenced by a DCP ``.metadata`` pickle: the metadata dataclasses, the filesystem storage
 # info, the torch types that describe tensors, and the checkpoint id path (``pathlib._local`` on
 # Python >= 3.13). The path is the concrete class of the platform that wrote the checkpoint:
-# ``PosixPath``, or ``WindowsPath`` for a checkpoint saved on Windows.
+# ``PosixPath``, or ``WindowsPath`` for a checkpoint saved on Windows. Allowing both names does not
+# make a checkpoint portable: pathlib refuses to build the other platform's path class, so a
+# checkpoint resumes only on the kind of platform that saved it (Windows or POSIX).
 DCP_METADATA_PICKLE_GLOBALS = frozenset(
     {
         ("torch.distributed.checkpoint.metadata", "Metadata"),
