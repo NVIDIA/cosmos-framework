@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
+import errno
 import os
 import sys
 import types
@@ -217,3 +218,31 @@ def test_gloo_shims_are_not_installed_off_windows() -> None:
     before = dist.all_reduce
     assert win_compat.install_gloo_cuda_collective_shims() is False
     assert dist.all_reduce is before
+
+
+def test_blocking_lock_waits_for_as_long_as_the_lock_is_held() -> None:
+    attempts = 0
+    slept: list[float] = []
+
+    def try_lock() -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 10_000:
+            raise PermissionError(errno.EACCES, "Permission denied")
+
+    win_compat._retry_while_locked(try_lock, sleep=slept.append)
+    assert attempts == 10_001
+    # fcntl.flock has no deadline; a dataset sync can hold the lock for longer than five minutes.
+    assert sum(slept) > 300
+
+
+def test_blocking_lock_raises_an_error_that_is_not_contention() -> None:
+    slept: list[float] = []
+
+    def try_lock() -> None:
+        raise OSError(errno.EBADF, "Bad file descriptor")
+
+    with pytest.raises(OSError) as raised:
+        win_compat._retry_while_locked(try_lock, sleep=slept.append)
+    assert raised.value.errno == errno.EBADF
+    assert not slept

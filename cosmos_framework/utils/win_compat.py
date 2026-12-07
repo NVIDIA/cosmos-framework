@@ -14,10 +14,11 @@ locking code itself is never exercised.
 
 from __future__ import annotations
 
+import errno
 import os
 import sys
 import time
-from typing import IO, Union
+from typing import IO, Callable, Union
 
 WINDOWS: bool = sys.platform == "win32"
 
@@ -34,6 +35,27 @@ def _as_fd(f: _FileOrFd) -> int:
     return f if isinstance(f, int) else f.fileno()
 
 
+_POLL_INTERVAL_S = 0.05
+# What a non-blocking lock attempt raises while another holder has the lock.
+_LOCK_HELD_ERRNOS = frozenset({errno.EACCES, errno.EDEADLK})
+
+
+def _retry_while_locked(try_lock: Callable[[], None], sleep: Callable[[float], None] = time.sleep) -> None:
+    """Call ``try_lock`` until it takes the lock, as ``fcntl.flock`` blocks until the lock is free.
+
+    There is no deadline: a holder may keep the lock for as long as a dataset sync runs. Only
+    "the lock is held" is retried; any other error is raised at once.
+    """
+    while True:
+        try:
+            try_lock()
+            return
+        except OSError as error:
+            if error.errno not in _LOCK_HELD_ERRNOS:
+                raise
+            sleep(_POLL_INTERVAL_S)
+
+
 if not WINDOWS:
     import fcntl as _fcntl
 
@@ -48,15 +70,14 @@ else:
     # A single byte at offset 0 is the conventional stand-in for a whole-file
     # advisory lock, and works even on a zero-length file.
     _LOCK_BYTES = 1
-    _BLOCKING_TIMEOUT_S = 300.0
-    _POLL_INTERVAL_S = 0.05
 
     def flock(f: _FileOrFd, operation: int) -> None:
         """Advisory whole-file lock implemented with ``msvcrt.locking``.
 
+        A blocking request waits until the lock is free, as ``fcntl.flock`` does.
         Differences from ``fcntl.flock`` that do not matter for the call sites in
-        this repo (both take LOCK_EX and hold it briefly around a download or a
-        cache warmup):
+        this repo (all take LOCK_EX around a download, a dataset sync or a cache
+        warmup):
 
         * Windows byte-range locks are *mandatory*, not advisory.
         * There is no shared-lock mode; ``LOCK_SH`` is upgraded to exclusive.
@@ -75,15 +96,7 @@ else:
             if operation & LOCK_NB:
                 msvcrt.locking(fd, msvcrt.LK_NBLCK, _LOCK_BYTES)
                 return
-            deadline = time.monotonic() + _BLOCKING_TIMEOUT_S
-            while True:
-                try:
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, _LOCK_BYTES)
-                    return
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        raise
-                    time.sleep(_POLL_INTERVAL_S)
+            _retry_while_locked(lambda: msvcrt.locking(fd, msvcrt.LK_NBLCK, _LOCK_BYTES))
         finally:
             if pos is not None:
                 try:
