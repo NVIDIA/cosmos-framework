@@ -87,6 +87,7 @@ class FrameMatchSlice:
     pts_sec_0: float | None = None
     pts_sec_1: float | None = None
     frame_id: str | None = None
+    confidence: np.ndarray | None = None  # [N]
 
 
 @dataclass(frozen=True)
@@ -308,6 +309,12 @@ def rectify_pair_correspondences(
         if kp0_arr.shape != kp1_arr.shape:
             raise ValueError(f"Mismatched kp0/kp1 shapes at frame {f_idx}: {kp0_arr.shape} vs {kp1_arr.shape}")
 
+        conf_arr: np.ndarray | None = None
+        if sl.confidence is not None:
+            conf_arr = np.asarray(sl.confidence, dtype=np.float64).reshape(-1)
+            if len(conf_arr) != len(kp0_arr):
+                raise ValueError(f"Mismatched confidence length at frame {f_idx}: {len(conf_arr)} vs {len(kp0_arr)}")
+
         n_ser = len(kp0_arr)
         finite_mask = np.isfinite(kp0_arr).all(axis=1) & np.isfinite(kp1_arr).all(axis=1)
         n_fin = int(np.sum(finite_mask))
@@ -319,6 +326,7 @@ def rectify_pair_correspondences(
 
         kp0_fin = kp0_arr[finite_mask]
         kp1_fin = kp1_arr[finite_mask]
+        conf_fin = conf_arr[finite_mask] if conf_arr is not None else None
         finite_slices.append(
             FrameMatchSlice(
                 frame_index=f_idx,
@@ -328,6 +336,7 @@ def rectify_pair_correspondences(
                 pts_sec_0=sl.pts_sec_0,
                 pts_sec_1=sl.pts_sec_1,
                 frame_id=sl.frame_id,
+                confidence=conf_fin,
             )
         )
         if n_fin == 0:

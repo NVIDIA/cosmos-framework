@@ -113,7 +113,10 @@ for single-frame static pose exports. Equal-tile stacked videos can also be scor
 
 Replaying `--correspondences` runs on CPU with NumPy, PyTorch, and PyArrow only (zero `cv2` or `av`
 required), automatically inheriting saved `evaluation_config` thresholds, `pose_rig_mode`, view
-affines, and selected pairs unless explicitly overridden on the CLI:
+affines, and selected pairs unless explicitly overridden on the CLI. When replaying against a
+different `--rig` whose calibration dimensions or mapping changed, pass
+`--recompute-calibration-affine` so view affines are recomputed instead of reusing the original
+rig's saved `output_from_calibration`:
 
 ```shell
 python -m cosmos_framework.scripts.evaluate_auto_rig \

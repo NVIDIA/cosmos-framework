@@ -485,7 +485,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             assert rig is not None
             report = doctor_sample(
                 rig=rig,
-                config=base_config,
+                config=None if args.correspondences is not None else base_config,
                 config_overrides=overrides if args.correspondences is not None else None,
                 override_saved_pairs=override_saved_pairs,
                 sample_id=args.sample_id,
@@ -503,7 +503,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             report = evaluate_manifest(
                 args.manifest,
                 default_rig=rig,
-                config=base_config,
+                config=None,
                 config_overrides=overrides,
                 override_saved_pairs=override_saved_pairs,
                 explicit_pairs=explicit_pairs,

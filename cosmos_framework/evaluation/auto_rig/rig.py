@@ -12,7 +12,7 @@ import re
 import tarfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
 
 import numpy as np
@@ -638,10 +638,12 @@ def _load_rdshq_npy_tar_members(
             for info in archive.getmembers():
                 if not info.isfile():
                     continue
-                basename = Path(info.name).name
+                basename = PurePosixPath(info.name).name
+                if not basename.endswith(".npy"):
+                    continue
                 match = pattern.search(basename)
                 if match is None:
-                    raise ValueError(f"Unexpected {modality} tar member {info.name!r}")
+                    continue
                 extracted = archive.extractfile(info)
                 if extracted is None:
                     raise ValueError(f"Unreadable {modality} tar member {info.name!r}")
@@ -649,6 +651,8 @@ def _load_rdshq_npy_tar_members(
                 members.append((info.name, match, arr))
     except (tarfile.TarError, OSError, ValueError) as exc:
         raise ValueError(f"Invalid {modality} tar archive: {exc}") from exc
+    if not members:
+        raise ValueError(f"Invalid {modality} tar archive: no camera {modality} .npy members found")
     return members
 
 
@@ -1155,11 +1159,13 @@ def resolve_view_affine(
             return aff, None, "explicit_saved"
         if saved_affine_unscorable_reason is not None:
             return None, saved_affine_unscorable_reason, "explicit_saved_unscorable"
-        if camera.explicit_output_from_calibration is not None:
-            aff, err = validate_invertible_affine(camera.explicit_output_from_calibration)
-            if err is not None:
-                return None, "invalid_camera_calibration", "explicit_camera"
-            return aff, None, "explicit_camera"
+    if camera.explicit_output_from_calibration is not None and not (
+        recompute_calibration_affine and override_camera_resize_policy
+    ):
+        aff, err = validate_invertible_affine(camera.explicit_output_from_calibration)
+        if err is not None:
+            return None, "invalid_camera_calibration", "explicit_camera"
+        return aff, None, "explicit_camera"
 
     policy = resize_policy if (override_camera_resize_policy or camera.resize_policy is None) else camera.resize_policy
     if policy not in RESIZE_POLICIES:

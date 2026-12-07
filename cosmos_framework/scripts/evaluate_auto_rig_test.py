@@ -17,12 +17,18 @@ import pytest
 from cosmos_framework.evaluation.auto_rig.correspondences import (
     CORRESPONDENCE_SCHEMA_VERSION,
     CorrespondenceDataset,
+    EvaluationConfig,
+    FrameCorrespondences,
     PairCorrespondences,
     ViewMetadata,
     _DecodedFrame,
     _DecodedViewStream,
     _synchronize_decoded_streams,
+    doctor_sample,
+    evaluate_manifest,
+    evaluate_sample,
     load_correspondences,
+    save_correspondences,
 )
 from cosmos_framework.evaluation.auto_rig.rig import (
     load_rig_json,
@@ -1115,3 +1121,341 @@ def test_docs_quickstart_commands_and_rig_execute_end_to_end(tmp_path: Path, mon
     assert replay_rep["sample_status"] == "scored"
     assert score_rep["pairs"][0]["requested_rig_sampson"] == replay_rep["pairs"][0]["requested_rig_sampson"]
     assert score_rep["pairs"][0]["fitted_sampson"] == replay_rep["pairs"][0]["fitted_sampson"]
+
+
+def test_replay_preserves_resolved_resize_policy_for_saved_unscorable_view(tmp_path: Path) -> None:
+    rig_path = tmp_path / "rig.json"
+    _write_pinhole_rig(rig_path, width=1920, height=1080, in_media=False)
+    rig = load_rig_json(rig_path)
+
+    ds = CorrespondenceDataset(
+        sample_id="saved_unscorable_sample",
+        views={
+            "cam0": ViewMetadata(
+                camera_id="cam0",
+                width=640,
+                height=360,
+                output_from_calibration=None,
+                affine_unscorable_reason="unresolved_calibration_to_output_mapping",
+                resolved_resize_policy="auto_center_crop",
+            ),
+            "cam1": ViewMetadata(
+                camera_id="cam1",
+                width=640,
+                height=360,
+                output_from_calibration=np.eye(3, dtype=np.float64),
+                resolved_resize_policy="exact",
+            ),
+        },
+        pairs={
+            ("cam0", "cam1"): PairCorrespondences(
+                camera_0="cam0",
+                camera_1="cam1",
+                frames=(
+                    FrameCorrespondences(
+                        frame_index=0,
+                        kp0=np.array([[100.0, 100.0]], dtype=np.float64),
+                        kp1=np.array([[101.0, 100.0]], dtype=np.float64),
+                    ),
+                ),
+            )
+        },
+        evaluation_config=EvaluationConfig().to_dict(),
+    )
+    corr_path = tmp_path / "unscorable.json"
+    save_correspondences(ds, corr_path)
+
+    eval_rep = evaluate_sample(rig=rig, correspondences_path=corr_path)
+    doc_rep = doctor_sample(rig=rig, config=EvaluationConfig(), correspondences_path=corr_path)
+
+    assert eval_rep["views"]["cam0"]["resolved_resize_policy"] == "auto_center_crop"
+    assert eval_rep["views"]["cam0"]["affine_unscorable_reason"] == "unresolved_calibration_to_output_mapping"
+    assert doc_rep["views"]["cam0"]["resolved_resize_policy"] == "auto_center_crop"
+    assert doc_rep["views"]["cam0"]["affine_unscorable_reason"] == "unresolved_calibration_to_output_mapping"
+
+
+def test_save_correspondences_preserves_confidence_on_rectified_and_unrectified_paths(tmp_path: Path) -> None:
+    rig_path = tmp_path / "rig.json"
+    target = _write_pinhole_rig(rig_path, width=960, height=540, in_media=True)
+    rig = load_rig_json(rig_path)
+
+    kp0, kp1 = _make_synthetic_matches(target, n=40, seed=11)
+    conf_clean = np.linspace(0.2, 0.99, len(kp0), dtype=np.float64)
+    # Inject one non-finite match at index 3 to verify confidence is filtered alongside kp0/kp1.
+    kp0_dirty = np.insert(kp0, 3, [np.nan, 100.0], axis=0)
+    kp1_dirty = np.insert(kp1, 3, [120.0, 100.0], axis=0)
+    conf_dirty = np.insert(conf_clean, 3, 0.01, axis=0)
+
+    # 1. Rectified path preserves filtered confidence through .npz export & reload.
+    ds_rect = CorrespondenceDataset(
+        sample_id="rect_conf",
+        views={
+            "cam0": ViewMetadata("cam0", 960, 540, output_from_calibration=np.eye(3, dtype=np.float64)),
+            "cam1": ViewMetadata("cam1", 960, 540, output_from_calibration=np.eye(3, dtype=np.float64)),
+        },
+        pairs={
+            ("cam0", "cam1"): PairCorrespondences(
+                camera_0="cam0",
+                camera_1="cam1",
+                frames=(FrameCorrespondences(frame_index=0, kp0=kp0_dirty, kp1=kp1_dirty, confidence=conf_dirty),),
+            )
+        },
+        evaluation_config=EvaluationConfig().to_dict(),
+    )
+    out_npz = tmp_path / "rect_out.npz"
+    rep_rect = evaluate_sample(rig=rig, correspondence_dataset=ds_rect, save_correspondences_path=out_npz)
+    assert rep_rect["sample_status"] == "scored"
+    reloaded_rect = load_correspondences(out_npz)
+    fr_rect = reloaded_rect.pairs[("cam0", "cam1")].frames[0]
+    assert fr_rect.confidence is not None
+    assert np.allclose(fr_rect.confidence, conf_clean, atol=1e-12)
+    assert fr_rect.pre_dropped_nonfinite_matches == 1
+
+    # 2. Unrectified path (unscorable view affine) also preserves filtered confidence.
+    ds_unrect = CorrespondenceDataset(
+        sample_id="unrect_conf",
+        views={
+            "cam0": ViewMetadata(
+                "cam0",
+                640,
+                360,
+                output_from_calibration=None,
+                affine_unscorable_reason="unresolved_calibration_to_output_mapping",
+                resolved_resize_policy="auto_center_crop",
+            ),
+            "cam1": ViewMetadata("cam1", 960, 540, output_from_calibration=np.eye(3, dtype=np.float64)),
+        },
+        pairs=ds_rect.pairs,
+        evaluation_config=EvaluationConfig().to_dict(),
+    )
+    out_json = tmp_path / "unrect_out.json"
+    rep_unrect = evaluate_sample(rig=rig, correspondence_dataset=ds_unrect, save_correspondences_path=out_json)
+    assert rep_unrect["sample_status"] == "unscorable"
+    reloaded_unrect = load_correspondences(out_json)
+    fr_unrect = reloaded_unrect.pairs[("cam0", "cam1")].frames[0]
+    assert fr_unrect.confidence is not None
+    assert np.allclose(fr_unrect.confidence, conf_clean, atol=1e-12)
+    assert fr_unrect.pre_dropped_nonfinite_matches == 1
+
+    # 3. Mismatched confidence length raises ValueError.
+    ds_bad = CorrespondenceDataset(
+        sample_id="bad_conf",
+        views=ds_rect.views,
+        pairs={
+            ("cam0", "cam1"): PairCorrespondences(
+                camera_0="cam0",
+                camera_1="cam1",
+                frames=(FrameCorrespondences(frame_index=0, kp0=kp0, kp1=kp1, confidence=conf_clean[:-1]),),
+            )
+        },
+        evaluation_config=EvaluationConfig().to_dict(),
+    )
+    with pytest.raises(ValueError, match="Mismatched confidence length"):
+        evaluate_sample(rig=rig, correspondence_dataset=ds_bad)
+
+
+def test_evaluate_sample_merges_explicit_config_and_config_overrides(tmp_path: Path) -> None:
+    rig_path = tmp_path / "rig.json"
+    target = _write_pinhole_rig(rig_path, width=960, height=540, in_media=True)
+    rig = load_rig_json(rig_path)
+    kp0, kp1 = _make_synthetic_matches(target, n=30, seed=17)
+
+    ds = CorrespondenceDataset(
+        sample_id="config_merge",
+        views={
+            "cam0": ViewMetadata("cam0", 960, 540, output_from_calibration=np.eye(3, dtype=np.float64)),
+            "cam1": ViewMetadata("cam1", 960, 540, output_from_calibration=np.eye(3, dtype=np.float64)),
+        },
+        pairs={
+            ("cam0", "cam1"): PairCorrespondences(
+                camera_0="cam0",
+                camera_1="cam1",
+                frames=(FrameCorrespondences(frame_index=0, kp0=kp0, kp1=kp1),),
+            )
+        },
+        evaluation_config=EvaluationConfig(ransac_seed=0, min_matches=20).to_dict(),
+    )
+
+    rep = evaluate_sample(
+        rig=rig,
+        correspondence_dataset=ds,
+        config=EvaluationConfig(ransac_seed=999, min_matches=25),
+        config_overrides={"min_matches": 12},
+    )
+    assert rep["evaluation_config"]["ransac_seed"] == 999
+    assert rep["evaluation_config"]["min_matches"] == 12
+
+    # Verify doctor_sample and evaluate_manifest honor explicit config + config_overrides identically.
+    corr_path = tmp_path / "config_merge.json"
+    save_correspondences(ds, corr_path)
+    manifest_path = tmp_path / "manifest.jsonl"
+    manifest_path.write_text(
+        json.dumps({"sample_id": "m0", "correspondences": str(corr_path)}) + "\n", encoding="utf-8"
+    )
+
+    strict_cfg = EvaluationConfig(min_baseline_m=1.0)
+    eval_strict = evaluate_sample(
+        rig=rig, correspondences_path=corr_path, config=strict_cfg, config_overrides={"ransac_seed": 7}
+    )
+    doc_strict = doctor_sample(
+        rig=rig, correspondences_path=corr_path, config=strict_cfg, config_overrides={"ransac_seed": 7}
+    )
+    man_strict = evaluate_manifest(
+        manifest_path, default_rig=rig, config=strict_cfg, config_overrides={"ransac_seed": 7}
+    )
+    assert eval_strict["sample_status"] == "unscorable"
+    assert doc_strict["doctor_status"] == "unscorable"
+    assert man_strict["manifest_status"] == "unscorable"
+
+
+def test_recompute_calibration_affine_honors_replacement_rig_explicit_affine(tmp_path: Path) -> None:
+    orig_rig_path = tmp_path / "orig_rig.json"
+    target = _write_pinhole_rig(orig_rig_path, width=960, height=540, in_media=True)
+    orig_rig = load_rig_json(orig_rig_path)
+    kp0, kp1 = _make_synthetic_matches(target, n=35, seed=23)
+
+    ds = CorrespondenceDataset(
+        sample_id="swap_rig",
+        views={
+            "cam0": ViewMetadata("cam0", 960, 540, output_from_calibration=np.eye(3, dtype=np.float64)),
+            "cam1": ViewMetadata("cam1", 960, 540, output_from_calibration=np.eye(3, dtype=np.float64)),
+        },
+        pairs={
+            ("cam0", "cam1"): PairCorrespondences(
+                camera_0="cam0",
+                camera_1="cam1",
+                frames=(FrameCorrespondences(frame_index=0, kp0=kp0, kp1=kp1),),
+            )
+        },
+        evaluation_config=EvaluationConfig(resize_policy="wsm_scale", override_camera_resize_policy=True).to_dict(),
+    )
+    corr_path = tmp_path / "swap_rig.json"
+    save_correspondences(ds, corr_path)
+
+    # Replacement rig declares an explicit pixel-offset affine on cam0.
+    offset_aff = np.array([[1.0, 0.0, 12.5], [0.0, 1.0, -4.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    repl_payload = json.loads(orig_rig_path.read_text(encoding="utf-8"))
+    repl_payload["cameras"]["cam0"]["output_from_calibration"] = offset_aff.tolist()
+    repl_rig_path = tmp_path / "repl_rig.json"
+    repl_rig_path.write_text(json.dumps(repl_payload), encoding="utf-8")
+    repl_rig = load_rig_json(repl_rig_path)
+
+    rep = evaluate_sample(
+        rig=repl_rig,
+        correspondences_path=corr_path,
+        config_overrides={"recompute_calibration_affine": True},
+    )
+    assert rep["views"]["cam0"]["resolved_resize_policy"] == "explicit_camera"
+    assert np.allclose(rep["views"]["cam0"]["output_from_calibration"], offset_aff, atol=1e-12)
+
+    # Passing --resize-policy together with --recompute-calibration-affine overrides explicit_camera.
+    rep_override = evaluate_sample(
+        rig=repl_rig,
+        correspondences_path=corr_path,
+        config_overrides={
+            "recompute_calibration_affine": True,
+            "resize_policy": "exact",
+            "override_camera_resize_policy": True,
+        },
+    )
+    assert rep_override["views"]["cam0"]["resolved_resize_policy"] == "exact"
+    assert np.allclose(rep_override["views"]["cam0"]["output_from_calibration"], np.eye(3), atol=1e-12)
+
+    # Ordinary replay (without --recompute-calibration-affine) of a bundle without saved view affines
+    # still preserves a saved override_camera_resize_policy=True over a camera's exact policy.
+    ds_no_aff = CorrespondenceDataset(
+        sample_id="ordinary_replay_saved_override",
+        views={
+            "cam0": ViewMetadata("cam0", 640, 360),
+            "cam1": ViewMetadata("cam1", 640, 360),
+        },
+        pairs=ds.pairs,
+        evaluation_config=EvaluationConfig(resize_policy="wsm_scale", override_camera_resize_policy=True).to_dict(),
+    )
+    exact_payload = json.loads(orig_rig_path.read_text(encoding="utf-8"))
+    exact_payload["cameras"]["cam0"]["resize_policy"] = "exact"
+    exact_payload["cameras"]["cam1"]["resize_policy"] = "exact"
+    exact_rig_path = tmp_path / "exact_rig.json"
+    exact_rig_path.write_text(json.dumps(exact_payload), encoding="utf-8")
+    exact_rig = load_rig_json(exact_rig_path)
+    rep_ordinary = evaluate_sample(rig=exact_rig, correspondence_dataset=ds_no_aff)
+    assert rep_ordinary["views"]["cam0"]["resolved_resize_policy"] == "wsm_scale"
+    assert rep_ordinary["views"]["cam0"]["output_from_calibration"] is not None
+
+
+def test_save_correspondences_rejects_mismatched_confidence_and_export_handles_nan_confidence(tmp_path: Path) -> None:
+    rig_path = tmp_path / "rig.json"
+    target = _write_pinhole_rig(rig_path, width=960, height=540, in_media=True)
+    rig = load_rig_json(rig_path)
+    kp0, kp1 = _make_synthetic_matches(target, n=30, seed=31)
+
+    ds_mismatch = CorrespondenceDataset(
+        sample_id="bad_write",
+        views={
+            "cam0": ViewMetadata("cam0", 960, 540, output_from_calibration=np.eye(3, dtype=np.float64)),
+            "cam1": ViewMetadata("cam1", 960, 540, output_from_calibration=np.eye(3, dtype=np.float64)),
+        },
+        pairs={
+            ("cam0", "cam1"): PairCorrespondences(
+                camera_0="cam0",
+                camera_1="cam1",
+                frames=(FrameCorrespondences(frame_index=0, kp0=kp0, kp1=kp1, confidence=np.empty(0)),),
+            )
+        },
+        evaluation_config=EvaluationConfig().to_dict(),
+    )
+    with pytest.raises(ValueError, match="Mismatched confidence length"):
+        save_correspondences(ds_mismatch, tmp_path / "bad.json")
+    with pytest.raises(ValueError, match="Mismatched confidence length"):
+        save_correspondences(ds_mismatch, tmp_path / "bad.npz")
+
+    # Non-finite optional confidence on finite keypoints must not drop matches or break export.
+    conf_nan = np.ones(len(kp0), dtype=np.float64)
+    conf_nan[0] = np.nan
+    ds_nan_conf = CorrespondenceDataset(
+        sample_id="nan_conf",
+        views=ds_mismatch.views,
+        pairs={
+            ("cam0", "cam1"): PairCorrespondences(
+                camera_0="cam0",
+                camera_1="cam1",
+                frames=(FrameCorrespondences(frame_index=0, kp0=kp0, kp1=kp1, confidence=conf_nan),),
+            )
+        },
+        evaluation_config=EvaluationConfig().to_dict(),
+    )
+    out_npz = tmp_path / "nan_conf_export.npz"
+    rep = evaluate_sample(rig=rig, correspondence_dataset=ds_nan_conf, save_correspondences_path=out_npz)
+    assert rep["sample_status"] == "scored"
+    assert rep["pairs"][0]["eligible_matches"] == len(kp0)
+    reloaded = load_correspondences(out_npz)
+    assert len(reloaded.pairs[("cam0", "cam1")].frames[0].kp0) == len(kp0)
+    assert reloaded.pairs[("cam0", "cam1")].frames[0].confidence is None
+
+    # Legacy JSON bundles written with empty confidence=[] alongside non-empty matches still load cleanly.
+    legacy_json = tmp_path / "legacy_empty_conf.json"
+    legacy_json.write_text(
+        json.dumps(
+            {
+                "schema_version": CORRESPONDENCE_SCHEMA_VERSION,
+                "sample_id": "legacy_empty_conf",
+                "views": {
+                    "cam0": {"camera_id": "cam0", "image_size": [960, 540]},
+                    "cam1": {"camera_id": "cam1", "image_size": [960, 540]},
+                },
+                "pairs": [
+                    {
+                        "camera_0": "cam0",
+                        "camera_1": "cam1",
+                        "frames": [
+                            {"frame_index": 0, "kp0": kp0.tolist(), "kp1": kp1.tolist(), "confidence": []},
+                        ],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded_legacy = load_correspondences(legacy_json)
+    assert loaded_legacy.pairs[("cam0", "cam1")].frames[0].confidence is None
+    assert len(loaded_legacy.pairs[("cam0", "cam1")].frames[0].kp0) == len(kp0)

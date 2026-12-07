@@ -581,3 +581,53 @@ def test_auto_overlap_preserves_unscorable_and_zero_baseline_pairs(tmp_path: Pat
     assert geom[("cam0", "cam1")][1] == []
     assert ("cam0", "cam2_unresolved") in selected
     assert geom[("cam0", "cam2_unresolved")][1] == ["unresolved_calibration_to_output_mapping"]
+
+
+def test_rdshq_tars_skip_non_matching_members_and_reject_empty(tmp_path: Path) -> None:
+    coeffs = np.asarray(_make_ftheta_coeffs(1924, 1084, 960.0), dtype=np.float64)
+    pose_a0 = np.eye(4, dtype=np.float64)
+    pose_b0 = np.eye(4, dtype=np.float64)
+    pose_b0[0, 3] = 0.6
+
+    ftheta_p = tmp_path / "clip.ftheta.tar"
+    ftheta_p.write_bytes(
+        _tar_from_members(
+            {
+                "metadata.json": b'{"version": 1}',
+                "nested/clip.extra_info.npy": _npy_bytes(np.zeros((2, 2), dtype=np.float64)),
+                "clip.ftheta_intrinsic.camera_front_wide_120fov.npy": _npy_bytes(coeffs),
+                "clip.ftheta_intrinsic.camera_cross_left_120fov.npy": _npy_bytes(coeffs),
+            }
+        )
+    )
+    pose_p = tmp_path / "clip.pose.tar"
+    pose_p.write_bytes(
+        _tar_from_members(
+            {
+                "README.txt": b"ego pose included alongside cameras",
+                "clip.000000.ego_pose.npy": _npy_bytes(np.eye(4, dtype=np.float64)),
+                "clip.000000.pose.camera_front_wide_120fov.npy": _npy_bytes(pose_a0),
+                "clip.000000.pose.camera_cross_left_120fov.npy": _npy_bytes(pose_b0),
+            }
+        )
+    )
+
+    rig = load_rig_rdshq_tars(ftheta_p, pose_p)
+    assert set(rig.cameras.keys()) == {"camera_front_wide_120fov", "camera_cross_left_120fov"}
+
+    empty_pose_p = tmp_path / "clip.empty_pose.tar"
+    empty_pose_p.write_bytes(
+        _tar_from_members(
+            {
+                "README.txt": b"no camera pose members",
+                "clip.000000.ego_pose.npy": _npy_bytes(np.eye(4, dtype=np.float64)),
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="no camera pose .npy members found"):
+        load_rig_rdshq_tars(ftheta_p, empty_pose_p)
+
+    empty_ftheta_p = tmp_path / "clip.empty_ftheta.tar"
+    empty_ftheta_p.write_bytes(_tar_from_members({"metadata.json": b"{}"}))
+    with pytest.raises(ValueError, match="no camera ftheta_intrinsic .npy members found"):
+        load_rig_rdshq_tars(empty_ftheta_p, pose_p)

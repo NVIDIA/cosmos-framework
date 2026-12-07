@@ -232,6 +232,8 @@ class EvaluationConfig:
         # Note: frame_stride and max_frames deliberately do NOT inherit from saved config on replay,
         # because saved frames are already sliced; reslicing requires explicit CLI flags + --reslice-correspondences.
         if overrides:
+            if overrides.get("recompute_calibration_affine") and "override_camera_resize_policy" not in overrides:
+                kwargs["override_camera_resize_policy"] = False
             for k, v in overrides.items():
                 kwargs[k] = v
         return replace(base, **kwargs)
@@ -345,11 +347,16 @@ def save_correspondences(dataset: CorrespondenceDataset, path: Path | str) -> No
                 if len(fr.kp1)
                 else np.empty((0, 2), dtype=np.float64)
             )
+            if kp0.shape != kp1.shape:
+                raise ValueError(f"Mismatched kp0/kp1 shape for pair ({c0}, {c1}): {kp0.shape} vs {kp1.shape}")
             if not (np.isfinite(kp0).all() and np.isfinite(kp1).all()):
                 raise ValueError("save_correspondences requires finite keypoint coordinates")
             conf = np.asarray(fr.confidence, dtype=np.float64).reshape(-1) if fr.confidence is not None else None
-            if conf is not None and not np.isfinite(conf).all():
-                raise ValueError("save_correspondences requires finite confidence values")
+            if conf is not None:
+                if len(conf) != len(kp0):
+                    raise ValueError(f"Mismatched confidence length for pair ({c0}, {c1}): {len(conf)} vs {len(kp0)}")
+                if not np.isfinite(conf).all():
+                    raise ValueError("save_correspondences requires finite confidence values")
             if suffix == ".npz":
                 key_prefix = f"p{pair_idx}_f{f_idx}"
                 npz_arrays[f"{key_prefix}_kp0"] = kp0
@@ -514,6 +521,13 @@ def load_correspondences(path: Path | str) -> CorrespondenceDataset:
                     conf = np.asarray(conf_raw, dtype=np.float64).reshape(-1) if conf_raw is not None else None
                 if kp0.shape != kp1.shape:
                     raise ValueError(f"Mismatched kp0/kp1 shape for pair ({c0}, {c1}): {kp0.shape} vs {kp1.shape}")
+                if conf is not None:
+                    if len(conf) == 0 and len(kp0) > 0:
+                        conf = None
+                    elif len(conf) != len(kp0):
+                        raise ValueError(
+                            f"Mismatched confidence length for pair ({c0}, {c1}): {len(conf)} vs {len(kp0)}"
+                        )
                 frames_list.append(
                     FrameCorrespondences(
                         frame_index=int(f_obj["frame_index"]),
@@ -1420,10 +1434,7 @@ def evaluate_sample(
                 overrides=config_overrides,
             )
         elif config_overrides is not None:
-            effective_config = EvaluationConfig.from_saved_and_overrides(
-                dataset.evaluation_config,
-                overrides=config_overrides,
-            )
+            effective_config = replace(config, **dict(config_overrides))
         else:
             effective_config = config
 
@@ -1436,9 +1447,12 @@ def evaluate_sample(
         if sample_id != "sample":
             dataset = replace(dataset, sample_id=sample_id)
     else:
-        effective_config = (
-            config if config is not None else EvaluationConfig.from_saved_and_overrides(None, config_overrides)
-        )
+        if config is None:
+            effective_config = EvaluationConfig.from_saved_and_overrides(None, config_overrides)
+        elif config_overrides is not None:
+            effective_config = replace(config, **dict(config_overrides))
+        else:
+            effective_config = config
         dataset = extract_sample_correspondences(
             rig=rig,
             config=effective_config,
@@ -1472,7 +1486,7 @@ def evaluate_sample(
                 saved_affine_unscorable_reason=vm.affine_unscorable_reason,
                 recompute_calibration_affine=effective_config.recompute_calibration_affine,
             )
-            if policy_label in ("explicit_saved", "saved_unscorable") and vm.resolved_resize_policy:
+            if policy_label in ("explicit_saved", "explicit_saved_unscorable") and vm.resolved_resize_policy:
                 policy_label = vm.resolved_resize_policy
             resolved_affines[cid] = (aff, aff_err, policy_label)
             updated_views[cid] = replace(
@@ -1552,6 +1566,7 @@ def evaluate_sample(
                     pts_sec_0=pts0,
                     pts_sec_1=pts1,
                     frame_id=fr.frame_id,
+                    confidence=fr.confidence,
                 )
             )
 
@@ -1576,6 +1591,9 @@ def evaluate_sample(
                     frame_index=fs.frame_index,
                     kp0=fs.kp0,
                     kp1=fs.kp1,
+                    confidence=(
+                        fs.confidence if (fs.confidence is not None and np.isfinite(fs.confidence).all()) else None
+                    ),
                     pre_dropped_nonfinite_matches=fs.pre_dropped_nonfinite_matches,
                     pts_sec_0=fs.pts_sec_0,
                     pts_sec_1=fs.pts_sec_1,
@@ -1604,6 +1622,13 @@ def evaluate_sample(
                 )
                 if kp0_arr.shape != kp1_arr.shape:
                     raise ValueError(f"Mismatched kp0/kp1 shapes at frame {f_idx}: {kp0_arr.shape} vs {kp1_arr.shape}")
+                conf_arr: np.ndarray | None = None
+                if sl.confidence is not None:
+                    conf_arr = np.asarray(sl.confidence, dtype=np.float64).reshape(-1)
+                    if len(conf_arr) != len(kp0_arr):
+                        raise ValueError(
+                            f"Mismatched confidence length at frame {f_idx}: {len(conf_arr)} vs {len(kp0_arr)}"
+                        )
                 n_ser = len(kp0_arr)
                 fmask = np.isfinite(kp0_arr).all(axis=1) & np.isfinite(kp1_arr).all(axis=1)
                 n_fin = int(np.sum(fmask))
@@ -1612,11 +1637,13 @@ def evaluate_sample(
                 frame_raw = n_fin + frame_dropped_nonfinite
                 unrect_raw_total += frame_raw
                 unrect_dropped_nonfinite_total += frame_dropped_nonfinite
+                conf_fin = conf_arr[fmask] if conf_arr is not None else None
                 sanitized_frames.append(
                     FrameCorrespondences(
                         frame_index=f_idx,
                         kp0=kp0_arr[fmask],
                         kp1=kp1_arr[fmask],
+                        confidence=(conf_fin if (conf_fin is not None and np.isfinite(conf_fin).all()) else None),
                         pre_dropped_nonfinite_matches=frame_dropped_nonfinite,
                         pts_sec_0=sl.pts_sec_0,
                         pts_sec_1=sl.pts_sec_1,
@@ -1725,7 +1752,7 @@ def evaluate_sample(
 def doctor_sample(
     *,
     rig: RigSpec,
-    config: EvaluationConfig,
+    config: EvaluationConfig | None = None,
     config_overrides: Mapping[str, Any] | None = None,
     override_saved_pairs: bool = False,
     sample_id: str = "sample",
@@ -1755,12 +1782,17 @@ def doctor_sample(
     view_checks: dict[str, Any] = {}
     sync_used: str | None = None
     synced_frame_count: int | None = None
-    effective_config = config
+    if config is None:
+        effective_config = EvaluationConfig.from_saved_and_overrides(None, config_overrides)
+    elif config_overrides is not None:
+        effective_config = replace(config, **dict(config_overrides))
+    else:
+        effective_config = config
     ds: CorrespondenceDataset | None = None
 
     if correspondences_path is not None:
         ds = load_correspondences(correspondences_path)
-        if config_overrides is not None:
+        if config is None:
             effective_config = EvaluationConfig.from_saved_and_overrides(
                 ds.evaluation_config,
                 overrides=config_overrides,
@@ -1783,7 +1815,7 @@ def doctor_sample(
                 saved_affine_unscorable_reason=vm.affine_unscorable_reason,
                 recompute_calibration_affine=effective_config.recompute_calibration_affine,
             )
-            if policy_lbl in ("explicit_saved", "saved_unscorable") and vm.resolved_resize_policy:
+            if policy_lbl in ("explicit_saved", "explicit_saved_unscorable") and vm.resolved_resize_policy:
                 policy_lbl = vm.resolved_resize_policy
             resolved_affines[cid] = (aff, aff_err, policy_lbl)
             view_checks[cid] = replace(
@@ -1944,7 +1976,7 @@ def evaluate_manifest(
     manifest_path: Path | str,
     *,
     default_rig: RigSpec | None,
-    config: EvaluationConfig,
+    config: EvaluationConfig | None = None,
     config_overrides: Mapping[str, Any] | None = None,
     override_saved_pairs: bool = False,
     explicit_pairs: Sequence[tuple[str, str]] | None = None,
@@ -1995,7 +2027,7 @@ def evaluate_manifest(
 
         report = evaluate_sample(
             rig=sample_rig,
-            config=None if corr_p is not None else config,
+            config=config,
             config_overrides=config_overrides,
             override_saved_pairs=override_saved_pairs,
             sample_id=sample_id,
@@ -2049,13 +2081,19 @@ def evaluate_manifest(
         else ("no_overlapping_pairs" if status_counts.get("unscorable", 0) == 0 else "unscorable")
     )
 
+    report_config = (
+        EvaluationConfig.from_saved_and_overrides(None, config_overrides)
+        if config is None
+        else (replace(config, **dict(config_overrides)) if config_overrides is not None else config)
+    )
+
     return {
         "schema_version": CORRESPONDENCE_SCHEMA_VERSION,
         "mode": "manifest",
         "manifest_path": str(m_path),
         "manifest_status": manifest_status,
-        "rectified_target": config.target_pinhole().to_dict(),
-        "evaluation_config": config.to_dict(),
+        "rectified_target": report_config.target_pinhole().to_dict(),
+        "evaluation_config": report_config.to_dict(),
         "total_samples": len(sample_reports),
         "sample_status_counts": status_counts,
         "unscorable_pair_reason_counts": reason_counts,
