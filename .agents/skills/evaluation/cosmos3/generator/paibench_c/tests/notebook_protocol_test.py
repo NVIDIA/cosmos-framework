@@ -1677,3 +1677,192 @@ sys.exit(0)
         assert Path(tc["cwd"]).resolve() == eval_root_dest.resolve()
         assert "--force_recompute_gt_seg" in tc["argv"]
         assert "--force_recompute_gt_depth" in tc["argv"]
+
+
+# ── 17. Relocated Cosmos Evaluation-Folder Layouts Without PAIBENCH_C_ROOT ───
+
+
+def _populate_relocated_paibench_c(recipe_dir: Path) -> Path:
+    (recipe_dir / "assets").mkdir(parents=True, exist_ok=True)
+    (recipe_dir / "specs").mkdir(parents=True, exist_ok=True)
+    (recipe_dir / "assets" / "tasks.json").symlink_to(TASKS_JSON_PATH)
+    for spec_f in SPECS_DIR_PATH.glob("*.json"):
+        (recipe_dir / "specs" / spec_f.name).symlink_to(spec_f)
+    return recipe_dir.resolve()
+
+
+@pytest.mark.parametrize(
+    "layout_name,rel_recipe,with_cookbook_md,add_nested_legacy_cookbooks,symlink_agents_to_skills",
+    [
+        ("top-level-eval-bare", Path("evaluation/cosmos3/generator/paibench_c"), False, False, False),
+        ("top-level-eval-cookbook", Path("evaluation/cosmos3/generator/paibench_c"), True, False, False),
+        ("skills-eval-bare", Path("skills/evaluation/cosmos3/generator/paibench_c"), False, False, False),
+        ("skills-eval-symlinked", Path("skills/evaluation/cosmos3/generator/paibench_c"), True, False, True),
+        ("agents-skills-eval", Path(".agents/skills/evaluation/cosmos3/generator/paibench_c"), False, True, False),
+        ("claude-skills-eval", Path(".claude/skills/evaluation/cosmos3/generator/paibench_c"), False, False, False),
+    ],
+)
+def test_relocated_cosmos_layouts_autodiscover_without_paibench_c_root(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    layout_name: str,
+    rel_recipe: Path,
+    with_cookbook_md: bool,
+    add_nested_legacy_cookbooks: bool,
+    symlink_agents_to_skills: bool,
+) -> None:
+    """Starting from a relocated Cosmos checkout root, subdir, or recipe dir discovers paibench_c without PAIBENCH_C_ROOT."""
+    external_fw = _make_fake_framework_checkout(tmp_path / f"fw-{layout_name}")
+    cosmos = tmp_path / f"cosmos-{layout_name}"
+    cosmos.mkdir(parents=True)
+    if with_cookbook_md:
+        (cosmos / "COOKBOOK.md").write_text("# Cookbook\n", encoding="utf-8")
+    recipe_dir = _populate_relocated_paibench_c(cosmos / rel_recipe)
+    if add_nested_legacy_cookbooks:
+        (cosmos / ".agents" / "skills" / "cookbooks" / "cosmos3").mkdir(parents=True, exist_ok=True)
+    if symlink_agents_to_skills:
+        (cosmos / ".agents" / "skills").mkdir(parents=True, exist_ok=True)
+        (cosmos / ".agents" / "skills" / "evaluation").symlink_to(Path("../../skills/evaluation"))
+    docs_subdir = cosmos / "docs"
+    docs_subdir.mkdir()
+
+    # 1. Starting from Cosmos checkout root, docs subdir, and recipe dir all work WITHOUT PAIBENCH_C_ROOT.
+    for start_dir in (cosmos, docs_subdir, recipe_dir):
+        ns = _load_tagged_namespace(
+            monkeypatch,
+            tmp_path / f"run-{layout_name}-{start_dir.name}",
+            {"COSMOS3_REPO": str(external_fw)},
+            cwd=start_dir,
+            tags=("paibench-c-config",),
+        )
+        assert ns["PAIBENCH_C_NOTEBOOK_ROOT"] == recipe_dir
+        assert ns["PAIBENCH_C_ROOT"] == recipe_dir
+        assert ns["COSMOS_ROOT"] == cosmos.resolve()
+        assert ns["COSMOS3_REPO"] == external_fw.resolve()
+
+    # 2. Without COSMOS3_REPO, default discovery anchors packages/cosmos-framework at <cosmos> (not skills/ or .agents/).
+    nested_fw = _make_fake_framework_checkout(cosmos / "packages" / "cosmos-framework")
+    ns_default = _load_tagged_namespace(
+        monkeypatch,
+        tmp_path / f"run-default-{layout_name}",
+        cwd=cosmos,
+        tags=("paibench-c-config",),
+    )
+    assert ns_default["PAIBENCH_C_NOTEBOOK_ROOT"] == recipe_dir
+    assert ns_default["COSMOS_ROOT"] == cosmos.resolve()
+    assert ns_default["COSMOS3_REPO"] == nested_fw.resolve()
+
+
+def test_nested_cosmos_and_framework_checkouts_anchor_owning_recipe_and_eloop_message(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Nested Cosmos/Framework checkouts pick the nearest owning recipe, anchor default COSMOS3_REPO, and classify ELOOP."""
+    # Case 1: Relocated Cosmos checkout nested inside an outer Framework checkout (with and without an outer recipe).
+    for with_outer_recipe in (False, True):
+        outer_fw = _make_fake_framework_checkout(tmp_path / f"outer-fw-{int(with_outer_recipe)}")
+        if with_outer_recipe:
+            _populate_relocated_paibench_c(
+                outer_fw / ".agents" / "skills" / "evaluation" / "cosmos3" / "generator" / "paibench_c"
+            )
+        nested_cosmos = outer_fw / "nested" / "cosmos"
+        inner_recipe = _populate_relocated_paibench_c(
+            nested_cosmos / "evaluation" / "cosmos3" / "generator" / "paibench_c"
+        )
+        inner_fw = _make_fake_framework_checkout(nested_cosmos / "packages" / "cosmos-framework")
+        docs_dir = nested_cosmos / "docs"
+        docs_dir.mkdir(parents=True)
+
+        for start_dir in (nested_cosmos, docs_dir, inner_recipe):
+            ns = _load_tagged_namespace(
+                monkeypatch,
+                tmp_path / f"nested-run-{int(with_outer_recipe)}-{start_dir.name}",
+                cwd=start_dir,
+                tags=("paibench-c-config",),
+            )
+            assert ns["PAIBENCH_C_NOTEBOOK_ROOT"] == inner_recipe
+            assert ns["COSMOS_ROOT"] == nested_cosmos.resolve()
+            assert ns["COSMOS3_REPO"] == inner_fw.resolve()
+
+    # Case 2: Launching from a nested Framework checkout without a recipe finds the enclosing Cosmos checkout's recipe.
+    enclosing_cosmos = tmp_path / "enclosing-cosmos"
+    enclosing_recipe = _populate_relocated_paibench_c(
+        enclosing_cosmos / "skills" / "evaluation" / "cosmos3" / "generator" / "paibench_c"
+    )
+    nested_fw_only = _make_fake_framework_checkout(enclosing_cosmos / "packages" / "cosmos-framework")
+    ns_reverse = _load_tagged_namespace(
+        monkeypatch,
+        tmp_path / "reverse-nested-run",
+        cwd=nested_fw_only,
+        tags=("paibench-c-config",),
+    )
+    assert ns_reverse["PAIBENCH_C_NOTEBOOK_ROOT"] == enclosing_recipe
+    assert ns_reverse["COSMOS_ROOT"] == enclosing_cosmos.resolve()
+    assert ns_reverse["COSMOS3_REPO"] == nested_fw_only.resolve()
+
+    # Case 3: Separate Cosmos checkout named `skills/` inside an outer Framework checkout respects its own checkout boundary.
+    outer_fw_skills = _make_fake_framework_checkout(tmp_path / "outer-fw-with-skills-repo")
+    skills_cosmos = outer_fw_skills / "skills"
+    skills_cosmos.mkdir()
+    (skills_cosmos / "COOKBOOK.md").write_text("# Cookbook\n", encoding="utf-8")
+    skills_recipe = _populate_relocated_paibench_c(
+        skills_cosmos / "evaluation" / "cosmos3" / "generator" / "paibench_c"
+    )
+    skills_pkg_fw = _make_fake_framework_checkout(skills_cosmos / "packages" / "cosmos-framework")
+    skills_docs = skills_cosmos / "docs"
+    skills_docs.mkdir()
+    for start_dir, extra in (
+        (skills_cosmos, None),
+        (skills_docs, None),
+        (skills_recipe, None),
+        (skills_docs, {"PAIBENCH_C_ROOT": str(skills_recipe)}),
+    ):
+        ns_skills = _load_tagged_namespace(
+            monkeypatch,
+            tmp_path / f"skills-boundary-{start_dir.name}-{bool(extra)}",
+            extra,
+            cwd=start_dir,
+            tags=("paibench-c-config",),
+        )
+        assert ns_skills["PAIBENCH_C_NOTEBOOK_ROOT"] == skills_recipe
+        assert ns_skills["COSMOS_ROOT"] == skills_cosmos.resolve()
+        assert ns_skills["COSMOS3_REPO"] == skills_pkg_fw.resolve()
+
+    # Case 4: Bare and nested relocated Cosmos callers + standalone external PAIBENCH_C_ROOT keep the closer Cosmos default.
+    standalone_recipe = _populate_relocated_paibench_c(tmp_path / "external-standalone-recipe")
+    for label, with_outer_fw, with_cookbook_md in (
+        ("bare-top", False, False),
+        ("nested-bare", True, False),
+        ("nested-cookbook", True, True),
+    ):
+        if with_outer_fw:
+            parent_fw = _make_fake_framework_checkout(tmp_path / f"outer-fw-{label}")
+            caller_cosmos = parent_fw / "vendor" / "cosmos"
+        else:
+            caller_cosmos = tmp_path / f"caller-cosmos-{label}"
+        caller_cosmos.mkdir(parents=True, exist_ok=True)
+        if with_cookbook_md:
+            (caller_cosmos / "COOKBOOK.md").write_text("# Cookbook\n", encoding="utf-8")
+        _populate_relocated_paibench_c(caller_cosmos / "evaluation" / "cosmos3" / "generator" / "paibench_c")
+        caller_fw = _make_fake_framework_checkout(caller_cosmos / "packages" / "cosmos-framework")
+        caller_docs = caller_cosmos / "docs"
+        caller_docs.mkdir()
+        for start_dir in (caller_cosmos, caller_docs):
+            ns_caller = _load_tagged_namespace(
+                monkeypatch,
+                tmp_path / f"caller-override-{label}-{start_dir.name}",
+                {"PAIBENCH_C_ROOT": str(standalone_recipe)},
+                cwd=start_dir,
+                tags=("paibench-c-config",),
+            )
+            assert ns_caller["PAIBENCH_C_NOTEBOOK_ROOT"] == standalone_recipe
+            assert ns_caller["COSMOS_ROOT"] == caller_cosmos.resolve()
+            assert ns_caller["COSMOS3_REPO"] == caller_fw.resolve()
+
+    # Case 5: Looping COSMOS3_REPO symlink leaf reports symlink loop rather than dangling symlink.
+    loop_a = tmp_path / "repo_loop_a"
+    loop_b = tmp_path / "repo_loop_b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+    with pytest.raises(RuntimeError, match="symlink loop"):
+        ns_reverse["ensure_framework_checkout"](loop_a, "https://invalid.example/repo.git")
