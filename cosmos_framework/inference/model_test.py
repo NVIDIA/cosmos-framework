@@ -397,3 +397,69 @@ def test_bundled_lidar_vae_is_resolved_before_model_construction(
         }
     else:
         assert captured["lidar_tokenizer"] == original
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    ("checkpoint_type", "diffusers_layout"),
+    [
+        (CheckpointType.DCP, False),
+        (CheckpointType.HF, False),
+        (CheckpointType.HF, True),
+    ],
+)
+def test_from_pretrained_dcp_applies_runtime_quantization(
+    tmp_path: Path, checkpoint_type: CheckpointType, diffusers_layout: bool
+) -> None:
+    quantization_config = QuantizationConfig(method="fp8")
+    with (
+        patch.object(CheckpointType, "from_path", return_value=checkpoint_type),
+        patch("cosmos_framework.inference.model._is_diffusers_checkpoint", return_value=diffusers_layout),
+        patch("cosmos_framework.inference.model._diffusers_weight_map", return_value={}),
+        patch("cosmos_framework.inference.model.get_model_state_dict", return_value={}),
+        patch("cosmos_framework.inference.model.dcp.load"),
+        patch("cosmos_framework.inference.model.apply_quantization_inplace", create=True) as apply_mock,
+    ):
+        model = LightweightDcpModel.from_pretrained_dcp(
+            checkpoint_path=tmp_path,
+            config=Cosmos3OmniConfig(),
+            quantization_config=quantization_config,
+        )
+
+    apply_mock.assert_called_once_with(model.model, quantization_config)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    ("checkpoint_type", "diffusers_layout"),
+    [
+        (CheckpointType.DCP, False),
+        (CheckpointType.HF, False),
+        (CheckpointType.HF, True),
+    ],
+)
+def test_from_pretrained_dcp_skips_runtime_quantization_without_method(
+    tmp_path: Path, checkpoint_type: CheckpointType, diffusers_layout: bool
+) -> None:
+    with (
+        patch.object(CheckpointType, "from_path", return_value=checkpoint_type),
+        patch("cosmos_framework.inference.model._is_diffusers_checkpoint", return_value=diffusers_layout),
+        patch("cosmos_framework.inference.model._diffusers_weight_map", return_value={}),
+        patch("cosmos_framework.inference.model.get_model_state_dict", return_value={}),
+        patch("cosmos_framework.inference.model.dcp.load"),
+        patch("cosmos_framework.inference.model.apply_quantization_inplace", create=True) as apply_mock,
+    ):
+        LightweightDcpModel.from_pretrained_dcp(checkpoint_path=tmp_path, config=Cosmos3OmniConfig())
+
+    apply_mock.assert_not_called()
+
+
+@pytest.mark.L0
+def test_from_pretrained_dcp_rejects_runtime_quantization_on_dp_shard(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="not supported for DP sharded models"):
+        LightweightDcpModel.from_pretrained_dcp(
+            checkpoint_path=tmp_path,
+            config=Cosmos3OmniConfig(),
+            parallelism_config=ParallelismConfig(data_parallel_shard_degree=2),
+            quantization_config=QuantizationConfig(method="fp8"),
+        )

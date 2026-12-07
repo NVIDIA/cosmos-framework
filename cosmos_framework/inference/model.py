@@ -47,6 +47,7 @@ from cosmos_framework.utils import misc
 from cosmos_framework.utils.flags import SMOKE
 from cosmos_framework.utils.generator.quantization import (
     apply_modelopt_fp8_checkpoint_inplace,
+    apply_quantization_inplace,
     is_modelopt_fp8_checkpoint,
     plan_modelopt_fp8_targets,
 )
@@ -713,6 +714,8 @@ class Cosmos3OmniModel(transformers.PreTrainedModel):
             raise ValueError(
                 "A ModelOpt FP8 checkpoint is already quantized; do not also request runtime quantization."
             )
+        if quantization_config.method is not None and parallelism_config.data_parallel_shard_degree > 1:
+            raise ValueError("Quantization is not supported for DP sharded models.")
         if modelopt_checkpoint and not _is_diffusers_checkpoint(checkpoint_path):
             raise ValueError(f"ModelOpt FP8 loading requires a diffusers-format checkpoint layout: {checkpoint_path}")
         _validate_mixed_precision_load(
@@ -796,13 +799,19 @@ class Cosmos3OmniModel(transformers.PreTrainedModel):
                         )
 
                         install_mixed_precision_runtime(model.model.net, quantization_config)
-                    return model
-                state_dict = get_model_state_dict(model)
-                _raise_on_missing_vision_keys(checkpoint_path, state_dict)
-                storage_reader = _MmapSafeHuggingFaceStorageReader(str(checkpoint_path))
+                    state_dict = None
+                else:
+                    state_dict = get_model_state_dict(model)
+                    _raise_on_missing_vision_keys(checkpoint_path, state_dict)
+                    storage_reader = _MmapSafeHuggingFaceStorageReader(str(checkpoint_path))
             case _:
                 assert_never(checkpoint_type)
-        dcp.load(state_dict=state_dict, storage_reader=storage_reader)
+        if state_dict is not None:
+            dcp.load(state_dict=state_dict, storage_reader=storage_reader)
+        if quantization_config.method is not None:
+            # Runtime quantization rewrites the plain-tensor weights in place,
+            # so it must run after every checkpoint-load path has finished.
+            apply_quantization_inplace(model.model, quantization_config)
         return model
 
     @classmethod
