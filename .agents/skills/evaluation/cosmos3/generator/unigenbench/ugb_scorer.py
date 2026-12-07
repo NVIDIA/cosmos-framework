@@ -4,9 +4,13 @@
 import argparse
 import ast
 import difflib
+import hashlib
 import json
+import math
+import os
 import os.path as osp
 import re
+import sys
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Optional
@@ -14,10 +18,11 @@ from typing import Any, Optional
 import yaml
 from tabulate import tabulate
 
-import sys
-import os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from utils import GatewayVLM
+from utils import GatewayVLM, split_gateway_url
+
+MANIFEST_VERSION = 1
+_HASH_CHUNK_BYTES = 1024 * 1024
 
 EXPLANATION_DICT = {
     "Relationship - Comparison": "Comparison of attributes between two entities",
@@ -72,6 +77,592 @@ Produce the YAML output list using these exact testpoint identifiers, in this ex
 NED_MATCH_THRESHOLD = 0.1
 
 
+def sha256_bytes(payload: bytes) -> str:
+    return hashlib.sha256(payload).hexdigest()
+
+
+def sha256_file(path: Path, chunk_size: int = _HASH_CHUNK_BYTES) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def canonical_json_sha256(value: object) -> str:
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return sha256_bytes(encoded)
+
+
+def _reject_nonfinite_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON token {token!r} is not allowed")
+
+
+def strict_json_loads(text: str, *, source: Path | str) -> Any:
+    try:
+        return json.loads(text, parse_constant=_reject_nonfinite_json_constant)
+    except ValueError as exc:
+        raise ValueError(f"invalid or non-strict JSON in {source}: {exc}") from exc
+
+
+def write_json_atomic(path: Path, value: object, *, indent: int = 4) -> None:
+    payload = json.dumps(value, indent=indent, allow_nan=False) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        temporary.write_text(payload, encoding="utf-8")
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _is_relative_to(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _overlaps_tree(path_a: Path, path_b: Path) -> bool:
+    return path_a == path_b or _is_relative_to(path_a, path_b) or _is_relative_to(path_b, path_a)
+
+
+def _resolve_checked_path(raw_path: Path, label: str) -> Path:
+    expanded = raw_path.expanduser()
+    for candidate in (expanded, *expanded.parents):
+        if candidate.is_symlink() and not candidate.exists():
+            raise ValueError(f"{label} contains a broken symlink: {candidate}")
+    return expanded.resolve()
+
+
+def _collect_protected_scorer_targets(scorer_dir: Path) -> tuple[list[Path], list[Path]]:
+    """Collect lexical and symlink-resolved protected scorer subdirectories and files."""
+    subtrees: list[Path] = []
+    files: list[Path] = []
+    pending_roots: list[tuple[Path, bool]] = [(scorer_dir, True)]
+    visited_dirs: set[Path] = set()
+    while pending_roots:
+        walk_root, is_primary = pending_roots.pop()
+        real_walk_root = walk_root.resolve()
+        if real_walk_root in visited_dirs:
+            continue
+        visited_dirs.add(real_walk_root)
+
+        for current_root, dirnames, filenames in os.walk(walk_root, topdown=True, followlinks=False):
+            current_path = Path(current_root)
+            kept_dirs: list[str] = []
+            for dname in dirnames:
+                if is_primary and current_path == scorer_dir and dname == "outputs":
+                    # Keep the outputs slot lexical; never treat outputs itself as a source subtree.
+                    continue
+                if dname.startswith(".") or dname == "__pycache__":
+                    continue
+                dpath = current_path / dname
+                subtrees.append(dpath)
+                if dpath.is_symlink():
+                    resolved_target = _resolve_checked_path(dpath, f"protected scorer symlink {dpath}")
+                    if resolved_target.is_dir():
+                        subtrees.append(resolved_target)
+                        pending_roots.append((resolved_target, False))
+                    else:
+                        files.append(resolved_target)
+                    continue
+                kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+
+            for fname in filenames:
+                if is_primary and current_path == scorer_dir and fname == "outputs":
+                    continue
+                fpath = current_path / fname
+                files.append(fpath)
+                if fpath.is_symlink():
+                    resolved_target = _resolve_checked_path(fpath, f"protected scorer symlink {fpath}")
+                    if resolved_target.is_dir():
+                        subtrees.append(resolved_target)
+                        pending_roots.append((resolved_target, False))
+                    else:
+                        files.append(resolved_target)
+    return subtrees, files
+
+
+def validate_output_score_path(
+    raw_output_path: Path,
+    *,
+    prompt_file: Path,
+    image_folder: Path,
+    samples_todo: list[dict[str, Any]],
+) -> Path:
+    result_path = _resolve_checked_path(raw_output_path, "--output_score_json")
+    if result_path.exists() and result_path.is_dir():
+        raise ValueError(f"--output_score_json points to an existing directory: {result_path}")
+
+    scorer_dir = Path(__file__).resolve().parent
+    scorer_outputs_dir = scorer_dir / "outputs"
+    outputs_dir_usable = not scorer_outputs_dir.is_symlink()
+    protected_subtrees, protected_files = _collect_protected_scorer_targets(scorer_dir)
+
+    if (
+        result_path == prompt_file
+        or _is_relative_to(prompt_file, result_path)
+        or (result_path.exists() and os.path.samefile(result_path, prompt_file))
+    ):
+        raise ValueError(f"--output_score_json ({result_path}) must not alias --benchmark_prompt_json ({prompt_file})")
+    if _overlaps_tree(result_path, image_folder):
+        raise ValueError(
+            f"--output_score_json ({result_path}) must not equal or overlap --image_folder ({image_folder})"
+        )
+    if result_path == scorer_dir or _is_relative_to(scorer_dir, result_path):
+        raise ValueError(
+            f"--output_score_json ({result_path}) must not equal or contain UniGenBench scorer directory ({scorer_dir})"
+        )
+    for subtree in protected_subtrees:
+        if _overlaps_tree(result_path, subtree):
+            raise ValueError(
+                f"--output_score_json ({result_path}) must not overlap protected UniGenBench subtree ({subtree})"
+            )
+    for protected_file in protected_files:
+        if result_path == protected_file or _is_relative_to(protected_file, result_path):
+            raise ValueError(
+                f"--output_score_json ({result_path}) must not overwrite UniGenBench scorer file ({protected_file})"
+            )
+        if result_path.exists() and protected_file.exists() and os.path.samefile(result_path, protected_file):
+            raise ValueError(f"--output_score_json ({result_path}) aliases UniGenBench scorer file {protected_file}")
+
+    if _is_relative_to(result_path, scorer_dir) and not (
+        outputs_dir_usable and result_path != scorer_outputs_dir and _is_relative_to(result_path, scorer_outputs_dir)
+    ):
+        raise ValueError(
+            f"--output_score_json ({result_path}) inside {scorer_dir} must be placed under a real "
+            f"{scorer_outputs_dir} directory so UniGenBench scorer files and assets are not overwritten"
+        )
+    if result_path.exists():
+        for sample in samples_todo:
+            img_path = Path(sample["image_path"])
+            if img_path.exists() and os.path.samefile(result_path, img_path):
+                raise ValueError(f"--output_score_json ({result_path}) aliases input image {img_path}")
+    return result_path
+
+
+def build_judge_identity(
+    *,
+    modelstr: str,
+    gateway_url: str,
+    judge_deployment: Optional[str] = None,
+) -> dict[str, Any]:
+    if not isinstance(modelstr, str) or not modelstr.strip():
+        raise ValueError("--modelstr must be a non-empty string")
+    _, canonical_endpoint, query_map = split_gateway_url(gateway_url)
+
+    deployment: Optional[str] = None
+    if judge_deployment is not None:
+        if not isinstance(judge_deployment, str) or not judge_deployment.strip():
+            raise ValueError("--judge_deployment must not be empty or whitespace")
+        deployment = judge_deployment.strip()
+
+    if query_map is not None and deployment is None:
+        raise ValueError(
+            "--gateway_url contains query parameters, which cannot be persisted safely in run_manifest "
+            "and may select distinct backend routes; use a path-based endpoint URL or pass an explicit "
+            "non-secret --judge_deployment identifier"
+        )
+
+    return {
+        "model": modelstr,
+        "endpoint": canonical_endpoint,
+        "deployment": deployment,
+    }
+
+
+def build_scorer_identity(*, max_retry: int) -> dict[str, Any]:
+    script_path = Path(__file__).resolve()
+    utils_path = (script_path.parent / "utils.py").resolve()
+    if not utils_path.is_file():
+        raise FileNotFoundError(f"UniGenBench helper module is missing: {utils_path}")
+    rubric_sha256 = canonical_json_sha256(
+        {
+            "system_prompt": SYSTEM_PROMPT,
+            "user_prompt": USER_PROMPT,
+            "explanation_dict": EXPLANATION_DICT,
+            "ned_match_threshold": NED_MATCH_THRESHOLD,
+        }
+    )
+    return {
+        "script_sha256": sha256_file(script_path),
+        "utils_sha256": sha256_file(utils_path),
+        "rubric_sha256": rubric_sha256,
+        "max_retry": int(max_retry),
+    }
+
+
+def load_benchmark_rows(prompt_file: Path) -> tuple[str, str, list[dict[str, Any]]]:
+    if not prompt_file.is_file():
+        raise FileNotFoundError(f"benchmark prompt JSON does not exist: {prompt_file}")
+    prompt_bytes = prompt_file.read_bytes()
+    prompt_sha256 = sha256_bytes(prompt_bytes)
+    benchmark_data = strict_json_loads(prompt_bytes.decode("utf-8"), source=prompt_file)
+    if isinstance(benchmark_data, dict) and "benchmark" in benchmark_data:
+        schema_kind = "benchmark_dict"
+        benchmark_rows = benchmark_data["benchmark"]
+    elif isinstance(benchmark_data, list):
+        schema_kind = "list"
+        benchmark_rows = benchmark_data
+    else:
+        raise ValueError(f"expected a JSON list or {{'benchmark': [...]}} object in {prompt_file}")
+    if not isinstance(benchmark_rows, list) or not benchmark_rows:
+        raise ValueError(f"benchmark prompt list in {prompt_file} must be non-empty")
+    for idx, row in enumerate(benchmark_rows):
+        if not isinstance(row, dict):
+            raise ValueError(f"benchmark row {idx} in {prompt_file} must be a JSON object")
+    return prompt_sha256, schema_kind, benchmark_rows
+
+
+def resolve_benchmark_inputs(
+    benchmark_rows: list[dict[str, Any]],
+    *,
+    image_folder: Path,
+    extension: str,
+) -> tuple[list[dict[str, Any]], int, str]:
+    if not image_folder.is_dir():
+        raise FileNotFoundError(f"image folder does not exist: {image_folder}")
+    if not isinstance(extension, str) or not extension.strip() or "/" in extension or "\\" in extension:
+        raise ValueError(f"invalid --extension: {extension!r}")
+
+    samples_todo: list[dict[str, Any]] = []
+    missing_images = 0
+    image_records: list[tuple[int, str, str, Optional[str]]] = []
+    seen_output_keys: dict[str, int] = {}
+
+    for row_idx, row in enumerate(benchmark_rows):
+        index = row.get("index") or row.get("id")
+        if index is None or str(index).strip() == "":
+            raise ValueError(f"benchmark row {row_idx} is missing 'index' or 'id'")
+        prompt = row.get("prompt_en") or row.get("prompt")
+        if not isinstance(prompt, str) or not prompt:
+            raise ValueError(f"benchmark row {row_idx} ({index}) is missing 'prompt_en' or 'prompt'")
+        sub_dims = row.get("sub_dims_en") or row.get("sub_dims")
+        metadata = ast.literal_eval(sub_dims) if isinstance(sub_dims, str) else sub_dims
+        if not isinstance(metadata, dict):
+            raise ValueError(f"benchmark row {row_idx} ({index}) has invalid sub_dims metadata")
+        testpoints = metadata.get("Testpoints")
+        test_descs = metadata.get("Testpoint Description")
+        if (
+            not isinstance(testpoints, list)
+            or not isinstance(test_descs, list)
+            or not testpoints
+            or len(testpoints) != len(test_descs)
+            or any(not isinstance(tp, str) or not tp.strip() for tp in testpoints)
+        ):
+            raise ValueError(
+                f"benchmark row {row_idx} ({index}) must provide non-empty matching 'Testpoints' and 'Testpoint Description' lists"
+            )
+
+        image_path = image_folder / f"{index}_0.{extension}"
+        if image_path.name in seen_output_keys:
+            first_row = seen_output_keys[image_path.name]
+            raise ValueError(
+                f"duplicate sample output key {image_path.name!r} at benchmark rows {first_row} and {row_idx}"
+            )
+        seen_output_keys[image_path.name] = row_idx
+        if image_path.is_symlink() and not image_path.exists():
+            raise FileNotFoundError(f"broken image symlink: {image_path}")
+        if not image_path.exists():
+            missing_images += 1
+            image_records.append((row_idx, str(index), image_path.name, None))
+            continue
+        if not image_path.is_file():
+            raise ValueError(f"expected regular image file, found non-file path: {image_path}")
+
+        img_sha256 = sha256_file(image_path)
+        image_records.append((row_idx, str(index), image_path.name, img_sha256))
+        samples_todo.append(
+            {
+                "image_path": image_path,
+                "prompt": prompt,
+                "metadata": metadata,
+                "extension": extension,
+                "try_num": 0,
+                "expected_sha256": img_sha256,
+            }
+        )
+
+    return samples_todo, missing_images, canonical_json_sha256(image_records)
+
+
+def build_run_manifest(
+    *,
+    prompt_file: Path,
+    prompt_sha256: str,
+    prompt_schema: str,
+    row_count: int,
+    image_folder: Path,
+    extension: str,
+    present_count: int,
+    missing_count: int,
+    images_sha256: str,
+    judge_identity: dict[str, Any],
+    scorer_identity: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "manifest_version": MANIFEST_VERSION,
+        "prompt": {
+            "path": str(prompt_file),
+            "sha256": prompt_sha256,
+            "schema": prompt_schema,
+            "row_count": row_count,
+        },
+        "images": {
+            "folder": str(image_folder),
+            "extension": extension,
+            "present_count": present_count,
+            "missing_count": missing_count,
+            "sha256": images_sha256,
+        },
+        "judge": judge_identity,
+        "scorer": scorer_identity,
+    }
+
+
+def _validate_nonbool_int(value: object, *, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"invalid {label} in cached score payload: {value!r}")
+    return value
+
+
+def _validate_unit_accuracy(value: object, *, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"invalid {label} in cached score payload: {value!r}")
+    acc = float(value)
+    if not math.isfinite(acc) or acc < 0.0 or acc > 1.0:
+        raise ValueError(f"out-of-range {label} in cached score payload: {value!r}")
+    return acc
+
+
+def _parse_breakdown_str_list(raw: object, *, label: str) -> list[str]:
+    if not isinstance(raw, str):
+        raise ValueError(f"invalid {label} in cached breakdown: expected string representation of list")
+    try:
+        parsed = ast.literal_eval(raw)
+    except (SyntaxError, ValueError, TypeError) as exc:
+        raise ValueError(f"malformed {label} in cached breakdown: {exc}") from exc
+    if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
+        raise ValueError(f"invalid {label} in cached breakdown: expected list of strings")
+    return parsed
+
+
+def _parse_breakdown_bool_list(raw: object, *, label: str) -> list[bool]:
+    if not isinstance(raw, str):
+        raise ValueError(f"invalid {label} in cached breakdown: expected string representation of bool list")
+    try:
+        parsed = ast.literal_eval(raw)
+    except (SyntaxError, ValueError, TypeError) as exc:
+        raise ValueError(f"malformed {label} in cached breakdown: {exc}") from exc
+    if not isinstance(parsed, list) or not all(type(item) is bool for item in parsed):
+        raise ValueError(f"invalid {label} in cached breakdown: expected list of booleans")
+    return parsed
+
+
+def _validate_breakdown_entries(
+    breakdown: object,
+    *,
+    source: Path | str,
+    expected_samples: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    if not isinstance(breakdown, dict):
+        raise ValueError(f"score payload in {source} is missing 'breakdown' object")
+
+    expected_by_name: Optional[dict[str, list[str]]] = None
+    if expected_samples is not None:
+        expected_by_name = {
+            osp.basename(sample["image_path"]): list(sample["metadata"]["Testpoints"]) for sample in expected_samples
+        }
+
+    for name, entry in breakdown.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"invalid sample key {name!r} in cached breakdown of {source}")
+        if expected_by_name is not None and name not in expected_by_name:
+            raise ValueError(f"unexpected sample key {name!r} in cached breakdown of {source}")
+        if not isinstance(entry, dict):
+            raise ValueError(f"cached breakdown entry for {name!r} in {source} must be a JSON object")
+        testpoints = _parse_breakdown_str_list(entry.get("testpoints"), label=f"breakdown[{name!r}].testpoints")
+        if not testpoints or any(not tp.strip() for tp in testpoints):
+            raise ValueError(f"cached breakdown[{name!r}].testpoints in {source} must be non-empty strings")
+        if expected_by_name is not None and testpoints != expected_by_name[name]:
+            raise ValueError(
+                f"cached breakdown[{name!r}].testpoints in {source} disagree with benchmark prompt testpoints"
+            )
+        verdicts = _parse_breakdown_bool_list(entry.get("verdicts"), label=f"breakdown[{name!r}].verdicts")
+        if len(verdicts) != len(testpoints):
+            raise ValueError(
+                f"cached breakdown[{name!r}] has {len(verdicts)} verdict(s) for {len(testpoints)} testpoint(s) in {source}"
+            )
+        analyses = _parse_breakdown_str_list(entry.get("analyses"), label=f"breakdown[{name!r}].analyses")
+        if len(analyses) != len(testpoints):
+            raise ValueError(
+                f"cached breakdown[{name!r}] has {len(analyses)} analysis entry(ies) for {len(testpoints)} testpoint(s) in {source}"
+            )
+        if not isinstance(entry.get("raw_output"), str):
+            raise ValueError(f"cached breakdown[{name!r}].raw_output in {source} must be a string")
+
+    return breakdown
+
+
+def validate_score_payload(
+    payload: object,
+    *,
+    source: Path | str,
+    expected_manifest: Optional[dict[str, Any]] = None,
+    expected_samples: Optional[list[dict[str, Any]]] = None,
+) -> None:
+    if not isinstance(payload, dict):
+        raise ValueError(f"score payload in {source} must be a JSON object")
+    if not isinstance(payload.get("judge_model"), str) or not payload["judge_model"].strip():
+        raise ValueError(f"score payload in {source} is missing 'judge_model'")
+
+    success_count = payload.get("success_count")
+    if not isinstance(success_count, str) or not success_count.strip():
+        raise ValueError(f"score payload in {source} is missing 'success_count'")
+    match = re.fullmatch(r"(\d+)/(\d+)", success_count.strip())
+    if match is None:
+        raise ValueError(f"invalid success_count {success_count!r} in {source}; expected '<scored>/<total>'")
+    reported_scored, reported_total = int(match.group(1)), int(match.group(2))
+
+    breakdown = _validate_breakdown_entries(
+        payload.get("breakdown"),
+        source=source,
+        expected_samples=expected_samples,
+    )
+    if reported_scored != len(breakdown):
+        raise ValueError(
+            f"cached success_count {success_count!r} disagrees with breakdown size {len(breakdown)} in {source}"
+        )
+    if reported_scored > reported_total:
+        raise ValueError(f"cached success_count {success_count!r} has scored > total in {source}")
+    if expected_manifest is not None:
+        expected_present = expected_manifest["images"]["present_count"]
+        if reported_total != expected_present:
+            raise ValueError(
+                f"cached success_count total {reported_total} disagrees with expected present_count {expected_present} in {source}"
+            )
+
+    orig_breakdown, phi_breakdown = split_score_breakdown_by_prefix(breakdown)
+    recomputed_stats = {
+        "orig": compute_final_metrics(orig_breakdown, verbose=False),
+        "phi": compute_final_metrics(phi_breakdown, verbose=False),
+        "all": compute_final_metrics(breakdown, verbose=False),
+    }
+
+    stats = payload.get("stats")
+    if not isinstance(stats, dict):
+        raise ValueError(f"score payload in {source} is missing 'stats' object")
+    for split in ("orig", "phi", "all"):
+        split_stats = stats.get(split)
+        if not isinstance(split_stats, dict):
+            raise ValueError(f"score payload in {source} is missing stats[{split!r}]")
+        expected_split = recomputed_stats[split]
+        overall_acc = _validate_unit_accuracy(
+            split_stats.get("overall_accuracy"),
+            label=f"stats.{split}.overall_accuracy",
+        )
+        correct = _validate_nonbool_int(split_stats.get("total_correct"), label=f"stats.{split}.total_correct")
+        total = _validate_nonbool_int(split_stats.get("total_count"), label=f"stats.{split}.total_count")
+        if correct > total:
+            raise ValueError(f"stats.{split}.total_correct ({correct}) > total_count ({total}) in {source}")
+        if correct != expected_split["total_correct"] or total != expected_split["total_count"]:
+            raise ValueError(
+                f"stats.{split} totals ({correct}/{total}) disagree with breakdown "
+                f"({expected_split['total_correct']}/{expected_split['total_count']}) in {source}"
+            )
+        if not math.isclose(overall_acc, expected_split["overall_accuracy"], rel_tol=0.0, abs_tol=1e-12):
+            raise ValueError(
+                f"stats.{split}.overall_accuracy ({overall_acc}) disagrees with breakdown "
+                f"({expected_split['overall_accuracy']}) in {source}"
+            )
+        for dim_group in ("big_class_stats", "small_class_stats"):
+            group_map = split_stats.get(dim_group)
+            if not isinstance(group_map, dict):
+                raise ValueError(f"score payload in {source} is missing stats.{split}.{dim_group}")
+            expected_group = expected_split[dim_group]
+            if set(group_map.keys()) != set(expected_group.keys()):
+                raise ValueError(
+                    f"stats.{split}.{dim_group} keys disagree with breakdown in {source}"
+                )
+            for dim_name, dim_stat in group_map.items():
+                if not isinstance(dim_stat, dict):
+                    raise ValueError(f"invalid entry stats.{split}.{dim_group}[{dim_name!r}] in {source}")
+                dim_correct = _validate_nonbool_int(
+                    dim_stat.get("correct"),
+                    label=f"stats.{split}.{dim_group}[{dim_name!r}].correct",
+                )
+                dim_total = _validate_nonbool_int(
+                    dim_stat.get("total"),
+                    label=f"stats.{split}.{dim_group}[{dim_name!r}].total",
+                )
+                if dim_correct > dim_total:
+                    raise ValueError(
+                        f"stats.{split}.{dim_group}[{dim_name!r}] has correct ({dim_correct}) > total ({dim_total})"
+                    )
+                dim_acc = _validate_unit_accuracy(
+                    dim_stat.get("accuracy"),
+                    label=f"stats.{split}.{dim_group}[{dim_name!r}].accuracy",
+                )
+                exp_dim = expected_group[dim_name]
+                if dim_correct != exp_dim["correct"] or dim_total != exp_dim["total"]:
+                    raise ValueError(
+                        f"stats.{split}.{dim_group}[{dim_name!r}] counts ({dim_correct}/{dim_total}) "
+                        f"disagree with breakdown ({exp_dim['correct']}/{exp_dim['total']}) in {source}"
+                    )
+                if not math.isclose(dim_acc, exp_dim["accuracy"], rel_tol=0.0, abs_tol=1e-12):
+                    raise ValueError(
+                        f"stats.{split}.{dim_group}[{dim_name!r}].accuracy ({dim_acc}) "
+                        f"disagrees with breakdown ({exp_dim['accuracy']}) in {source}"
+                    )
+
+
+def validate_cached_result(
+    existing: object,
+    expected_manifest: dict[str, Any],
+    *,
+    result_path: Path,
+    expected_samples: Optional[list[dict[str, Any]]] = None,
+) -> None:
+    if not isinstance(existing, dict):
+        raise ValueError(
+            f"existing result at {result_path} is not a JSON object; "
+            "pass --overwrite or choose a new --output_score_json"
+        )
+    saved_manifest = existing.get("run_manifest")
+    if not isinstance(saved_manifest, dict):
+        raise ValueError(
+            f"existing result at {result_path} is missing 'run_manifest'; refusing to reuse unverified scores "
+            "(pass --overwrite, delete the legacy file, or choose a new --output_score_json)"
+        )
+    mismatches: list[str] = []
+    if saved_manifest.get("manifest_version") != expected_manifest["manifest_version"]:
+        mismatches.append("manifest_version")
+    for section in ("prompt", "images", "judge", "scorer"):
+        if saved_manifest.get(section) != expected_manifest[section]:
+            mismatches.append(section)
+    if existing.get("judge_model") != expected_manifest["judge"]["model"] and "judge" not in mismatches:
+        mismatches.append("judge")
+    if mismatches:
+        raise ValueError(
+            f"existing result at {result_path} does not match requested run "
+            f"(mismatched: {', '.join(mismatches)}); "
+            "choose a new --output_score_json or pass --overwrite to recompute"
+        )
+    validate_score_payload(
+        existing,
+        source=result_path,
+        expected_manifest=expected_manifest,
+        expected_samples=expected_samples,
+    )
+
+
 def compute_ned(a: str, b: str) -> float:
     return 1.0 - difflib.SequenceMatcher(None, a.lower().strip(), b.lower().strip()).ratio()
 
@@ -94,7 +685,7 @@ def strip_yaml_fence(raw: str) -> str:
         return max((content for _, content in matches), key=len).strip()
     list_start = re.search(r"(?m)^\s*- ", s)
     if list_start:
-        return s[list_start.start():].strip()
+        return s[list_start.start() :].strip()
     return s
 
 
@@ -264,16 +855,22 @@ def format_statistics(label: str, stats: dict) -> str:
     ]
 
     big_data = [
-        [k, v["correct"], v["total"], f"{v['accuracy']:.2%}"]
-        for k, v in sorted(stats["big_class_stats"].items())
+        [k, v["correct"], v["total"], f"{v['accuracy']:.2%}"] for k, v in sorted(stats["big_class_stats"].items())
     ]
-    lines += ["Primary Dimensions:", tabulate(big_data, headers=["Primary Dimension", "Correct", "Total", "Accuracy"], tablefmt="github"), ""]
+    lines += [
+        "Primary Dimensions:",
+        tabulate(big_data, headers=["Primary Dimension", "Correct", "Total", "Accuracy"], tablefmt="github"),
+        "",
+    ]
 
     small_data = [
-        [k, v["correct"], v["total"], f"{v['accuracy']:.2%}"]
-        for k, v in sorted(stats["small_class_stats"].items())
+        [k, v["correct"], v["total"], f"{v['accuracy']:.2%}"] for k, v in sorted(stats["small_class_stats"].items())
     ]
-    lines += ["Sub-Dimensions:", tabulate(small_data, headers=["Sub-Dimension", "Correct", "Total", "Accuracy"], tablefmt="github"), ""]
+    lines += [
+        "Sub-Dimensions:",
+        tabulate(small_data, headers=["Sub-Dimension", "Correct", "Total", "Accuracy"], tablefmt="github"),
+        "",
+    ]
 
     return "\n".join(lines)
 
@@ -319,123 +916,157 @@ def print_stats_from_json(score_final: dict, input_folder: str, result_path: str
     print(f"\n{score_text}")
 
 
+def _read_verified_image_bytes(sample: dict[str, Any]) -> bytes:
+    image_path = Path(sample["image_path"])
+    try:
+        image_bytes = image_path.read_bytes()
+    except OSError as exc:
+        raise RuntimeError(f"failed to read input image during scoring: {image_path}: {exc}") from exc
+    actual_sha256 = sha256_bytes(image_bytes)
+    if actual_sha256 != sample["expected_sha256"]:
+        raise RuntimeError(
+            f"input image changed during scoring: {image_path} "
+            f"(expected sha256={sample['expected_sha256']}, got {actual_sha256})"
+        )
+    return image_bytes
+
+
 def main() -> None:
     args = parse_arguments()
 
-    image_folder = Path(args.image_folder).expanduser().resolve()
-    prompt_file = Path(args.benchmark_prompt_json).expanduser().resolve()
-    result_path = Path(args.output_score_json).expanduser().resolve()
-    result_path.parent.mkdir(parents=True, exist_ok=True)
+    if args.max_retry < 1:
+        raise ValueError("--max_retry must be at least 1")
+    if args.batch_size < 1:
+        raise ValueError("--batch_size must be at least 1")
+    if args.num_concurrency < 1:
+        raise ValueError("--num_concurrency must be at least 1")
 
-    params_disp = tabulate(
-        [
-            ("IMAGE_FOLDER", image_folder),
-            ("BENCHMARK_PROMPT_JSON", prompt_file),
-            ("MODELSTR", args.modelstr),
-            ("OUTPUT_SCORE_JSON", result_path),
-        ],
-        tablefmt="simple",
+    image_folder = _resolve_checked_path(Path(args.image_folder), "--image_folder")
+    prompt_file = _resolve_checked_path(Path(args.benchmark_prompt_json), "--benchmark_prompt_json")
+
+    judge_identity = build_judge_identity(
+        modelstr=args.modelstr,
+        gateway_url=args.gateway_url,
+        judge_deployment=args.judge_deployment,
     )
+    scorer_identity = build_scorer_identity(max_retry=args.max_retry)
+    prompt_sha256, prompt_schema, benchmark_rows = load_benchmark_rows(prompt_file)
+    samples_todo, missing_images, images_sha256 = resolve_benchmark_inputs(
+        benchmark_rows,
+        image_folder=image_folder,
+        extension=args.extension,
+    )
+    result_path = validate_output_score_path(
+        Path(args.output_score_json),
+        prompt_file=prompt_file,
+        image_folder=image_folder,
+        samples_todo=samples_todo,
+    )
+    samples_total = len(samples_todo)
+
+    expected_manifest = build_run_manifest(
+        prompt_file=prompt_file,
+        prompt_sha256=prompt_sha256,
+        prompt_schema=prompt_schema,
+        row_count=len(benchmark_rows),
+        image_folder=image_folder,
+        extension=args.extension,
+        present_count=samples_total,
+        missing_count=missing_images,
+        images_sha256=images_sha256,
+        judge_identity=judge_identity,
+        scorer_identity=scorer_identity,
+    )
+
+    params_rows = [
+        ("IMAGE_FOLDER", image_folder),
+        ("BENCHMARK_PROMPT_JSON", prompt_file),
+        ("MODELSTR", args.modelstr),
+        ("GATEWAY_ENDPOINT", judge_identity["endpoint"]),
+    ]
+    if judge_identity["deployment"] is not None:
+        params_rows.append(("JUDGE_DEPLOYMENT", judge_identity["deployment"]))
+    params_rows.append(("OUTPUT_SCORE_JSON", result_path))
+    params_disp = tabulate(params_rows, tablefmt="simple")
     print(f"\nParams:\n{params_disp}")
 
-    if result_path.exists():
-        print(f"Found existing results at {result_path}, skipping scoring")
-        score_final = json.loads(result_path.read_text())
-        print_stats_from_json(score_final, str(image_folder), str(result_path))
+    if result_path.exists() and not args.overwrite:
+        existing = strict_json_loads(result_path.read_text(encoding="utf-8"), source=result_path)
+        validate_cached_result(
+            existing,
+            expected_manifest,
+            result_path=result_path,
+            expected_samples=samples_todo,
+        )
+        print(f"Found matching existing results at {result_path}, skipping scoring")
+        print_stats_from_json(existing, str(image_folder), str(result_path))
         return
 
-    benchmark_data = json.loads(prompt_file.read_text())
-    if isinstance(benchmark_data, dict) and "benchmark" in benchmark_data:
-        benchmark_rows = benchmark_data["benchmark"]
-    else:
-        benchmark_rows = benchmark_data
-
-    samples_todo = []
-    missing_images = 0
-    for row in benchmark_rows:
-        index = row.get("index") or row.get("id")
-        prompt = row.get("prompt_en") or row.get("prompt")
-        sub_dims = row.get("sub_dims_en") or row.get("sub_dims")
-        metadata = ast.literal_eval(sub_dims) if isinstance(sub_dims, str) else sub_dims
-        image_path = image_folder / f"{index}_0.{args.extension}"
-        if not image_path.exists():
-            missing_images += 1
-            continue
-        samples_todo.append(
-            {
-                "image_path": image_path,
-                "prompt": prompt,
-                "metadata": metadata,
-                "extension": args.extension,
-                "try_num": 0,
-            }
-        )
-
-    samples_total = len(samples_todo)
     if missing_images:
         print(f"Missing {missing_images} expected image(s) under {image_folder}")
     print(f"Total samples: {samples_total}")
 
-    vlm = GatewayVLM(
-        gateway_url=args.gateway_url,
-        gateway_api=args.gateway_api,
-        model_str=args.modelstr,
-        num_concurrency=args.num_concurrency,
-    )
-
     score_breakdown: dict[str, Any] = {}
+    if samples_todo:
+        vlm = GatewayVLM(
+            gateway_url=args.gateway_url,
+            gateway_api=args.gateway_api,
+            model_str=args.modelstr,
+            num_concurrency=args.num_concurrency,
+        )
+        try:
+            while samples_todo:
+                samples_todo = [s for s in samples_todo if s["try_num"] < args.max_retry]
+                if not samples_todo:
+                    break
 
-    while samples_todo:
-        samples_todo = [s for s in samples_todo if s["try_num"] < args.max_retry]
-        if not samples_todo:
-            break
+                batch = samples_todo[: args.batch_size]
+                samples_todo = samples_todo[args.batch_size :]
+                print(f"Processing {len(batch)} samples...")
 
-        batch = samples_todo[: args.batch_size]
-        samples_todo = samples_todo[args.batch_size :]
-        print(f"Processing {len(batch)} samples...")
+                samples_error = []
+                valid_batch = []
+                request_list = []
+                for si in batch:
+                    si["image_bytes"] = _read_verified_image_bytes(si)
+                    req = build_request(vlm, si, si["try_num"])
+                    if req is None:
+                        si.pop("image_bytes", None)
+                        si["try_num"] += 1
+                        samples_error.append(si)
+                    else:
+                        valid_batch.append(si)
+                        request_list.append(req)
 
-        for si in batch:
-            try:
-                si["image_bytes"] = Path(si["image_path"]).read_bytes()
-            except OSError:
-                si["image_bytes"] = None
+                response_list = vlm.query(request_list, pbar_desc="VLM scoring") if request_list else []
 
-        samples_error = []
-        valid_batch = []
-        for si in batch:
-            if si["image_bytes"] is not None:
-                valid_batch.append(si)
-            else:
-                si["try_num"] += 1
-                samples_error.append(si)
+                for si, response in zip(valid_batch, response_list):
+                    si.pop("image_bytes", None)
+                    name = osp.basename(si["image_path"])
+                    testpoints = si["metadata"]["Testpoints"]
+                    parsed = parse_vlm_response(response, testpoints) if response else None
+                    if parsed is None:
+                        si["try_num"] += 1
+                        samples_error.append(si)
+                    else:
+                        if name in score_breakdown:
+                            raise RuntimeError(f"duplicate scored sample output key: {name}")
+                        analyses, verdicts = parsed
+                        score_breakdown[name] = {
+                            "testpoints": str(testpoints),
+                            "analyses": str(analyses),
+                            "verdicts": str(verdicts),
+                            "raw_output": response,
+                        }
 
-        request_list = [build_request(vlm, s, s["try_num"]) for s in valid_batch]
-        response_list = vlm.query(request_list, pbar_desc="VLM scoring")
-
-        for si, response in zip(valid_batch, response_list):
-            name = osp.basename(si["image_path"])
-            testpoints = si["metadata"]["Testpoints"]
-            parsed = parse_vlm_response(response, testpoints) if response else None
-            if parsed is None:
-                si.pop("image_bytes", None)
-                si["try_num"] += 1
-                samples_error.append(si)
-            else:
-                analyses, verdicts = parsed
-                score_breakdown[name] = {
-                    "testpoints": str(testpoints),
-                    "analyses": str(analyses),
-                    "verdicts": str(verdicts),
-                    "raw_output": response,
-                }
-
-        samples_todo = samples_todo + samples_error
-
-    vlm.close()
+                samples_todo = samples_todo + samples_error
+        finally:
+            vlm.close()
 
     score_breakdown = {k: score_breakdown[k] for k in sorted(score_breakdown.keys())}
     orig_breakdown, phi_breakdown = split_score_breakdown_by_prefix(score_breakdown)
     score_final = {
+        "run_manifest": expected_manifest,
         "stats": {
             "orig": compute_final_metrics(orig_breakdown),
             "phi": compute_final_metrics(phi_breakdown),
@@ -446,7 +1077,7 @@ def main() -> None:
         "breakdown": score_breakdown,
     }
 
-    result_path.write_text(json.dumps(score_final, indent=4))
+    write_json_atomic(result_path, score_final, indent=4)
     print_stats_from_json(score_final, str(image_folder), str(result_path))
 
 
@@ -458,10 +1089,21 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--gateway_url", type=str, required=True)
     parser.add_argument("--gateway_api", type=str, required=True)
     parser.add_argument("--modelstr", type=str, required=True)
+    parser.add_argument(
+        "--judge_deployment",
+        type=str,
+        default=None,
+        help="Explicit non-secret judge deployment/route identifier; required when --gateway_url contains query parameters",
+    )
     parser.add_argument("--extension", type=str, default="png")
     parser.add_argument("--num_concurrency", type=int, default=128)
     parser.add_argument("--batch_size", type=int, default=1170)
     parser.add_argument("--max_retry", type=int, default=3)
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Recompute scores and overwrite --output_score_json when it already exists",
+    )
     return parser.parse_args()
 
 
