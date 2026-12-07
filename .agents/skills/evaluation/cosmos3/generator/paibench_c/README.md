@@ -21,10 +21,11 @@ All modalities also report DOVER video quality. Each modality generates 121 fram
 ## Quick Start
 
 From a Cosmos Framework checkout, `run_paibench_c.sh` automatically reuses the containing
-checkout regardless of the working directory or symlink used to invoke it. Standalone legacy
-layouts with `packages/cosmos3` or `packages/cosmos-framework` remain supported (a legacy tree
-nested inside a Framework checkout defaults to the outer checkout). Set `COSMOS3_REPO` to
-target a specific checkout or clone destination.
+checkout regardless of the working directory or symlink used to invoke it. Relocated Cosmos
+layouts (`evaluation/cosmos3/...`, `skills/evaluation/cosmos3/...`,
+`.agents/skills/evaluation/cosmos3/...`, legacy `cookbooks/cosmos3`) and standalone copies
+remain supported (a nested tree inside a Framework checkout still defaults to the outer
+checkout). Set `COSMOS3_REPO` to target a specific checkout or clone destination in any layout.
 
 ```bash
 # Set your HuggingFace token once (needed for gated model and dataset downloads)

@@ -81,7 +81,7 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 # Integer min - pure bash
 int_min() { (( $1 < $2 )) && echo "$1" || echo "$2"; }
 
-# -- locate the Framework checkout or legacy cookbook root ---------------------
+# -- locate the Framework checkout or containing Cosmos root -------------------
 _script_source="${BASH_SOURCE[0]}"
 _symlink_hops=0
 while [[ -L "$_script_source" ]]; do
@@ -94,21 +94,38 @@ SCRIPT_DIR="$(CDPATH= cd -P -- "$(dirname -- "$_script_source")" && pwd -P)"
 
 _search_dir="$SCRIPT_DIR"
 _framework_root=""
+_agent_skills_eval_root=""
+_skills_eval_root=""
+_eval_root=""
 _legacy_root=""
+_cosmos_doc_root=""
 while true; do
     if [[ -f "$_search_dir/pyproject.toml" && -d "$_search_dir/cosmos_framework" ]]; then
         _framework_root="$_search_dir"
         break
     fi
+    if [[ -z "$_agent_skills_eval_root" ]] && {
+        [[ -d "$_search_dir/.agents/skills/evaluation/cosmos3" && ( "$SCRIPT_DIR" == "$_search_dir/.agents/skills/evaluation/cosmos3" || "$SCRIPT_DIR" == "$_search_dir/.agents/skills/evaluation/cosmos3/"* ) ]] ||
+        [[ -d "$_search_dir/.claude/skills/evaluation/cosmos3" && ( "$SCRIPT_DIR" == "$_search_dir/.claude/skills/evaluation/cosmos3" || "$SCRIPT_DIR" == "$_search_dir/.claude/skills/evaluation/cosmos3/"* ) ]]
+    }; then
+        _agent_skills_eval_root="$_search_dir"
+    fi
+    if [[ -z "$_skills_eval_root" && -d "$_search_dir/skills/evaluation/cosmos3" && ( "$SCRIPT_DIR" == "$_search_dir/skills/evaluation/cosmos3" || "$SCRIPT_DIR" == "$_search_dir/skills/evaluation/cosmos3/"* ) ]]; then
+        _skills_eval_root="$_search_dir"
+    fi
+    if [[ -z "$_eval_root" && -d "$_search_dir/evaluation/cosmos3" && ( "$SCRIPT_DIR" == "$_search_dir/evaluation/cosmos3" || "$SCRIPT_DIR" == "$_search_dir/evaluation/cosmos3/"* ) ]]; then
+        _eval_root="$_search_dir"
+    fi
     if [[ -z "$_legacy_root" && -d "$_search_dir/cookbooks/cosmos3" ]]; then
         _legacy_root="$_search_dir"
+    fi
+    if [[ -z "$_cosmos_doc_root" && -f "$_search_dir/COOKBOOK.md" ]]; then
+        _cosmos_doc_root="$_search_dir"
     fi
     [[ "$_search_dir" == "/" ]] && break
     _search_dir="$(dirname -- "$_search_dir")"
 done
-COSMOS_ROOT="${_framework_root:-$_legacy_root}"
-[[ -n "$COSMOS_ROOT" ]] \
-    || die "Could not locate a Cosmos Framework checkout or legacy cookbook root from $SCRIPT_DIR"
+COSMOS_ROOT="${_framework_root:-${_agent_skills_eval_root:-${_skills_eval_root:-${_eval_root:-${_legacy_root:-${_cosmos_doc_root:-$SCRIPT_DIR}}}}}}"
 PAIBENCH_C_ROOT="$SCRIPT_DIR"
 log "COSMOS_ROOT=$COSMOS_ROOT"
 
