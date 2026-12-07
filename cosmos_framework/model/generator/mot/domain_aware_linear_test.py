@@ -128,3 +128,48 @@ def test_domain_aware_linear_loads_existing_state_dict() -> None:
     assert incompatible_keys.unexpected_keys == []
     torch.testing.assert_close(layer.fc.weight, existing_state_dict["fc.weight"])
     torch.testing.assert_close(layer.bias.weight, existing_state_dict["bias.weight"])
+
+
+@pytest.mark.L1
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Grouped matrix multiplication requires CUDA")
+@pytest.mark.parametrize("shape", [(31, 64), (31, 3, 64)])
+def test_domain_aware_linear_export_uses_bmm(shape: tuple[int, ...]) -> None:
+    layer = DomainAwareLinear(input_size=64, output_size=64, num_domains=32).cuda().bfloat16()
+    x = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+    domain_id = torch.arange(shape[0], device="cuda") % 32
+
+    with torch.no_grad():
+        expected = layer(x, domain_id)
+        exported = torch.export.export(layer, (x, domain_id))
+        output = exported.module()(x, domain_id)
+
+    assert "histc" not in exported.graph_module.code
+    assert "grouped_mm" not in exported.graph_module.code
+    torch.testing.assert_close(output, expected, atol=2e-2, rtol=2e-1)
+
+
+@pytest.mark.L1
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Grouped matrix multiplication requires CUDA")
+def test_domain_aware_linear_onnx_export() -> None:
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxscript")
+    layer = DomainAwareLinear(input_size=64, output_size=64, num_domains=32).cuda().bfloat16()
+    x = torch.randn(31, 64, device="cuda", dtype=torch.bfloat16)
+    domain_id = torch.arange(31, device="cuda") % 32
+
+    with torch.no_grad():
+        result = torch.onnx.export(layer, (x, domain_id), dynamo=True)
+
+    assert result is not None
+
+
+@pytest.mark.L1
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Grouped matrix multiplication requires CUDA")
+@pytest.mark.parametrize("shape", [(31, 64), (31, 3, 64)])
+def test_domain_aware_linear_eager_uses_grouped_linear(shape: tuple[int, ...]) -> None:
+    layer = DomainAwareLinear(input_size=64, output_size=64, num_domains=32).cuda().bfloat16()
+    x = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+    domain_id = torch.arange(shape[0], device="cuda") % 32
+
+    with torch.no_grad():
+        assert torch.equal(layer(x, domain_id), layer._grouped_linear(x, domain_id))
