@@ -5,6 +5,8 @@ import importlib.util
 import json
 import subprocess
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -65,9 +67,13 @@ def _import_without_pyarrow(module: str, *extra: str) -> subprocess.CompletedPro
 
 @posix_only
 def test_contract_module_still_fails_at_import_without_pyarrow_off_windows() -> None:
-    result = _import_without_pyarrow(_CONTRACT)
+    # The parent packages import first and print a marker, so the failure that follows is the
+    # contract module's own pyarrow import and not one made earlier in the package chain.
+    result = _import_without_pyarrow(_CONTRACT.rpartition(".")[0], "print('PARENTS_IMPORTED')", f"import {_CONTRACT}")
     assert result.returncode != 0
+    assert "PARENTS_IMPORTED" in result.stdout
     assert "ModuleNotFoundError" in result.stderr and "pyarrow" in result.stderr
+    assert "camera_geometry_contract.py" in result.stderr
 
 
 @windows_only
@@ -107,3 +113,34 @@ def test_schemas_build_when_pyarrow_is_present() -> None:
     assert contract.POSE_SCHEMA.names[:2] == ["stream_id", "sample_index"]
     assert contract.CAMERA_CALIBRATION_SCHEMA_V1_1.metadata[b"schema_version"] == b"1.1.0"
     assert contract.POSE_SCHEMA is contract.POSE_SCHEMA  # cached, identity comparisons keep working
+
+
+@posix_only
+def test_schemas_are_plain_module_attributes_off_windows() -> None:
+    pytest.importorskip("pyarrow")
+    from cosmos_framework.data.generator.multiview import camera_geometry_contract as contract
+
+    # Built at import, as on main: no lazy lookup is involved off Windows.
+    assert contract._SCHEMA_NAMES <= vars(contract).keys()
+    assert vars(contract)["POSE_SCHEMA"] is contract._schemas()["POSE_SCHEMA"]
+
+
+def test_lazy_schemas_are_built_once_when_threads_race_on_first_use(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("pyarrow")
+    from cosmos_framework.data.generator.multiview import camera_geometry_contract as contract
+
+    builds = 0
+    build = contract._build_schemas
+
+    def slow_build() -> dict:
+        nonlocal builds
+        builds += 1
+        time.sleep(0.05)  # hold the first build open while the other threads arrive
+        return build()
+
+    monkeypatch.setattr(contract, "_SCHEMAS", None)
+    monkeypatch.setattr(contract, "_build_schemas", slow_build)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: contract._schemas(), range(8)))
+    assert builds == 1
+    assert all(result is results[0] for result in results)  # readers compare schemas by identity

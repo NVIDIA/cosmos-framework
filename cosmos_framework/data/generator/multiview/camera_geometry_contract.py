@@ -12,8 +12,9 @@ the canonical Parquet fixtures in ``test_data`` pin the supported v1 format.
 
 from __future__ import annotations
 
-import functools
 import math
+import sys
+import threading
 from typing import Any, cast
 
 from cosmos_framework.utils.optional_import import optional_import
@@ -38,14 +39,8 @@ _SCHEMA_NAMES = frozenset(
 )
 
 
-@functools.cache
-def _schemas() -> dict[str, Any]:
-    """Build the canonical sidecar schemas on first use.
-
-    pyarrow has no wheel for every platform (none for Windows on Arm) and this module sits on
-    the reasoner config import graph, so the schemas are built lazily instead of at import;
-    :func:`__getattr__` serves them as module attributes.
-    """
+def _build_schemas() -> dict[str, Any]:
+    """Build the canonical sidecar schemas."""
     CAMERA_CALIBRATION_SCHEMA = pa.schema(
         [
             pa.field("stream_id", pa.string(), nullable=False),
@@ -131,10 +126,36 @@ def _schemas() -> dict[str, Any]:
     }
 
 
+_SCHEMAS: dict[str, Any] | None = None
+_SCHEMAS_LOCK = threading.Lock()
+
+
+def _schemas() -> dict[str, Any]:
+    """Return the sidecar schemas, building them once.
+
+    Readers compare a matched schema with these objects by identity, so every caller must
+    get the same objects: the lock keeps two threads from each building a set.
+    """
+    global _SCHEMAS
+    if _SCHEMAS is None:
+        with _SCHEMAS_LOCK:
+            if _SCHEMAS is None:
+                _SCHEMAS = _build_schemas()
+    return _SCHEMAS
+
+
 def __getattr__(name: str) -> Any:
     if name in _SCHEMA_NAMES:
         return _schemas()[name]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+if sys.platform != "win32":
+    # pyarrow is a hard dependency off Windows: build the schemas at import, as plain module
+    # attributes, the way this module always has. Windows on Arm has no pyarrow wheel and this
+    # module sits on the reasoner config import graph, so only there are the schemas built on
+    # first use and served by :func:`__getattr__`.
+    globals().update(_schemas())
 
 
 QuaternionXyzw = tuple[float, float, float, float]
