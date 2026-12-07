@@ -136,6 +136,28 @@ def test_defines_training_step_for_closures() -> None:
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize(("platform", "unwraps_bare_module"), [("win32", True), ("linux", False)])
+def test_training_step_takes_a_bare_module_under_ddp_on_windows_only(
+    monkeypatch: pytest.MonkeyPatch, platform: str, unwraps_bare_module: bool
+) -> None:
+    # On Windows parallel_model_wrapper returns the bare module at world_size==1, so the model
+    # has no `.module` although the config says ddp. Everywhere else the unwrap is as on main.
+    trainer = _make_trainer(distributed_parallelism="ddp")
+    bare_module = torch.nn.Linear(1, 1)
+    monkeypatch.setattr(trainer_module.sys, "platform", platform)
+    monkeypatch.setattr(ImaginaireTrainer, "training_step", lambda *args, **kwargs: "base-step")
+
+    def step() -> object:
+        return trainer.training_step(bare_module, _make_optimizer(), _make_scheduler(), MagicMock(), {})
+
+    if unwraps_bare_module:
+        assert step() == "base-step"
+    else:
+        with pytest.raises(AttributeError, match="module"):
+            step()
+
+
+@pytest.mark.L0
 def test_does_not_define_validate() -> None:
     assert "validate" not in DistillationTrainer.__dict__
 
