@@ -500,6 +500,7 @@ def test_native_load_finalize_and_checkpoint_rebuild_reuse_all_cached_factors_wi
     def rebuild():
         net = torch.nn.ModuleDict({name: Matrix() for name in targets})
         lifecycle = loader.NativeAdapterLifecycle.__new__(loader.NativeAdapterLifecycle)
+        lifecycle.pdims = None
         lifecycle.cfg = SimpleNamespace(
             adapter=adapter, quantized_base=quant, name_or_path=str(snapshot), activation_checkpointing="full"
         )

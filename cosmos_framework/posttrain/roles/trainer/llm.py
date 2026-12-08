@@ -355,6 +355,10 @@ class LLMTrainer(BaseTrainer):
             self._validate_adapter_checkpoint_policy()
             codec.assert_live(self._net())
             codec.validate_optimizer(self.opt)
+            if codec.topology["strategy"] == "replicated":
+                from cosmos_framework.posttrain.model.quantization.replicated import synchronize_initial_parameters
+
+                synchronize_initial_parameters(codec)
             if self.n_mini != 1 or len(self.residency) or self.forward_replay is not None:
                 raise ValueError("adapter training v1 requires SFT with n_mini=1 and no auxiliary models or replay")
 
@@ -723,6 +727,11 @@ class LLMTrainer(BaseTrainer):
         self._accum += 1
         self._denom_accum += float(denom or 0.0)
         if self._accum == self.grad_accum:
+            codec = self._adapter_checkpoint_codec()
+            if codec is not None and codec.topology["strategy"] == "replicated":
+                from cosmos_framework.posttrain.model.quantization.replicated import average_trainable_gradients
+
+                average_trainable_gradients(codec.parameters.values())
             # Reject the whole window rather than corrupt optimizer moments.
             params = [parameter for parameter in net.parameters() if parameter.grad is not None]
             if self.grad_accum > 1 and self.objective.reduction is Reduction.TOKEN_SUM:

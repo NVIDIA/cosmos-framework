@@ -94,7 +94,7 @@ def read_adapter_metadata(
     ``expected_identity`` is an explicit subset for information available before construction.
     The codec must subsequently validate the complete identity against the resolved live model.
     A partial artifact supports adapter reload only; exact resume requires optimizer, trainer,
-    RNG, and data state and is limited to the original one-rank topology.
+    RNG, and data state and is limited to the original training world size.
     """
     if path.startswith("s3://") or manager is not None and manager.store.is_object_store:
         raise ValueError("adapter checkpoint v1 supports local storage only")
@@ -122,11 +122,13 @@ def read_adapter_metadata(
         if os.path.isfile(marker)
         else torch.load(metadata_path, map_location="cpu", weights_only=True)
     )
+    from cosmos_framework.posttrain.model.quantization.replicated import valid_adapter_topology
+
     if (
         not isinstance(metadata, dict)
         or set(metadata) != {"protocol", "identity", "topology", "parameters", "optimizer"}
         or metadata["protocol"] != ADAPTER_CHECKPOINT_PROTOCOL
-        or metadata["topology"] != {"strategy": "single_device", "world_size": 1}
+        or not valid_adapter_topology(metadata["topology"])
         or not isinstance(metadata["identity"], dict)
         or not metadata["identity"]
         or not isinstance(metadata["parameters"], dict)

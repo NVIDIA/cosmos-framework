@@ -481,10 +481,16 @@ def validate_runtime(cfg: Any, model_config: Any, pdims: Any) -> torch.device:
         raise ValueError(
             "residual initialization requires full NF4 coverage, FP32 adapter compute and rank at most 1024"
         )
-    if not dist.is_initialized() or dist.get_world_size() != 1 or int(os.environ.get("WORLD_SIZE", "1")) != 1:
-        raise ValueError("native adapter training requires torchrun with exactly one process")
-    if pdims is not None:
-        raise ValueError("native adapter training does not support FSDP/DTensor wrapping")
+    if not dist.is_initialized() or dist.get_world_size() != int(os.environ.get("WORLD_SIZE", "1")):
+        raise ValueError("native adapter training requires its torchrun process group")
+    world = dist.get_world_size()
+    if (
+        pdims is None
+        and world != 1
+        or pdims is not None
+        and (world == 1 or pdims.dp_shard != 1 or pdims.dp_replicate != world or pdims.world_size != world)
+    ):
+        raise ValueError("native adapters require single-device or replicated placement; FSDP/DTensor is unsupported")
     if platform.system() != "Linux" or platform.machine() != "x86_64" or not torch.cuda.is_available():
         raise ValueError("native adapter training requires Linux x86-64 and CUDA")
     device = torch.device("cuda", torch.cuda.current_device())
@@ -520,6 +526,7 @@ class NativeAdapterLifecycle:
         record_qlora_phase("adapter_loading_start", reset_peak=True)
         self.source_identity = validate_adapter_source(cfg)
         self.device = validate_runtime(cfg, model_config, pdims)
+        self.pdims = pdims
         self.cfg = cfg
         self.adapter_compute_dtype = getattr(torch, getattr(cfg, "adapter_compute_dtype", "float32"))
         self.runtime_precision = runtime_precision_policy()
@@ -612,7 +619,11 @@ class NativeAdapterLifecycle:
     def load(self, net: nn.Module, checkpoint_path: str, credential_path: str | None, pdims: Any) -> None:
         from safetensors import safe_open
 
-        if self.loaded or pdims is not None or Path(checkpoint_path).resolve() != Path(self.cfg.name_or_path).resolve():
+        if (
+            self.loaded
+            or pdims is not self.pdims
+            or Path(checkpoint_path).resolve() != Path(self.cfg.name_or_path).resolve()
+        ):
             raise ValueError("native adapter loader requires one unsharded load of its verified base snapshot")
         for path in sorted({value[0] for value in self.inventory.values()}):
             with safe_open(path, framework="pt", device="cpu") as reader:
@@ -683,8 +694,8 @@ class NativeAdapterLifecycle:
             "initial_adapters": {name: tensor_digest(parameter) for name, parameter in parameters.items()},
             "trainable_elements": sum(parameter.numel() for parameter in parameters.values()),
             "strategy": {
-                "world_size": 1,
-                "kind": "single_device",
+                "world_size": self.pdims.world_size if self.pdims is not None else 1,
+                "kind": "replicated" if self.pdims is not None and self.pdims.world_size > 1 else "single_device",
                 "activation_checkpointing": (
                     "none"
                     if self.cfg.activation_checkpointing == "none"
@@ -740,7 +751,9 @@ class NativeAdapterLifecycle:
             guard_resident_movement(module, self.device)
         from cosmos_framework.posttrain.model.checkpoint import build_adapter_checkpoint_codec
 
-        net._cosmos_adapter_checkpoint_codec = build_adapter_checkpoint_codec(net, identity=metadata)
+        net._cosmos_adapter_checkpoint_codec = build_adapter_checkpoint_codec(
+            net, identity=metadata, replicated=self.pdims is not None and self.pdims.world_size > 1
+        )
         from cosmos_framework.posttrain.utils.qlora_metrics import record_qlora_phase
 
         record_qlora_phase("adapter_loading_complete", reset_peak=True)

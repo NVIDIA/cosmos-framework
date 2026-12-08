@@ -78,15 +78,18 @@ class ActionSource:
         return self.fingerprint
 
 
-def validate_config(config):
+def validate_config(config, *, training=False):
     from cosmos_framework.utils.lazy_config import instantiate
 
     rl = instantiate(config.rl)
     rl.__post_init__()
     if config.grid.backend != "local" or config.grid.grouping != "single":
         raise ValueError("action SFT requires the native local single-process torchrun path")
-    if int(os.environ.get("WORLD_SIZE", "1")) != 1:
-        raise ValueError("action SFT does not support distributed execution; launch one torchrun process")
+    distributed = int(os.environ.get("WORLD_SIZE", "1")) > 1
+    if distributed and not (training and rl.replicated_data_parallel):
+        raise ValueError("multi-rank action SFT requires rl.replicated_data_parallel=True; evaluate on one process")
+    if training and rl.replicated_data_parallel and not distributed:
+        raise ValueError("replicated action SFT requires multiple torchrun ranks")
     if rl.checkpoint_store.backend != "local" or rl.upload.enabled:
         raise ValueError("action SFT requires a local checkpoint store without upload")
     for name in ("policy_factory", "data_factory", "objective_factory"):

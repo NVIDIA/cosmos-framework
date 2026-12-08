@@ -52,12 +52,12 @@ def build_data(config, split, policy):
     return AlpamayoDataset(getattr(data, f"{split}_path"))
 
 
-def build_objective(policy, config):
+def build_objective(policy, config, *, local_evaluation=False):
     from cosmos_framework.posttrain.algorithm.flow_bc import make_objective
 
     if config.rl.micro_batch_size != 1:
         raise ValueError("Alpamayo native trajectory flow currently requires micro_batch_size=1")
-    objective = make_objective(policy.packer, training_prefix=64, action_dim=2)
+    objective = make_objective(policy.packer, training_prefix=64, action_dim=2, local_evaluation=local_evaluation)
     objective.identity = {**objective.identity, "task": policy.packer.validation_semantics_identity()}
     return objective
 

@@ -18,6 +18,8 @@ from typing import Any, Literal
 import torch
 from torch import nn
 
+from cosmos_framework.posttrain.model.quantization.replicated import adapter_topology, valid_adapter_topology
+
 ADAPTER_CHECKPOINT_PROTOCOL = "posttrain.adapter-checkpoint.v1"
 # Exact resume compares the whole identity, since any recorded field can change the continued
 # trajectory. Adapter reload, inference and export compare only the fields that define the model:
@@ -73,7 +75,8 @@ def _json_copy(value: Any) -> Any:
 class AdapterCheckpointCodec:
     """A one-device, FP32-adapter codec sharing the final model's live Parameters."""
 
-    def __init__(self, net: nn.Module, *, identity: Mapping[str, Any]) -> None:
+    def __init__(self, net: nn.Module, *, identity: Mapping[str, Any], replicated: bool = False) -> None:
+        self.topology = adapter_topology(replicated)
         parameters = getattr(net, "_cosmos_adapter_parameters", None)
         if not isinstance(parameters, dict) or not parameters:
             raise ValueError("adapter checkpoint codec requires a non-empty canonical parameter mapping")
@@ -114,8 +117,9 @@ class AdapterCheckpointCodec:
         import torch.distributed as dist
         from torch.distributed.tensor import DTensor
 
-        if dist.is_initialized() and dist.get_world_size() != 1:
-            raise ValueError("adapter checkpoints currently require world_size=1 and single-device placement")
+        world = dist.get_world_size() if dist.is_initialized() else 1
+        if self.topology["world_size"] != world:
+            raise ValueError("adapter checkpoint process group changed after construction")
         net = self._net() if net is None else net
         if net is None or net is not self._net():
             raise RuntimeError("adapter checkpoint codec no longer refers to its constructed model")
@@ -181,7 +185,7 @@ class AdapterCheckpointCodec:
             {
                 "protocol": ADAPTER_CHECKPOINT_PROTOCOL,
                 "identity": self.identity,
-                "topology": {"strategy": "single_device", "world_size": 1},
+                "topology": self.topology,
                 "parameters": self._inventory,
                 "optimizer": self.optimizer_identity(optimizer) if optimizer is not None else None,
             }
@@ -254,6 +258,8 @@ class AdapterCheckpointCodec:
         expected = self.metadata(optimizer)
         for key in ("protocol", "identity", "topology", "parameters"):
             saved_value, expected_value = metadata.get(key), expected[key]
+            if key == "topology" and purpose != "resume" and valid_adapter_topology(saved_value):
+                continue
             if key == "identity":
                 if not isinstance(saved_value, Mapping):
                     raise ValueError("adapter checkpoint identity must be a mapping")
@@ -267,6 +273,8 @@ class AdapterCheckpointCodec:
             raise ValueError("adapter checkpoint optimizer identity differs from the configured optimizer")
 
 
-def build_adapter_checkpoint_codec(net: nn.Module, *, identity: Mapping[str, Any]) -> AdapterCheckpointCodec:
+def build_adapter_checkpoint_codec(
+    net: nn.Module, *, identity: Mapping[str, Any], replicated: bool = False
+) -> AdapterCheckpointCodec:
     """Build after adapter initialization and all model transformations, before the optimizer."""
-    return AdapterCheckpointCodec(net, identity=identity)
+    return AdapterCheckpointCodec(net, identity=identity, replicated=replicated)

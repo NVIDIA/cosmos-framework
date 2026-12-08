@@ -130,13 +130,16 @@ def build_dataset(config, split, policy):
     return Gr00tActionDataset(getattr(data, f"{split}_path"))
 
 
-def build_objective(policy, config):
+def build_objective(policy, config, *, local_evaluation=False):
     from gr00t.model.modules.dit import _should_force_math_sdpa
 
     from cosmos_framework.posttrain.algorithm.flow_bc import make_objective
 
     objective = make_objective(
-        policy.packer, training_prefix=policy.config.training_prefix, action_dim=policy.config.action_dim
+        policy.packer,
+        training_prefix=policy.config.training_prefix,
+        action_dim=policy.config.action_dim,
+        local_evaluation=local_evaluation,
     )
     # Upstream's DiT selects its attention backend on every forward from GR00T_DIT_SDPA_MODE
     # (and the GPU); bind the effective choice to the resume-only training contract.

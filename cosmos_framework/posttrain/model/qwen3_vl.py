@@ -899,7 +899,7 @@ def build_qwen3_vl_model(cfg: "Qwen3VLModelConfig", pdims: Any = None) -> Qwen3V
                 raise RuntimeError("language compilation changed native model parameter identity or representation")
             net._cosmos_compiled_language_blocks = len(compiled)
             net._cosmos_compile_diagnostics = lambda: native_compile_diagnostics(block for _, _, block in compiled)
-        if parallel_dims is not None:
+        if parallel_dims is not None and adapter_lifecycle is None:
             apply_fsdp(shim, slots, parallel_dims, parallelism_config, cfg.dtype)
 
     return build_qwen3_vl_policy(

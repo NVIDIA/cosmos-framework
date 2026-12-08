@@ -255,6 +255,7 @@ def test_stream_loader_copies_into_final_slots_without_full_state_dict(tmp_path)
     expected = torch.arange(6, dtype=torch.bfloat16).reshape(2, 3)
     save_file({"weight": expected}, tmp_path / "model.safetensors")
     lifecycle = object.__new__(NativeAdapterLifecycle)
+    lifecycle.pdims = None
     lifecycle.cfg = SimpleNamespace(name_or_path=str(tmp_path))
     lifecycle.loaded = False
     lifecycle.quantized = False

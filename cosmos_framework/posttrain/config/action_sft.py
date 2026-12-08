@@ -19,6 +19,7 @@ class ActionSFTConfig(RunConfig):
     optimizer: OptimizerConfig = field(default_factory=lambda: OptimizerConfig(impl="fused"))
     max_steps: int = 100
     micro_batch_size: int = 1
+    replicated_data_parallel: bool = False
     evaluation_every: int = 10
     evaluation_seed: int = 123
     evaluation_max_samples: int = 0
@@ -51,6 +52,8 @@ class ActionSFTConfig(RunConfig):
                 raise ValueError(f"{name} must be a positive integer")
         if type(self.evaluation_max_samples) is not int or self.evaluation_max_samples < 0:
             raise ValueError("evaluation_max_samples must be a nonnegative integer")
+        if type(self.replicated_data_parallel) is not bool:
+            raise ValueError("replicated_data_parallel must be a boolean")
         if type(self.reuse_evaluation_inputs) is not bool:
             raise ValueError("reuse_evaluation_inputs must be a boolean")
         if type(self.reuse_gr00t_evaluation_backbone) is not bool:

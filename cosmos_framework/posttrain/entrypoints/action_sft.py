@@ -4,7 +4,7 @@
 
 The existing LLMTrainer owns every backward, optimizer update and checkpoint transaction.
 This entry owns deterministic data traversal and completed-update evaluation boundaries.
-It supports one process and no gradient accumulation.
+Each worker owns a complete model. The action recipes use one microstep per update.
 """
 
 from __future__ import annotations
@@ -120,6 +120,7 @@ def run(config, *, config_path: str, opts: list[str]):
         validate_config,
         write_json,
     )
+    from cosmos_framework.posttrain.model.quantization.replicated import action_replica_construction
     from cosmos_framework.posttrain.roles.env.cursor import IndexedCursor
     from cosmos_framework.posttrain.roles.trainer.llm import LLMTrainer
     from cosmos_framework.posttrain.utils.action_evaluation_inputs import (
@@ -128,6 +129,13 @@ def run(config, *, config_path: str, opts: list[str]):
         validate_evaluation_input_reuse,
     )
     from cosmos_framework.posttrain.utils.determinism import enable_determinism
+    from cosmos_framework.posttrain.utils.dist import (
+        broadcast_from_rank0,
+        rank_any,
+        rank_identical,
+        rank_or_0,
+        world_size_or_1,
+    )
     from cosmos_framework.posttrain.utils.entry import dump_resolved, out_dir, pin_run_attempt
     from cosmos_framework.posttrain.utils.gr00t_evaluation_backbone import install_reuse, observations
     from cosmos_framework.posttrain.utils.qlora_metrics import record_qlora_phase
@@ -135,7 +143,7 @@ def run(config, *, config_path: str, opts: list[str]):
     from cosmos_framework.utils import misc
 
     started = time.monotonic()
-    rl = validate_config(config)
+    rl = validate_config(config, training=True)
     if "LOCAL_RANK" not in os.environ or not torch.cuda.is_available():
         raise ValueError("native action SFT requires torchrun and a CUDA device")
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
@@ -165,22 +173,42 @@ def run(config, *, config_path: str, opts: list[str]):
                 require_resume=True,
                 manager=lifecycle.manager,
             )
-        preflight_backbone_runtime(config, device)
+        with action_replica_construction(rl.replicated_data_parallel):
+            preflight_backbone_runtime(config, device)
         record_qlora_phase("data_preparation_begin", reset_peak=True)
         train, validation = prepare_sources(config)
+        rank, world = rank_or_0(), world_size_or_1()
+        rank_identical((train.fingerprint, validation.fingerprint), "action SFT data manifests")
+        if world > 1 and len(train) % (world * rl.micro_batch_size):
+            raise ValueError("replicated action training requires complete global batches per epoch")
         validate_evaluation_input_reuse(config, rl, validation)
         record_qlora_phase("data_preparation_complete", reset_peak=True)
         misc.set_random_seed(seed=rl.seed, by_rank=False)
         record_qlora_phase("model_loading_begin", reset_peak=True)
-        policy = load_factory(config.policy_factory)(config, device=device, output=str(output))
+        with action_replica_construction(rl.replicated_data_parallel):
+            policy = load_factory(config.policy_factory)(config, device=device, output=str(output))
         codec = getattr(policy.net, "_cosmos_adapter_checkpoint_codec", None)
         if codec is None:
             raise RuntimeError("action SFT family did not install the native checkpoint codec")
         record_qlora_phase("model_loading_complete", reset_peak=True)
-        cursor = IndexedCursor(train, shuffle=True, seed=rl.seed, cursor_resume="strict", label="action SFT")
+        cursor = IndexedCursor(
+            train,
+            shard_index=rank,
+            shard_count=world,
+            shuffle=True,
+            seed=rl.seed,
+            cursor_resume="strict",
+            label="action SFT",
+        )
+        if world > 1:
+            misc.set_random_seed(seed=rl.seed, by_rank=True)
         install_evaluation_input_reuse(policy, config, rl)
         install_reuse(policy, config, rl)
-        objective = load_factory(config.objective_factory)(policy, config)
+        objective_factory = load_factory(config.objective_factory)
+        objective = objective_factory(policy, config)
+        evaluation_objective = (
+            objective_factory(policy, config, local_evaluation=True) if world > 1 and rank == 0 else objective
+        )
         objective.identity = {
             **objective.identity,
             "training_source": train.identity,
@@ -246,20 +274,24 @@ def run(config, *, config_path: str, opts: list[str]):
             clocks["checkpoint_seconds"] += time.monotonic() - tick
             last_checkpoint = path
 
-        def score(update):
-            tick = time.monotonic()
-            record_qlora_phase("evaluation_begin", reset_peak=True)
-            metrics, rows = evaluate(policy, objective, validation, config, callback)
+        def score_on_primary(update):
+            metrics, rows = evaluate(policy, evaluation_objective, validation, config, callback)
             preparation = preparation_observations(policy)
             if preparation is not None:
                 write_json(output / "evaluation_preparation.json", preparation)
             backbone_reuse = observations(policy)
             if backbone_reuse is not None:
                 write_json(output / "evaluation_backbone.json", backbone_reuse)
+            write_json(output / f"evaluation-{update:06d}.json", {"step": update, "metrics": metrics, "rows": rows})
+            return metrics
+
+        def score(update):
+            tick = time.monotonic()
+            record_qlora_phase("evaluation_begin", reset_peak=True)
+            metrics = broadcast_from_rank0(lambda: score_on_primary(update), context="action evaluation")
             record_qlora_phase("evaluation_complete", reset_peak=True)
             clocks["evaluation_seconds"] += time.monotonic() - tick
             history.append({"step": update, "metrics": metrics})
-            write_json(output / f"evaluation-{update:06d}.json", {"step": update, "metrics": metrics, "rows": rows})
 
         try:
             if step == 0 and not history:
@@ -274,11 +306,21 @@ def run(config, *, config_path: str, opts: list[str]):
                 torch.cuda.synchronize(device)
                 update_seconds = time.monotonic() - tick
                 clocks["training_seconds"] += update_seconds
-                with (output / "metrics.jsonl").open("a") as stream:
+                metrics_path = "metrics.jsonl" if rank == 0 else f"metrics.rank{rank}.jsonl"
+                with (output / metrics_path).open("a") as stream:
                     stream.write(
-                        json.dumps({"step": step, "update_seconds": update_seconds, **metrics}, allow_nan=False) + "\n"
+                        json.dumps(
+                            {
+                                "step": step,
+                                "update_seconds": update_seconds,
+                                **({"row_ids": [row.id for row in batch]} if world > 1 else {}),
+                                **metrics,
+                            },
+                            allow_nan=False,
+                        )
+                        + "\n"
                     )
-                reason = watcher.should_stop()
+                reason = rank_any(bool(watcher.should_stop()))
                 boundary = step == rl.max_steps or bool(reason)
                 evaluated = step % rl.evaluation_every == 0 or boundary
                 if evaluated:
@@ -316,7 +358,9 @@ def run(config, *, config_path: str, opts: list[str]):
                 "training_source": train.identity,
                 "validation_source": validation.identity,
             }
-            write_json(output / "completion.json", result)
+            broadcast_from_rank0(
+                lambda: write_json(output / "completion.json", result), context="publish action completion"
+            )
             return result
         finally:
             trainer.finalize_checkpoints()

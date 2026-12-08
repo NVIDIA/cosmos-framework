@@ -82,7 +82,9 @@ def _json_identity(value: Mapping[str, Any], name: str) -> dict[str, Any]:
 
 def require_family_runtime(device: torch.device, *, quantized: bool) -> None:
     """Reject an unsupported device, process group or bitsandbytes before any model mutation."""
-    if torch.distributed.is_initialized() and torch.distributed.get_world_size() != 1:
+    from cosmos_framework.posttrain.model.quantization.replicated import action_replicas_enabled
+
+    if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1 and not action_replicas_enabled():
         raise ValueError("family backbone adaptation currently requires one device; FSDP/DTensor is unsupported")
     if device.type == "cpu" and not quantized:
         return  # Small BF16 contract tests only; family recipes require their CUDA runtime.
@@ -455,7 +457,9 @@ def install_family_backbone(
     net._native_adapter_parameter_names = tuple(sorted(trainable))
     net._cosmos_adapter_metadata = identity
     net._cosmos_validate_frozen_base = validate_frozen
-    codec = AdapterCheckpointCodec(net, identity=identity)
+    from cosmos_framework.posttrain.model.quantization.replicated import action_replicas_enabled
+
+    codec = AdapterCheckpointCodec(net, identity=identity, replicated=action_replicas_enabled())
     net._cosmos_adapter_checkpoint_codec = codec
     guard_resident_movement(net, device)
     for module in (*installed.values(), *installed_heads.values()):

@@ -228,7 +228,9 @@ class Gr00tN1d7TrainPolicy:
                 )
             import torch.distributed as dist
 
-            if (dist.is_initialized() and dist.get_world_size() != 1) or (
+            from cosmos_framework.posttrain.model.quantization.replicated import action_replicas_enabled
+
+            if (dist.is_initialized() and dist.get_world_size() != 1 and not action_replicas_enabled()) or (
                 parallel_dims is not None and parallel_dims.world_size != 1
             ):
                 raise ValueError("GR00T backbone adaptation currently requires one native torchrun process")

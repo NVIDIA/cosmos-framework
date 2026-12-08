@@ -69,6 +69,8 @@ def record_qlora_phase(phase: str, *, reset_peak: bool = False) -> dict[str, Any
             "peak_reserved_bytes": torch.cuda.max_memory_reserved(device),
         }
     path = Path(target)
+    if int(os.environ.get("WORLD_SIZE", "1")) > 1:
+        path = path.with_name(f"{path.stem}.rank{record['rank']}{path.suffix}")
     path.parent.mkdir(parents=True, exist_ok=True)
     encoded = json.dumps(record, sort_keys=True, allow_nan=False)
     with path.open("a", encoding="utf-8") as stream:
