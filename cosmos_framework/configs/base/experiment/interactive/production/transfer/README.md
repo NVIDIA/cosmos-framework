@@ -37,8 +37,8 @@ The 480p stream uses the Qwen
 `temporal_caption`.
 
 | Stream | Loader batch size | Sampling weight | RGB frames | Flow shift |
-| --- | ---: | ---: | ---: | ---: |
-| 480p | 2 | 1 | 9–201 | 5 |
+| ------ | ----------------: | --------------: | ---------: | ---------: |
+| 480p   |                 2 |               1 |      9–201 |          5 |
 
 The minimum is **9 decoded RGB frames**, including after temporal subsampling
 and alignment to `4k+1` frames. Caption windows shorter than 9 frames, and clips
@@ -106,17 +106,17 @@ It conditions on the same controls and clean RGB history as the positive branch.
 This explicit frozen-teacher negative branch remains active independently of
 text dropout, including when the positive caption is dropped.
 
-| Setting | Value |
-| --- | --- |
-| Model / training strategy | `mot_fsdp_tf_dcm` / `teacher_forcing_dcm` |
-| RF shift | 5, inherited from Stage 1 |
-| Noise grid / teacher transition | 48 levels / one interval |
-| Learning rate / Adam betas / weight decay | `2e-6` / `(0.0, 0.999)` / `0.01` |
-| Loss multiplier | 100 |
-| Text / control dropout | 0.1 / 0 |
-| Distilled sampler | Four-step SDE at `[1, 15/16, 5/6, 5/8]` |
-| Training limit | 10,000 iterations |
-| Checkpoints | Every 250 iterations; every 30 minutes keep only the latest completed timed save |
+| Setting                                   | Value                                                                            |
+| ----------------------------------------- | -------------------------------------------------------------------------------- |
+| Model / training strategy                 | `mot_fsdp_tf_dcm` / `teacher_forcing_dcm`                                        |
+| RF shift                                  | 5, inherited from Stage 1                                                        |
+| Noise grid / teacher transition           | 48 levels / one interval                                                         |
+| Learning rate / Adam betas / weight decay | `2e-6` / `(0.0, 0.999)` / `0.01`                                                 |
+| Loss multiplier                           | 100                                                                              |
+| Text / control dropout                    | 0.1 / 0                                                                          |
+| Distilled sampler                         | Four-step SDE at `[1, 15/16, 5/6, 5/8]`                                          |
+| Training limit                            | 10,000 iterations                                                                |
+| Checkpoints                               | Every 250 iterations; every 30 minutes keep only the latest completed timed save |
 
 Training uses one latent frame per causal chunk, clean teacher-forced RGB
 history, target-only replay, deferred FSDP resharding, and full activation

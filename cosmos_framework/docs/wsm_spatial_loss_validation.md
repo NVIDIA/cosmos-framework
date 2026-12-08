@@ -21,20 +21,20 @@ and prefetch 1. No model, VAE encoding, forward or backward runs in this test.
 
 The one-rank pilot 398505 compared all arms sequentially on the same node:
 
-| Pilot measurement | Weighting disabled | Current implementation | Optimized implementation |
-|---|---:|---:|---:|
-| Loader initialization | 63.76s | 130.82s | 84.58s |
-| Total through two samples per stream | 99.11s | 247.54s | 142.49s |
+| Pilot measurement                    | Weighting disabled | Current implementation | Optimized implementation |
+| ------------------------------------ | -----------------: | ---------------------: | -----------------------: |
+| Loader initialization                |             63.76s |                130.82s |                   84.58s |
+| Total through two samples per stream |             99.11s |                247.54s |                  142.49s |
 
 The first concurrent four-node comparison used 32 ranks per arm and four samples
 per stream (two recorded clips repeated with fresh decode/augmentation), 256
 formatted samples per arm. Its completed first phases were 398802 disabled,
 398801 current, and 398800 optimized:
 
-| Four-node measurement, slowest rank | Weighting disabled | Current implementation | Optimized implementation |
-|---|---:|---:|---:|
-| Loader initialization | 83.42s | 341.47s | 128.34s |
-| Total through four samples per stream | 245.13s | 896.37s | 400.25s |
+| Four-node measurement, slowest rank   | Weighting disabled | Current implementation | Optimized implementation |
+| ------------------------------------- | -----------------: | ---------------------: | -----------------------: |
+| Loader initialization                 |             83.42s |                341.47s |                  128.34s |
+| Total through four samples per stream |            245.13s |                896.37s |                  400.25s |
 
 All 256 full mask/text/LiDAR fingerprints matched between current and optimized;
 shared fields matched disabled weighting too. RGB/control video fingerprints
@@ -74,14 +74,14 @@ native TorchCodec frames spread across a locally cached video and three
 alternating-order paired repeats. Downloads and decoding are outside every timed
 region. Values are medians for classification plus spatial projection.
 
-| Media / target | Before | After | Speedup |
-|---|---:|---:|---:|
-| GCS 1080x1920 / 480x832 | 3.158s | 0.758s | 4.17× |
-| GCS 1080x1920 / 720x1280 | 3.527s | 0.754s | 4.68× |
-| GCS 1084x1924 / 480x832 | 3.457s | 1.013s | 3.41× |
-| GCS 1084x1924 / 720x1280 | 3.505s | 1.020s | 3.44× |
-| PDX 4.1 1084x1924 / 480x832 | 3.503s | 1.013s | 3.46× |
-| PDX 4.1 1084x1924 / 720x1280 | 3.505s | 1.004s | 3.49× |
+| Media / target               | Before |  After | Speedup |
+| ---------------------------- | -----: | -----: | ------: |
+| GCS 1080x1920 / 480x832      | 3.158s | 0.758s |   4.17× |
+| GCS 1080x1920 / 720x1280     | 3.527s | 0.754s |   4.68× |
+| GCS 1084x1924 / 480x832      | 3.457s | 1.013s |   3.41× |
+| GCS 1084x1924 / 720x1280     | 3.505s | 1.020s |   3.44× |
+| PDX 4.1 1084x1924 / 480x832  | 3.503s | 1.013s |   3.46× |
+| PDX 4.1 1084x1924 / 720x1280 | 3.505s | 1.004s |   3.49× |
 
 All decoded-frame labels and all projected masks were bitwise identical in every
 repeat; input frame hashes were unchanged. Twenty-seven focused tests pass,
@@ -127,13 +127,13 @@ training state, eager execution, CPU activation offload, and matching inputs.
 The benchmark pinned weights `[0.25, 1, 4, 4, 1, 4]` in group order; this is
 benchmark provenance, not a prescription for the recipe's defaults.
 
-| Measurement | Off | On |
-|---|---:|---:|
-| Short-window sample extraction | 4.48 s | 53.86 s |
-| Short-window refill wait, worst rank | 0.162 s | 0.175 s |
-| Short-window second CP window, average per update including refill | 3.103 s | 3.294 s |
-| Full-window last eight updates, mean slowest-rank step | 25.470 s | 26.176 s |
-| Full-window loader initialization to first step | 413 s | 1,265 s |
+| Measurement                                                        |      Off |       On |
+| ------------------------------------------------------------------ | -------: | -------: |
+| Short-window sample extraction                                     |   4.48 s |  53.86 s |
+| Short-window refill wait, worst rank                               |  0.162 s |  0.175 s |
+| Short-window second CP window, average per update including refill |  3.103 s |  3.294 s |
+| Full-window last eight updates, mean slowest-rank step             | 25.470 s | 26.176 s |
+| Full-window loader initialization to first step                    |    413 s |  1,265 s |
 
 Short-window jobs **386028/386029** passed 64 updates: seven cameras, 480x832,
 61 RGB frames at 30 FPS, and 21 LiDAR sweeps. Both CP windows matched across all
@@ -205,14 +205,14 @@ using the same container as above. Times below include classification and mask
 projection of the same 16 decoded frames; decoding and downloading are excluded.
 Each value is the median of three alternating-order paired repeats.
 
-| Media geometry / target | Before | After |
-|---|---:|---:|
-| GCS 1080x1920 / 480x832 (crop) | 1.758 s | 0.776 s |
+| Media geometry / target                        |  Before |   After |
+| ---------------------------------------------- | ------: | ------: |
+| GCS 1080x1920 / 480x832 (crop)                 | 1.758 s | 0.776 s |
 | GCS 1080x1920 / 720x1280 (unchanged fast path) | 0.799 s | 0.800 s |
-| GCS 1084x1924 / 480x832 (crop) | 1.843 s | 0.761 s |
-| GCS 1084x1924 / 720x1280 (crop) | 2.435 s | 0.767 s |
-| PDX 1084x1924 / 480x832 (crop) | 1.854 s | 0.787 s |
-| PDX 1084x1924 / 720x1280 (crop) | 2.467 s | 0.806 s |
+| GCS 1084x1924 / 480x832 (crop)                 | 1.843 s | 0.761 s |
+| GCS 1084x1924 / 720x1280 (crop)                | 2.435 s | 0.767 s |
+| PDX 1084x1924 / 480x832 (crop)                 | 1.854 s | 0.787 s |
+| PDX 1084x1924 / 720x1280 (crop)                | 2.467 s | 0.806 s |
 
 All masks were bitwise identical in all repeats. Cropped mask computation was
 2.26–3.17 times faster than the already layout-optimized implementation. These
@@ -258,11 +258,11 @@ ran the four-node uniform-loss control. All three completed96 updates on all32
 ranks with finite losses and no runtime failure. Both weighted arms used the
 frozen policy `[0.25,1,4,4,1,4]`, irrespective of later default edits.
 
-| Arm | Loader initialization to first step entry | Mean steady train step |
-|---|---:|---:|
-| Previous weighted implementation | 23m43s | 26.76s |
-| Optimized weighted implementation | 8m04s | 26.87s |
-| Uniform loss, optimized concurrency | 3m02s | 27.01s |
+| Arm                                 | Loader initialization to first step entry | Mean steady train step |
+| ----------------------------------- | ----------------------------------------: | ---------------------: |
+| Previous weighted implementation    |                                    23m43s |                 26.76s |
+| Optimized weighted implementation   |                                     8m04s |                 26.87s |
+| Uniform loss, optimized concurrency |                                     3m02s |                 27.01s |
 
 The steady mean excludes steps0,32,64 containing initial/refill GPU preparation.
 The weighted optimization reduced measured startup by66%; steady training time
@@ -273,9 +273,9 @@ difference does not establish a speed benefit from weighting.
 The two observed refills show no additional exposed delay from weighting:
 
 | Measurement (seconds, worst rank) | Update 33 uniform | Update 33 weighted | Update 65 uniform | Update 65 weighted |
-| --- | ---: | ---: | ---: | ---: |
-| Fetch and CP wait | 2.47 | 2.50 | 2.80 | 2.80 |
-| GPU input preparation | 66.47 | 66.25 | 79.68 | 79.41 |
+| --------------------------------- | ----------------: | -----------------: | ----------------: | -----------------: |
+| Fetch and CP wait                 |              2.47 |               2.50 |              2.80 |               2.80 |
+| GPU input preparation             |             66.47 |              66.25 |             79.68 |              79.41 |
 
 Updates 33–64, including their first update's GPU preparation, took 696.00 s
 uniform versus 691.59 s weighted; updates 65–96 took 1361.51 s versus 1355.75 s.
@@ -308,7 +308,6 @@ defaults. Targeted Ruff/format and affected-file Pyrefly also passed. These
 those measurements did not establish perceptual accuracy improvement. The later
 accuracy screen below tests the updated policy separately.
 
-
 ## Matched 500-update camera-only accuracy screen (November 20)
 
 The frozen feature revision was `420263637de`. Both arms started from the original
@@ -340,9 +339,9 @@ eligible sign/light GT counts.
 
 Cells are **precision / recall / F1 (%)**, pooling camera-track counts:
 
-| Category | Initializer EMA | Uniform REG500 | Weighted REG500 | Real RGB reference |
-| --- | ---: | ---: | ---: | ---: |
-| Traffic signs | 67.57 / 37.04 / 47.85 | 84.55 / 34.44 / 48.95 | 88.10 / 41.11 / 56.06 | 84.50 / 40.37 / 54.64 |
+| Category       |       Initializer EMA |        Uniform REG500 |       Weighted REG500 |    Real RGB reference |
+| -------------- | --------------------: | --------------------: | --------------------: | --------------------: |
+| Traffic signs  | 67.57 / 37.04 / 47.85 | 84.55 / 34.44 / 48.95 | 88.10 / 41.11 / 56.06 | 84.50 / 40.37 / 54.64 |
 | Traffic lights | 66.04 / 38.25 / 48.44 | 92.65 / 34.43 / 50.20 | 84.54 / 44.81 / 58.57 | 80.39 / 44.81 / 57.54 |
 
 All arms have 270 eligible sign and 183 light camera-tracks. A finite,

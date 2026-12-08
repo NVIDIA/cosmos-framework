@@ -38,11 +38,11 @@ window: the attention exchange is a collective in both directions.
 
 The batch policy preserves each integration's existing sharding stage:
 
-| Integration | Tokens and native positions | Labels | Decoder input slicing |
-| --- | --- | --- | --- |
-| Qwen3-VL text-only | Sliced during batch preparation | Shifted globally, then sliced once | Already local; no decoder hook |
-| Qwen3-VL image/video, with multimodal CP enabled | Retained through native fusion | Shifted globally, then sliced once | Existing post-fusion call; aligned mRoPE, visual masks and DeepStack rows |
-| Signemo integration in tracked change | Retained through native fusion, including text-only dummy vision | Shifted globally, then sliced once | Shared decoder pre-hook; native `packing_args` remain global |
+| Integration                                      | Tokens and native positions                                      | Labels                             | Decoder input slicing                                                     |
+| ------------------------------------------------ | ---------------------------------------------------------------- | ---------------------------------- | ------------------------------------------------------------------------- |
+| Qwen3-VL text-only                               | Sliced during batch preparation                                  | Shifted globally, then sliced once | Already local; no decoder hook                                            |
+| Qwen3-VL image/video, with multimodal CP enabled | Retained through native fusion                                   | Shifted globally, then sliced once | Existing post-fusion call; aligned mRoPE, visual masks and DeepStack rows |
+| Signemo integration in tracked change            | Retained through native fusion, including text-only dummy vision | Shifted globally, then sliced once | Shared decoder pre-hook; native `packing_args` remain global              |
 
 Qwen's fused embedding slice keeps its existing clone; the Signemo integration
 keeps a contiguous slice. Native RoPE generation, attention kernels and fused-loss

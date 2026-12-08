@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
 """The AAC mux of a decoded waveform into a written ``vision.mp4``: one audio track, the video packets untouched, deterministic bytes."""
 
 from __future__ import annotations

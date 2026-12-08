@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
 """Native AVAE sound codec from a published ``sound_tokenizer/`` directory, without the training / S3 loader.
 
 Legacy (T ``f29a23915ed``): ``projects/cosmos3/cosmos3/tokenizers/audio/avae.py`` -- ``AVAEInterface`` wraps ``AVAEModel``, whose

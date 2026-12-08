@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
 """Run5 audio understanding on vLLM 0.31's Qwen3-VL MoE implementation.
 
 Audio is supplied as OpenAI input_audio/audio_url content or extracted from video

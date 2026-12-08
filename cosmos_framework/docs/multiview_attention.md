@@ -135,11 +135,11 @@ with narrower same-view attention than current code runs.
 their sample. All three rules need the `decomposed` scope and use the cross-view time rule:
 `temporal_window_bounds` when set, otherwise the shared instant.
 
-| Rule | Query | Keys on the other views |
-| --- | --- | --- |
-| `sensor_attends_action` | sensor tokens | action rows |
-| `action_attends_action` | action rows | action rows |
-| `action_attends_sensor` | action rows | non-control sensor tokens, plus their first frame under `attends_first_frame` |
+| Rule                    | Query         | Keys on the other views                                                       |
+| ----------------------- | ------------- | ----------------------------------------------------------------------------- |
+| `sensor_attends_action` | sensor tokens | action rows                                                                   |
+| `action_attends_action` | action rows   | action rows                                                                   |
+| `action_attends_sensor` | action rows   | non-control sensor tokens, plus their first frame under `attends_first_frame` |
 
 A view's own action rows stay under the same-view control rules. Action rows are timed
 from video frame 1 (row `r` is the step into frame `r + 1`), so they are never first-frame

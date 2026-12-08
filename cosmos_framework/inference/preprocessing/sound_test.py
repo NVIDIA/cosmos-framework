@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
 """The route's per-sample sound inputs (``sound_sample_inputs``), the executor option and the ``sample_data`` dump fields.
 
 Legacy oracle: the sound block of ``get_sample_data`` (``packages/cosmos3/cosmos3/inference.py:2320-2381``) and

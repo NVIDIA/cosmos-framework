@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
 """``source_config_view``: absent document fields read as the configuration class's defaults, as legacy's instantiated config did."""
 
 from __future__ import annotations

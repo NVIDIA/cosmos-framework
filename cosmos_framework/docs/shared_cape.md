@@ -8,11 +8,11 @@ and output casts. V, attention masks and the existing mRoPE operation are unchan
 
 The domain adapters remain separate:
 
-| Adapter | Responsibility |
-| --- | --- |
-| `cam_uva/model/camera_pose.py` | Existing robotics pose sources, action/observation/caption token binding, configuration and dispatch hooks. `CameraPoseConfig` keeps its original qualified class name and defaults. |
-| `data/generator/conditioning/rotary_cape.py` | Static AV sensor-to-rig calibration, in sampled camera order followed by LiDAR. |
-| `model/mot/attention/av_rotary_cape.py` | Native AV caption/control/target/padding token binding and application after mRoPE and context-parallel all-to-all. |
+| Adapter                                      | Responsibility                                                                                                                                                                       |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `cam_uva/model/camera_pose.py`               | Existing robotics pose sources, action/observation/caption token binding, configuration and dispatch hooks. `CameraPoseConfig` keeps its original qualified class name and defaults. |
+| `data/generator/conditioning/rotary_cape.py` | Static AV sensor-to-rig calibration, in sampled camera order followed by LiDAR.                                                                                                      |
+| `model/mot/attention/av_rotary_cape.py`      | Native AV caption/control/target/padding token binding and application after mRoPE and context-parallel all-to-all.                                                                  |
 
 This does not make the AV model inherit `CamUVAModel`. The AV integration uses the shared tensor functions. It is opt-in through
 `geometry_position_encoding="rotary_cape"`, with 128-dimensional heads and decomposed multiview attention.
@@ -62,10 +62,10 @@ Use `unavailable` when the required pose set is incomplete. An identity placehol
 does not count as measured pose information. Existing rig descriptions and captions
 are preserved; the new prefix does not insert AV camera names into robotics data.
 
-| Data path | How to enable the caption line for a new training recipe |
-| --- | --- |
-| Framework multiview Lance / WebDataset / wrist-camera dataset | `add_camera_pose_info_to_caption=True` |
-| Robotics CAM UVA | `model.model_tokenization_config.caption_tokenizer.add_camera_pose_info_to_caption=true` in the composed CAM UVA data config |
+| Data path                                                     | How to enable the caption line for a new training recipe                                                                     |
+| ------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Framework multiview Lance / WebDataset / wrist-camera dataset | `add_camera_pose_info_to_caption=True`                                                                                       |
+| Robotics CAM UVA                                              | `model.model_tokenization_config.caption_tokenizer.add_camera_pose_info_to_caption=true` in the composed CAM UVA data config |
 
 The framework augmentor accepts static rig extrinsics and valid per-frame camera
 poses from non-AV domains. CAM UVA checks every selected RGB/latent view and active
@@ -104,11 +104,11 @@ is that latent frame multiplied by `seconds_per_frame`.
 For 15 Hz actions/video and 4x temporal compression:
 
 | Raw action steps | Latent frame | Mask time |
-| --- | --- | --- |
-| 0 | 0 | 0 s |
-| 1–4 | 1 | 4/15 s |
-| 5–8 | 2 | 8/15 s |
-| 29–32 | 8 | 32/15 s |
+| ---------------- | ------------ | --------- |
+| 0                | 0            | 0 s       |
+| 1–4              | 1            | 4/15 s    |
+| 5–8              | 2            | 8/15 s    |
+| 29–32            | 8            | 32/15 s   |
 
 A policy sample can therefore have one observed video frame and 33 action steps.
 A 31-step action chunk has a partial last latent group. Stream length sets the
@@ -123,10 +123,10 @@ The original robotics and AV calculations were compared with
 the shared functions using CPU Torch 2.10.0, seed 704, seven random rigid poses
 and Q/K/V tensors of shape `[7, 3, 128]`. Both FP32 and BF16 were tested.
 
-| Original implementation | Methods | Maximum absolute difference: payload / attention output / Q,K,V gradients |
-| --- | --- | --- |
-| Robotics | `rotary_cape`, `cape_last_half` | 0 / 0 / 0 in both dtypes |
-| AV | `rotary_cape` | 0 / 0 / 0 in both dtypes |
+| Original implementation | Methods                         | Maximum absolute difference: payload / attention output / Q,K,V gradients |
+| ----------------------- | ------------------------------- | ------------------------------------------------------------------------- |
+| Robotics                | `rotary_cape`, `cape_last_half` | 0 / 0 / 0 in both dtypes                                                  |
+| AV                      | `rotary_cape`                   | 0 / 0 / 0 in both dtypes                                                  |
 
 The tests also cover native AV packing, camera order, LiDAR dropout, per-view and
 shared captions, control-CFG geometry preservation, calibration request handling,
@@ -149,7 +149,6 @@ fields; the existing checkpoint-config upgrade removes those fields. A saved
 configuration selecting a retired encoding fails explicitly and requires its
 original implementation. It is never silently interpreted as baseline or CaPE.
 The independent MTV tokenizer PRoPE implementation is still used and is unchanged.
-
 
 ## Missing-pose training telemetry
 

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
 """`Trainer.finalize` under an exit request: every rank waits for the others' `on_app_end` before `SystemExit` leaves.
 
 Rank 0 drains its archive uploads in `on_app_end` and is the last to finish; with a non-zero exit status the launcher

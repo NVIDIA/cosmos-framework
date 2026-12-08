@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
 """Construct the native AVAE generator and its inference holder for the published ``sound_tokenizer/`` codec.
 
 Keeps concrete tokenizer construction at the runtime assembly boundary, as ``runtime/manifests/wan.py`` does for the Wan

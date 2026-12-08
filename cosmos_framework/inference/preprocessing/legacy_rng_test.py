@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
 """The replayed placeholder draws advance the default generator exactly as the original's ``torch.randn`` calls did."""
 
 from __future__ import annotations

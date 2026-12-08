@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
 """Prepare image/video/multiview caches with disjoint scans before workers start.
 
 Node representatives cooperate in groups of at most 16 nodes; each group scans

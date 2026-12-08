@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
 """Sound (T2VS / V2VS) on the standalone runner (RF-032-7 S2): request admission, the executor's ``sound=`` inputs, the
 decoded waveform's ``--debug`` dump and the AAC track of ``vision.mp4``.
 

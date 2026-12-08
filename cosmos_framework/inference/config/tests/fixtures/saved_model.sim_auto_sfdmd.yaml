@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
 # The root `_type` and the `model` subtree of the saved training configuration of experiment
 # sim_auto_joint_stage3_sfdmd_mads_all, in the framework's own form: every `_type` / `_target_` is a
 # framework owner, the attention blocks have the current schema and the reasoner `json_file` paths name the framework's

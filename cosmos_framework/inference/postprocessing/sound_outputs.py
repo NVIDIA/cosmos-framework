@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
 """Output side of sound on the standalone route: decode, the V2VS prefix restore and the ``--debug`` dump key.
 
 Legacy ``packages/cosmos3/cosmos3/inference.py`` (T ``f29a23915ed``): ``:4348-4350`` decodes every sample's sound latent with

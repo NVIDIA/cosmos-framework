@@ -79,14 +79,14 @@ The timed production dispatcher includes all four attention components and
 merges, with plans already prepared; it excludes context-parallel communication,
 projections, checkpoint recomputation, and the rest of the model.
 
-| Implementation | Forward ms | Backward ms | F+B ms | Peak allocated GiB |
-|---|---:|---:|---:|---:|
-| Maskless + NATTEN | 52.81 | 136.28 | 189.27 | 30.342 |
-| Maskless + Flash4 | 39.59 | 145.05 | 184.22 | 29.743 |
-| Maskless + Magi cross-view adapter | 42.01 | 116.38 | 158.04 | 5.729 |
-| Maskless + Flash4 gapped cross-view adapter | 46.49 | 181.85 | 228.41 | 7.202 |
-| Flex + Flash4 | 208.10 | 161.81 | 369.94 | 5.422 |
-| cuDNN Flex | 36.01 | 92.49 | 128.52 | 6.374 |
+| Implementation                              | Forward ms | Backward ms | F+B ms | Peak allocated GiB |
+| ------------------------------------------- | ---------: | ----------: | -----: | -----------------: |
+| Maskless + NATTEN                           |      52.81 |      136.28 | 189.27 |             30.342 |
+| Maskless + Flash4                           |      39.59 |      145.05 | 184.22 |             29.743 |
+| Maskless + Magi cross-view adapter          |      42.01 |      116.38 | 158.04 |              5.729 |
+| Maskless + Flash4 gapped cross-view adapter |      46.49 |      181.85 | 228.41 |              7.202 |
+| Flex + Flash4                               |     208.10 |      161.81 | 369.94 |              5.422 |
+| cuDNN Flex                                  |      36.01 |       92.49 | 128.52 |              6.374 |
 
 Times are separate medians. Memory includes inputs, resident plans, saved
 activations, gradients, and workspaces for one attention block. cuDNN reduced

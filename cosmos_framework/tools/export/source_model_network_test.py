@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
 """``source_model`` drift guard (RF-032-4 section 41.4, QA condition): the document-derived source architecture equals
 the network the route builds on the meta device from the same published document (Cosmos3-Nano e59a53c2 fixtures).
 Assembled overlay venue: the network import crosses the retained-dataset boundary."""

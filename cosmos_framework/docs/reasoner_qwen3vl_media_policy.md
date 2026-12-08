@@ -2,10 +2,10 @@
 
 `data_setting.qwen_media_policy` decides how the reasoner dataloader sizes the images and videos of a Qwen3-VL row.
 
-| Policy | How media are sized | Use it for |
-|---|---|---|
-| `budget` (default) | Per-sample budgets (`qwen_max_image_token_length`, `qwen_max_video_token_length`, `qwen_target_fps`), shared by every item of the row | Existing recipes; their offline-pack catalogs keep validating |
-| `per_item` | Every image and video on its own, by the processor config saved in the model dir, as a vLLM server loading that model shows it | Training that should see media as the served model does: long videos, many images, distilled traces |
+| Policy             | How media are sized                                                                                                                   | Use it for                                                                                          |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `budget` (default) | Per-sample budgets (`qwen_max_image_token_length`, `qwen_max_video_token_length`, `qwen_target_fps`), shared by every item of the row | Existing recipes; their offline-pack catalogs keep validating                                       |
+| `per_item`         | Every image and video on its own, by the processor config saved in the model dir, as a vLLM server loading that model shows it        | Training that should see media as the served model does: long videos, many images, distilled traces |
 
 ## What `per_item` does
 
@@ -38,18 +38,19 @@
 
 Every Qwen3-VL checkpoint ships the stock config. Two K3 presets are in
 [`data/reasoner/processors/qwen3vl_presets`](../data/reasoner/processors/qwen3vl_presets):
+
 - [`k3_nocap_4fps`](../data/reasoner/processors/qwen3vl_presets/k3_nocap_4fps): **suggested for long-context training**;
 - [`k3_mirror`](../data/reasoner/processors/qwen3vl_presets/k3_mirror): Kimi K3's own view, for distilling K3 traces.
 
 They differ from stock only in these values. The rest of each preset file is the stock Qwen3-VL processor config,
 which is the same for the 8B and 30B-A3B checkpoints.
 
-| Setting | Stock | K3 no-cap 4 fps | K3-mirror |
-|---|---|---|---|
-| Pixels per image | 65,536 to 16,777,216: 64 to 16,384 tokens | 1,024 to 12,845,056: 1 to 12,544 tokens | 1,024 to 12,845,056: 1 to 12,544 tokens |
-| Video frames | 2 fps, 4 to 768 frames | 4 fps, 2 frames and up, no cap | 8 fps, 2 frames and up, no cap |
-| Pixels per video, all frames together | 25,165,824: 12,288 tokens | 128,450,560: 62,720 tokens | 128,450,560: 62,720 tokens |
-| Floor per frame pair | 1 token | 1 token | 1 token |
+| Setting                               | Stock                                     | K3 no-cap 4 fps                         | K3-mirror                               |
+| ------------------------------------- | ----------------------------------------- | --------------------------------------- | --------------------------------------- |
+| Pixels per image                      | 65,536 to 16,777,216: 64 to 16,384 tokens | 1,024 to 12,845,056: 1 to 12,544 tokens | 1,024 to 12,845,056: 1 to 12,544 tokens |
+| Video frames                          | 2 fps, 4 to 768 frames                    | 4 fps, 2 frames and up, no cap          | 8 fps, 2 frames and up, no cap          |
+| Pixels per video, all frames together | 25,165,824: 12,288 tokens                 | 128,450,560: 62,720 tokens              | 128,450,560: 62,720 tokens              |
+| Floor per frame pair                  | 1 token                                   | 1 token                                 | 1 token                                 |
 
 The suggestion is for long-context training: K3 no-cap 4 fps keeps sampling long videos at 4 fps, with no frame cap.
 
@@ -58,11 +59,11 @@ Both K3 presets were tested in the October 2026 high-resolution ablation: Qwen3-
 served with the stock processor files, not with a preset as in [step 4](#4-export-and-serve). Means over the SOP's 33
 VL benchmarks (mostly images and short clips), with the difference from the control:
 
-| Setting ([step 5](#5-evaluate)) | Budget-mode control | K3 no-cap 4 fps | K3-mirror |
-|---|---|---|---|
-| Main | 63.71 | 63.82 (+0.11) | 63.54 (−0.17) |
-| E3, 32 benchmarks | 59.66 | 59.69 (+0.03) | 59.58 (−0.08) |
-| E3 + `<think>` ban | 59.60 | 59.14 (−0.46) | 59.28 (−0.32) |
+| Setting ([step 5](#5-evaluate)) | Budget-mode control | K3 no-cap 4 fps | K3-mirror     |
+| ------------------------------- | ------------------- | --------------- | ------------- |
+| Main                            | 63.71               | 63.82 (+0.11)   | 63.54 (−0.17) |
+| E3, 32 benchmarks               | 59.66               | 59.69 (+0.03)   | 59.58 (−0.08) |
+| E3 + `<think>` ban              | 59.60               | 59.14 (−0.46)   | 59.28 (−0.32) |
 
 - **Level with the control** under Main and E3, within 0.17 points. With `<think>` banned both K3 presets scored lower,
   because the ban also removes uninvited reasoning that helps (step 5).
@@ -75,23 +76,25 @@ VL benchmarks (mostly images and short clips), with the difference from the cont
   Evaluate them as in [step 5](#5-evaluate).
 
 K3-mirror mirrors Kimi K3's media view, for distilling K3 traces:
+
 - small images are not upscaled;
 - an image keeps up to 12.8 MP;
 - a video gets 8 fps and K3's 655,360 × 14² pixels, with no frame cap and no upscaling of small frames, as K3.
 
 What each preset shows. These are computed with the real Qwen3-VL processor and the per_item code:
 
-| Item | Stock | K3 no-cap 4 fps | K3-mirror |
-|---|---|---|---|
-| 200×200 image | upscaled to 256×256: 64 tokens | 192×192: 36 tokens | 192×192: 36 tokens |
-| 3000×2048 photo | 3008×2048: 6,016 tokens | 3008×2048: 6,016 tokens | 3008×2048: 6,016 tokens |
-| 6000×4000 photo | 4992×3328: 16,224 tokens | 4384×2912: 12,467 tokens | 4384×2912: 12,467 tokens |
-| 720p video, 8 s | 16 frames at 1280×704: 7,040 tokens | 32 frames at 1280×704: 14,080 tokens | 64 frames at 1280×704: 28,160 tokens |
-| 720p video, 60 s | 120 frames at 608×320: 11,400 tokens | 240 frames at 960×544: 61,200 tokens | 480 frames at 672×384: 60,480 tokens |
-| 720p video, 2 min | 240 frames at 416×224: 10,920 tokens | 480 frames at 672×384: 60,480 tokens | 960 frames at 480×256: 57,600 tokens |
-| 720p video, 1 h | 768 frames at 224×128: 10,752 tokens | 14,400 frames at 96×64: 43,200 tokens | 28,800 frames at 64×32: 28,800 tokens |
+| Item              | Stock                                | K3 no-cap 4 fps                       | K3-mirror                             |
+| ----------------- | ------------------------------------ | ------------------------------------- | ------------------------------------- |
+| 200×200 image     | upscaled to 256×256: 64 tokens       | 192×192: 36 tokens                    | 192×192: 36 tokens                    |
+| 3000×2048 photo   | 3008×2048: 6,016 tokens              | 3008×2048: 6,016 tokens               | 3008×2048: 6,016 tokens               |
+| 6000×4000 photo   | 4992×3328: 16,224 tokens             | 4384×2912: 12,467 tokens              | 4384×2912: 12,467 tokens              |
+| 720p video, 8 s   | 16 frames at 1280×704: 7,040 tokens  | 32 frames at 1280×704: 14,080 tokens  | 64 frames at 1280×704: 28,160 tokens  |
+| 720p video, 60 s  | 120 frames at 608×320: 11,400 tokens | 240 frames at 960×544: 61,200 tokens  | 480 frames at 672×384: 60,480 tokens  |
+| 720p video, 2 min | 240 frames at 416×224: 10,920 tokens | 480 frames at 672×384: 60,480 tokens  | 960 frames at 480×256: 57,600 tokens  |
+| 720p video, 1 h   | 768 frames at 224×128: 10,752 tokens | 14,400 frames at 96×64: 43,200 tokens | 28,800 frames at 64×32: 28,800 tokens |
 
 K3 no-cap 4 fps keeps half of K3-mirror's frames:
+
 - **Short videos** that fit the budget at native size cost half the tokens (8 s: 14,080 instead of 28,160).
 - **From about 45 s to 5 min**, frames get about twice the pixels for about the same tokens. A 60-s 720p video gets 240
   frames at 960×544 instead of 480 at 672×384.
@@ -103,12 +106,12 @@ packed at 262,144 tokens. Its 71,108 text rows hold the same 630.6M tokens in ev
 The K3-mirror column used the preset's earlier 768-frame cap. Without the cap, videos over 96 s get more, smaller
 frames within the same 62,720-token budget: most cost less, and a few lengths up to 6% more.
 
-| | `budget`: 8,192 image / 8,192 video tokens, 4 fps | `per_item`, stock | `per_item`, K3 no-cap 4 fps | `per_item`, K3-mirror |
-|---|---|---|---|---|
-| Tokens of the 25,868 image rows | 61.4M | 63.9M | 63.1M | 63.1M |
-| Tokens of the 3,024 video rows | 20.2M | 22.0M | 77.6M | 96.8M |
-| All tokens | 712.2M | 716.5M | 771.4M | 790.6M |
-| Packs | 2,816 | 2,752 | 2,944 | 3,072 |
+|                                 | `budget`: 8,192 image / 8,192 video tokens, 4 fps | `per_item`, stock | `per_item`, K3 no-cap 4 fps | `per_item`, K3-mirror |
+| ------------------------------- | ------------------------------------------------- | ----------------- | --------------------------- | --------------------- |
+| Tokens of the 25,868 image rows | 61.4M                                             | 63.9M             | 63.1M                       | 63.1M                 |
+| Tokens of the 3,024 video rows  | 20.2M                                             | 22.0M             | 77.6M                       | 96.8M                 |
+| All tokens                      | 712.2M                                            | 716.5M            | 771.4M                      | 790.6M                |
+| Packs                           | 2,816                                             | 2,752             | 2,944                       | 3,072                 |
 
 ## Use a preset
 
@@ -180,6 +183,7 @@ dropped or truncated, never resized.
 ### 3. Pack offline
 
 See [offline packing](reasoner_offline_packing.md).
+
 - **Catalogs:** `per_item` changes the tokens of every media row, so it needs newly measured catalogs.
 - **Shared sources:** a catalog measured in `budget` mode, such as a shared replay's, does not validate under
   `per_item`. Pack every source of the run under `per_item` with the same model dir.
@@ -224,15 +228,16 @@ Report the default setting for every checkpoint. For a checkpoint trained with a
 above stock's 12,288 tokens, add the suggested one. Both run the same benchmarks, the SOP's 33. Use the same setting
 for every model you compare.
 
-| Setting | Role | Thinking | Decoding | Max output tokens |
-|---|---|---|---|---|
-| Main | Default: the Agentic SFT SOP's required Instruct evaluation (its 33 VL benchmarks) | off | greedy (temperature 0) | 8,192 |
-| E3 | Suggested when training used a video budget above stock's, as both K3 presets do | off | temperature 1.0, top_p 0.95, top_k 20 | 131,072 |
-| `<think>` ban | Option, on top of Main or E3 | off | as the base setting | as the base setting |
+| Setting       | Role                                                                               | Thinking | Decoding                              | Max output tokens   |
+| ------------- | ---------------------------------------------------------------------------------- | -------- | ------------------------------------- | ------------------- |
+| Main          | Default: the Agentic SFT SOP's required Instruct evaluation (its 33 VL benchmarks) | off      | greedy (temperature 0)                | 8,192               |
+| E3            | Suggested when training used a video budget above stock's, as both K3 presets do   | off      | temperature 1.0, top_p 0.95, top_k 20 | 131,072             |
+| `<think>` ban | Option, on top of Main or E3                                                       | off      | as the base setting                   | as the base setting |
 
 Why: these checkpoints often open `<think>` on their own with thinking off, and greedy replies then loop until the
 limit.
 The evidence comes from the October 2026 high-resolution ablation (setup and scores under [Presets](#presets)).
+
 - **How often:**
   - **MMSIVideoBench**, outside the SOP's 33: every arm trained with a per-video budget of 24,576 tokens or more
     opened `<think>` on 54–61% of prompts under greedy decoding. These include K3 no-cap 4 fps and K3-mirror with its

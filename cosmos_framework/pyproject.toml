@@ -96,11 +96,6 @@ dependencies = [
 [project.optional-dependencies]
 # Published ModelOpt FP8 uses the versioned TorchAO prototype tensor API.
 fp8 = ["torchao>=0.16.0,<0.19.0"]
-# Internal cosmos-framework packages the framework may use through their public interfaces (Liang Feng,
-# 2026-11-10, on !16290). They are separately installable from packages/ but not on PyPI, so they are
-# an opt-in extra rather than required dependencies; hosting under packages/ is not itself a boundary
-# violation (AGENTS.md, "Cosmos3 framework dependency boundary").
-internal = ["cosmos-data", "cosmos-internal-data-utils", "cosmos-model-arena", "cosmos-s3-utils", "launcher"]
 # Online inference server and its clients: inference/services/{ray_serve,submit,gradio_ui}.py.
 serve = [
     "fastapi",

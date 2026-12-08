@@ -33,11 +33,11 @@ camera or radar history: the model generates the radar from scratch. Clips with 
 real radar scans first, which makes the task much easier. Mixing the two groups hides how well the model does on its
 own, so the tool always reports, in this order:
 
-| Subset | Clips (held-out set) | Role |
-|---|---|---|
-| `no_prefix`, "No radar history" | `camera_condition_latents` = 0 (256) | **primary headline** |
-| `prefix`, "With radar history" | `camera_condition_latents` ≥ 1 (127) | secondary |
-| `all`, "All clips" | every clip (383) | the headline before the split |
+| Subset                          | Clips (held-out set)                 | Role                          |
+| ------------------------------- | ------------------------------------ | ----------------------------- |
+| `no_prefix`, "No radar history" | `camera_condition_latents` = 0 (256) | **primary headline**          |
+| `prefix`, "With radar history"  | `camera_condition_latents` ≥ 1 (127) | secondary                     |
+| `all`, "All clips"              | every clip (383)                     | the headline before the split |
 
 Each subset computes the Strict F1 **and** the ceiling over its own clips only.
 
@@ -108,11 +108,11 @@ flowchart LR
 
 With the default ceiling (`ceiling_v2`), the official gate v2 (`sn_snrrange_sd`), 383 held-out clips:
 
-| Subset | V1 → v8 tokenizer 30k RAW | Difference [95% CI] |
-|---|---|---|
-| No radar history (256 clips, primary) | 0.2352 → 0.2674 | +0.0322 [+0.0230, +0.0416] |
-| With radar history (127 clips) | 0.4431 → 0.5311 | +0.0879 [+0.0741, +0.1006] |
-| All clips (383 clips) | 0.3040 → 0.3544 | +0.0503 [+0.0416, +0.0587] |
+| Subset                                | V1 → v8 tokenizer 30k RAW | Difference [95% CI]        |
+| ------------------------------------- | ------------------------- | -------------------------- |
+| No radar history (256 clips, primary) | 0.2352 → 0.2674           | +0.0322 [+0.0230, +0.0416] |
+| With radar history (127 clips)        | 0.4431 → 0.5311           | +0.0879 [+0.0741, +0.1006] |
+| All clips (383 clips)                 | 0.3040 → 0.3544           | +0.0503 [+0.0416, +0.0587] |
 
 Gate v1 (`sn_osnr_sd`; count files from `dit_headline_counts --gate-metric sn_osnr_sd`, read with `--gate s`) reproduces
 the numbers published under it: no radar history 0.2328 → 0.2689, +0.0361 [+0.0265, +0.0460]; with radar history
@@ -160,14 +160,14 @@ python -m cosmos_framework.tools.tokenizer.radar.dit_headline_kpi \
 One JSON file per clip, with the clip `key` and counts summed over the clip's scored scans, for gate prefix `G`
 (other fields are ignored):
 
-| Field | Meaning |
-|---|---|
-| `key` | clip key, as in the manifest (`<drive>_<start>_<end>`) |
-| `cutoff` | optional (written by `dit_headline_counts`): the decoder cut-off the dump was thresholded at, from the calibrated re-decode's `MANIFEST.json` (`mode`, `tau`, `edge`, ...), or `null`. All files of a model must agree; it decides whether the model is a result (see "Calibrated cut-off") |
-| `all\|scans` | scored scans; a file with 0 must have every other counter 0 too (including the persistent ones), else it is refused |
-| `all\|G_dit_tp`, `all\|G_dit_npred`, `all\|G_dit_ngt` | generated vs real: matched pairs, generated points, real points |
-| `all\|G_lag1v2_tp`, `all\|G_lag1v2_npred`, `all\|G_lag1v2_ngt` | `ceiling_v2` (previous real scan vs real scan): the same three counts |
-| `all\|G_lag1_tp`, `all\|G_lag1_npred`, `all\|G_lag1_ngt` | `ceiling_v1`: the same three counts (read only with `--ceiling ceiling_v1`) |
+| Field                                                          | Meaning                                                                                                                                                                                                                                                                                     |
+| -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `key`                                                          | clip key, as in the manifest (`<drive>_<start>_<end>`)                                                                                                                                                                                                                                      |
+| `cutoff`                                                       | optional (written by `dit_headline_counts`): the decoder cut-off the dump was thresholded at, from the calibrated re-decode's `MANIFEST.json` (`mode`, `tau`, `edge`, ...), or `null`. All files of a model must agree; it decides whether the model is a result (see "Calibrated cut-off") |
+| `all\|scans`                                                   | scored scans; a file with 0 must have every other counter 0 too (including the persistent ones), else it is refused                                                                                                                                                                         |
+| `all\|G_dit_tp`, `all\|G_dit_npred`, `all\|G_dit_ngt`          | generated vs real: matched pairs, generated points, real points                                                                                                                                                                                                                             |
+| `all\|G_lag1v2_tp`, `all\|G_lag1v2_npred`, `all\|G_lag1v2_ngt` | `ceiling_v2` (previous real scan vs real scan): the same three counts                                                                                                                                                                                                                       |
+| `all\|G_lag1_tp`, `all\|G_lag1_npred`, `all\|G_lag1_ngt`       | `ceiling_v1`: the same three counts (read only with `--ceiling ceiling_v1`)                                                                                                                                                                                                                 |
 
 A count file without the counters of the chosen ceiling is an error, never a silent fallback to the other definition.
 
@@ -194,13 +194,13 @@ Generated points are matched one-to-one to *all* real points with the official g
 For one point set, F1 = (matched real points + matched generated points) ÷ (real points + generated points) of that
 set. Per point set, the tool reports:
 
-| Field | Meaning |
-|---|---|
-| `max_f1`, `cutoff_at_max`, `ratio_at_max` | the best F1 over the sweep, the cut-off where it occurs, and generated ÷ real points there |
-| `density_f1`, `density_ratio` | F1 and generated ÷ real points at the density-matched cut-off (the headline's) |
-| `max_minus_density_f1` | `max_f1` − `density_f1`, signed: roughly what a per-set cut-off could add. The density-matched cut-off usually falls between grid points, so this can be slightly negative |
-| `ap`, `max_recall` | average precision over the sweep (an area from recall 0 up to `max_recall`, the highest recall on the grid; for all points that is the lowest cut-off's) |
-| `grade` | `decision-grade` if the set meets the floor (1,000 scans, 100,000 real points, 50 clips, 50 drives), else `indicative` |
+| Field                                     | Meaning                                                                                                                                                                    |
+| ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `max_f1`, `cutoff_at_max`, `ratio_at_max` | the best F1 over the sweep, the cut-off where it occurs, and generated ÷ real points there                                                                                 |
+| `density_f1`, `density_ratio`             | F1 and generated ÷ real points at the density-matched cut-off (the headline's)                                                                                             |
+| `max_minus_density_f1`                    | `max_f1` − `density_f1`, signed: roughly what a per-set cut-off could add. The density-matched cut-off usually falls between grid points, so this can be slightly negative |
+| `ap`, `max_recall`                        | average precision over the sweep (an area from recall 0 up to `max_recall`, the highest recall on the grid; for all points that is the lowest cut-off's)                   |
+| `grade`                                   | `decision-grade` if the set meets the floor (1,000 scans, 100,000 real points, 50 clips, 50 drives), else `indicative`                                                     |
 
 Per model and subset, `cutoff_gap_moving_minus_stationary` gives the gap between the two best cut-offs with a 95% drive
 bootstrap CI. Per pair, `max_f1`, `ap` and `density_f1` get paired differences with drive-bootstrap CIs (each resample
@@ -215,26 +215,26 @@ the same either way.
 Example, all 383 held-out clips, DiT 10k. Stationary and overall points pass the floor in every subset and are in the
 main table:
 
-| | v8 tokenizer 30k RAW | V1 tokenizer |
-|---|---|---|
-| Stationary: max F1 at cut-off (point ratio) | 0.2097 at 0.275 (0.92×) | 0.1761 at 0.825 (1.16×) |
-| Overall: max F1 at cut-off (point ratio) | 0.2082 at 0.275 (0.91×) | 0.1759 at 0.825 (1.16×) |
-| Density-matched cut-off: F1 stationary / overall | 0.214: 0.2086 / 0.2072 | 0.950: 0.1759 / 0.1758 |
-| Point ratio there, stationary | 1.04× | 1.13× |
-| AP stationary / overall | 0.0694 / 0.0683 | 0.0325 / 0.0325 |
-| Stationary sample size | 383 clips, 383 drives, 4,596 scans, 2.04M real points | 383 clips, 383 drives, 4,596 scans, 2.05M real points |
+|                                                  | v8 tokenizer 30k RAW                                  | V1 tokenizer                                          |
+| ------------------------------------------------ | ----------------------------------------------------- | ----------------------------------------------------- |
+| Stationary: max F1 at cut-off (point ratio)      | 0.2097 at 0.275 (0.92×)                               | 0.1761 at 0.825 (1.16×)                               |
+| Overall: max F1 at cut-off (point ratio)         | 0.2082 at 0.275 (0.91×)                               | 0.1759 at 0.825 (1.16×)                               |
+| Density-matched cut-off: F1 stationary / overall | 0.214: 0.2086 / 0.2072                                | 0.950: 0.1759 / 0.1758                                |
+| Point ratio there, stationary                    | 1.04×                                                 | 1.13×                                                 |
+| AP stationary / overall                          | 0.0694 / 0.0683                                       | 0.0325 / 0.0325                                       |
+| Stationary sample size                           | 383 clips, 383 drives, 4,596 scans, 2.04M real points | 383 clips, 383 drives, 4,596 scans, 2.05M real points |
 
 **Appendix: below the display floor (not a result).** Moving points are below the 100,000-point floor in every subset,
 so their numbers, and the moving − stationary cut-off gap (which needs both sets at the floor), are only in the
 sweep's appendix:
 
-| | v8 tokenizer 30k RAW | V1 tokenizer |
-|---|---|---|
-| Moving: max F1 at cut-off (point ratio) | 0.1660 at 0.100 (1.03×) | 0.1723 at 0.075 (1.08×) |
-| Moving at the density-matched cut-off: F1 (point ratio) | 0.1634 (0.74×) | 0.1719 (1.00×) |
-| AP moving | 0.0408 | 0.0309 |
-| Best cut-off, moving − stationary [95% CI] | −0.175 [−0.200, −0.125] | −0.750 [−0.800, +0.150] |
-| Moving sample size | 314 clips, 314 drives, 3,768 scans, 75,661 real points | 310 clips, 310 drives, 3,720 scans, 70,324 real points |
+|                                                         | v8 tokenizer 30k RAW                                   | V1 tokenizer                                           |
+| ------------------------------------------------------- | ------------------------------------------------------ | ------------------------------------------------------ |
+| Moving: max F1 at cut-off (point ratio)                 | 0.1660 at 0.100 (1.03×)                                | 0.1723 at 0.075 (1.08×)                                |
+| Moving at the density-matched cut-off: F1 (point ratio) | 0.1634 (0.74×)                                         | 0.1719 (1.00×)                                         |
+| AP moving                                               | 0.0408                                                 | 0.0309                                                 |
+| Best cut-off, moving − stationary [95% CI]              | −0.175 [−0.200, −0.125]                                | −0.750 [−0.800, +0.150]                                |
+| Moving sample size                                      | 314 clips, 314 drives, 3,768 scans, 75,661 real points | 310 clips, 310 drives, 3,720 scans, 70,324 real points |
 
 How to read it (the moving numbers are indicative only): the v8 model under-generates on moving objects at its
 headline cut-off (0.74× the real points), and moving points would prefer a lower cut-off than stationary points (0.100
@@ -246,17 +246,17 @@ best cut-off is therefore not meaningful (note the wide CI).
 
 One JSON file per clip (other fields are ignored), counts summed over the clip's scored scans, official gate:
 
-| Field | Meaning |
-|---|---|
-| `key` | clip key, as in the manifest |
-| `cutoffs` | the sweep grid, strictly increasing; the same in every file of an arm and in both arms of a pair |
-| `density_cutoff` | the arm's density-matched cut-off; the same in every file of an arm |
-| `scans`, `real_points`, `real_points_moving` | scored scans, real points, real points inside a moving-object box; a file with `scans` 0 must have every counter 0, else it is refused |
-| `ceiling_tp`, `ceiling_npred`, `ceiling_ngt` | the ceiling's counts (previous real scan vs real scan) |
-| `sweep_tp`, `sweep_npred` | per cut-off (one value per `cutoffs` entry): matched pairs, generated points |
-| `sweep_tp_real_moving`, `sweep_tp_gen_moving` | per cut-off: matched pairs whose real point / generated point is moving |
-| `sweep_npred_moving` | per cut-off: generated points inside a moving-object box |
-| `density_tp`, `density_npred`, `density_tp_real_moving`, `density_tp_gen_moving`, `density_npred_moving` | the same five counts at `density_cutoff` |
+| Field                                                                                                    | Meaning                                                                                                                                |
+| -------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `key`                                                                                                    | clip key, as in the manifest                                                                                                           |
+| `cutoffs`                                                                                                | the sweep grid, strictly increasing; the same in every file of an arm and in both arms of a pair                                       |
+| `density_cutoff`                                                                                         | the arm's density-matched cut-off; the same in every file of an arm                                                                    |
+| `scans`, `real_points`, `real_points_moving`                                                             | scored scans, real points, real points inside a moving-object box; a file with `scans` 0 must have every counter 0, else it is refused |
+| `ceiling_tp`, `ceiling_npred`, `ceiling_ngt`                                                             | the ceiling's counts (previous real scan vs real scan)                                                                                 |
+| `sweep_tp`, `sweep_npred`                                                                                | per cut-off (one value per `cutoffs` entry): matched pairs, generated points                                                           |
+| `sweep_tp_real_moving`, `sweep_tp_gen_moving`                                                            | per cut-off: matched pairs whose real point / generated point is moving                                                                |
+| `sweep_npred_moving`                                                                                     | per cut-off: generated points inside a moving-object box                                                                               |
+| `density_tp`, `density_npred`, `density_tp_real_moving`, `density_tp_gen_moving`, `density_npred_moving` | the same five counts at `density_cutoff`                                                                                               |
 
 Stationary counts are the overall counts minus the moving ones. Like the headline counts, these files come from the
 radar team's counting step, which is not in this repository yet. The example above was counted with it and reproduces
@@ -289,31 +289,31 @@ flowchart LR
     CEIL --> S
 ```
 
-| Function | What it does |
-|---|---|
-| `density_cutoff(cutoffs, n_pred, n_real, target=1.0) -> Cutoff` | the cut-off where generated ÷ real points (pooled over calibration clips) crosses `target`: linear interpolation in the first grid interval below it; clamped to the grid edge and flagged in `Cutoff.edge` when out of reach |
-| `operating_points(cutoffs, n_pred, n_real, ratios=(1.0, 1.1, 1.2)) -> dict[float, Cutoff]` | `tau*` (1.0) and the recall-leaning points |
-| `average_precision(precision, recall) -> ndarray` | partial AP over a sweep (cut-offs ascending): running-max precision integrated over recall from 0 to the recall at the lowest cut-off |
-| `f1_optimal(cutoffs, f1_curve) -> (index, cutoff, max_f1)` | the best cut-off; the lowest wins a tie |
-| `operating_point_diagnostic(counts, cutoffs) -> dict` | everything in the table of the diagnostic above, per point set |
-| `validate_sweep_counts(counts, name)` | raises if matched points exceed generated / real points, or moving counts exceed totals |
-| `f1`, `set_f1`, `precision_recall` | F1 on pooled counts, F1 of one point set, precision (1 when nothing is generated) and recall |
-| `match(pred, gt, ambiguity, metric="sn_snrrange_sd")`, `match_counts(...)` | one-to-one matching with an official gate (default gate v2; `"sn_osnr_sd"` = gate v1), and its (matched, predicted, real) counts |
-| `scan_intervals_s(n, sensor_timestamp_us, scan_index)` | time between consecutive scans: sensor timestamps, else radar cycles × 50 ms, else 50 ms |
-| `fit_sensor_velocity`, `register_heading`, `clip_motion(...) -> ClipMotion` | the radar's planar motion per scan from the map control raster (velocity incl. lateral, heading) |
-| `dit_headline_counts --motion-cache DIR` | one fitted motion per clip for the ceiling, shared by every arm (the map control raster differs between arms: plain map vs track-fit map). The first dump of a clip writes it, later dumps read it; the official cache is `ceiling-v2-motion`. Without the flag each dump's own raster is used, and the ceiling differs by about 1e-4 relative between arms |
-| `static_value`, `static_mask_v2`, `rewrap_doppler`, `compensate_rigid` | static-world Doppler for a velocity vector; static points; re-wrapping into another ambiguity; rigid planar compensation |
-| `ceiling_cloud_v2(previous, motion, t_from, t_to, a_from, a_to)`, `ceiling_counts_v2(real, ego_mps, ambiguity, motion, scans)` | `ceiling_v2`'s prediction of the current scan, and a clip's counts in the fields `ceiling_tp`, `ceiling_npred`, `ceiling_ngt` |
-| `ceiling_cloud_v1`, `ceiling_counts_v1(real, ego_mps, ambiguity, period_s, scans)`, `compensate`, `static_mask`, `compensate_static`, `scan_period_s`, `travel_m` | `ceiling_v1`, unchanged |
+| Function                                                                                                                                                          | What it does                                                                                                                                                                                                                                                                                                                                                |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `density_cutoff(cutoffs, n_pred, n_real, target=1.0) -> Cutoff`                                                                                                   | the cut-off where generated ÷ real points (pooled over calibration clips) crosses `target`: linear interpolation in the first grid interval below it; clamped to the grid edge and flagged in `Cutoff.edge` when out of reach                                                                                                                               |
+| `operating_points(cutoffs, n_pred, n_real, ratios=(1.0, 1.1, 1.2)) -> dict[float, Cutoff]`                                                                        | `tau*` (1.0) and the recall-leaning points                                                                                                                                                                                                                                                                                                                  |
+| `average_precision(precision, recall) -> ndarray`                                                                                                                 | partial AP over a sweep (cut-offs ascending): running-max precision integrated over recall from 0 to the recall at the lowest cut-off                                                                                                                                                                                                                       |
+| `f1_optimal(cutoffs, f1_curve) -> (index, cutoff, max_f1)`                                                                                                        | the best cut-off; the lowest wins a tie                                                                                                                                                                                                                                                                                                                     |
+| `operating_point_diagnostic(counts, cutoffs) -> dict`                                                                                                             | everything in the table of the diagnostic above, per point set                                                                                                                                                                                                                                                                                              |
+| `validate_sweep_counts(counts, name)`                                                                                                                             | raises if matched points exceed generated / real points, or moving counts exceed totals                                                                                                                                                                                                                                                                     |
+| `f1`, `set_f1`, `precision_recall`                                                                                                                                | F1 on pooled counts, F1 of one point set, precision (1 when nothing is generated) and recall                                                                                                                                                                                                                                                                |
+| `match(pred, gt, ambiguity, metric="sn_snrrange_sd")`, `match_counts(...)`                                                                                        | one-to-one matching with an official gate (default gate v2; `"sn_osnr_sd"` = gate v1), and its (matched, predicted, real) counts                                                                                                                                                                                                                            |
+| `scan_intervals_s(n, sensor_timestamp_us, scan_index)`                                                                                                            | time between consecutive scans: sensor timestamps, else radar cycles × 50 ms, else 50 ms                                                                                                                                                                                                                                                                    |
+| `fit_sensor_velocity`, `register_heading`, `clip_motion(...) -> ClipMotion`                                                                                       | the radar's planar motion per scan from the map control raster (velocity incl. lateral, heading)                                                                                                                                                                                                                                                            |
+| `dit_headline_counts --motion-cache DIR`                                                                                                                          | one fitted motion per clip for the ceiling, shared by every arm (the map control raster differs between arms: plain map vs track-fit map). The first dump of a clip writes it, later dumps read it; the official cache is `ceiling-v2-motion`. Without the flag each dump's own raster is used, and the ceiling differs by about 1e-4 relative between arms |
+| `static_value`, `static_mask_v2`, `rewrap_doppler`, `compensate_rigid`                                                                                            | static-world Doppler for a velocity vector; static points; re-wrapping into another ambiguity; rigid planar compensation                                                                                                                                                                                                                                    |
+| `ceiling_cloud_v2(previous, motion, t_from, t_to, a_from, a_to)`, `ceiling_counts_v2(real, ego_mps, ambiguity, motion, scans)`                                    | `ceiling_v2`'s prediction of the current scan, and a clip's counts in the fields `ceiling_tp`, `ceiling_npred`, `ceiling_ngt`                                                                                                                                                                                                                               |
+| `ceiling_cloud_v1`, `ceiling_counts_v1(real, ego_mps, ambiguity, period_s, scans)`, `compensate`, `static_mask`, `compensate_static`, `scan_period_s`, `travel_m` | `ceiling_v1`, unchanged                                                                                                                                                                                                                                                                                                                                     |
 
 ### Ceiling definitions
 
-| | `ceiling_v1` (published up to 2026-11-05) | `ceiling_v2` (default) |
-|---|---|---|
-| Static points: motion | straight line along the boresight at the ego speed | planar rotation + translation: heading change from registering the map raster of scan t−1 on scan t; sensor velocity (vx, vy) fitted to the map raster's predicted Doppler (includes yaw rate × lever arm and mount yaw) |
-| Time between scans | clip mean from the rounded camera frame ids (off by up to 4%) | the two scans' sensor timestamps (else radar cycles × 50 ms) |
-| Static / moving split | `−v_ego cos(az)` | `−(vx cos az + vy sin az) cos(el)` |
-| Moving points | kept as measured, Doppler still wrapped with scan t−1's ambiguity | kept at the measured position; Doppler unfolded around the static-world value and re-wrapped with scan t's ambiguity |
+|                       | `ceiling_v1` (published up to 2026-11-05)                         | `ceiling_v2` (default)                                                                                                                                                                                                   |
+| --------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Static points: motion | straight line along the boresight at the ego speed                | planar rotation + translation: heading change from registering the map raster of scan t−1 on scan t; sensor velocity (vx, vy) fitted to the map raster's predicted Doppler (includes yaw rate × lever arm and mount yaw) |
+| Time between scans    | clip mean from the rounded camera frame ids (off by up to 4%)     | the two scans' sensor timestamps (else radar cycles × 50 ms)                                                                                                                                                             |
+| Static / moving split | `−v_ego cos(az)`                                                  | `−(vx cos az + vy sin az) cos(el)`                                                                                                                                                                                       |
+| Moving points         | kept as measured, Doppler still wrapped with scan t−1's ambiguity | kept at the measured position; Doppler unfolded around the static-world value and re-wrapped with scan t's ambiguity                                                                                                     |
 
 The movers' re-wrap is exact only for movers within half an ambiguity (about ±9–12 m/s) of the static-world value,
 such as crossing or slow oncoming traffic. Traffic driving ahead at about the ego's speed is outside that window and
@@ -362,10 +362,10 @@ the file is refused.
 Held-out example, all 383 clips, DiT 10k (research counts; the framework function reproduces them exactly on the
 clips checked):
 
-| Arm | Strict F1 ÷ ceiling | Persistent recall ÷ ceiling | Persistent F1 ÷ ceiling |
-|---|---|---|---|
-| V1 tokenizer | 0.303 | 0.303 | 0.267 |
-| v8 tokenizer 40k RAW | 0.379 | 0.364 | 0.348 |
+| Arm                  | Strict F1 ÷ ceiling | Persistent recall ÷ ceiling | Persistent F1 ÷ ceiling |
+| -------------------- | ------------------- | --------------------------- | ----------------------- |
+| V1 tokenizer         | 0.303               | 0.303                       | 0.267                   |
+| v8 tokenizer 40k RAW | 0.379               | 0.364                       | 0.348                   |
 
 The ranking and every paired verdict are the same as the headline's. Persistent F1 does not close the gap to the
 ceiling, so the model misses stable returns, not only radar flicker.

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
 """The inference construction binds a loaded sound tokenizer with the original ``set_up_tokenizers`` checks (RF-032-7 S1).
 
 Uses the real ``MoTPipeline`` through ``InferencePipelineConstruction`` with the tiny fakes of ``pipeline_scope_test``:

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
 """Export metadata for the Run5 Qwen3-VL MoE + Qwen3-Omni audio adapter."""
 
 import json

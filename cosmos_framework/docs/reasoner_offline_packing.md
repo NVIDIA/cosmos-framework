@@ -77,15 +77,15 @@ Follow these rules when you run this tool for someone:
 
 Under one output root:
 
-| Path | Content |
-|---|---|
-| `plan.json` | Frozen epoch: streams, weights, seeded draws, train/validation split, segments, packing settings |
-| `preprocessing.json` | Resolved training augmentors, processor file hashes and code revision |
-| `selections/` | Per stream, the seeded draw order mapped to physical source rows: training draws, then validation draws |
-| `measurements/` | Exact token and supervised-token counts for every selected row |
-| `segments/<k>/` | Sample catalogs, the canonical pack plan, `PACKED.json` (with its role), `exclusions.parquet`. Training segments are `0 .. K-1`; with a split, segment `K` is the validation set |
-| `schedules/<topology>/` | Training: readiness receipts, `schedule_through_<k>.json`, `LATEST.json` |
-| `schedules/<topology>/validation/` | Validation: one receipt, `schedule_through_0000.json`, `LATEST.json` |
+| Path                               | Content                                                                                                                                                                          |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `plan.json`                        | Frozen epoch: streams, weights, seeded draws, train/validation split, segments, packing settings                                                                                 |
+| `preprocessing.json`               | Resolved training augmentors, processor file hashes and code revision                                                                                                            |
+| `selections/`                      | Per stream, the seeded draw order mapped to physical source rows: training draws, then validation draws                                                                          |
+| `measurements/`                    | Exact token and supervised-token counts for every selected row                                                                                                                   |
+| `segments/<k>/`                    | Sample catalogs, the canonical pack plan, `PACKED.json` (with its role), `exclusions.parquet`. Training segments are `0 .. K-1`; with a split, segment `K` is the validation set |
+| `schedules/<topology>/`            | Training: readiness receipts, `schedule_through_<k>.json`, `LATEST.json`                                                                                                         |
+| `schedules/<topology>/validation/` | Validation: one receipt, `schedule_through_0000.json`, `LATEST.json`                                                                                                             |
 
 Training reads the schedule with the segmented packed Lance loader
 (`data_train=lance_segmented_pack_schedule` with
@@ -385,9 +385,9 @@ the offline membership plan.
 A training run with validation reads, for one topology `<topology>` =
 `ldp<LOGICAL_DP>_w<WORKERS>_cp<CP>`:
 
-| Input | File |
-|---|---|
-| Training schedule | `schedule_path` in `<root>/schedules/<topology>/LATEST.json` |
+| Input               | File                                                                    |
+| ------------------- | ----------------------------------------------------------------------- |
+| Training schedule   | `schedule_path` in `<root>/schedules/<topology>/LATEST.json`            |
 | Validation schedule | `schedule_path` in `<root>/schedules/<topology>/validation/LATEST.json` |
 
 Both are `lance_segmented_offline_packs_v2` schedules; every segment points to an
@@ -450,7 +450,6 @@ The training schedule has the same fields with `"role": "train"`, one segment pe
 packed training segment, and grows as segments are published. Each segment's
 `PACKED.json` also records `role` and `split`.
 
-
 ## Mix independently prepared pack sources
 
 Use this optional training loader to reuse shared old-data packs and separately
@@ -494,7 +493,6 @@ Use normal full-state checkpoint/resume. The cursor binds the ordered source
 list, schedules, receipts, artifacts, shuffle seeds and data partitioning. Keep
 those inputs fixed on resume. Switching an existing segmented run to this loader
 requires a new run with model-only loading.
-
 
 ### Explicit runtime mismatch options
 

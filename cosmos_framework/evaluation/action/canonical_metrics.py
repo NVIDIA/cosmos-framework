@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: OpenMDW-1.1
+# The original NVIDIA source is also available under Apache-2.0.
 """Canonical unified-v1 Action metrics, using the camera evaluation protocol.
 
 Camera-slot rows are projected only for scoring. The model's camera-major representation is unchanged.

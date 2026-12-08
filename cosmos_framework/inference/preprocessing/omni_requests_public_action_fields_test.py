@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: OpenMDW-1.1
+# The original NVIDIA source is also available under Apache-2.0.
 """The public action request spellings ``action_chunk_size`` / ``image_size`` (``inputs/omni/action_*.json`` on
 NVIDIA/cosmos-framework main, ``docs/inference.md`` "Action") keep working on the framework request schema, which
 names them ``num_frames`` / ``resolution`` and otherwise forbids unknown fields."""

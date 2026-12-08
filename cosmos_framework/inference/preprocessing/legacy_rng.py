@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
 """The original's incidental draws from the process generator, replayed so generator-dependent encodes match it bit-for-bit.
 
 ``packages/cosmos3/cosmos3/inference.py`` builds every regular sample under ``with torch.device(device)`` (``:2238``) and

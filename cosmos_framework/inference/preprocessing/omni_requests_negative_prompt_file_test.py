@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: OpenMDW-1.1
+# The original NVIDIA source is also available under Apache-2.0.
 """Transfer request specs on NVIDIA/cosmos-framework main (the transfer skill's ``framework-specs/*.json`` and the
 cookbook specs) name their negative caption with ``negative_prompt_file``. The framework request schema accepts
 it with the public lookup order: launch folder, spec folder, then a bare filename under ``defaults/``."""

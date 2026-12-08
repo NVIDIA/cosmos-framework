@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
 """The executor's sampling scope restores the process generators for a training owner only (RF-032-7 S5).
 
 The original inference path (``inference.py`` -> ``OmniMoTModel.generate_samples_from_batch`` at T) never forked or restored

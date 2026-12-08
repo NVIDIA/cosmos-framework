@@ -37,14 +37,14 @@ The recipe does not include H100 adaptation or a cluster launch script.
 
 ## Policy and normalization
 
-| Region | Config field | Raw weight |
-| --- | --- | ---: |
-| Background | `background` | 0.25 |
-| Ordinary foreground | `foreground` | 1 |
-| Specifically colored signs | `specific_sign` | 4 |
-| Known lights, including recognized off faces | `known_light` | 4 |
-| Unknown-gray light faces | `unknown_light` | 4 |
-| Generic bright-blue signs | `generic_sign` | 4 |
+| Region                                       | Config field    | Raw weight |
+| -------------------------------------------- | --------------- | ---------: |
+| Background                                   | `background`    |       0.25 |
+| Ordinary foreground                          | `foreground`    |          1 |
+| Specifically colored signs                   | `specific_sign` |          4 |
+| Known lights, including recognized off faces | `known_light`   |          4 |
+| Unknown-gray light faces                     | `unknown_light` |          4 |
+| Generic bright-blue signs                    | `generic_sign`  |          4 |
 
 Override these under `executor.config.spatial_loss.group_weights`. The multiview
 dataset's `wsm_loss_config` controls palette matching and the mask grid. A recipe

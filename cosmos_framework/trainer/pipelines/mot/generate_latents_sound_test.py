@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
 """CPU regression of sound (T2VS / V2VS) through ``MoTPipelineExecutor.generate_latents`` (RF-032-7 S3).
 
 Reuses the tiny deterministic composition of ``generate_latents_regression_test.py`` (fake chat tokenizer, fake causal VAE,

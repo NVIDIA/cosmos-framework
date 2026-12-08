@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
 """The converters' view of the source model after the legacy HF wrapper's retirement (RF-032-4 section 41.4).
 
 Legacy ``packages/cosmos3/cosmos3/model.py`` wrapped the training model in a ``transformers.PreTrainedModel``

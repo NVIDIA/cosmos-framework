@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
 """``source_model``: the document side of the retired HF wrapper's surface (RF-032-4 section 41.4; shadow venue)."""
 
 from __future__ import annotations

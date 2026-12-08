@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
 """Sound (T2VS / V2VS) on the inference route: the sound block of ``generate_latents`` as the original laid it out.
 
 Pattern of ``action_generation.py``: new behaviour in this module, thin hooks in ``executor.generate_latents``,

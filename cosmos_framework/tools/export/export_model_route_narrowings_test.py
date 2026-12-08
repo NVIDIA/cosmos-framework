@@ -1,17 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-# http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-License-Identifier: OpenMDW-1.1
 """G2a: the declared narrowing of the route copy of export_model (no model construction) is refused with a message before any
 output is written; the legacy defaults (streamed weights) and legacy's S3 inputs (``--download-reasoner-checkpoint``; an ``s3://``
 DCP is not this check's concern, see ``export_model_execution_test.py``) pass; the import-time script initialization leaves an

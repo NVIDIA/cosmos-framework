@@ -46,13 +46,13 @@ and `moe_precision` on the text config. MoT exposes these through
 When towers have different token counts, pass `prepare_moe` a mapping from every
 expert module's name (as returned by `named_modules`) to its token count.
 
-| Backend | Precision | Scope |
-|---|---|---|
-| `native` | Native tensor dtype | Training and inference |
-| `deep_gemm` | BF16 | Local SM10x inference |
-| `flash_infer_cutedsl` | BF16 | Local SM100 inference; `MEGA_NO_DIST=1` required before import |
-| `flash_infer_cutlass` | BF16 / explicit NVFP4 | Architectures supported by the installed pinned backend |
-| `auto` | BF16 | DeepGEMM, CuTeDSL, CUTLASS, then native |
+| Backend               | Precision             | Scope                                                          |
+| --------------------- | --------------------- | -------------------------------------------------------------- |
+| `native`              | Native tensor dtype   | Training and inference                                         |
+| `deep_gemm`           | BF16                  | Local SM10x inference                                          |
+| `flash_infer_cutedsl` | BF16                  | Local SM100 inference; `MEGA_NO_DIST=1` required before import |
+| `flash_infer_cutlass` | BF16 / explicit NVFP4 | Architectures supported by the installed pinned backend        |
+| `auto`                | BF16                  | DeepGEMM, CuTeDSL, CUTLASS, then native                        |
 
 `auto` is a deterministic compatibility preference, not a claim of the fastest
 kernel for every shape. Only known incompatibilities and missing imports cause
@@ -143,7 +143,6 @@ COSMOS_MOE_GPU_TEST=1 MEGA_NO_DIST=1 python -m pytest -q \
     projects/cosmos3/cosmos3/models/moe/interface_test.py \
     projects/cosmos3/cosmos3/models/moe/adapter_gpu_test.py
 ```
-
 
 ## Persistent full-model inference benchmark
 

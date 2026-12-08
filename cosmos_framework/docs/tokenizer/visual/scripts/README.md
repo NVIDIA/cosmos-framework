@@ -22,4 +22,3 @@ Prefer module invocation for Python scripts when possible:
 ```bash
 python -m cosmos_framework.tools.tokenizer.visual.compare_recon_eval_results --help
 ```
-
