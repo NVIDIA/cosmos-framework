@@ -1,7 +1,7 @@
 {
  "_destination_dir": "cosmos_framework",
  "_file_count": 2556,
- "_generated_at": "2026-12-08T08:55:06Z",
+ "_generated_at": "2026-12-08T09:39:56Z",
  "_source_dir": "projects/cosmos3/cosmos_framework",
  "files": {
   "projects/cosmos3/cosmos_framework/__init__.py": {
@@ -5982,7 +5982,7 @@
   },
   "projects/cosmos3/cosmos_framework/model/attention/attention_test.py": {
    "destination": "cosmos_framework/model/attention/attention_test.py",
-   "sha256": "d81e7debca7b335e4507215a8105f977d40efa91057a568991d6156cf7b97b8a"
+   "sha256": "1e23147b0f36f6eee554ea569ce8104c1402e5a21c94fa5d294ff755a1db8a57"
   },
   "projects/cosmos3/cosmos_framework/model/attention/backends.py": {
    "destination": "cosmos_framework/model/attention/backends.py",
@@ -6386,7 +6386,7 @@
   },
   "projects/cosmos3/cosmos_framework/model/mot/attention/multiview_attention.py": {
    "destination": "cosmos_framework/model/mot/attention/multiview_attention.py",
-   "sha256": "7374e4b0a66b1684297a0ef080bf77220ed7ee417886412a44e663c5b5f8416c"
+   "sha256": "2b81cdd6ba667537f41d952a730a0330c6b437c143d06d9771152054e6c84006"
   },
   "projects/cosmos3/cosmos_framework/model/mot/attention/multiview_attention_test.py": {
    "destination": "cosmos_framework/model/mot/attention/multiview_attention_test.py",

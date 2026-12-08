@@ -458,16 +458,16 @@ def test_use_varlen_stays_varlen_for_caption_offsets_without_grad() -> None:
 
 
 @pytest.mark.L0
+@pytest.mark.parametrize("caption_lens", [None, [[3, 5]]], ids=["sample", "per-view"])
 def test_und_self_attention_passes_caption_boundaries_during_single_sample_inference(
     monkeypatch: pytest.MonkeyPatch,
+    caption_lens: list[list[int]] | None,
 ) -> None:
     """The no-grad B=1 fast path still hands all caption ranges to causal attention.
 
-    Asked of the multiview pathway's shared UND pass, which is where per-view captions live:
-    a pack only carries their boundaries under separate_view_text_tokenization, and that is
-    admitted on the multiview pathway alone.
+    Ordinary captions keep the dense causal backend choice. Per-view captions give each
+    camera its own document boundaries.
     """
-    caption_lens = [[3, 5]]
     und_indexes = torch.arange(8, dtype=torch.long)  # [N_und]
     gen_indexes = torch.arange(8, 16, dtype=torch.long)  # [N_gen]
     metadata = prepare_sequence_pack_metadata(
@@ -511,12 +511,14 @@ def test_und_self_attention_passes_caption_boundaries_during_single_sample_infer
         multiview_attention_module.und_self_attention(*packs)
 
     assert len(calls) == 1
-    # The last range is the packer's trailing padding segment; the first two are the
-    # independent caption ranges whose loss in the old dense shortcut caused cross-caption
-    # attention.
-    assert calls[0]["cumulative_seqlen_Q"].tolist() == [0, 3, 8, 9]
-    assert calls[0]["cumulative_seqlen_KV"].tolist() == [0, 3, 8, 9]
-    assert calls[0]["max_seqlen_Q"] == 5
+    # Both layouts include a trailing padding segment.
+    expected = [0, 8, 9] if caption_lens is None else [0, 3, 8, 9]
+    assert calls[0]["cumulative_seqlen_Q"].tolist() == expected
+    assert calls[0]["cumulative_seqlen_KV"].tolist() == expected
+    assert calls[0]["max_seqlen_Q"] == (8 if caption_lens is None else 5)
+    # The padded Q and K packs have distinct per-sample offset tensors.
+    expected_mask = attention.CausalType.TopLeft if caption_lens is None else attention.CausalType.DontCare
+    assert calls[0]["causal_type"] == expected_mask
 
 
 @pytest.mark.L0

@@ -461,9 +461,9 @@ def und_self_attention(
     every range unwritten in both directions.
 
     Per-view captions cut the causal stream finer than one document per sample: each caption is
-    its own, so no caption attends another. One tensor is handed to both sides on purpose --
-    ``use_dont_care_mask`` is an identity check, and two equal tensors would silently drop the
-    pass to ``CausalType.TopLeft``.
+    its own, so no caption attends another. Both sides use those caption boundaries. With one
+    caption per sample the mask selection follows the original per-sample offsets, as in
+    dense two-way attention.
 
     Returns:
         ``[N_und, heads * head_dim]``, in packed order.
@@ -473,11 +473,14 @@ def und_self_attention(
     causal_v, _ = get_causal_seq(packed_value_states)
     max_causal_len = packed_query_states["max_causal_len"]
 
+    use_dont_care_mask = causal_q_offsets is causal_k_offsets
     caption_self_offsets = get_caption_seq_offsets(packed_query_states)
     if caption_self_offsets is not None:
-        causal_q_offsets, max_causal_len = caption_self_offsets
-        causal_k_offsets = causal_q_offsets
-    use_dont_care_mask = causal_q_offsets is causal_k_offsets
+        caption_offsets, max_causal_len = caption_self_offsets
+        # A copy of ordinary per-sample offsets must select the same kernel as dense self-attention.
+        # An actual per-view subdivision defines a shared Q/K layout of its own.
+        use_dont_care_mask = use_dont_care_mask or caption_offsets.shape[0] != causal_q_offsets.shape[0]
+        causal_q_offsets = causal_k_offsets = caption_offsets
 
     causal_varlen_kwargs: dict[str, Any] = dict(
         cumulative_seqlen_Q=causal_q_offsets,
