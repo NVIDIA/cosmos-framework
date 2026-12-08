@@ -21,20 +21,20 @@ This skill replaces the Transfer-Auto and Sim-Auto post-training skills. Their t
 ## When to use this skill
 
 - Use to fine-tune Cosmos3-Nano-Transfer-Auto on your own paired driving data from the released checkpoint, to run its four-phase curriculum from Cosmos3-Nano, or to distill a Transfer-Auto checkpoint into a Cosmos3-Nano-Sim-Auto student through TF, TF-dCM and SF-DMD, in Cosmos Framework.
-- Not for inference with the released checkpoints, see `../cosmos3-inference-simulation-auto/SKILL.md`; not for generator or reasoner supervised fine-tuning, see `../cosmos3-post-training/SKILL.md`; not for Sim-Bimanual or Sim-Transfer post-training, see `../cosmos3-post-train-simulation-bimanual/SKILL.md` and `../cosmos3-post-train-simulation-transfer/SKILL.md`.
+- Not for inference with the released checkpoints, see [cosmos3-inference-simulation-auto skill](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/SKILL.md); not for generator or reasoner supervised fine-tuning, see `../cosmos3-post-training/SKILL.md`; not for Sim-Bimanual or Sim-Transfer post-training, see `../cosmos3-post-train-simulation-bimanual/SKILL.md` and `../cosmos3-post-train-simulation-transfer/SKILL.md`.
 
 ## Starting points
 
-| Goal                                        | Start with                                                                                     | Follow                                                                                                                                                                 |
-| ------------------------------------------- | ---------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Try a released model before training        | Released Transfer-Auto or Sim-Auto checkpoint; no training needed                              | Auto inference skill: [Transfer-Auto](../cosmos3-inference-simulation-auto/SKILL.md#transfer-auto), [Sim-Auto](../cosmos3-inference-simulation-auto/SKILL.md#sim-auto) |
-| Adapt Transfer-Auto to your data            | Released Transfer-Auto checkpoint                                                              | [Fine-tune Transfer-Auto](#fine-tune-transfer-auto): [Fine-tuning Quickstart](#quickstart-fine-tune-the-released-model)                                                |
-| Reproduce the Transfer-Auto training phases | Cosmos3-Nano checkpoint                                                                        | [Fine-tune Transfer-Auto](#fine-tune-transfer-auto): [Four-phase curriculum](#reproduce-the-four-training-phases)                                                      |
-| Train your own Sim-Auto student             | Compatible Transfer-Auto checkpoint (released, or your adapted export), not plain Cosmos3-Nano | [Distill Sim-Auto](#distill-sim-auto): [Stage 1 Quickstart](#quickstart-train-stage-1)                                                                                 |
+| Goal                                        | Start with                                                                                     | Follow                                                                                                                                                                                                                                                               |
+| ------------------------------------------- | ---------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Try a released model before training        | Released Transfer-Auto or Sim-Auto checkpoint; no training needed                              | Auto inference skill: [Transfer-Auto](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/SKILL.md#transfer-auto), [Sim-Auto](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/SKILL.md#sim-auto) |
+| Adapt Transfer-Auto to your data            | Released Transfer-Auto checkpoint                                                              | [Fine-tune Transfer-Auto](#fine-tune-transfer-auto): [Fine-tuning Quickstart](#quickstart-fine-tune-the-released-model)                                                                                                                                              |
+| Reproduce the Transfer-Auto training phases | Cosmos3-Nano checkpoint                                                                        | [Fine-tune Transfer-Auto](#fine-tune-transfer-auto): [Four-phase curriculum](#reproduce-the-four-training-phases)                                                                                                                                                    |
+| Train your own Sim-Auto student             | Compatible Transfer-Auto checkpoint (released, or your adapted export), not plain Cosmos3-Nano | [Distill Sim-Auto](#distill-sim-auto): [Stage 1 Quickstart](#quickstart-train-stage-1)                                                                                                                                                                               |
 
 ## Prerequisites
 
-Framework checkout, `uv` and checkpoint download: `../cosmos3-setup/SKILL.md` and the repository [setup guide](../../../docs/setup.md). Then what the sources require: the additional [Auto requirements](../cosmos3-inference-simulation-auto/references/framework-runtime.md) (environment and model snapshots, shared with inference), their training half in [`references/runtime.md`](references/runtime.md) (multi-GPU allocation and output root, training memory, checkpoint memory, and [Training components](references/runtime.md#training-components), which says where the matched RGB VAE and the text tokenizer come from: "the recipes expect a Wan2.2 VAE `.pth`, distributed in `Wan-AI/Wan2.2-TI2V-5B`", and the text tokenizer directory is "normally `text_tokenizer/` in the snapshot"), and each part's own list: [Set up the environment (Transfer-Auto)](#set-up-the-environment-transfer-auto), and for Sim-Auto [What you need](#what-you-need) and [Set up the environment (Sim-Auto)](#set-up-the-environment-sim-auto).
+Framework checkout, `uv` and checkpoint download: `../cosmos3-setup/SKILL.md` and the repository [setup guide](../../../docs/setup.md). Then what the sources require: the additional [Auto requirements](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/framework-runtime.md) (environment and model snapshots, shared with inference), their training half in [`references/runtime.md`](references/runtime.md) (multi-GPU allocation and output root, training memory, checkpoint memory, and [Training components](references/runtime.md#training-components), which says where the matched RGB VAE and the text tokenizer come from: "the recipes expect a Wan2.2 VAE `.pth`, distributed in `Wan-AI/Wan2.2-TI2V-5B`", and the text tokenizer directory is "normally `text_tokenizer/` in the snapshot"), and each part's own list: [Set up the environment (Transfer-Auto)](#set-up-the-environment-transfer-auto), and for Sim-Auto [What you need](#what-you-need) and [Set up the environment (Sim-Auto)](#set-up-the-environment-sim-auto).
 
 ## Fine-tune Transfer-Auto
 
@@ -50,16 +50,16 @@ no access to the original training dataset is required.
 
 ### Choose your starting point (Transfer-Auto)
 
-| Goal                          | Start with                        | Follow                                                                   |
-| ----------------------------- | --------------------------------- | ------------------------------------------------------------------------ |
-| Adapt to your data            | Released Transfer-Auto checkpoint | [Fine-tuning Quickstart](#quickstart-fine-tune-the-released-model)       |
-| Reproduce the training phases | Cosmos3-Nano checkpoint           | [Four-phase curriculum](#reproduce-the-four-training-phases)             |
-| Generate a driving scene      | Released Transfer-Auto checkpoint | [Inference](../cosmos3-inference-simulation-auto/SKILL.md#transfer-auto) |
-| Build a streaming simulator   | Your Transfer-Auto checkpoint     | [Sim-Auto distillation](#distill-sim-auto)                               |
+| Goal                          | Start with                        | Follow                                                                                                                  |
+| ----------------------------- | --------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| Adapt to your data            | Released Transfer-Auto checkpoint | [Fine-tuning Quickstart](#quickstart-fine-tune-the-released-model)                                                      |
+| Reproduce the training phases | Cosmos3-Nano checkpoint           | [Four-phase curriculum](#reproduce-the-four-training-phases)                                                            |
+| Generate a driving scene      | Released Transfer-Auto checkpoint | [Inference](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/SKILL.md#transfer-auto) |
+| Build a streaming simulator   | Your Transfer-Auto checkpoint     | [Sim-Auto distillation](#distill-sim-auto)                                                                              |
 
 ### Set up the environment (Transfer-Auto)
 
-> **Skill note (not in the source):** in a checkout without a prepared environment, start here: run the three commands below from its root, as written and in this order, before the installation steps of the setup guide named in the next paragraph. They open the block of the [Auto requirements](../cosmos3-inference-simulation-auto/references/framework-runtime.md). A plain `uv sync` run first stops with `error: Required uv version` on any `uv` other than 0.11.29, `uv self update` is refused for a `uv` that a package manager installed, and without the FFmpeg shared libraries the first training launch stops with `RuntimeError: Could not load libtorchcodec`. The second command needs root on Debian or Ubuntu.
+> **Skill note (not in the source):** in a checkout without a prepared environment, start here: run the three commands below from its root, as written and in this order, before the installation steps of the setup guide named in the next paragraph. They open the block of the [Auto requirements](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/framework-runtime.md). A plain `uv sync` run first stops with `error: Required uv version` on any `uv` other than 0.11.29, `uv self update` is refused for a `uv` that a package manager installed, and without the FFmpeg shared libraries the first training launch stops with `RuntimeError: Could not load libtorchcodec`. The second command needs root on Debian or Ubuntu.
 
 ```bash
 uv --version 2>/dev/null | grep -q '^uv 0\.11\.29' || { curl -LsSf https://astral.sh/uv/0.11.29/install.sh | env UV_INSTALL_DIR="$HOME/.local/bin" sh; export PATH="$HOME/.local/bin:$PATH"; hash -r; }
@@ -69,7 +69,7 @@ uv sync --locked --python 3.13 --group cu130-train --extra train --extra guardra
 
 Follow the [Framework setup guide](../../../docs/setup.md)
 for installation in your selected checkout, then apply the additional
-[Auto requirements](../cosmos3-inference-simulation-auto/references/framework-runtime.md). Reuse a working Framework environment.
+[Auto requirements](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/framework-runtime.md). Reuse a working Framework environment.
 
 The commands use the native
 [four-phase recipes](../../../cosmos_framework/configs/simulation/common/transfer_auto_recipes.py)
@@ -96,7 +96,7 @@ entry=(
 Read the [data contract](references/data-contract.md) for sensor meaning and the
 [parameter guide](references/transfer-auto-parameters.md) before changing training settings.
 Keep user assets outside the repository. The
-[reference scene](../cosmos3-inference-simulation-auto/references/reference-scene.md) provides an HF download,
+[reference scene](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/reference-scene.md) provides an HF download,
 the `daytime_scene` assets and a shared native training index. Use it as a format
 reference, then prepare a diverse corpus of your own recordings.
 
@@ -105,7 +105,7 @@ reference, then prepare a diverse corpus of your own recordings.
 Set `TRANSFER_AUTO_HF` to a local snapshot directory, `TRANSFER_AUTO_REVISION`
 to its selected immutable revision, and `TRANSFER_AUTO_DCP` to a new conversion
 directory. Obtain the matching RGB VAE and text tokenizer from the
-[model assets guide](../cosmos3-inference-simulation-auto/references/framework-runtime.md#model-snapshots).
+[model assets guide](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/framework-runtime.md#model-snapshots).
 Set `VIDEO_VAE` to the matched Wan2.2 VAE file and `LOCAL_QWEN_TOKENIZER`
 to the matching local text tokenizer directory for data preparation.
 
@@ -129,19 +129,19 @@ Store scene descriptions in the caption files, without model-facing headers.
 The native training transforms add the camera-rig/current-view direction and FOV
 description and the task-specific control instruction during formatting and
 tokenization. You do not need to add either manually; see
-[automatic prefixes](../cosmos3-inference-simulation-auto/references/caption-policy.md#caption-text-and-automatic-prefixes).
+[automatic prefixes](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/caption-policy.md#caption-text-and-automatic-prefixes).
 
 1. Prepare synchronized RGB and WSM, camera-local target-grounded captions,
    measured LiDAR and HD-map range controls. Prefer
    [timestamped captions](references/data-contract.md#training-captions) to match
    the training format; paragraph captions remain supported.
 2. Check camera identity and alignment with
-   [input preparation](../cosmos3-inference-simulation-auto/references/input-preparation.md). Do not use
+   [input preparation](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/input-preparation.md). Do not use
    fictional inference appearance assignments as training labels.
 3. Create the [JSONL training index](references/data-contract.md#local-training-index),
    or use `$AUTO_SAMPLE_ROOT/training-index.jsonl` from the reference scene.
    That index selects paragraph captions; follow
-   [caption selection](../cosmos3-inference-simulation-auto/references/reference-scene.md#choose-a-caption-style)
+   [caption selection](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/reference-scene.md#choose-a-caption-style)
    to select the timestamped alternative before packaging.
    Set `AUTO_INDEX`, `LOCAL_QWEN_TOKENIZER` and a new `AUTO_BUNDLE` directory.
 4. Package the selected physical cameras. This list matches the seven-camera example:
@@ -236,7 +236,7 @@ python -m cosmos_framework.scripts.export_model \
 This is the joint final-model export, not a separate-sensor intermediate export.
 `--no-vit` creates a generation-only artifact. Keep tokenizer assets complete and
 remove machine-specific paths from export metadata before sharing. Use the
-[inference skill](../cosmos3-inference-simulation-auto/SKILL.md#transfer-auto) on a fixed held-out scene.
+[inference skill](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/SKILL.md#transfer-auto) on a fixed held-out scene.
 
 ### Reproduce the four training phases
 
@@ -253,11 +253,11 @@ See the [model and checkpoint contract](references/sim-auto-model-contract.md).
 
 ### Choose your starting point (Sim-Auto)
 
-| Goal                      | Start with                                                   | Follow                                                              |
-| ------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------- |
-| Generate now              | Released Sim-Auto student; no training needed                | [Inference](../cosmos3-inference-simulation-auto/SKILL.md#sim-auto) |
-| Train your simulator      | Compatible Transfer-Auto checkpoint, not plain Cosmos3-Nano  | [Stage 1 Quickstart](#quickstart-train-stage-1)                     |
-| Adapt to your data or rig | Post-train Transfer-Auto first, then distill that checkpoint | [Transfer-Auto](#fine-tune-transfer-auto)                           |
+| Goal                      | Start with                                                   | Follow                                                                                                             |
+| ------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------ |
+| Generate now              | Released Sim-Auto student; no training needed                | [Inference](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/SKILL.md#sim-auto) |
+| Train your simulator      | Compatible Transfer-Auto checkpoint, not plain Cosmos3-Nano  | [Stage 1 Quickstart](#quickstart-train-stage-1)                                                                    |
+| Adapt to your data or rig | Post-train Transfer-Auto first, then distill that checkpoint | [Transfer-Auto](#fine-tune-transfer-auto)                                                                          |
 
 Ordinary SFT of the final distilled student is not the workflow documented here.
 
@@ -265,7 +265,7 @@ Ordinary SFT of the final distilled student is not the workflow documented here.
 
 - The complete Transfer-Auto snapshot and matched text, RGB and LiDAR tokenizers.
 - Your own paired recordings, controls and captions in a validated local bundle.
-- The [shared environment](../cosmos3-inference-simulation-auto/references/framework-runtime.md).
+- The [shared environment](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/framework-runtime.md).
 - An allocation sized for the selected topology, and new output directories.
 
 The data instructions (the reference scene as a format example, the bundle from [Transfer-Auto data preparation](#prepare-a-local-training-bundle), the [Sim-Auto data settings](references/sim-auto-data.md) with the camera-map overrides, the short settings for the 720p scene, caption files) and the table of the three stages (what each stage learns, where its student starts, its teacher): [Data instructions](references/sim-auto-training-notes.md#data-instructions) and [Three stages](references/sim-auto-training-notes.md#three-stages).
@@ -282,7 +282,7 @@ uv sync --locked --python 3.13 --group cu130-train --extra train --extra guardra
 
 Follow the [Framework setup guide](../../../docs/setup.md)
 for installation in your selected checkout, then check the additional
-[Auto requirements](../cosmos3-inference-simulation-auto/references/framework-runtime.md).
+[Auto requirements](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/framework-runtime.md).
 Reuse a working Framework environment.
 
 ### Quickstart: train Stage 1
@@ -442,50 +442,50 @@ Change that selection to `STAGE=3` and repeat steps 3 and 4. Check both student 
 updates in `phase_metrics.jsonl`, not just total iteration progress. Follow
 [checkpoint acceptance and export](references/sim-auto-checkpoints.md#export-the-student)
 to export the **regular Stage 3 student**, then run
-[inference](../cosmos3-inference-simulation-auto/SKILL.md#sim-auto) on held-out controls.
+[inference](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/SKILL.md#sim-auto) on held-out controls.
 
 The reference budget of 4000 trainer iterations per stage, the rule for weights between stages, what to monitor and what to preserve: [Training budget, stage weights, monitoring and records](references/sim-auto-training-notes.md#training-budget-stage-weights-monitoring-and-records).
 
 ## Run inference with your checkpoint
 
-Try a released checkpoint, or check your own export, with the Cosmos Framework sections of the Auto inference skill, `../cosmos3-inference-simulation-auto/SKILL.md`: [Transfer-Auto](../cosmos3-inference-simulation-auto/SKILL.md#transfer-auto) for the export of [Export and check inference](#export-and-check-inference), [Sim-Auto](../cosmos3-inference-simulation-auto/SKILL.md#sim-auto) for the regular Stage 3 student of [Continue training and export](#continue-training-and-export).
+Try a released checkpoint, or check your own export, with the Cosmos Framework sections of the Auto inference skill, [cosmos3-inference-simulation-auto skill](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/SKILL.md): [Transfer-Auto](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/SKILL.md#transfer-auto) for the export of [Export and check inference](#export-and-check-inference), [Sim-Auto](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/SKILL.md#sim-auto) for the regular Stage 3 student of [Continue training and export](#continue-training-and-export).
 
 ## Troubleshooting
 
-Training, checkpoint, resume and distillation symptoms of both models: [`references/troubleshooting.md`](references/troubleshooting.md) ([Transfer-Auto](references/troubleshooting.md#troubleshoot-cosmos3-nano-transfer-auto), [Sim-Auto](references/troubleshooting.md#troubleshoot-cosmos3-nano-sim-auto)). Input, caption and generation symptoms, and how to collect one failing example: [Auto inference troubleshooting](../cosmos3-inference-simulation-auto/references/troubleshooting.md). Environment, CUDA, import and container failures: `../cosmos3-env-troubleshoot/SKILL.md`.
+Training, checkpoint, resume and distillation symptoms of both models: [`references/troubleshooting.md`](references/troubleshooting.md) ([Transfer-Auto](references/troubleshooting.md#troubleshoot-cosmos3-nano-transfer-auto), [Sim-Auto](references/troubleshooting.md#troubleshoot-cosmos3-nano-sim-auto)). Input, caption and generation symptoms, and how to collect one failing example: [Auto inference troubleshooting](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/troubleshooting.md). Environment, CUDA, import and container failures: `../cosmos3-env-troubleshoot/SKILL.md`.
 
 ## Reference files
 
 Every file under `references/`, then the three files of the Auto inference skill that the two old "References" lists name.
 
-| File                                                                   | When to read it                                                                                                                                                                                      |
-| ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `references/transfer-auto-recipe.md`                                   | Four-phase training recipe and checkpoint handoffs: phase-to-config mapping, the `settings` of each phase, what each transition restores and resets, scientific settings, objective and conditioning |
-| `references/transfer-auto-parameters.md`                               | Parameter guide (Transfer-Auto): keeping the model and data aligned, the settings to review with their reference values                                                                              |
-| `references/data-contract.md`                                          | Training data contract and bundle layout: source files, the local training index, training captions, time and spatial alignment, the model-facing batch contract                                     |
-| `references/training-bundle-and-short-check.md`                        | Training half of the reference-scene page: the scene's training index and bundle, the short training check for Transfer-Auto fine-tuning and for Sim-Auto Stage 1                                    |
-| `references/runtime.md`                                                | Training half of the environment page: allocation and output root, training memory, checkpoint memory, training components                                                                           |
-| `references/transfer-auto-training-notes.md`                           | Moved out of the Transfer-Auto section: the notes after packaging the bundle, the outline of the four training phases                                                                                |
-| `references/sim-auto-recipe.md`                                        | Three-stage training recipe: stage modules and experiments, material values, objectives and conditioning, acceptance                                                                                 |
-| `references/sim-auto-parameters.md`                                    | Parameter guide (Sim-Auto): keeping the model and data aligned, the settings to review with their reference values                                                                                   |
-| `references/sim-auto-checkpoint-preparation.md`                        | Checkpoint and tokenizer preparation: binding the assets, converting the Transfer-Auto initializer, the fresh EMA                                                                                    |
-| `references/sim-auto-checkpoints.md`                                   | Checkpoint handoffs, resume and student export: accepting a checkpoint, initializing the next stage, same-stage resume, the export command                                                           |
-| `references/sim-auto-runtime.md`                                       | Stage configuration and training launch: binding predecessors, resolving a stage, allocation and launch, what to observe                                                                             |
-| `references/sim-auto-smoke.md`                                         | Short training, save and resume checks: the reduced source, the smoke settings, the order of the checks                                                                                              |
-| `references/sim-auto-data.md`                                          | Training data and camera mappings: the bundle camera-map overrides, the stage settings overlaid on the bundle, source coverage                                                                       |
-| `references/sim-auto-model-contract.md`                                | Model and checkpoint contract: the checkpoint handoffs from Transfer-Auto to inference, trainable parameters                                                                                         |
-| `references/sim-auto-training-notes.md`                                | Moved out of the Sim-Auto section: the data instructions, the table of the three stages, training budget, stage weights, monitoring and records                                                      |
-| `references/troubleshooting.md`                                        | Training, checkpoint, resume and distillation symptoms and first checks for both models                                                                                                              |
-| `../cosmos3-inference-simulation-auto/references/framework-runtime.md` | Framework environment and model assets, in the Auto inference skill: the environment, model snapshots, execution modes                                                                               |
-| `../cosmos3-inference-simulation-auto/references/reference-scene.md`   | Shared Auto reference scene, in the Auto inference skill: download and checksum, files, caption styles                                                                                               |
-| `../cosmos3-inference-simulation-auto/references/input-preparation.md` | Camera and WSM input checks, in the Auto inference skill                                                                                                                                             |
+| File                                                                                                                                        | When to read it                                                                                                                                                                                      |
+| ------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `references/transfer-auto-recipe.md`                                                                                                        | Four-phase training recipe and checkpoint handoffs: phase-to-config mapping, the `settings` of each phase, what each transition restores and resets, scientific settings, objective and conditioning |
+| `references/transfer-auto-parameters.md`                                                                                                    | Parameter guide (Transfer-Auto): keeping the model and data aligned, the settings to review with their reference values                                                                              |
+| `references/data-contract.md`                                                                                                               | Training data contract and bundle layout: source files, the local training index, training captions, time and spatial alignment, the model-facing batch contract                                     |
+| `references/training-bundle-and-short-check.md`                                                                                             | Training half of the reference-scene page: the scene's training index and bundle, the short training check for Transfer-Auto fine-tuning and for Sim-Auto Stage 1                                    |
+| `references/runtime.md`                                                                                                                     | Training half of the environment page: allocation and output root, training memory, checkpoint memory, training components                                                                           |
+| `references/transfer-auto-training-notes.md`                                                                                                | Moved out of the Transfer-Auto section: the notes after packaging the bundle, the outline of the four training phases                                                                                |
+| `references/sim-auto-recipe.md`                                                                                                             | Three-stage training recipe: stage modules and experiments, material values, objectives and conditioning, acceptance                                                                                 |
+| `references/sim-auto-parameters.md`                                                                                                         | Parameter guide (Sim-Auto): keeping the model and data aligned, the settings to review with their reference values                                                                                   |
+| `references/sim-auto-checkpoint-preparation.md`                                                                                             | Checkpoint and tokenizer preparation: binding the assets, converting the Transfer-Auto initializer, the fresh EMA                                                                                    |
+| `references/sim-auto-checkpoints.md`                                                                                                        | Checkpoint handoffs, resume and student export: accepting a checkpoint, initializing the next stage, same-stage resume, the export command                                                           |
+| `references/sim-auto-runtime.md`                                                                                                            | Stage configuration and training launch: binding predecessors, resolving a stage, allocation and launch, what to observe                                                                             |
+| `references/sim-auto-smoke.md`                                                                                                              | Short training, save and resume checks: the reduced source, the smoke settings, the order of the checks                                                                                              |
+| `references/sim-auto-data.md`                                                                                                               | Training data and camera mappings: the bundle camera-map overrides, the stage settings overlaid on the bundle, source coverage                                                                       |
+| `references/sim-auto-model-contract.md`                                                                                                     | Model and checkpoint contract: the checkpoint handoffs from Transfer-Auto to inference, trainable parameters                                                                                         |
+| `references/sim-auto-training-notes.md`                                                                                                     | Moved out of the Sim-Auto section: the data instructions, the table of the three stages, training budget, stage weights, monitoring and records                                                      |
+| `references/troubleshooting.md`                                                                                                             | Training, checkpoint, resume and distillation symptoms and first checks for both models                                                                                                              |
+| [framework-runtime.md](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/framework-runtime.md) | Framework environment and model assets, in the Auto inference skill: the environment, model snapshots, execution modes                                                                               |
+| [reference-scene.md](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/reference-scene.md)     | Shared Auto reference scene, in the Auto inference skill: download and checksum, files, caption styles                                                                                               |
+| [input-preparation.md](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/input-preparation.md) | Camera and WSM input checks, in the Auto inference skill                                                                                                                                             |
 
 ## Related skills
 
-| Skill                                           | When to use                                                                                                     |
-| ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `../cosmos3-post-train-simulation/SKILL.md`     | Entry skill of the Simulation post-training row: routes to the Auto, Sim-Bimanual and Sim-Transfer block skills |
-| `../cosmos3-inference-simulation-auto/SKILL.md` | Inference with the released Transfer-Auto and Sim-Auto checkpoints, or with your own export                     |
-| `../cosmos3-setup/SKILL.md`                     | Framework checkout, `uv` and checkpoint download                                                                |
-| `../cosmos3-env-troubleshoot/SKILL.md`          | Environment, CUDA, import and container failures                                                                |
-| `../cosmos3-post-training/SKILL.md`             | Generator and reasoner supervised fine-tuning                                                                   |
+| Skill                                                                                                                                   | When to use                                                                                                     |
+| --------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `../cosmos3-post-train-simulation/SKILL.md`                                                                                             | Entry skill of the Simulation post-training row: routes to the Auto, Sim-Bimanual and Sim-Transfer block skills |
+| [cosmos3-inference-simulation-auto skill](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/SKILL.md) | Inference with the released Transfer-Auto and Sim-Auto checkpoints, or with your own export                     |
+| `../cosmos3-setup/SKILL.md`                                                                                                             | Framework checkout, `uv` and checkpoint download                                                                |
+| `../cosmos3-env-troubleshoot/SKILL.md`                                                                                                  | Environment, CUDA, import and container failures                                                                |
+| `../cosmos3-post-training/SKILL.md`                                                                                                     | Generator and reasoner supervised fine-tuning                                                                   |

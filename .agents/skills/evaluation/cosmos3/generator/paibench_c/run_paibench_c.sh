@@ -72,6 +72,7 @@
 #   SKIP_EVAL                   Set to 1 to skip evaluation step
 # =============================================================================
 set -euo pipefail
+unset CDPATH
 
 # -- helpers -------------------------------------------------------------------
 log() { echo "[$(date '+%H:%M:%S')] $*"; }
@@ -80,15 +81,51 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 # Integer min - pure bash
 int_min() { (( $1 < $2 )) && echo "$1" || echo "$2"; }
 
-# -- locate the cookbook root (contains cookbooks/cosmos3/) --------------------
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-COSMOS_ROOT="$SCRIPT_DIR"
-while [[ "$COSMOS_ROOT" != "/" ]]; do
-    [[ -d "$COSMOS_ROOT/cookbooks/cosmos3" ]] && break
-    COSMOS_ROOT="$(dirname "$COSMOS_ROOT")"
+# -- locate the Framework checkout or containing Cosmos root -------------------
+_script_source="${BASH_SOURCE[0]}"
+_symlink_hops=0
+while [[ -L "$_script_source" ]]; do
+    (( ++_symlink_hops <= 40 )) || die "Too many symlink levels resolving ${BASH_SOURCE[0]}"
+    _script_dir="$(CDPATH= cd -P -- "$(dirname -- "$_script_source")" && pwd -P)"
+    _script_source="$(readlink -- "$_script_source")"
+    [[ "$_script_source" != /* ]] && _script_source="$_script_dir/$_script_source"
 done
-[[ -d "$COSMOS_ROOT/cookbooks/cosmos3" ]] \
-    || die "Could not locate the cosmos repo root from $SCRIPT_DIR"
+SCRIPT_DIR="$(CDPATH= cd -P -- "$(dirname -- "$_script_source")" && pwd -P)"
+
+_search_dir="$SCRIPT_DIR"
+_framework_root=""
+_agent_skills_eval_root=""
+_skills_eval_root=""
+_eval_root=""
+_legacy_root=""
+_cosmos_doc_root=""
+while true; do
+    if [[ -f "$_search_dir/pyproject.toml" && -d "$_search_dir/cosmos_framework" ]]; then
+        _framework_root="$_search_dir"
+        break
+    fi
+    if [[ -z "$_agent_skills_eval_root" ]] && {
+        [[ -d "$_search_dir/.agents/skills/evaluation/cosmos3" && ( "$SCRIPT_DIR" == "$_search_dir/.agents/skills/evaluation/cosmos3" || "$SCRIPT_DIR" == "$_search_dir/.agents/skills/evaluation/cosmos3/"* ) ]] ||
+        [[ -d "$_search_dir/.claude/skills/evaluation/cosmos3" && ( "$SCRIPT_DIR" == "$_search_dir/.claude/skills/evaluation/cosmos3" || "$SCRIPT_DIR" == "$_search_dir/.claude/skills/evaluation/cosmos3/"* ) ]]
+    }; then
+        _agent_skills_eval_root="$_search_dir"
+    fi
+    if [[ -z "$_skills_eval_root" && -d "$_search_dir/skills/evaluation/cosmos3" && ( "$SCRIPT_DIR" == "$_search_dir/skills/evaluation/cosmos3" || "$SCRIPT_DIR" == "$_search_dir/skills/evaluation/cosmos3/"* ) ]]; then
+        _skills_eval_root="$_search_dir"
+    fi
+    if [[ -z "$_eval_root" && -d "$_search_dir/evaluation/cosmos3" && ( "$SCRIPT_DIR" == "$_search_dir/evaluation/cosmos3" || "$SCRIPT_DIR" == "$_search_dir/evaluation/cosmos3/"* ) ]]; then
+        _eval_root="$_search_dir"
+    fi
+    if [[ -z "$_legacy_root" && -d "$_search_dir/cookbooks/cosmos3" ]]; then
+        _legacy_root="$_search_dir"
+    fi
+    if [[ -z "$_cosmos_doc_root" && -f "$_search_dir/COOKBOOK.md" ]]; then
+        _cosmos_doc_root="$_search_dir"
+    fi
+    [[ "$_search_dir" == "/" ]] && break
+    _search_dir="$(dirname -- "$_search_dir")"
+done
+COSMOS_ROOT="${_framework_root:-${_agent_skills_eval_root:-${_skills_eval_root:-${_eval_root:-${_legacy_root:-${_cosmos_doc_root:-$SCRIPT_DIR}}}}}}"
 PAIBENCH_C_ROOT="$SCRIPT_DIR"
 log "COSMOS_ROOT=$COSMOS_ROOT"
 
@@ -109,9 +146,10 @@ fi
 : "${CUDA_VISIBLE_DEVICES:=0,1,2,3}"
 : "${COSMOS3_GIT_URL:=https://github.com/NVIDIA/cosmos-framework.git}"
 
-# Locate cosmos-framework inside the repo (packages/cosmos3 or packages/cosmos-framework)
+# Prefer the containing Framework checkout, then legacy nested checkouts.
+# An explicit COSMOS3_REPO keeps precedence, including a destination to clone.
 if [[ -z "${COSMOS3_REPO:-}" ]]; then
-    for _cand in "$COSMOS_ROOT/packages/cosmos3" "$COSMOS_ROOT/packages/cosmos-framework"; do
+    for _cand in "$COSMOS_ROOT" "$COSMOS_ROOT/packages/cosmos3" "$COSMOS_ROOT/packages/cosmos-framework"; do
         if [[ -f "$_cand/pyproject.toml" && -d "$_cand/cosmos_framework" ]]; then
             COSMOS3_REPO="$_cand"; break
         fi
@@ -206,15 +244,21 @@ log "uv: $(uv --version)"
 # STEP 2 - Clone or reuse Cosmos Framework + install Python deps
 # -----------------------------------------------------------------------------
 log "=== Step 2: Cosmos Framework ==="
-mkdir -p "$(dirname "$COSMOS3_REPO")"
-if [[ -f "$COSMOS3_REPO/pyproject.toml" && -d "$COSMOS3_REPO/cosmos_framework" ]]; then
+_cosmos3_repo_probe="$COSMOS3_REPO"
+while [[ "$_cosmos3_repo_probe" == */ && "$_cosmos3_repo_probe" != "/" ]]; do
+    _cosmos3_repo_probe="${_cosmos3_repo_probe%/}"
+done
+[[ "$_cosmos3_repo_probe" != /* ]] && _cosmos3_repo_probe="./$_cosmos3_repo_probe"
+if [[ -f "$_cosmos3_repo_probe/pyproject.toml" && -d "$_cosmos3_repo_probe/cosmos_framework" ]]; then
     log "Using existing framework checkout: $COSMOS3_REPO"
-elif [[ -e "$COSMOS3_REPO" ]]; then
+elif [[ -e "$_cosmos3_repo_probe" || -L "$_cosmos3_repo_probe" ]]; then
     die "COSMOS3_REPO exists but is not a Cosmos Framework checkout: $COSMOS3_REPO"
 else
+    mkdir -p "$(dirname -- "$_cosmos3_repo_probe")"
     log "Cloning $COSMOS3_GIT_URL into $COSMOS3_REPO ..."
-    git clone "$COSMOS3_GIT_URL" "$COSMOS3_REPO"
+    git clone "$COSMOS3_GIT_URL" "$_cosmos3_repo_probe"
 fi
+COSMOS3_REPO="$(CDPATH= cd -P -- "$_cosmos3_repo_probe" && pwd -P)"
 
 log "=== Step 3: Install Cosmos dependencies ==="
 # Healthy = python runs AND all packages needed for inference are importable.
@@ -515,6 +559,8 @@ popd >/dev/null
 # -----------------------------------------------------------------------------
 log "=== Step 7: Generation ==="
 
+_min_valid_bytes=50000   # < 50 KB → empty/failed video stub
+
 build_jsonl_and_run() {
     local MODALITY="$1"
 
@@ -610,8 +656,6 @@ PY
     # 600 tasks run in a single process; unreleased diffusion intermediates
     # accumulate after ~200 tasks and production of empty 7 KB stubs begins.
     # -------------------------------------------------------------------------
-    local _min_valid_bytes=50000   # < 50 KB → empty/failed video stub
-
     # Unset vars that can contaminate cosmos3 Python workers when called from
     # a Jupyter/notebook environment.
     unset PYTHONPATH PYTHONSTARTUP PYTHONHOME MPLBACKEND 2>/dev/null || true
@@ -663,7 +707,9 @@ for row in shard_rows:
         vision_mp4.unlink()
     pending.append(row)
 
-shard_jsonl.write_text("\n".join(json.dumps(r) for r in pending))
+# One newline per row, including the last: the launcher below counts rows with
+# `wc -l`, which counts newlines, so an unterminated one-row shard read as 0.
+shard_jsonl.write_text("".join(json.dumps(r) + "\n" for r in pending))
 skipped = len(shard_rows) - len(pending)
 print(f"Shard {shard_idx}/{num_shards}: {len(pending)} to generate, {skipped} already done")
 PY
@@ -685,7 +731,7 @@ PY
 
         log "  GPU $_gpu_id: $_pending_count tasks (starting background worker) ..."
         (
-            cd "$COSMOS3_REPO"
+            CDPATH= cd -P -- "$COSMOS3_REPO"
             CUDA_VISIBLE_DEVICES="$_gpu_id" LD_LIBRARY_PATH= \
             "$COSMOS3_UV_ENV/bin/python" \
                 -m cosmos_framework.scripts.inference \
@@ -723,7 +769,7 @@ vids.mkdir(parents=True, exist_ok=True)
 copied = skipped_exists = skipped_empty = 0
 for mp4 in sorted(raw.rglob("vision.mp4")):
     dst = vids / f"{mp4.parent.name}.mp4"
-    if dst.exists():
+    if dst.is_file() and dst.stat().st_size >= min_sz:
         skipped_exists += 1
         continue
     if mp4.stat().st_size < min_sz:
@@ -758,9 +804,9 @@ unset MPLBACKEND  # prevent Jupyter's inline backend from leaking into subproces
 
 _ckpt_slug="${PAIBENCH_C_CHECKPOINT//\//-}"
 
-# Use a robust python for printing results - prefer cosmos3 venv if functional,
+# Prefer the Cosmos venv for validation and summary output if functional,
 # fall back to system python3 (only stdlib used).
-_py_for_summary() {
+_evaluation_python() {
     local _p="$COSMOS3_UV_ENV/bin/python"
     if "$_p" -c 'import sys' 2>/dev/null; then
         echo "$_p"
@@ -769,23 +815,73 @@ _py_for_summary() {
     fi
 }
 
+validate_video_coverage() {
+    "$(_evaluation_python)" - "$1" "$PAIBENCH_C_ROOT/assets/tasks.json" "$PAIBENCH_C_DATASET_ROOT" \
+        "$PAIBENCH_C_NUM_SAMPLES" "$_min_valid_bytes" <<'PY'
+import json
+import sys
+from collections import Counter
+from pathlib import Path
+
+output_dir = Path(sys.argv[1])
+tasks_file = Path(sys.argv[2])
+dataset_dir = Path(sys.argv[3])
+num_samples, min_bytes = map(int, sys.argv[4:])
+manifest = output_dir / "input.jsonl"
+if manifest.is_file():
+    task_ids = [json.loads(line)["name"] for line in manifest.read_text().splitlines() if line.strip()]
+else:
+    if num_samples <= 0:
+        sys.exit("PAIBENCH_C_NUM_SAMPLES must be positive when input.jsonl is absent")
+    task_ids = sorted(task["task_id"] for task in json.loads(tasks_file.read_text()))[:num_samples]
+
+expected = set(task_ids)
+if not expected or len(expected) != len(task_ids):
+    sys.exit(f"Expected a nonempty set of unique task IDs for {output_dir}")
+
+# Match the evaluator's nonrecursive scan and task_id__seed naming convention.
+videos_dir = output_dir / "videos"
+counts = Counter()
+invalid = set()
+for path in videos_dir.glob("*.mp4"):
+    task_id = path.stem.split("__", 1)[0]
+    counts[task_id] += 1
+    if not path.is_file() or path.stat().st_size < min_bytes:
+        invalid.add(task_id)
+
+missing = expected - counts.keys()
+extra = counts.keys() - expected
+duplicates = {task_id for task_id, count in counts.items() if count > 1}
+missing_reference = {
+    task_id for task_id in expected
+    if not (dataset_dir / "videos" / f"{task_id}.mp4").is_file()
+    or not (dataset_dir / "captions" / f"{task_id}.json").is_file()
+}
+if missing or extra or invalid or duplicates or missing_reference:
+    print(f"Video coverage mismatch in {videos_dir}: expected {len(expected)} tasks, found {sum(counts.values())} MP4 entries.",
+          file=sys.stderr)
+    for label, task_set in (
+        ("Missing", missing),
+        ("Unexpected", extra),
+        ("Duplicate", duplicates),
+        ("Invalid or undersized", invalid),
+        ("Missing reference video or caption", missing_reference),
+    ):
+        if task_set:
+            print(f"  {label} ({len(task_set)}): {', '.join(sorted(task_set)[:8])}", file=sys.stderr)
+    sys.exit(1)
+
+print(len(expected))
+PY
+}
+
 for _mod in $PAIBENCH_C_MODALITIES; do
     _videos_parent="$PAIBENCH_C_OUTPUT_ROOT/${_ckpt_slug}/$_mod"
-    _videos_dir="$_videos_parent/videos"
     _metrics_out="$_videos_parent/metrics.json"
-    _eval_ngpu="$(int_min "$PAIBENCH_C_NUM_SAMPLES" "$COSMOS3_NUM_GPUS")"
-
-    # Verify videos exist before launching torchrun to surface errors early.
-    if [[ ! -d "$_videos_dir" ]]; then
-        die "Videos directory not found: $_videos_dir
-  Run without SKIP_GEN=1, or point PAIBENCH_C_OUTPUT_ROOT at an existing output tree."
-    fi
-    _nvideos="$(find "$_videos_dir" -name '*.mp4' | wc -l)"
-    if [[ "$_nvideos" -eq 0 ]]; then
-        die "No .mp4 files found in $_videos_dir
-  Re-run generation (remove SKIP_GEN=1) to produce videos."
-    fi
-    log "  Found $_nvideos video(s) in $_videos_dir"
+    _nvideos="$(validate_video_coverage "$_videos_parent")" \
+        || die "Cannot evaluate $_mod. Check the dataset and use an output directory with one valid video per requested task."
+    _eval_ngpu="$(int_min "$_nvideos" "$COSMOS3_NUM_GPUS")"
+    log "  Found all $_nvideos requested videos in $_videos_parent/videos"
 
     _gpu_list=$(echo "$CUDA_VISIBLE_DEVICES" | tr ',' '\n' | head -n "$_eval_ngpu" | tr '\n' ',' | sed 's/,$//')
     log "  Evaluating: modality=$_mod  ngpu=$_eval_ngpu  gpus=$_gpu_list  videos=$_videos_parent ..."
@@ -813,7 +909,7 @@ for _mod in $PAIBENCH_C_MODALITIES; do
 
     log "  Results: $_metrics_out"
     _mout="$_metrics_out" \
-    "$(_py_for_summary)" - <<'PY'
+    "$(_evaluation_python)" - <<'PY'
 import json, os, pathlib
 m = json.loads(pathlib.Path(os.environ["_mout"]).read_text())
 for k, v in m["global"].items():

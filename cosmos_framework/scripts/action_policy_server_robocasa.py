@@ -81,7 +81,12 @@ from cosmos_framework.data.generator.action.utils.transforms import (
     remove_reflection_padding,
 )
 from cosmos_framework.inference.args import OmniSetupArgs, OmniSetupOverrides
-from cosmos_framework.inference.common.args import CheckpointOverrides, ConfigFileType, tyro_cli
+from cosmos_framework.inference.common.args import (
+    CheckpointOverrides,
+    ConfigFileType,
+    _normalize_dotlist_overrides,
+    tyro_cli,
+)
 from cosmos_framework.inference.common.config import deserialize_config_dict
 from cosmos_framework.inference.common.init import init_output_dir
 from cosmos_framework.inference.inference import OmniInference
@@ -92,8 +97,8 @@ from cosmos_framework.scripts.action_policy_server_utils import (
     maybe_init_distributed,
 )
 from cosmos_framework.utils import log
-from cosmos_framework.utils.lazy_config import instantiate
 from cosmos_framework.utils.generator.data_utils import get_vision_data_resolution
+from cosmos_framework.utils.lazy_config import instantiate
 
 _DEFAULT_ACTION_CHUNK_SIZE = 32  # RoboCasa recipe chunk_length; only a fallback when the config omits it
 ActionNormalization = Literal["auto", "meanstd", "minmax", "quantile", "quantile_rot"]
@@ -447,7 +452,12 @@ def _load_introspection_config_dict(setup_args: OmniSetupArgs) -> dict:
         config_module = importlib.import_module(config_helper.get_config_module(setup_args.config_file))
         config = config_module.make_config()
         config = config_helper.override(
-            config, ["--", f"experiment={setup_args.experiment}", *setup_args.experiment_overrides]
+            config,
+            [
+                "--",
+                f"experiment={setup_args.experiment}",
+                *_normalize_dotlist_overrides(setup_args.experiment_overrides),
+            ],
         )
         return unstructure_config(config, invalid="ignore")
 
@@ -480,6 +490,8 @@ class ActionServerArgs(pydantic.BaseModel):
     # ----- single-rank parallelism / sampler ----------------------------------
     sampler: Literal["unipc", "edm"] = "unipc"
     """Diffusion sampler used by ``OmniInference``."""
+    cudnn_deterministic: bool = True
+    """Select deterministic cuDNN convolution kernels and disable cuDNN autotuning across restarts."""
 
     # ----- sampling defaults (per-request, used when client doesn't override) --
     seed: int = 0
@@ -554,6 +566,7 @@ class ActionServerArgs(pydantic.BaseModel):
         base = OmniSetupOverrides.model_validate(self.checkpoint.model_dump())
         base.output_dir = output_dir
         base.sampler = self.sampler
+        base.cudnn_deterministic = self.cudnn_deterministic
         return base
 
 
@@ -626,6 +639,11 @@ class ActionModelService:
         # types the attribute as the more general SetupArgs.
         assert isinstance(pipe.setup_args, OmniSetupArgs)
         self.setup_args: OmniSetupArgs = pipe.setup_args
+        log.info(
+            f"[action-server] cuDNN runtime: "
+            f"deterministic={bool(torch.backends.cudnn.deterministic)}, "
+            f"benchmark={bool(torch.backends.cudnn.benchmark)}"
+        )
         self.experiment_config: dict = _load_introspection_config_dict(self.setup_args)
 
         # Resolve action_chunk_size: CLI arg > experiment config > default.
@@ -743,10 +761,7 @@ class ActionModelService:
                 "given. Pass --raw-action-dim explicitly (15 for the default recipe: "
                 "use_base_action=True, base_encoding='raw')."
             )
-        log.info(
-            f"[action-server] effective raw_action_dim={self.raw_action_dim} "
-            f"(from {self.raw_action_dim_source})"
-        )
+        log.info(f"[action-server] effective raw_action_dim={self.raw_action_dim} (from {self.raw_action_dim_source})")
 
         if args.run_validation:
             self._run_developer_validation()
@@ -891,6 +906,8 @@ class ActionModelService:
             "raw_action_dim_source": self.raw_action_dim_source,
             "requires_state": self.requires_state,
             "action_stats_path": str(self.cfg.action_stats_path) if self.cfg.action_stats_path else None,
+            "cudnn_deterministic": bool(torch.backends.cudnn.deterministic),
+            "cudnn_benchmark": bool(torch.backends.cudnn.benchmark),
         }
 
     # ------------------------------------------------------------------
@@ -956,9 +973,7 @@ class ActionModelService:
         if raw_state is not None:
             state_token = torch.as_tensor(raw_state, dtype=torch.float32).reshape(-1)
             if self.raw_action_dim is not None and state_token.shape[0] != self.raw_action_dim:
-                raise ValueError(
-                    f"'state' has width {state_token.shape[0]} but raw_action_dim={self.raw_action_dim}"
-                )
+                raise ValueError(f"'state' has width {state_token.shape[0]} but raw_action_dim={self.raw_action_dim}")
 
         img_chw_uint8 = _decode_base64_png_to_rgb_uint8(image_b64)
         img_h, img_w = img_chw_uint8.shape[-2:]
