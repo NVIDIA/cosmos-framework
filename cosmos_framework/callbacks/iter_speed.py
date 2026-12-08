@@ -1,22 +1,40 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
+from __future__ import annotations
 
 import time
+from typing import TYPE_CHECKING, Any
 
 import torch
 import wandb
 from torch import Tensor
 
 from cosmos_framework.callbacks.every_n import EveryN
-from cosmos_framework.model._base import ImaginaireModel
-from cosmos_framework.trainer import ImaginaireTrainer
-from cosmos_framework.utils import log
-from cosmos_framework.utils.distributed import is_rank0
-from cosmos_framework.utils.easy_io import easy_io
-from cosmos_framework.utils.generator.method_timer import MethodTimer
+from cosmos_framework.trainer.pipelines.base import PipelineBase
+
+if TYPE_CHECKING:
+    from cosmos_framework.trainer.trainer import Trainer
+from cosmos_framework.parallelism.context import is_rank0
+from cosmos_framework.runtime.io import easy_io
+from cosmos_framework.runtime.logging import log
+from cosmos_framework.runtime.profiling.method_timer import MethodTimer
 
 # Packed length of this rank's batch, written by ``_PackingMetrics.attach_to`` in
-# cosmos_framework.data.generator.joint_dataloader. Absent for loaders that do not
+# projects.cosmos3.cosmos3.datasets.joint_dataloader. Absent for loaders that do not
 # pack, in which case the token metrics are skipped.
 _NUM_TOKENS_KEY = "_num_tokens"
 
@@ -35,7 +53,9 @@ class IterSpeed(EveryN):
         save_s3_every_log_n (int): Save to S3 every n log iterations, which means save_s3_every_log_n n * every_n global iterations.
     """
 
-    def __init__(self, *args, hit_thres: int = 5, save_s3: bool = True, save_s3_every_log_n: int = 10, **kwargs):
+    def __init__(
+        self, *args: Any, hit_thres: int = 5, save_s3: bool = True, save_s3_every_log_n: int = 10, **kwargs: Any
+    ) -> None:
         super().__init__(*args, **kwargs)
         self.time = None
         self.hit_counter = 0
@@ -53,7 +73,7 @@ class IterSpeed(EveryN):
         # reading needs no explicit synchronize (see that method), while draining a whole
         # window's worth of events at once would.
         self._vae_timer: MethodTimer | None = None
-        # Same convention as ``_vae_timer``, timing ``OmniMoTModel._prepare_training_data``
+        # Same convention as ``_vae_timer``, timing ``executor._prepare_training_data``
         # (tokenize + VAE encode) instead of the VAE encode alone.
         self._prepare_data_timer: MethodTimer | None = None
         # This rank's own per-step seconds since the last logging window, one entry per
@@ -84,7 +104,7 @@ class IterSpeed(EveryN):
         self._vae_sec_per_step = []
         self._prepare_data_sec_per_step = []
 
-    def on_train_start(self, model: ImaginaireModel, iteration: int = 0) -> None:
+    def on_train_start(self, model: PipelineBase, iteration: int = 0) -> None:
         self._restore_timers()
         # ``every_n`` of 0 (or unset) means ``EveryN`` never dispatches ``every_n_impl`` from a
         # training step, so nothing would ever drain these timers' per-step buffers and they
@@ -94,11 +114,12 @@ class IterSpeed(EveryN):
         if hasattr(model, "encode"):
             self._vae_timer = MethodTimer(model, "encode")
             self._vae_timer.reset()
-        if hasattr(model, "_prepare_training_data"):
-            self._prepare_data_timer = MethodTimer(model, "_prepare_training_data")
+        executor = self.trainer.executor
+        if hasattr(executor, "_prepare_training_data"):
+            self._prepare_data_timer = MethodTimer(executor, "_prepare_training_data")
             self._prepare_data_timer.reset()
 
-    def on_train_end(self, model: ImaginaireModel, iteration: int = 0) -> None:
+    def on_train_end(self, model: PipelineBase, iteration: int = 0) -> None:
         # Leaves the model exactly as it was found. Post-training work that calls
         # ``encode`` (final validation, a sampling callback, an export path) then runs
         # against the real method instead of through a timer nothing will ever read.
@@ -106,7 +127,7 @@ class IterSpeed(EveryN):
 
     def on_training_step_end(
         self,
-        model: ImaginaireModel,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,
@@ -114,7 +135,7 @@ class IterSpeed(EveryN):
     ) -> None:
         if self.hit_counter < self.hit_thres:
             log.info(
-                f"[RANK {log.RANK}] Iteration {iteration}: "
+                f"Iteration {iteration}: "
                 f"Hit counter: {self.hit_counter + 1}/{self.hit_thres} | "
                 f"Loss: {loss.detach().item():.4f} | "
                 f"Time: {time.time() - self.last_hit_time:.2f}s",
@@ -157,7 +178,7 @@ class IterSpeed(EveryN):
 
     def on_training_step_batch_end(
         self,
-        model: ImaginaireModel,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,
@@ -172,11 +193,11 @@ class IterSpeed(EveryN):
         self._local_tokens_since_log += int(data_batch.get(_NUM_TOKENS_KEY, 0))
 
     @staticmethod
-    def _cp_size(model: ImaginaireModel) -> int:
+    def _cp_size(model: PipelineBase) -> int:
         """The context-parallel degree, which is how many times the ranks report one batch.
 
         CP ranks do not each train on their own data. Every rank fetches one batch per
-        ``cp_size``-step window and ``ImaginaireTrainer._fetch_data_batch`` replays that
+        ``cp_size``-step window and ``Trainer._fetch_data_batch`` replays that
         cached batch for every slot in the window, while the model trains on one slot
         owner's batch at a time. Each rank's tokens therefore appear ``cp_size`` times
         across a window, and the group really retires one rank's batch per step, so
@@ -305,8 +326,8 @@ class IterSpeed(EveryN):
 
     def every_n_impl(
         self,
-        trainer: ImaginaireTrainer,
-        model: ImaginaireModel,
+        trainer: Trainer,
+        model: PipelineBase,
         data_batch: dict[str, Tensor],
         output_batch: dict[str, Tensor],
         loss: Tensor,
@@ -372,18 +393,25 @@ class IterSpeed(EveryN):
         # for VFM
         if "image_batch_size" in output_batch and "video_batch_size" in output_batch:
             # The model counts samples in the processed CP payload. Always log
-            # both modalities, including zero when one is absent from this batch.
+            # both camera modalities, including zero when one is absent from this batch.
             per_sample_batch_counter["image_batch_size"] = output_batch["image_batch_size"]
             per_sample_batch_counter["video_batch_size"] = output_batch["video_batch_size"]
+            if "lidar_batch_size" in output_batch:
+                per_sample_batch_counter["lidar_batch_size"] = output_batch["lidar_batch_size"]
         elif (
             hasattr(model, "is_image_batch") and hasattr(model, "input_image_key") and hasattr(model, "input_video_key")
         ):
             is_image_batch = model.is_image_batch(data_batch)
             if is_image_batch:
-                image_batch_size = len(data_batch[model.input_image_key])
+                # A unified ``vision`` image batch (``sample_is_image``) keeps its images under the video key.
+                image_key = model.input_image_key if model.input_image_key in data_batch else model.input_video_key
+                # Logical samples: a flattened multi-item batch (control + target) holds several media per sample.
+                image_batch_size = len(data_batch.get("num_vision_items_per_sample") or data_batch[image_key])
                 per_sample_batch_counter["image_batch_size"] = image_batch_size
             elif model.input_video_key in data_batch:
-                video_batch_size = len(data_batch[model.input_video_key])
+                video_batch_size = len(
+                    data_batch.get("num_vision_items_per_sample") or data_batch[model.input_video_key]
+                )
                 per_sample_batch_counter["video_batch_size"] = video_batch_size
             elif "lidar" in data_batch:
                 lidar_counts = data_batch.get("num_lidar_items_per_sample")

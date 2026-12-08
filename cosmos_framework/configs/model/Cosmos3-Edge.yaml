@@ -1,0 +1,164 @@
+_metadata:
+  args:
+    config_file: projects/cosmos3/cosmos3/configs/base/config.py
+    config_file_type: module
+    experiment: cosmos3_ga_4bm2b_v1_midtrain
+    experiment_overrides: []
+model:
+  _recursive_: false
+  _target_: projects.cosmos3.cosmos3.models.omni_mot_model.OmniMoTModel
+  config:
+    _type: projects.cosmos3.cosmos3.configs.base.defaults.model_config.OmniMoTModelConfig
+    action_gen: true
+    activation_checkpointing:
+      _type: projects.cosmos3.cosmos3.configs.base.defaults.activation_checkpointing.ActivationCheckpointingConfig
+      determinism_check: default
+      mode: full
+      preserve_rng_state: true
+      save_ops_regex:
+      - fmha
+    causal_training_strategy: none
+    compile:
+      _type: projects.cosmos3.cosmos3.configs.base.defaults.compile.CompileConfig
+      compile_dynamic: true
+      compiled_region: language
+      coordinate_descent_tuning: false
+      enabled: true
+      max_autotune_pointwise: false
+      use_cuda_graphs: false
+    diffusion_expert_config:
+      _type: projects.cosmos3.cosmos3.configs.base.defaults.model_config.DiffusionExpertConfig
+      base_fps: 24
+      enable_fps_modulation: true
+      load_weights_from_pretrained: true
+      max_vae_latent_side_after_patchify: 20
+      patch_spatial: 2
+      sound_base_temporal_compression_factor: null
+      timestep_range: 1.0
+      unified_3d_mrope_reset_spatial_ids: true
+      unified_3d_mrope_temporal_modality_margin: 15000
+      vision_temporal_position_mode: latent_index
+    ema:
+      _type: projects.cosmos3.cosmos3.configs.base.defaults.ema.EMAConfig
+      enabled: true
+      iteration_shift: 0
+      rate: 0.1
+    exclude_reasoner_weights_from_checkpoint: false
+    fixed_step_sampler_config: null
+    input_caption_key: ai_caption
+    input_image_key: images
+    input_video_key: video
+    joint_attn_implementation: two_way
+    latent_downsample_factor: 16
+    lbl:
+      _type: projects.cosmos3.cosmos3.configs.base.defaults.model_config.LBLConfig
+      coeff_gen: null
+      coeff_und: null
+      method: local
+    log_enc_time_every_n: 100
+    lora_alpha: 32
+    lora_enabled: false
+    lora_rank: 16
+    lora_target_modules: q_proj_moe_gen,k_proj_moe_gen,v_proj_moe_gen,o_proj_moe_gen
+    max_action_dim: 64
+    max_num_tokens_after_packing: 60000
+    natten_parameter_list: null
+    net: null
+    num_embodiment_domains: 32
+    parallelism:
+      _type: projects.cosmos3.cosmos3.configs.base.defaults.parallelism.ParallelismConfig
+      attention_io_layout: sequence_sharded
+      cfg_parallel_shard_degree: 1
+      context_parallel_shard_degree: 1
+      data_parallel_replicate_degree: 1
+      data_parallel_shard_degree: 8
+      enable_inference_mode: false
+      fsdp_master_dtype: float32
+    precision: bfloat16
+    rectified_flow_inference_config:
+      _type: projects.cosmos3.cosmos3.configs.base.defaults.model_config.RectifiedFlowInferenceConfig
+      num_train_timesteps: 1000
+      scheduler_type: unipc
+      shift: 1
+      use_dynamic_shifting: false
+    rectified_flow_training_config:
+      _type: projects.cosmos3.cosmos3.configs.base.defaults.model_config.RectifiedFlowTrainingConfig
+      action_loss_weight: 10.0
+      image_loss_scale: null
+      independent_action_schedule: false
+      independent_sound_schedule: false
+      loss_scale: 10.0
+      normalize_loss_by_active: false
+      shift:
+        '256': 3
+        '480': 5
+      shift_action: null
+      shift_sound: null
+      sound_loss_scale: null
+      train_time_action_distribution: logitnormal
+      train_time_image_distribution: logitnormal
+      train_time_sound_distribution: logitnormal
+      train_time_video_distribution: waver
+      train_time_weight: uniform
+      use_discrete_rf: false
+      use_dynamic_shift: false
+    resolution: '480'
+    sound_dim: null
+    sound_gen: false
+    sound_latent_fps: 25
+    sound_tokenizer: null
+    state_ch: 48
+    state_t: 300
+    tokenizer:
+      _target_: projects.cosmos3.cosmos3.tokenizers.wan2pt2_vae_4x16x16.Wan2pt2VAEInterface
+      bucket_name: ''
+      causal: true
+      chunk_duration: 93
+      encode_bucket_multiple: null
+      encode_chunk_frames:
+        '256': 68
+        '480': 24
+      encode_exact_durations:
+      - 17
+      - 61
+      - 73
+      keep_decoder_cache: false
+      object_store_credential_path_pretrained: credentials/gcp_checkpoint.secret
+      spatial_compression_factor: 16
+      temporal_compression_factor: 4
+      temporal_window: null
+      use_streaming_encode: false
+      vae_path: hf://Wan-AI/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
+    video_temporal_causal: false
+    vision_gen: true
+    vlm_config:
+      _type: projects.cosmos3.cosmos3.configs.base.defaults.reasoner.VLMConfig
+      layer_module: null
+      model_instance:
+        _target_: projects.cosmos3.cosmos3.models.mot.unified_mot.Nemotron3DenseVLTextForCausalLM
+        config:
+          _target_: projects.cosmos3.cosmos3.configs.base.defaults.reasoner.create_vlm_config
+          base_config:
+            _target_: projects.cosmos3.cosmos3.models.mot.unified_mot.Nemotron3DenseVLMoTConfig.from_json_file
+            json_file: projects/cosmos3/cosmos3/models/reasoner/nemotron_3_dense_vl/configs/Nemotron-2B-Dense-VL.json
+          qk_norm_for_text: false
+          use_und_k_norm_for_gen: true
+      model_name: nvidia/Cosmos3-Edge
+      pretrained_weights:
+        _type: projects.cosmos3.cosmos3.configs.base.defaults.reasoner.PretrainedWeightsConfig
+        backbone_path: s3://bucket/cosmos3/pretrained/huggingface/nvidia/Cosmos3-Edge-Reasoner-590c1c0/
+        checkpoint_format: nemotron_3_dense_vl
+        credentials_path: credentials/gcp_checkpoint.secret
+        enable_gcs_patch_in_boto3: true
+        enabled: false
+      qk_norm: false
+      safetensors_path: ''
+      tie_word_embeddings: false
+      tokenizer:
+        _target_: projects.cosmos3.cosmos3.processors.build_processor_lazy
+        config_variant: hf
+        repository: null
+        revision: null
+        subdir: ''
+        tokenizer_type: nvidia/Cosmos3-Edge
+      use_system_prompt: false

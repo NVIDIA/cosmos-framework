@@ -1,8 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """
-Attention Subpackage:
+the internal repository Attention Subpackage:
 Unified implementation for all Attention implementations.
 
 Flash Attention v4 (flash4) backend checks
@@ -13,15 +25,16 @@ from functools import partial
 import torch
 
 from cosmos_framework.model.attention.checks import attention_param_checks, attention_tensor_checks
-from cosmos_framework.model.attention.flash4 import FLASH4_SUPPORTED
+from cosmos_framework.model.attention.flash4 import FLASH4_SUPPORTED, FLASH4_VERSION
 from cosmos_framework.model.attention.flash4.meta import (
+    FLASH4_UNALIGNED_BACKWARD_MIN_VERSION,
     backward_head_dims_supported,
     get_bwd_dtypes,
     get_fwd_dtypes,
     head_dims_supported,
 )
 from cosmos_framework.model.attention.masks import CausalType
-from cosmos_framework.model.attention.utils import get_arch_tag, log_or_raise_error
+from cosmos_framework.model.attention.support import get_arch_tag, log_or_raise_error
 
 
 def flash4_attention_check(
@@ -116,18 +129,24 @@ def flash4_attention_check(
         )
         return False
 
-    # FA4's backward kernels cover a narrower set of head dims than its forward kernels, and
-    # upstream does not check this -- the mismatch only shows up as a CuTe-DSL compile failure
-    # partway through the first backward. Verify against the narrower set whenever gradients are
-    # required, so a training use case falls through to another backend instead of crashing.
+    # FA4's backward kernels can cover a narrower set of head dims than its forward kernels (all
+    # unaligned head dims before flash-attn-4 4.0.0b31 or outside Blackwell 10.x, and unequal unaligned
+    # Q/K and V head dims everywhere), and upstream does not check this -- the mismatch shows up as a
+    # CuTe-DSL compile failure partway through the first backward, or as wrong gradients. Verify
+    # against the narrower set whenever gradients are required, so a training use case falls through
+    # to another backend instead.
     if requires_grad and not backward_head_dims_supported(
         head_dim_qk=query_shape[-1],
         head_dim_v=value_shape[-1],
+        arch_tag=arch_tag,
+        flash4_version=FLASH4_VERSION,
     ):
         target_fn(
             "Flash Attention v4 (flash4) has no backward kernel for this head dim combination, got "
             f"head_dim_qk={query_shape[-1]}, head_dim_v={value_shape[-1]}; backward requires both "
-            "head dims to be multiples of 32. The forward pass alone would have been supported.",
+            "head dims to be multiples of 32, or equal head dims with flash-attn-4 >= "
+            f"{FLASH4_UNALIGNED_BACKWARD_MIN_VERSION} on Blackwell 10.x (installed flash-attn-4 "
+            f"{FLASH4_VERSION}, {arch_tag=}). The forward pass alone would have been supported.",
             exception=ValueError,
         )
         return False

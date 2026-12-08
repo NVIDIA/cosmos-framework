@@ -1,5 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """Canonical Hydra-group registry for checkpoint SKUs and checkpointer types."""
 
@@ -7,11 +19,10 @@ from typing import Dict
 
 from hydra.core.config_store import ConfigStore
 
-from cosmos_framework.utils import config
-from cosmos_framework.checkpoint.dummy import Checkpointer as DummyCheckpointer
-from cosmos_framework.utils.config import CheckpointConfig
-from cosmos_framework.utils.lazy_config import LazyCall as L
-from cosmos_framework.checkpoint.dcp import DistributedCheckpointer
+from cosmos_framework.checkpoint.dcp import DistributedCheckpointer, DummyCheckpointer
+from cosmos_framework.configs.core import LazyCall as L
+from cosmos_framework.configs.core import config
+from cosmos_framework.configs.core.config import CheckpointConfig
 
 local_object_store = config.ObjectStoreConfig(
     enabled=False,
@@ -26,13 +37,13 @@ pdx_object_store = config.ObjectStoreConfig(
 s3_object_store = config.ObjectStoreConfig(
     enabled=True,
     credentials="credentials/s3_checkpoint.secret",
-    bucket="bucket4",
+    bucket="bucket",
 )
 
 s3_eu_object_store = config.ObjectStoreConfig(
     enabled=True,
     credentials="credentials/s3_training_eu.secret",
-    bucket="checkpoints-eu-west-3",
+    bucket="bucket",
 )
 
 s3_east2_object_store = config.ObjectStoreConfig(
@@ -44,7 +55,7 @@ s3_east2_object_store = config.ObjectStoreConfig(
 gcp_object_store = config.ObjectStoreConfig(
     enabled=True,
     credentials="credentials/gcp_checkpoint.secret",
-    bucket="bucket1",
+    bucket="bucket",
 )
 
 neb_eu_object_store = config.ObjectStoreConfig(

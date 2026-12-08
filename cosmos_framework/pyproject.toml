@@ -1,0 +1,154 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "cosmos-framework"
+version = "1.2.2"
+authors = [{ name = "NVIDIA Corporation" }]
+description = "Cosmos3 World Foundation Model (WFM)"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+# Add dependency pins or constraints only when required for compatibility; they can
+# conflict with packages already installed in containers. This also applies to extras.
+dependencies = [
+    # RF-018A: module-level imports of inference/services/{prompt_upsampling.py, prompt_upsampling_scripts/*} (mirrors packages/cosmos3/pyproject.toml)
+    # PyAV 18 preserves causal Transfer decode parity and requires Python >=3.11.
+    # Python 3.10 remains available for other runtimes; causal Transfer rejects it.
+    "av<18; python_version < '3.11'",
+    "av>=18,<19; python_version >= '3.11'",
+    "boto3",
+    "botocore",
+    # runtime/io (easy_io MSC backend, transient_retry), data/tokenizer/visual/iterators.py, evaluation storage: the NVIDIA
+    # Multi-Storage Client is a declared dependency of the framework (pin mirrors docker/requirements.txt and the legacy package).
+    "multi-storage-client[boto3,google-cloud-storage,fsspec,observability-otel,vault]==0.44.0",
+    "openai",
+    "pillow>=12.2.0",
+    "requests",
+    # RF-018B: module-level imports of inference/services/guardrails/** (mirrors docker/requirements_predict2.txt, requirements.txt)
+    "better-profanity",
+    "imageio",
+    "imageio-ffmpeg",
+    "nltk",
+    "numpy",
+    "opencv-contrib-python",
+    "retinaface-py",
+    "tqdm",
+    # RF-030: module-level imports of configs/core/{config,config_helper,serialization}.py (mirrors imaginaire + packages/cosmos3 pyproject)
+    # RF-030: the moved request/config/processor surface (inference/preprocessing/{requests,omni_requests}.py,
+    # configs/core/serialization.py, runtime/launch/script_init.py) and the
+    # iopath-backed lazy-config route it reaches; pins mirror packages/cosmos3/pyproject.toml.
+    "iopath>=0.1.10",
+    "nvidia-ml-py",
+    "obstore",
+    "safetensors",
+    "scipy",
+    "tyro",
+    "urllib3",
+    "cattrs",
+    "loguru",
+    "pydantic",
+    "pyyaml",
+    "typing_extensions",
+    "attrs",
+    "hydra-core",
+    "omegaconf",
+    "packaging",
+    "torch",
+    # Published checkpoint downloads and the existing image/model preprocessing.
+    "huggingface-hub",
+    "torchvision",
+    # RF-056-UMB-WC-Q41 (MR-O Q-85): module-level import of inference/preprocessing/images.py, which receives the
+    # conditioning video decode of packages/cosmos3/cosmos3/vision.py; packages/cosmos3/pyproject.toml pins it per
+    # CUDA group with torch (cu128/cu130), so it is unpinned here as torch and torchvision are.
+    "torchcodec",
+    "diffusers>=0.39.0",
+    "tomli>=1.1.0; python_version < '3.11'",
+    # RF-027: native SigLIP2 rearrange and the source-pinned Parakeet/Qwen3-Omni APIs.
+    "einops",
+    "transformers>=4.57.1,<5",
+    # The Qwen3-VL processor built on every Cosmos3-Nano / Cosmos3-Super load that bundles the visual tower
+    # (inference/loading/visual.py -> data/reasoner/processors) and the reasoner video decode
+    # (inference/preprocessing/reasoner_media.py) import qwen_vl_utils.vision_process; unpinned as in the original
+    # package and docker/requirements.txt.
+    "qwen-vl-utils",
+    # runtime/profiling/allocator_stats.py imports wandb at module level and the request layer reaches it
+    # (inference/preprocessing/requests.py -> checkpoint/loading.py -> checkpoint/dcp.py -> runtime/profiling), so the
+    # installed distribution cannot import its own request types without it; unpinned as in the original package.
+    "wandb",
+]
+
+[project.optional-dependencies]
+# Published ModelOpt FP8 uses the versioned TorchAO prototype tensor API.
+fp8 = ["torchao>=0.16.0,<0.19.0"]
+# Internal cosmos-framework packages the framework may use through their public interfaces (Liang Feng,
+# 2026-11-10, on !16290). They are separately installable from packages/ but not on PyPI, so they are
+# an opt-in extra rather than required dependencies; hosting under packages/ is not itself a boundary
+# violation (AGENTS.md, "Cosmos3 framework dependency boundary").
+internal = ["cosmos-data", "cosmos-internal-data-utils", "cosmos-model-arena", "cosmos-s3-utils", "launcher"]
+# Online inference server and its clients: inference/services/{ray_serve,submit,gradio_ui}.py.
+serve = [
+    "fastapi",
+    "httpx",
+    "gradio",
+    "ray[serve]",
+]
+
+# RW-13 N: this file moved here with the package from the refactor workspace. The project root is
+# the package directory itself; the wheel installs it at its import path cosmos_framework, and the
+# release resource ships inside the package. The wheel ships no __init__.py for the package's two parent directories
+# (the checkout has both), so in site-packages those parents are namespace portions; where the checkout's regular
+# parent packages are on sys.path first, they take precedence over the installed portion.
+[tool.hatch.build.targets.sdist]
+exclude = [
+    "**/*_test.py",
+    "**/test_*.py",
+    "**/tests/**",
+    "**/unit_tests/**",
+    "**/parity/**",
+    "**/conftest.py",
+    "/runtime/testing.py",
+    # Archive batch 2: the retained migration workspace (now only the parity harnesses) never ships.
+    "/migration",
+    # The example request inputs (moved out of the migration workspace with their checked-in assets) never ship.
+    "/inputs",
+]
+
+[tool.hatch.build.targets.wheel]
+only-include = ["."]
+exclude = [
+    "**/*_test.py",
+    "**/test_*.py",
+    "**/tests/**",
+    "**/unit_tests/**",
+    "**/parity/**",
+    "**/conftest.py",
+    "/runtime/testing.py",
+    "/migration",
+    "/inputs",
+    "/pyproject.toml",
+    "/PKG-INFO",
+]
+
+# Editable installs (pip install -e): Hatchling's automatic dev mode rejects the prefix-adding source rewrite below,
+# so dev mode adds the checkout root (three levels up), where cosmos_framework is importable in place.
+dev-mode-dirs = ["../../.."]
+
+# Configuration serialization reads ci/internal/release.toml relative to the installed package directory.
+[tool.hatch.build.targets.wheel.sources]
+"." = "cosmos_framework"

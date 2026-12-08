@@ -1,37 +1,51 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 # Configs for VLM / LLM models
 
-import math
 import os
-from numbers import Integral, Real
-from typing import Any
+from pathlib import Path
 
-import attrs
 import torch.distributed as dist
+from hydra.core.config_store import ConfigStore
 
-from cosmos_framework.data.generator.processors import LLMTokenizerProcessor, build_processor_lazy
-from cosmos_framework.model.generator.mot.unified_mot import (
+from cosmos_framework.configs.base.defaults.reasoner_schema import PretrainedWeightsConfig, VLMConfig
+from cosmos_framework.configs.base.defaults.sound_understanding import SoundUnderstandingConfig
+from cosmos_framework.configs.core import LazyCall as L
+from cosmos_framework.configs.core import LazyDict
+from cosmos_framework.configs.core import instantiate as lazy_instantiate
+from cosmos_framework.configs.core.flags import INTERNAL
+from cosmos_framework.data.reasoner.processors.factory import (
+    LLMTokenizerProcessor,
+    build_processor_lazy,
+)
+from cosmos_framework.data.reasoner.processors.tokenization_qwen2 import Qwen2Tokenizer
+from cosmos_framework.model.mot.nemotron import Nemotron3DenseVLTextForCausalLM
+from cosmos_framework.model.mot.qwen3_vl import Qwen3VLTextForCausalLM
+from cosmos_framework.model.mot.qwen3_vl_moe import Qwen3VLMoeTextForCausalLM
+from cosmos_framework.model.mot.unified_mot import (
+    Nemotron3DenseVLMoTConfig,
     Qwen3MoTConfig,
     Qwen3VLMoeMoTConfig,
-    Qwen3VLMoeTextForCausalLM,
     Qwen3VLMoTConfig,
-    Qwen3VLTextForCausalLM,
 )
-from cosmos_framework.model.generator.tokenizers.tokenization_qwen2 import Qwen2Tokenizer
-from cosmos_framework.utils import log
-from cosmos_framework.utils.config_helper import ConfigStore
-from cosmos_framework.utils.easy_io import easy_io
-from cosmos_framework.utils.flags import INTERNAL
-from cosmos_framework.utils.lazy_config import LazyCall as L
-from cosmos_framework.utils.lazy_config import LazyDict
-from cosmos_framework.utils.lazy_config import instantiate as lazy_instantiate
+from cosmos_framework.runtime.io import easy_io
+from cosmos_framework.runtime.logging import log
 
-_AUDIO_LAYOUTS = (
-    "separate_no_timestamps",
-    "separate_with_timestamps",
-    "interleaved_av",
+SUPER_REASONER_CONFIG_PATH = (
+    Path(__file__).resolve().parents[3] / "model/reasoner/qwen3_vl_moe/configs/Qwen3-VL-30B-A3B-Instruct.json"
 )
 
 
@@ -50,13 +64,13 @@ def get_rank_safe() -> int:
 
 ################################################################################
 # Download tokenizer files from s3
-# Download to ~/.cache/cosmos-framework/tokenizer_files/{model_name} and then load from there.
+# Download to ~/.cache/the internal repository/tokenizer_files/{model_name} and then load from there.
 def download_tokenizer_files(model_name: str, config_variant: str) -> str:
     if config_variant == "hf":
         return model_name
 
     if config_variant == "s3":
-        ckpt_bucket = "bucket4"
+        ckpt_bucket = "bucket"
         credentials = "credentials/s3_checkpoint.secret"
     elif config_variant == "s3_east2":
         ckpt_bucket = os.environ.get("COSMOS_TOKENIZER_S3_BUCKET", "")
@@ -66,14 +80,14 @@ def download_tokenizer_files(model_name: str, config_variant: str) -> str:
         ckpt_bucket = ckpt_bucket or "bucket"
         credentials = "credentials/s3_east2_checkpoint.secret"
     elif config_variant == "gcp":
-        ckpt_bucket = "bucket0"
+        ckpt_bucket = "bucket"
         credentials = "credentials/gcp_checkpoint.secret"
     else:
         raise ValueError(f"Invalid config variant: {config_variant}")
 
     model_path = f"s3://{ckpt_bucket}/cosmos3/pretrained/huggingface/{model_name}"
     if not INTERNAL:
-        from cosmos_framework.utils.checkpoint_db import download_checkpoint_v2
+        from cosmos_framework.checkpoint.loading import download_checkpoint_v2
 
         model_path = download_checkpoint_v2(model_path)
         if "://" not in model_path:
@@ -113,171 +127,17 @@ def create_qwen2_tokenizer_with_download(pretrained_model_name: str, config_vari
     return LLMTokenizerProcessor(Qwen2Tokenizer.from_pretrained(destination_dir))
 
 
-@attrs.define(slots=False)
-class PretrainedWeightsConfig:
-    # Master switch. When False, the trainer skips the pretrained-weights load
-    # path entirely.
-    enabled: bool = True
-
-    # Path to the pretrained-weights snapshot for the backbone. Accepts s3://,
-    # gs://, hf://, or a local filesystem path. Empty means no overlay; the
-    # trainer falls back to whatever the AutoModel constructor produces.
-    backbone_path: str = ""
-
-    # Path to the credentials .secret used to fetch backbone_path from object
-    # storage. Empty means anonymous (works for hf:// and public buckets).
-    credentials_path: str = ""
-
-    # Apply the boto3 GCS-compatibility patch when loading DCP shards from a
-    # gs:// URI. Required for DCP loads from GCS; harmless otherwise.
-    enable_gcs_patch_in_boto3: bool = False
-
-    # Force a specific safetensors weight remapping (e.g. "qwen3" vs
-    # "nemotron_3_dense_vl" / "nemotron_3_llm"). None lets the loader auto-detect.
-    checkpoint_format: str | None = None
-
-
-@attrs.define(slots=False)
-class VLMConfig:
-    """VLM backbone identity shared by OmniMoTModelConfig.vlm_config and VLMModelConfig.policy.backbone.
-
-    model_instance and tokenizer are typed Any | None instead of LazyDict | None
-    because OmegaConf 2.3 rejects LazyDict as a structured-config annotation; the
-    runtime value is still a LazyDict.
-    """
-
-    # HuggingFace model identifier or local path. Drives AutoConfig + AutoModel selection.
-    model_name: str = ""
-
-    # Safetensor path for model for load a safetensor from different folder
-    safetensors_path: str = ""
-
-    # Optional pretrained-weights overlay (separate from the AutoModel structural
-    # init driven by model_name).
-    pretrained_weights: PretrainedWeightsConfig = PretrainedWeightsConfig()
-
-    # Optional LazyCall override for the language-model class to instantiate.
-    # When set, the trainer routes construction through lazy_instantiate(model_instance)
-    # instead of the AutoModelForCausalLM / AutoModelForVision2Seq from_pretrained path.
-    model_instance: Any | None = None
-
-    # Optional LazyCall override for the tokenizer/processor (a BaseVLMProcessor
-    # subclass). When None, callers may auto-derive via AutoTokenizer.from_pretrained.
-    tokenizer: Any | None = None
-
-    # Override class name for the decoder layer (e.g. "Qwen2MoTDecoderLayer"); the
-    # substring "Mo" gates MoE detection in cosmos3_vfm_network. None means no swap.
-    layer_module: str | None = None
-
-    # Apply QK normalization in the language-model decoder.
-    qk_norm: bool = False
-
-    # Whether input and output word-embedding matrices are tied. Affects the
-    # safetensors loader (lm_head load is skipped when tied) and the FSDP wrapper.
-    tie_word_embeddings: bool = False
-
-    # Prepend a system prompt during text tokenization. Checkpoints trained with
-    # system prompt enabled require this set true at inference time.
-    use_system_prompt: bool = False
-
-
-@attrs.define(slots=False)
-class SoundUnderstandingConfig:
-    """Optional audio-understanding pathway for standalone Reasoner/VLM models.
-
-    The encoder artifact initializes the optional trainable modality encoder independently
-    of the Reasoner checkpoint. The audio projector is trainable by default and
-    may be frozen explicitly after alignment.
-    """
-
-    # These strings are registered in the target tokenizer only when the
-    # standalone Reasoner ``sound_und`` gate is enabled. The model embedding
-    # table is not resized; the resolved IDs must fit its reserved capacity.
-    # Qwen-based Nano/Super have spare preallocated rows for the defaults below.
-    # Edge's 131072-row vocabulary is full, so model setup reuses its existing
-    # <SPECIAL_23>/<SPECIAL_24>/<SPECIAL_25> reserved slots.
-    audio_start_token: str = "<audio_start>"
-    audio_pad_token: str = "<audio_pad>"
-    audio_end_token: str = "<audio_end>"
-    audio_encoder_type: str = "parakeet"
-    projection_hidden_size: int = 4096
-    # Virtual video FPS used only to synthesize timestamp anchors for audio-only
-    # samples. This is neither the waveform sample rate nor the audio-token rate.
-    # Paired audio/video samples ignore this value and reuse the video timestamps.
-    audio_timestamp_fps: float = 4.0
-    # Keep the separate timestamped sequence as the compatibility default.
-    # ``separate_no_timestamps`` omits only audio-side timestamps, while
-    # ``interleaved_av`` inserts each audio segment after its native video chunk.
-    audio_layout: str = "separate_with_timestamps"
-    # Standalone audio remains enabled independently of video soundtrack extraction.
-    extract_audio_from_video: bool = False
-    freeze_encoder: bool = True
-    freeze_projector: bool = False
-    # Keep the full input embedding table as an optimizer parameter while
-    # allowing gradients only through the audio start/end token positions.
-    train_boundary_token_embeddings_only: bool = False
-
-    encoder_checkpoint_enabled: bool = False
-    encoder_checkpoint_path: str = ""
-    encoder_checkpoint_credentials_path: str = ""
-    exclude_frozen_encoder_from_training_checkpoint: bool = False
-
-
-def validate_sound_understanding_config(config: Any, *, sound_und: bool) -> None:
-    """Validate the optional standalone Reasoner audio configuration."""
-    if not isinstance(sound_und, bool):
-        raise TypeError(f"sound_und must be a bool, got {type(sound_und).__name__}")
-    if sound_und:
-        from cosmos_framework.model.generator.reasoner.audio.registry import get_audio_encoder_backend
-
-        get_audio_encoder_backend(config.audio_encoder_type)
-    audio_tokens = (config.audio_start_token, config.audio_pad_token, config.audio_end_token)
-    if sound_und and any(not isinstance(token, str) or not token for token in audio_tokens):
-        raise ValueError("Audio start, pad, and end tokens must be non-empty strings")
-    if sound_und and len(set(audio_tokens)) != 3:
-        raise ValueError("Audio start, pad, and end tokens must be distinct")
-    if (
-        isinstance(config.projection_hidden_size, bool)
-        or not isinstance(config.projection_hidden_size, Integral)
-        or config.projection_hidden_size <= 0
-    ):
-        raise ValueError("sound_und_config.projection_hidden_size must be positive")
-    if (
-        isinstance(config.audio_timestamp_fps, bool)
-        or not isinstance(config.audio_timestamp_fps, Real)
-        or not math.isfinite(float(config.audio_timestamp_fps))
-        or config.audio_timestamp_fps <= 0
-    ):
-        raise ValueError("sound_und_config.audio_timestamp_fps must be positive and finite")
-    if config.audio_layout not in _AUDIO_LAYOUTS:
-        raise ValueError(f"sound_und_config.audio_layout must be one of {_AUDIO_LAYOUTS}, got {config.audio_layout!r}")
-    for name, value in (
-        ("extract_audio_from_video", config.extract_audio_from_video),
-        ("freeze_encoder", config.freeze_encoder),
-        ("freeze_projector", config.freeze_projector),
-        ("train_boundary_token_embeddings_only", config.train_boundary_token_embeddings_only),
-        ("encoder_checkpoint_enabled", config.encoder_checkpoint_enabled),
-        ("exclude_frozen_encoder_from_training_checkpoint", config.exclude_frozen_encoder_from_training_checkpoint),
-    ):
-        if not isinstance(value, bool):
-            raise TypeError(f"sound_und_config.{name} must be a bool, got {type(value).__name__}")
-    if sound_und and not config.encoder_checkpoint_enabled:
-        raise ValueError("Audio understanding requires an enabled standalone encoder checkpoint")
-    if config.encoder_checkpoint_enabled and not config.encoder_checkpoint_path.strip():
-        raise ValueError("An enabled audio encoder checkpoint requires a non-empty path")
-    if config.exclude_frozen_encoder_from_training_checkpoint and not config.encoder_checkpoint_enabled:
-        raise ValueError("Excluding the frozen audio encoder from training checkpoints requires checkpoint loading")
-    if config.exclude_frozen_encoder_from_training_checkpoint and not config.freeze_encoder:
-        raise ValueError("A trainable audio encoder must be included in training checkpoints")
-
-
 # Configs for LLM models
+# Release policy (sync flow, 2026-11-12): configurations that point at private checkpoints (Cosmos3*-Private,
+# Cosmos3.5 Reasoner, internal Nemotron-3 and Edge-Reasoner snapshots) are fenced out of the public tree together with
+# their registrations; the public tree keeps the published and the plain upstream (Qwen3-VL, Cosmos3-Nano) entries.
+
 Qwen3MoT_LLM_0p6b_Config: VLMConfig = VLMConfig(
     model_name="Qwen/Qwen3-0.6B",
     model_instance=L(Qwen3VLTextForCausalLM)(
         config=L(create_vlm_config)(
             base_config=L(Qwen3MoTConfig.from_json_file)(
-                json_file="cosmos_framework/model/generator/llm/qwen3/configs/Qwen3-0.6B.json"
+                json_file=str(Path(__file__).resolve().parents[3] / "model/reasoner/llm/qwen3/configs/Qwen3-0.6B.json")
             ),
             qk_norm_for_text=True,
         ),
@@ -287,7 +147,7 @@ Qwen3MoT_LLM_0p6b_Config: VLMConfig = VLMConfig(
         config_variant="hf",
     ),
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="hf://Qwen/Qwen3-0.6B",
+        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Qwen/Qwen3-0.6B/",
         credentials_path="credentials/s3_training.secret",
     ),
 )
@@ -297,7 +157,7 @@ Qwen3MoT_LLM_0p6b_GCP_Config: VLMConfig = VLMConfig(
     model_instance=L(Qwen3VLTextForCausalLM)(
         config=L(create_vlm_config)(
             base_config=L(Qwen3MoTConfig.from_json_file)(
-                json_file="cosmos_framework/model/generator/llm/qwen3/configs/Qwen3-0.6B.json"
+                json_file=str(Path(__file__).resolve().parents[3] / "model/reasoner/llm/qwen3/configs/Qwen3-0.6B.json")
             ),
             qk_norm_for_text=True,
         ),
@@ -307,7 +167,7 @@ Qwen3MoT_LLM_0p6b_GCP_Config: VLMConfig = VLMConfig(
         config_variant="gcp",
     ),
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="hf://Qwen/Qwen3-0.6B",
+        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Qwen/Qwen3-0.6B/",
         credentials_path="credentials/gcp_checkpoint.secret",
     ),
 )
@@ -322,7 +182,10 @@ Qwen3VLMoT_VLM_30b_a3b_Instruct_Config: VLMConfig = VLMConfig(
     model_instance=L(Qwen3VLMoeTextForCausalLM)(
         config=L(create_vlm_config)(
             base_config=L(Qwen3VLMoeMoTConfig.from_json_file)(
-                json_file="cosmos_framework/model/generator/reasoner/qwen3_vl_moe/configs/Qwen3-VL-30B-A3B-Instruct.json"
+                json_file=str(
+                    Path(__file__).resolve().parents[3]
+                    / "model/reasoner/qwen3_vl_moe/configs/Qwen3-VL-30B-A3B-Instruct.json"
+                )
             ),
             layer_module="Qwen3VLMoeTextMoTDecoderLayer",
             qk_norm_for_text=True,
@@ -334,7 +197,7 @@ Qwen3VLMoT_VLM_30b_a3b_Instruct_Config: VLMConfig = VLMConfig(
     ),
     layer_module="Qwen3VLMoeTextMoTDecoderLayer",
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="hf://Qwen/Qwen3-VL-30B-A3B-Instruct",
+        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Qwen/Qwen3-VL-30B-A3B-Instruct/",
         credentials_path="credentials/s3_training.secret",
     ),
 )
@@ -345,7 +208,10 @@ Qwen3VLMoT_VLM_30b_a3b_Instruct_GCP_Config: VLMConfig = VLMConfig(
     model_instance=L(Qwen3VLMoeTextForCausalLM)(
         config=L(create_vlm_config)(
             base_config=L(Qwen3VLMoeMoTConfig.from_json_file)(
-                json_file="cosmos_framework/model/generator/reasoner/qwen3_vl_moe/configs/Qwen3-VL-30B-A3B-Instruct.json"
+                json_file=str(
+                    Path(__file__).resolve().parents[3]
+                    / "model/reasoner/qwen3_vl_moe/configs/Qwen3-VL-30B-A3B-Instruct.json"
+                )
             ),
             layer_module="Qwen3VLMoeTextMoTDecoderLayer",
             qk_norm_for_text=True,
@@ -357,7 +223,7 @@ Qwen3VLMoT_VLM_30b_a3b_Instruct_GCP_Config: VLMConfig = VLMConfig(
     ),
     layer_module="Qwen3VLMoeTextMoTDecoderLayer",
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="hf://Qwen/Qwen3-VL-30B-A3B-Instruct",
+        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Qwen/Qwen3-VL-30B-A3B-Instruct/",
         credentials_path="credentials/gcp_checkpoint.secret",
         enable_gcs_patch_in_boto3=True,
     ),
@@ -370,7 +236,10 @@ Qwen3VLMoT_VLM_235b_a22b_Instruct_GCP_Config: VLMConfig = VLMConfig(
     model_instance=L(Qwen3VLMoeTextForCausalLM)(
         config=L(create_vlm_config)(
             base_config=L(Qwen3VLMoeMoTConfig.from_json_file)(
-                json_file="cosmos_framework/model/generator/reasoner/qwen3_vl_moe/configs/Qwen3-VL-235B-A22B-Instruct.json"
+                json_file=str(
+                    Path(__file__).resolve().parents[3]
+                    / "model/reasoner/qwen3_vl_moe/configs/Qwen3-VL-235B-A22B-Instruct.json"
+                )
             ),
             layer_module="Qwen3VLMoeTextMoTDecoderLayer",
             qk_norm_for_text=True,
@@ -382,11 +251,17 @@ Qwen3VLMoT_VLM_235b_a22b_Instruct_GCP_Config: VLMConfig = VLMConfig(
     ),
     layer_module="Qwen3VLMoeTextMoTDecoderLayer",
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="hf://Qwen/Qwen3-VL-235B-A22B-Instruct",
+        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Qwen/Qwen3-VL-235B-A22B-Instruct/",
         credentials_path="credentials/gcp_checkpoint.secret",
         enable_gcs_patch_in_boto3=True,
     ),
 )
+
+
+
+
+
+
 
 
 # Config for Qwen3VL 2B Instruct model
@@ -396,7 +271,9 @@ Qwen3VLMoT_VLM_2b_Instruct_Config: VLMConfig = VLMConfig(
     model_instance=L(Qwen3VLTextForCausalLM)(
         config=L(create_vlm_config)(
             base_config=L(Qwen3VLMoTConfig.from_json_file)(
-                json_file="cosmos_framework/model/generator/reasoner/qwen3_vl/configs/Qwen3-VL-2B-Instruct.json"
+                json_file=str(
+                    Path(__file__).resolve().parents[3] / "model/reasoner/qwen3_vl/configs/Qwen3-VL-2B-Instruct.json"
+                )
             ),
             qk_norm_for_text=True,
         ),
@@ -406,7 +283,7 @@ Qwen3VLMoT_VLM_2b_Instruct_Config: VLMConfig = VLMConfig(
         config_variant="s3",
     ),
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="hf://Qwen/Qwen3-VL-2B-Instruct",
+        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Qwen/Qwen3-VL-2B-Instruct/",
         credentials_path="credentials/s3_training.secret",
     ),
 )
@@ -416,7 +293,9 @@ Qwen3VLMoT_VLM_2b_Instruct_GCP_Config: VLMConfig = VLMConfig(
     model_instance=L(Qwen3VLTextForCausalLM)(
         config=L(create_vlm_config)(
             base_config=L(Qwen3VLMoTConfig.from_json_file)(
-                json_file="cosmos_framework/model/generator/reasoner/qwen3_vl/configs/Qwen3-VL-2B-Instruct.json"
+                json_file=str(
+                    Path(__file__).resolve().parents[3] / "model/reasoner/qwen3_vl/configs/Qwen3-VL-2B-Instruct.json"
+                )
             ),
             qk_norm_for_text=True,
         ),
@@ -426,7 +305,7 @@ Qwen3VLMoT_VLM_2b_Instruct_GCP_Config: VLMConfig = VLMConfig(
         config_variant="gcp",
     ),
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="hf://Qwen/Qwen3-VL-2B-Instruct",
+        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Qwen/Qwen3-VL-2B-Instruct/",
         credentials_path="credentials/gcp_checkpoint.secret",
         enable_gcs_patch_in_boto3=True,
     ),
@@ -437,7 +316,9 @@ Qwen3VLMoT_VLM_2b_Instruct_HF_Config: VLMConfig = VLMConfig(
     model_instance=L(Qwen3VLTextForCausalLM)(
         config=L(create_vlm_config)(
             base_config=L(Qwen3VLMoTConfig.from_json_file)(
-                json_file="cosmos_framework/model/generator/reasoner/qwen3_vl/configs/Qwen3-VL-2B-Instruct.json"
+                json_file=str(
+                    Path(__file__).resolve().parents[3] / "model/reasoner/qwen3_vl/configs/Qwen3-VL-2B-Instruct.json"
+                )
             ),
             qk_norm_for_text=True,
         ),
@@ -448,12 +329,16 @@ Qwen3VLMoT_VLM_2b_Instruct_HF_Config: VLMConfig = VLMConfig(
     ),
 )
 
+
+
 CosmosReason2_VLM_2b_GCP_Config: VLMConfig = VLMConfig(
     model_name="nvidia/Cosmos-Reason2-2B",
     model_instance=L(Qwen3VLTextForCausalLM)(
         config=L(create_vlm_config)(
             base_config=L(Qwen3VLMoTConfig.from_json_file)(
-                json_file="cosmos_framework/model/generator/reasoner/qwen3_vl/configs/Qwen3-VL-2B-Instruct.json"
+                json_file=str(
+                    Path(__file__).resolve().parents[3] / "model/reasoner/qwen3_vl/configs/Qwen3-VL-2B-Instruct.json"
+                )
             ),
             qk_norm_for_text=True,
         ),
@@ -463,7 +348,7 @@ CosmosReason2_VLM_2b_GCP_Config: VLMConfig = VLMConfig(
         config_variant="gcp",
     ),
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="hf://nvidia/Cosmos-Reason2-2B",
+        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Cosmos-Reason/Cosmos-Reason2-2B/",
         credentials_path="credentials/gcp_checkpoint.secret",
         enable_gcs_patch_in_boto3=True,
     ),
@@ -476,7 +361,9 @@ Qwen3VLMoT_VLM_4b_Instruct_Config: VLMConfig = VLMConfig(
     model_instance=L(Qwen3VLTextForCausalLM)(
         config=L(create_vlm_config)(
             base_config=L(Qwen3VLMoTConfig.from_json_file)(
-                json_file="cosmos_framework/model/generator/reasoner/qwen3_vl/configs/Qwen3-VL-4B-Instruct.json"
+                json_file=str(
+                    Path(__file__).resolve().parents[3] / "model/reasoner/qwen3_vl/configs/Qwen3-VL-4B-Instruct.json"
+                )
             ),
             qk_norm_for_text=True,
         ),
@@ -486,7 +373,7 @@ Qwen3VLMoT_VLM_4b_Instruct_Config: VLMConfig = VLMConfig(
         config_variant="s3",
     ),
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="hf://Qwen/Qwen3-VL-4B-Instruct",
+        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Qwen/Qwen3-VL-4B-Instruct/",
         credentials_path="credentials/s3_training.secret",
     ),
 )
@@ -496,7 +383,9 @@ Qwen3VLMoT_VLM_4b_Instruct_GCP_Config: VLMConfig = VLMConfig(
     model_instance=L(Qwen3VLTextForCausalLM)(
         config=L(create_vlm_config)(
             base_config=L(Qwen3VLMoTConfig.from_json_file)(
-                json_file="cosmos_framework/model/generator/reasoner/qwen3_vl/configs/Qwen3-VL-4B-Instruct.json"
+                json_file=str(
+                    Path(__file__).resolve().parents[3] / "model/reasoner/qwen3_vl/configs/Qwen3-VL-4B-Instruct.json"
+                )
             ),
             qk_norm_for_text=True,
         ),
@@ -506,7 +395,7 @@ Qwen3VLMoT_VLM_4b_Instruct_GCP_Config: VLMConfig = VLMConfig(
         config_variant="gcp",
     ),
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="hf://Qwen/Qwen3-VL-4B-Instruct",
+        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Qwen/Qwen3-VL-4B-Instruct/",
         credentials_path="credentials/gcp_checkpoint.secret",
         enable_gcs_patch_in_boto3=True,
     ),
@@ -519,7 +408,9 @@ Qwen3VLMoT_VLM_8b_Instruct_Config: VLMConfig = VLMConfig(
     model_instance=L(Qwen3VLTextForCausalLM)(
         config=L(create_vlm_config)(
             base_config=L(Qwen3VLMoTConfig.from_json_file)(
-                json_file="cosmos_framework/model/generator/reasoner/qwen3_vl/configs/Qwen3-VL-8B-Instruct.json"
+                json_file=str(
+                    Path(__file__).resolve().parents[3] / "model/reasoner/qwen3_vl/configs/Qwen3-VL-8B-Instruct.json"
+                )
             ),
             qk_norm_for_text=True,
         ),
@@ -529,7 +420,7 @@ Qwen3VLMoT_VLM_8b_Instruct_Config: VLMConfig = VLMConfig(
         config_variant="s3",
     ),
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="hf://Qwen/Qwen3-VL-8B-Instruct",
+        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Qwen/Qwen3-VL-8B-Instruct/",
         credentials_path="credentials/s3_training.secret",
     ),
 )
@@ -539,7 +430,9 @@ Qwen3VLMoT_VLM_8b_Instruct_GCP_Config: VLMConfig = VLMConfig(
     model_instance=L(Qwen3VLTextForCausalLM)(
         config=L(create_vlm_config)(
             base_config=L(Qwen3VLMoTConfig.from_json_file)(
-                json_file="cosmos_framework/model/generator/reasoner/qwen3_vl/configs/Qwen3-VL-8B-Instruct.json"
+                json_file=str(
+                    Path(__file__).resolve().parents[3] / "model/reasoner/qwen3_vl/configs/Qwen3-VL-8B-Instruct.json"
+                )
             ),
             qk_norm_for_text=True,
         ),
@@ -549,20 +442,21 @@ Qwen3VLMoT_VLM_8b_Instruct_GCP_Config: VLMConfig = VLMConfig(
         config_variant="gcp",
     ),
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="hf://Qwen/Qwen3-VL-8B-Instruct",
+        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Qwen/Qwen3-VL-8B-Instruct/",
         credentials_path="credentials/gcp_checkpoint.secret",
         enable_gcs_patch_in_boto3=True,
     ),
 )
 
-# These presets require a user-supplied, compatible reasoner backbone.
-# OmegaConf rejects the mandatory value before attempting a checkpoint download.
+
 Cosmos3NanoReasoner_VLM_GCP_Config: VLMConfig = VLMConfig(
     model_name="nvidia/Cosmos3-Nano-Reasoner",
     model_instance=L(Qwen3VLTextForCausalLM)(
         config=L(create_vlm_config)(
             base_config=L(Qwen3VLMoTConfig.from_json_file)(
-                json_file="cosmos_framework/model/generator/reasoner/qwen3_vl/configs/Qwen3-VL-8B-Instruct.json"
+                json_file=str(
+                    Path(__file__).resolve().parents[3] / "model/reasoner/qwen3_vl/configs/Qwen3-VL-8B-Instruct.json"
+                )
             ),
             qk_norm_for_text=True,
         ),
@@ -572,7 +466,7 @@ Cosmos3NanoReasoner_VLM_GCP_Config: VLMConfig = VLMConfig(
         config_variant="gcp",
     ),
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="???",
+        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Cosmos-Reason/Cosmos3-Nano-Reasoner/",
         credentials_path="credentials/gcp_checkpoint.secret",
         enable_gcs_patch_in_boto3=True,
     ),
@@ -583,7 +477,9 @@ Cosmos3NanoReasoner_VLM_GCP_Config_0517: VLMConfig = VLMConfig(
     model_instance=L(Qwen3VLTextForCausalLM)(
         config=L(create_vlm_config)(
             base_config=L(Qwen3VLMoTConfig.from_json_file)(
-                json_file="cosmos_framework/model/generator/reasoner/qwen3_vl/configs/Qwen3-VL-8B-Instruct.json"
+                json_file=str(
+                    Path(__file__).resolve().parents[3] / "model/reasoner/qwen3_vl/configs/Qwen3-VL-8B-Instruct.json"
+                )
             ),
             qk_norm_for_text=True,
         ),
@@ -593,7 +489,7 @@ Cosmos3NanoReasoner_VLM_GCP_Config_0517: VLMConfig = VLMConfig(
         config_variant="gcp",
     ),
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="???",
+        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Cosmos-Reason/Cosmos3-Nano-Reasoner-bb9c6f5/",
         credentials_path="credentials/gcp_checkpoint.secret",
         enable_gcs_patch_in_boto3=True,
     ),
@@ -604,7 +500,9 @@ Cosmos3NanoReasoner_VLM_S3_EAST2_Config_0517: VLMConfig = VLMConfig(
     model_instance=L(Qwen3VLTextForCausalLM)(
         config=L(create_vlm_config)(
             base_config=L(Qwen3VLMoTConfig.from_json_file)(
-                json_file="cosmos_framework/model/generator/reasoner/qwen3_vl/configs/Qwen3-VL-8B-Instruct.json"
+                json_file=str(
+                    Path(__file__).resolve().parents[3] / "model/reasoner/qwen3_vl/configs/Qwen3-VL-8B-Instruct.json"
+                )
             ),
             qk_norm_for_text=True,
         ),
@@ -626,7 +524,9 @@ Qwen3VLMoT_VLM_32b_Instruct_Config: VLMConfig = VLMConfig(
     model_instance=L(Qwen3VLTextForCausalLM)(
         config=L(create_vlm_config)(
             base_config=L(Qwen3VLMoTConfig.from_json_file)(
-                json_file="cosmos_framework/model/generator/reasoner/qwen3_vl/configs/Qwen3-VL-32B-Instruct.json"
+                json_file=str(
+                    Path(__file__).resolve().parents[3] / "model/reasoner/qwen3_vl/configs/Qwen3-VL-32B-Instruct.json"
+                )
             ),
             qk_norm_for_text=True,
         ),
@@ -636,7 +536,7 @@ Qwen3VLMoT_VLM_32b_Instruct_Config: VLMConfig = VLMConfig(
         config_variant="s3",
     ),
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="hf://Qwen/Qwen3-VL-32B-Instruct",
+        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Qwen/Qwen3-VL-32B-Instruct/",
         credentials_path="credentials/s3_training.secret",
     ),
 )
@@ -646,7 +546,9 @@ Qwen3VLMoT_VLM_32b_Instruct_GCP_Config: VLMConfig = VLMConfig(
     model_instance=L(Qwen3VLTextForCausalLM)(
         config=L(create_vlm_config)(
             base_config=L(Qwen3VLMoTConfig.from_json_file)(
-                json_file="cosmos_framework/model/generator/reasoner/qwen3_vl/configs/Qwen3-VL-32B-Instruct.json"
+                json_file=str(
+                    Path(__file__).resolve().parents[3] / "model/reasoner/qwen3_vl/configs/Qwen3-VL-32B-Instruct.json"
+                )
             ),
             qk_norm_for_text=True,
         ),
@@ -656,11 +558,19 @@ Qwen3VLMoT_VLM_32b_Instruct_GCP_Config: VLMConfig = VLMConfig(
         config_variant="gcp",
     ),
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="hf://Qwen/Qwen3-VL-32B-Instruct",
+        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Qwen/Qwen3-VL-32B-Instruct/",
         credentials_path="credentials/gcp_checkpoint.secret",
         enable_gcs_patch_in_boto3=True,
     ),
 )
+
+
+
+
+
+
+
+
 
 
 def register_vlm():
@@ -783,7 +693,10 @@ def register_sound_understanding() -> None:
         name="nemotron_3_nano_omni_parakeet_encoder_gcp",
         node=SoundUnderstandingConfig(
             encoder_checkpoint_enabled=True,
-            encoder_checkpoint_path="???",
+            encoder_checkpoint_path=(
+                "s3://bucket/cosmos3/pretrained/huggingface/"
+                "Nemotron/Nemotron-3-Nano-Omni-Parakeet-Encoder-BF16/"
+            ),
             encoder_checkpoint_credentials_path="credentials/gcp_checkpoint.secret",
         ),
     )
@@ -794,7 +707,10 @@ def register_sound_understanding() -> None:
         node=SoundUnderstandingConfig(
             audio_encoder_type="qwen3_omni_thinking",
             encoder_checkpoint_enabled=True,
-            encoder_checkpoint_path="???",
+            encoder_checkpoint_path=(
+                "s3://bucket/cosmos3/pretrained/huggingface/"
+                "Qwen/Qwen3-Omni-30B-A3B-Thinking-Audio-Encoder-BF16/"
+            ),
             encoder_checkpoint_credentials_path="credentials/gcp_checkpoint.secret",
         ),
     )

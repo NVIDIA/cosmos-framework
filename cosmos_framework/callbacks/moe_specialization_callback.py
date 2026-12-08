@@ -1,5 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """
 MoE Specialization Callback
@@ -31,15 +43,21 @@ Buffer ownership
   ExpertHeatmap's reset cycle for total_tokens_per_expert.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
 import torch
 import wandb
 from torch.distributed.tensor import DTensor, Partial
 
 from cosmos_framework.callbacks.every_n import EveryN
-from cosmos_framework.model._base import ImaginaireModel
-from cosmos_framework.trainer import ImaginaireTrainer
-from cosmos_framework.utils import distributed
-from cosmos_framework.model.generator.reasoner.qwen3_vl_moe.qwen3_vl_moe import Qwen3VLMoeTextSparseMoeBlock
+from cosmos_framework.trainer.pipelines.base import PipelineBase
+
+if TYPE_CHECKING:
+    from cosmos_framework.trainer.trainer import Trainer
+from cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe import Qwen3VLMoeTextSparseMoeBlock
+from cosmos_framework.parallelism import context as distributed
 
 _RANK_EPSILON = 1e-12
 
@@ -139,12 +157,12 @@ def compute_moe_router_geometry_metrics(vfm: torch.nn.Module) -> dict[str, dict]
     return results
 
 
-def _get_device_mesh(vfm: torch.nn.Module):
+def _get_device_mesh(vfm: torch.nn.Module) -> Any:
     weight = vfm.language_model.model.layers[0].self_attn.q_proj.weight
     return weight.device_mesh if isinstance(weight, DTensor) else None
 
 
-def _allreduce_dtensor(t: torch.Tensor, device_mesh) -> torch.Tensor:
+def _allreduce_dtensor(t: torch.Tensor, device_mesh: Any) -> torch.Tensor:
     """Sum-reduce a local tensor across all FSDP ranks and return the global tensor."""
     return DTensor.from_local(
         t,
@@ -255,13 +273,13 @@ class MoESpecializationCallback(EveryN):
         every_n (int): Logging interval in training steps.
     """
 
-    def __init__(self, every_n: int = 250):
+    def __init__(self, every_n: int = 250) -> None:
         super().__init__(every_n=every_n)
 
     def every_n_impl(
         self,
-        trainer: ImaginaireTrainer,
-        model: ImaginaireModel,
+        trainer: Trainer,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,
@@ -292,13 +310,13 @@ class MoESpecializationCallback(EveryN):
 class MoERouterGeometryCallback(EveryN):
     """Log per-layer router MODS, effective rank, and spectral rank."""
 
-    def __init__(self, every_n: int = 250):
+    def __init__(self, every_n: int = 250) -> None:
         super().__init__(every_n=every_n)
 
     def every_n_impl(
         self,
-        trainer: ImaginaireTrainer,
-        model: ImaginaireModel,
+        trainer: Trainer,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,

@@ -1,5 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """Warm Qwen3.5 sequence-shaped kernels before real training or resumed steps."""
 
@@ -8,14 +20,13 @@ import time
 
 import torch
 
-from cosmos_framework.utils import log
-from cosmos_framework.utils.callback import Callback
-from cosmos_framework.model.generator.hf_model import HFModel
-from cosmos_framework.model.generator.reasoner.qwen35_caption import Qwen35CaptionLoss
-from cosmos_framework.model.generator.vlm_model import VLMModel
+from cosmos_framework.callbacks.base import Callback
+from cosmos_framework.contracts.training import Qwen35CaptionLoss, Qwen35WarmupModelPort
+from cosmos_framework.runtime.logging import log
+from cosmos_framework.trainer.pipelines.reasoner.pipeline import ReasonerPipeline
 
 
-def warmup_caption_kernels(model: HFModel, max_length: int, bucket_multiple: int) -> None:
+def warmup_caption_kernels(model: Qwen35WarmupModelPort, max_length: int, bucket_multiple: int) -> None:
     """Run one text-only forward/backward per padded length without optimizer updates.
 
     This warms FLA/Triton even when torch.compile is disabled. It does not read a
@@ -82,7 +93,7 @@ class Qwen35CompileWarmup(Callback):
         self.max_length = max_length
         self.bucket_multiple = bucket_multiple
 
-    def on_train_start(self, model: VLMModel, iteration: int = 0) -> None:
+    def on_train_start(self, model: ReasonerPipeline, iteration: int = 0) -> None:
         del iteration
         if not self.enabled:
             return

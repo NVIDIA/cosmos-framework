@@ -3,7 +3,7 @@
 
 """Evaluation entrypoint."""
 
-from cosmos_framework.inference.common.init import init_script, is_rank0
+from cosmos_framework.runtime.launch.script_init import init_script, is_rank0
 
 init_script(
     env={
@@ -18,12 +18,12 @@ import pydantic
 import torch
 import tyro
 
-from cosmos_framework.inference.args import OmniSetupOverrides
-from cosmos_framework.inference.common.args import SampleOutputs, SetupOverrides, tyro_cli
+from cosmos_framework.inference.preprocessing.omni_requests import OmniSetupOverrides
+from cosmos_framework.inference.preprocessing.requests import SampleOutputs, SetupOverrides, tyro_cli
 from cosmos_framework.inference.common.checkpoints import register_checkpoints
-from cosmos_framework.inference.common.init import init_output_dir
-from cosmos_framework.inference.dataset import DatasetArgs, create_dataset
-from cosmos_framework.inference.vision import read_media_frames
+from cosmos_framework.runtime.launch.script_init import init_output_dir
+from cosmos_framework.inference.preprocessing.dataset_requests import DatasetArgs, create_dataset
+from cosmos_framework.inference.preprocessing.images import read_media_frames
 from cosmos_framework.scripts.eval_utils import (
     aggregate_metrics,
     compute_sample_metrics,
@@ -32,7 +32,7 @@ from cosmos_framework.scripts.eval_utils import (
     extract_gt_action,
     extract_gt_video,
 )
-from cosmos_framework.utils import log
+from cosmos_framework.runtime.logging import log
 
 
 class EvalArgs(pydantic.BaseModel):
@@ -82,7 +82,7 @@ def eval_action(args: EvalArgs) -> list[SampleOutputs]:
     for i, (sample_args, data_batch) in enumerate(samples):
         assert sample_args.name
         sample_args.output_dir = output_dir / sample_args.name
-        sample_args = sample_args.build_sample(model_config=pipe.model_config)
+        sample_args = sample_args.build_sample(model_config=pipe.inferencer.settings)
         log.info(f"[{i + 1}/{len(samples)}] Processing: {sample_args.name}")
 
         gt_video: torch.Tensor | None = None

@@ -1,5 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 from __future__ import annotations
 
@@ -11,10 +23,11 @@ import torch.distributed as dist
 import torch.utils.data
 import wandb
 
-from cosmos_framework.model._base import ImaginaireModel
-from cosmos_framework.utils import distributed, log
-from cosmos_framework.utils.callback import Callback
-from cosmos_framework.utils.easy_io import easy_io
+from cosmos_framework.callbacks.base import Callback
+from cosmos_framework.parallelism import context as distributed
+from cosmos_framework.runtime.io import easy_io
+from cosmos_framework.runtime.logging import log
+from cosmos_framework.trainer.pipelines.base import PipelineBase
 
 
 @dataclass
@@ -71,7 +84,7 @@ class WandbCallback(Callback):
 
     def on_validation_step_end(
         self,
-        model: ImaginaireModel,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,
@@ -88,6 +101,7 @@ class WandbCallback(Callback):
 
         # Handle case where dataset_name gets batched into a list
         if isinstance(dataset_name, list):
+
             assert len(dataset_name) == 1, "dataset_name should be a list of 1"
             dataset_name = dataset_name[0]
 
@@ -101,7 +115,7 @@ class WandbCallback(Callback):
 
         self.url_key_list.append(f"{data_batch.get('__url__', [''])[0]}, {data_batch.get('__key__', [''])[0]}")
 
-    def on_validation_end(self, model: ImaginaireModel, iteration: int = 0) -> None:
+    def on_validation_end(self, model: PipelineBase, iteration: int = 0) -> None:
         avg_final_loss = self.final_loss_log.get_stat()
 
         log.info(f"avg_final_loss: {avg_final_loss}")

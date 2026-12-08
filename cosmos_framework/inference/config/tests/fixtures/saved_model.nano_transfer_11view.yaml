@@ -1,0 +1,256 @@
+# The root `_type` and the `model` subtree of the saved training configuration of experiment
+# wsm_transfer_nano_480p_11view_separate_view_text_1000it_16n_debug2, in the framework's own form: every `_type` / `_target_` is a
+# framework owner, the attention blocks have the current schema and the reasoner `json_file` paths name the framework's
+# own files. Derived once from the config.yaml the original tree's save_config wrote (main c2b895c2be2) by the loader's
+# schema upgrade and identity translation (inference/config/loader.py).
+_type: cosmos_framework.configs.base.config.Cosmos3Config
+model:
+  _recursive_: false
+  _target_: cosmos_framework.trainer.pipelines.mot.pipeline.MoTPipeline
+  config:
+    _type: cosmos_framework.trainer.pipelines.mot.config.MoTPipelineConfig
+    action_gen: true
+    action_global_asinh: false
+    action_io_projector_type: domain_aware
+    action_metric_gripper: false
+    action_schema: native
+    activation_checkpointing:
+      _type: cosmos_framework.configs.base.defaults.activation_checkpointing.ActivationCheckpointingConfig
+      determinism_check: default
+      min_cgroup_memory_free_fraction: 0.1
+      mode: selective
+      offload_to_cpu: false
+      preserve_rng_state: true
+      save_only_marked_ops: false
+      save_ops_regex:
+      - fmha_forward
+      - _flash_attn_varlen_forward
+      - _flash_attn_forward
+      - fmha_fwd
+      - flex_cudnn_fwd
+    attention_io_layout: sequence_sharded
+    causal_training_strategy: none
+    compile:
+      _type: cosmos_framework.configs.base.defaults.compile.CompileConfig
+      ar_post_saturation_mode: default
+      compile_dynamic: true
+      compiled_region: language
+      coordinate_descent_tuning: false
+      cuda_graph_scope: block
+      enabled: true
+      max_autotune_pointwise: false
+      use_cuda_graphs: false
+    diffusion_expert_config:
+      _type: cosmos_framework.trainer.pipelines.mot.config.DiffusionExpertConfig
+      base_fps: 24
+      enable_action_modality_embedding: true
+      enable_fps_modulation: true
+      enable_media_modality_embedding: false
+      enable_sound_modality_embedding: true
+      enable_vision_modality_embeddings: false
+      lidar_patch_spatial_hw: null
+      load_weights_from_pretrained: false
+      max_vae_latent_side_after_patchify: 52
+      num_view_embeddings: 0
+      patch_spatial: 2
+      radar_patch_spatial_hw: null
+      sound_base_temporal_compression_factor: null
+      timestep_range: 1.0
+      unified_3d_mrope_reset_spatial_ids: true
+      unified_3d_mrope_temporal_modality_margin: 15000
+      vision_temporal_position_mode: latent_index
+    ema:
+      _type: cosmos_framework.configs.base.defaults.ema.EMAConfig
+      enabled: true
+      iteration_shift: 0
+      rate: 0.1
+    enable_input_bias: true
+    exclude_reasoner_weights_from_checkpoint: false
+    fixed_step_sampler_config: null
+    high_resolution:
+      _type: cosmos_framework.configs.base.defaults.high_resolution.HighResolutionConfig
+      capabilities: []
+      enabled: false
+      inference_capabilities_enabled: false
+      sr_workflow: none
+    inference_text_kv_reuse_multi_sample: false
+    input_caption_key: ai_caption
+    input_image_key: images
+    input_video_key: video
+    joint_attn_implementation: multiview
+    latent_downsample_factor: 16
+    lbl:
+      _type: cosmos_framework.model.common.load_balancing_stats.LBLConfig
+      coeff_gen: null
+      coeff_und: null
+      method: local
+    lidar_fps: null
+    lidar_state_ch: null
+    lidar_tokenizer: null
+    load_vision_tokenizer: true
+    lora_alpha: 32
+    lora_enabled: false
+    lora_rank: 16
+    lora_target_modules: q_proj_moe_gen,k_proj_moe_gen,v_proj_moe_gen,o_proj_moe_gen
+    max_action_dim: 64
+    max_num_tokens_after_packing: 1100000
+    multiview_attention:
+      _type: cosmos_framework.configs.base.defaults.multiview_attention.MultiviewAttentionConfig
+      backend: auto
+      geometry_position_encoding: baseline
+      mask:
+        _type: cosmos_framework.configs.base.defaults.multiview_attention.MultiviewAttentionMaskConfig
+        attention_scope: decomposed
+        cross_view:
+          action_attends_action: false
+          action_attends_sensor: false
+          attends_first_frame: false
+          sensor_attends_action: false
+          temporal_window_bounds: null
+        lidar_attends_captions: true
+        radar_attends_captions: true
+        radar_visible_cameras: null
+    natten_parameter_list: null
+    net: null
+    num_embodiment_domains: 32
+    parallelism:
+      _type: cosmos_framework.configs.base.defaults.parallelism.ParallelismConfig
+      cfg_parallel_shard_degree: 1
+      context_parallel_shard_degree: 16
+      data_parallel_replicate_degree: -1
+      data_parallel_shard_degree: 16
+      enable_inference_mode: false
+      fsdp_cpu_offload: false
+      fsdp_master_dtype: float32
+      fsdp_reduce_dtype: bfloat16
+      fsdp_separate_reasoner_mlp: false
+      inference_cpu_initialization: false
+      vae_load_balance_group_size: 1
+    precision: bfloat16
+    quantization:
+      _type: cosmos_framework.configs.base.defaults.quantization.QuantizationConfig
+      exclude_regex: []
+      fp8_granularity: per_row
+      include_regex: []
+      method: null
+      mixed_precision_first_steps: 0
+      mixed_precision_last_steps: 0
+      mixed_precision_reasoner_policy: high_precision
+      mixed_precision_w8a16_cache: none
+      modelopt_fp8_checkpoint_path: null
+      modelopt_fp8_target_fqns: []
+    radar_fps: null
+    radar_independent_inference_noise: false
+    radar_state_ch: null
+    radar_tokenizer: null
+    rectified_flow_inference_config:
+      _type: cosmos_framework.trainer.pipelines.mot.config.RectifiedFlowInferenceConfig
+      num_train_timesteps: 1000
+      scheduler_type: unipc
+      shift: 1
+      use_dynamic_shifting: false
+    rectified_flow_training_config:
+      _type: cosmos_framework.trainer.pipelines.mot.config.RectifiedFlowTrainingConfig
+      action_initial_state_loss_weight: 1.0
+      action_loss_weight: 10.0
+      exclude_fully_conditioned_items: null
+      hr_sr_loss_scale: 1.0
+      image_loss_scale: null
+      independent_action_schedule: false
+      independent_sound_schedule: false
+      lidar_loss_scale: null
+      loss_reduction_mode: local_item_mean
+      loss_scale: 10.0
+      normalize_loss_by_active: false
+      radar_loss_scale: null
+      shift:
+        '256': 3
+        '480': 5
+        '720': 10
+      shift_action: null
+      shift_image: null
+      shift_lidar: null
+      shift_sound: null
+      sound_loss_scale: 2.0
+      train_time_action_distribution: logitnormal
+      train_time_image_distribution: logitnormal
+      train_time_sound_distribution: logitnormal
+      train_time_video_distribution: waver
+      train_time_weight: uniform
+      use_discrete_rf: false
+      use_dynamic_shift: false
+    release_cp_raw_batch_after_preprocessing: false
+    resolution: '720'
+    sound_dim: 64
+    sound_gen: true
+    sound_latent_fps: 25
+    sound_tokenizer:
+      _target_: cosmos_framework.runtime.manifests.tokenizer_avae.AVAEInterface
+      audio_channels: 2
+      avae_config_path: ''
+      avae_path: pretrained/tokenizers/audio/avae/avae_48k_noncausal_25hz_64ch.ckpt
+      bucket_name: bucket
+      hop_size: 1920
+      io_channels: 64
+      latent_mean: null
+      latent_std: null
+      normalization_type: none
+      normalize_latents: false
+      object_store_credential_path_pretrained: credentials/gcp_checkpoint.secret
+      sample_rate: 48000
+      tanh_clamp: 0.995
+      tanh_input_scale: 1.5
+      tanh_output_scale: 3.5
+    sr_latent_condition_noise: null
+    state_ch: 48
+    state_t: 300
+    tokenizer:
+      _target_: cosmos_framework.runtime.manifests.wan2pt2.Wan2pt2VAEInterface
+      bucket_name: bucket
+      causal: true
+      chunk_duration: 93
+      encode_bucket_multiple: null
+      encode_chunk_frames:
+        '256': 68
+        '480': 24
+        '720': 8
+      encode_exact_durations:
+      - 17
+      - 61
+      - 73
+      keep_decoder_cache: false
+      object_store_credential_path_pretrained: credentials/gcp_checkpoint.secret
+      spatial_compression_factor: 16
+      temporal_compression_factor: 4
+      temporal_window: null
+      use_streaming_encode: false
+      vae_path: pretrained/tokenizers/video/wan2pt2/Wan2.2_VAE.pth
+    video_temporal_causal: false
+    vision_gen: true
+    vlm_config:
+      _type: cosmos_framework.configs.base.defaults.reasoner_schema.VLMConfig
+      layer_module: null
+      model_instance:
+        _target_: cosmos_framework.model.mot.qwen3_vl.Qwen3VLTextForCausalLM
+        config:
+          _target_: cosmos_framework.configs.base.defaults.reasoner.create_vlm_config
+          base_config:
+            _target_: cosmos_framework.model.mot.unified_mot.Qwen3VLMoTConfig.from_json_file
+            json_file: cosmos_framework/model/reasoner/qwen3_vl/configs/Qwen3-VL-8B-Instruct.json
+          qk_norm_for_text: true
+      model_name: nvidia/Cosmos3-Nano-Reasoner
+      pretrained_weights:
+        _type: cosmos_framework.configs.base.defaults.reasoner_schema.PretrainedWeightsConfig
+        backbone_path: s3://bucket/cosmos3/pretrained/huggingface/Cosmos-Reason/Cosmos3-Nano-Reasoner-bb9c6f5/
+        checkpoint_format: null
+        credentials_path: credentials/gcp_checkpoint.secret
+        enable_gcs_patch_in_boto3: true
+        enabled: true
+      qk_norm: false
+      safetensors_path: ''
+      tie_word_embeddings: false
+      tokenizer:
+        _target_: cosmos_framework.configs.base.defaults.reasoner.create_qwen2_tokenizer_with_download
+        config_variant: gcp
+        pretrained_model_name: Qwen/Qwen3-VL-8B-Instruct
+      use_system_prompt: false

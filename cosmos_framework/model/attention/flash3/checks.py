@@ -1,8 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """
-Attention Subpackage:
+the internal repository Attention Subpackage:
 Unified implementation for all Attention implementations.
 
 Flash Attention v3 (flash3) backend checks
@@ -16,7 +28,7 @@ from cosmos_framework.model.attention.checks import attention_param_checks, atte
 from cosmos_framework.model.attention.flash3 import FLASH3_SUPPORTED
 from cosmos_framework.model.attention.flash3.meta import get_bwd_dtypes, get_fwd_dtypes
 from cosmos_framework.model.attention.masks import CausalType
-from cosmos_framework.model.attention.utils import get_arch_tag, log_or_raise_error
+from cosmos_framework.model.attention.support import get_arch_tag, log_or_raise_error
 
 
 def flash3_attention_check(

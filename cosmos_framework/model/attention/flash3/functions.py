@@ -1,8 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """
-Attention Subpackage:
+the internal repository Attention Subpackage:
 Unified implementation for all Attention implementations.
 
 Flash Attention v3 (flash3) Backend: intermediate APIs
@@ -23,14 +35,14 @@ from torch import Tensor
 torch._dynamo.allow_in_graph(flash_attn_func)
 torch._dynamo.allow_in_graph(flash_attn_varlen_func)
 
-# NOTE: older commits didn't have `return_attn_probs` as an argument, and there is no
+
 # reflection of the commit hash in the version, so we have to manually inspect the signatures
 HAS_RETURN_ATTN_PROBS = "return_attn_probs" in inspect.signature(flash_attn_func).parameters
 
 from cosmos_framework.model.attention.checks import assert_universal_tensor_checks
 from cosmos_framework.model.attention.flash3.checks import flash3_attention_check
 from cosmos_framework.model.attention.masks import CausalType
-from cosmos_framework.model.attention.utils.environment import is_torch_compiling
+from cosmos_framework.model.attention.support.environment import is_torch_compiling
 
 
 def flash3_attention(
@@ -198,7 +210,7 @@ def flash3_attention(
     assert output.dim() == 4  # [B,N,H,Dv] or [1,total_tokens,H,Dv]
     assert lse.dim() == 3  # [B,H,N] or [1,H,total_tokens]
 
-    # NOTE: Do NOT call .contiguous on LSE, otherwise Attention Merging backward pass will be
+
     # incorrect. All output and lse tensors passed into `merge_attentions` must have the same data
     # pointer as their corresponding attention autograd ops!
     lse = lse.permute(0, 2, 1)  # [B,N,H] or [1,total_tokens,H]

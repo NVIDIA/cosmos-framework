@@ -1,5 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """Whether the multiview generation attention runs, on which backend, and under what mask.
 
@@ -10,11 +22,13 @@ values here leaves one definition with nothing but ``attrs`` behind it, which ei
 import.
 """
 
+import copy
 import math
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal, get_args, overload
 
 import attrs
+from omegaconf import OmegaConf
 
 # What an item is to its sample's captions, stated without reference to how many of them there
 # are. Both backends describe their items with this, and both resolve it through
@@ -29,8 +43,6 @@ import attrs
 # * ``"no_captions"``: not one of the rig's cameras, and reads none of them -- the same sweep
 #   under ``lidar_attends_captions=False``.
 CaptionAccess = Literal["camera", "all_captions", "no_captions"]
-RigRopeMissingGeometry = Literal["error", "mrope", "no_rotation", "time_only"]
-RigRopeChannels = Literal["all", "even_pairs"]
 
 # The accesses of ``CaptionAccess`` at runtime, which the annotation itself is not.
 CAPTION_ACCESSES = get_args(CaptionAccess)
@@ -79,7 +91,7 @@ def resolve_caption_scope(access: CaptionAccess, *, per_view_captions: bool) -> 
 # * ``"decomposed"``: Each camera attends to its own noisy tokens plus the same frame in
 #   every other camera, which decomposes the square into a temporal half and a spatial one.
 #   Cost is V*(FS)^2 + F*(VS)^2. Rejected on a joint camera + LiDAR pack unless
-#   ``cross_view_temporal_window.bounds`` is set: the two streams do not share a frame
+#   ``cross_view.temporal_window_bounds`` is set: the two streams do not share a frame
 #   index, but they do share real capture time, which the window compares instead.
 #
 # Read by every backend, but not the same way. A ``flex_*`` backend expresses the scope as a mask.
@@ -92,7 +104,7 @@ AttentionScope = Literal["all_views", "same_view", "decomposed"]
 # The scopes of ``AttentionScope`` at runtime, which the annotation itself is not.
 ATTENTION_SCOPES = get_args(AttentionScope)
 
-# Applied by temporal_window_bounds for Flex's pair predicate and maskless window planning.
+# Applied by padded_temporal_window for Flex's pair predicate and maskless window planning.
 # Capture times are float32; include pairs that round just beyond either window boundary.
 DECOMPOSED_TEMPORAL_WINDOW_EPS: float = 1e-4
 
@@ -119,14 +131,14 @@ def validate_temporal_window_bounds(window: TemporalWindow | None) -> TemporalWi
 
 
 @overload
-def temporal_window_bounds(window: TemporalWindow) -> TemporalWindow: ...
+def padded_temporal_window(window: TemporalWindow) -> TemporalWindow: ...
 
 
 @overload
-def temporal_window_bounds(window: None) -> None: ...
+def padded_temporal_window(window: None) -> None: ...
 
 
-def temporal_window_bounds(window: TemporalWindow | None) -> TemporalWindow | None:
+def padded_temporal_window(window: TemporalWindow | None) -> TemporalWindow | None:
     """Expand validated bounds for comparisons without changing the stored config."""
     if window is None:
         return None
@@ -155,27 +167,34 @@ def temporal_window_bounds(window: TemporalWindow | None) -> TemporalWindow | No
 # ``models.mot.multiview_maskless_attention.maskless_unavailable_reason``, which owns
 # that verdict because every condition in it is a fact about what the folds express, and
 # ``models.mot.multiview_attention.resolve_multiview_backend``, which acts on it.
-BackendPreference = Literal["auto", "maskless", "flex_triton", "flex_flash"]
+# ``"flex_cudnn"`` uses the same visibility predicate as the Flex backends, encoded
+# as intervals for cuDNN's experimental FlexAttention API. It is explicitly opt-in.
+BackendPreference = Literal["auto", "maskless", "flex_triton", "flex_flash", "flex_cudnn"]
 
 # The preferences of ``BackendPreference`` at runtime, which the annotation itself is not.
 BACKEND_PREFERENCES = get_args(BackendPreference)
 
 # The backends ``BackendPreference`` resolves to, i.e. everything but ``"auto"``.
-ResolvedBackend = Literal["maskless", "flex_triton", "flex_flash"]
+ResolvedBackend = Literal["maskless", "flex_triton", "flex_flash", "flex_cudnn"]
 
 # The subset of ``BackendPreference`` that names a *mask geometry*. ``"maskless"`` is absent
 # because it builds no mask and imposes no Flex padding alignment. Callers that only ever build a mask -- the benchmark's
 # flex rows, and ``flex_attention.resolve_flex_backend`` -- take this rather than the full
 # preference, so ``"maskless"`` is rejected by the type instead of at the call.
-FlexGeometryPreference = Literal["auto", "flex_triton", "flex_flash"]
+FlexGeometryPreference = Literal["auto", "flex_triton", "flex_flash", "flex_cudnn"]
 
 # The preferences of ``FlexGeometryPreference`` at runtime, which the annotation itself is not.
 FLEX_GEOMETRY_PREFERENCES = get_args(FlexGeometryPreference)
 
 
 @attrs.define(slots=False)
-class CrossViewTemporalWindowConfig:
-    """Cross-view key capture-time bounds, in seconds relative to each query."""
+class CrossViewAttentionMaskConfig:
+    """What a query may read from the other views of its sample.
+
+    Every rule here is read only under ``attention_scope="decomposed"`` and shares one time rule: the
+    ``temporal_window_bounds`` interval of key capture times, or the shared instant without one. A view's
+    own tokens, actions included, stay under the same-view rules.
+    """
 
     # Only read under attention_scope="decomposed". Replaces that scope's temporal half --
     # "the query's own frame index" -- with an inclusive (start, end) interval of key capture
@@ -184,66 +203,138 @@ class CrossViewTemporalWindowConfig:
     # (-0.2, 0.2) is symmetric with 0.4 s total width, (-0.4, 0.2) is asymmetric.
     # None (the default) keeps the frame-index form, which only agrees across sensors that share one
     # clock; a joint camera + LiDAR pack needs a window instead; see
-    # flex_attention.build_multiview_flex_metadata and ._multiview_pair_predicate.
+    # flex_mask.build_multiview_flex_metadata and ._multiview_pair_predicate.
     #
     # Maskless groups queries by capture time and excludes own-view keys from the
     # window pass, counting each key once after merging with the same-view pass.
     # None preserves midpoint-quantised instant groups.
-    bounds: TemporalWindow | None = attrs.field(default=None, converter=validate_temporal_window_bounds)
+    temporal_window_bounds: TemporalWindow | None = attrs.field(default=None, converter=validate_temporal_window_bounds)
 
-    # Also let every cross-view query read its sample's first frame (capture time 0, the given
-    # frame under I2V) on the other views, whatever the window says. It widens the window's key
+    # Also let every cross-view sensor query read its sample's first frame (capture time 0, the given
+    # frame under I2V) on the other views' sensor streams, whatever the window says, and an action query
+    # too under ``action_attends_sensor``. Action rows are never first-frame keys: they are timed from
+    # video frame 1, and an action item that would sit at frame 0 is refused. It widens the window's key
     # times rather than adding a pass, so a first frame that
-    # already sits inside the window is still counted once and own-view keys stay out. Maskless
-    # only, and only with a window: the mask has no such rule, and without a window the folds
-    # group by instant rather than comparing capture times.
-    includes_first_frame: bool = False
+    # already sits inside the window is still counted once and own-view keys stay out.
+    # Supported by both maskless and masked backends, only with a window: without a
+    # window the folds group by instant rather than comparing capture times.
+    attends_first_frame: bool = False
+
+    # Let every sensor query's cross-view pass also reach the other views' camera-pose action
+    # tokens, beside their sensor tokens, under the same time rule. "Sensor" is every
+    # non-control stream: the cameras, and a joint pack's LiDAR or radar sweep too. Action tokens
+    # are keys only here -- this queries nothing from them. A sensor query reaches its own view's
+    # actions through the same-view control rule whatever this says. Requires
+    # ``attention_scope="decomposed"``; the maskless backend additionally needs baseline geometry.
+    # False preserves existing recipes.
+    sensor_attends_action: bool = False
+
+    # Let camera-pose action tokens query the cross-view pass too, reaching the other views' action
+    # tokens under the same time rule. Independent of ``sensor_attends_action``, with the same
+    # requirements. False preserves existing recipes.
+    action_attends_action: bool = False
+
+    # Let camera-pose action tokens query the cross-view pass for the other views' non-control sensor
+    # tokens, under the same time rule, and also their first frame when ``attends_first_frame`` is set.
+    # Independent of ``action_attends_action``; the two together give an action query both key sets.
+    # Same requirements as ``sensor_attends_action``. False preserves existing recipes.
+    action_attends_sensor: bool = False
 
 
-@attrs.define(slots=False)
-class SameViewTemporalWindowConfig:
-    """Same-view sensor/control neighborhood bounds, in seconds relative to each query."""
-
-    # Optional inclusive temporal windows for each same-view generation edge, in seconds.
-    # Sensor denotes the generated, non-control side for both camera and LiDAR streams.
-    # A centered (-N, N) window uses the frame neighborhood within N seconds on either
-    # side and shifts inward at sequence boundaries to preserve its width. A causal
-    # (-N, 0) window includes the current frame and frames up to N seconds earlier,
-    # clipping at the beginning of the sequence. Bounds are converted using each item's
-    # seconds_per_frame when the attention plan is built. None disables temporal
-    # windowing for that edge, so every frame in the same view is used. Cross-view
-    # same-instant attention is unchanged.
-    # A windowed sensor/control edge requires matching seconds_per_frame for that pair;
-    # independent view groups may use different clocks when their frame windows agree.
-    # Experiments using selective activation checkpointing must also override
-    # model.config.activation_checkpointing.save_only_marked_ops=False when enabling
-    # any temporal window; marked-only checkpointing is not implemented for this path.
-    sensor_to_sensor_bounds: TemporalWindow | None = attrs.field(
-        default=None, converter=validate_temporal_window_bounds
-    )
-    sensor_to_control_bounds: TemporalWindow | None = attrs.field(
-        default=None, converter=validate_temporal_window_bounds
-    )
-    control_to_control_bounds: TemporalWindow | None = attrs.field(
-        default=None, converter=validate_temporal_window_bounds
-    )
-    control_to_sensor_bounds: TemporalWindow | None = attrs.field(
-        default=None, converter=validate_temporal_window_bounds
-    )
+# The ``CrossViewAttentionMaskConfig`` rules that put camera-pose action tokens in the cross-view pass.
+CROSS_VIEW_ACTION_RULES: tuple[str, ...] = ("sensor_attends_action", "action_attends_action", "action_attends_sensor")
 
 
-def _load_cross_view_temporal_window(
-    value: CrossViewTemporalWindowConfig | Mapping[str, Any],
-) -> CrossViewTemporalWindowConfig:
+def _load_cross_view(
+    value: CrossViewAttentionMaskConfig | Mapping[str, Any],
+) -> CrossViewAttentionMaskConfig:
     """Construct the nested config from serialized mappings when needed."""
-    return value if isinstance(value, CrossViewTemporalWindowConfig) else CrossViewTemporalWindowConfig(**value)
+    return value if isinstance(value, CrossViewAttentionMaskConfig) else CrossViewAttentionMaskConfig(**value)
 
 
-def _load_same_view_temporal_window(
-    value: SameViewTemporalWindowConfig | Mapping[str, Any],
-) -> SameViewTemporalWindowConfig:
-    """Construct the nested config from serialized mappings when needed."""
-    return value if isinstance(value, SameViewTemporalWindowConfig) else SameViewTemporalWindowConfig(**value)
+# The attention config ships without the radar tokenizer. Keep this order aligned with
+# multi_radar.SENSORS embedding slots, preserving Ultra's original config key for slot zero.
+FRONT_RADAR: str = "front_radar_ars620"
+RADARS: tuple[str, ...] = (
+    FRONT_RADAR,
+    "radar_rear_left",
+    "radar_rear_right",
+    "radar_corner_front_left",
+    "radar_corner_front_right",
+    "radar_corner_rear_left",
+    "radar_corner_rear_right",
+)
+
+# The MADS cameras whose view overlaps the front ARS 620 radar's field of view: the conservative
+# "any overlap" set. Its raster spans +-60 deg of azimuth around the vehicle's forward axis
+# (``AZIMUTH_MAX_DEG`` in ``grid.py``). Each camera's horizontal field of view comes from its
+# f-theta lens model along the principal row, at its nominal yaw in the rig
+# (``packages/cosmos-benchmarks/benchmarks/omnidreams/multiview/tests/data/mads_rig.json``, where
+# ``radar:front:center`` sits at yaw 0); overlap is the shared azimuth:
+#
+#   camera                        yaw     horizontal FoV   overlap   % of radar   % of camera
+#   camera_front_wide_120fov       0.1         118             118        98          100
+#   camera_front_tele_30fov       -1.0          30              30        25          100
+#   camera_front_fisheye_200fov    0.1         195             120       100           62
+#   camera_cross_left_120fov      67.1         120              53        44           44
+#   camera_cross_right_120fov    -67.0         120              53        44           44
+#   camera_left_fisheye_200fov    89.5         198              69        57           35
+#   camera_right_fisheye_200fov  -89.4         197              70        58           36
+#
+# The rear cameras share no azimuth with the radar: rear_left/rear_right_70fov face +-153 deg,
+# rear_tele_30fov and rear_fisheye_200fov 180 deg, and the rear fisheye's view begins at
+# +-82.6 deg. The side fisheyes overlap only at the edge of their 200 deg lens, pitched down
+# 20-23 deg, so they are the first to drop for a stricter list. The comparison is in azimuth
+# only: it leaves out the ~1.8 m between the radar on the bumper and the cameras behind it, which
+# matters for the nearest objects alone. The list is left/right symmetric, so mirroring the radar's
+# azimuth for an upside-down mount does not change which cameras it sees.
+FRONT_RADAR_VISIBLE_CAMERAS: tuple[str, ...] = (
+    "camera_front_wide_120fov",
+    "camera_front_tele_30fov",
+    "camera_front_fisheye_200fov",
+    "camera_cross_left_120fov",
+    "camera_cross_right_120fov",
+    "camera_left_fisheye_200fov",
+    "camera_right_fisheye_200fov",
+)
+
+# Ultra's front-radar overlap list, shared by recipes using the ARS 620.
+RADAR_VISIBLE_CAMERAS: dict[str, tuple[str, ...]] = {FRONT_RADAR: FRONT_RADAR_VISIBLE_CAMERAS}
+
+
+def _load_radar_visible_cameras(value: Mapping[str, Sequence[str]] | None) -> dict[str, list[str]] | None:
+    """Copy the mapping into the lists OmegaConf can hold as dict values (it refuses tuples there)."""
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise ValueError(
+            f"radar_visible_cameras maps each radar to the cameras it may see, as {{radar: [camera, ...]}} "
+            f"with radars from {RADARS!r}; got {type(value).__name__} {value!r}."
+        )
+    return {str(radar): [str(name) for name in cameras] for radar, cameras in value.items()}
+
+
+def _validate_radar_visible_cameras(_instance: Any, _attribute: Any, value: dict[str, list[str]] | None) -> None:
+    """Reject a radar the stream does not carry and, per radar, an empty list or a repeated camera.
+
+    The camera names resolve to canonical ids where the rig's ids are known: the network does it
+    once at construction (``build_radar_camera_visibility`` in ``data/generator/conditioning/rig_view_embedding.py``),
+    so a name the canonical rig does not cover still fails before the first step.
+    """
+    if value is None:
+        return
+    if not value:
+        raise ValueError(
+            "radar_visible_cameras must name at least one radar; None leaves radar's cross-view reach unrestricted."
+        )
+    unknown_radars = [radar for radar in value if radar not in RADARS]
+    if unknown_radars:
+        raise ValueError(f"radar_visible_cameras names radars {unknown_radars!r}; the radar stream carries {RADARS!r}.")
+    for radar, cameras in value.items():
+        if not cameras:
+            raise ValueError(f"radar_visible_cameras[{radar!r}] must name at least one camera.")
+        if len(set(cameras)) != len(cameras):
+            raise ValueError(f"radar_visible_cameras[{radar!r}] repeats a camera: {cameras!r}")
 
 
 @attrs.define(slots=False)
@@ -260,7 +351,7 @@ class MultiviewAttentionMaskConfig:
     # itself, so the full square is the default; the narrower scopes buy attention that grows
     # with the rig rather than with its square, per the comment above. Never widens a WSM
     # (World Scenario Map) control token's reach, which is always its own view -- see
-    # flex_attention.build_multiview_flex_metadata's ``is_control_per_item``, which the
+    # flex_mask.build_multiview_flex_metadata's ``is_control_per_item``, which the
     # network derives per generation stream, and which a batch without a control stream
     # leaves empty.
     attention_scope: AttentionScope = attrs.field(
@@ -268,17 +359,10 @@ class MultiviewAttentionMaskConfig:
         validator=attrs.validators.in_(ATTENTION_SCOPES),
     )
 
-    cross_view_temporal_window: CrossViewTemporalWindowConfig = attrs.field(
-        factory=CrossViewTemporalWindowConfig, converter=_load_cross_view_temporal_window
+    # What a query may read from the other views: the time rule and the action rules.
+    cross_view: CrossViewAttentionMaskConfig = attrs.field(
+        factory=CrossViewAttentionMaskConfig, converter=_load_cross_view
     )
-    same_view_temporal_window: SameViewTemporalWindowConfig = attrs.field(
-        factory=SameViewTemporalWindowConfig, converter=_load_same_view_temporal_window
-    )
-
-    # Let a control query attend to every non-control sensor key in the same view,
-    # across all frames. False preserves the existing one-way sensor-to-control
-    # connectivity. Applies equally to camera and LiDAR control/target streams.
-    control_attends_sensor: bool = False
 
     # Whether the LiDAR stream of a joint camera + LiDAR pack reads its sample's captions.
     # True (the default) is the existing behaviour: a sweep is not one of the rig's cameras, so
@@ -287,7 +371,7 @@ class MultiviewAttentionMaskConfig:
     # sweep is conditioned on the camera stream and its own control stream alone, with no text --
     # the ablation for whether the captions, which describe what the cameras see, help or
     # mislead the range prediction. Camera tokens keep their captions either way, and a pack
-    # with no LiDAR stream is unaffected. See flex_attention.SensorMaskItem.attends_captions and
+    # with no LiDAR stream is unaffected. See flex_mask.SensorMaskItem.attends_captions and
     # ._multiview_pair_predicate.
     lidar_attends_captions: bool = True
 
@@ -298,6 +382,21 @@ class MultiviewAttentionMaskConfig:
     # for one stream and keep it for the other.
     radar_attends_captions: bool = True
 
+    # The cameras each radar pairs with in the cross-view pass: a radar from ``RADARS`` to
+    # canonical camera names (``datasets.generator.multiview.camera_attributes.CAMERA_VIEW_MAPPING``).
+    # ``RADAR_VISIBLE_CAMERAS`` above supplies the Ultra front-radar list. The rule works both ways -- radar tokens reach none of another camera's
+    # tokens, and that camera's tokens reach no radar token -- and applies per sample to whichever
+    # cameras the sample's rig drew, so with the front radar's list a 7-camera rig keeps four of
+    # the seven listed and the full 11-camera rig all seven. A sample whose rig holds none of them
+    # keeps radar to its own view, LiDAR and its captions. Captions, same-view and control rules,
+    # and LiDAR pairs are unaffected, as are samples without radar. Camera ids reach the model as
+    # ``view_indices_selection``, which a rig writes with the canonical ids. Expressed by the
+    # Flex backends only; ``maskless`` refuses it. None (the default) leaves radar's reach
+    # unrestricted, as before, and so does leaving a radar out.
+    radar_visible_cameras: dict[str, list[str]] | None = attrs.field(
+        default=None, converter=_load_radar_visible_cameras, validator=_validate_radar_visible_cameras
+    )
+
 
 def normalize_multiview_temporal_windows(mask_config: Any) -> None:
     """Normalize temporal windows in saved DictConfig masks; attrs configs are already validated."""
@@ -306,16 +405,8 @@ def normalize_multiview_temporal_windows(mask_config: Any) -> None:
 
     # Exported checkpoint configs can arrive as plain DictConfig objects, bypassing
     # the attrs converter. Normalize durations before building attention.
-    cross_view_window = mask_config.cross_view_temporal_window
-    cross_view_window.bounds = validate_temporal_window_bounds(cross_view_window.bounds)
-    same_view_window = mask_config.same_view_temporal_window
-    for name in (
-        "sensor_to_sensor_bounds",
-        "sensor_to_control_bounds",
-        "control_to_control_bounds",
-        "control_to_sensor_bounds",
-    ):
-        setattr(same_view_window, name, validate_temporal_window_bounds(getattr(same_view_window, name)))
+    cross_view = mask_config.cross_view
+    cross_view.temporal_window_bounds = validate_temporal_window_bounds(cross_view.temporal_window_bounds)
 
 
 @attrs.define(slots=False)
@@ -342,228 +433,68 @@ class MultiviewAttentionConfig:
         validator=attrs.validators.in_(BACKEND_PREFERENCES),
     )
 
-    # Decomposed-only geometry modes. PRoPE composes camera-relative extrinsics with
-    # pretrained mRoPE in the direct camera cross-view pass. RigRoPE instead leaves captions
-    # and same-view attention on pretrained mRoPE and rotates raw cross-view Q/K from
-    # calibrated rays. Both are parameter-free and fail closed when geometry is incomplete.
-    # "prope_cross_view" runs PRoPE's camera-relative extrinsics inside RigRoPE's cross-view
-    # pass, so it takes the band, the head split and the missing-geometry fallback: on the
-    # geometry heads, every other split-half mRoPE pair carries a 4x4 reference-to-camera
-    # transform (Q by P^T, K and V by P^-1, the output by P) and the remaining pairs keep
-    # mRoPE, so both stay exactly relative and the heads keep capture time and pixel position.
-    # It reads ``rigrope_head_fraction``, ``rigrope_missing_geometry`` (where "no_rotation" and
-    # "time_only" both mean an identity transform, since the mRoPE pairs already carry time;
-    # "mrope" is rejected), ``rigrope_moment_normalization`` with ``rigrope_moment_scale_m`` and
-    # ``rigrope_moment_scale_floor_m`` as the translation unit, and ``rigrope_pose_world_frame``
-    # for the frame poses are anchored in. It uses intrinsics only under ``prope_intrinsics``.
-    geometry_position_encoding: Literal["baseline", "prope", "rigrope_cross_view", "prope_cross_view"] = attrs.field(
+    # CaPE adds sensor-to-rig translation/rotation to post-mRoPE Q/K on all
+    # decomposed passes; ordinary mRoPE remains the baseline encoding.
+    geometry_position_encoding: Literal["baseline", "rotary_cape"] = attrs.field(
         default="baseline",
-        validator=attrs.validators.in_(("baseline", "prope", "rigrope_cross_view", "prope_cross_view")),
+        validator=attrs.validators.in_(("baseline", "rotary_cape")),
     )
-
-    # Full PRoPE for "prope" and "prope_cross_view": each camera's transform becomes the
-    # projection P = lift(K) @ reference-to-camera, so a query sees K_i T_i T_j^-1 K_j^-1 rather
-    # than the extrinsics alone. K is the calibration's linear fx, fy, cx, cy carried through
-    # ``image_from_calibration`` into the encoded frame and normalized by its width and height
-    # (PRoPE's convention), for every lens model: distortion and F-theta polynomials are
-    # ignored, so wide lenses get only their central pinhole approximation. Off is the
-    # extrinsics-only (GTA-style) transform. Ignored by the other geometry modes.
-    prope_intrinsics: bool = False
-
-    # Unit ray directions and Pluecker moments in units of this many metres; the default is
-    # 25 m. The moments' slowest frequency turns by pi per unit, so a
-    # scale far above the rig's extent leaves them nearly unrotated. No alpha/ramp is used by
-    # this mode, and no time coordinate unless ``rigrope_include_time``. Unused under
-    # ``rigrope_moment_normalization="per_sample_rms"``.
-    rigrope_moment_scale_m: float = attrs.field(
-        default=25.0,
-        validator=lambda _instance, _attribute, value: (
-            None
-            if math.isfinite(value) and value > 0.0
-            else (_ for _ in ()).throw(ValueError("rigrope_moment_scale_m must be finite and positive"))
-        ),
-    )
-
-    # How the moment unit is chosen.
-    # - "fixed": ``rigrope_moment_scale_m`` for every sample.
-    # - "per_sample_rms": each sample's RMS camera distance from the moment origin, over all of
-    #   its views and encoded frames, floored at ``rigrope_moment_scale_floor_m``. A 1 m car rig
-    #   and a 10 cm robot head then span the same angles, at the cost of the moments no longer
-    #   being metric across samples.
-    rigrope_moment_normalization: Literal["fixed", "per_sample_rms"] = attrs.field(
-        default="fixed", validator=attrs.validators.in_(("fixed", "per_sample_rms"))
-    )
-
-    # Smallest per-sample moment unit, in metres, so a rig whose cameras nearly coincide (a
-    # stereo pair, or one camera that barely moves) does not blow its moments up to noise.
-    rigrope_moment_scale_floor_m: float = attrs.field(
-        default=0.05,
-        validator=lambda _instance, _attribute, value: (
-            None
-            if math.isfinite(value) and value > 0.0
-            else (_ for _ in ()).throw(ValueError("rigrope_moment_scale_floor_m must be finite and positive"))
-        ),
-    )
-
-    # Express every sample's descriptors in a sample-local frame. RigRoPE rotates each axis of
-    # the directions and moments separately, so it is not invariant to a global rotation, and a
-    # pose-world sample's scene frame is otherwise arbitrary. On, a pose-world sample is rotated
-    # into its first view's camera at the first encoded frame, with the OpenCV axes relabelled
-    # forward-left-up -- the axes of the AV ego rig, in which that camera would be a front
-    # camera. A static rig keeps its (ego) axes. Both put the origin at the cameras' centroid
-    # at the first encoded frame, which pose-world samples already use.
-    rigrope_canonical_frame: bool = False
-
-    # Which frame a pose-world sample's descriptors are read in, at each encoded frame.
-    # - "scene": one frame for the whole sample, the scene's or (``rigrope_canonical_frame``)
-    #   the first encoded frame's reference camera. A rig moving through the scene then carries
-    #   its ego-motion into the descriptors: moments are not translation-invariant, and a rig
-    #   that moves by e shifts two views' relative moment by e x (d_a - d_b); under the per-sample
-    #   RMS unit, a half-metre car rig that drives 40 m also gets a unit of about 23 m.
-    # - "rig_per_frame": every encoded frame in its own first-view camera, relabelled
-    #   forward-left-up, about its own camera centroid. A rigid rig then reads the same at every
-    #   frame, as a static rig does, and the RMS unit is the rig's spread; cameras that move
-    #   against each other (a wrist camera against an exterior one) keep that motion.
-    #   ``rigrope_canonical_frame`` is moot for pose-world samples here.
-    # Static rigs have no per-frame poses and are unaffected.
-    rigrope_pose_world_frame: Literal["scene", "rig_per_frame"] = attrs.field(
-        default="scene", validator=attrs.validators.in_(("scene", "rig_per_frame"))
-    )
-
-    # Whether RigRoPE descriptors carry capture time in seconds from the sample's first frame.
-    # Off (the default) leaves the time frequency slots at zero, which costs nothing
-    # while every key shares the query's instant. A cross-view band keys other instants too, and
-    # a static rig's rays are the same at every frame, so without time the RigRoPE heads cannot
-    # tell a key five frames away from one at the query's own instant.
-    rigrope_include_time: bool = False
-
-    # Seconds per unit of the RigRoPE time channel. The channel's slowest frequency turns by pi
-    # per unit, so two tokens up to this many seconds apart stay within half a turn of it and
-    # their offset is unambiguous; farther apart it wraps, and only the faster frequencies,
-    # which never line up exactly, keep them apart. Raising it trades that range for
-    # resolution: at 16 s one 4/30 s latent step turns the fastest frequency by ~0.2 rad.
-    rigrope_time_scale_s: float = attrs.field(
-        default=1.0,
-        validator=lambda _instance, _attribute, value: (
-            None
-            if math.isfinite(value) and value > 0.0
-            else (_ for _ in ()).throw(ValueError("rigrope_time_scale_s must be finite and positive"))
-        ),
-    )
-
-    # What RigRoPE's cross-view pass does for a multiview sample without usable calibrated
-    # geometry, so a recipe can train on rows with and without camera sidecars. Each
-    # (sample, frame) group of that pass is one sample's -- or, under a cross-view band, one
-    # sample's run of instants -- so no softmax mixes encodings.
-    # - "error": the sample fails the batch.
-    # - "mrope": every head keeps the pretrained mRoPE. The RigRoPE heads then see mRoPE on
-    #   some samples and RigRoPE on others, with nothing telling the model which.
-    # - "no_rotation": the RigRoPE heads apply no rotation (content-only cross-view attention,
-    #   a "geometry unknown" state) while the other heads keep mRoPE, so each head sees one
-    #   encoding family. Meant for ``rigrope_head_fraction < 1``; at 1.0 a sample without
-    #   geometry loses cross-view positions entirely.
-    # - "time_only": like "no_rotation", but the RigRoPE heads rotate by the descriptor's time
-    #   channel alone (rays and moments zero). Identical to "no_rotation" when every key shares
-    #   the query's instant; under ``maskless_cross_view_band_radius`` or
-    #   ``maskless_cross_view_include_frame_zero`` it keeps the relative capture time between
-    #   frames, in the same seconds a posed sample's descriptor carries.
-    rigrope_missing_geometry: RigRopeMissingGeometry = attrs.field(
-        default="error", validator=attrs.validators.in_(get_args(RigRopeMissingGeometry))
-    )
-
-    # Share of the KV head groups (with the query heads they serve) whose cross-view pass uses
-    # RigRoPE; the remaining groups keep pretrained mRoPE on every sample. 1.0 is every head.
-    # The network rejects a share that does not name a whole number of groups.
-    rigrope_head_fraction: float = attrs.field(
-        default=1.0,
-        validator=lambda _instance, _attribute, value: (
-            None if 0.0 < value <= 1.0 else (_ for _ in ()).throw(ValueError("rigrope_head_fraction must be in (0, 1]"))
-        ),
-    )
-    # Which channels of a RigRoPE head its cross-view pass rotates by geometry.
-    # - "all": every channel, so the head keeps no mRoPE there.
-    # - "even_pairs": the even split-half pairs (channel c with c mod D/2 even), as
-    #   ``prope_cross_view`` does, at half the frequencies per descriptor component; the odd
-    #   pairs keep mRoPE, so the head keeps position offsets even without geometry. The two
-    #   act on disjoint pairs, so each stays exactly relative. Needs full-head mRoPE.
-    rigrope_channels: RigRopeChannels = attrs.field(
-        default="all", validator=attrs.validators.in_(get_args(RigRopeChannels))
-    )
-
-    # RigRoPE frequencies are ``pi * 2^e`` for e evenly spaced over [min, max] in every
-    # descriptor channel; the defaults give [pi, 8 pi]. Two views seeing one point at depth z
-    # from baseline b differ in ray direction by about b / z, so the fastest frequency turns a
-    # near-field pair (b / z ~ 0.3) by several radians and its phase carries no correspondence.
-    # A unit-direction component differs by up to 2 between views, which the slowest frequency
-    # turns by 2 pi * 2^min: at min = 0 cameras facing opposite ways read alike there, and
-    # min <= -1 keeps that span within one half turn.
-    rigrope_min_freq_exponent: float = attrs.field(
-        default=0.0,
-        validator=lambda _instance, _attribute, value: (
-            None
-            if math.isfinite(value)
-            else (_ for _ in ()).throw(ValueError("rigrope_min_freq_exponent must be finite"))
-        ),
-    )
-    rigrope_max_freq_exponent: float = attrs.field(
-        default=3.0,
-        validator=lambda instance, _attribute, value: (
-            None
-            if math.isfinite(value) and value >= instance.rigrope_min_freq_exponent
-            else (_ for _ in ()).throw(
-                ValueError("rigrope_max_freq_exponent must be finite and at least rigrope_min_freq_exponent")
-            )
-        ),
-    )
-
-    # Maskless expansion of the cross-view fold. Zero with frame zero disabled preserves the
-    # ordinary aligned-frame decomposition. A positive radius keys every query instant against
-    # that symmetric range of instants, and ``include_frame_zero`` additionally includes the
-    # sample's first instant in every key run. Only "other_views" band keys are supported for
-    # expansion: they keep the cross-view and same-view passes disjoint, counting each key once.
-    maskless_cross_view_band_radius: int = attrs.field(default=0, validator=attrs.validators.ge(0))
-    maskless_cross_view_include_frame_zero: bool = False
-    # Which views the band keys. Without an expansion this setting is ignored, and the ordinary
-    # decomposition remains exact regardless of a value saved in an older checkpoint.
-    # - "all_views" and "own_view": accepted for older configs without expansion, but rejected
-    #   when a radius or frame-zero expansion is requested, since they would overlap the
-    #   same-view pass. Use "other_views" for those expansions.
-    # - "other_views": every other view at every band instant, the query's own instant included,
-    #   and never the query's own view, which the same-view pass keys at every frame. Each key
-    #   then counts once, so this is exact attention over its key set, at radius zero too, and
-    #   single-view samples still never enter the cross pass. Gathering the other views once per
-    #   query view would repeat each key ten times on an 11-view clip, so it runs one pass per
-    #   level of a binary split of the views instead: ceil(log2(views)) times the keys.
-    maskless_cross_view_band_keys: Literal["all_views", "own_view", "other_views"] = attrs.field(
-        default="other_views", validator=attrs.validators.in_(("all_views", "own_view", "other_views"))
-    )
-
-    # Let a camera query's cross-view pass also key the other views' camera-pose action
-    # tokens, beside their vision tokens, under the same capture-time rule. Action tokens stay
-    # keys only: they never query the cross-view pass, and their own view's actions remain in
-    # the same-view pass alone. Requires maskless decomposed attention, no cross-view band
-    # expansion, no same-view temporal window and baseline geometry. False preserves existing
-    # recipes.
-    maskless_cross_view_attends_action: bool = False
-
-    # Let camera-pose action tokens query the cross-view pass too, keyed only by the other
-    # views' action tokens under the same capture-time rule; they still key no vision token
-    # there, and their own view's actions stay in the same-view pass alone. Independent of
-    # ``maskless_cross_view_attends_action``, with the same requirements. False preserves
-    # existing recipes.
-    maskless_cross_view_action_attends_action: bool = False
 
     # What the multiview backend lets the noisy tokens attend to.
     mask: MultiviewAttentionMaskConfig = attrs.field(factory=MultiviewAttentionMaskConfig)
 
 
-# Same-view windows of masks saved before the temporal-window configs, by their current names.
-_SAVED_SAME_VIEW_FRAME_WINDOWS: dict[str, str] = {
-    "sensor_to_sensor_window": "sensor_to_sensor_bounds",
-    "sensor_to_control_window": "sensor_to_control_bounds",
-    "control_to_control_window": "control_to_control_bounds",
-    "control_to_sensor_window": "control_to_sensor_bounds",
+# Unused fields carried by older baseline/CaPE checkpoint configs. The retired
+# encodings themselves cannot be upgraded without changing checkpoint behavior.
+_SAVED_RETIRED_GEOMETRY_FIELDS = (
+    "prope_intrinsics",
+    "rigrope_moment_scale_m",
+    "rigrope_moment_normalization",
+    "rigrope_moment_scale_floor_m",
+    "rigrope_canonical_frame",
+    "rigrope_pose_world_frame",
+    "rigrope_include_time",
+    "rigrope_time_scale_s",
+    "rigrope_missing_geometry",
+    "rigrope_head_fraction",
+    "rigrope_channels",
+    "rigrope_min_freq_exponent",
+    "rigrope_max_freq_exponent",
+)
+
+
+# Removed same-view temporal window settings: the frame-count windows of masks saved before the
+# temporal-window configs, and the bounds (in seconds) of the later ``same_view_temporal_window``
+# block. A saved mask that leaves them unset loads unchanged; one that sets them is refused.
+_SAVED_SAME_VIEW_FRAME_WINDOWS = (
+    "sensor_to_sensor_window",
+    "sensor_to_control_window",
+    "control_to_control_window",
+    "control_to_sensor_window",
+)
+_SAVED_SAME_VIEW_BOUNDS = (
+    "sensor_to_sensor_bounds",
+    "sensor_to_control_bounds",
+    "control_to_control_bounds",
+    "control_to_sensor_bounds",
+)
+
+# Cross-view action flags as saved before ``mask.cross_view``, by their names there: first at the top level of
+# the attention config, then on the mask.
+_SAVED_CROSS_VIEW_ACTION_FLAGS: dict[str, str] = {
+    "maskless_cross_view_attends_action": "sensor_attends_action",
+    "maskless_cross_view_action_attends_action": "action_attends_action",
 }
+_SAVED_MASK_CROSS_VIEW_ACTION_FLAGS: dict[str, str] = {
+    "sensor_attends_cross_view_action": "sensor_attends_action",
+    "action_attends_cross_view_action": "action_attends_action",
+}
+
+# Removed maskless cross-view band settings. A radius or frame-zero expansion counted instants,
+# which cannot become ``mask.cross_view.temporal_window_bounds`` seconds without the clip's frame rate;
+# the band keys only applied to an expansion.
+_SAVED_CROSS_VIEW_BAND_EXPANSION = ("maskless_cross_view_band_radius", "maskless_cross_view_include_frame_zero")
+_SAVED_CROSS_VIEW_BAND_SETTINGS = (*_SAVED_CROSS_VIEW_BAND_EXPANSION, "maskless_cross_view_band_keys")
 
 
 def _drop(config: Any, name: str) -> None:
@@ -580,57 +511,137 @@ def _restore_missing_fields(config: Any, default: Any) -> None:
             setattr(config, field.name, attrs.asdict(value) if attrs.has(type(value)) else value)
 
 
-def _saved_cross_view_window(mask: Any) -> dict[str, Any]:
-    """The cross-view window equivalent to a mask's earlier ``decomposed_temporal_window_*`` keys."""
-    window = getattr(mask, "decomposed_temporal_window_seconds", None)
+def _saved_cross_view(config: Any, mask: Any) -> dict[str, Any]:
+    """The ``mask.cross_view`` block equivalent to a mask saved before it.
+
+    The window comes from ``mask.cross_view_temporal_window`` (``bounds``, ``includes_first_frame``), or from
+    the earlier ``decomposed_temporal_window_*`` mask keys. The action rules come from the mask's
+    ``*_attends_cross_view_action`` flags, or from the earlier top-level ``maskless_cross_view_*`` flags.
+    """
+    window_node = getattr(mask, "cross_view_temporal_window", None)
+    if window_node is not None:
+        window: Any = getattr(window_node, "bounds", None)
+        first_frame = bool(getattr(window_node, "includes_first_frame", False))
+    else:
+        window = getattr(mask, "decomposed_temporal_window_seconds", None)
+        first_frame = bool(getattr(mask, "decomposed_temporal_window_includes_first_frame", False))
     if isinstance(window, (int, float)) and not isinstance(window, bool):
         # The old scalar N admitted keys at or before the query within N seconds.
         if not math.isfinite(window) or window < 0:
             raise ValueError("Saved decomposed_temporal_window_seconds must be finite and non-negative")
         window = (-float(window), 0.0)
-    return {
-        "bounds": validate_temporal_window_bounds(window),
-        "includes_first_frame": bool(getattr(mask, "decomposed_temporal_window_includes_first_frame", False)),
+    cross_view = attrs.asdict(CrossViewAttentionMaskConfig()) | {
+        "temporal_window_bounds": validate_temporal_window_bounds(window),
+        "attends_first_frame": first_frame,
     }
+    found: set[str] = set()
+    for saved_flags, node in ((_SAVED_MASK_CROSS_VIEW_ACTION_FLAGS, mask), (_SAVED_CROSS_VIEW_ACTION_FLAGS, config)):
+        for saved_name, name in saved_flags.items():
+            if name not in found and hasattr(node, saved_name):
+                cross_view[name] = bool(getattr(node, saved_name))
+                found.add(name)
+    return cross_view
 
 
 def upgrade_saved_multiview_attention(config: Any) -> None:
     """Bring a saved ``multiview_attention`` config to the current schema, in place.
 
     Exported checkpoint configs arrive as plain DictConfig objects, bypassing the attrs
-    converters, and can predate fields or use the earlier temporal-window keys. attrs configs
-    are already current. A config that cannot be upgraded is left unchanged.
+    converters, and can predate fields or use the earlier temporal-window keys, the
+    ``cross_view_temporal_window`` block and mask-level or top-level cross-view action flags that
+    ``mask.cross_view`` replaced, or maskless band settings. They can also carry the removed
+    same-view temporal windows, which are dropped when unset and refused when set, and the removed
+    ``mask.control_attends_sensor`` switch, which is dropped whatever its value: a control query now
+    always attends every non-control sensor key of its own view.
+    Unused retired geometry fields are dropped for baseline/CaPE checkpoints; a checkpoint
+    selecting a retired encoding is refused rather than changing its behavior.
+    attrs configs are already current.
+    A config that cannot be upgraded is left unchanged.
     """
     if config is None or isinstance(config, MultiviewAttentionConfig):
         return
+    geometry_mode = getattr(config, "geometry_position_encoding", "baseline")
+    if geometry_mode not in ("baseline", "rotary_cape"):
+        raise ValueError(
+            f"Saved multiview geometry encoding {geometry_mode!r} is no longer supported. "
+            "This checkpoint requires its original implementation; it cannot be reinterpreted as baseline or CaPE."
+        )
     mask = getattr(config, "mask", None)
     saved_mask = mask is not None and not isinstance(mask, MultiviewAttentionMaskConfig)
     # Convert and check before changing anything, so a failed upgrade keeps the saved values.
     cross_view = None
-    same_view = None
-    if saved_mask and not hasattr(mask, "cross_view_temporal_window"):
-        cross_view = _saved_cross_view_window(mask)
-    if saved_mask and not hasattr(mask, "same_view_temporal_window"):
-        # Saved windows counted frames, which cannot become seconds without the clip's frame rate.
-        configured = sorted(name for name in _SAVED_SAME_VIEW_FRAME_WINDOWS if getattr(mask, name, None) is not None)
+    if saved_mask and not hasattr(mask, "cross_view"):
+        cross_view = _saved_cross_view(config, mask)
+    if saved_mask:
+        # Without the same-view window, every frame of a view attends to every other frame of it, which is
+        # what an unset window meant. A set window narrowed that attention, so the weights trained with it
+        # cannot run without it.
+        configured = [name for name in _SAVED_SAME_VIEW_FRAME_WINDOWS if getattr(mask, name, None) is not None]
+        same_view = getattr(mask, "same_view_temporal_window", None)
+        if same_view is not None:
+            configured += [
+                f"same_view_temporal_window.{name}"
+                for name in _SAVED_SAME_VIEW_BOUNDS
+                if getattr(same_view, name, None) is not None
+            ]
         if configured:
             raise ValueError(
-                f"Saved multiview mask sets frame-count windows {configured}. Set the matching "
-                "model.config.multiview_attention.mask.same_view_temporal_window.*_bounds in seconds instead."
+                f"Saved multiview mask sets same-view temporal windows {sorted(configured)}, which are no "
+                "longer supported: same-view attention always covers every frame of the view."
             )
-        same_view = dict.fromkeys(_SAVED_SAME_VIEW_FRAME_WINDOWS.values())
+    band = sorted(name for name in _SAVED_CROSS_VIEW_BAND_EXPANSION if getattr(config, name, None))
+    if band:
+        raise ValueError(
+            f"Saved multiview attention expands the removed cross-view band with {band}. Set the equivalent "
+            "model.config.multiview_attention.mask.cross_view (temporal_window_bounds in seconds, "
+            "attends_first_frame) instead."
+        )
 
+    for name in _SAVED_RETIRED_GEOMETRY_FIELDS:
+        _drop(config, name)
     # Maskless cross-view segments now always exclude same-view keys, so nothing reads this.
     _drop(config, "deduplicate_cross_view")
+    for name in _SAVED_CROSS_VIEW_BAND_SETTINGS:
+        _drop(config, name)
     _restore_missing_fields(config, MultiviewAttentionConfig())
     if not saved_mask:
         return
-    for name in ("decomposed_temporal_window_seconds", "decomposed_temporal_window_includes_first_frame"):
+    for name in (
+        "decomposed_temporal_window_seconds",
+        "decomposed_temporal_window_includes_first_frame",
+        "cross_view_temporal_window",
+        *_SAVED_MASK_CROSS_VIEW_ACTION_FLAGS,
+    ):
         _drop(mask, name)
-    for name in _SAVED_SAME_VIEW_FRAME_WINDOWS:
+    for name in (*_SAVED_SAME_VIEW_FRAME_WINDOWS, "same_view_temporal_window"):
         _drop(mask, name)
+    # A control query always attends every non-control sensor key of its own view now, so the switch
+    # that turned that edge on is gone. A config saved with it off loads with the edge on.
+    _drop(mask, "control_attends_sensor")
     if cross_view is not None:
-        mask.cross_view_temporal_window = cross_view
-    if same_view is not None:
-        mask.same_view_temporal_window = same_view
+        mask.cross_view = cross_view
+    elif not isinstance(mask.cross_view, CrossViewAttentionMaskConfig):
+        # A block saved before one of its fields existed takes that field's default.
+        _restore_missing_fields(mask.cross_view, CrossViewAttentionMaskConfig())
+    # The action flags were added after the mask, so a config saved with them always has a mask.
+    for saved_name in _SAVED_CROSS_VIEW_ACTION_FLAGS:
+        _drop(config, saved_name)
     _restore_missing_fields(mask, MultiviewAttentionMaskConfig())
+
+
+def upgrade_saved_model_multiview_attention(model: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a copy of a saved ``model`` mapping with ``config.multiview_attention`` at the current schema.
+
+    For plain-data documents (a saved ``config.yaml``) whose identities are rewritten before any ``_type`` is
+    resolved: a node the schema removed, such as ``mask.same_view_temporal_window``, has no owner to translate to,
+    so it is dropped here first -- or refused, when it is set -- by :func:`upgrade_saved_multiview_attention`.
+    The input is left unchanged; a mapping without a multiview attention block comes back as an unchanged copy.
+    """
+    upgraded = copy.deepcopy(dict(model))
+    config = upgraded.get("config")
+    if not isinstance(config, dict) or not isinstance(config.get("multiview_attention"), dict):
+        return upgraded
+    attention = OmegaConf.create(config["multiview_attention"])
+    upgrade_saved_multiview_attention(attention)
+    config["multiview_attention"] = OmegaConf.to_container(attention, resolve=True)
+    return upgraded

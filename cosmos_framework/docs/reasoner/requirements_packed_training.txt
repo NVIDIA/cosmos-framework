@@ -1,0 +1,2 @@
+# Optional fused CE runtime for Qwen3-VL packed training.
+liger-kernel==0.7.0

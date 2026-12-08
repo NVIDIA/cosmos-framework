@@ -1,8 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """
-Attention Subpackage:
+the internal repository Attention Subpackage:
 Unified implementation for all Attention implementations.
 
 Flash Attention v4 (flash4) Backend: torch.library custom ops
@@ -31,7 +43,10 @@ import torch
 from flash_attn.cute.interface import _flash_attn_bwd, _flash_attn_fwd
 from torch import Tensor
 
-_NS = "imaginaire_flash4"
+# Not the legacy namespace ``imaginaire_flash4``: legacy ``imaginaire.attention.flash4`` registers the same two ops
+# there, and ``torch.library.custom_op`` silently destroys an earlier registration of the same name, which leaves the
+# tree imported first with dead op handles whenever one process imports both trees (RF-056 finding F-1).
+_NS = "cosmos3_flash4"
 
 
 def _is_empty_varlen_batch(
@@ -88,7 +103,8 @@ def fmha_fwd(
     if _is_empty_varlen_batch(cumulative_seqlen_Q, max_seqlen_Q, max_seqlen_KV):
         return _empty_batch_outputs(query, value, cumulative_seqlen_Q)
 
-    out, lse, _, _ = _flash_attn_fwd(
+    # flash-attn-4 4.0.0b24 returns four values and 4.0.0b37 five; out and lse lead in both.
+    out, lse = _flash_attn_fwd(
         q=query,
         k=key,
         v=value,
@@ -99,7 +115,7 @@ def fmha_fwd(
         softmax_scale=scale,
         causal=is_causal,
         return_lse=True,
-    )
+    )[:2]
     return out, lse
 
 
@@ -211,9 +227,9 @@ def _fmha_fwd_setup_context(ctx, inputs, output) -> None:
 
 def _fmha_fwd_backward(ctx, grad_out, grad_lse):
     query, key, value, out, lse, cumulative_seqlen_Q, cumulative_seqlen_KV = ctx.saved_tensors
-    # FA4 has no gradient path for the logsumexp output; the cosmos_framework frontend only ever
+    # FA4 has no gradient path for the logsumexp output; the imaginaire frontend only ever
     # differentiates the attention output, and `merge_attentions` consumes LSE as a constant.
-    grad_query, grad_key, grad_value = torch.ops.imaginaire_flash4.fmha_bwd(
+    grad_query, grad_key, grad_value = torch.ops.cosmos3_flash4.fmha_bwd(
         query,
         key,
         value,

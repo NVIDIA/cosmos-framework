@@ -1,5 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """User-facing torch.compile knobs for VFM and VLM training paths."""
 
@@ -19,6 +31,8 @@ class CompileConfig:
     # Master torch.compile switch. When False, all other CompileConfig fields
     # are inert.
     enabled: bool = False
+    # Prefer 64-bit indexing for unbounded dynamic shapes, avoiding int32 guard recompiles.
+    avoid_32bit_indexing_guards: bool = False
 
     # Whether the entire Cosmos3 VFM network is compiled, or only a specific region is compiled.
     # Use "language" to compile only individual layers in the MOT model.
@@ -76,21 +90,3 @@ class CompileConfig:
     # config and explores nearby configs by adjusting one parameter at a time.
     # Requires max_autotune_pointwise=True to have effect on reduction kernels.
     coordinate_descent_tuning: bool = False
-
-    # Master switch for unbacked sequence-packing shapes. ``apply_compile`` is the only thing that
-    # installs the marking, and ``parallelize_unified_mot._mark_pack_unbacked`` holds the only
-    # ``torch._dynamo.decorators.mark_unbacked`` call in the repo, so this switch governs the
-    # functionality outright rather than muting one of several paths.
-    #
-    # What it buys when on: sequence packing hands each block a different token count almost every
-    # step, and a backed length gets specialized on the first one traced, so every new pack shape
-    # is a recompile. Marking the length unbacked removes the hint the guards are built from, and
-    # with it the recompiles.
-    #
-    # Why it is off by default: an unbacked length has no value, so anything that needs one --
-    # rather than merely a relation between two of them -- has nothing to work with. Context
-    # parallelism is the case that matters. Its all-to-all goes through DTensor
-    # (``context_parallel_utils.all_to_all_tensor``), whose ``redistribute`` computes chunk sizes
-    # for the sharded dimension, and under ``gather_heads_scatter_seq`` that dimension is the
-    # sequence -- the very one marked here.
-    mark_unbacked: bool = False

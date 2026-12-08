@@ -1,30 +1,45 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 from __future__ import annotations
 
 import html
 import json
 import tempfile
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
 import wandb
 from einops import rearrange
 
-from cosmos_framework.utils.config import JobConfig
-from cosmos_framework.utils import callback, distributed
-from cosmos_framework.utils.easy_io import easy_io
+if TYPE_CHECKING:
+    from cosmos_framework.configs.core.config import Config, JobConfig
+    from cosmos_framework.trainer.trainer import Trainer
+from cosmos_framework.callbacks.wandb import WandBCallback
+from cosmos_framework.parallelism import context as distributed
+from cosmos_framework.runtime.io import easy_io
 
 
-class VisualizationLoggingCallback(callback.WandBCallback):
+class VisualizationLoggingCallback(WandBCallback):
     def __init__(
         self,
         every_n: int = 1,
         input_normalization: str | None = None,
         job: JobConfig | None = None,
-        config: callback.Config | None = None,
-        trainer: callback.ImaginaireTrainer | None = None,
+        config: Config | None = None,
+        trainer: Trainer | None = None,
     ):
         super().__init__(config, trainer)
         self.every_n = every_n

@@ -1,369 +1,549 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
-"""Exercise dense HF reloads and the collective path used by checkpoint export."""
+"""Unit tests for HFExportCallback.
+
+These tests run without GPUs or distributed state by mocking:
+- VLMModel and its weight_mapper / hf_config / model_name_or_path attributes
+- DTensor (the callback is exercised in single-rank mode so full_tensor() is not called)
+- The injected ``self.config`` (normally set by the Callback base-class machinery)
+
+L0 tests exercise pure Python logic (sharding, manifest, file I/O).
+"""
 
 import json
 import os
-import traceback
-from contextlib import contextmanager
-from datetime import timedelta
+import threading
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-from torch import nn
-from torch.distributed.tensor import DTensor
-from transformers import AutoModelForCausalLM, Qwen2Config, Qwen2ForCausalLM
 
 from cosmos_framework.callbacks.hf_export import HFExportCallback
-from cosmos_framework.utils.generator.lora import LoraInjectedLinear, inject_lora_pre_fsdp
+from cosmos_framework.checkpoint.formats.huggingface import _upload_folder_to_s3
 
-pytestmark = pytest.mark.L0
-
-
-class _SharedBaseNetwork(nn.Module):
-    def __init__(self, layers):
-        super().__init__()
-        for name, layer in layers:
-            self.add_module(name, layer)
-
-    def forward(self, inputs):
-        return self.base(inputs) + self.adapted(inputs)
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
 
 
-def _model(*, lora=True, use_rslora=False, dtype=torch.float32, tied_embeddings=False):
-    torch.manual_seed(123)
-    config = Qwen2Config(
-        vocab_size=32,
-        hidden_size=16,
-        intermediate_size=32,
-        num_hidden_layers=1,
-        num_attention_heads=2,
-        num_key_value_heads=2,
-        tie_word_embeddings=tied_embeddings,
+def _make_vlm_model(params: dict[str, torch.Tensor]):
+    """Return a fake VLMModel-like object matching Phase 2+ structure.
+
+    Phase 2+ VLMModel:
+      model.model       → HFModel wrapper
+      model.model.model → underlying HF transformer (named_parameters here)
+      model.hf_config   → HF config object
+      model.model_name_or_path → local path string
+    """
+    from cosmos_framework.trainer.pipelines.reasoner.pipeline import (
+        ReasonerPipeline as VLMModel,  # noqa: F401 (import for isinstance)
     )
-    config._attn_implementation = "eager"
-    model = Qwen2ForCausalLM(config).to(dtype=dtype).eval()
-    if lora:
-        inject_lora_pre_fsdp(
-            model,
-            lora_rank=4,
-            lora_alpha=8.0,
-            lora_target_modules="q_proj,v_proj",
-            lora_use_rslora=use_rslora,
-            lora_precision="float32",
-        )
-        with torch.no_grad():
-            for module in model.modules():
-                if isinstance(module, LoraInjectedLinear):
-                    module.lora_A.weight.normal_(std=0.1)
-                    module.lora_B.weight.normal_(std=0.1)
+
+    inner = MagicMock()
+    inner.named_parameters.return_value = list(params.items())
+
+    hf_model = MagicMock()
+    hf_model.model = inner
+
+    model = MagicMock(spec=VLMModel)
+    model.model = hf_model
+    model.hf_config = MagicMock()
+    model.hf_config.save_pretrained = MagicMock()
+    model.model_name_or_path = ""  # empty → tokenizer skipped
     return model
 
 
-def _wrapped(model):
-    return SimpleNamespace(model=SimpleNamespace(model=model))
-
-
-def _callback(dtype="float32"):
-    callback = HFExportCallback(dtype=dtype)
-    callback.config = SimpleNamespace(
+def _make_callback(tmp_path: str, export_every_n: int = 1):
+    """Return an HFExportCallback with a fake injected config."""
+    cb = HFExportCallback(dtype="float32")
+    cb.config = SimpleNamespace(
+        job=SimpleNamespace(path_local=tmp_path, path="job/path"),
         checkpoint=SimpleNamespace(
-            hf_export=SimpleNamespace(upload_to_object_store=SimpleNamespace(enabled=False), hf_repo_id="")
-        )
-    )
-    callback._MAX_SHARD_BYTES = 1024  # Exercise multiple shards and their index.
-    return callback
-
-
-@pytest.mark.parametrize("use_rslora", [False, True])
-@pytest.mark.parametrize(
-    "base_dtype,export_dtype", [(torch.float32, "float32"), (torch.bfloat16, "bfloat16"), (torch.bfloat16, "float32")]
-)
-@torch.no_grad()
-def test_lora_export_reloads_as_dense_hf_model(tmp_path, use_rslora, base_dtype, export_dtype):
-    model = _model(use_rslora=use_rslora, dtype=base_dtype)
-    tokens = torch.tensor([[1, 4, 9, 2]])
-    expected = model(tokens).logits
-    # A zero-initialized adapter would make a broken base-only export pass.
-    base_logits = _model(lora=False, dtype=base_dtype)(tokens).logits
-    assert (expected - base_logits).abs().max() > 0.01
-    before = {name: parameter.clone() for name, parameter in model.named_parameters()}
-    identities = {name: (id(parameter), parameter.requires_grad) for name, parameter in model.named_parameters()}
-    modes = {name: module.training for name, module in model.named_modules()}
-
-    callback = _callback(export_dtype)
-    chunks, manifest, total_size = callback._gather_weights(_wrapped(model))
-    exported = {name: tensor.clone() for chunk in chunks for name, tensor in chunk.items()}
-    assert len(chunks) > 1
-    assert set(exported) == set(_model(lora=False).state_dict())
-    assert total_size == sum(t.numel() * t.element_size() for t in exported.values())
-    callback._do_save_and_upload(chunks, manifest, total_size, model.config, "", str(tmp_path), 1)
-    with (tmp_path / "model.safetensors.index.json").open() as handle:
-        index = json.load(handle)
-    assert index == {"metadata": {"total_size": total_size}, "weight_map": manifest}
-    assert all((tmp_path / shard).is_file() for shard in manifest.values())
-    reloaded, loading = AutoModelForCausalLM.from_pretrained(
-        tmp_path,
-        local_files_only=True,
-        dtype=getattr(torch, export_dtype),
-        attn_implementation="eager",
-        output_loading_info=True,
-    )
-    assert not loading["unexpected_keys"]
-    assert not loading["missing_keys"]
-    assert not loading["mismatched_keys"]
-    tolerance = 2e-3 if base_dtype == torch.bfloat16 else 2e-6
-    torch.testing.assert_close(reloaded(tokens).logits.float(), expected.float(), atol=tolerance, rtol=0.02)
-
-    # Export must not merge the live adapter a second time or change trainability.
-    again, _, _ = callback._gather_weights(_wrapped(model))
-    for chunk in again:
-        for name, tensor in chunk.items():
-            torch.testing.assert_close(tensor, exported[name], rtol=0, atol=0)
-    for name, parameter in model.named_parameters():
-        torch.testing.assert_close(parameter, before[name], rtol=0, atol=0)
-        assert (id(parameter), parameter.requires_grad) == identities[name]
-    assert {name: module.training for name, module in model.named_modules()} == modes
-
-
-@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
-@pytest.mark.parametrize("tied_embeddings", [False, True])
-@torch.no_grad()
-def test_dense_export_preserves_weights_and_reload(tmp_path, dtype, tied_embeddings):
-    model = _model(lora=False, dtype=getattr(torch, dtype), tied_embeddings=tied_embeddings)
-    callback = _callback(dtype)
-    chunks, manifest, total_size = callback._gather_weights(_wrapped(model))
-    for chunk in chunks:
-        for name, tensor in chunk.items():
-            torch.testing.assert_close(tensor, model.state_dict()[name], rtol=0, atol=0)
-    callback._do_save_and_upload(chunks, manifest, total_size, model.config, "", str(tmp_path), 1)
-    reloaded, loading = AutoModelForCausalLM.from_pretrained(
-        tmp_path,
-        local_files_only=True,
-        dtype=getattr(torch, dtype),
-        attn_implementation="eager",
-        output_loading_info=True,
-    )
-    assert not loading["unexpected_keys"] and not loading["missing_keys"] and not loading["mismatched_keys"]
-    if tied_embeddings:
-        assert reloaded.get_input_embeddings().weight is reloaded.get_output_embeddings().weight
-    tokens = torch.tensor([[1, 4, 9, 2]])
-    torch.testing.assert_close(reloaded(tokens).logits, model(tokens).logits, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("wrappers", [(), ("_orig_mod",), ("_checkpoint_wrapped_module", "_orig_mod")])
-@torch.no_grad()
-def test_root_lora_and_wrapper_names(wrappers):
-    layer = LoraInjectedLinear(nn.Linear(4, 3), rank=2, alpha=4, use_rslora=True)
-    network = layer
-    for name in wrappers:
-        network = nn.ModuleDict({name: network})
-    chunks, manifest, _ = _callback()._gather_weights(_wrapped(network))
-    exported = {name: tensor for chunk in chunks for name, tensor in chunk.items()}
-    assert set(manifest) == {"weight", "bias"}
-    dense = nn.Linear(4, 3)
-    dense.load_state_dict(exported, strict=True)
-    inputs = torch.randn(2, 4)
-    torch.testing.assert_close(dense(inputs), layer(inputs))
-
-
-@torch.no_grad()
-def test_cpu_export_owns_snapshot_storage():
-    model = nn.Linear(4, 3)
-    chunks, _, _ = _callback()._gather_weights(_wrapped(model))
-    expected = model.weight.clone()
-    model.weight.add_(1)
-    torch.testing.assert_close(chunks[0]["weight"], expected, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("adapted_first", [False, True])
-def test_ambiguous_tied_lora_weight_is_rejected(adapted_first):
-    base = nn.Linear(4, 3)
-    adapted = LoraInjectedLinear(base, rank=2, alpha=4)
-    nn.init.constant_(adapted.lora_A.weight, 0.5)
-    nn.init.constant_(adapted.lora_B.weight, 0.25)
-    layers = [("base", base), ("adapted", adapted)]
-    network = nn.ModuleDict(reversed(layers) if adapted_first else layers)
-    with pytest.raises(ValueError, match="LoRA"):
-        _callback()._gather_weights(_wrapped(network))
-
-
-@pytest.mark.parametrize("reverse", [False, True])
-def test_distinct_adapters_sharing_a_base_are_rejected(reverse):
-    base = nn.Linear(4, 3)
-    layers = [(name, LoraInjectedLinear(base, rank=2, alpha=alpha)) for name, alpha in (("first", 2), ("second", 4))]
-    network = nn.ModuleDict(reversed(layers) if reverse else layers)
-    with pytest.raises(ValueError, match="LoRA"):
-        _callback()._gather_weights(_wrapped(network))
-
-
-@torch.no_grad()
-def test_aliases_of_the_same_lora_module_export_once():
-    layer = LoraInjectedLinear(nn.Linear(4, 3), rank=2, alpha=4)
-    nn.init.constant_(layer.lora_A.weight, 0.5)
-    nn.init.constant_(layer.lora_B.weight, 0.25)
-    network = nn.ModuleDict({"first": layer, "second": layer})
-    chunks, manifest, _ = _callback()._gather_weights(_wrapped(network))
-    assert set(manifest) == {"first.weight", "first.bias"}
-    dense = nn.Linear(4, 3)
-    dense.load_state_dict({name.removeprefix("first."): tensor for chunk in chunks for name, tensor in chunk.items()})
-    inputs = torch.randn(2, 4)
-    torch.testing.assert_close(dense(inputs), network["first"](inputs))
-    torch.testing.assert_close(dense(inputs), network["second"](inputs))
-
-
-def test_wrapper_name_collision_is_rejected():
-    network = nn.ModuleDict({"layer": nn.Linear(4, 3), "_orig_mod": nn.ModuleDict({"layer": nn.Linear(4, 3)})})
-    with pytest.raises(ValueError, match="duplicate keys=.*layer.weight"):
-        _callback()._gather_weights(_wrapped(network))
-
-
-def test_similar_names_are_not_removed():
-    network = nn.ModuleDict({"my_orig_mod": nn.Linear(4, 3), "lora_A": nn.Linear(4, 3)})
-    _, manifest, _ = _callback()._gather_weights(_wrapped(network))
-    assert set(manifest) == set(network.state_dict())
-
-
-@pytest.fixture(scope="module")
-def fsdp_group():
-    """Keep the process group alive across cases, including DTensor's cached ops."""
-    if os.environ.get("WORLD_SIZE") != "2":
-        pytest.skip("requires torchrun --nproc_per_node=2 for actual FSDP/NCCL collectives")
-    rank = int(os.environ["RANK"])
-    device = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(device)
-    torch.distributed.init_process_group("nccl", timeout=timedelta(seconds=60))
-    try:
-        yield rank, device
-    finally:
-        torch.distributed.destroy_process_group()
-
-
-@pytest.mark.GPU
-@pytest.mark.parametrize("lora,tied_embeddings", [(False, False), (True, False), (False, True)])
-def test_fsdp_export_gathers_once_in_rank_order_and_reloads(
-    tmp_path, lora, tied_embeddings, fsdp_group, export_matmul_precision
-):
-    """Run with torchrun --nproc_per_node=2, like the other distributed CI cases."""
-    from torch.distributed.device_mesh import init_device_mesh
-    from torch.distributed.fsdp import fully_shard
-
-    rank, _ = fsdp_group
-    output = str(tmp_path / "export")
-    model = _model(lora=lora, use_rslora=True, tied_embeddings=tied_embeddings)
-    tokens = torch.tensor([[1, 4, 9, 2]])
-    # The reload runs on CPU, so compute its reference on CPU too. CUDA may use
-    # TF32 kernels, whose rounding is unrelated to checkpoint correctness.
-    with torch.no_grad():
-        expected = model(tokens).logits
-    model = model.cuda()
-    fully_shard(model, mesh=init_device_mesh("cuda", (2,)))
-    parameters = dict(model.named_parameters())
-    assert all(isinstance(parameter, DTensor) for parameter in parameters.values())
-    before = {name: parameter.full_tensor().detach().clone() for name, parameter in parameters.items()}
-    names = {id(parameter): name for name, parameter in parameters.items()}
-    order = []
-    full_tensor = DTensor.full_tensor
-
-    def recording_full_tensor(tensor, *args, **kwargs):
-        order.append(names[id(tensor)])
-        return full_tensor(tensor, *args, **kwargs)
-
-    callback = _callback()
-    DTensor.full_tensor = recording_full_tensor
-    try:
-        chunks, manifest, total_size = callback._gather_weights(_wrapped(model))
-    finally:
-        DTensor.full_tensor = full_tensor
-    orders = [None, None]
-    torch.distributed.all_gather_object(orders, order)
-    assert orders[0] == orders[1]
-    assert len(order) == len(parameters) and set(order) == set(parameters)
-    for name, parameter in model.named_parameters():
-        assert parameter is parameters[name]
-        torch.testing.assert_close(parameter.full_tensor(), before[name], rtol=0, atol=0)
-    with _collective_export_check():
-        if rank == 0:
-            callback._do_save_and_upload(chunks, manifest, total_size, model.config, "", output, 1)
-            dense, info = AutoModelForCausalLM.from_pretrained(
-                output,
-                local_files_only=True,
-                dtype=torch.float32,
-                attn_implementation="eager",
-                output_loading_info=True,
+            hf_export=SimpleNamespace(
+                enabled=True,
+                export_every_n=export_every_n,
+                hf_repo_id=None,
+                upload_to_object_store=SimpleNamespace(enabled=False),
             )
-            assert not info["unexpected_keys"] and not info["missing_keys"]
-            if tied_embeddings:
-                assert dense.get_input_embeddings().weight is dense.get_output_embeddings().weight
-            with torch.no_grad():
-                torch.testing.assert_close(dense(tokens).logits, expected, atol=2e-6, rtol=2e-5)
-        else:
-            assert (chunks, manifest, total_size) == ([], {}, 0)
+        ),
+    )
+    return cb
 
 
-@pytest.fixture(params=["highest", "high"], ids=["fp32", "tf32"])
-def export_matmul_precision(request):
-    previous = torch.get_float32_matmul_precision()
-    torch.set_float32_matmul_precision(request.param)
-    try:
-        yield
-    finally:
-        torch.set_float32_matmul_precision(previous)
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_upload_folder_uses_backend_local_file_copy(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    local_file = source / "config.json"
+    local_file.write_text("{}")
+    backend = MagicMock()
+
+    with patch("cosmos_framework.runtime.io.easy_io.get_file_backend", return_value=backend):
+        _upload_folder_to_s3(str(source), "bucket", "prefix", "credentials.secret")
+
+    backend.copyfile_from_local.assert_called_once_with(
+        str(local_file),
+        "s3://bucket/prefix/config.json",
+    )
+    backend.put.assert_not_called()
 
 
-@contextmanager
-def _collective_export_check():
-    """Report local validation errors on every rank before starting another case."""
-    error = None
-    try:
-        yield
-    except Exception:
-        error = traceback.format_exc()
-    errors = [None] * torch.distributed.get_world_size()
-    torch.distributed.all_gather_object(errors, error)
-    failures = "\n".join(f"Rank {rank}:\n{error}" for rank, error in enumerate(errors) if error is not None)
-    assert not failures, failures
+# ---------------------------------------------------------------------------
+# Tests: _gather_weights
+# ---------------------------------------------------------------------------
 
 
-@pytest.mark.GPU
-@pytest.mark.parametrize("failing_rank,error_type", [(0, AssertionError), (1, OSError)])
-def test_fsdp_export_validation_failure_reaches_all_ranks(fsdp_group, failing_rank, error_type):
-    rank, _ = fsdp_group
-    with pytest.raises(AssertionError, match=rf"(?s)Rank {failing_rank}:.*injected export validation failure"):
-        with _collective_export_check():
-            if rank == failing_rank:
-                raise error_type("injected export validation failure")
-    # The failure must leave the group usable for the next case, not strand a
-    # peer in the old barrier until the NCCL watchdog kills the test process.
-    torch.distributed.barrier()
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_gather_weights_single_shard():
+    """All tensors fit in one shard; manifest maps every name to 00000.safetensors."""
+    params = {
+        "weight_a": torch.randn(4, 4),
+        "weight_b": torch.randn(2, 8),
+    }
+    model = _make_vlm_model(params)
+    cb = HFExportCallback(dtype="float32")
+
+    cpu_chunks, manifest, total_size = cb._gather_weights(model)
+
+    assert len(cpu_chunks) == 1
+    chunk = cpu_chunks[0]
+    assert set(chunk.keys()) == {"weight_a", "weight_b"}
+    assert manifest == {"weight_a": "00000.safetensors", "weight_b": "00000.safetensors"}
+    expected_total = sum(t.element_size() * t.numel() for t in params.values())
+    assert total_size == expected_total
 
 
-@pytest.mark.GPU
-@pytest.mark.parametrize("adapted_first", [False, True])
-def test_fsdp_rejects_shared_lora_base_before_collectives(adapted_first, fsdp_group, monkeypatch):
-    from torch.distributed.device_mesh import init_device_mesh
-    from torch.distributed.fsdp import fully_shard
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_gather_weights_shard_boundary():
+    """A tensor that would overflow the current shard triggers a flush to a new shard."""
+    cb = HFExportCallback(dtype="float32")
+    # Set a tiny shard cap so the second tensor spills into shard 1.
+    cb._MAX_SHARD_BYTES = 64  # 16 float32 values = 64 bytes
 
-    _, device = fsdp_group
-    base = nn.Linear(4, 3, bias=False, device=device)
-    adapted = LoraInjectedLinear(base, rank=2, alpha=4)
-    layers = [("base", base), ("adapted", adapted)]
-    network = _SharedBaseNetwork(reversed(layers) if adapted_first else layers)
-    fully_shard(network, mesh=init_device_mesh("cuda", (2,)))
-    assert network.base.weight is network.adapted.weight
-    assert isinstance(base.weight, DTensor)
-    before = base.weight.to_local().detach().clone()
+    params = {
+        "w0": torch.randn(4, 4),  # 64 bytes — fills shard 0 exactly
+        "w1": torch.randn(1, 1),  # 4 bytes — must go into shard 1
+    }
+    model = _make_vlm_model(params)
 
-    def unexpected_gather(*args, **kwargs):
-        pytest.fail("Ambiguous aliases must be rejected before any tensor collective")
+    cpu_chunks, manifest, total_size = cb._gather_weights(model)
 
-    monkeypatch.setattr(DTensor, "full_tensor", unexpected_gather)
-    with pytest.raises(ValueError, match="LoRA") as error:
-        _callback()._gather_weights(_wrapped(network))
-    messages = [None, None]
-    torch.distributed.all_gather_object(messages, str(error.value))
-    assert messages[0] == messages[1]
-    assert "adapted.weight" in messages[0] and "base.weight" in messages[0]
-    torch.testing.assert_close(base.weight.to_local(), before, rtol=0, atol=0)
+    assert len(cpu_chunks) == 2
+    assert manifest["w0"] == "00000.safetensors"
+    assert manifest["w1"] == "00001.safetensors"
+    assert total_size == 64 + 4
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_gather_weights_strips_wrapper_prefixes():
+    """torch.compile / gradient-checkpointing wrapper prefixes must be removed from keys."""
+    params = {
+        "_orig_mod.weight_a": torch.randn(4, 4),
+        "_checkpoint_wrapped_module._orig_mod.weight_b": torch.randn(2, 8),
+    }
+    model = _make_vlm_model(params)
+    cb = HFExportCallback(dtype="float32")
+
+    cpu_chunks, manifest, total_size = cb._gather_weights(model)
+
+    assert len(cpu_chunks) == 1
+    chunk = cpu_chunks[0]
+    # Wrapper prefixes stripped → HF-native keys.
+    assert set(chunk.keys()) == {"weight_a", "weight_b"}
+    assert manifest == {"weight_a": "00000.safetensors", "weight_b": "00000.safetensors"}
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_gather_weights_exports_output_first_experts_in_hf_layout():
+    """Native experts store [E,2F,H] / [E,H,F]; the export must hold HF's [E,H,2F] / [E,F,H]."""
+    from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.native import NativeMoEExperts
+
+    num_experts, hidden, intermediate = 4, 8, 6
+    network = torch.nn.Module()
+    network.experts = NativeMoEExperts(hidden, intermediate, num_experts, top_k=2)
+    network.experts.init_weights(torch.device("cpu"))
+    network.dense = torch.nn.Linear(hidden, hidden)
+    model = _make_vlm_model({})
+    model.model.model = network
+    cb = HFExportCallback(dtype="float32")
+
+    cpu_chunks, _, _ = cb._gather_weights(model)
+
+    chunk = cpu_chunks[0]
+    assert chunk["experts.gate_up_proj"].shape == (num_experts, hidden, 2 * intermediate)
+    assert chunk["experts.down_proj"].shape == (num_experts, intermediate, hidden)
+    expected = {
+        "experts.gate_up_proj": network.experts.gate_up_proj.mT,
+        "experts.down_proj": network.experts.down_proj.mT,
+        "dense.weight": network.dense.weight,
+    }
+    for name in expected:
+        assert chunk[name].is_contiguous()  # safetensors refuses non-contiguous tensors
+        torch.testing.assert_close(chunk[name], expected[name], rtol=0, atol=0)
+
+
+# ---------------------------------------------------------------------------
+# Tests: _do_save_and_upload (file I/O)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_save_writes_safetensors_and_index(tmp_path):
+    """Verify shard files and model.safetensors.index.json are written correctly."""
+    pytest.importorskip("safetensors")
+
+    params = {"weight_a": torch.randn(3, 3)}
+    model = _make_vlm_model(params)
+    cb = _make_callback(str(tmp_path))
+
+    cpu_chunks, manifest, total_size = cb._gather_weights(model)
+    output_dir = str(tmp_path / "hf_exports" / "iter_000000001")
+
+    cb._do_save_and_upload(cpu_chunks, manifest, total_size, model.hf_config, "", output_dir, 1)
+
+    # Shard file exists and is loadable.
+    from safetensors.torch import load_file
+
+    shard_path = os.path.join(output_dir, "00000.safetensors")
+    assert os.path.isfile(shard_path)
+    loaded = load_file(shard_path)
+    assert "weight_a" in loaded
+    assert loaded["weight_a"].shape == (3, 3)
+
+    # Index JSON is correct.
+    index_path = os.path.join(output_dir, "model.safetensors.index.json")
+    with open(index_path) as fh:
+        index = json.load(fh)
+    assert index["weight_map"]["weight_a"] == "00000.safetensors"
+    assert index["metadata"]["total_size"] == total_size
+
+    # HF config was saved.
+    model.hf_config.save_pretrained.assert_called_once_with(output_dir)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_save_frees_chunks_after_write(tmp_path):
+    """Each cpu_chunks[i] should be cleared (empty dict) after _do_save_and_upload."""
+    pytest.importorskip("safetensors")
+
+    params = {"w": torch.randn(2, 2)}
+    model = _make_vlm_model(params)
+    cb = _make_callback(str(tmp_path))
+
+    cpu_chunks, manifest, total_size = cb._gather_weights(model)
+    output_dir = str(tmp_path / "hf_exports" / "iter_000000001")
+
+    cb._do_save_and_upload(cpu_chunks, manifest, total_size, model.hf_config, "", output_dir, 1)
+
+    assert all(chunk == {} for chunk in cpu_chunks), "chunks should be cleared after writing"
+
+
+# ---------------------------------------------------------------------------
+# Tests: on_save_checkpoint (top-level hook, sync part)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_on_save_checkpoint_skips_when_disabled(tmp_path):
+    """Callback must be a no-op when hf_export.enabled=False."""
+    params = {"w": torch.randn(2, 2)}
+    model = _make_vlm_model(params)
+    cb = _make_callback(str(tmp_path))
+    cb.config.checkpoint.hf_export.enabled = False
+
+    cb.on_save_checkpoint_start(model, iteration=1)
+    cb.on_save_checkpoint(model, state_dict={})
+
+    # No thread should have been spawned.
+    assert cb._export_thread is None
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_on_save_checkpoint_skips_non_vlmmodel(tmp_path):
+    """Callback logs a warning and returns when model is not VLMModel."""
+    cb = _make_callback(str(tmp_path))
+    cb.on_save_checkpoint_start(MagicMock(), iteration=1)
+    cb.on_save_checkpoint(MagicMock(), state_dict={})  # not VLMModel
+    assert cb._export_thread is None
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_on_save_checkpoint_skips_list_model(tmp_path):
+    """When called with a list (old vlm/train.py path), callback warns and skips."""
+    cb = _make_callback(str(tmp_path))
+    cb.on_save_checkpoint_start([], iteration=1)
+    cb.on_save_checkpoint([], state_dict={})
+    assert cb._export_thread is None
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_export_every_n_skips_non_matching_iterations(tmp_path):
+    """With export_every_n=5, only iterations 0, 5, 10, … trigger export."""
+    pytest.importorskip("safetensors")
+    params = {"w": torch.randn(2, 2)}
+    model = _make_vlm_model(params)
+    cb = _make_callback(str(tmp_path), export_every_n=5)
+
+    cb.on_save_checkpoint_start(model, iteration=3)
+    cb.on_save_checkpoint(model, state_dict={})
+    assert cb._export_thread is None  # iter 3 is not divisible by 5
+
+
+# ---------------------------------------------------------------------------
+# Tests: worker exception propagation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_worker_exception_raised_on_next_checkpoint(tmp_path):
+    """An exception in the background worker is re-raised on the next on_save_checkpoint."""
+    pytest.importorskip("safetensors")
+    params = {"w": torch.randn(2, 2)}
+    model = _make_vlm_model(params)
+    cb = _make_callback(str(tmp_path))
+
+    # Inject a pre-existing worker exception (simulates a failed previous export).
+    cb._worker_exception = ValueError("disk full")
+    # Plant a finished (joined) thread so the code reaches the exception check.
+    finished = threading.Thread(target=lambda: None)
+    finished.start()
+    finished.join()
+    cb._export_thread = finished
+
+    cb.on_save_checkpoint_start(model, iteration=1)
+    with pytest.raises(RuntimeError, match="disk full"):
+        cb.on_save_checkpoint(model, state_dict={})
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_worker_exception_raised_on_train_end(tmp_path):
+    """An exception in the background worker is re-raised in on_train_end."""
+    cb = _make_callback(str(tmp_path))
+    cb._worker_exception = RuntimeError("network error")
+
+    with pytest.raises(RuntimeError, match="network error"):
+        cb.on_train_end(MagicMock(), iteration=10)
+
+
+# ---------------------------------------------------------------------------
+# Tests: generation_config and source-file copy
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_save_generation_config(tmp_path):
+    """generation_config.save_pretrained is called when model_name_or_path is non-empty."""
+    pytest.importorskip("safetensors")
+
+    params = {"weight_a": torch.randn(3, 3)}
+    model = _make_vlm_model(params)
+    cb = _make_callback(str(tmp_path))
+
+    cpu_chunks, manifest, total_size = cb._gather_weights(model)
+    output_dir = str(tmp_path / "hf_exports" / "iter_000000001")
+
+    mock_gen_cfg = MagicMock()
+    with patch("cosmos_framework.checkpoint.formats.huggingface.GenerationConfig") as mock_cls:
+        mock_cls.from_pretrained.return_value = mock_gen_cfg
+        cb._do_save_and_upload(cpu_chunks, manifest, total_size, model.hf_config, "/some/model/path", output_dir, 1)
+
+    mock_cls.from_pretrained.assert_called_once_with("/some/model/path", trust_remote_code=True)
+    mock_gen_cfg.save_pretrained.assert_called_once_with(output_dir)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_save_generation_config_skipped_when_empty_path(tmp_path):
+    """generation_config save is skipped (no error) when model_name_or_path is empty."""
+    pytest.importorskip("safetensors")
+
+    params = {"w": torch.randn(2, 2)}
+    model = _make_vlm_model(params)  # model_name_or_path == ""
+    cb = _make_callback(str(tmp_path))
+
+    cpu_chunks, manifest, total_size = cb._gather_weights(model)
+    output_dir = str(tmp_path / "hf_exports" / "iter_000000001")
+
+    with patch("cosmos_framework.checkpoint.formats.huggingface.GenerationConfig") as mock_cls:
+        cb._do_save_and_upload(cpu_chunks, manifest, total_size, model.hf_config, "", output_dir, 1)
+        mock_cls.from_pretrained.assert_not_called()
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_save_copies_missing_py_json_files(tmp_path):
+    """Missing .py/.json files from source model dir are copied into the export dir,
+    including nested subdirectory files (for trust_remote_code package layouts)."""
+    pytest.importorskip("safetensors")
+
+    source_dir = tmp_path / "source_model"
+    source_dir.mkdir()
+    (source_dir / "modeling_custom.py").write_text("# model code")
+    (source_dir / "extra_config.json").write_text('{"key": "value"}')
+    # Nested package — auto_map may reference this
+    nested = source_dir / "subpkg"
+    nested.mkdir()
+    (nested / "attention.py").write_text("# attention")
+    (nested / "vocab_config.json").write_text("{}")
+
+    params = {"w": torch.randn(2, 2)}
+    model = _make_vlm_model(params)
+    cb = _make_callback(str(tmp_path))
+
+    cpu_chunks, manifest, total_size = cb._gather_weights(model)
+    output_dir = str(tmp_path / "hf_exports" / "iter_000000001")
+
+    cb._do_save_and_upload(cpu_chunks, manifest, total_size, model.hf_config, str(source_dir), output_dir, 1)
+
+    assert os.path.isfile(os.path.join(output_dir, "modeling_custom.py"))
+    assert os.path.isfile(os.path.join(output_dir, "extra_config.json"))
+    with open(os.path.join(output_dir, "modeling_custom.py")) as fh:
+        assert fh.read() == "# model code"
+    # Nested files are also copied, preserving directory layout.
+    assert os.path.isfile(os.path.join(output_dir, "subpkg", "attention.py"))
+    assert os.path.isfile(os.path.join(output_dir, "subpkg", "vocab_config.json"))
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_save_file_copy_failure_propagates(tmp_path):
+    """A copy I/O error during trust_remote_code file copy must propagate (hard failure)."""
+    pytest.importorskip("safetensors")
+
+    source_dir = tmp_path / "source_model"
+    source_dir.mkdir()
+    (source_dir / "modeling_custom.py").write_text("# model code")
+
+    params = {"w": torch.randn(2, 2)}
+    model = _make_vlm_model(params)
+    cb = _make_callback(str(tmp_path))
+
+    cpu_chunks, manifest, total_size = cb._gather_weights(model)
+    output_dir = str(tmp_path / "hf_exports" / "iter_000000001")
+
+    with patch(
+        "cosmos_framework.checkpoint.formats.huggingface.shutil.copy2",
+        side_effect=OSError("disk full"),
+    ):
+        with pytest.raises(OSError, match="disk full"):
+            cb._do_save_and_upload(cpu_chunks, manifest, total_size, model.hf_config, str(source_dir), output_dir, 1)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_save_does_not_recurse_into_output_dir(tmp_path):
+    """Walk must not recurse into output_dir when it is inside model_name_or_path.
+
+    This covers the scenario where training output is written inside the model repo
+    (e.g., fine-tuning from a local checkout). Without the prune, the walk descends
+    into prior export dirs and may copy stale files into the new export.
+    """
+    pytest.importorskip("safetensors")
+
+    source_dir = tmp_path / "source_model"
+    source_dir.mkdir()
+    (source_dir / "modeling_custom.py").write_text("# model code")
+
+    # Simulate a prior export dir already inside the source tree.
+    prior_export = source_dir / "hf_exports" / "iter_000000000"
+    prior_export.mkdir(parents=True)
+    (prior_export / "modeling_custom.py").write_text("# stale copy from prior export")
+
+    # New output_dir is also inside source_dir.
+    output_dir = str(source_dir / "hf_exports" / "iter_000000001")
+
+    params = {"w": torch.randn(2, 2)}
+    model = _make_vlm_model(params)
+    cb = _make_callback(str(tmp_path))
+
+    cpu_chunks, manifest, total_size = cb._gather_weights(model)
+
+    cb._do_save_and_upload(cpu_chunks, manifest, total_size, model.hf_config, str(source_dir), output_dir, 1)
+
+    # Source-root file is correctly copied.
+    assert os.path.isfile(os.path.join(output_dir, "modeling_custom.py"))
+    with open(os.path.join(output_dir, "modeling_custom.py")) as fh:
+        assert fh.read() == "# model code", "must be from source root, not prior export"
+    # Walk did not recurse into the hf_exports subtree.
+    assert not os.path.isdir(os.path.join(output_dir, "hf_exports"))
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_save_does_not_overwrite_existing_files(tmp_path):
+    """Existing files in the export dir are NOT overwritten by the source-model copy step."""
+    pytest.importorskip("safetensors")
+
+    source_dir = tmp_path / "source_model"
+    source_dir.mkdir()
+    (source_dir / "config.json").write_text('{"from": "source"}')
+
+    params = {"w": torch.randn(2, 2)}
+    model = _make_vlm_model(params)
+    cb = _make_callback(str(tmp_path))
+
+    cpu_chunks, manifest, total_size = cb._gather_weights(model)
+    output_dir = str(tmp_path / "hf_exports" / "iter_000000001")
+
+    # Pre-create config.json as if hf_config.save_pretrained already wrote it.
+    os.makedirs(output_dir, exist_ok=True)
+    with open(os.path.join(output_dir, "config.json"), "w") as fh:
+        fh.write('{"from": "hf_config"}')
+
+    cb._do_save_and_upload(cpu_chunks, manifest, total_size, model.hf_config, str(source_dir), output_dir, 1)
+
+    with open(os.path.join(output_dir, "config.json")) as fh:
+        content = fh.read()
+    assert "hf_config" in content, "existing file should not be overwritten"
+
+
+# ---------------------------------------------------------------------------
+# Tests: HFExportConfig validation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_hf_export_config_export_every_n_validation():
+    """export_every_n must be >= 1; zero and negative values should raise ValueError."""
+    from cosmos_framework.configs.core.config import HFExportConfig
+
+    with pytest.raises((ValueError, Exception)):
+        HFExportConfig(export_every_n=0)
+
+    with pytest.raises((ValueError, Exception)):
+        HFExportConfig(export_every_n=-1)
+
+    # Valid values should not raise.
+    cfg = HFExportConfig(export_every_n=1)
+    assert cfg.export_every_n == 1
+    cfg2 = HFExportConfig(export_every_n=10)
+    assert cfg2.export_every_n == 10

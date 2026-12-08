@@ -1,8 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """
-Attention Subpackage:
+the internal repository Attention Subpackage:
 Unified implementation for all Attention implementations.
 
 cuDNN Backend: metadata
@@ -11,7 +23,7 @@ Always safe to import (as long as torch is available.)
 
 import torch
 
-from cosmos_framework.model.attention.utils.safe_ops import log
+from cosmos_framework.model.attention.support.safe_ops import log
 
 # cuDNN's fused attention (SDPA) requires every head dim (Q/K and V) to be a multiple of 8. This
 # mirrors PyTorch's own cuDNN SDPA eligibility logic (see check_cudnn_head_dim in sdp_utils.cpp).

@@ -1,8 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """
-Attention Subpackage:
+the internal repository Attention Subpackage:
 Unified implementation for all Attention implementations.
 
 Flash Attention v4 (flash4) Backend: intermediate APIs
@@ -14,7 +26,7 @@ from torch import Tensor
 from cosmos_framework.model.attention.checks import assert_universal_tensor_checks
 from cosmos_framework.model.attention.flash4.checks import flash4_attention_check
 
-# Registers imaginaire_flash4::fmha_fwd / fmha_bwd. Going through a real torch.library op with a
+# Registers cosmos3_flash4::fmha_fwd / fmha_bwd. Going through a real torch.library op with a
 # fake kernel (rather than calling flash_attn.cute directly behind `allow_in_graph`) is what makes
 # flash4 survive torch.compile -- see custom_ops.py for why.
 from cosmos_framework.model.attention.flash4.custom_ops import fmha_fwd
@@ -166,7 +178,7 @@ def flash4_attention(
     assert output.dim() == 4  # [B,N,H,Dv] or [1,total_tokens,H,Dv]
     assert lse.dim() == 3  # [B,H,N] or [1,H,total_tokens]
 
-    # NOTE: Do NOT call .contiguous on LSE, otherwise Attention Merging backward pass will be
+
     # incorrect. All output and lse tensors passed into `merge_attentions` must have the same data
     # pointer as their corresponding attention autograd ops!
     lse = lse.permute(0, 2, 1)  # [B,N,H] or [1,total_tokens,H]

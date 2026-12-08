@@ -1,5 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """Callback that saves extra checkpoints on a wall-clock schedule.
 
@@ -162,11 +174,12 @@ from typing import Any
 
 import torch
 
-from cosmos_framework.model._base import ImaginaireModel
-from cosmos_framework.utils import distributed, log
-from cosmos_framework.utils.callback import Callback
-from cosmos_framework.utils.easy_io import easy_io
+from cosmos_framework.callbacks.base import Callback
 from cosmos_framework.callbacks.data_stats_writer import checkpoint_data_stats_complete
+from cosmos_framework.parallelism import context as distributed
+from cosmos_framework.runtime.io import easy_io
+from cosmos_framework.runtime.logging import log
+from cosmos_framework.trainer.pipelines.base import PipelineBase
 
 #: Set by ``get_executor_gcp()`` for every cluster it serves, so that submitting turns
 #: this on without every experiment config having to opt in.
@@ -178,6 +191,11 @@ SAVED_MARKER = "wall_clock_checkpoint.json"
 
 #: Written before deletion starts so an interrupted deletion can be resumed.
 DELETING_MARKER = "wall_clock_deleting.json"
+
+#: Written by the DCP checkpointer before a save writes anything and removed once the save
+#: is complete (cosmos_framework/checkpoint/dcp.py SAVING_MARKER; a test keeps the two
+#: equal). A checkpoint that still carries it is half written, whatever its metadata says.
+SAVING_MARKER = "checkpoint_saving.json"
 
 #: The standard state a resume needs, one DCP component per subdirectory. ``dataloader/`` is
 #: left out: it is optional and written as pickles rather than by DCP, so it has no
@@ -258,6 +276,9 @@ class WallClockCheckpoint(Callback):
         # Confirmed wall-clock checkpoints, ascending. Only maintained on rank 0,
         # which is the only rank that prunes.
         self._wall_clock_iterations: list[int] = []
+        # After a fallback resume: our checkpoints after the resumed one, held out of retention while replay may
+        # save the same iteration again, and taken back once a later save shows replay has passed them.
+        self._replay_pending: list[int] = []
         self._dcp_components: tuple[str, ...] = DCP_COMPONENTS
         # Async completion must use that save's layout, even if another save's
         # hook has since described different optimizer/scheduler components.
@@ -295,20 +316,28 @@ class WallClockCheckpoint(Callback):
 
     @property
     def enabled(self) -> bool:
-        return self._interval_seconds > 0.0
+        # ``trainer.sample_only`` is a read: it saves nothing, and must not prune or finish deleting the checkpoints
+        # that an earlier (interrupted) run left in this job's directory either.
+        config_trainer = getattr(getattr(self, "config", None), "trainer", None)
+        return self._interval_seconds > 0.0 and not getattr(config_trainer, "sample_only", False)
 
     # ------------------------------------------------------------------
     # Lifecycle hooks
     # ------------------------------------------------------------------
 
-    def on_train_start(self, model: ImaginaireModel, iteration: int = 0) -> None:
+    def on_train_start(self, model: PipelineBase, iteration: int = 0) -> None:
         del model
         self._last_checkpoint_time = time.monotonic()
         self._last_checkpoint_iteration = iteration
+        self._train_start_iteration = iteration
         self._previous_step_end = None
         if not self.enabled:
-            log.info(f"[WallClockCheckpoint] Disabled; set {INTERVAL_MINUTES_ENV_VAR} or interval_minutes to enable.")
+            log.info(
+                f"[WallClockCheckpoint] Disabled; set {INTERVAL_MINUTES_ENV_VAR} or interval_minutes to enable "
+                "(always disabled under trainer.sample_only)."
+            )
             return
+        # Without a training step on_before_optimizer_step never runs, so take the optimizer state from the trainer.
         if getattr(self.config.trainer, "skip_model_update", False):
             self._optimizer = self.trainer.optimizer
             self._scheduler = self.trainer.scheduler
@@ -322,7 +351,7 @@ class WallClockCheckpoint(Callback):
 
     def on_before_optimizer_step(
         self,
-        model: ImaginaireModel,
+        model: PipelineBase,
         optimizer: torch.optim.Optimizer,
         scheduler: torch.optim.lr_scheduler.LRScheduler,
         grad_scaler: torch.amp.GradScaler,
@@ -333,7 +362,7 @@ class WallClockCheckpoint(Callback):
         self._scheduler = scheduler
         self._grad_scaler = grad_scaler
 
-    def on_save_checkpoint_start(self, model: ImaginaireModel, iteration: int = 0) -> None:
+    def on_save_checkpoint_start(self, model: PipelineBase, iteration: int = 0) -> None:
         del model
         # Any save resets the clock, so the guarantee is "at most interval_minutes
         # since the last checkpoint" regardless of which trigger produced it. This
@@ -343,7 +372,7 @@ class WallClockCheckpoint(Callback):
         self._last_checkpoint_iteration = iteration
         self._milestone_skip_logged = False
 
-    def on_save_checkpoint(self, model: ImaginaireModel, state_dict: dict[str, Any]) -> None:
+    def on_save_checkpoint(self, model: PipelineBase, state_dict: dict[str, Any]) -> None:
         """Capture the actual DCP writer layout, excluding optional pickle state."""
         del model
         self._dcp_components = tuple(key for key in state_dict if key != "dataloader")
@@ -358,12 +387,24 @@ class WallClockCheckpoint(Callback):
         if not distributed.is_rank0():
             return
         if self._mark_saved(iteration, components):
+            self._readmit_replay_passed(iteration)
             self._wall_clock_iterations.append(iteration)
             self._prune()
 
+    def _readmit_replay_passed(self, iteration: int) -> None:
+        """Return to retention the held-out checkpoints that replay has passed by the save at ``iteration``.
+
+        Replay saves on elapsed time, so it need not save at the same iterations as before; one it skipped would
+        otherwise escape ``keep_last`` for the rest of the run. One it saved again is tracked anew by this save.
+        """
+        while self._replay_pending and self._replay_pending[0] <= iteration:
+            passed = self._replay_pending.pop(0)
+            if passed < iteration:
+                bisect.insort(self._wall_clock_iterations, passed)
+
     def on_training_step_end(
         self,
-        model: ImaginaireModel,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,
@@ -588,6 +629,26 @@ class WallClockCheckpoint(Callback):
         dirname = self._checkpoint_dirname(iteration)
         if not self._safe_to_delete(iteration, dirname):
             return
+        # A startup re-entry (`_recover_tracked_checkpoints`, no displacer) into a directory that carries the deleting
+        # marker finishes a deletion this callback already authorized (archive coverage and the displacer's
+        # completeness were checked before the marker was written) that an interruption cut short. The archive marker
+        # was inventoried before the deleting marker existed, or is already gone, so re-checking would defer the
+        # leftover forever, and a replay into the same directory would trip over the marker. A deletion requested by
+        # a new save (a displacer is named) is a new decision and passes every check.
+        # The marker records the archive destination the deletion was authorized against; a marker from a run with
+        # another destination (or none) does not carry this run's authorization and the guard applies again.
+        resuming_authorized_deletion = displaced_by is None and self._deletion_authorized_here(iteration)
+        if resuming_authorized_deletion:
+            log.info(f"[WallClockCheckpoint] Finishing the interrupted deletion of {dirname}.")
+        elif not self._archived_if_required(dirname):
+            # Queued or mid-upload by `ArchiveCheckpoints`: deleting now would remove the only copy. Held like an
+            # incomplete displacer, and retried after the next save (the upload will have landed by then).
+            log.warning(
+                f"[WallClockCheckpoint] Keeping {dirname}: it is not archived yet and an archive is configured. "
+                "Retention holds one extra checkpoint and will retry after the next save."
+            )
+            self._deferred_deletions.put(iteration)
+            return
         # Probed here rather than at enqueue time because this is the deletion thread:
         # the same reason the deletion itself is not done on the training step.
         if displaced_by is not None and not self._verify_complete(displaced_by):
@@ -603,7 +664,11 @@ class WallClockCheckpoint(Callback):
         # Record the intent before removing anything, and tear it down last, so that
         # an interrupted deletion always leaves behind the one marker that lets the
         # next startup recognize the directory and finish the job.
-        easy_io.dump({"iteration": iteration}, deleting_marker, backend_key=self._backend_key)
+        easy_io.dump(
+            {"iteration": iteration, "archive": self._archive_destination_label()},
+            deleting_marker,
+            backend_key=self._backend_key,
+        )
         paths = [
             os.path.join(dirname, relative_path)
             for relative_path in easy_io.list_dir_or_file(
@@ -626,6 +691,34 @@ class WallClockCheckpoint(Callback):
             f"[WallClockCheckpoint] Deleted wall-clock checkpoint {dirname} "
             f"({len(paths) + 1} objects, {swept} subtrees in {time.monotonic() - start_time:.1f}s)."
         )
+
+    def _archive_destination_label(self) -> str | None:
+        from cosmos_framework.callbacks.checkpoint_archive import archive_destination_label
+
+        return archive_destination_label(self.trainer)
+
+    def _deletion_authorized_here(self, iteration: int) -> bool:
+        """Whether the directory's deleting marker records a deletion authorized against this run's archive destination
+        (a marker without that record, or with another destination, does not)."""
+        if not self._read_markers(iteration)[1]:
+            return False
+        marker = os.path.join(self._checkpoint_dirname(iteration), DELETING_MARKER)
+        try:
+            record = easy_io.load(marker, backend_key=self._backend_key)
+        except Exception as error:  # noqa: BLE001 - an unreadable record carries no authorization
+            log.warning(f"[WallClockCheckpoint] Could not read {marker}: {error}")
+            return False
+        return (
+            isinstance(record, dict) and "archive" in record and record["archive"] == self._archive_destination_label()
+        )
+
+    def _archived_if_required(self, dirname: str) -> bool:
+        """The same archive-eligibility decision `KeepLastCheckpoints` applies (`checkpoint_archive.archive_guard`):
+        with an `ArchiveCheckpoints` callback configured, only a directory whose upload marker covers it may go."""
+        from cosmos_framework.callbacks.checkpoint_archive import archive_guard
+
+        guard = archive_guard(self.trainer)
+        return True if guard is None else guard(dirname)
 
     def _sweep_subdirectories(self, dirname: str) -> int:
         """Remove the checkpoint's subtrees wholesale, returning how many were swept.
@@ -691,6 +784,13 @@ class WallClockCheckpoint(Callback):
             if not checkpoint_data_stats_complete(dirname):
                 log.error(f"[WallClockCheckpoint] Data stats for {dirname} are not merged yet.")
                 return False
+        try:
+            if easy_io.exists(os.path.join(dirname, SAVING_MARKER), backend_key=self._backend_key):
+                log.error(f"[WallClockCheckpoint] {dirname} carries {SAVING_MARKER}: its last save did not finish.")
+                return False
+        except Exception as error:  # noqa: BLE001 - an unanswerable probe is not a pass
+            log.warning(f"[WallClockCheckpoint] Could not probe {dirname}/{SAVING_MARKER}: {error}")
+            return False
         components = self._saved_dcp_components(dirname)
         if components is None:
             return False
@@ -852,6 +952,11 @@ class WallClockCheckpoint(Callback):
         if latest is not None and latest.strip() == f"iter_{iteration:09}":
             log.info(f"[WallClockCheckpoint] Skipping iteration {iteration}: it is the checkpoint to resume from.")
             return False
+        # Resume may have fallen back to an earlier checkpoint than the pointer names: that one is protected too.
+        resumed = getattr(self.trainer.checkpointer, "resumed_checkpoint_path", None)
+        if resumed and os.path.basename(str(resumed).rstrip("/")) == f"iter_{iteration:09}":
+            log.info(f"[WallClockCheckpoint] Skipping iteration {iteration}: this run resumed from it.")
+            return False
         # Either marker proves the checkpoint is ours; a resumed deletion may have
         # already removed the saved marker along with the rest of the payload.
         saved, deleting = self._read_markers(iteration)
@@ -889,6 +994,19 @@ class WallClockCheckpoint(Callback):
         self._wall_clock_iterations = [
             iteration for iteration, (saved, deleting) in zip(iterations, states) if saved and not deleting
         ]
+        # After a resume that fell back to an earlier checkpoint, replay saves again into the directories after it.
+        # Retention must not track those yet: a replay save could push one out of the window and delete it while
+        # the same iteration is being saved again. Each returns once a later save shows replay has passed it.
+        resumed = self._resumed_iteration()
+        if resumed is not None:
+            replayed = [iteration for iteration in self._wall_clock_iterations if iteration > resumed]
+            if replayed:
+                log.info(
+                    f"[WallClockCheckpoint] Holding {len(replayed)} wall-clock checkpoints after iteration "
+                    f"{resumed}, which this run resumed from, out of retention until replay passes them."
+                )
+                self._wall_clock_iterations = [i for i in self._wall_clock_iterations if i <= resumed]
+                self._replay_pending = replayed
         log.info(
             f"[WallClockCheckpoint] Recovered {len(self._wall_clock_iterations)} wall-clock checkpoints "
             f"and {len(interrupted)} interrupted deletions from {save_dirname}."
@@ -898,6 +1016,26 @@ class WallClockCheckpoint(Callback):
             # is nothing left to preserve by holding it back.
             self._enqueue_delete(iteration, displaced_by=None)
         self._prune()
+        # Finish these deletions before training starts: an interrupted deletion can sit in a directory that replay
+        # saves into again, and if still running it would remove the new checkpoint.
+        if self._delete_thread is not None:
+            self._delete_queue.join()
+
+    def _resumed_iteration(self) -> int | None:
+        """The iteration of the checkpoint this run resumed from, if any.
+
+        An ``iter_*`` name carries it. An ``epoch_*`` name does not, so it is the iteration the trainer restored
+        from that checkpoint and passed to ``on_train_start``.
+        """
+        resumed = getattr(self.trainer.checkpointer, "resumed_checkpoint_path", None)
+        if not isinstance(resumed, str):
+            return None
+        name = os.path.basename(resumed.rstrip("/"))
+        if name.startswith("iter_") and name[len("iter_") :].isdigit():
+            return int(name[len("iter_") :])
+        if name.startswith("epoch_") and name[len("epoch_") :].isdigit():
+            return getattr(self, "_train_start_iteration", None)
+        return None
 
     def _read_markers(self, iteration: int) -> tuple[bool, bool]:
         """Return whether the checkpoint is ours and whether its deletion was interrupted."""

@@ -1,8 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """
-Attention Subpackage:
+the internal repository Attention Subpackage:
 Unified implementation for all Attention implementations.
 
 NATTEN Backend: intermediate APIs
@@ -22,15 +34,18 @@ from cosmos_framework.model.attention.checks import (
     multi_dim_attention_param_filter,
 )
 from cosmos_framework.model.attention.masks import CausalType
-from cosmos_framework.model.attention.natten import NATTEN_VARLEN_MULTI_DIM_VERSION, natten_version_satisfies
+from cosmos_framework.model.attention.natten import (
+    NATTEN_VARLEN_MULTI_DIM_VERSION,
+    natten_version_satisfies,
+)
 from cosmos_framework.model.attention.natten.checks import (
     choose_natten_backend,
     choose_natten_multi_dim_backend,
     natten_attention_check,
     natten_multi_dim_attention_check,
 )
-from cosmos_framework.model.attention.utils import torch_deterministic_mode
-from cosmos_framework.model.attention.utils.environment import is_torch_compiling
+from cosmos_framework.model.attention.support import torch_deterministic_mode
+from cosmos_framework.model.attention.support.environment import is_torch_compiling
 
 set_memory_usage_preference("unrestricted")
 use_kv_parallelism_in_fused_na(True)

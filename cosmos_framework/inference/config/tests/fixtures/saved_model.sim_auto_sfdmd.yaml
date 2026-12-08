@@ -1,0 +1,527 @@
+# The root `_type` and the `model` subtree of the saved training configuration of experiment
+# sim_auto_joint_stage3_sfdmd_mads_all, in the framework's own form: every `_type` / `_target_` is a
+# framework owner, the attention blocks have the current schema and the reasoner `json_file` paths name the framework's
+# own files. Derived once from the config.yaml the original tree's save_config wrote (main c2b895c2be2) by the loader's
+# schema upgrade and identity translation (inference/config/loader.py).
+_type: cosmos_framework.configs.base.config.Cosmos3Config
+model:
+  _recursive_: false
+  _target_: cosmos_framework.trainer.pipelines.interactive.self_forcing_dmd_joint.JointSelfForcingDMDPipeline
+  config:
+    _type: cosmos_framework.trainer.pipelines.interactive.self_forcing_dmd_config.SelfForcingDMDPipelineConfig
+    action_conditioned_teacher_guidance: null
+    action_gen: false
+    action_global_asinh: false
+    action_io_projector_type: domain_aware
+    action_metric_gripper: false
+    action_schema: native
+    activation_checkpointing:
+      _type: cosmos_framework.configs.base.defaults.activation_checkpointing.ActivationCheckpointingConfig
+      determinism_check: default
+      min_cgroup_memory_free_fraction: 0.1
+      mode: full
+      offload_to_cpu: false
+      preserve_rng_state: true
+      save_only_marked_ops: false
+      save_ops_regex:
+      - fmha_forward
+      - _flash_attn_varlen_forward
+      - _flash_attn_forward
+      - fmha_fwd
+      - flex_cudnn_fwd
+    ar_distilled_sample_type: null
+    ar_static_und_cache_max_len: 512
+    attention_io_layout: sequence_sharded
+    attention_sink_size: 0
+    backward_grad_steps: 1
+    causal_training_strategy: teacher_forcing
+    clamp_empty_varlen_kv: true
+    compile:
+      _type: cosmos_framework.configs.base.defaults.compile.CompileConfig
+      ar_post_saturation_mode: default
+      compile_dynamic: true
+      compiled_region: language
+      coordinate_descent_tuning: false
+      cuda_graph_scope: block
+      enabled: false
+      max_autotune_pointwise: false
+      use_cuda_graphs: false
+    diffusion_expert_config:
+      _type: cosmos_framework.trainer.pipelines.mot.config.DiffusionExpertConfig
+      base_fps: 30
+      enable_action_modality_embedding: true
+      enable_fps_modulation: true
+      enable_media_modality_embedding: false
+      enable_sound_modality_embedding: true
+      enable_vision_modality_embeddings: false
+      lidar_patch_spatial_hw: 1
+      load_weights_from_pretrained: false
+      max_vae_latent_side_after_patchify: 52
+      num_view_embeddings: 12
+      patch_spatial: 2
+      radar_patch_spatial_hw: null
+      sound_base_temporal_compression_factor: null
+      timestep_range: 1.0
+      unified_3d_mrope_reset_spatial_ids: true
+      unified_3d_mrope_temporal_modality_margin: 15000
+      vision_temporal_position_mode: latent_index
+    ema:
+      _type: cosmos_framework.configs.base.defaults.ema.EMAConfig
+      enabled: true
+      iteration_shift: 0
+      rate: 0.1
+    enable_input_bias: true
+    enable_moba: false
+    exclude_reasoner_weights_from_checkpoint: false
+    fake_score_compile:
+      _type: cosmos_framework.configs.base.defaults.compile.CompileConfig
+      ar_post_saturation_mode: default
+      compile_dynamic: true
+      compiled_region: language
+      coordinate_descent_tuning: false
+      cuda_graph_scope: block
+      enabled: true
+      max_autotune_pointwise: false
+      use_cuda_graphs: false
+    fixed_step_sampler_config:
+      _type: cosmos_framework.trainer.pipelines.mot.config.FixedStepSamplerConfig
+      sample_type: sde
+      t_list:
+      - 1.0
+      - 0.9375
+      - 0.8333333333333334
+      - 0.625
+    flex_attention:
+      _type: cosmos_framework.configs.base.defaults.interactive_flex_attention.CausalFlexAttentionConfig
+      backend: auto
+      geometry_position_encoding: baseline
+      mask:
+        _type: cosmos_framework.configs.base.defaults.interactive_flex_attention.CausalFlexAttentionMaskConfig
+        attention_scope: all_views
+        cross_view:
+          action_attends_action: false
+          action_attends_sensor: false
+          attends_first_frame: false
+          sensor_attends_action: false
+          temporal_window_bounds: null
+        lidar_attends_captions: true
+        radar_attends_captions: true
+        radar_visible_cameras: null
+    grad_clip: true
+    high_resolution:
+      _type: cosmos_framework.configs.base.defaults.high_resolution.HighResolutionConfig
+      capabilities: []
+      enabled: false
+      inference_capabilities_enabled: false
+      sr_workflow: none
+    inference_text_kv_reuse_multi_sample: false
+    input_caption_key: ai_caption
+    input_image_key: images
+    input_video_key: video
+    joint_attn_implementation: multiview
+    joint_sensor_modalities:
+    - vision
+    - lidar
+    kv_cache_dtype: null
+    kv_cache_inference_size: null
+    kv_cache_kernel_impl: triton
+    latent_downsample_factor: 16
+    lbl:
+      _type: cosmos_framework.model.common.load_balancing_stats.LBLConfig
+      coeff_gen: null
+      coeff_und: null
+      method: local
+    lidar_fps: 10.0
+    lidar_state_ch: 128
+    lidar_tokenizer:
+      _target_: cosmos_framework.runtime.manifests.lidar_tokenizer.LidarTokenizerV1Interface
+      apply_validity_mask: true
+      bucket_name: null
+      device: cuda
+      dtype: float32
+      load_checkpoint: true
+      network_config:
+        base_channels: 128
+        bottleneck_3d: true
+        bottleneck_3d_causal_time: true
+        bottleneck_3d_max_t: 32
+        bottleneck_3d_rope: true
+        depths:
+        - 3
+        - 3
+        - 3
+        - 3
+        dilation:
+        - 1
+        - 1
+        - 1
+        - 1
+        formulation: VAE
+        in_channels: 3
+        mapping_depth: 2
+        mask_as_input: false
+        mlp_ratio: 3.0
+        num_heads:
+        - 4
+        - 4
+        - 8
+        - 8
+        out_channels: 3
+        patch_size:
+        - 2
+        - 2
+        positional_embedding: learnable_embedding
+        resolution:
+        - 128
+        - 1808
+        temporal_downsample:
+        - false
+        - false
+        - false
+        temporal_upsample:
+        - false
+        - false
+        - false
+        window_size:
+        - 5
+        - 45
+        z_dim: 128
+      object_store_credential_path_pretrained: credentials/gcp_checkpoint.secret
+      range_projection:
+        _target_: cosmos_framework.data.tokenizer.lidar.range_projection.LidarRangeProjectionConfig
+        azimuth_end_degrees: -180.0
+        azimuth_endpoint: false
+        azimuth_start_degrees: 180.0
+        coordinate_system: x_forward_y_left_z_up
+        intensity_encoding: unit
+        invalid_range_m: 0.0
+        max_range_m: 100.0
+        min_range_m: 5.0
+        model_width: 1808
+        model_width_transform: circular_pad
+        native_height: 128
+        native_width: 3600
+        return_selection: nearest
+        semantic_height: 128
+        semantic_width: 1800
+        sensor: pandar128
+        validity_threshold: 0.5
+      sample_posterior: false
+      spatial_compression:
+      - 16
+      - 16
+      spatial_compression_factor: 16
+      streaming_chunk_frames: 9
+      streaming_context_frames: 9
+      temporal_compression_factor: 1
+      vae_path: s3://bucket/lidar/tokenizer/v1p2/checkpoints/iter_000030000.pt
+    load_teacher_weights: true
+    load_vision_tokenizer: true
+    lora_alpha: 32
+    lora_enabled: false
+    lora_rank: 16
+    lora_target_modules: q_proj_moe_gen,k_proj_moe_gen,v_proj_moe_gen,o_proj_moe_gen
+    loss_scale_fake_score: 1.0
+    loss_scale_sid: 1.0
+    max_action_dim: 32
+    max_num_tokens_after_packing: 1400000
+    moba_bidirectional_steps: 1
+    moba_causal_steps: 1
+    multiview_attention:
+      _type: cosmos_framework.configs.base.defaults.multiview_attention.MultiviewAttentionConfig
+      backend: maskless
+      geometry_position_encoding: baseline
+      mask:
+        _type: cosmos_framework.configs.base.defaults.multiview_attention.MultiviewAttentionMaskConfig
+        attention_scope: decomposed
+        cross_view:
+          action_attends_action: false
+          action_attends_sensor: false
+          attends_first_frame: false
+          sensor_attends_action: false
+          temporal_window_bounds:
+          - -0.4
+          - 0.0
+        lidar_attends_captions: true
+        radar_attends_captions: true
+        radar_visible_cameras: null
+    natten_parameter_list: null
+    net: null
+    num_embodiment_domains: 32
+    nvfp4_linears: null
+    parallelism:
+      _type: cosmos_framework.configs.base.defaults.parallelism.ParallelismConfig
+      cfg_parallel_shard_degree: 1
+      context_parallel_shard_degree: 32
+      data_parallel_replicate_degree: -1
+      data_parallel_shard_degree: 64
+      enable_inference_mode: false
+      fsdp_cpu_offload: false
+      fsdp_master_dtype: float32
+      fsdp_reduce_dtype: bfloat16
+      fsdp_separate_reasoner_mlp: false
+      inference_cpu_initialization: false
+      vae_load_balance_group_size: 1
+    precision: bfloat16
+    quantization:
+      _type: cosmos_framework.configs.base.defaults.quantization.QuantizationConfig
+      exclude_regex: []
+      fp8_granularity: per_row
+      include_regex: []
+      method: null
+      mixed_precision_first_steps: 0
+      mixed_precision_last_steps: 0
+      mixed_precision_reasoner_policy: high_precision
+      mixed_precision_w8a16_cache: none
+      modelopt_fp8_checkpoint_path: null
+      modelopt_fp8_target_fqns: []
+    radar_fps: null
+    radar_independent_inference_noise: false
+    radar_state_ch: null
+    radar_tokenizer: null
+    rectified_flow_inference_config:
+      _type: cosmos_framework.trainer.pipelines.mot.config.RectifiedFlowInferenceConfig
+      num_train_timesteps: 1000
+      scheduler_type: unipc
+      shift: 1
+      use_dynamic_shifting: false
+    rectified_flow_training_config:
+      _type: cosmos_framework.trainer.pipelines.mot.config.RectifiedFlowTrainingConfig
+      action_initial_state_loss_weight: 1.0
+      action_loss_weight: 10.0
+      exclude_fully_conditioned_items: false
+      hr_sr_loss_scale: 1.0
+      image_loss_scale: null
+      independent_action_schedule: false
+      independent_sound_schedule: false
+      lidar_loss_scale: 200.0
+      loss_reduction_mode: local_item_mean
+      loss_scale: 100.0
+      normalize_loss_by_active: false
+      radar_loss_scale: null
+      shift:
+        '256': 3
+        '480': 5
+        '720': 10
+      shift_action: null
+      shift_image: null
+      shift_lidar: null
+      shift_sound: null
+      sound_loss_scale: null
+      train_time_action_distribution: logitnormal
+      train_time_image_distribution: logitnormal
+      train_time_sound_distribution: logitnormal
+      train_time_video_distribution: uniform
+      train_time_weight: uniform
+      use_discrete_rf: false
+      use_dynamic_shift: false
+    release_cp_raw_batch_after_preprocessing: false
+    resolution: '720'
+    rolling_kv_cache_chunks: null
+    rolling_kv_sink_chunks: 1
+    rolling_media_rope_scale: 1.0
+    rolling_media_sink_age_cap_seconds: null
+    rolling_media_text_extent: null
+    rolling_prompt_context_after: 0
+    rolling_prompt_context_before: 0
+    rolling_prompt_policy: null
+    rolling_static_caption_max_tokens: 1024
+    rolling_text_position_mode: fixed
+    rolling_text_sink_tokens: 4
+    sf_backward_timestep_schedules:
+    - - 0.9375
+      - 0.8333333333333334
+      - 0.625
+    sf_critic_use_persistent_kv: true
+    sf_defer_teacher_fsdp_reshard: false
+    sf_keep_student_fsdp_unsharded_during_rollout: false
+    sf_replay_block_size: 1
+    sf_replay_include_conditioned_frames: false
+    sf_replayed_training: true
+    sf_require_equal_rollout_lengths: true
+    sf_rollout_backend: causal_ar
+    sf_rollout_num_pixel_frames: null
+    sf_rollout_step_mode: max
+    sf_simulation_steps_per_frame:
+    - 4
+    sf_streaming_allow_partial_final_step: false
+    sf_streaming_attention_sink_latent_frames: 1
+    sf_streaming_attention_window_latent_frames: 33
+    sf_streaming_conditioning_mode: prompt_only
+    sf_streaming_debug_rollout_dir: ''
+    sf_streaming_long_tuning: false
+    sf_streaming_sequence_pixel_frames: 1281
+    sf_streaming_step_latent_frames: 32
+    sf_student_backward_use_persistent_kv: true
+    sf_student_use_persistent_kv: true
+    sigma_diffusion_forcing: 0.02
+    simulation_mode: self_forcing
+    sound_dim: null
+    sound_gen: false
+    sound_latent_fps: 25
+    sound_tokenizer:
+      _target_: cosmos_framework.runtime.manifests.tokenizer_avae.AVAEInterface
+      audio_channels: 2
+      avae_config_path: ''
+      avae_path: pretrained/tokenizers/audio/avae/avae_48k_noncausal_25hz_64ch.ckpt
+      bucket_name: null
+      hop_size: 1920
+      io_channels: 64
+      latent_mean: null
+      latent_std: null
+      normalization_type: none
+      normalize_latents: true
+      object_store_credential_path_pretrained: null
+      sample_rate: 48000
+      tanh_clamp: 0.995
+      tanh_input_scale: 1.5
+      tanh_output_scale: 3.5
+    sr_latent_condition_noise: null
+    state_ch: 48
+    state_t: 300
+    strict_regular_checkpoint_loading: true
+    student_load_from:
+      credentials: credentials/gcp_checkpoint.secret
+      load_path: s3://bucket/cosmos3_interactive/stage2_main_joint_mads_arma1800_20261008/joint_tfdcm_lr2e-6_128n_seed0/checkpoints/iter_000000300/model
+    student_update_freq: 6
+    teacher_forcing_detach_clean_kv: false
+    teacher_forcing_frames_per_chunk: 3
+    teacher_forcing_kv_implementation: multiview_maskless_kv
+    teacher_forcing_replay_policy:
+      _type: cosmos_framework.configs.base.defaults.interactive_replay_attention.TeacherForcingReplayPolicyConfig
+      clean_pass_causality: chunk
+      control_visibility: causal
+      controls_read_strict_past_clean_rgb: true
+      decomposed_temporal_window_seconds: 0.4
+      deduplicate_cross_view: true
+      multiview_attention_scope: decomposed
+    teacher_forcing_target_only_no_text_pass2: false
+    teacher_forcing_transfer_control_dropout_rate: 0.0
+    teacher_guidance: 1.5
+    teacher_load_from:
+      credentials: credentials/gcp_checkpoint.secret
+      load_path: s3://bucket/cosmos3_generator/lidar_ps1_phase2p2/joint_mads1m_caption_mix_tier1_qwen_env_i15000_seed0/checkpoints/iter_000020000/model
+    teacher_negative_prompt: '{"subjects": [{"description": "Blurry, poorly defined subjects with inconsistent shapes and unrealistic proportions.", "appearance_details": "Distorted features, visible compression artifacts, muddy textures lacking fine detail, color bleeding between elements, and unnatural skin tones or surface textures that appear artificial or computer-generated.", "relationship": "Subjects appear disconnected from the environment, floating or improperly grounded in the scene without proper occlusion or spatial coherence.", "location": "Subjects are poorly placed within the frame, appearing at awkward positions that violate basic compositional rules.", "relative_size": "Inconsistent scale relationships between subjects and the environment, with objects appearing too large or too small relative to their surroundings.", "orientation": "Unnatural orientations that defy physics and spatial logic.", "pose": "Stiff, mannequin-like poses with unnatural joint angles and impossible
+      limb positions that look computer-generated.", "action": "Incoherent motion with visible frame-to-frame discontinuities. Movement appears as a slideshow rather than smooth animation. Limbs and appendages pop between positions without interpolation.", "state_changes": "Visual state transitions are abrupt and jarring. Colors shift without motivation. Surface textures flicker between different materials randomly. Outlines shimmer and vibrate.", "clothing": "Clothing appears painted on with no sense of material weight or drape. Fabric textures are flat and repeat visibly.", "expression": "Frozen, uncanny valley expressions or expressions that change abruptly without natural transition.", "gender": "", "age": "", "skin_tone_and_texture": "Waxy, plastic-looking skin with visible artifacts and inconsistent texture resolution across the frame.", "facial_features": "Asymmetric facial features, extra fingers or limbs, teeth that appear blurry or malformed.", "number_of_subjects": 0, "number_of_arms":
+      0, "number_of_legs": 0}, {"description": "Extremely low-quality subjects with visible rendering artifacts, broken mesh geometry, and completely unrealistic proportions throughout.", "appearance_details": "Distorted features, visible compression artifacts, muddy textures lacking fine detail, color bleeding between elements, and unnatural skin tones or surface textures that appear artificial or computer-generated.", "relationship": "Subjects appear disconnected from the environment, floating or improperly grounded in the scene without proper occlusion or spatial coherence.", "location": "Subjects are poorly placed within the frame, appearing at awkward positions that violate basic compositional rules.", "relative_size": "Inconsistent scale relationships between subjects and the environment, with objects appearing too large or too small relative to their surroundings.", "orientation": "Unnatural orientations that defy physics and spatial logic.", "pose": "Stiff, mannequin-like poses with
+      unnatural joint angles and impossible limb positions that look computer-generated.", "action": "Incoherent motion with visible frame-to-frame discontinuities. Movement appears as a slideshow rather than smooth animation. Limbs and appendages pop between positions without interpolation.", "state_changes": "Visual state transitions are abrupt and jarring. Colors shift without motivation. Surface textures flicker between different materials randomly. Outlines shimmer and vibrate.", "clothing": "Clothing appears painted on with no sense of material weight or drape. Fabric textures are flat and repeat visibly.", "expression": "Frozen, uncanny valley expressions or expressions that change abruptly without natural transition.", "gender": "", "age": "", "skin_tone_and_texture": "Waxy, plastic-looking skin with visible artifacts and inconsistent texture resolution across the frame.", "facial_features": "Asymmetric facial features, extra fingers or limbs, teeth that appear blurry or malformed.",
+      "number_of_subjects": 0, "number_of_arms": 0, "number_of_legs": 0}, {"description": "Poorly generated subjects exhibiting all hallmarks of failed neural rendering \u2014 flickering edges, inconsistent depth, and uncanny spatial relationships.", "appearance_details": "Distorted features, visible compression artifacts, muddy textures lacking fine detail, color bleeding between elements, and unnatural skin tones or surface textures that appear artificial or computer-generated.", "relationship": "Subjects appear disconnected from the environment, floating or improperly grounded in the scene without proper occlusion or spatial coherence.", "location": "Subjects are poorly placed within the frame, appearing at awkward positions that violate basic compositional rules.", "relative_size": "Inconsistent scale relationships between subjects and the environment, with objects appearing too large or too small relative to their surroundings.", "orientation": "Unnatural orientations that defy physics
+      and spatial logic.", "pose": "Stiff, mannequin-like poses with unnatural joint angles and impossible limb positions that look computer-generated.", "action": "Incoherent motion with visible frame-to-frame discontinuities. Movement appears as a slideshow rather than smooth animation. Limbs and appendages pop between positions without interpolation.", "state_changes": "Visual state transitions are abrupt and jarring. Colors shift without motivation. Surface textures flicker between different materials randomly. Outlines shimmer and vibrate.", "clothing": "Clothing appears painted on with no sense of material weight or drape. Fabric textures are flat and repeat visibly.", "expression": "Frozen, uncanny valley expressions or expressions that change abruptly without natural transition.", "gender": "", "age": "", "skin_tone_and_texture": "Waxy, plastic-looking skin with visible artifacts and inconsistent texture resolution across the frame.", "facial_features": "Asymmetric facial features,
+      extra fingers or limbs, teeth that appear blurry or malformed.", "number_of_subjects": 0, "number_of_arms": 0, "number_of_legs": 0}], "background_setting": "A poorly rendered, flat background with visible seams, repeated textures, and inconsistent depth cues. The environment lacks volumetric depth and appears as a painted backdrop rather than a three-dimensional space. Vegetation looks like flat cutouts with no volumetric depth. The background appears to have been composited from multiple source materials at different resolutions, creating visible seams and edge artifacts where elements meet. Textures swim and shift across surfaces in a way that breaks the illusion of solidity \u2014 patterns drift laterally rather than staying anchored to the geometry they belong to. Background elements flicker in and out of existence between frames, particularly at the edges of the field of view. The rendering resolution is visibly lower for distant elements, creating a jarring transition between
+      near and far objects. Cloud textures repeat obviously in the sky with visible tiling. Water surfaces lack proper reflection and refraction, appearing as flat animated textures. Fog and atmospheric effects pop in and out rather than smoothly transitioning. Trees and vegetation exhibit obvious LOD (level-of-detail) switching. Building facades have inconsistent window spacing and pattern repetition. The overall scene feels like a poorly assembled collage of individually rendered elements rather than a coherent whole.", "lighting": {"conditions": "Harsh, flat lighting with no natural variation. The scene appears uniformly lit as if by a single overhead fluorescent light, removing all sense of depth and atmosphere.", "direction": "Inconsistent light sources \u2014 shadows point in multiple contradictory directions, breaking physical plausibility.", "shadows": "Hard-edged, unrealistic shadows that pop in and out of existence between frames. Some objects cast no shadows while others have
+      impossibly dark ones that don''t animate smoothly with the object''s motion. Shadow edges exhibit visible staircase aliasing artifacts. Shadow maps appear to have been rendered at extremely low resolution, creating blocky patterns. Self-shadowing on characters shows visible peter-panning artifacts where shadows detach from their source. Contact shadows between objects and the ground appear and disappear as objects move slightly. Shadow color is pure black with no ambient contribution, creating an unnaturally harsh contrast that flattens the image. Multiple shadow cascades have visible boundaries where resolution changes. The shadow rendering appears to be temporally unstable \u2014 even static objects have shadows that shimmer and crawl frame to frame, breaking the illusion of a stable light source.", "illumination_effect": "No bounce light, no ambient occlusion, no subtle color interactions between surfaces. The scene looks like a poorly lit 3D render from the early 2000s."}, "aesthetics":
+      {"composition": "Cluttered, poorly framed composition with no clear focal point. Important elements are cut off by the frame edges. The rule of thirds is completely ignored, leading to an unbalanced and visually unpleasant arrangement.", "color_scheme": "Oversaturated, garish colors that clash violently. Color banding is visible in gradient areas. The overall palette feels artificial and digitally processed rather than natural.", "mood_atmosphere": "Unsettling, uncanny atmosphere that fails to evoke any intended emotional response. The scene feels lifeless and sterile despite attempting to portray dynamic action.", "patterns": "Visible tiling artifacts in textures, moir\u00e9 patterns, and aliasing on edges."}, "cinematography": {"camera_motion": "Extremely shaky, unstable camera with visible rolling shutter artifacts. The motion is jerky and discontinuous, causing motion sickness and making the scene impossible to follow.", "framing": "Poorly framed shots that cut off important elements
+      and include unnecessary empty space.", "camera_angle": "Awkward, disorienting camera angles that provide no useful spatial information about the scene. The camera path exhibits visible mathematical artifacts suggesting simple interpolation between keyframes rather than natural camera operation. Camera motion is completely disconnected from the scene content \u2014 panning away from action, dollying during dialogue, and shaking during still moments. The camera appears to pass through solid objects occasionally. Zoom is applied digitally rather than optically, revealing progressively worse resolution. Camera motion exhibits non-physical acceleration profiles \u2014 instant starts and stops rather than smooth ease-in/ease-out. Rolling shutter simulation is applied inconsistently, present in some frames but not others. The camera occasionally exhibits impossible motion like teleporting between positions. Virtual camera stabilization creates an uncanny floating sensation disconnected from
+      any physical camera rig.", "depth_of_field": "Uniform focus throughout, creating a flat, documentary-like appearance with no cinematic depth separation.", "focus": "Soft, out-of-focus imagery with visible chromatic aberration and lens distortion that was not corrected in post-processing.", "lens_focal_length": "Inappropriate focal length causing barrel distortion and unnatural perspective compression."}, "style_medium": "Low quality compressed digital video with visible encoding artifacts", "artistic_style": "Amateur, unpolished with inconsistent visual style", "context": "A poorly produced video with numerous technical and artistic flaws that detract from any intended narrative or visual impact.", "actions": [{"time": "0:00-0:08", "description": "Subjects attempt to move but their motion is jerky, temporally inconsistent, and physically implausible. Background elements flicker and shift between frames."}], "text_and_signage_elements": [], "segments": [{"segment_index": 0, "time_range":
+      "0:00-0:08", "description": "A single continuous shot suffering from severe temporal inconsistencies \u2014 subjects that morph and deform between frames, backgrounds that shift and wobble, and rendering quality that fluctuates visibly over time. Motion blur is applied incorrectly, smearing in directions that don''t match actual movement. Frame-to-frame coherence breaks down with individual pixels changing color randomly in flat areas. Texture detail level fluctuates between frames as if the rendering budget varied shot to shot. Color grading drifts over the duration with no creative motivation. Noise patterns change between frames in ways that draw attention rather than being invisible. Overall visual quality degrades progressively from start to finish.", "key_changes": "No meaningful progression or narrative development. Visual quality degrades over time.", "camera": "Unstable, poorly controlled camera work with visible mathematical interpolation artifacts."}], "transitions": [],
+      "temporal_caption": "The scene opens at 0.0 seconds with a poorly rendered establishing shot that immediately reveals low production quality. At 1.0 seconds, subjects begin to move but their motion is jerky and inconsistent, with limbs bending at unnatural angles and objects clipping through each other. From 2.0 to 4.0 seconds, the camera shakes violently while the scene exhibits visible compression artifacts, color banding in the sky, and flickering in the shadows. Between 4.0 and 6.0 seconds, temporal coherence breaks down as elements appear and disappear between frames, textures swim and morph unnaturally, and the lighting shifts abruptly without physical cause. In the final 2 seconds, the overall visual quality deteriorates further with increasing noise, blur, and a general loss of spatial coherence that makes the scene nearly unwatchable. Additionally, the frame rate appears inconsistent with visible judder and stuttering throughout. Color temperature shifts randomly between warm
+      and cool tones with no motivation. The encode quality degrades in complex regions showing macro-blocking and mosquito noise around moving edges. Temporal noise patterns are spatially correlated, creating swimming artifacts on flat surfaces.", "audio_description": "", "physical_realism": "No adherence to physical laws. Objects defy gravity, pass through solid surfaces, and change mass and momentum without cause. Fluid dynamics, cloth simulation, and rigid body physics are all fundamentally broken. Furthermore, conservation of energy is violated as objects gain or lose kinetic energy spontaneously. Elastic collisions produce inelastic results and vice versa. Surface friction is inconsistent \u2014 objects slide on rough surfaces while sticking to smooth ones. Air resistance appears to affect only some objects while others move through the atmosphere unimpeded."}'
+    teacher_negative_prompt_keep_metadata: true
+    teacher_negative_prompt_per_view_metadata: true
+    tokenizer:
+      _target_: cosmos_framework.runtime.manifests.wan2pt2.Wan2pt2VAEInterface
+      bucket_name: bucket
+      causal: true
+      chunk_duration: 93
+      encode_bucket_multiple: null
+      encode_chunk_frames:
+        '256': 68
+        '480': 24
+        '720': 8
+      encode_exact_durations:
+      - 17
+      - 61
+      - 73
+      keep_decoder_cache: false
+      object_store_credential_path_pretrained: credentials/gcp_checkpoint.secret
+      spatial_compression_factor: 16
+      temporal_compression_factor: 4
+      temporal_window: null
+      use_streaming_encode: false
+      vae_path: pretrained/tokenizers/video/wan2pt2/Wan2.2_VAE.pth
+    video_temporal_causal: true
+    vis_debug: false
+    vision_gen: true
+    vlm_config:
+      _type: cosmos_framework.configs.base.defaults.reasoner_schema.VLMConfig
+      layer_module: null
+      model_instance:
+        _target_: cosmos_framework.model.mot.qwen3_vl.Qwen3VLTextForCausalLM
+        config:
+          _target_: cosmos_framework.configs.base.defaults.reasoner.create_vlm_config
+          base_config:
+            _target_: cosmos_framework.model.mot.unified_mot.Qwen3VLMoTConfig.from_json_file
+            json_file: cosmos_framework/model/reasoner/qwen3_vl/configs/Qwen3-VL-8B-Instruct.json
+          qk_norm_for_text: true
+      model_name: nvidia/Cosmos3-Nano-Reasoner
+      pretrained_weights:
+        _type: cosmos_framework.configs.base.defaults.reasoner_schema.PretrainedWeightsConfig
+        backbone_path: s3://bucket/cosmos3/pretrained/huggingface/Cosmos-Reason/Cosmos3-Nano-Reasoner-bb9c6f5/
+        checkpoint_format: null
+        credentials_path: credentials/gcp_checkpoint.secret
+        enable_gcs_patch_in_boto3: true
+        enabled: false
+      qk_norm: false
+      safetensors_path: ''
+      tie_word_embeddings: false
+      tokenizer:
+        _target_: cosmos_framework.configs.base.defaults.reasoner.create_qwen2_tokenizer_with_download
+        config_variant: gcp
+        pretrained_model_name: Qwen/Qwen3-VL-8B-Instruct
+      use_system_prompt: false
+    vlm_config_fake_score:
+      _type: cosmos_framework.configs.base.defaults.reasoner_schema.VLMConfig
+      layer_module: null
+      model_instance:
+        _target_: cosmos_framework.model.mot.qwen3_vl.Qwen3VLTextForCausalLM
+        config:
+          _target_: cosmos_framework.configs.base.defaults.reasoner.create_vlm_config
+          base_config:
+            _target_: cosmos_framework.model.mot.unified_mot.Qwen3VLMoTConfig.from_json_file
+            json_file: cosmos_framework/model/reasoner/qwen3_vl/configs/Qwen3-VL-8B-Instruct.json
+          qk_norm_for_text: true
+      model_name: nvidia/Cosmos3-Nano-Reasoner
+      pretrained_weights:
+        _type: cosmos_framework.configs.base.defaults.reasoner_schema.PretrainedWeightsConfig
+        backbone_path: s3://bucket/cosmos3/pretrained/huggingface/Cosmos-Reason/Cosmos3-Nano-Reasoner-bb9c6f5/
+        checkpoint_format: null
+        credentials_path: credentials/gcp_checkpoint.secret
+        enable_gcs_patch_in_boto3: true
+        enabled: false
+      qk_norm: false
+      safetensors_path: ''
+      tie_word_embeddings: false
+      tokenizer:
+        _target_: cosmos_framework.configs.base.defaults.reasoner.create_qwen2_tokenizer_with_download
+        config_variant: gcp
+        pretrained_model_name: Qwen/Qwen3-VL-8B-Instruct
+      use_system_prompt: false
+    vlm_config_teacher:
+      _type: cosmos_framework.configs.base.defaults.reasoner_schema.VLMConfig
+      layer_module: null
+      model_instance:
+        _target_: cosmos_framework.model.mot.qwen3_vl.Qwen3VLTextForCausalLM
+        config:
+          _target_: cosmos_framework.configs.base.defaults.reasoner.create_vlm_config
+          base_config:
+            _target_: cosmos_framework.model.mot.unified_mot.Qwen3VLMoTConfig.from_json_file
+            json_file: cosmos_framework/model/reasoner/qwen3_vl/configs/Qwen3-VL-8B-Instruct.json
+          qk_norm_for_text: true
+      model_name: nvidia/Cosmos3-Nano-Reasoner
+      pretrained_weights:
+        _type: cosmos_framework.configs.base.defaults.reasoner_schema.PretrainedWeightsConfig
+        backbone_path: s3://bucket/cosmos3/pretrained/huggingface/Cosmos-Reason/Cosmos3-Nano-Reasoner-bb9c6f5/
+        checkpoint_format: null
+        credentials_path: credentials/gcp_checkpoint.secret
+        enable_gcs_patch_in_boto3: true
+        enabled: false
+      qk_norm: false
+      safetensors_path: ''
+      tie_word_embeddings: false
+      tokenizer:
+        _target_: cosmos_framework.configs.base.defaults.reasoner.create_qwen2_tokenizer_with_download
+        config_variant: gcp
+        pretrained_model_name: Qwen/Qwen3-VL-8B-Instruct
+      use_system_prompt: false
+    warmup_critic_steps: 0
+    warmup_student_steps: 0

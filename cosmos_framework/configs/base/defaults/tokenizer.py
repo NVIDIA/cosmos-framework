@@ -1,20 +1,31 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 from hydra.core.config_store import ConfigStore
 
-from cosmos_framework.model.generator.tokenizers.audio.avae import AVAEInterface
-from cosmos_framework.model.generator.tokenizers.dc_ae.dc_ae_4x32x32 import DCAE4x32x32Interface
-from cosmos_framework.model.generator.tokenizers.flux_vae_8x8 import FluxVAEInterface
+from cosmos_framework.configs.core import PLACEHOLDER, LazyDict
+from cosmos_framework.configs.core import LazyCall as L
+from cosmos_framework.runtime.manifests.tokenizer import DCAE4x32x32Interface
+from cosmos_framework.runtime.manifests.tokenizer_avae import AVAEInterface
 
 # isort: off
 # isort: on
-from cosmos_framework.model.generator.tokenizers.stable_diffusion_vae_8x8 import StableDiffusionVAEInterface
-from cosmos_framework.model.generator.tokenizers.uniae.noncausal_4x16x16 import UniAEVAEInterface
-from cosmos_framework.model.generator.tokenizers.wan2pt1_vae_4x8x8 import Wan2pt1VAEInterface
-from cosmos_framework.model.generator.tokenizers.wan2pt2_vae_4x16x16 import Wan2pt2VAEInterface
-from cosmos_framework.utils.lazy_config import PLACEHOLDER, LazyDict
-from cosmos_framework.utils.lazy_config import LazyCall as L
+from cosmos_framework.runtime.manifests.tokenizer import FluxVAEInterface, StableDiffusionVAEInterface
+from cosmos_framework.runtime.manifests.tokenizer_uniae_noncausal import UniAEVAEInterface
+from cosmos_framework.runtime.manifests.wan2pt1 import Wan2pt1VAEInterface
+from cosmos_framework.runtime.manifests.wan2pt2 import Wan2pt2VAEInterface
 
 PRETRAINED_TOKENIZER_SD_VAE_REPO = "stabilityai/sd-vae-ft-ema"
 PRETRAINED_TOKENIZER_WAN2PT1_VAE_PTH = "pretrained/tokenizers/video/wan2pt1/Wan2.1_VAE.pth"
@@ -22,7 +33,10 @@ PRETRAINED_TOKENIZER_WAN2PT2_VAE_PTH = "pretrained/tokenizers/video/wan2pt2/Wan2
 PRETRAINED_TOKENIZER_FLUX_VAE_PTH = "pretrained/tokenizers/image/flux/ae.safetensors"
 
 # UniAE checkpoint paths
-PRETRAINED_TOKENIZER_UNIAE_4X16X16_C48_T16TO160_MIXP_FPS_MIX_ENCODER_NONCAUSAL_DECODER_NONCAUSAL_NOGAN_S3_NEMOTRON2B_VAE_PTH = "???"
+PRETRAINED_TOKENIZER_UNIAE_4X16X16_C48_T16TO160_MIXP_FPS_MIX_ENCODER_NONCAUSAL_DECODER_NONCAUSAL_NOGAN_S3_NEMOTRON2B_VAE_PTH = (
+    "s3://bucket/uniae/tok_experiments/"
+    "s3_siglip2_so400m_singledec_l48_textdec_nemotron2b_32node_bucketed_256480_v45i32c23_t16-160_exp009/checkpoints/iter_000050000.pt"
+)
 
 # DCAE checkpoint paths
 PRETRAINED_TOKENIZER_DCAE_4X32X32_C128_T120_256P_FPS_ALL_ENCODER_CAUSAL_DECODER_CHUNKCAUSAL4_NOGAN_COSMOS_PAD_3_V0PT23_LCR_PTH = "pretrained/tokenizers/video/cosmos/dcae4x32x32_c128_t120_256p_fps_all_encoder_causal_decoder_chunk_causal_4_nogan_cosmos_pad_3_v0.23_lcr.pt"

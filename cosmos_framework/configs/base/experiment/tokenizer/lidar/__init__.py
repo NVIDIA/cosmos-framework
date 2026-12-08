@@ -1,0 +1,1 @@
+"""LiDAR tokenizer training configurations."""

@@ -1,5 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """Record the image and video IDs consumed by training.
 
@@ -26,9 +38,9 @@ from urllib.parse import urlparse
 import torch
 import torch.distributed as dist
 
-from cosmos_framework.model._base import ImaginaireModel
-from cosmos_framework.utils import log
-from cosmos_framework.utils.callback import Callback
+from cosmos_framework.callbacks.base import Callback
+from cosmos_framework.runtime.logging import log
+from cosmos_framework.trainer.pipelines.base import PipelineBase
 
 _REMOTE_URI_SCHEMES = {"gs", "s3"}
 # Keep the training callback independent of the optional cosmos-sila package.
@@ -392,7 +404,7 @@ class SampledMediaRecorder(Callback):
 
     def on_training_step_batch_end(
         self,
-        model: ImaginaireModel,
+        model: PipelineBase,
         data_batch: dict[str, Any],
         output_batch: dict[str, Any],
         loss: torch.Tensor,  # []
@@ -408,7 +420,7 @@ class SampledMediaRecorder(Callback):
         if self._batches_since_flush >= self.flush_every_n_batches:
             self._flush()
 
-    def on_train_end(self, model: ImaginaireModel, iteration: int = 0) -> None:
+    def on_train_end(self, model: PipelineBase, iteration: int = 0) -> None:
         del model, iteration
         if self.enabled:
             self._flush()

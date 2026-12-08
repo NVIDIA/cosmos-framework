@@ -1,8 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 """
-Attention Subpackage:
+the internal repository Attention Subpackage:
 Unified implementation for all Attention implementations.
 
 NATTEN backend checks
@@ -27,9 +39,9 @@ from cosmos_framework.model.attention.natten import (
     natten_version_satisfies,
 )
 from cosmos_framework.model.attention.natten.meta import get_bwd_dtypes, get_fwd_dtypes
-from cosmos_framework.model.attention.utils import get_arch_tag, is_fp8, log_or_raise_error
-from cosmos_framework.model.attention.utils.safe_ops import log
-from cosmos_framework.model.attention.utils.safe_ops.functools import lru_cache
+from cosmos_framework.model.attention.support import get_arch_tag, is_fp8, log_or_raise_error
+from cosmos_framework.model.attention.support.safe_ops import log
+from cosmos_framework.model.attention.support.safe_ops.functools import lru_cache
 
 
 def dtype_supported(
@@ -118,7 +130,7 @@ def choose_natten_backend(
 
     target_fn = partial(log_or_raise_error, raise_error=raise_error)
 
-    # NOTE: assumes attention_tensor_checks have already been run once!
+
     arch_tag = get_arch_tag(device)
 
     is_mla = query_shape[-1] != value_shape[-1]

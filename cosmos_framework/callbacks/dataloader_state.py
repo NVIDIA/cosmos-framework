@@ -1,31 +1,56 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 from __future__ import annotations
 
 import json
 import os
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
-from cosmos_framework.model._base import ImaginaireModel
-from cosmos_framework.trainer import persistent_validation_enabled
-from cosmos_framework.utils import log
-from cosmos_framework.utils.callback import Callback
+if TYPE_CHECKING:
+    from cosmos_framework.trainer.pipelines.base import PipelineBase
+from cosmos_framework.callbacks.base import Callback
+from cosmos_framework.datasets.generator.lance.offline_pack_resume import (
+    pack_cursor_fingerprint_matches,
+)
+from cosmos_framework.datasets.generator.lance.resume_state import (
+    LANCE_VLM_RESUME_FORMAT as LANCE_VLM_RESUME_FORMAT,
+)
+from cosmos_framework.datasets.generator.lance.resume_state import (
+    LANCE_VLM_RESUME_STATE_KEY as LANCE_VLM_RESUME_STATE_KEY,
+)
+from cosmos_framework.datasets.generator.lance.resume_state import (
+    LANCE_VLM_RESUME_WORKER_ENV_PREFIX as LANCE_VLM_RESUME_WORKER_ENV_PREFIX,
+)
+from cosmos_framework.datasets.generator.lance.resume_state import (
+    LANCE_VLM_VAL_RESUME_BATCH_COUNT_ENV as LANCE_VLM_VAL_RESUME_BATCH_COUNT_ENV,
+)
+from cosmos_framework.datasets.generator.lance.resume_state import (
+    LANCE_VLM_VAL_RESUME_WORKER_ENV_PREFIX as LANCE_VLM_VAL_RESUME_WORKER_ENV_PREFIX,
+)
+from cosmos_framework.datasets.generator.lance.resume_state import (
+    lance_resume_worker_env_prefix as lance_resume_worker_env_prefix,
+)
+from cosmos_framework.runtime.logging import log
+from cosmos_framework.trainer.trainer import persistent_validation_enabled
 
-LANCE_VLM_RESUME_FORMAT = "lance_vlm_schedule_v2"
-LANCE_VLM_RESUME_STATE_KEY = "_lance_vlm_resume_state"
-LANCE_VLM_RESUME_WORKER_ENV_PREFIX = "LANCE_VLM_RESUME_STATE_WORKER_"
-LANCE_VLM_VAL_RESUME_WORKER_ENV_PREFIX = "LANCE_VLM_VAL_RESUME_STATE_WORKER_"
-LANCE_VLM_VAL_RESUME_BATCH_COUNT_ENV = "LANCE_VLM_VAL_RESUME_BATCH_COUNT"
 VAL_STATE_KEY = "val"
 _STATE_LABELS = {"train": "dataloader", "val": "validation dataloader"}
-
-
-def lance_resume_worker_env_prefix(split: str) -> str:
-    return LANCE_VLM_RESUME_WORKER_ENV_PREFIX if split == "train" else LANCE_VLM_VAL_RESUME_WORKER_ENV_PREFIX
 
 
 def no_replace_resume_env_names(split: str, worker_id: int) -> tuple[str, str]:
@@ -55,6 +80,7 @@ class DataLoaderStateCallback(Callback):
         self.lance_state: dict[int, dict[str, Any]] = {}
         self.val_lance_state: dict[int, dict[str, Any]] = {}
         self.val_lance_batches: int = 0
+        self.last_validation_iteration: int | None = None
         self._pending_lance_state: dict[str, Any] | list[dict[str, Any]] | None = None
         self._pending_val_lance_state: dict[str, Any] | None = None
         self.verbose = True
@@ -65,7 +91,7 @@ class DataLoaderStateCallback(Callback):
 
     def on_training_step_batch_start(
         self,
-        model: ImaginaireModel,
+        model: PipelineBase,
         data_batch: dict[str, Any],
         iteration: int = 0,
     ) -> None:
@@ -121,7 +147,11 @@ class DataLoaderStateCallback(Callback):
         saved = states.get(worker_id)
         previous_current = saved["current"] if saved is not None else None
         if previous_current is not None:
-            if previous_current["fingerprint"] != fingerprint:
+            # Offline loaders may migrate a validated strict cursor to runtime opt-in.
+            # Subsequent checkpoints retain only the new fingerprint.
+            if not pack_cursor_fingerprint_matches(
+                previous_current["fingerprint"], fingerprint, update.get("strict_fingerprint")
+            ):
                 raise ValueError(f"Lance VLM resume identity changed for worker {worker_id}.")
             if draw_count < previous_current["draw_count"]:
                 raise ValueError(f"Lance VLM draw count moved backwards for worker {worker_id}.")
@@ -165,7 +195,7 @@ class DataLoaderStateCallback(Callback):
 
     def on_training_step_batch_end(
         self,
-        model: ImaginaireModel,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,
@@ -182,7 +212,7 @@ class DataLoaderStateCallback(Callback):
 
     def on_training_step_end(
         self,
-        model: ImaginaireModel,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,
@@ -202,7 +232,7 @@ class DataLoaderStateCallback(Callback):
 
     def on_validation_step_start(
         self,
-        model: ImaginaireModel,
+        model: PipelineBase,
         data_batch: dict[str, Any],
         iteration: int = 0,
     ) -> None:
@@ -215,7 +245,7 @@ class DataLoaderStateCallback(Callback):
 
     def on_validation_step_end(
         self,
-        model: ImaginaireModel,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,
@@ -231,6 +261,10 @@ class DataLoaderStateCallback(Callback):
         elif "sample_worker_id" in data_batch:
             self._update_state_from_batch(self.val_state, data_batch)
 
+    def on_validation_end(self, model: PipelineBase, iteration: int = 0) -> None:
+        if self._tracks_validation():
+            self.last_validation_iteration = iteration
+
     def has_checkpoint_state(self) -> bool:
         return self.distributor_type == "no_replace"
 
@@ -238,10 +272,11 @@ class DataLoaderStateCallback(Callback):
         if self.distributor_type != "no_replace":
             return {}
 
+        state_dict: dict[Any, Any] = {}
         if self.lance_state:
-            state_dict: dict[Any, Any] = {"format": LANCE_VLM_RESUME_FORMAT, "workers": self.lance_state}
+            state_dict.update({"format": LANCE_VLM_RESUME_FORMAT, "workers": self.lance_state})
         else:
-            state_dict = self._save_shardlist_state(self.state, "train")
+            state_dict.update(self._save_shardlist_state(self.state, "train"))
         if self.val_lance_state:
             state_dict[VAL_STATE_KEY] = {
                 "format": LANCE_VLM_RESUME_FORMAT,
@@ -250,6 +285,8 @@ class DataLoaderStateCallback(Callback):
             }
         elif self.val_state:
             state_dict[VAL_STATE_KEY] = self._save_shardlist_state(self.val_state, "val")
+        if VAL_STATE_KEY in state_dict and self.last_validation_iteration is not None:
+            state_dict[VAL_STATE_KEY]["last_validation_iteration"] = self.last_validation_iteration
         return state_dict
 
     def load_state_dict(self, state_dict: dict[Any, Any]) -> None:
@@ -264,6 +301,14 @@ class DataLoaderStateCallback(Callback):
         val_state_dict = state_dict.pop(VAL_STATE_KEY, None)
         if val_state_dict is not None:
             if self._tracks_validation():
+                val_state_dict = dict[Any, Any](val_state_dict)
+                self.last_validation_iteration = val_state_dict.pop("last_validation_iteration", None)
+                if self.last_validation_iteration is not None:
+                    if type(self.last_validation_iteration) is not int or self.last_validation_iteration < 0:
+                        raise ValueError("Validation completion iteration must be a non-negative integer")
+                trainer = getattr(self, "trainer", None)
+                if trainer is not None:
+                    trainer.last_validation_iteration = self.last_validation_iteration
                 if val_state_dict.get("format") == LANCE_VLM_RESUME_FORMAT:
                     batch_count = val_state_dict.get("batch_count")
                     if type(batch_count) is not int or batch_count < 0:

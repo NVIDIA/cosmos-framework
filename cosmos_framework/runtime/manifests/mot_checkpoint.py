@@ -1,0 +1,404 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
+"""Internal recipe-mode MoT checkpoint composition; public L3 remains separate."""
+
+import importlib
+import os
+import re
+import time
+from typing import Any
+
+import torch
+
+from cosmos_framework.checkpoint.formats.huggingface import load_vfm_model
+from cosmos_framework.checkpoint.loading import (
+    _checkpoint_cache_group_lock,
+    _CheckpointCacheAction,
+    _is_safetensors_checkpoint,
+    _load_model,
+    _reload_pretrained_reasoner_after_checkpoint_load,
+    _save_model,
+    checkpoint_path_to_cached_path,
+)
+from cosmos_framework.configs.base.config import get_config_module, override
+from cosmos_framework.configs.base.defaults.quantization import QuantizationConfig
+from cosmos_framework.configs.core import instantiate
+from cosmos_framework.runtime.launch.process import set_random_seed
+from cosmos_framework.runtime.logging import log
+from cosmos_framework.runtime.profiling.timers import timer
+from cosmos_framework.runtime.transforms.quantization import apply_quantization_inplace
+
+
+def build_mot_checkpoint_execution(
+    experiment_name: str,
+    checkpoint_path: str | None = None,
+    credential_path: str | None = None,
+    enable_gcs_patch_in_boto3: bool = False,
+    config_file: str = "cosmos_framework/configs/base/config.py",
+    load_ema_to_reg: bool = False,
+    parallelism_config: dict[str, Any] = {},
+    compile_config: dict[str, Any] = {},
+    quantization_config: dict[str, Any] = {},
+    seed: int = 0,
+    experiment_opts: list[str] = [],
+    use_cache_checkpoint: bool = False,
+    cache_checkpoint_rootdir: str | None = None,
+    keys_to_skip_loading: list[str] | None = None,
+    load_lidar_tokenizer: bool = True,
+    experiment_module: str | None = None,
+) -> tuple[torch.nn.Module, Any, Any]:
+    """
+    Args:
+        experiment_name: Experiment name.
+        experiment_module: Register only this experiment module when loading a production recipe.
+        checkpoint_path: Path to the checkpoint (local path or s3 URI).  Two
+            on-disk formats are auto-detected:
+              * **DCP** (default): a directory tree containing ``.metadata`` +
+                ``*.distcp`` shards.  Loaded via
+                :func:`torch.distributed.checkpoint.load`.  The legacy
+                "weights live under ``<base>/model/``" convention is honored
+                here — if ``checkpoint_path`` does not already end with
+                ``/model``, ``/model`` is appended.
+              * **safetensors**: a directory containing one or more
+                ``*.safetensors`` shards in the native Cosmos3 VFM state-dict
+                layout.  Loaded via
+                :func:`cosmos_framework.checkpoint.formats.huggingface.load_vfm_model`.
+                No ``/model`` suffix is appended.
+        credential_path: Path to credentials file (if required for remote storage). Optional.
+        enable_gcs_patch_in_boto3: Whether to enable the boto3 patch for GCS S3-compatibility.
+            Applies to the DCP path only; ignored for safetensors (``easy_io`` handles
+            GCS routing internally).
+        config_file: Path to the config file used to construct the experiment/model.
+        load_ema_to_reg: If True, load EMA weights into the regular (non-EMA) model parameters.
+            Only supported for DCP checkpoints — safetensors VFM checkpoints carry a single
+            weight set with no EMA branch, so this raises ``ValueError`` when paired with a
+            safetensors source.
+        parallelism_config: Dictionary of parallelism configuration options. Keys are applied to
+            ``config.model.config.parallelism``.
+        compile_config: Dictionary of torch.compile configuration options. Keys are applied to
+            ``config.model.config.compile``.
+        quantization_config: Post training quantization (PTQ) config for inference. Dictionary
+            of quantization options (e.g. ``method``, ``include_regex``, ``exclude_regex``).
+            Quantization is applied in-place on the model parameters. Only works when model
+            sharding (FSDP) is disabled. When ``method`` resolves to ``None``,
+            quantization is disabled. ``mxfp8`` and ``nvfp4`` require Blackwell;
+            ``fp8`` also supports Hopper and Ada. Valid methods are ``fp8``,
+            ``mxfp8``, and ``nvfp4``.
+        seed: Random seed used for initialization (if applicable).
+        experiment_opts: Extra experiment/config override options.
+        use_cache_checkpoint: If True, locally save & read remote checkpoints to speed up repeated loads.
+            The default cache path is $HOME/.cache/the internal repository/checkpoints/<regular|ema>/<bucket>/<object key>.
+            Legacy caches without weight-set and bucket identity are left intact but not reused.
+            Applies to the DCP path only; for safetensors checkpoints a warning is logged
+            and caching is skipped (the DCP write cache is not a meaningful round-trip for
+            safetensors sources).
+        cache_checkpoint_rootdir: Customizable root directory for checkpoint cache. Optional.
+        keys_to_skip_loading: List of key substrings to skip when loading from checkpoint.
+            Useful for loading pretrained checkpoints that are missing certain keys (e.g. action heads).
+            For DCP this is forwarded as-is to ``CustomLoadPlanner`` (substring match).  For
+            safetensors each substring is escaped and wrapped as ``.*<substring>.*`` so that
+            ``load_vfm_model``'s ``re.fullmatch``-based ``skip_patterns`` reproduces the
+            substring semantics one-for-one. This option is incompatible with CPU offload,
+            which requires the checkpoint load to initialize every parameter.
+
+        load_lidar_tokenizer: Keep the configured LiDAR tokenizer by default. RGB-only
+            inference disables it after config resolution, before model construction.
+
+    Returns:
+        The loaded recipe pipeline, its configured executor, and the full root config
+    """
+
+    # Ensure checkpoint_path is provided
+    if checkpoint_path is None:
+        raise ValueError("'checkpoint_path' must be provided.")
+
+    # Detect checkpoint format BEFORE applying any DCP-specific path
+    # rewriting (the legacy "/model" suffix only makes sense for DCP).
+    # ``_is_safetensors_checkpoint`` is a cheap directory listing that
+    # short-circuits on the first hit and tolerates I/O failures (returns
+    # False) so a bad path naturally falls through to the DCP code path
+    # and produces the same error message it always did.
+    is_safetensors = _is_safetensors_checkpoint(checkpoint_path, credential_path)
+    if not is_safetensors and not checkpoint_path.strip("/").endswith("model"):
+        checkpoint_path = os.path.join(checkpoint_path, "model")
+
+    config_module = get_config_module(config_file)
+    make_config = importlib.import_module(config_module).make_config
+    config = make_config() if experiment_module is None else make_config(experiment_module=experiment_module)
+    config = override(config, ["--", f"experiment={experiment_name}"] + experiment_opts)
+    if not load_lidar_tokenizer:
+        # Joint training loaders interpolate tokenizer properties. Resolve those
+        # first, then avoid loading an unused LiDAR VAE for RGB-only inference.
+        config.model.config.lidar_tokenizer = None
+
+    if parallelism_config is not None:
+        for key, value in parallelism_config.items():
+            if hasattr(config.model.config.parallelism, key):
+                setattr(config.model.config.parallelism, key, value)
+            else:
+                raise ValueError(f"Key {key} not found in config.model.config.parallelism")
+
+    preserve_cpu_placement = getattr(config.model.config.parallelism, "fsdp_cpu_offload", False) or getattr(
+        config.model.config.parallelism, "inference_cpu_initialization", False
+    )
+    if preserve_cpu_placement and keys_to_skip_loading:
+        raise ValueError(
+            "CPU offload requires the checkpoint load to initialize every parameter; "
+            "keys_to_skip_loading is not supported"
+        )
+
+    if compile_config is not None:
+        for key, value in compile_config.items():
+            if hasattr(config.model.config.compile, key):
+                setattr(config.model.config.compile, key, value)
+            else:
+                raise ValueError(f"Key {key} not found in config.model.config.compile")
+
+    quantization_config_obj = QuantizationConfig(**quantization_config)
+    quantization_method = quantization_config_obj.method
+    if quantization_method is not None:
+        dp_shard_degree = config.model.config.parallelism.data_parallel_shard_degree
+        if dp_shard_degree > 1:
+            raise ValueError("Quantization is not supported for DP sharded models.")
+
+    # Disable activation checkpointing for inference.
+    config.model.config.activation_checkpointing.mode = "none"
+
+    # Disable EMA for inference.
+    config.model.config.ema.enabled = False
+    config.executor.config.ema.enabled = False
+    if hasattr(config.model.config, "load_teacher_weights"):
+        log.info("Setting load_teacher_weights=False for inference to skip teacher checkpoint download.")
+        config.model.config.load_teacher_weights = False
+    if getattr(config.model.config, "student_load_from", None) is not None:
+        log.info("Setting student_load_from=None for inference to skip train-time student warm-start download.")
+        config.model.config.student_load_from = None
+
+    if (
+        config.model.config.exclude_reasoner_weights_from_checkpoint
+        and not config.model.config.vlm_config.pretrained_weights.enabled
+    ):
+        log.info("Enabling pretrained reasoner weights because this checkpoint excludes the reasoner tower from DCP.")
+        config.model.config.vlm_config.pretrained_weights.enabled = True
+
+    config.validate()
+    config.freeze()  # type: ignore
+
+    set_random_seed(seed=seed, by_rank=True)
+
+    torch.backends.cudnn.deterministic = config.trainer.cudnn.deterministic
+    torch.backends.cudnn.benchmark = config.trainer.cudnn.benchmark
+
+    with timer("instantiate model"):
+        # Config resolution materializes model.executor_config before the loader disables EMA.
+        # Bind the current recipe policy in every mode without changing construction or checkpoint order.
+        model = instantiate(config.model, executor_config=getattr(config, "executor").config)
+        executor = instantiate(config.executor, pipeline=model)
+        # Preserve CPU initialization for inference offload and FSDP's mixed
+        # placement; a recursive CUDA move defeats both loading strategies.
+        if not preserve_cpu_placement:
+            model = model.cuda()  # type: ignore
+        executor.on_train_start()
+
+    if is_safetensors:
+        # Validate DCP-only flags up front so the caller gets a clear error
+        # instead of a silent no-op.
+        if load_ema_to_reg:
+            raise ValueError(
+                "load_ema_to_reg=True is not supported for safetensors checkpoints — "
+                "safetensors VFM checkpoints contain a single weight set with no EMA branch."
+            )
+        if use_cache_checkpoint:
+            log.warning(
+                "use_cache_checkpoint is ignored for safetensors checkpoints "
+                "(the local cache is a DCP-format reshard optimization and does not "
+                "round-trip through safetensors)."
+            )
+
+        # Translate DCP-style substring skips into regex fullmatch patterns
+        # so load_vfm_model's regex contract reproduces the substring semantics.
+        skip_patterns: list[str] | None = (
+            [f".*{re.escape(s)}.*" for s in keys_to_skip_loading] if keys_to_skip_loading else None
+        )
+
+        # load_vfm_model expects the Cosmos3VFMNetwork directly.  In
+        # OmniMoTModel this lives at ``.net``; for tests/standalone callers
+        # that pass a Cosmos3VFMNetwork in directly, fall back to the model
+        # itself.  ``parallel_dims`` is populated by ``set_up_parallelism()``
+        # (called from ``on_train_start()`` above) — None for single-process
+        # / non-distributed runs, which load_vfm_model accepts.
+        vfm_network = getattr(model, "net", model)
+        parallel_dims = getattr(model, "parallel_dims", None)
+
+        log.info(f"Loading safetensors VFM checkpoint from {checkpoint_path}")
+        start_time = time.time()
+        load_vfm_model(
+            model=vfm_network,
+            checkpoint_path=checkpoint_path,
+            credential_path=credential_path,
+            parallel_dims=parallel_dims,
+            skip_patterns=skip_patterns,
+        )
+        log.info(
+            f"Successfully loaded safetensors VFM checkpoint from {checkpoint_path}; "
+            f"time taken: {time.time() - start_time:.2f} seconds"
+        )
+
+    else:
+        # DCP path with optional local cache reshard.
+        def load_model(checkpoint_load_path: str) -> None:
+            _load_model(
+                model,
+                checkpoint_path=checkpoint_load_path,
+                credential_path=credential_path,
+                enable_gcs_patch_in_boto3=enable_gcs_patch_in_boto3,
+                load_ema_to_reg=load_ema_to_reg,
+                keys_to_skip_loading=keys_to_skip_loading,
+            )
+
+        checkpoint_cache_path = None
+        if use_cache_checkpoint:
+            checkpoint_cache_path = checkpoint_path_to_cached_path(
+                checkpoint_path, cache_checkpoint_rootdir, load_ema_to_reg=load_ema_to_reg
+            )
+
+        if checkpoint_cache_path is None:
+            load_model(checkpoint_path)
+
+        else:
+            cache_lock_path = f"{checkpoint_cache_path}.lock"
+            cache_action = _CheckpointCacheAction.ERROR
+            log.info(f"Acquiring checkpoint cache write lock: {cache_lock_path}")
+            with _checkpoint_cache_group_lock(checkpoint_cache_path, cache_lock_path) as cache_action:
+                if cache_action == _CheckpointCacheAction.POPULATE_CACHE:
+                    load_model(checkpoint_path)
+                    _save_model(
+                        model,
+                        checkpoint_path=checkpoint_cache_path,
+                        save_reg_to_ema=load_ema_to_reg,
+                    )
+
+            if cache_action == _CheckpointCacheAction.LOAD_CACHE:
+                load_model(checkpoint_cache_path)
+
+        _reload_pretrained_reasoner_after_checkpoint_load(model)
+
+    if quantization_method is not None:
+        # Replicated path: apply the (config-resident) recipe in place on the
+        # unsharded (plain-tensor) params.
+        apply_quantization_inplace(model, quantization_config_obj)
+
+    return model, executor, config
+
+
+def load_model_from_checkpoint(
+    experiment_name: str,
+    checkpoint_path: str | None = None,
+    credential_path: str | None = None,
+    enable_gcs_patch_in_boto3: bool = False,
+    config_file: str = "cosmos_framework/configs/base/config.py",
+    load_ema_to_reg: bool = False,
+    parallelism_config: dict[str, Any] = {},
+    compile_config: dict[str, Any] = {},
+    quantization_config: dict[str, Any] = {},
+    seed: int = 0,
+    experiment_opts: list[str] = [],
+    use_cache_checkpoint: bool = False,
+    cache_checkpoint_rootdir: str | None = None,
+    keys_to_skip_loading: list[str] | None = None,
+    load_lidar_tokenizer: bool = True,
+    experiment_module: str | None = None,
+) -> tuple[Any, Any]:
+    """
+    Args:
+        experiment_name: Experiment name.
+        experiment_module: Register only this experiment module when loading a production recipe.
+        checkpoint_path: Path to the checkpoint (local path or s3 URI).  Two
+            on-disk formats are auto-detected:
+              * **DCP** (default): a directory tree containing ``.metadata`` +
+                ``*.distcp`` shards.  Loaded via
+                :func:`torch.distributed.checkpoint.load`.  The legacy
+                "weights live under ``<base>/model/``" convention is honored
+                here — if ``checkpoint_path`` does not already end with
+                ``/model``, ``/model`` is appended.
+              * **safetensors**: a directory containing one or more
+                ``*.safetensors`` shards in the native Cosmos3 VFM state-dict
+                layout.  Loaded via
+                :func:`cosmos_framework.checkpoint.formats.huggingface.load_vfm_model`.
+                No ``/model`` suffix is appended.
+        credential_path: Path to credentials file (if required for remote storage). Optional.
+        enable_gcs_patch_in_boto3: Whether to enable the boto3 patch for GCS S3-compatibility.
+            Applies to the DCP path only; ignored for safetensors (``easy_io`` handles
+            GCS routing internally).
+        config_file: Path to the config file used to construct the experiment/model.
+        load_ema_to_reg: If True, load EMA weights into the regular (non-EMA) model parameters.
+            Only supported for DCP checkpoints — safetensors VFM checkpoints carry a single
+            weight set with no EMA branch, so this raises ``ValueError`` when paired with a
+            safetensors source.
+        parallelism_config: Dictionary of parallelism configuration options. Keys are applied to
+            ``config.model.config.parallelism``.
+        compile_config: Dictionary of torch.compile configuration options. Keys are applied to
+            ``config.model.config.compile``.
+        quantization_config: Post training quantization (PTQ) config for inference. Dictionary
+            of quantization options (e.g. ``method``, ``include_regex``, ``exclude_regex``).
+            Quantization is applied in-place on the model parameters. Only works when model
+            sharding (FSDP) is disabled. When ``method`` resolves to ``None``,
+            quantization is disabled. ``mxfp8`` and ``nvfp4`` require Blackwell;
+            ``fp8`` also supports Hopper and Ada. Valid methods are ``fp8``,
+            ``mxfp8``, and ``nvfp4``.
+        seed: Random seed used for initialization (if applicable).
+        experiment_opts: Extra experiment/config override options.
+        use_cache_checkpoint: If True, locally save & read remote checkpoints to speed up repeated loads.
+            The default cache path is $HOME/.cache/the internal repository/checkpoints/<regular|ema>/<bucket>/<object key>.
+            Legacy caches without weight-set and bucket identity are left intact but not reused.
+            Applies to the DCP path only; for safetensors checkpoints a warning is logged
+            and caching is skipped (the DCP write cache is not a meaningful round-trip for
+            safetensors sources).
+        cache_checkpoint_rootdir: Customizable root directory for checkpoint cache. Optional.
+        keys_to_skip_loading: List of key substrings to skip when loading from checkpoint.
+            Useful for loading pretrained checkpoints that are missing certain keys (e.g. action heads).
+            For DCP this is forwarded as-is to ``CustomLoadPlanner`` (substring match).  For
+            safetensors each substring is escaped and wrapped as ``.*<substring>.*`` so that
+            ``load_vfm_model``'s ``re.fullmatch``-based ``skip_patterns`` reproduces the
+            substring semantics one-for-one. This option is incompatible with CPU offload,
+            which requires the checkpoint load to initialize every parameter.
+
+        load_lidar_tokenizer: Keep the configured LiDAR tokenizer by default. RGB-only
+            inference disables it after config resolution, before model construction.
+
+    Returns:
+        The loaded executor and full root config
+    """
+    _pipeline, executor, full_root_config = build_mot_checkpoint_execution(
+        experiment_name=experiment_name,
+        checkpoint_path=checkpoint_path,
+        credential_path=credential_path,
+        enable_gcs_patch_in_boto3=enable_gcs_patch_in_boto3,
+        config_file=config_file,
+        load_ema_to_reg=load_ema_to_reg,
+        parallelism_config=parallelism_config,
+        compile_config=compile_config,
+        quantization_config=quantization_config,
+        seed=seed,
+        experiment_opts=experiment_opts,
+        use_cache_checkpoint=use_cache_checkpoint,
+        cache_checkpoint_rootdir=cache_checkpoint_rootdir,
+        keys_to_skip_loading=keys_to_skip_loading,
+        load_lidar_tokenizer=load_lidar_tokenizer,
+        experiment_module=experiment_module,
+    )
+    return executor, full_root_config
