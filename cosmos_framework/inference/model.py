@@ -808,6 +808,8 @@ class Cosmos3OmniModel(transformers.PreTrainedModel):
                 assert_never(checkpoint_type)
         if state_dict is not None:
             dcp.load(state_dict=state_dict, storage_reader=storage_reader)
+            # Drop the references to the original weights so quantization can free them.
+            state_dict = None
         if quantization_config.method is not None:
             # Runtime quantization rewrites the plain-tensor weights in place,
             # so it must run after every checkpoint-load path has finished.
