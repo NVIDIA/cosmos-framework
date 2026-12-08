@@ -336,6 +336,8 @@ def _target_to_alias(target: Any) -> str:
 def _type_to_alias(tp: Any) -> str:
     if not isinstance(tp, str):
         raise TypeError(f"Expected type path string, got {type(tp)}")
+    if _is_type_alias(tp):
+        return tp
     canonical = _canonicalize_module_path(tp)
     try:
         return _TYPE_ALIASES[canonical]
@@ -646,6 +648,8 @@ def build_public_export_model_config(model_dict: dict[str, Any]) -> dict[str, An
     quantization = public_model_dict.get("config", {}).pop("quantization", None)
     if quantization is not None:
         quantization_values = {key: value for key, value in quantization.items() if key not in {"_type", "_target_"}}
+        if quantization_values.get("_target") == "quantization_config":
+            del quantization_values["_target"]
         disabled_quantization = {
             "exclude_regex": [],
             "include_regex": [],

@@ -16,7 +16,7 @@ from cosmos_framework.inference.args import DEFAULT_CHECKPOINT, OmniSampleOverri
 from cosmos_framework.inference.inference import get_sample_data
 from cosmos_framework.inference.model import Cosmos3OmniModel
 from cosmos_framework.utils import log
-from cosmos_framework.tools.visualize.video import save_img_or_video
+from cosmos_framework.inference.postprocessing.media import save_img_or_video
 from cosmos_framework.configs.base.defaults.compile import CompileConfig
 
 

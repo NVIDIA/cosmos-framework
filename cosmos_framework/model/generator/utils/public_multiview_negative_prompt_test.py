@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from cosmos_framework.model.generator.distillation.self_forcing_dmd import SelfForcingDMDConfig
+from cosmos_framework.trainer.pipelines.interactive.self_forcing_dmd_config import SelfForcingDMDPipelineConfig as SelfForcingDMDConfig
 from cosmos_framework.model.generator.distillation.self_forcing_dmd_joint import JointSelfForcingDMDModel
 from cosmos_framework.model.generator.sim_auto_models import SimAutoTeacherForcingDCMModel
 from cosmos_framework.model.generator.utils.multiview_negative_prompt import multiview_negative_captions

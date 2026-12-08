@@ -148,9 +148,15 @@ def _mapped_destinations(root_dir: Path) -> frozenset[str]:
     """Return repository-relative files generated from upstream sources."""
     payload = json.loads((root_dir / ".file_mapping.json").read_text())
     files = payload.get("files", payload)
-    if not isinstance(files, dict) or any(not isinstance(path, str) for path in files.values()):
-        raise TypeError(".file_mapping.json must contain a string-to-string files mapping.")
-    return frozenset(files.values())
+    if not isinstance(files, dict):
+        raise TypeError(".file_mapping.json must contain a files mapping.")
+    destinations = set()
+    for source, record in files.items():
+        path = record.get("destination") if isinstance(record, dict) else record
+        if not isinstance(source, str) or not isinstance(path, str):
+            raise TypeError(f"Invalid source or destination in .file_mapping.json: {source!r}")
+        destinations.add(path)
+    return frozenset(destinations)
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]):
@@ -315,6 +321,7 @@ _WHITELIST_ENV_VARS = {
     "QT_QPA_FONTDIR",
     "QT_QPA_PLATFORM_PLUGIN_PATH",
     "TORCHINDUCTOR_CACHE_DIR",
+    "_TORCHINDUCTOR_PYOBJECT_TENSOR_DATA_PTR",  # initialized lazily by torch.compile
     "TRITON_CACHE_DIR",  # set by Triton during flex-attention compilation
     "NVTE_CUDA_INCLUDE_DIR",  # set by Transformer Engine during its CUDA extension setup
 }

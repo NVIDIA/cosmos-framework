@@ -233,7 +233,7 @@ def test_builder_rejects_incomplete_lifecycle(
 @pytest.mark.CPU
 def test_dummy_vision_forward_override_accepts_i4_native_qwen3_vl() -> None:
     """Text/empty FSDP lanes use the same vision collective sequence as image-bearing peers."""
-    from cosmos_framework.model.generator.reasoner.qwen3_vl.qwen3_vl import Qwen3VLModel
+    from cosmos_framework.model.reasoner.qwen3_vl.qwen3_vl import Qwen3VLModel
 
     model = Qwen3VLModel.__new__(Qwen3VLModel)
     torch.nn.Module.__init__(model)
@@ -247,7 +247,7 @@ def test_dummy_vision_forward_override_accepts_i4_native_qwen3_vl() -> None:
 @pytest.mark.CPU
 def test_native_moe_adapter_flattens_and_restores_padded_hidden_states() -> None:
     """The vendored sparse block's packed tuple contract is adapted before decoder/FSDP wrapping."""
-    from cosmos_framework.model.generator.reasoner.qwen3_vl_moe.qwen3_vl_moe import (
+    from cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe import (
         Qwen3VLMoeTextSparseMoeBlock,
     )
 

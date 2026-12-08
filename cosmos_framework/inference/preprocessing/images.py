@@ -14,13 +14,19 @@ import torch
 import torchvision.io
 from PIL import Image
 
-# TorchCodec is a required dependency for every supported CUDA platform in
-# packages/cosmos3/pyproject.toml.
-from torchcodec.decoders import AudioDecoder, VideoDecoder
 from torchvision.transforms import functional as TF
 
 from cosmos_framework.runtime.device import host_threads_per_local_rank, torch_host_threads
+from cosmos_framework.runtime.io.torchcodec_dependencies import load_torchcodec
 from cosmos_framework.runtime.logging import log
+
+
+def _open_video_decoder(path: Path, **kwargs: Any) -> Any:
+    return load_torchcodec().decoders.VideoDecoder(path, **kwargs)
+
+
+def _open_audio_decoder(path: Path) -> Any:
+    return load_torchcodec().decoders.AudioDecoder(path)
 
 
 def _resize_and_center_crop(frames: torch.Tensor, target_h: int, target_w: int) -> torch.Tensor:
@@ -78,7 +84,7 @@ def _decode_conditioning_video(
     Returns the frames, their presentation timestamps in seconds, and the video FPS.
     """
     num_threads = host_threads_per_local_rank()
-    decoder = VideoDecoder(video_path, device="cpu", dimension_order="NHWC", num_ffmpeg_threads=num_threads)
+    decoder = _open_video_decoder(video_path, device="cpu", dimension_order="NHWC", num_ffmpeg_threads=num_threads)
     frame_count = len(decoder)
     start = max(0, frame_count - max_frames) if keep == "last" else 0
     stop = frame_count if keep == "last" else min(max_frames, frame_count)
@@ -133,7 +139,7 @@ def load_conditioning_media(
     start_seconds = float(pts_seconds[0])
     stop_seconds = float(pts_seconds[-1]) + 1.0 / video_fps
     try:
-        audio_decoder = AudioDecoder(video_path)
+        audio_decoder = _open_audio_decoder(video_path)
     except ValueError as error:
         # TorchCodec (0.10.0 and 0.14.0, the two pins in this repo) raises ValueError from
         # AudioDecoder() only when the container has no decodable audio stream; open and

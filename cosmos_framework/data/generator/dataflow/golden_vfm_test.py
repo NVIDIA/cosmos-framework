@@ -214,7 +214,7 @@ def test_vfm_golden_batches_match(monkeypatch):
     Asserts exact list[list[Tensor]] nesting for _MULTI_ITEM_KEYS (video, text_token_ids)
     and flat list[Tensor] for image_size — no nesting normalization.
     """
-    from cosmos_framework.data.generator.joint_dataloader import (
+    from cosmos_framework.datasets.generator.joint_dataloader import (
         PackingDataLoader,
         RankPartitionedDataLoader,
     )

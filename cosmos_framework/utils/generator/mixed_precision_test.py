@@ -61,7 +61,7 @@ from cosmos_framework.utils.generator.mixed_precision import (
     _unwrap_float8,
     _dequantize_w8a16_weight,
 )
-from cosmos_framework.utils.generator.quantization import _ModelOptFloat8Linear
+from cosmos_framework.runtime.transforms.quantization import _ModelOptFloat8Linear
 
 
 def _make_fp8_linear(

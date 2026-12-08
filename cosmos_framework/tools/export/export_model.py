@@ -38,10 +38,8 @@ def _init_export_script() -> None:
     os.environ["WORLD_SIZE"] = "1"
     try:
         init_script(
-            env={
-                "COSMOS_DEVICE": "cpu",
-                "COSMOS_TRAINING": "1",
-            }
+            env={"COSMOS_TRAINING": "1"},
+            default_env={"COSMOS_DEVICE": "cpu"},
         )
     finally:
         if torchrun_world_size is None:

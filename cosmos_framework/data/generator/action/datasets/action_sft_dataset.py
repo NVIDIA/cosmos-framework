@@ -26,7 +26,7 @@ from cosmos_framework.data.generator.action.datasets.robocasa_lerobot_dataset im
     DEFAULT_ALL_ATOMIC_TASKS,
     RoboCasaLeRobotDataset,
 )
-from cosmos_framework.data.generator.action.utils.transforms import ActionTransformPipeline
+from cosmos_framework.datasets.generator.action.utils.transforms import ActionTransformPipeline
 
 
 class ActionSFTDataset(Dataset):

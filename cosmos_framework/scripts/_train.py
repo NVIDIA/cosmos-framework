@@ -37,8 +37,8 @@ from cosmos_framework.utils.flags import SMOKE
 if TYPE_CHECKING:
     from torch.utils.data import DataLoader
 
-    from cosmos_framework.model.generator.omni_mot_model import OmniMoTModel
-    from cosmos_framework.utils.config import Config
+    from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline as OmniMoTModel
+    from cosmos_framework.configs.base.config import Config
 
 
 def _validate_config_file(v: Path) -> Path:

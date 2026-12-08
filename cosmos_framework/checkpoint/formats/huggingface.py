@@ -256,13 +256,18 @@ def download_hf_safetensors_snapshot(checkpoint_path: str) -> str:
     """Download safetensors from Hugging Face Hub and return the local snapshot path."""
     from huggingface_hub import snapshot_download
 
-    repo_id = checkpoint_path.removeprefix(_HF_URI_PREFIX)
+    from cosmos_framework.utils.checkpoint_db import CheckpointConfig
+
+    repo_id = checkpoint_path.removeprefix(_HF_URI_PREFIX).rstrip("/")
+    registered = CheckpointConfig.maybe_from_uri(f"s3://bucket/cosmos3/pretrained/huggingface/{repo_id}")
+    revision = registered.hf.revision if registered is not None and registered.hf.repository == repo_id else None
     hf_home = os.environ.get("HF_HOME")
     cache_dir = os.path.join(hf_home, "hub") if hf_home else None
     token = os.environ.get("HF_TOKEN")
     log.info(f"Resolving Hugging Face checkpoint: {repo_id}", rank0_only=False)
     local_path = snapshot_download(
         repo_id=repo_id,
+        revision=revision,
         token=token,
         cache_dir=cache_dir,
         allow_patterns=["*.safetensors", "*.safetensors.index.json"],

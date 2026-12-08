@@ -6,7 +6,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from cosmos_framework.model.generator.algorithm.loss.cross_entropy import (
+from cosmos_framework.trainer.pipelines.reasoner.losses import (
     cross_entropy_loss,
     weighted_cross_entropy_loss,
 )

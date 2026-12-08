@@ -406,8 +406,9 @@ def _stream_transformer_weights(
             )
         return tensor.to(dtype=dtype) if tensor.is_floating_point() else tensor
 
+    # Diffusers shards in state_dict order; DCP storage enumeration can differ.
     stream_safetensors_checkpoint(
-        sources,
+        {name: sources[name] for name in target_state_dict},
         output_dir=output_dir,
         filename_pattern="diffusion_pytorch_model{suffix}.safetensors",
         index_filename="diffusion_pytorch_model.safetensors.index.json",
@@ -769,8 +770,15 @@ def _build_vision_encoder(
             "that provides Qwen3VLVisionModel."
         ) from exc
 
-    qwen_config = AutoConfig.from_pretrained(model_name_or_path, trust_remote_code=True)
-    vision_config = getattr(qwen_config, "vision_config", None)
+    config_path = pathlib.Path(model_name_or_path) / "config.json"
+    document = _load_json(config_path) if config_path.is_file() else {}
+    if document.get("model_type") == "cosmos3_omni":
+        from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLVisionConfig
+
+        vision_config = Qwen3VLVisionConfig.from_dict(document["vision_config"])
+    else:
+        qwen_config = AutoConfig.from_pretrained(model_name_or_path, trust_remote_code=True)
+        vision_config = getattr(qwen_config, "vision_config", None)
     if vision_config is None:
         raise ValueError(f"{model_name_or_path!r} does not provide a Qwen3-VL vision_config.")
 
@@ -1397,7 +1405,7 @@ class Args(pydantic.BaseModel):
     backbone_type: str = ""
     """Optional deployment backbone type written into transformer/config.json when non-empty."""
 
-    max_shard_size_gib: pydantic.PositiveFloat = 5.0
+    max_shard_size_gib: pydantic.PositiveFloat = 5_000_000_000 / 1024**3
     """Maximum transformer safetensors shard size in GiB."""
 
     max_load_size_gib: pydantic.PositiveFloat = 480.0
@@ -1689,6 +1697,22 @@ def convert_model_to_diffusers(
         f"from {inspect.getfile(inspect.unwrap(transformer_cls.__init__))} "
         f"(module={transformer_cls.__module__})"
     )
+    # The public Diffusers 0.39 constructor fixes some architecture options
+    # internally. Newer versions expose them as constructor parameters.
+    transformer_kwargs.update(
+        hidden_act=hidden_act,
+        qk_norm_for_text=qk_norm_for_text,
+        use_und_k_norm_for_gen=use_und_k_norm_for_gen,
+    )
+    if transformer_cls is Cosmos3OmniTransformer:
+        parameters = inspect.signature(transformer_cls.__init__).parameters
+        if not any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()):
+            for name in ("hidden_act", "qk_norm_for_text", "use_und_k_norm_for_gen", "rope_axes_dim"):
+                if name in transformer_kwargs and name not in parameters:
+                    value = transformer_kwargs.pop(name)
+                    log.warning(
+                        f"Installed Diffusers transformer has no {name} argument. Omitting the exported value {value!r}."
+                    )
     with init_empty_weights(), default_rope_in_registry():
         transformer = transformer_cls(
             attention_bias=lm_cfg.attention_bias,
@@ -1696,7 +1720,6 @@ def convert_model_to_diffusers(
             base_fps=base_fps,
             enable_fps_modulation=enable_fps_modulation,
             head_dim=head_dim,
-            hidden_act=hidden_act,
             hidden_size=hidden_size,
             intermediate_size=lm_cfg.intermediate_size,
             latent_channel=latent_channel,
@@ -1708,8 +1731,6 @@ def convert_model_to_diffusers(
             num_hidden_layers=num_hidden_layers,
             num_key_value_heads=num_key_value_heads,
             patch_latent_dim=patch_latent_dim,
-            qk_norm_for_text=qk_norm_for_text,
-            use_und_k_norm_for_gen=use_und_k_norm_for_gen,
             rms_norm_eps=lm_cfg.rms_norm_eps,
             rope_scaling=lm_cfg.rope_scaling,
             rope_theta=lm_cfg.rope_theta,

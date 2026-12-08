@@ -709,7 +709,7 @@ def test_module_dcp_hydra_composition_precedence_and_bracketed_overrides(
     from cosmos_framework.inference.args import OmniSetupOverrides
     from cosmos_framework.inference.common.config import deserialize_config_dict
     from cosmos_framework.inference.inference import OmniInference
-    from cosmos_framework.utils.config import Config
+    from cosmos_framework.configs.base.config import Config
 
     monkeypatch.setenv("DROID_ROOT", str(tmp_path))
 
@@ -743,7 +743,11 @@ def test_module_dcp_hydra_composition_precedence_and_bracketed_overrides(
     )
     fake_model.cuda = lambda: fake_model
 
-    def capture_and_return_fake_model(model_cfg: Any) -> Any:
+    def capture_and_return_fake_model(model_cfg: Any, *, executor_config: Any = None, pipeline: Any = None) -> Any:
+        if pipeline is not None:
+            assert pipeline is fake_model
+            return fake_model
+        assert executor_config is not None
         seen_at_instantiate.append((bool(torch.backends.cudnn.deterministic), bool(torch.backends.cudnn.benchmark)))
         fake_model.config.max_action_dim = int(model_cfg.config.max_action_dim)
         return fake_model
@@ -755,13 +759,13 @@ def test_module_dcp_hydra_composition_precedence_and_bracketed_overrides(
     try:
         with (
             patch.object(Config, "validate", lambda self: None),
-            patch("cosmos_framework.utils.generator.model_loader.misc.set_random_seed"),
+            patch("cosmos_framework.runtime.manifests.mot_checkpoint.set_random_seed"),
             patch(
-                "cosmos_framework.utils.generator.model_loader.instantiate",
+                "cosmos_framework.runtime.manifests.mot_checkpoint.instantiate",
                 side_effect=capture_and_return_fake_model,
             ),
-            patch("cosmos_framework.utils.generator.model_loader._load_model"),
-            patch("cosmos_framework.utils.generator.model_loader._reload_pretrained_reasoner_after_checkpoint_load"),
+            patch("cosmos_framework.runtime.manifests.mot_checkpoint._load_model"),
+            patch("cosmos_framework.runtime.manifests.mot_checkpoint._reload_pretrained_reasoner_after_checkpoint_load"),
             patch("cosmos_framework.inference.inference.Cosmos3OmniModel.before_load_model"),
             patch("cosmos_framework.inference.inference.Cosmos3OmniModel.after_load_model"),
             patch("cosmos_framework.inference.inference._configure_vae_compile"),

@@ -996,10 +996,13 @@ class SampleOverrides(OverridesBase):
         """Build sample arguments."""
 
 
-def sample_output_dir(root: Path, name: str) -> Path:
+def sample_output_dir(root: Path, name: str, *, allow_nested: bool = False) -> Path:
     """Keep sample downloads and artifacts within the requested output root."""
-    if not name or name in {".", ".."} or any(char in name for char in ("/", "\\", "\x00")):
-        raise ValueError("Sample name must be a single nonempty path component.")
+    parts = name.split("/")
+    if (not allow_nested and len(parts) != 1) or any(part in {"", ".", ".."} for part in parts):
+        raise ValueError(f"Sample name has an invalid path component: {name!r}.")
+    if "\\" in name or "\x00" in name:
+        raise ValueError(f"Sample name contains an invalid character: {name!r}.")
     destination = root / name
     if not destination.resolve().is_relative_to(root.resolve()):
         raise ValueError("Sample output directory resolves outside the requested output root.")

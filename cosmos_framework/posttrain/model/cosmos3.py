@@ -981,7 +981,7 @@ class Cosmos3FlowPolicy:
             text_tokens = m._load_and_tokenize_text_data(batch, iteration=1)
         else:
             text_tokens, _ = m._get_inference_text_tokens(batch, has_negative_prompt=False)
-        from cosmos_framework.data.generator.sequence_packing import build_sequence_plans_from_data_batch
+        from cosmos_framework.data.sequence_packing import build_sequence_plans_from_data_batch
 
         sequence_plans = build_sequence_plans_from_data_batch(
             data_batch=batch,
@@ -1004,7 +1004,7 @@ class Cosmos3FlowPolicy:
         """Return per-sample keys for OmniMoT's resolution-dependent sigma shift."""
         if "image_size" not in batch:
             return None
-        from cosmos_framework.utils.generator.data_utils import get_vision_data_resolution
+        from cosmos_framework.data.generator.processors.data_utils import get_vision_data_resolution
 
         res = []
         for i in range(gdc.batch_size):

@@ -12,11 +12,11 @@ import copy
 import pytest
 import torch
 
-from cosmos_framework.model.generator.reasoner.qwen3_vl_moe.configuration_qwen3_vl_moe import (
+from cosmos_framework.model.reasoner.qwen3_vl_moe.configuration_qwen3_vl_moe import (
     Qwen3VLMoeTextConfig,
 )
-from cosmos_framework.model.generator.reasoner.qwen3_vl_moe.moe import create_text_experts
-from cosmos_framework.model.generator.reasoner.qwen3_vl_moe.qwen3_vl_moe import (
+from cosmos_framework.model.reasoner.qwen3_vl_moe.moe import create_text_experts
+from cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe import (
     Qwen3VLMoeTextSparseMoeBlock,
 )
 from cosmos_framework.posttrain.model.qwen3_vl_moe import Qwen3VLMoePolicy, override_qwen3_vl_moe_for_padded_batches

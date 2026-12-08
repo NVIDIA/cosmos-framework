@@ -16,7 +16,7 @@ import torch.nn.functional as F
 import torchvision.transforms.v2 as T
 
 from cosmos_framework.data.generator.action.robot_assets import get_action_robot_asset_path
-from cosmos_framework.data.generator.action.utils.action_spec import (
+from cosmos_framework.datasets.generator.action.utils.action_spec import (
     ActionSpec,
     Gripper,
     Joint,
@@ -24,7 +24,7 @@ from cosmos_framework.data.generator.action.utils.action_spec import (
     Rot,
     build_action_spec,
 )
-from cosmos_framework.data.generator.action.utils.pose_utils import PoseConvention, pose_abs_to_abs9d, pose_abs_to_rel
+from cosmos_framework.datasets.generator.action.utils.pose_utils import PoseConvention, pose_abs_to_abs9d, pose_abs_to_rel
 from cosmos_framework.data.generator.action.yam_dataset_config import YAM_TO_OPENCV
 
 YAM_ARM_JOINT_COUNT: int = 6

@@ -13,12 +13,12 @@ import pytest
 import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
-from cosmos_framework.data.generator.sequence_packing.sequence import ModalityData, PackedSequence
+from cosmos_framework.data.sequence_packing.common.sequence import ModalityData, PackedSequence
 from cosmos_framework.model.generator.consistency_model import tf_dcm_joint
 from cosmos_framework.model.generator.consistency_model.tf_dcm_joint import TeacherForcingJointDCMModel
-from cosmos_framework.model.generator.mot.causal_cosmos3_vfm_network import build_interactive_multiview_mask_items
-from cosmos_framework.model.generator.utils.data_and_condition import GenerationDataClean, GenerationDataNoised
-from cosmos_framework.model.generator.utils.kv_cache import TeacherForcingMemoryState
+from cosmos_framework.model.mot.causal.network import build_interactive_multiview_mask_items
+from cosmos_framework.data.generator.conditioning.data_and_condition import GenerationDataClean, GenerationDataNoised
+from cosmos_framework.model.mot.causal.kv_cache import TeacherForcingMemoryState
 
 
 @pytest.mark.level(0)

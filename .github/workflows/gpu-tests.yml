@@ -516,7 +516,7 @@ jobs:
           uv run --all-extras --group=cu128-train python -m pytest -v -s \
             cosmos_framework/ -o addopts= -m L0 --skip-mapped-non-gpu-tests \
             --ignore=cosmos_framework/posttrain \
-            --deselect cosmos_framework/model/generator/mot/attention_test.py::test_two_way_attention_flex_matches_dense_across_batch_shapes
+            --deselect cosmos_framework/model/attention/attention_test.py::test_two_way_attention_flex_matches_dense_across_batch_shapes
 
       # Deselected above and run here instead, in a process of its own.
       #
@@ -545,7 +545,7 @@ jobs:
         run: |
           export LD_LIBRARY_PATH=
           export COSMOS_DOWNLOAD_CACHE_DIR="$RUNNER_WORKSPACE/cosmos_input_cache"
-          test_file=cosmos_framework/model/generator/mot/attention_test.py
+          test_file=cosmos_framework/model/attention/attention_test.py
           test_name=test_two_way_attention_flex_matches_dense_across_batch_shapes
           if ! grep -q "def $test_name" "$test_file"; then
             echo "::notice::$test_name is not on this branch yet (arrives with #179); nothing to run."
@@ -558,7 +558,7 @@ jobs:
         run: |
           export LD_LIBRARY_PATH=
           uv run --all-extras --group=cu128-train torchrun --nproc_per_node=2 -m pytest -v \
-            cosmos_framework/callbacks/hf_export_test.py -o addopts= -m L0 -k fsdp
+            cosmos_framework/callbacks/public_hf_export_fsdp_test.py -o addopts= -m L0 -k fsdp
 
       # The cfgp_ar / context_parallel tests call dist.init_process_group and
       # skip under plain pytest (world_size 1); they must be launched with
@@ -572,7 +572,7 @@ jobs:
         run: |
           export LD_LIBRARY_PATH=
           uv run --all-extras --group=cu128-train torchrun --nproc_per_node=2 -m pytest -v \
-            cosmos_framework/model/generator/mot/cfgp_ar_test.py -o addopts= -m L0
+            tests/cfgp_ar_test.py -o addopts= -m L0
 
       - name: Distributed unit tests - context_parallel (torchrun, 4 ranks)
         run: |
@@ -580,8 +580,8 @@ jobs:
           # The dynamic-shape DTensor compile case is not exercised by upstream's single-process L0 CI
           # and currently fails in this public 4-rank environment. Keep the other CP L0 coverage.
           uv run --all-extras --group=cu128-train torchrun --nproc_per_node=4 -m pytest -v \
-            cosmos_framework/model/generator/mot/context_parallel_test.py -o addopts= -m L0 \
-            --deselect cosmos_framework/model/generator/mot/context_parallel_test.py::test_cp_memory_unbacked_cache_gradients
+            cosmos_framework/parallelism/strategies/context_parallel_test.py cosmos_framework/parallelism/strategies/context_parallel_integration_test.py -o addopts= -m L0 \
+            --deselect cosmos_framework/parallelism/strategies/context_parallel_test.py::test_cp_memory_compiled_cache_gradients
 
       # Clear everything the suite writes into the working tree (all gitignored
       # scratch): pytest tmp dirs (DCP checkpoint, logs), the script-test

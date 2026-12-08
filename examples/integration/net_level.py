@@ -458,7 +458,7 @@ def main():
 
         out = sample(model, net, sample_builder(), num_steps=args.num_sample_steps)
 
-        from cosmos_framework.tools.visualize.video import save_img_or_video
+        from cosmos_framework.inference.postprocessing.media import save_img_or_video
         sample_dir = output_dir / f"sample_{args.sample_mode}"
         sample_dir.mkdir(parents=True, exist_ok=True)
         save_img_or_video(out["pixels"], str(sample_dir / "output"), fps=16.0)

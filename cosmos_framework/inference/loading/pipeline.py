@@ -23,7 +23,10 @@ from cosmos_framework.inference.loading.settings import (
     published_codec_object_store,
     published_codec_policy,
 )
-from cosmos_framework.inference.loading.visual import load_snapshot_vlm_processor
+from cosmos_framework.inference.loading.visual import (
+    bundles_edge_visual_tower,
+    load_snapshot_vlm_processor,
+)
 from cosmos_framework.inference.optimization.vae_compile import (
     ENCODE_COMPILE_RESOLUTION_MESSAGE,
     VisionCodecOptions,
@@ -117,7 +120,7 @@ def load_mot_inference(
         ),
         config=config,
     )
-    if include_visual:
+    if include_visual or bundles_edge_visual_tower(snapshot):
         # legacy: omni_mot_model.py:set_up_tokenizers -- the processor of a model built with its visual tower (the
         # resolved config's include_visual built and loaded the tower). The shared constructor binds none on this
         # route (trainer/pipelines/mot/pipeline_scope_test.py), so the route binds it to the pipeline it built.

@@ -56,9 +56,9 @@ def test_load_conditioning_video_decodes_only_requested_frames(
             pts_seconds = torch.arange(start, stop, dtype=torch.float64) / 24.0  # [T]
             return SimpleNamespace(data=self.frames[start:stop], pts_seconds=pts_seconds)  # [T,H,W,3]
 
-    monkeypatch.setattr(vision, "VideoDecoder", FakeVideoDecoder)
+    monkeypatch.setattr(vision, "_open_video_decoder", FakeVideoDecoder)
     audio_decoder_mock = Mock()
-    monkeypatch.setattr(vision, "AudioDecoder", audio_decoder_mock)
+    monkeypatch.setattr(vision, "_open_audio_decoder", audio_decoder_mock)
 
     frames = vision.load_conditioning_video(  # [3,T,H,W]
         Path("source.mp4"),
@@ -97,7 +97,7 @@ def test_load_conditioning_media_without_audio_returns_empty_audio(monkeypatch: 
             "This should never happen. Please report an issue following the steps in <link>"
         )
     )
-    monkeypatch.setattr(vision, "AudioDecoder", audio_decoder_mock)
+    monkeypatch.setattr(vision, "_open_audio_decoder", audio_decoder_mock)
     warning_mock = Mock()
     monkeypatch.setattr(vision.log, "warning", warning_mock)
 
@@ -128,7 +128,7 @@ def test_load_conditioning_media_propagates_audio_decode_errors(
         audio_decoder_mock = Mock(side_effect=error)
     else:
         audio_decoder_mock = Mock(return_value=SimpleNamespace(get_samples_played_in_range=Mock(side_effect=error)))
-    monkeypatch.setattr(vision, "AudioDecoder", audio_decoder_mock)
+    monkeypatch.setattr(vision, "_open_audio_decoder", audio_decoder_mock)
 
     with pytest.raises(RuntimeError, match="Failed to open input buffer"):
         vision.load_conditioning_media(Path("source.mp4"), target_h=4, target_w=8, max_frames=5)
@@ -156,7 +156,7 @@ def test_load_conditioning_media_zero_fills_window_outside_audio_stream(
     )
     monkeypatch.setattr(
         vision,
-        "AudioDecoder",
+        "_open_audio_decoder",
         Mock(
             return_value=SimpleNamespace(
                 get_samples_played_in_range=get_samples,
@@ -188,7 +188,7 @@ def test_load_conditioning_media_range_decodes_and_aligns_late_audio(monkeypatch
         )
     )
     monkeypatch.setattr(
-        vision, "AudioDecoder", Mock(return_value=SimpleNamespace(get_samples_played_in_range=get_samples))
+        vision, "_open_audio_decoder", Mock(return_value=SimpleNamespace(get_samples_played_in_range=get_samples))
     )
 
     media = vision.load_conditioning_media(Path("source.mp4"), target_h=4, target_w=8, max_frames=5, keep="last")
@@ -278,7 +278,7 @@ def vl_fake_decoder(monkeypatch: pytest.MonkeyPatch) -> type[_VlFakeVideoDecoder
 
     _VlFakeVideoDecoder.calls.clear()
     monkeypatch.setattr(_VlFakeVideoDecoder, "frame_size", (_VL_HEIGHT, _VL_WIDTH))
-    monkeypatch.setattr(images, "VideoDecoder", _VlFakeVideoDecoder)
+    monkeypatch.setattr(images, "_open_video_decoder", _VlFakeVideoDecoder)
     # The T body sizes FFmpeg and the CPU resize by the rank's host-thread share; pin it for the call assertions.
     monkeypatch.setattr(images, "host_threads_per_local_rank", lambda: 1)
     return _VlFakeVideoDecoder
@@ -400,7 +400,7 @@ def test_load_conditioning_media_opens_a_fresh_audio_decoder_per_call(monkeypatc
             self.range_calls.append((start, stop))
             return SimpleNamespace(data=torch.zeros(2, 10000), pts_seconds=start, sample_rate=48000)
 
-    monkeypatch.setattr(vision, "AudioDecoder", CountingAudioDecoder)
+    monkeypatch.setattr(vision, "_open_audio_decoder", CountingAudioDecoder)
     for _ in range(2):
         media = vision.load_conditioning_media(Path("source.mp4"), target_h=4, target_w=8, max_frames=5)
         assert tuple(media.audio.shape) == (2, 10000)

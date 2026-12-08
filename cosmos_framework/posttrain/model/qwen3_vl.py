@@ -336,8 +336,8 @@ def validate_qwen3_vl_parallelism(parallel_dims: Any | None) -> None:
 def _native_qwen3_vl_classes(model_type: str) -> tuple[type[Any], type[nn.Module]]:
     """Resolve the vendored upstream config/model classes without eager family imports."""
     if model_type == "qwen3_vl":
-        from cosmos_framework.model.generator.reasoner.qwen3_vl.configuration_qwen3_vl import Qwen3VLConfig
-        from cosmos_framework.model.generator.reasoner.qwen3_vl.qwen3_vl import Qwen3VLForConditionalGeneration
+        from cosmos_framework.model.reasoner.qwen3_vl.configuration_qwen3_vl import Qwen3VLConfig
+        from cosmos_framework.model.reasoner.qwen3_vl.qwen3_vl import Qwen3VLForConditionalGeneration
 
         return Qwen3VLConfig, Qwen3VLForConditionalGeneration
     if model_type == "qwen3_vl_moe":
@@ -364,7 +364,7 @@ def _qwen3_vl_causal_mask(
         # Non-eager attention (flash or native kernels) is causal internally. Policy batches are right padded, so valid
         # queries never attend a future padding key; padded query outputs are masked from the loss.
         return None
-    from cosmos_framework.model.generator.reasoner.qwen3_vl.utils import eager_mask
+    from cosmos_framework.model.reasoner.qwen3_vl.utils import eager_mask
 
     if attention_mask is not None and attention_mask.ndim == 2:
         # Match native mask preprocessing: HF/SFT padding masks may contain integer 0/1 values.
@@ -409,9 +409,9 @@ def _override_native_attention_mask_compatibility(model_type: str) -> None:
     primitive without consulting the installed Transformers registry implementation.
     """
     if model_type == "qwen3_vl":
-        from cosmos_framework.model.generator.reasoner.qwen3_vl import qwen3_vl as native_model
+        from cosmos_framework.model.reasoner.qwen3_vl import qwen3_vl as native_model
     elif model_type == "qwen3_vl_moe":
-        from cosmos_framework.model.generator.reasoner.qwen3_vl_moe import qwen3_vl_moe as native_model
+        from cosmos_framework.model.reasoner.qwen3_vl_moe import qwen3_vl_moe as native_model
     else:
         raise ValueError(f"unsupported Qwen3-VL model_type {model_type!r}")
     native_model.create_causal_mask = _qwen3_vl_causal_mask
@@ -732,7 +732,7 @@ def build_qwen3_vl_model(cfg: "Qwen3VLModelConfig", pdims: Any = None) -> Qwen3V
         ActivationCheckpointingConfig,
     )
     from cosmos_framework.configs.base.defaults.parallelism import ParallelismConfig
-    from cosmos_framework.model.generator.parallelize_vlm import apply_ac, apply_fsdp
+    from cosmos_framework.model.reasoner.parallelize import apply_ac, apply_fsdp
 
     # One artifact owns both architecture semantics and rollout identity. A separate config path
     # would let RoPE/vision defaults drift while parameter names and shapes still appeared valid.

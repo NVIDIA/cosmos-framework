@@ -3449,6 +3449,20 @@ class OmniSampleOverrides(
         user_shift_configured = "shift" in overrides
         shift_configured = user_shift_configured or defaults.get("shift") is not None
         merged_data = _deep_merge(defaults, overrides)
+        # Published Edge video requests default to five seconds at 24 FPS.
+        # Keep explicit frame counts and the action and reasoner request contracts.
+        if (
+            "num_frames" not in overrides
+            and sample_meta.vision_mode == VisionMode.VIDEO
+            and not sample_meta.model_mode.is_action
+            and not sample_meta.model_mode.is_reasoner
+        ):
+            vlm = model_config.vlm_config
+            instance = getattr(vlm, "model_instance", None)
+            target = instance.get("_target_", "") if hasattr(instance, "get") else getattr(instance, "_target_", "")
+            if vlm.model_name == "nvidia/Cosmos3-Edge" or "Nemotron3DenseVLTextForCausalLM" in str(target):
+                merged_data["num_frames"] = 121
+
         # The built-in video2video recipe has a scalar shift of 10. The new
         # directly resized Stage 1 teacher uses the resolution defaults below
         # (5 at 480, 10 at 720); explicit sample/custom-defaults choices still win.

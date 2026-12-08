@@ -131,6 +131,7 @@ from cosmos_framework.inference.preprocessing.requests import (
     SampleOutput,
     SampleOutputs,
     _deep_merge,
+    sample_output_dir,
 )
 from cosmos_framework.inference.preprocessing.samples import _fallback_seed, _finalize_sample_args_list
 from cosmos_framework.inference.preprocessing.super_resolution import (
@@ -687,7 +688,7 @@ def _prepare_requests(
             )
         if request.name is None:
             raise ValueError("In-memory requests require a name.")
-        request.output_dir = output_dir / request.name
+        request.output_dir = sample_output_dir(output_dir, request.name, allow_nested=True)
         requested_args = request.model_dump(mode="json")
         try:
             _validate_request(

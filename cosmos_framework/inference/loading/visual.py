@@ -24,15 +24,24 @@ def bundles_visual_tower(snapshot: DiffusersSnapshot) -> bool:
     )
 
 
+def bundles_edge_visual_tower(snapshot: DiffusersSnapshot) -> bool:
+    """Edge hydrates its SigLIP tower on the first image or video request."""
+    return (
+        any(shard.startswith("vision_encoder/") for shard in snapshot.weight_map.values())
+        and snapshot.family == "nemotron"
+    )
+
+
 def load_snapshot_vlm_processor(snapshot: DiffusersSnapshot) -> Any:
     """The multimodal processor the reasoner prefill templates a medium with, from the snapshot's own files."""
     from cosmos_framework.data.reasoner.processors.factory import build_processor
     from cosmos_framework.data.sequence_packing.common.modality import add_special_tokens
 
+    if bundles_edge_visual_tower(snapshot):
+        return build_processor(str(snapshot.path), use_native_edge_processor=True)
     if not bundles_visual_tower(snapshot):
         raise ValueError(
-            "The reasoner's visual tower requires a Qwen3-VL publication that bundles vision_encoder/ "
-            f"(Cosmos3-Nano, Cosmos3-Super); '{snapshot.path}' has none."
+            f"The reasoner requires a snapshot that bundles vision_encoder/ weights; '{snapshot.path}' has none."
         )
     # legacy: Cosmos3-Nano.yaml / Cosmos3-Super.yaml ``build_processor_lazy`` -- here the local artifact mode
     processor = build_processor(str(snapshot.path))

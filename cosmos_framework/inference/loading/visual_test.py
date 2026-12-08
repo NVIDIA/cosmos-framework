@@ -32,7 +32,7 @@ def _snapshot(root: Path, model_type: str, weight_map: dict[str, str]) -> Diffus
         ("qwen3_vl_text", {**_TRANSFORMER, **_TOWER}, True),  # Cosmos3-Nano / Cosmos3-Super
         ("qwen3_vl", {**_TRANSFORMER, **_TOWER}, True),
         ("qwen3_vl_text", _TRANSFORMER, False),  # a Qwen3-VL publication without the tower's shards
-        ("cosmos3_edge_text", {**_TRANSFORMER, **_TOWER}, False),  # Edge never conditioned its reasoner on a medium
+        ("cosmos3_edge_text", {**_TRANSFORMER, **_TOWER}, False),  # Edge constructs its tower lazily
         ("nemotron_3_dense_vl_text", _TRANSFORMER, False),
     ],
 )
@@ -57,7 +57,7 @@ def test_processor_is_built_from_the_snapshot_files(tmp_path: Path, monkeypatch:
 
 @pytest.mark.parametrize(
     ("model_type", "weight_map"),
-    [("qwen3_vl_text", _TRANSFORMER), ("cosmos3_edge_text", {**_TRANSFORMER, **_TOWER})],
+    [("qwen3_vl_text", _TRANSFORMER), ("cosmos3_edge_text", _TRANSFORMER)],
 )
 def test_processor_is_refused_for_a_publication_without_the_tower(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model_type: str, weight_map: dict[str, str]
@@ -66,6 +66,17 @@ def test_processor_is_refused_for_a_publication_without_the_tower(
     with pytest.raises(ValueError) as refused:
         visual.load_snapshot_vlm_processor(_snapshot(tmp_path, model_type, weight_map))
     assert str(refused.value) == (
-        "The reasoner's visual tower requires a Qwen3-VL publication that bundles vision_encoder/ "
-        f"(Cosmos3-Nano, Cosmos3-Super); '{tmp_path}' has none."
+        f"The reasoner requires a snapshot that bundles vision_encoder/ weights; '{tmp_path}' has none."
     )
+
+
+def test_edge_binds_its_native_processor_with_the_lazy_tower(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    processor = object()
+
+    def build(source: str, *, use_native_edge_processor: bool) -> object:
+        assert source == str(tmp_path) and use_native_edge_processor
+        return processor
+
+    monkeypatch.setattr(factory, "build_processor", build)
+    snapshot = _snapshot(tmp_path, "cosmos3_edge_text", {**_TRANSFORMER, **_TOWER})
+    assert visual.load_snapshot_vlm_processor(snapshot) is processor

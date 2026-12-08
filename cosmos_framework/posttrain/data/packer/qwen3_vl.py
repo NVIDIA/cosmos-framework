@@ -253,7 +253,7 @@ class Qwen3VLDataPacker(DataPacker):
         # The generic posttrain packer registry is imported by text-only CPU/Ray entrypoints. Keep
         # the optional Cosmos3 vision stack lazy so those imports do not require torchvision; the
         # Qwen packer resolves these helpers only when it actually shapes a Qwen request.
-        from cosmos_framework.data.generator.processors.base import (
+        from cosmos_framework.data.reasoner.processors.base import (
             maybe_get_max_pixels_from_images_kwargs,
             maybe_parse_video_content,
         )

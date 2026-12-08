@@ -352,7 +352,7 @@ def build_data(rl: Any) -> Any:
     if data_config.name or data_config.path or data_config.factory:
         row_map = None
         if data_config.items_fn:
-            from cosmos_framework.utils.serialization import load_callable
+            from cosmos_framework.runtime.serialization import load_callable
 
             row_map = load_callable(str(data_config.items_fn))
         dataset = project_prompt_items(
@@ -409,7 +409,7 @@ def make_setup(config_path: str, opts: list[str], role: str) -> Any:
     def _setup() -> dict[str, Any]:
         from cosmos_framework.posttrain.control import ExperienceBuffer
         from cosmos_framework.posttrain.utils.determinism import enable_determinism
-        from cosmos_framework.utils.config import load_config
+        from cosmos_framework.configs.base.config import load_config
         from cosmos_framework.utils.lazy_config import instantiate
 
         config = load_config(config_path, ["--", *opts])
@@ -682,7 +682,7 @@ def run(config: Any, config_path: str, opts: list[str], out_dir: str) -> dict[st
 
 def main() -> None:
     from cosmos_framework.posttrain.config.config_ppo import validate_ppo_config
-    from cosmos_framework.utils.config import load_config
+    from cosmos_framework.configs.base.config import load_config
 
     config_path, opts, validate = cli(
         "Cosmos3 synchronous PPO",

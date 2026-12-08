@@ -17,10 +17,10 @@ import torch.profiler
 from cosmos_framework.inference.common.args import GuardrailArgs, SampleArgs, SampleOutputs, SetupArgs
 from cosmos_framework.inference.common.init import is_rank0
 from cosmos_framework.utils import log
-from cosmos_framework.utils.misc import TrainingTimer
+from cosmos_framework.runtime.profiling.timers import TrainingTimer
 
 if TYPE_CHECKING:
-    from cosmos_framework.auxiliary.guardrail.common.core import GuardrailRunner
+    from cosmos_framework.inference.services.guardrails.core import GuardrailRunner
 
 
 PreparedBatch = tuple[list[SampleArgs], dict[str, Any]] | SampleOutputs

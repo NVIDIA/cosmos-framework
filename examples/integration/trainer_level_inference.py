@@ -72,7 +72,7 @@ from cosmos_framework.inference.args import DEFAULT_CHECKPOINT, OmniSampleOverri
 from cosmos_framework.inference.inference import get_sample_data
 from cosmos_framework.inference.model import Cosmos3OmniConfig, Cosmos3OmniModel
 from cosmos_framework.model.generator.reasoner.qwen3_vl.utils import tokenize_caption
-from cosmos_framework.tools.visualize.video import save_img_or_video
+from cosmos_framework.inference.postprocessing.media import save_img_or_video
 
 
 def _load_omni_model(*, config_dir_arg: str | None):

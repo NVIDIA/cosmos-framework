@@ -145,7 +145,7 @@ class Args(pydantic.BaseModel):
     edge_action_chunk_size: pydantic.PositiveInt | None = None
     """Optional action chunk size override for a Cosmos3 Edge policy manifest."""
 
-    max_shard_size_gib: pydantic.PositiveFloat = 5.0
+    max_shard_size_gib: pydantic.PositiveFloat = 5_000_000_000 / 1024**3
     """Maximum transformer safetensors shard size in GiB."""
 
     max_load_size_gib: pydantic.PositiveFloat = 480.0
@@ -595,6 +595,28 @@ def convert_model_to_diffusers(args: Args) -> None:
     is_dcp = (Path(checkpoint_path) / ".metadata").is_file()
     if args.vlm_checkpoint_path is not None and args.reasoner_checkpoint_cache_root is not None:
         raise ValueError("--vlm-checkpoint-path and --reasoner-checkpoint-cache-root are mutually exclusive.")
+    # The Nano release bundles the tokenizer and trained vision tower under its public model ID.
+    # Standalone reasoner checkpoints supplied by the caller retain their Qwen layout.
+    bundled_nano = (
+        vlm_repository == "nvidia/Cosmos3-Nano-Reasoner"
+        and args.vlm_checkpoint_path is None
+        and args.reasoner_checkpoint_cache_root is None
+        and not model_dict["config"].get("exclude_reasoner_weights_from_checkpoint", False)
+    )
+    if bundled_nano:
+        vlm_repository = "nvidia/Cosmos3-Nano"
+        vlm_include = (
+            "config.json",
+            "generation_config.json",
+            "preprocessor_config.json",
+            "chat_template.*",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "added_tokens.json",
+            "special_tokens_map.json",
+            "merges.txt",
+            "vocab.json",
+        )
     resolved_vlm_checkpoint_path: Path | None = None
     if rank == 0:
         if args.vlm_checkpoint_path is not None:
@@ -617,6 +639,8 @@ def convert_model_to_diffusers(args: Args) -> None:
                 )
         else:
             download_include = (*vlm_include, "*.safetensors") if is_dcp and not args.config_only else vlm_include
+            if bundled_nano and is_dcp and not args.config_only:
+                download_include = (*vlm_include, "model.safetensors.index.json", "vision_encoder/*")
             vlm_checkpoint = CheckpointDirHf(
                 repository=vlm_repository,
                 revision="main",

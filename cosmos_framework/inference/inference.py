@@ -70,15 +70,15 @@ from cosmos_framework.inference.vision import (
     pil_to_conditioning_frames,
     resize_pil_image,
 )
-from cosmos_framework.model.generator.omni_mot_model import OmniMoTModel
-from cosmos_framework.model.generator.reasoner.qwen3_vl.utils import _SYSTEM_PROMPT_IMAGE_EDITING
-from cosmos_framework.model.generator.tokenizers.wan2pt2_vae_4x16x16 import Wan2pt2VAEInterface
-from cosmos_framework.model.generator.upsampler.prompts import is_upsampled_prompt
-from cosmos_framework.tools.visualize.video import save_img_or_video
+from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline as OmniMoTModel
+from cosmos_framework.data.reasoner.processors.qwen3_vl import _SYSTEM_PROMPT_IMAGE_EDITING
+from cosmos_framework.runtime.manifests.wan2pt2 import Wan2pt2VAEInterface
+from cosmos_framework.inference.services.prompts import is_upsampled_prompt
+from cosmos_framework.inference.postprocessing.media import save_img_or_video
 from cosmos_framework.utils import log
 from cosmos_framework.utils.checkpoint_db import CheckpointDirHf
-from cosmos_framework.utils.generator.host_threads import host_threads_per_local_rank, torch_host_threads
-from cosmos_framework.utils.generator.multiview import is_causal_multiview_config
+from cosmos_framework.runtime.device import host_threads_per_local_rank, torch_host_threads
+from cosmos_framework.data.generator.processors.multiview import is_causal_multiview_config
 
 if TYPE_CHECKING:
     from cosmos_framework.configs.base.defaults.model_config import OmniMoTModelConfig
@@ -289,7 +289,7 @@ def _bundled_processor_serves_node(tokenizer_cfg: MutableMapping[str, Any], chec
         return False
     target = _tokenizer_node_target(tokenizer_cfg)
     if target == "build_processor_lazy":
-        from cosmos_framework.data.generator.processors.cosmos3_edge_processing import is_cosmos3_edge_native_snapshot
+        from cosmos_framework.data.reasoner.processors.cosmos3_edge_processing import is_cosmos3_edge_native_snapshot
 
         repository = tokenizer_cfg.get("repository")
         name = repository or tokenizer_cfg.get("tokenizer_type")
@@ -1622,7 +1622,7 @@ class OmniInference(Inference):
         exported_metadata: Any = None
         if _loads_training_experiment(setup_args):
             from cosmos_framework.inference.common.config import save_config
-            from cosmos_framework.utils.generator.model_loader import load_model_from_checkpoint
+            from cosmos_framework.runtime.manifests.mot_checkpoint import load_model_from_checkpoint
 
             if not setup_args.experiment:
                 raise ValueError("'experiment' is required")
@@ -1886,7 +1886,7 @@ class OmniInference(Inference):
         if is_causal_multiview_config(getattr(pipe.model, "config", None)):
             log.info("Diffusion cache is disabled for causal multiview replay; its KV cache is model-controlled.")
             return
-        from cosmos_framework.model.generator.mot.diffusion_cache import install_diffusion_cache
+        from cosmos_framework.inference.optimization.diffusion_cache import install_diffusion_cache
 
         config_overrides: dict[str, Any] = {}
         if setup_args.diffusion_cache_thresh is not None:
@@ -2547,7 +2547,7 @@ class OmniInference(Inference):
                 with self._get_timer(f"{self.model.__class__.__name__}.decode"):
                     output_vision = outputs.pop("vision")
                     if "enable_per_camera_vae_encoding" in data_batch:
-                        from cosmos_framework.utils.generator.multiview import decode_multiview_latent_per_view
+                        from cosmos_framework.data.generator.processors.multiview import decode_multiview_latent_per_view
 
                         _mv_n_views = int(data_batch["sample_n_views"].reshape(-1)[0].item())
                         _mv_frames_per_view = int(data_batch["num_video_frames_per_view"].reshape(-1)[0].item())
@@ -2693,7 +2693,7 @@ class OmniInference(Inference):
         leaves it to the encoder. ``max_workers`` encodes up to that many views at once, each with
         the same ``encoder_threads``; the files come back in camera order either way.
         """
-        from cosmos_framework.utils.generator.multiview import safe_multiview_camera_name
+        from cosmos_framework.data.generator.processors.multiview import safe_multiview_camera_name
 
         assert sample_args.multiview is not None
         assert sample_args.output_dir is not None
@@ -2748,7 +2748,7 @@ class OmniInference(Inference):
           ``vision_view{NN}_{safe_camera_key}{ext}``
           ``control_view{NN}_{safe_camera_key}{ext}``  (transfer mode only)
         """
-        from cosmos_framework.utils.generator.multiview import split_multiview_video_by_view
+        from cosmos_framework.data.generator.processors.multiview import split_multiview_video_by_view
 
         assert sample_args.multiview is not None
         assert sample_args.output_dir is not None

@@ -107,7 +107,7 @@ carry:
   snapshot exported earlier without the training document lost its sensor embedding and must be re-exported with
   `--model-config`.
 
-### Scoring a radar snapshot with RadarBench
+#### Scoring a radar snapshot with RadarBench
 
 The inference route's opt-in `radar.write_radar_bench_clip` writes `radar_bench_clip.npz` in RadarBench's **legacy** clip
 format only (point clouds of the generated and real scans, scored by RadarBench's legacy metrics). It carries no Strict F1 /
@@ -128,7 +128,7 @@ legacy export chain copied into this package (`export_model.py` and its config s
 Verification of the Nano round trip (public snapshot → legacy `convert_model_to_dcp.py` → this tool → tensor-identical
 snapshot → route bit-exact) is recorded in `users/pzeren/rf030_docs/export_e2/`.
 
-## `export_model.py --no-stream-weights`: the old option and its streamed equivalent
+### `export_model.py --no-stream-weights`: the old option and its streamed equivalent
 
 Legacy `scripts/export_model.py` had two ways to write the weights of the flat HF export. The framework keeps one, the
 streamed one, and refuses `--no-stream-weights` before any output is written (`_refuse_route_narrowings`). This is an
@@ -136,7 +136,7 @@ interface narrowing with a documented equivalent, not a second implementation of
 
 | Legacy invocation                                   | What it did                                                                                                                                                                                                                                    | Framework equivalent                                                                                                                                                                                 |
 | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `export_model.py ...` (default, `--stream-weights`) | reads tensors from the DCP and writes the shards without constructing the model; one process or `torchrun` workers                                                                                                                             | the same command on `cosmos_framework.tools.export.export_model` (same flags, same outputs)                                                                                                          |
+| `export_model.py ...` (default, `--stream-weights`) | reads tensors from the DCP and writes the shards without constructing the model; one process or `torchrun` workers                                                                                                                             | the same command on `tools/export/export_model.py` (same flags, same outputs)                                                                                                                        |
 | `export_model.py --no-stream-weights ...`           | builds `Cosmos3OmniModel` from the experiment, `dcp.load`s the checkpoint into it and writes with `save_pretrained`; one process only (`torchrun` workers are refused); the option's own help text is "Disable only for compatibility testing" | drop the flag: the streamed export of the same experiment and checkpoint. Every other flag keeps its meaning (`--config-only`, `--vit`, `--use-ema-weights`, the reasoner and causal-manifest flags) |
 
 The old option had no user in the repository: no workflow document, script, test or CI job passes it. With the default
@@ -160,7 +160,7 @@ No behaviour of the old path is required by a documented workflow, so nothing is
 needs one of the rows above (for example a strict key check at export time) is a new requirement on the streamed
 export, not a port.
 
-## Loading contract of the exported artifacts
+### Loading contract of the exported artifacts
 
 The exports keep the identities legacy serialized; they are strings in the artifact, not imports. Exporting and loading
 back needs neither `packages/cosmos3` nor `projects/cosmos3/cosmos3` (executed with those roots and the three plugin

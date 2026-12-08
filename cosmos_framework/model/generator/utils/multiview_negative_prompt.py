@@ -11,8 +11,8 @@ from typing import Any
 
 import torch
 
-from cosmos_framework.data.generator.augmentors.duration_fps_text_timestamps import DurationFPSTextTimeStamps
-from cosmos_framework.data.generator.augmentors.resolution_text_info import ResolutionTextInfo
+from cosmos_framework.datasets.generator.augmentors.duration_fps_text_timestamps import DurationFPSTextTimeStamps
+from cosmos_framework.datasets.generator.augmentors.resolution_text_info import ResolutionTextInfo
 
 
 def _sample_scalars(batch: dict[str, Any], key: str, batch_size: int) -> list[float]:
