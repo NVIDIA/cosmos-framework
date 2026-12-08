@@ -460,7 +460,8 @@ try:
         # so the specific vlm→reasoner subtree isn't shadowed by them.
         (r"(?<!/)\bcosmos3/_src/vfm/configs/base/defaults/vlm/", r"cosmos_framework/configs/base/defaults/reasoner/"),
         (r"(?<!/)\bcosmos3/_src/vfm/configs/base/vlm/", r"cosmos_framework/configs/base/reasoner/"),
-        (r"(?<!/)\bcosmos3/_src/vfm/models/vlm/", r"cosmos_framework/model/generator/reasoner/"),
+        (r"(?<!/)\bcosmos3/_src/vfm/models/vlm/", r"cosmos_framework/model/reasoner/"),
+        (r"(?<!/)\bcosmos_framework/model/generator/reasoner/", r"cosmos_framework/model/reasoner/"),
         (r"(?<!/)\bcosmos3/_src/vfm/datasets/vlm/", r"cosmos_framework/data/generator/reasoner/"),
         (r"(?<!/)\bcosmos3/_src/vfm/datasets/augmentors/vlm/", r"cosmos_framework/data/generator/augmentors/reasoner/"),
         (r"(?<!/)\bcosmos3/_src/vfm/utils/vlm/", r"cosmos_framework/utils/generator/reasoner/"),

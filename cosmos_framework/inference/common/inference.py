@@ -91,7 +91,7 @@ class GuardrailRunners:
         weights are ~109 MB of otherwise idle GPU memory). Reasoner-only runs use
         it because they never produce frames; every other caller keeps the default.
         """
-        from cosmos_framework.auxiliary.guardrail.common import presets
+        from cosmos_framework.inference.services.guardrails import presets
 
         return cls(
             text=presets.create_text_guardrail_runner(offload_model_to_cpu=args.offload_guardrail_models),
@@ -293,7 +293,7 @@ class Inference(ABC):
         if self.guardrails is None:
             return
 
-        from cosmos_framework.auxiliary.guardrail.common import presets
+        from cosmos_framework.inference.services.guardrails import presets
 
         if not presets.run_text_guardrail(prompt, self.guardrails.text):
             raise ValueError(f"Guardrail blocked prompt '{name}': '{prompt}'")

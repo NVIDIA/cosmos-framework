@@ -32,8 +32,8 @@ if TYPE_CHECKING:
 _SUPPORTED_MODEL_TYPES: frozenset[str] = frozenset({"qwen3_vl", "qwen3_vl_moe"})
 _NATIVE_BACKBONE_IDENTITIES: frozenset[tuple[str, str]] = frozenset(
     {
-        ("cosmos_framework.model.generator.reasoner.qwen3_vl.qwen3_vl", "Qwen3VLModel"),
-        ("cosmos_framework.model.generator.reasoner.qwen3_vl_moe.qwen3_vl_moe", "Qwen3VLMoeModel"),
+        ("cosmos_framework.model.reasoner.qwen3_vl.qwen3_vl", "Qwen3VLModel"),
+        ("cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe", "Qwen3VLMoeModel"),
     }
 )
 _NON_MODEL_BATCH_KEYS: frozenset[str] = frozenset(
@@ -383,23 +383,6 @@ def _qwen3_vl_causal_mask(
     )  # [B,1,N_q,N_kv]
 
 
-def _qwen3_vl_default_rope(
-    config: Any,
-    device: torch.device | str | None = None,
-    **kwargs: Any,
-) -> tuple[torch.Tensor, float]:  # returns inv_freq [D/2], attention scaling
-    """Restore the original RoPE initializer removed from Transformers 5's public registry."""
-    del kwargs
-    head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
-    dim = int(head_dim * getattr(config, "partial_rotary_factor", 1.0))
-    if dim < 2 or dim % 2:
-        raise ValueError(f"Qwen3-VL rotary dimension must be a positive even integer, got {dim}")
-    base = float(getattr(config, "rope_theta", 10_000.0))
-    frequencies = torch.arange(0, dim, 2, dtype=torch.int64, device=device).float() / dim  # [D/2]
-    inv_freq = 1.0 / (base**frequencies)  # [D/2]
-    return inv_freq, 1.0
-
-
 def _override_native_attention_mask_compatibility(model_type: str) -> None:
     """Bind both native Qwen3-VL families to this module's version-stable causal-mask helper.
 
@@ -415,9 +398,6 @@ def _override_native_attention_mask_compatibility(model_type: str) -> None:
     else:
         raise ValueError(f"unsupported Qwen3-VL model_type {model_type!r}")
     native_model.create_causal_mask = _qwen3_vl_causal_mask
-    rope_initializers = dict(native_model.ROPE_INIT_FUNCTIONS)
-    rope_initializers.setdefault("default", _qwen3_vl_default_rope)
-    native_model.ROPE_INIT_FUNCTIONS = rope_initializers
 
 
 def _coerce_native_config(config_cls: type[Any], model_config: Any, attn_implementation: str) -> Any:
@@ -525,7 +505,7 @@ def _default_load_weights(
     parallel_dims: Any,
 ) -> None:
     """Use the native dense/MoE safetensors loader."""
-    from cosmos_framework.model.generator.utils.safetensors_loader import load_vlm_model
+    from cosmos_framework.checkpoint.formats.huggingface import load_vlm_model
 
     load_vlm_model(
         model=model,

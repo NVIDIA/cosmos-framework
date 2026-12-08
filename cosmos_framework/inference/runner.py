@@ -36,6 +36,8 @@ from cosmos_framework.inference.preprocessing.requests import (
     ConfigFileType,
     CudaGraphScope,
     ParallelismPreset,
+    QuantizationGranularity,
+    QuantizationMethod,
     SampleOutputs,
     Training,
 )
@@ -438,6 +440,8 @@ def run_inference(
     cfgp_size: int = 0,
     enable_cpu_offload: bool = False,
     enable_layerwise_offload: bool = False,
+    quantization_method: QuantizationMethod | None = None,
+    quantization_fp8_granularity: QuantizationGranularity = "per_row",
     mixed_precision_first_steps: int = 0,
     mixed_precision_last_steps: int = 0,
     prefill_text_kv: bool = False,
@@ -505,6 +509,8 @@ def run_inference(
         cfgp_size=cfgp_size,
         enable_cpu_offload=enable_cpu_offload,
         enable_layerwise_offload=enable_layerwise_offload,
+        quantization_method=quantization_method,
+        quantization_fp8_granularity=quantization_fp8_granularity,
         mixed_precision_first_steps=mixed_precision_first_steps,
         mixed_precision_last_steps=mixed_precision_last_steps,
         prefill_text_kv=prefill_text_kv,
@@ -640,6 +646,10 @@ class InferenceArgs:
     """Keep one decoder pathway on GPU at a time (single GPU, CUDA graphs disabled)."""
     enable_layerwise_offload: bool = False
     """Stream decoder layers through two GPU slots (single GPU, CUDA graphs disabled)."""
+    quantization_method: QuantizationMethod | None = None
+    """Post-training quantization method for replicated model weights."""
+    quantization_fp8_granularity: QuantizationGranularity = "per_row"
+    """FP8 scale granularity."""
     mixed_precision_first_steps: int = 0
     """Number of initial denoising steps with A16 activations for FP8 weights."""
     mixed_precision_last_steps: int = 0
@@ -806,6 +816,8 @@ def main() -> None:
         cfgp_size=args.cfgp_size,
         enable_cpu_offload=args.enable_cpu_offload,
         enable_layerwise_offload=args.enable_layerwise_offload,
+        quantization_method=args.quantization_method,
+        quantization_fp8_granularity=args.quantization_fp8_granularity,
         mixed_precision_first_steps=args.mixed_precision_first_steps,
         mixed_precision_last_steps=args.mixed_precision_last_steps,
         prefill_text_kv=args.prefill_text_kv,

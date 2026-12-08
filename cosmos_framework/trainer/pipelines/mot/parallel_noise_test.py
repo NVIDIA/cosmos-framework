@@ -31,16 +31,21 @@ def _noise_replay_check(rank: int, rendezvous: str) -> None:
                 actual = noise.randn_like(torch.empty(shape))  # [*shape]
                 expected = torch.randn(shape, generator=expected_root)  # [*shape]
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-            # Many items share one draw: CP0's flat stream, with one rank-local advancement.
+            # The seeded path replays historical per-item draws. The unseeded path batches them.
             shapes = ((2, 3), (0,), (1234,), (3, 5))
             total = sum(torch.Size(shape).numel() for shape in shapes)
             if not deterministic:
                 torch.randn(total, generator=expected_local)  # [N]
             many = noise.randn_like_many([torch.empty(shape) for shape in shapes])  # list[[*shape]]
             assert [value.shape for value in many] == [torch.Size(shape) for shape in shapes]
+            expected_many = (
+                torch.cat([torch.randn(shape, generator=expected_root).reshape(-1) for shape in shapes])
+                if deterministic
+                else torch.randn(total, generator=expected_root)
+            )
             torch.testing.assert_close(
                 torch.cat([value.reshape(-1) for value in many]),
-                torch.randn(total, generator=expected_root),
+                expected_many,
                 rtol=0,
                 atol=0,
             )  # [N]

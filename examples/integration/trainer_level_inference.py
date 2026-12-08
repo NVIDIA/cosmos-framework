@@ -34,8 +34,8 @@ What we USE from cosmos_framework:
     cosmos_framework.inference.{args,inference}                → OmniSampleOverrides +
                                                        get_sample_data (T2I/T2V only)
     cosmos_framework.data.generator.{action,sequence_packing}        → SequencePlan helpers (action/sound)
-    cosmos_framework.model.generator.reasoner.qwen3_vl.utils.tokenize_caption
-    model.generate_samples_from_batch(batch, seed)   → THE inference call (CFG + sampler)
+    cosmos_framework.data.reasoner.processors.qwen3_vl.tokenize_caption
+    executor.generate_samples_from_batch(batch, seed)   → THE inference call (CFG + sampler)
     model.decode(latent)                             → VAE decode
 
 What we DO NOT use:
@@ -65,13 +65,13 @@ import torch
 
 from cosmos_framework.configs.base.defaults.compile import CompileConfig
 from cosmos_framework.configs.base.defaults.parallelism import ParallelismConfig
-from cosmos_framework.data.generator.action.domain_utils import get_domain_id
-from cosmos_framework.data.generator.action.transforms import build_sequence_plan_from_mode
-from cosmos_framework.data.generator.sequence_packing import SequencePlan
+from cosmos_framework.datasets.generator.action.utils.domain_utils import get_domain_id
+from cosmos_framework.datasets.generator.action.utils.transforms import build_sequence_plan_from_mode
+from cosmos_framework.data.sequence_packing.common.sequence import SequencePlan
 from cosmos_framework.inference.args import DEFAULT_CHECKPOINT, OmniSampleOverrides
 from cosmos_framework.inference.inference import get_sample_data
 from cosmos_framework.inference.model import Cosmos3OmniConfig, Cosmos3OmniModel
-from cosmos_framework.model.generator.reasoner.qwen3_vl.utils import tokenize_caption
+from cosmos_framework.data.reasoner.processors.qwen3_vl import tokenize_caption
 from cosmos_framework.inference.postprocessing.media import save_img_or_video
 
 
@@ -102,21 +102,11 @@ def _load_omni_model(*, config_dir_arg: str | None):
         config_dir = config_dir / "model"
     print(f"Loading config from: {config_dir / 'config.json'}")
 
-    # Shipped configs carry stale `cosmos3._src.*` dotted module strings in `_type` / `_target_`
-    # fields. cosmos_framework's CONFIG_REPLACEMENTS_INVERSE only rewrites the slash-form
-    # paths, so we rewrite the dotted form here before constructing the config.
-    config_text = (config_dir / "config.json").read_text()
-    for _old, _new in [
-        ("cosmos3._src.vfm.configs.base.", "cosmos_framework.configs.base."),
-        ("cosmos3._src.vfm.models.", "cosmos_framework.model.generator."),
-        ("cosmos3._src.vfm.tokenizers.", "cosmos_framework.model.generator.tokenizers."),
-        ("cosmos3._src.imaginaire.", "cosmos_framework."),
-    ]:
-        config_text = config_text.replace(_old, _new)
-    config = Cosmos3OmniConfig(model=json.loads(config_text)["model"])
+    config = Cosmos3OmniConfig.from_pretrained(config_dir)
     config.parallelism = attrs.asdict(ParallelismConfig())
     config.compile = attrs.asdict(CompileConfig(enabled=False))
-    return Cosmos3OmniModel(config).model
+    wrapper = Cosmos3OmniModel(config)
+    return wrapper.model, wrapper.executor
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -215,7 +205,7 @@ def main():
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # 1) Build the bare OmniMoTModel (random weights — see module docstring) ---
-    model = _load_omni_model(config_dir_arg=args.config_dir)
+    model, executor = _load_omni_model(config_dir_arg=args.config_dir)
     model.eval()
 
     # 2) Build a batch per mode --------------------------------------------
@@ -235,7 +225,7 @@ def main():
 
     # 3) Generate. THE only model call needed ------------------------------
     with torch.no_grad():
-        outputs = model.generate_samples_from_batch(
+        outputs = executor.generate_samples_from_batch(
             data_batch, seed=[args.seed], num_steps=args.num_steps,
         )
 

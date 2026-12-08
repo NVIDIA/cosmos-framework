@@ -3145,6 +3145,10 @@ class Inferencer:
             codec_options["include_visual"] = True
         if self.attention_io_layout != "sequence_sharded":
             codec_options["attention_io_layout"] = self.attention_io_layout
+        if setup and setup.quantization_method is not None and snapshot.is_modelopt_fp8:
+            raise ValueError("The checkpoint is already quantized with ModelOpt FP8.")
+        if setup and setup.quantization_method is not None and dp_shard_size > 1:
+            raise ValueError("Load-time quantization requires replicated weights (dp_shard_size=1).")
         executor = load_mot_inference(
             snapshot.path,
             device=self.device,
@@ -3156,6 +3160,19 @@ class Inferencer:
             **codec_options,
             compile_config=compile_config,
         )
+        if setup and setup.quantization_method is not None:
+            from cosmos_framework.configs.base.defaults.quantization import QuantizationConfig
+            from cosmos_framework.runtime.transforms.quantization import apply_quantization_inplace
+
+            apply_quantization_inplace(
+                executor.pipeline.net,
+                QuantizationConfig(
+                    method=setup.quantization_method,
+                    fp8_granularity=setup.quantization_fp8_granularity,
+                    include_regex=list(setup.quantization_include_regex),
+                    exclude_regex=list(setup.quantization_exclude_regex),
+                ),
+            )
         if setup and (setup.mixed_precision_first_steps or setup.mixed_precision_last_steps):
             from cosmos_framework.configs.base.defaults.quantization import QuantizationConfig
             from cosmos_framework.runtime.transforms.fp8 import install_mixed_precision_runtime

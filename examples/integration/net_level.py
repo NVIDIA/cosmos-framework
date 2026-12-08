@@ -19,7 +19,7 @@ Concretely, this demo deliberately simplifies four things:
        Real training samples σ from a logit-normal (image) / waver (video)
        distribution per `OmniMoTModel._get_train_noise_level_vision`.
     3. LOSS — plain MSE on velocity.
-       Real training uses `cosmos_framework.model.generator.algorithm.loss.flow_matching
+       Real training uses `cosmos_framework.trainer.pipelines.mot.losses
        .compute_flow_matching_loss`, which adds per-sample weighting,
        condition-mask zeroing, and `loss_scale=10` (with separate image/video
        scaling).
@@ -42,7 +42,7 @@ This demo goes one level deeper: it extracts the *core denoiser network*
 
     net = model.net          # type: Cosmos3VFMNetwork (a plain nn.Module)
 
-and calls `net.forward(packed_seq, fps_vision=...)` itself, then writes the
+and calls `net.forward(packed_seq)` itself, then writes the
 flow-matching loss and the sampling loop by hand. The point: `net` is the
 unit you would port into another training framework — the surrounding
 `OmniMoTModel` is just orchestration around it.
@@ -57,13 +57,13 @@ THE 3 LAYERS
   │   ├── _pack_input_sequence(...)                       ← cosmos_framework packer    │
   │   │                                                                       │
   │   └── net = Cosmos3VFMNetwork  ◀──── THIS DEMO'S FOCUS                    │
-  │           forward(packed_seq, fps_vision=...) -> {"preds_vision": ...}    │
+  │           forward(packed_seq) -> {"preds_vision": ...}    │
   └────────────────────────────────────────────────────────────────────────────
 
 `net`'s I/O contract:
   INPUT  : a `PackedSequence` (text tokens + noised vision latents +
            attention modes + position ids), built via
-           `model._pack_input_sequence(...)`.
+           `model.pack_input_sequence(...)`.
   OUTPUT : dict with `preds_vision` = list of velocity tensors [C, T, H, W],
            one per sample.
 
@@ -74,12 +74,12 @@ To USE `net`, you still need to BUILD its input. We use these cosmos_framework h
 to do that — they are unavoidable unless you re-implement the packer:
 
     model.encode(...) / model.decode(...)        ← VAE (pixels ↔ latents)
-    model._load_and_tokenize_text_data(...)      ← text tokenization
+    executor._load_and_tokenize_text_data(...)      ← text tokenization
     build_sequence_plans_from_data_batch(...)    ← per-sample modality plan
-    model._pack_input_sequence(...)              ← builds the PackedSequence
-    model._add_noise_to_input(...)               ← rectified-flow noising
-    model._replace_clean_with_noised(...)        ← splice xt into packed_seq
-    model._prepare_inference_data(...)           ← inference-time data prep
+    model.pack_input_sequence(...)              ← builds the PackedSequence
+    executor._add_noise_to_input(...)               ← rectified-flow noising
+    executor._replace_clean_with_noised(...)        ← splice xt into packed_seq
+    executor._prepare_inference_data(...)           ← inference-time data prep
     model._get_velocity(net=net, ...)            ← inference per-step helper
                                                     (just packs + calls net)
 
@@ -107,12 +107,12 @@ import torch.nn.functional as F
 
 from cosmos_framework.configs.base.defaults.compile import CompileConfig
 from cosmos_framework.configs.base.defaults.parallelism import ParallelismConfig
-from cosmos_framework.data.generator.action.domain_utils import get_domain_id
-from cosmos_framework.data.generator.action.transforms import build_sequence_plan_from_mode
-from cosmos_framework.data.generator.sequence_packing import SequencePlan, build_sequence_plans_from_data_batch
+from cosmos_framework.datasets.generator.action.utils.domain_utils import get_domain_id
+from cosmos_framework.datasets.generator.action.utils.transforms import build_sequence_plan_from_mode
+from cosmos_framework.data.sequence_packing.common.sequence import SequencePlan, build_sequence_plans_from_data_batch
 from cosmos_framework.inference.args import DEFAULT_CHECKPOINT
 from cosmos_framework.inference.model import Cosmos3OmniConfig, Cosmos3OmniModel
-from cosmos_framework.model.generator.reasoner.qwen3_vl.utils import tokenize_caption
+from cosmos_framework.data.reasoner.processors.qwen3_vl import tokenize_caption
 
 
 def _load_omni_model(*, config_dir_arg: str | None):
@@ -141,21 +141,11 @@ def _load_omni_model(*, config_dir_arg: str | None):
         config_dir = config_dir / "model"
     print(f"Loading config from: {config_dir / 'config.json'}")
 
-    # Shipped configs carry stale `cosmos3._src.*` dotted module strings in `_type` / `_target_`
-    # fields. cosmos_framework's CONFIG_REPLACEMENTS_INVERSE only rewrites the slash-form
-    # paths, so we rewrite the dotted form here before constructing the config.
-    config_text = (config_dir / "config.json").read_text()
-    for _old, _new in [
-        ("cosmos3._src.vfm.configs.base.", "cosmos_framework.configs.base."),
-        ("cosmos3._src.vfm.models.", "cosmos_framework.model.generator."),
-        ("cosmos3._src.vfm.tokenizers.", "cosmos_framework.model.generator.tokenizers."),
-        ("cosmos3._src.imaginaire.", "cosmos_framework."),
-    ]:
-        config_text = config_text.replace(_old, _new)
-    config = Cosmos3OmniConfig(model=json.loads(config_text)["model"])
+    config = Cosmos3OmniConfig.from_pretrained(config_dir)
     config.parallelism = attrs.asdict(ParallelismConfig())
     config.compile = attrs.asdict(CompileConfig(enabled=False))
-    return Cosmos3OmniModel(config).model
+    wrapper = Cosmos3OmniModel(config, training_recipe=True)
+    return wrapper.model, wrapper.executor
 
 
 # ────────────────────────────────────────────────────────────────────────────
@@ -253,22 +243,22 @@ def make_action_fdm_batch(model, *, caption: str, num_video_frames: int = 5,
 # ════════════════════════════════════════════════════════════════════════════
 # TRAINING: forward + backward through `net` only, custom flow-matching loss.
 # ════════════════════════════════════════════════════════════════════════════
-def train_one_step(model, net, batch, *, iteration: int) -> torch.Tensor:
+def train_one_step(model, executor, net, batch, *, iteration: int) -> torch.Tensor:
     """One rectified-flow training step using only `net.forward`.
 
-    Equivalent to a single `model.training_step(batch, iteration)` call, but
+    Equivalent to a single `executor.training_step(batch, iteration)` call, but
     with the network forward, the loss, and the backward all written here so
     you can see — and replace — each piece.
     """
     # ── 1. Build the input contract for `net`. These calls are all cosmos_framework
     #       preprocessing — they go away if you re-implement the packer.
-    input_text_indexes = model._load_and_tokenize_text_data(batch, iteration)
+    input_text_indexes = executor._load_and_tokenize_text_data(batch, iteration)
     sequence_plans = build_sequence_plans_from_data_batch(
         data_batch=batch,
         input_video_key=model.input_video_key,
         input_image_key=model.input_image_key,
     )
-    gen_data_clean = model.get_data_and_condition(batch, iteration=iteration)
+    gen_data_clean = model.get_data_and_condition(batch)
 
     # Pick a mid-range noise level for the demo (real training samples sigma
     # from a per-modality distribution; see cosmos_framework.model.generator.omni_mot_model
@@ -279,22 +269,22 @@ def train_one_step(model, net, batch, *, iteration: int) -> torch.Tensor:
     sigmas = torch.full((B, 1), 0.5, **model.tensor_kwargs_fp32)        # [B, 1]
     timesteps = (sigmas * 1000.0).cpu()                                 # [B, 1] on cpu
 
-    packed_seq = model._pack_input_sequence(
+    packed_seq = model.pack_input_sequence(
         sequence_plans, input_text_indexes, gen_data_clean, timesteps,
     )
-    gen_data_noised = model._add_noise_to_input(
+    gen_data_noised = executor._add_noise_to_input(
         gen_data_clean, packed_seq, sigmas, iteration=iteration,
     )
-    model._replace_clean_with_noised(packed_seq, gen_data_noised)
+    executor._replace_clean_with_noised(packed_seq, gen_data_noised)
     packed_seq.to_cuda()
 
     # ── 2. THE bare-net forward pass. This is the single line that you would
     #       call from your own training loop after porting `net` into it.
-    out = net(packed_seq, fps_vision=gen_data_clean.fps_vision)         # type: dict
+    out = net(packed_seq)         # type: dict
     v_pred = out["preds_vision"]                                        # list of [C, T, H, W]
 
     # ── 3. Custom flow-matching loss (MSE on velocity). This is what
-    #       `cosmos_framework.model.generator.algorithm.loss.flow_matching.compute_flow_matching_loss`
+    #       `cosmos_framework.trainer.pipelines.mot.losses.compute_flow_matching_loss`
     #       computes, minus the per-sample weighting & condition masking.
     v_target = gen_data_noised.vt_target_vision                         # list of [C, T, H, W]
     loss = sum(F.mse_loss(p.float(), t.float()) for p, t in zip(v_pred, v_target))
@@ -310,7 +300,7 @@ def train_one_step(model, net, batch, *, iteration: int) -> torch.Tensor:
 # is present (vision always; action and/or sound when configured).
 # ════════════════════════════════════════════════════════════════════════════
 @torch.no_grad()
-def sample(model, net, batch, *, num_steps: int = 12) -> dict:
+def sample(model, executor, net, batch, *, num_steps: int = 12) -> dict:
     """N-step Euler integration of dx/dt = v(x,t) — no cosmos_framework sampler involved.
 
     Production cosmos_framework uses UniPC/EDM (cosmos_framework.model.generator.diffusion.samplers.*).
@@ -329,7 +319,7 @@ def sample(model, net, batch, *, num_steps: int = 12) -> dict:
     # noise layout per sample (flat [D]) is concatenation of:
     #     [vision_flat | action_flat (if has_action) | sound_flat (if has_sound)]
     # — same layout `_get_velocity` consumes.
-    sequence_plans, gen_data_clean, cond_tokens, _, initial_noise = model._prepare_inference_data(
+    sequence_plans, gen_data_clean, cond_tokens, _, initial_noise, _, _, has_noisy_actions = executor._prepare_inference_data(
         batch, seed=[0], has_negative_prompt=False,
     )
 
@@ -350,6 +340,7 @@ def sample(model, net, batch, *, num_steps: int = 12) -> dict:
             text_tokens=cond_tokens,
             sequence_plans=sequence_plans,
             gen_data_clean=gen_data_clean,
+            has_noisy_actions=has_noisy_actions,
         )
         xt = [x + dt * v_i for x, v_i in zip(xt, v)]
 
@@ -407,7 +398,7 @@ def main():
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # 1) Build OmniMoTModel (random weights — see module docstring) + grab the bare net
-    model = _load_omni_model(config_dir_arg=args.config_dir)
+    model, executor = _load_omni_model(config_dir_arg=args.config_dir)
 
     net = model.net  # ← Cosmos3VFMNetwork; THIS is the unit you'd port
     print(f"net type:   {type(net).__name__}")
@@ -434,7 +425,7 @@ def main():
 
     for it in range(args.num_train_iters):
         kind, batch = next_batch(it)
-        loss = train_one_step(model, net, batch, iteration=it)
+        loss = train_one_step(model, executor, net, batch, iteration=it)
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)
         print(f"[train] iter {it:>3d}  [{kind}]  loss={loss.item():.4f}")
@@ -456,7 +447,7 @@ def main():
             "t2vs":       lambda: make_sound_video_batch(model, caption=sample_caption),
         }[args.sample_mode]
 
-        out = sample(model, net, sample_builder(), num_steps=args.num_sample_steps)
+        out = sample(model, executor, net, sample_builder(), num_steps=args.num_sample_steps)
 
         from cosmos_framework.inference.postprocessing.media import save_img_or_video
         sample_dir = output_dir / f"sample_{args.sample_mode}"

@@ -1533,6 +1533,7 @@ class _SamplePreparationFailure:
 class OmniInference(Inference):
     # pyrefly: ignore[bad-override]
     model: OmniMoTModel
+    executor: Any | None = None
     vae_decode_stream: torch.cuda.Stream | None = None
     # Exported caption metadata selects per-camera text on the caption-chunk path.
     # See inference/common/multiview_captions.py for the serialized field names.
@@ -1781,6 +1782,7 @@ class OmniInference(Inference):
             exported_per_view_captions = exports_per_view_captions(exported_metadata)
             exported_per_view_caption_task = exported_caption_task(exported_metadata)
             model = hf_model.model
+            kwargs["executor"] = getattr(hf_model, "executor", None)
             if model.config.rectified_flow_inference_config.scheduler_type != sampler_override:
                 model.config.rectified_flow_inference_config.scheduler_type = sampler_override
                 model.set_up_scheduler_and_sampler()
@@ -2517,7 +2519,7 @@ class OmniInference(Inference):
                     )
 
                 with self._get_timer(f"{self.model.__class__.__name__}.generate_samples_from_batch"):
-                    outputs = self.model.generate_samples_from_batch(
+                    outputs = (self.executor or self.model).generate_samples_from_batch(
                         data_batch,
                         sampler=sampler,
                         **generation_kwargs,

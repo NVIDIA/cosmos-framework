@@ -122,17 +122,19 @@ def _rotary_cape_transform_reference(
     n_translation_freqs = rotation_start_freq_idx - translation_start_freq_idx
     slice_dim = half_dim - rotation_start_freq_idx
     rotation_groups = 2 * slice_dim // 3
-    payload = payload.float()  # [N,P]
+    # Preserve double precision for the reference oracle, including its backward matmul.
+    compute_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+    payload = payload.to(compute_dtype)  # [N,P]
     translation_cos = payload[:, None, None, :n_translation_freqs]  # [N,1,1,F]
     translation_sin = payload[:, None, None, n_translation_freqs : 2 * n_translation_freqs]  # [N,1,1,F]
     # Pair (i, i + D/2) = [x1, x2] -> [x1 cos - x2 sin, x2 cos + x1 sin] = x cos + flip(x) [-sin | sin].
     rotate_half_sin = torch.cat([-translation_sin, translation_sin], dim=-2)  # [N,1,2,F]
     rotation_t = payload[:, 2 * n_translation_freqs :].unflatten(-1, (3, 3)).transpose(-1, -2)  # [N,3,3]: g R^T = R g
     halves = x.unflatten(-1, (2, half_dim))  # [N,H,2,D/2]
-    translation = halves[..., translation_start_freq_idx:rotation_start_freq_idx].float()  # [N,H,2,F]
+    translation = halves[..., translation_start_freq_idx:rotation_start_freq_idx].to(compute_dtype)  # [N,H,2,F]
     translation = (translation * translation_cos + translation.flip(-2) * rotate_half_sin).to(x.dtype)  # [N,H,2,F]
     groups = (
-        halves[..., rotation_start_freq_idx:].float().reshape(x.shape[0], x.shape[1] * rotation_groups, 3)
+        halves[..., rotation_start_freq_idx:].to(compute_dtype).reshape(x.shape[0], x.shape[1] * rotation_groups, 3)
     )  # [N,H*G,3]
     rotated = torch.bmm(groups, rotation_t).view(x.shape[0], x.shape[1], 2, slice_dim).to(x.dtype)  # [N,H,2,S]
     return torch.cat([halves[..., :translation_start_freq_idx], translation, rotated], dim=-1).flatten(-2)  # [N,H,D]

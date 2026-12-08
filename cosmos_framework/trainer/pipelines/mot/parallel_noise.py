@@ -49,13 +49,17 @@ class ParallelNoise:
         return noise
 
     def randn_like_many(self, values: list[torch.Tensor]) -> list[torch.Tensor]:  # list[[*shape]] -> list[[*shape]]
-        """One draw for every item, returned as contiguous views of a single float32 buffer.
+        """Draw per item for seeded replay, or in one float32 buffer for unseeded training.
 
         A pack of a few hundred items otherwise launches one RNG kernel per item (two on a
         non-source rank). The stream is replayed exactly as ``randn_like`` replays it, so CP
         ranks still hold identical noise; the values differ from per-item draws because a
         single draw advances the generator once.
         """
+        # Historical seeded runs draw once per item. A flat draw changes the
+        # CUDA generator offsets for every item after the first.
+        if self.generator is not None:
+            return [self.randn_like(value) for value in values]
         if not values:
             return []
         sizes = [value.numel() for value in values]
