@@ -400,6 +400,7 @@ def test_joint_pos_observation_preprocessing_matches_internal_layout() -> None:
         history_length=2,
     )
     service._transform = lambda sample, resolution: sample
+    service._video_device = torch.device("cpu")
 
     image = np.zeros((4, 5, 3), dtype=np.uint8)
     joint_position = np.arange(14, dtype=np.float32).reshape(2, 7)
@@ -510,7 +511,11 @@ def test_policy_servers_report_effective_post_load_cudnn_flags(tmp_path: Path) -
             def fake_create(setup_args: Any, *, _det: bool = cudnn_det) -> Any:
                 torch.backends.cudnn.deterministic = _det
                 torch.backends.cudnn.benchmark = not _det
-                model = SimpleNamespace(eval=lambda: None, config=SimpleNamespace(max_action_dim=64))
+                model = SimpleNamespace(
+                    eval=lambda: None,
+                    config=SimpleNamespace(max_action_dim=64),
+                    tensor_kwargs={"device": torch.device("cpu")},
+                )
                 return SimpleNamespace(model=model, setup_args=setup_args)
 
             with (
@@ -790,3 +795,48 @@ def test_module_dcp_hydra_composition_precedence_and_bracketed_overrides(
     finally:
         torch.backends.cudnn.deterministic = orig_det
         torch.backends.cudnn.benchmark = orig_bench
+
+
+def _zero_tail_observation_video(num_frames: int = 33, h: int = 8, w: int = 10) -> torch.Tensor:
+    """Return a uint8 [3,T,H,W] clip like the server builds: a random frame 0 and zeros in every later frame."""
+    video = torch.zeros(3, num_frames, h, w, dtype=torch.uint8)
+    video[:, 0] = torch.randint(0, 256, (3, h, w), dtype=torch.uint8)
+    return video
+
+
+def _spy_tensor_to(monkeypatch: pytest.MonkeyPatch) -> list[torch.Size]:
+    """Wrap ``torch.Tensor.to`` and return the list of shapes it is called on.
+
+    The placed video equals the input either way, so comparing values can't show how much was
+    copied. The recorded shapes can: one call with frame 0 only means the zero tail was
+    allocated on the device instead of being copied.
+    """
+    shapes: list[torch.Size] = []
+    original_to = torch.Tensor.to
+
+    def spy(self, *args, **kwargs):
+        shapes.append(self.shape)
+        return original_to(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", spy)
+    return shapes
+
+
+def test_place_observation_video_copies_only_frame_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A clip with zero placeholder frames is rebuilt on the device from frame 0 alone, with identical values."""
+    video = _zero_tail_observation_video()
+    copies = _spy_tensor_to(monkeypatch)
+    out = robolab_server._place_observation_video(video, torch.device("cpu"))
+
+    assert copies == [video[:, :1].shape]
+    assert out is not video
+    assert out.dtype == torch.uint8
+    assert torch.equal(out, video)
+
+
+def test_place_observation_video_nonzero_tail_returned_unchanged() -> None:
+    """A clip with a non-zero frame after the first is returned as is, without moving it."""
+    video = _zero_tail_observation_video()
+    video[:, 3] = 7
+    out = robolab_server._place_observation_video(video, torch.device("cpu"))
+    assert out is video

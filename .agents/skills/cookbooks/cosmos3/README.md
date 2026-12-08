@@ -18,7 +18,7 @@ local Framework environment below with ModelOpt, datasets, and notebook tooling.
 | [TensorRT-Edge-LLM](#tensorrt-edge-llm) | On-device TensorRT runtime for Cosmos3-Edge reasoning and DROID policy | Reasoner (Edge), Generator (Action / Policy) |
 | [Transformers](#transformers) | Hugging Face Transformers inference | Reasoner |
 | [vLLM](#vllm) | OpenAI-compatible reasoning server (image/video understanding) | Reasoner |
-| [vLLM-Omni](#vllm-omni) | OpenAI-compatible generation server (image/video/audio/action/transfer) | Generator (Audiovisual, Action, **Transfer**), Simulation ([Transfer-Auto](../../cosmos3-inference-simulation-auto/references/transfer-auto-guide.md), [Sim-Auto](../../cosmos3-inference-simulation-auto/references/sim-auto-vllm-omni.md), [Sim-Transfer](../../cosmos3-inference-simulation-transfer/references/transfer-guide.md#vllm-omni)) |
+| [vLLM-Omni](#vllm-omni) | OpenAI-compatible generation server (image/video/audio/action/transfer) | Generator (Audiovisual, Action, **Transfer**), Simulation ([Transfer-Auto](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/transfer-auto-guide.md), [Sim-Auto](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/sim-auto-vllm-omni.md), [Sim-Transfer](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/references/transfer-guide.md#vllm-omni)) |
 | [Cosmos3 NIM](#cosmos3-nim) | Prebuilt NGC container serving either the Generator (image/video/action/transfer) or the Reasoner from one image | Reasoner, Generator (Audiovisual, Action, Transfer) |
 
 ## Prerequisites
@@ -207,7 +207,7 @@ Transformers `5.22.1`. On this iGPU, VAE decode at 480p with 33 or more frames,
 including Edge's default 121, did not complete. The guardrail cannot be enabled
 on XPU with `cosmos_guardrail` 0.3.2, which loads a CUDA-saved checkpoint
 without `map_location`; see
-[the Diffusers skill reference](../../cosmos3-inference-generate-media/references/diffusers.md#cosmos3-edge-on-intel-xpu-skill-addition-not-in-the-readme).
+[the Diffusers skill reference](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-generate-media/references/diffusers.md#cosmos3-edge-on-intel-xpu-skill-addition-not-in-the-readme).
 
 If `import torch` fails with `undefined symbol: urGraphGetIdExp`, a system oneAPI
 install on `LD_LIBRARY_PATH` is shadowing the runtime shipped with the XPU wheel;
@@ -387,7 +387,7 @@ both out of the request. `Cosmos3-Super-Image2Video-4Step` also declares
 `use_system_prompt` unset. The text-to-image student deploys at 1024x1024, the
 shape `cosmos3-t2i-1gpu.yaml` warms; the image-to-video student deploys at the
 default 720p x 189-frame omni shape and needs no config file. The
-[distilled 4-step reference](../../cosmos3-inference-generate-media/references/distilled-trt-llm.md)
+[distilled 4-step reference](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-generate-media/references/distilled-trt-llm.md)
 runs both against a running server. These students cover text-to-image and
 image-to-video only; use the base checkpoints for text-to-video, video-to-video,
 and synchronized audio.
@@ -524,7 +524,7 @@ trtllm-serve nvidia/Cosmos3-Edge-FP8 \
 
 The server exposes `/health` and the OpenAI-compatible API at
 `http://localhost:8001/v1`. See the
-[Reasoner TensorRT-LLM notebook](../../cosmos3-inference-reasoning/references/tensorrt-llm.md) for image
+[Reasoner TensorRT-LLM notebook](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-reasoning/references/tensorrt-llm.md) for image
 and video requests.
 
 Notes for Edge on `release:1.4.0rc4` (verified on one RTX PRO 6000 Blackwell with both
@@ -580,9 +580,9 @@ export ENGINE_DIR="${ENGINE_DIR:-$HOME/tensorrt-edgellm-workspace/Cosmos3-Edge/e
 
 Runnable cookbooks:
 
-- Reasoner: [`reasoner/run_with_trt_edge_llm.ipynb`](../../cosmos3-inference-reasoning/references/trt-edge-llm.md)
+- Reasoner: [`reasoner/run_with_trt_edge_llm.ipynb`](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-reasoning/references/trt-edge-llm.md)
   (engines under `$ENGINE_DIR/reasoning`)
-- Policy: [`generator/action/run_policy_with_trt_edge_llm.ipynb`](../../cosmos3-inference-action-policy/references/trt-edge-llm.md)
+- Policy: [`generator/action/run_policy_with_trt_edge_llm.ipynb`](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-action-policy/references/trt-edge-llm.md)
   (engines under `$ENGINE_DIR/policy`)
 
 Upstream references:
@@ -631,7 +631,7 @@ uv pip install "transformers @ git+https://github.com/huggingface/transformers.g
 ```
 
 See the
-[Reasoner Transformers quickstart](../../cosmos3-inference-reasoning/references/reasoner-readme.md#run-with-transformers)
+[Reasoner Transformers quickstart](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-reasoning/references/reasoner-readme.md#run-with-transformers)
 for runnable Nano, Super, and Edge image examples and video input notes.
 
 ## vLLM
@@ -670,7 +670,7 @@ export VLLM_USE_DEEP_GEMM=0
 All Reasoner cookbooks talk to an OpenAI-compatible chat-completions API. After
 [installing vLLM](#vllm), run the commands below from
 `.agents/skills/cookbooks/cosmos3/reasoner` (same working directory as
-[`run_with_vllm.ipynb`](../../cosmos3-inference-reasoning/references/vllm.md)). That sets
+[`run_with_vllm.ipynb`](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-reasoning/references/vllm.md)). That sets
 `$(dirname "$(pwd)")` to `<cosmos>/.agents/skills/cookbooks/cosmos3`, which matches the
 notebook's `COSMOS3_MEDIA_ROOT`.
 
@@ -687,7 +687,7 @@ vllm serve nvidia/Cosmos3-Nano \
   --port 8000
 ```
 
-**Cosmos3-Super** (four GPUs; default in [`run_with_vllm.ipynb`](../../cosmos3-inference-reasoning/references/vllm.md), port 8001):
+**Cosmos3-Super** (four GPUs; default in [`run_with_vllm.ipynb`](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-reasoning/references/vllm.md), port 8001):
 
 ```bash
 export COSMOS3_MEDIA_ROOT="$(dirname "$(pwd)")"
@@ -729,13 +729,13 @@ graphs compile.
 ## vLLM-Omni
 
 OpenAI-compatible **generation** server (image/video/audio/action/transfer) for the
-Generator cookbooks and the [Transfer-Auto](../../cosmos3-inference-simulation-auto/references/transfer-auto-guide.md),
-[Sim-Auto](../../cosmos3-inference-simulation-auto/references/sim-auto-vllm-omni.md), and
-[Sim-Transfer](../../cosmos3-inference-simulation-transfer/references/transfer-guide.md#vllm-omni) Simulation cookbooks. For the
-Sim-Transfer model, use its [Docker setup and server instructions](../../cosmos3-inference-simulation-transfer/references/transfer-guide.md#vllm-omni)
-or the [runnable notebook](../../cosmos3-inference-simulation-transfer/references/vllm-omni.md).
+Generator cookbooks and the [Transfer-Auto](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/transfer-auto-guide.md),
+[Sim-Auto](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/sim-auto-vllm-omni.md), and
+[Sim-Transfer](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/references/transfer-guide.md#vllm-omni) Simulation cookbooks. For the
+Sim-Transfer model, use its [Docker setup and server instructions](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/references/transfer-guide.md#vllm-omni)
+or the [runnable notebook](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/references/vllm-omni.md).
 
-For Sim-Auto, use the [dedicated notebook](../../cosmos3-inference-simulation-auto/references/sim-auto-vllm-omni.md)
+For Sim-Auto, use the [dedicated notebook](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/sim-auto-vllm-omni.md)
 for its Docker runtime, HTTP server setup, the shared seven-camera daytime sample,
 and output validation. It generates 297 frames per camera at 30 FPS with seed 0 and
 tensor parallel size 1, alone or with joint LiDAR.
@@ -773,7 +773,7 @@ See also the
 
 The image `vllm/vllm-omni:cosmos3` is used by the Generator and all Simulation
 vLLM-Omni notebooks, including Transfer-Auto, Sim-Auto, Sim-Transfer, and Bimanual.
-Use each Simulation notebook's Docker command for its pipeline, deployment config,
+Use each Simulation recipe's Docker command for its pipeline, deployment config,
 timeouts, and media mounts. Pull once:
 
 ```bash
