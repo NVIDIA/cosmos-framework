@@ -315,6 +315,35 @@ def test_avi_rejects_malformed_or_unapproved_codec_before_decoding(
         decode_video_frames(str(source), max_frames=1, keep="first")
 
 
+@pytest.mark.parametrize(
+    ("source_frames", "requested", "expected_indices"),
+    [(2, -1, [0, 1]), (2, 1, [0]), (3, -1, [0, 1])],
+)
+def test_tail_trim_preserves_a_complete_short_clip(
+    monkeypatch, source_frames, requested, expected_indices
+):
+    class Decoder:
+        def __len__(self):
+            return source_frames
+
+        def get_stream_metadata(self):
+            return SimpleNamespace(average_fps=10 / 3, width=16, height=16)
+
+        def get_batch_frames_by_index(self, indices):
+            return [torch.full((16, 16, 3), i, dtype=torch.uint8) for i in indices]
+
+    monkeypatch.setattr(PyNVVideoBackend, "DELETE_LAST_FRAMES", 1)
+    monkeypatch.setattr(PyNVVideoBackend, "_idle_decoders", LifoQueue())
+    monkeypatch.setattr(PyNVVideoBackend, "_create_decoder", lambda *a, **kw: Decoder())
+    monkeypatch.setattr(
+        PyNVVideoBackend, "_sniff_codec_and_container",
+        lambda data: ("h264", "mov,mp4,m4a,3gp,3g2,mj2", source_frames),
+    )
+    frames, metadata = PyNVVideoBackend.load_bytes(b"video", num_frames=requested)
+    assert metadata["frames_indices"] == expected_indices
+    assert frames[:, 0, 0, 0].tolist() == expected_indices
+
+
 @pytest.mark.parametrize("fps", [4, 8, 16])
 def test_fps_only_video_decodes_full_duration_and_explicit_cap_wins(monkeypatch, fps):
     # Keep real media option merging and frame selection, replacing only the

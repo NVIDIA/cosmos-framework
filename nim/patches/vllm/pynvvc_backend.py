@@ -641,8 +641,10 @@ class PyNVVideoBackend(VideoLoader):
                     )
 
                 aligned_max = total_frames_num - cls.DELETE_LAST_FRAMES
-                if aligned_max < 1:
-                    aligned_max = total_frames_num  # tiny clip — don't drop anything
+                # A verified two-frame clip is one complete Qwen temporal patch.
+                # Trimming either frame makes an otherwise valid video unusable.
+                if aligned_max < 1 or (total_frames_num == 2 and n_demuxed == 2):
+                    aligned_max = total_frames_num
                 full_read = num_frames == -1 or aligned_max <= num_frames
                 if full_read:
                     num_frames = aligned_max

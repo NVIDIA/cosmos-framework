@@ -8,23 +8,23 @@ from typing import Annotated, Any, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from ..model import hardware
-from ..model.contracts import reasoner_compilation_config
-from ..model.model_source import (
+from cosmos3_serving.configs.common import ModelSourceConfig, Port, ServerConfig, normalized, override
+from cosmos3_serving.configs.core import ReasonerCore, validate_core
+from cosmos3_serving.configs.env import read_env
+from cosmos3_serving.configs.sources import Cosmos3Settings
+from cosmos3_serving.model import hardware
+from cosmos3_serving.model.contracts import reasoner_compilation_config
+from cosmos3_serving.model.model_source import (
     parse_model_source,
     validate_checkpoint_directory,
     validate_dflash_checkpoint_directory,
 )
-from ..model.optimization_presets import preset_overrides
-from ..model.profile_contract import (
+from cosmos3_serving.model.optimization_presets import preset_overrides
+from cosmos3_serving.model.profile_contract import (
     DFLASH_DIRECTORIES,
     PRECISION_MIN_CC,
     UNIFIED_MEMORY_GPU_MEMORY_UTILIZATION,
 )
-from .common import ModelSourceConfig, Port, ServerConfig, normalized, override
-from .core import ReasonerCore, validate_core
-from .env import read_env
-from .sources import Cosmos3Settings
 
 REASONER_MIN_UNCHUNKED_MM_BATCH_TOKENS = 16_384
 EDGE_REASONER_MIN_UNCHUNKED_MM_BATCH_TOKENS = 24_300
@@ -34,6 +34,14 @@ CUDA_CONTEXT_GIB = 0.5
 # vLLM overshoots its share after allocating the KV cache: DFlash CUDA graphs
 # and the speculative decode warmup OOM a TP=2 BF16 Super at 0.973 on GB200.
 MAX_GPU_MEMORY_UTILIZATION = 0.91
+# Leave room for the vision encoder and NVDEC during concurrent video requests.
+L20_VIDEO_MEMORY_CAPS = {
+    ("edge", "bf16", "dflash"): 0.80,
+    ("edge", "bf16", "none"): 0.80,
+    ("edge", "fp8", "dflash"): 0.80,
+    ("edge", "fp8", "none"): 0.70,
+    ("nano", "fp8", "dflash"): 0.80,
+}
 
 logger = logging.getLogger(__name__)
 
@@ -95,7 +103,7 @@ class ReasonerMemoryConfig(BaseModel):
     video_decoder_memory_gib: float = Field(0.0, ge=0.0)
     gpu_memory_utilization: float | None = Field(None, gt=0.0, le=1.0)
 
-    def resolve(self, api_servers: int) -> None:
+    def resolve(self, api_servers: int, core: ReasonerCore, speculative_method: str) -> None:
         if self.gpu_memory_utilization is not None:
             return
         gpu = hardware.current_host().devices[0]
@@ -109,7 +117,11 @@ class ReasonerMemoryConfig(BaseModel):
             api_servers * (CUDA_CONTEXT_GIB + self.video_decoder_memory_gib)
             + self.gpu_memory_headroom_gib
         )
-        vllm_gib = min(pool_gib - outside_gib, gpu.total_vram_gib * MAX_GPU_MEMORY_UTILIZATION)
+        utilization_cap = MAX_GPU_MEMORY_UTILIZATION
+        if core.num_gpus == 1 and "l20" in gpu.name.lower().split():
+            profile = (core.model_variant, core.precision, speculative_method)
+            utilization_cap = L20_VIDEO_MEMORY_CAPS.get(profile, utilization_cap)
+        vllm_gib = min(pool_gib - outside_gib, gpu.total_vram_gib * utilization_cap)
         logger.debug(
             "GPU memory: vLLM gets %.2f GiB of the %.2f GiB pool; at least %.2f GiB is "
             "kept for CUDA contexts, video decoders and headroom.",
@@ -253,7 +265,11 @@ class ReasonerAccelerationConfig(BaseModel):
             override(self, "async_scheduling", False, "streaming is enabled")
         elif self.async_scheduling is None and dynamo:
             self.async_scheduling = True
-        self.linear_backend = self.linear_backend or "torch"
+        if self.linear_backend is None:
+            # The Torch NVFP4 kernel is available only on SM10x.
+            self.linear_backend = (
+                "auto" if precision == "nvfp4" and host.capability[0] != 10 else "torch"
+            )
         if self.compilation_config is None:
             gpu = host.devices[0]
             if any(chip in gpu.name.lower() for chip in ("spark", "gb10")):
@@ -463,7 +479,7 @@ class ReasonerConfig(Cosmos3Settings):
         if self.streaming.enabled and self.server.api_server_count > 1:
             # Each API server keeps its own sessions, and a client's requests can reach any of them.
             raise ValueError("COSMOS3_SERVER__API_SERVER_COUNT > 1 is not supported with streaming")
-        self.memory.resolve(self.server.api_server_count)
+        self.memory.resolve(self.server.api_server_count, core, self.speculative.method)
         self.acceleration.resolve(
             core, self.speculative.method, self.streaming.enabled, self.dynamo.worker
         )

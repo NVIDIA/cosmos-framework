@@ -64,8 +64,10 @@ The launch plan expresses the public `ngram` setting as vLLM's `ngram_gpu`. Chec
 | `COSMOS3_MEMORY__GPU_MEMORY_UTILIZATION` | Fraction > 0 and ≤ 1, automatic when unset | Explicit vLLM share per GPU. Automatic sizing accounts for available pool, CUDA contexts, `GPU_MEMORY_HEADROOM_GIB` (≥ 0, default `1.0`) and `VIDEO_DECODER_MEMORY_GIB` (≥ 0 per API server, default `0.0`), both in the same `COSMOS3_MEMORY__` group. An explicit share replaces this calculation. |
 | `COSMOS3_ACCELERATION__KV_CACHE_DTYPE` | `bfloat16`, `fp8`, or leave unset | Controls storage of attention keys and values. The automatic path accounts for precision, GPU, and speculation. It chooses BF16 with streaming and with DFlash outside SM90. |
 | `COSMOS3_ACCELERATION__ATTENTION_BACKEND` | vLLM backend name or unset | The resolver selects `FLASH_ATTN` for FP8 on SM90 and `FLASHINFER` for FP8 elsewhere. Other cases may defer to vLLM. |
-| `COSMOS3_ACCELERATION__LINEAR_BACKEND` | `auto`, `cutlass`, `flashinfer_cutlass`, `flashinfer_cutedsl`, `torch` (default) | Chooses the backend for linear operations. |
+| `COSMOS3_ACCELERATION__LINEAR_BACKEND` | `auto`, `cutlass`, `flashinfer_cutlass`, `flashinfer_cutedsl`, `torch` | Defaults to `torch`, except for NVFP4 on GPUs outside compute capability 10.x (including RTX PRO 6000 Blackwell), where it defaults to `auto`. |
 | `COSMOS3_ACCELERATION__COMPILATION_CONFIG` | vLLM compilation JSON object, default varies with device | Controls compilation and CUDA graphs. The resolver adjusts encoder graph capture for streaming, GPU memory, and precision. Inspect the resolved object before overriding it. |
+
+On one L20, automatic sizing reserves memory for video. With DFlash, vLLM is capped at 80% for Edge BF16, Edge FP8 and Nano FP8. With speculation disabled, the cap is 80% for Edge BF16 and 70% for Edge FP8.
 
 [Batch and memory resolution](../cosmos3_serving/configs/reasoner.py) · [Supported cores and precisions](../cosmos3_serving/model/profile_contract.py)
 

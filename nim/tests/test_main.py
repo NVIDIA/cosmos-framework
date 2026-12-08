@@ -2,7 +2,12 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 
 import logging
+import os
+import shutil
 import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from cosmos3_serving import main as entrypoint
@@ -13,6 +18,7 @@ from cosmos3_serving.commands import (
     VllmStartupCommand,
 )
 from cosmos3_serving.launcher import Launcher
+from cosmos3_serving.model.profile_contract import MODEL_WORKSPACE, checkpoint_artifacts
 
 from conftest import reasoner_workspace
 
@@ -75,7 +81,12 @@ def test_entrypoint_builds_commands_for_selected_engine(monkeypatch, dynamo, str
         ) == streaming
 
 
-def test_entrypoint_uses_the_shared_launcher_for_generator(monkeypatch):
+def test_entrypoint_uses_the_shared_launcher_for_generator(monkeypatch, tmp_path):
+    checkpoint = tmp_path / MODEL_WORKSPACE / "transformer"
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "config.json").write_text("{}")
+    monkeypatch.setenv("COSMOS3_MODEL__WORKSPACE", str(tmp_path))
+    monkeypatch.setitem(sys.modules, "ngcsdk", None)
     monkeypatch.setenv("COSMOS3_MODEL_TYPE", "generator")
     launched = []
 
@@ -88,3 +99,81 @@ def test_entrypoint_uses_the_shared_launcher_for_generator(monkeypatch):
     [launcher] = launched
     assert launcher.main.executable[-1] == GeneratorCommand.RUNTIME
     assert launcher.sidecars[0].command.executable[-1] == GeneratorCommand.API
+
+
+@pytest.mark.parametrize("runtime", ["reasoner", "generator"])
+def test_entrypoint_downloads_missing_checkpoints_and_restarts_offline(monkeypatch, tmp_path, runtime):
+    monkeypatch.setenv("COSMOS3_MODEL_TYPE", runtime)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    if runtime == "reasoner":
+        # Default precision on the fixture's H100; the pod supplies no model mount.
+        precision = "fp8"
+        cache = tmp_path / ".cache/cosmos3"
+    else:
+        precision = "bf16"
+        cache = tmp_path / "mounted-cache"
+        (cache / MODEL_WORKSPACE).mkdir(parents=True)  # An empty mount contains no checkpoint.
+        monkeypatch.setenv("COSMOS3_MODEL__WORKSPACE", str(cache))
+    artifacts = checkpoint_artifacts(runtime, "nano", precision)
+    versions = [item["ngc_version"] for item in artifacts]
+    requests = []
+
+    def download_version(model, destination):
+        requests.append(model)
+        folder = Path(destination) / "artifact"
+        folder.mkdir()
+        (folder / "config.json").write_text("{}")
+        (folder / "model.safetensors").write_text(model)
+        if runtime == "generator" and model.endswith(versions[0]):
+            (folder / "transformer").mkdir()
+            (folder / "transformer/config.json").write_text("{}")
+        return SimpleNamespace(status="Completed", path=folder)
+
+    sdk = Mock()
+    sdk.Client.return_value.registry.model.download_version.side_effect = download_version
+    monkeypatch.setitem(sys.modules, "ngcsdk", sdk)
+    monkeypatch.setenv("NGC_API_KEY", "keep-for-other-services")
+    launch = Mock()
+    launch.return_value.run.return_value = 0
+    monkeypatch.setattr(entrypoint, "build_launcher", launch)
+    assert entrypoint.main() == 0
+    assert requests == [f"nim/nvidia/cosmos3:{version}" for version in versions]
+    workspace = launch.call_args.args[0].model.workspace
+    assert workspace.parent == cache / "workspace"
+    assert launch.call_args.args[0].model.model_path == workspace / MODEL_WORKSPACE
+    for item in artifacts:
+        weights = workspace / item["workspace_path"] / "model.safetensors"
+        assert weights.read_text() == f"nim/nvidia/cosmos3:{item['ngc_version']}"
+    assert os.environ["NGC_API_KEY"] == "keep-for-other-services"
+
+    monkeypatch.setitem(sys.modules, "ngcsdk", None)  # No SDK or network needed on restart.
+    assert entrypoint.main() == 0
+    assert launch.call_args.args[0].model.workspace == workspace
+
+    # Losing a single version should fetch only that version on the next start.
+    shutil.rmtree(cache / "dl" / f"cosmos3_v{versions[-1]}")
+    monkeypatch.setitem(sys.modules, "ngcsdk", sdk)
+    requests.clear()
+    assert entrypoint.main() == 0
+    assert requests == [f"nim/nvidia/cosmos3:{versions[-1]}"]
+
+
+def test_entrypoint_honors_explicit_checkpoint_even_with_empty_cache(monkeypatch, tmp_path):
+    monkeypatch.setenv("COSMOS3_MODEL_TYPE", "reasoner")
+    monkeypatch.setenv("COSMOS3_CORE__PRECISION", "bf16")
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("COSMOS3_MODEL__WORKSPACE", str(cache))
+    monkeypatch.setitem(sys.modules, "ngcsdk", None)
+    launch = Mock()
+    launch.return_value.run.return_value = 0
+    monkeypatch.setattr(entrypoint, "build_launcher", launch)
+
+    monkeypatch.setenv("COSMOS3_MODEL__MODEL_PATH", str(tmp_path / "missing"))
+    with pytest.raises(FileNotFoundError, match="COSMOS3_MODEL__MODEL_PATH.*missing"):
+        entrypoint.main()
+    launch.assert_not_called()
+    custom = reasoner_workspace() / MODEL_WORKSPACE
+    monkeypatch.setenv("COSMOS3_MODEL__MODEL_PATH", str(custom))
+    assert entrypoint.main() == 0
+    assert launch.call_args.args[0].model.model_path == custom
+    assert not cache.exists()

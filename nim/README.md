@@ -76,7 +76,7 @@ docker_root=$(docker info --format '{{.DockerRootDir}}') && df -h "$docker_root"
 
 Budget for the image, intermediate layers and builder cache. The final image alone occupied 25.5 GiB in one H200 run. If the daemon or Buildx builder is remote, ask its operator to check free space on that host. If storage is short, use a builder with more room or ask the operator to expand the volume.
 
-**Running a server or smoke test** also requires a CUDA 13-compatible NVIDIA driver, Docker GPU access, host `curl` and `uv`, and a writable checkpoint volume. In the H200 run, **Nano BF16 Reasoner used 18.3 GiB** including its draft model, and **Nano BF16 Generator used 34.7 GiB** including guardrails. Nano is the model size and BF16 is the checkpoint precision. Allow extra room for temporary downloads and runtime caches. [NVIDIA Container Toolkit setup](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) · [Install uv](https://docs.astral.sh/uv/getting-started/installation/)
+**Running a server or smoke test** also requires a CUDA 13-compatible NVIDIA driver, Docker GPU access and checkpoint storage. An empty cache needs write access and a network route to NGC. Use host `curl` to check readiness. The Make smoke tests and optional host download also use `uv`. In the H200 run, **Nano BF16 Reasoner used 18.3 GiB** including its draft model, and **Nano BF16 Generator used 34.7 GiB** including guardrails. Nano is the model size and BF16 is the checkpoint precision. Allow extra room for temporary downloads and runtime caches. [NVIDIA Container Toolkit setup](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) · [Install uv](https://docs.astral.sh/uv/getting-started/installation/)
 
 On the serving host, select the GPU and checkpoint disk you will actually use. The probe reports the GPU’s **free memory**, checks free disk space, and exercises the file lock and symbolic link that checkpoint preparation needs, as the serving user.
 
@@ -127,22 +127,29 @@ The build compiles native kernels and media libraries, then exports the image in
 
 ## 2. Start the server
 
-On the host with the image, run the following from `nim/`. Choose `generator` or `reasoner` and set `model_root` to your checkpoint disk. This example uses Nano BF16 on GPU 0. Concurrent launches can share a writable checkpoint disk that supports POSIX file locking. The downloader reuses complete cached versions and prints the workspace path relative to `model_root`. Mount the whole directory so the workspace links resolve inside the container.
+Choose `generator` or `reasoner`. This example serves Nano BF16 on GPU 0. The image downloads the selected weights from public NGC on the first start, including the Reasoner draft or Generator guardrails. It starts serving once the downloads and model loading finish. Mount a writable directory to keep the checkpoints when you replace the container.
 
 ```bash
 runtime=generator  # or reasoner
 model_root="$HOME/cosmos3-models"
 mkdir -p "$model_root/home"
-workspace=$(uv run --no-config --script scripts/download_checkpoints.py --root "$model_root" \
-    --model-type "$runtime" --variant nano --precision bf16) && \
 docker run -d --rm --name cosmos3-serving --gpus device=0 --ipc host \
     --ulimit memlock=-1 --ulimit stack=67108864 \
     --user "$(id -u):$(id -g)" -e HOME=/models/home \
     -p 127.0.0.1:8000:8000 -v "$model_root:/models" \
     -e COSMOS3_MODEL_TYPE="$runtime" \
     -e COSMOS3_CORE__MODEL_VARIANT=nano -e COSMOS3_CORE__PRECISION=bf16 \
-    -e COSMOS3_MODEL__WORKSPACE="/models/$workspace" \
+    -e COSMOS3_MODEL__WORKSPACE=/models \
     cosmos3-oss:local
+```
+
+Follow the first download and model loading with `docker logs -f cosmos3-serving`. Restarts reuse cached weights. When checkpoint versions change, the server downloads the missing versions into the cache and prepares a separate workspace so running servers keep their original weights. Concurrent starts can share a volume that supports POSIX file locks and symbolic links. Without a workspace setting or a prepared model at `/opt/cosmos3/workspace`, the server caches downloads in `$HOME/.cache/cosmos3` inside the container.
+
+For an offline serving host, run the following on a connected machine first, then copy the entire `model_root` directory with its symlinks intact. The launch command above uses this cache directly. To use an already prepared workspace read-only, set `COSMOS3_MODEL__WORKSPACE` to its directory under `/models/workspace/` and give the process a separate writable home. If you set `COSMOS3_MODEL__MODEL_PATH`, the server uses that local checkpoint and reports an error if it is missing.
+
+```bash
+uv run --no-config --script scripts/download_checkpoints.py --root "$model_root" \
+    --model-type "$runtime" --variant nano --precision bf16
 ```
 
 Use the readiness URL for the runtime you started. When it returns HTTP 200, send a request.
@@ -152,7 +159,7 @@ Use the readiness URL for the runtime you started. When it returns HTTP 200, sen
 | Generator | `curl -fsS http://localhost:8000/v1/health/ready` | [Generate a video](examples/README.md#generator) |
 | Reasoner | `curl -fsS http://localhost:8000/health` | [Caption an image](examples/README.md#reasoner) |
 
-Inspect startup with `docker logs -f cosmos3-serving`. The server logs its resolved configuration and launch command. Stop this server with `docker stop cosmos3-serving`.
+Stop this server with `docker stop cosmos3-serving`.
 
 To tune inference, choose a setting for your runtime, add its `-e` option before the image name in the launch command, and recreate the container. [Generator inference settings](docs/generator-optimizations.md) · [Reasoner inference settings](docs/reasoner-optimizations.md)
 

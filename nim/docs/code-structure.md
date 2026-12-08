@@ -1,6 +1,6 @@
 # How the container is built
 
-Build one Docker image for both the Generator and the Reasoner. Model checkpoints stay on the serving host, so you can build the image before choosing a model or downloading its weights.
+Build one Docker image for both the Generator and the Reasoner. Choose the model when you start the container. On first start, it downloads any missing checkpoints into the serving host’s mounted cache. You can also prepare that cache in advance.
 
 ## 1. Prepare the build host
 

@@ -10,7 +10,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from scripts import download_checkpoints as checkpoints
+from cosmos3_serving.model import checkpoints
+
+CLI = Path(__file__).resolve().parents[1] / "scripts" / "download_checkpoints.py"
 
 
 def test_overlapping_cli_runs_publish_one_complete_workspace(tmp_path):
@@ -23,6 +25,9 @@ import os, time
 class Client:
     def __init__(self):
         self.registry = SimpleNamespace(model=self)
+
+    def configure(self, **kwargs):
+        assert kwargs == dict(api_key="no-apikey", org_name="no-org", team_name="no-team")
 
     def download_version(self, model, destination):
         version = model.split(":")[1]
@@ -53,7 +58,7 @@ fcntl.flock = observe_lock
 """)
     root = tmp_path / "models"
     cmd = [
-        sys.executable, checkpoints.__file__, "--root", str(root),
+        sys.executable, str(CLI), "--root", str(root),
         "--model-type", "reasoner", "--variant", "nano", "--precision", "bf16",
     ]
     env = dict(os.environ, PYTHONPATH=str(tmp_path), TRANSFER_CONTROL=str(tmp_path))
@@ -81,7 +86,8 @@ fcntl.flock = observe_lock
             (tmp_path / "release").touch(exist_ok=True)
         path1 = first.communicate(timeout=10)[0].strip()
     assert first.returncode == second.returncode == 0
-    assert path1 == path2 == "workspace/reasoner-nano-bf16"
+    assert path1 == path2
+    assert Path(path1).parent == Path("workspace")
     root.rename(tmp_path / "moved")
     moved = tmp_path / "moved"
     for artifact in checkpoints.checkpoint_artifacts("reasoner", "nano", "bf16"):
@@ -89,28 +95,31 @@ fcntl.flock = observe_lock
         assert weights.read_text() == artifact["ngc_version"]
 
 
-def test_existing_workspace_is_reused_and_refreshed_in_place(tmp_path):
-    # This is the on-disk layout made by the original downloader.
-    source = tmp_path / "dl/cosmos3_vold"
-    source.mkdir(parents=True)
-    (source / "config").touch()
-    workspace = tmp_path / "workspace/test"
-    model = workspace / checkpoints.MODEL_WORKSPACE
-    model.mkdir(parents=True)
-    config = model / "config"
-    config.symlink_to(os.path.relpath(source / "config", model))
-    original = config.lstat().st_ino
-    artifacts = [{"ngc_version": "old", "workspace_path": checkpoints.MODEL_WORKSPACE}]
-    assert checkpoints.build_workspace(tmp_path, "test", artifacts) == workspace
-    assert config.lstat().st_ino == original
+def test_changing_only_the_draft_preserves_existing_readers(tmp_path):
+    for version in ("main", "draft-v1", "draft-v2"):
+        source = tmp_path / "dl" / f"cosmos3_v{version}"
+        source.mkdir(parents=True)
+        (source / "weights").write_text(version)
+    model = Path(checkpoints.MODEL_WORKSPACE)
+    draft = model / "draft"
+    artifacts = [
+        {"workspace_path": str(model), "ngc_version": "main"},
+        {"workspace_path": str(draft), "ngc_version": "draft-v1"},
+    ]
+    # Keep a reader on the unversioned layout produced by earlier releases, too.
+    legacy = tmp_path / "workspace/test" / model
+    legacy.mkdir(parents=True)
+    (legacy / "draft").symlink_to(tmp_path / "dl/cosmos3_vdraft-v1")
 
-    new = tmp_path / "dl/cosmos3_vnew"
-    new.mkdir()
-    (new / "weights").write_text("new")
-    artifacts[0]["ngc_version"] = "new"
-    assert checkpoints.build_workspace(tmp_path, "test", artifacts) == workspace
-    assert not config.is_symlink()
-    assert (model / "weights").read_text() == "new"
+    first = checkpoints.build_workspace(tmp_path, "test", artifacts)
+    assert (first / model / "weights").read_text() == "main"
+    assert checkpoints.build_workspace(tmp_path, "test", artifacts[::-1]) == first
+    artifacts[1]["ngc_version"] = "draft-v2"
+    second = checkpoints.build_workspace(tmp_path, "test", artifacts)
+    assert first != second
+    assert (first / draft / "weights").read_text() == "draft-v1"
+    assert (second / draft / "weights").read_text() == "draft-v2"
+    assert (legacy / "draft/weights").read_text() == "draft-v1"
 
 
 def test_failed_transfer_leaves_workspace_usable_and_retry_succeeds(tmp_path, monkeypatch):
@@ -129,14 +138,15 @@ def test_failed_transfer_leaves_workspace_usable_and_retry_succeeds(tmp_path, mo
         return SimpleNamespace(status=status, path=artifact)
 
     registry = SimpleNamespace(model=SimpleNamespace(download_version=download_version))
-    client = SimpleNamespace(registry=registry)
+    client = SimpleNamespace(registry=registry, configure=lambda **kwargs: None)
     monkeypatch.setitem(sys.modules, "ngcsdk", SimpleNamespace(Client=lambda: client))
     config[0]["ngc_version"] = "new"
-    with pytest.raises(SystemExit, match="Failed"):
+    with pytest.raises(RuntimeError, match="Failed"):
         checkpoints.build_workspace(tmp_path, "test", config)
     assert weights.read_text() == "old"
     assert not (tmp_path / "dl/cosmos3_vnew").exists()
     assert not list((tmp_path / "dl").glob(".partial-*"))
     status = "Completed"
-    assert checkpoints.build_workspace(tmp_path, "test", config) == workspace
-    assert weights.read_text() == "new"
+    updated = checkpoints.build_workspace(tmp_path, "test", config)
+    assert (updated / checkpoints.MODEL_WORKSPACE / "weights").read_text() == "new"
+    assert weights.read_text() == "old"

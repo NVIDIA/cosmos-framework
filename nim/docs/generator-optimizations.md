@@ -44,7 +44,7 @@ Multiview derives its maskless kernel from the attention backend. To change it, 
 | `COSMOS3_ACCELERATION__VAE_FAST_PATH` | `off`, `lossless`, `channels_last` (default) | Select the engine's VAE fast path. Use `off` for a reference run or `channels_last` to allow its memory-layout optimization. |
 | `COSMOS3_ACCELERATION__ENABLE_VAE_PARALLELISM` | Boolean. Automatically enabled for a multi-worker replica, disabled for a single worker and Multiview. | Split the VAE spatially among workers in one replica. With parallel VAE active, `COSMOS3_ACCELERATION__VAE_SPATIAL_TEMPORAL_CHUNK_SIZE` accepts an integer ≥ 1 to set the temporal chunk size. |
 
-Changing precision also changes which weights you need to download. Use the same variant and precision in the checkpoint command and container environment. The profile contract lists combinations provided by the project. Memory fit also depends on the request. [Checkpoint and GPU combinations](../cosmos3_serving/model/profile_contract.py)
+At startup, the container uses the variant and precision to select the weights and download any missing versions. If you prepare the cache for offline use, pass the same variant and precision to the download command. The profile contract lists combinations provided by the project. Memory fit also depends on the request. [Checkpoint and GPU combinations](../cosmos3_serving/model/profile_contract.py)
 
 ## Multi-GPU serving
 

@@ -12,6 +12,29 @@ from cosmos3_serving.configs import ReasonerConfig, parse_config
 from conftest import config, host, reasoner_workspace
 
 
+@pytest.mark.parametrize(
+    "gpu,variant,precision,method,cap",
+    [
+        ("NVIDIA L20", "edge", "bf16", "dflash", 0.80),
+        ("NVIDIA L20", "edge", "fp8", "dflash", 0.80),
+        ("NVIDIA L20", "edge", "fp8", "none", 0.70),
+        ("NVIDIA L20", "nano", "fp8", "dflash", 0.80),
+        ("NVIDIA L20", "edge", "bf16", "none", 0.80),
+        ("NVIDIA L20", "nano", "bf16", "dflash", 0.91),
+        ("NVIDIA L20", "nano", "fp8", "none", 0.91),
+        ("NVIDIA L40S", "edge", "bf16", "dflash", 0.91),
+    ],
+)
+def test_l20_video_memory(monkeypatch, gpu, variant, precision, method, cap):
+    monkeypatch.setenv("COSMOS3_SPECULATIVE__METHOD", method)
+    device = host(gpu, 44.39, sm="sm_89")
+    settings = dict(hardware=device, model_variant=variant, precision=precision)
+    memory = config(**settings).memory
+    assert memory.gpu_memory_utilization == pytest.approx(cap)
+    monkeypatch.setenv("COSMOS3_MEMORY__GPU_MEMORY_UTILIZATION", "0.85")
+    assert config(**settings).memory.gpu_memory_utilization == 0.85
+
+
 def test_reasoner_defaults():
     result = config()
     assert isinstance(result, ReasonerConfig)
@@ -484,10 +507,17 @@ def test_explicit_kv_cache_dtype_wins_over_streaming(monkeypatch):
     assert result.acceleration.kv_cache_dtype == "fp8"
 
 
+@pytest.mark.parametrize(("sm", "expected"), [("sm_100", "torch"), ("sm_120", "auto")])
+def test_nvfp4_linear_backend_follows_gpu(sm, expected):
+    result = config(hardware=host(sm=sm), precision="nvfp4")
+    assert build_engine_args(result)["linear_backend"] == expected
+
+
 @pytest.mark.parametrize("backend", ["torch", "cutlass"])
 def test_linear_backend_reaches_the_engine(monkeypatch, backend):
     monkeypatch.setenv("COSMOS3_ACCELERATION__LINEAR_BACKEND", backend)
-    assert build_engine_args(config())["linear_backend"] == backend
+    result = config(hardware=host(sm="sm_120"), precision="nvfp4")
+    assert build_engine_args(result)["linear_backend"] == backend
 
 
 @pytest.mark.parametrize(

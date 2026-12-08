@@ -10,8 +10,8 @@ import logging
 import os
 import sys
 
-from .configs import parse_config
-from .launcher import build_launcher
+from cosmos3_serving.configs import parse_config
+from cosmos3_serving.launcher import build_launcher
 
 
 def main() -> int:
@@ -21,7 +21,7 @@ def main() -> int:
         stream=sys.stdout,
         force=True,
     )
-    return build_launcher(parse_config()).run()
+    return build_launcher(parse_config(prepare_checkpoints=True)).run()
 
 
 if __name__ == "__main__":

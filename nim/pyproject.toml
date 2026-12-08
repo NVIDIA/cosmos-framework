@@ -14,7 +14,7 @@ requires-python = ">=3.12"
 license-files = ["LICENSE", "licenses/Apache-2.0.txt", "THIRD_PARTY_NOTICES.md"]
 # The configuration API uses Pydantic settings and PyYAML. GPU serving requires the
 # prepared vLLM/Dynamo engine built by Dockerfile.
-dependencies = ["pydantic>=2.10", "pydantic-settings>=2.2", "pyyaml"]
+dependencies = ["pydantic>=2.10", "pydantic-settings>=2.2", "pyyaml", "ngcsdk==5.1.10"]
 
 [project.scripts]
 cosmos3-serve = "cosmos3_serving.main:main"
