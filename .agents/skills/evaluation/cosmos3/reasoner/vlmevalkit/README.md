@@ -89,7 +89,7 @@ for transliteration. Edge cases can produce different scores from older runs.
 ## 2. Deploy the model endpoint (vLLM)
 
 Serve the model behind an OpenAI-compatible `/v1/chat/completions` endpoint (see also
-**[Reasoner with vLLM](../../../../cosmos3-inference-reasoning/references/reasoner-readme.md#run-with-vllm)**):
+**[Reasoner with vLLM](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-reasoning/references/reasoner-readme.md#run-with-vllm)**):
 
 ```bash
 VLLM_USE_FLASHINFER_SAMPLER=0 vllm serve nvidia/Cosmos3-Nano \

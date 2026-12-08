@@ -1,17 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
-"""Round-trip the actual WSM writer through Framework and the standalone cookbook."""
+"""Validate Framework LiDAR readers on versioned and legacy sparse archives."""
 
-import importlib.util
 import io
 import json
 import tarfile
-from pathlib import Path
 
 import numpy as np
 import pytest
-from safetensors.numpy import load_file
 
 from cosmos_framework.model.generator.tokenizers.lidar.preprocessing import (
     load_lidar_frames,
@@ -27,17 +24,30 @@ from cosmos_framework.model.generator.tokenizers.lidar.range_projection import (
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
 
-@pytest.fixture
-def exporters(monkeypatch):
-    auto = Path(__file__).resolve().parents[5] / ".agents/skills/cosmos3-inference-simulation-auto/scripts"
-    monkeypatch.syspath_prepend(str(auto / "wsm"))
-    from cosmos_auto.lidar import rangemap
-    from cosmos_auto.lidar.control import save_control
+def add_member(archive, name, data):
+    member = tarfile.TarInfo(name)
+    member.size = len(data)
+    archive.addfile(member, io.BytesIO(data))
 
-    spec = importlib.util.spec_from_file_location("cookbook_lidar_rangemap", auto / "helpers/lidar_rangemap.py")
-    helper = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(helper)
-    return rangemap, save_control, helper
+
+def write_scene(path, frame_ids, ranges, intensities=None):
+    """Build a sparse archive from the reader's wire format, independent of the WSM renderer."""
+    metadata = {"format_version": 2, "n_rows": ranges.shape[1], "n_columns": ranges.shape[2]}
+    with tarfile.open(path, "w") as archive:
+        add_member(archive, "scene.lidar_metadata.json", json.dumps(metadata).encode())
+        for i, frame_id in enumerate(frame_ids):
+            rows, cols = np.nonzero(ranges[i])
+            fields = {
+                "row": rows.astype(np.uint8),
+                "col": cols.astype(np.uint16),
+                "range": ranges[i][rows, cols].astype(np.float16),
+            }
+            if intensities is not None:
+                fields["intensity"] = intensities[i][rows, cols].astype(np.float16)
+            for field, values in fields.items():
+                buffer = io.BytesIO()
+                np.savez(buffer, values)
+                add_member(archive, f"scene.{frame_id:06d}.lidar_{field}.npz", buffer.getvalue())
 
 
 def read_control(path, **kwargs):
@@ -61,34 +71,20 @@ def replace_metadata(path, metadata, *, name="scene.lidar_metadata.json", copies
         if metadata is not None:
             payload = json.dumps(metadata).encode()
             for _ in range(copies):
-                member = tarfile.TarInfo(name)
-                member.size = len(payload)
-                target.addfile(member, io.BytesIO(payload))
+                add_member(target, name, payload)
     replacement.replace(path)
 
 
 @pytest.mark.parametrize("width", [1800, 3600])
 @pytest.mark.parametrize("as_bytes", [False, True])
-def test_tar_matches_direct_and_cookbook_exports(tmp_path, exporters, width, as_bytes):
-    rangemap, save_control, cookbook = exporters
+def test_prepared_archive_preserves_frames_and_projection(tmp_path, width, as_bytes):
     ranges = np.zeros((3, 128, width), dtype=np.float32)
     ranges[0, 64, width // 2] = 25.0
     ranges[1, 10, 0] = 12.0
     if width == 3600:
         ranges[0, 64, width // 2 + 1] = 30.0
     path = tmp_path / "control.tar"
-    rangemap.save_range_maps_to_tar(ranges, [0, 3, 6], "scene", path)
-    with tarfile.open(path) as archive:
-        assert json.load(archive.extractfile("scene.lidar_metadata.json")) == {
-            "format_version": 2,
-            "n_rows": 128,
-            "n_columns": width,
-        }
-    restored = rangemap.load_range_maps_from_tar(path, 128, width)
-    np.testing.assert_array_equal(restored["000000"][0], ranges[0])
-    with pytest.raises(ValueError, match="metadata"):
-        rangemap.load_range_maps_from_tar(path, 128, 5400 - width)
-
+    write_scene(path, [0, 3, 6], ranges)
     source = path.read_bytes() if as_bytes else path
     actual, frame_ids = read_control(source, max_frames_per_chunk=1)
     assert frame_ids == [0, 3, 6]
@@ -96,11 +92,6 @@ def test_tar_matches_direct_and_cookbook_exports(tmp_path, exporters, width, as_
     assert actual[0, 0, 64, 900].item() == 25.0
     assert actual[0, 0, 64, 450].item() == 0.0
     assert not actual[:, 2].any()
-    direct, converted = tmp_path / "direct.safetensors", tmp_path / "cookbook.safetensors"
-    save_control(ranges, frame_ids, direct, "scene")
-    cookbook.convert_control(path, converted)
-    for output in (direct, converted):
-        np.testing.assert_array_equal(actual.numpy(), load_file(output)["frames"])
 
     padded, _ = load_prepared_lidar_video_3ch(
         source,
@@ -118,8 +109,7 @@ def test_tar_matches_direct_and_cookbook_exports(tmp_path, exporters, width, as_
 
 
 @pytest.mark.parametrize("width", [1800, 3600])
-def test_intensity_follows_nearest_return(tmp_path, exporters, width):
-    rangemap, _, _ = exporters
+def test_intensity_follows_nearest_return(tmp_path, width):
     ranges = np.zeros((1, 128, width), dtype=np.float32)
     intensities = np.zeros_like(ranges)
     ranges[0, 64, width // 2] = 25.0
@@ -128,7 +118,7 @@ def test_intensity_follows_nearest_return(tmp_path, exporters, width):
         ranges[0, 64, width // 2 + 1] = 30.0
         intensities[0, 64, width // 2 + 1] = 0.75
     path = tmp_path / "measured.tar"
-    rangemap.save_range_maps_to_tar(ranges, [0], "scene", path, intensities)
+    write_scene(path, [0], ranges, intensities)
     actual, _ = load_prepared_lidar_video_3ch(
         path,
         min_source_frame_id=0,
@@ -138,12 +128,11 @@ def test_intensity_follows_nearest_return(tmp_path, exporters, width):
     np.testing.assert_array_equal(actual[:, 0, 64, 900], [25.0, 0.25, 1.0])
 
 
-def test_unversioned_3600_archive_remains_compatible(tmp_path, exporters):
-    rangemap, _, cookbook = exporters
+def test_unversioned_3600_archive_remains_compatible(tmp_path):
     ranges = np.zeros((1, 128, 3600), dtype=np.float32)
     ranges[0, 64, 1800] = 25.0
     path = tmp_path / "legacy.tar"
-    rangemap.save_range_maps_to_tar(ranges, [0], "scene", path)
+    write_scene(path, [0], ranges)
     expected, _ = read_control(path)
     replace_metadata(path, None)
     actual, _ = read_control(path)
@@ -152,9 +141,6 @@ def test_unversioned_3600_archive_remains_compatible(tmp_path, exporters):
     legacy, _, ids = load_prepared_range_video(path, min_source_frame_id=0, max_source_frame_id=0)
     assert legacy.shape == (1, 1, 128, 1024)
     assert ids == [0]
-    output = tmp_path / "legacy.safetensors"
-    cookbook.convert_control(path, output)
-    np.testing.assert_array_equal(actual, load_file(output)["frames"])
 
 
 @pytest.mark.parametrize(
@@ -168,44 +154,36 @@ def test_unversioned_3600_archive_remains_compatible(tmp_path, exporters):
         {"format_version": 2, "n_rows": 128, "n_columns": 900},
     ],
 )
-def test_invalid_metadata_is_not_treated_as_legacy(tmp_path, exporters, metadata):
-    rangemap, _, cookbook = exporters
+def test_invalid_metadata_is_not_treated_as_legacy(tmp_path, metadata):
     path = tmp_path / "bad.tar"
-    rangemap.save_range_maps_to_tar(np.ones((1, 128, 1800)), [0], "scene", path)
+    write_scene(path, [0], np.ones((1, 128, 1800)))
     replace_metadata(path, metadata)
-    for reader in (lambda: read_control(path), lambda: cookbook.convert_control(path, tmp_path / "bad.safetensors")):
-        with pytest.raises(ValueError, match="metadata"):
-            reader()
+    with pytest.raises(ValueError, match="metadata"):
+        read_control(path)
 
 
 @pytest.mark.parametrize("name,copies", [("other.lidar_metadata.json", 1), ("scene.lidar_metadata.json", 2)])
-def test_metadata_must_uniquely_match_clip(tmp_path, exporters, name, copies):
-    rangemap, _, cookbook = exporters
+def test_metadata_must_uniquely_match_clip(tmp_path, name, copies):
     path = tmp_path / "bad.tar"
-    rangemap.save_range_maps_to_tar(np.ones((1, 128, 1800)), [0], "scene", path)
+    write_scene(path, [0], np.ones((1, 128, 1800)))
     replace_metadata(path, {"format_version": 2, "n_rows": 128, "n_columns": 1800}, name=name, copies=copies)
-    for reader in (lambda: read_control(path), lambda: cookbook.convert_control(path, tmp_path / "bad.safetensors")):
-        with pytest.raises(ValueError, match="metadata"):
-            reader()
+    with pytest.raises(ValueError, match="metadata"):
+        read_control(path)
 
 
-def test_coordinates_must_fit_declared_width(tmp_path, exporters):
-    rangemap, _, cookbook = exporters
+def test_coordinates_must_fit_declared_width(tmp_path):
     path = tmp_path / "bad.tar"
     ranges = np.zeros((1, 128, 3600))
     ranges[0, 64, 2700] = 25.0
-    rangemap.save_range_maps_to_tar(ranges, [0], "scene", path)
+    write_scene(path, [0], ranges)
     replace_metadata(path, {"format_version": 2, "n_rows": 128, "n_columns": 1800})
     with pytest.raises(ValueError, match="columns"):
         read_control(path)
-    with pytest.raises(ValueError, match="coordinates"):
-        cookbook.convert_control(path, tmp_path / "bad.safetensors")
 
 
-def test_1800_archive_rejects_incompatible_legacy_paths(tmp_path, exporters):
-    rangemap, _, _ = exporters
+def test_1800_archive_rejects_incompatible_legacy_paths(tmp_path):
     path = tmp_path / "control.tar"
-    rangemap.save_range_maps_to_tar(np.ones((1, 128, 1800)), [0], "scene", path)
+    write_scene(path, [0], np.ones((1, 128, 1800)))
     with pytest.raises(ValueError, match="legacy reader"):
         load_lidar_frames(path)
     with pytest.raises(ValueError, match="legacy reader"):
