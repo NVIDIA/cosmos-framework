@@ -54,12 +54,15 @@ class SFTDatasetConfig:
     media_root: str = ""
     shuffle: bool = True
     credentials: str = "credentials/<credential>.secret"
+    continuous_shards: bool = False
 
     def __post_init__(self) -> None:
         if self.path and self.factory:
             raise ValueError("SFT data selects either path or factory, not both")
         if self.factory_kwargs and not self.factory:
             raise ValueError("SFT factory_kwargs requires factory")
+        if type(self.continuous_shards) is not bool:
+            raise TypeError("SFT data.continuous_shards must be bool")
         if not isinstance(self.shuffle, bool):
             raise TypeError("SFT data.shuffle must be bool")
         self.factory_kwargs = _normalize_factory_kwargs(self.factory_kwargs)

@@ -137,23 +137,26 @@ def preserved_evaluation(policy, seed: int):
     import numpy as np
     import torch
 
-    from cosmos_framework.posttrain.checkpoint.rng import collect_rng_state, restore_rng_state
-
     modes = [(module, module.training) for module in policy.net.modules()]
-    rng = collect_rng_state()
-    try:
-        policy.net.eval()
-        random.seed(seed)
-        np.random.seed(seed)
-        torch.manual_seed(seed)
-        with torch.no_grad():
-            yield
-    finally:
+    python_rng, numpy_rng = random.getstate(), np.random.get_state()
+    devices = [torch.cuda.current_device()] if torch.cuda.is_initialized() else []
+    # This scope is also used by the single designated evaluator in a replica group.
+    # Capture only its CPU and owned GPU streams. Checkpoint-wide RNG gathering is collective.
+    with torch.random.fork_rng(devices=devices):
         try:
+            policy.net.eval()
+            random.seed(seed)
+            np.random.seed(seed)
+            torch.random.default_generator.manual_seed(seed)
+            if devices:
+                torch.cuda.manual_seed(seed)
+            with torch.no_grad():
+                yield
+        finally:
+            random.setstate(python_rng)
+            np.random.set_state(numpy_rng)
             for module, mode in modes:
                 module.training = mode
-        finally:
-            restore_rng_state(rng)
 
 
 def evaluate(policy, objective, source, config, callback=None):

@@ -107,6 +107,7 @@ class IndexedCursor:
         *,
         shard_index: int = 0,
         shard_count: int = 1,
+        continuous_shards: bool = False,
         shuffle: bool = False,
         seed: int = 0,
         cursor_resume: str = "auto",
@@ -128,6 +129,7 @@ class IndexedCursor:
         self._dataset = dataset
         self._shard_index = shard_index
         self._shard_count = shard_count
+        self._continuous_shards = continuous_shards and len(dataset) % shard_count != 0
         self._shuffle = shuffle
         self._seed = seed
         self._cursor_resume = cursor_resume
@@ -142,6 +144,12 @@ class IndexedCursor:
     def consumed(self) -> int:
         """Total items yielded since construction (survives resume)."""
         return self._consumed
+
+    def _epoch_offset(self, epoch: int) -> int:
+        """First rank-owned index in a shuffled epoch of the concatenated global stream."""
+        if self._continuous_shards:
+            return (self._shard_index - epoch * len(self._dataset)) % self._shard_count
+        return self._shard_index
 
     def _rebuild_order(self) -> None:
         """Permute indices identically on every shard, then keep this shard's stride.
@@ -165,7 +173,7 @@ class IndexedCursor:
         idx = list(range(n))
         if self._shuffle:  # identical permutation on every shard, then this shard's stride
             random.Random(self._seed + self._epoch).shuffle(idx)
-        self._order = idx[self._shard_index :: self._shard_count]
+        self._order = idx[self._epoch_offset(self._epoch) :: self._shard_count]
         self._pos = 0
         self._epoch += 1  # NOTE: incremented AFTER building; restore compensates with epoch - 1
 
@@ -260,7 +268,7 @@ class IndexedCursor:
         if dataset_state is not None and not isinstance(dataset_state, dict):
             raise ValueError(f"{self._label}: dataset.cursor_state_dict() must return a state dictionary")
         return {
-            "version": _CURSOR_VERSION,
+            "version": 2 if self._continuous_shards else _CURSOR_VERSION,
             # LEGACY KEY NAMES. Persisted in existing DPO checkpoints; the Python parameters are
             # shard_index/shard_count but the on-disk contract is deliberately NOT renamed.
             "rank": self._shard_index,
@@ -291,7 +299,7 @@ class IndexedCursor:
         if self._cursor_resume == "off":
             return False
         version = _require_exact_int(state.get("version"), field=f"{self._label} cursor version")
-        if version != _CURSOR_VERSION:
+        if version != (2 if self._continuous_shards else _CURSOR_VERSION):
             raise ValueError(f"unsupported {self._label} cursor version {version}")
         for key in ("rank", "world_size", "seed", "dataset_len"):
             _require_exact_int(state.get(key), field=f"{self._label} cursor {key}")
@@ -323,7 +331,7 @@ class IndexedCursor:
                 # `epoch` was built with `seed + epoch - 1`. Off by one here silently resumes into a
                 # DIFFERENT permutation while every validity check above still passes.
                 random.Random(self._seed + epoch - 1).shuffle(full)
-            order = full[self._shard_index :: self._shard_count]
+            order = full[self._epoch_offset(epoch - 1) :: self._shard_count]
         if position > len(order):
             raise ValueError(f"{self._label} cursor position exceeds its shard order")
         _, load = self._dataset_cursor_hooks()
@@ -338,7 +346,11 @@ class IndexedCursor:
         # Recomputed, never serialized: adding a key to a versioned schema would silently break
         # checkpoints written by the previous format while `version` still claimed 1.
         order_len = len(range(self._shard_index, len(self._dataset), self._shard_count))
-        self._consumed = 0 if epoch == 0 else (epoch - 1) * order_len + position
+        if self._continuous_shards:
+            prior = len(range(self._shard_index, max(0, epoch - 1) * len(self._dataset), self._shard_count))
+            self._consumed = prior + position
+        else:
+            self._consumed = 0 if epoch == 0 else (epoch - 1) * order_len + position
         return True
 
 

@@ -258,8 +258,11 @@ class AdapterCheckpointCodec:
         expected = self.metadata(optimizer)
         for key in ("protocol", "identity", "topology", "parameters"):
             saved_value, expected_value = metadata.get(key), expected[key]
-            if key == "topology" and purpose != "resume" and valid_adapter_topology(saved_value):
-                continue
+            if key == "topology":
+                if not valid_adapter_topology(saved_value):
+                    raise ValueError("invalid adapter checkpoint topology")
+                if purpose != "resume":
+                    continue
             if key == "identity":
                 if not isinstance(saved_value, Mapping):
                     raise ValueError("adapter checkpoint identity must be a mapping")

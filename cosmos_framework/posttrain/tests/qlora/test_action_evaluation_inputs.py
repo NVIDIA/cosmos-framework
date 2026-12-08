@@ -370,6 +370,7 @@ def test_entrypoints_install_wrapper_before_objective_captures_packer(tmp_path, 
 
     config = cfg()
     config.rl.seed = 17
+    config.rl.replicated_data_parallel = False
     config.model.backbone_adaptation.mode = "bf16_frozen"
     original = AlpamayoSFTPacker.__new__(AlpamayoSFTPacker)
     original.__dict__.update(vars(Packer()))
@@ -391,7 +392,7 @@ def test_entrypoints_install_wrapper_before_objective_captures_packer(tmp_path, 
         config.objective_factory: objective,
     }
     monkeypatch.setattr(action_common, "load_factory", factories.__getitem__)
-    monkeypatch.setattr(action_common, "validate_config", lambda _: config.rl)
+    monkeypatch.setattr(action_common, "validate_config", lambda _, **kwargs: config.rl)
     monkeypatch.setattr(action_sft, "prepare_sources", lambda _: (source, source))
     monkeypatch.setattr(
         entry, "pin_run_attempt", lambda *_: SimpleNamespace(out_dir=str(tmp_path / "native"), resume_checkpoint=None)
@@ -413,6 +414,7 @@ def test_entrypoints_install_wrapper_before_objective_captures_packer(tmp_path, 
     )
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
     with pytest.raises(ReachedObjective):
         if entrypoint == "train":
             action_sft.run(config, config_path="fixture", opts=[])

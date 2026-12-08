@@ -47,8 +47,21 @@ def trainer(net):
 def run_rank(rank, directory, rows, expected):
     dist.init_process_group("gloo", rank=rank, world_size=2, init_method=f"file://{directory}/rendezvous")
     try:
-        shard = rows[:1] if rank == 0 else rows[1:]
+        from types import SimpleNamespace
+
+        from cosmos_framework.posttrain.entrypoints.action_common import preserved_evaluation
+        from cosmos_framework.posttrain.utils.dist import broadcast_from_rank0
+
+        def score():
+            with preserved_evaluation(SimpleNamespace(net=local), 1234):
+                torch.rand(1)
+                return local.training
+
         local = model(True)
+        rng = torch.get_rng_state()
+        assert broadcast_from_rank0(score) is False
+        assert local.training and torch.equal(torch.get_rng_state(), rng)
+        shard = rows[:1] if rank == 0 else rows[1:]
         control = trainer(local)
         frozen = local.weight.detach().clone()
         for _ in range(2):
@@ -90,3 +103,31 @@ def test_two_ranks_unequal_counts_and_resume(tmp_path):
     torch.testing.assert_close(single.bias, expected)
     with pytest.raises(ValueError, match="topology"):
         single._cosmos_adapter_checkpoint_codec.validate_metadata(metadata, trainer(single).opt, purpose="resume")
+
+
+@pytest.mark.parametrize("world", [2, 4])
+def test_uneven_epochs_match_unsharded_stream_and_restore(world):
+    from cosmos_framework.posttrain.roles.env.cursor import IndexedCursor
+
+    class Rows(list):
+        def cursor_fingerprint(self):
+            return "eleven"
+
+    source = Rows(range(11))
+
+    def cursors():
+        return [
+            IndexedCursor(source, shard_index=i, shard_count=world, continuous_shards=True, shuffle=True, seed=42)
+            for i in range(world)
+        ]
+
+    reference = IndexedCursor(source, shuffle=True, seed=42)
+    shards = cursors()
+    for _ in range(9):
+        assert [c.next_index() for c in shards] == [reference.next_index() for _ in range(world)]
+    restored = cursors()
+    for rank, cursor in enumerate(restored):
+        cursor.load_state_dict(shards[rank].state_dict())
+        assert cursor.consumed == 9
+    for _ in range(7):
+        assert [c.next_index() for c in restored] == [reference.next_index() for _ in range(world)]
