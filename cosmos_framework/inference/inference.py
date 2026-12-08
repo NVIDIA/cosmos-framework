@@ -43,6 +43,7 @@ from cosmos_framework.inference.common.args import (
     SampleOutput,
     SampleOutputs,
     SetupArgs,
+    _normalize_dotlist_overrides,
 )
 from cosmos_framework.inference.common.auto_fps import attach_auto_camera_fps, auto_camera_fps
 from cosmos_framework.inference.common.inference import (
@@ -1628,6 +1629,15 @@ class OmniInference(Inference):
             if not setup_args.config_file:
                 raise ValueError("'config_file' is required")
 
+            experiment_overrides = _normalize_dotlist_overrides(setup_args.experiment_overrides)
+            cudnn_overrides = (
+                [
+                    f"trainer.cudnn.deterministic={setup_args.cudnn_deterministic}",
+                    f"trainer.cudnn.benchmark={not setup_args.cudnn_deterministic}",
+                ]
+                if setup_args.cudnn_deterministic is not None
+                else []
+            )
             Cosmos3OmniModel.before_load_model()
             model, config = load_model_from_checkpoint(
                 experiment_name=setup_args.experiment,
@@ -1639,7 +1649,8 @@ class OmniInference(Inference):
                 quantization_config=attrs.asdict(quantization_config),
                 load_ema_to_reg=setup_args.use_ema_weights,
                 experiment_opts=[
-                    *setup_args.experiment_overrides,
+                    *experiment_overrides,
+                    *cudnn_overrides,
                     f"model.config.rectified_flow_inference_config.scheduler_type={sampler_override}",
                     f"model.config.attention_io_layout={attention_io_layout}",
                 ],
@@ -1749,6 +1760,7 @@ class OmniInference(Inference):
                 parallelism_config=parallelism_config,
                 compile_config=compile_config,
                 quantization_config=quantization_config,
+                cudnn_deterministic=bool(setup_args.cudnn_deterministic),
             )
             # The training dataloaders that carry the caption layout do not travel with an
             # exported checkpoint, so the exporter records the answer as top-level keys in

@@ -307,6 +307,8 @@ class RobolabPolicyConfig:
     action_space: ActionSpace = "joint_pos"
     use_state: bool = True
     history_length: int = 1
+    cudnn_deterministic: bool = True
+    cudnn_benchmark: bool = False
 
 
 class RobolabServerArgs(pydantic.BaseModel):
@@ -343,6 +345,8 @@ class RobolabServerArgs(pydantic.BaseModel):
     """Base generation seed used to initialize the request RNG."""
     deterministic_seed: bool = False
     """Use the same seed for every request. If false, advance a NumPy RNG seeded by --seed."""
+    cudnn_deterministic: bool = True
+    """Select deterministic cuDNN convolution kernels and disable cuDNN autotuning across restarts."""
     guidance: float = 3.0
     """Guidance scale for denoising."""
     guidance_interval: GuidanceInterval | None = None
@@ -461,6 +465,8 @@ class RobolabPolicyService:
             action_space=args.action_space,
             use_state=bool(args.use_state),
             history_length=int(args.history_length),
+            cudnn_deterministic=bool(torch.backends.cudnn.deterministic),
+            cudnn_benchmark=bool(torch.backends.cudnn.benchmark),
         )
         if self.cfg.history_length < (1 if self.cfg.use_state else 0):
             raise ValueError("--history-length must be >= 1 when --use-state is true")
@@ -478,7 +484,8 @@ class RobolabPolicyService:
             f"image={self.cfg.image_height}x{self.cfg.image_width} fps={self.cfg.conditioning_fps} "
             f"guidance={self.cfg.guidance} guidance_interval={self.cfg.guidance_interval} "
             f"num_steps={self.cfg.num_steps} shift={self.cfg.shift} "
-            f"seed={self.cfg.seed} deterministic_seed={self.cfg.deterministic_seed}"
+            f"seed={self.cfg.seed} deterministic_seed={self.cfg.deterministic_seed} "
+            f"cudnn_deterministic={self.cfg.cudnn_deterministic} cudnn_benchmark={self.cfg.cudnn_benchmark}"
         )
 
     def _build_setup_args(self, args: RobolabServerArgs, parallelism_overrides: dict[str, int]) -> OmniSetupArgs:
@@ -490,6 +497,7 @@ class RobolabPolicyService:
             "output_dir": args.output_dir or _DEFAULT_ROBOLAB_OUTPUT_DIR,
             "sampler": args.sampler,
             "guardrails": False,
+            "cudnn_deterministic": args.cudnn_deterministic,
             **parallelism_overrides,
         }
         if args.experiment is not None:

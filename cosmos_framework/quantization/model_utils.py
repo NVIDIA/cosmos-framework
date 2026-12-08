@@ -90,8 +90,13 @@ class LinearView(nn.Module):
         cache = getattr(fused, "_view_cache", None)
         if cache is None or cache[0] is not x:
             # One quantized GEMM per unique activation tensor (q/k/v share this).
-            fused._view_cache = (x, fused(x))
-        return self._slice(fused._view_cache[1])
+            cache = (x, fused(x), set(fused.key_to_out_features))
+            fused._view_cache = cache
+        _, stacked, remaining = cache
+        remaining.discard(self.key)
+        if not remaining:
+            fused._view_cache = None
+        return self._slice(stacked)
 
     def _raw_weight(self) -> torch.Tensor:
         fused = self._fused

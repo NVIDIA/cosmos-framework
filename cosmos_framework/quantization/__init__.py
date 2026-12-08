@@ -10,6 +10,7 @@ with a different :class:`Sampler`.
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
@@ -28,6 +29,8 @@ from .checkpoint_io import (
 )
 from .metadata import collect_quantization_metadata, write_quantization_metadata
 from .model_utils import temporary_fuse_named_linears
+from .nvfp4 import build_nvfp4_quant_config, export_nvfp4_transformer
+from .nvfp4_recipe import validate_recipe
 
 FP8_E4M3_MAX = 448.0
 
@@ -111,6 +114,68 @@ class _StubVAE:
         self.config = types.SimpleNamespace(scale_factor_temporal=temporal, scale_factor_spatial=spatial)
 
 
+_ATTENTION = r"net\.language_model\.model\.layers\.(\d+)\.self_attn$"
+_QKV = (_ATTENTION, "qkv_proj", ["q_proj", "k_proj", "v_proj"])
+
+
+class _FP8Recipe:
+    metadata = {"format": "fp8"}
+    write_modelopt_state = True
+    export_transformer = staticmethod(_export.export_quantized_transformer)
+
+    def layer_count(self, model, mixed_precision_steps):
+        return _calib.count_gen_layers(model)
+
+    def staging_dir(self, output_dir, profile, mixed_precision_steps):
+        return output_dir.parent / f".quantized_transformer_{profile}.tmp"
+
+    def calibrate(self, model, depth, quantize_reasoner, algo, forward_loop):
+        skip = _calib.build_filter(num_gen_layers=depth, quantize_language_model=quantize_reasoner)
+        config = _calib.build_quant_config(model, algo, skip_filter=skip)
+        with temporary_fuse_named_linears(model, *_QKV):
+            mtq.quantize(model, config, forward_loop)
+        return config
+
+
+@dataclass(frozen=True)
+class _NVFP4Recipe:
+    fp8_last_k_layers: int
+    write_modelopt_state = False
+
+    @property
+    def metadata(self):
+        return {"format": "nvfp4", "fp8_last_k_layers": self.fp8_last_k_layers}
+
+    def staging_dir(self, output_dir, profile, mixed_precision_steps):
+        validate_recipe("nvfp4", self.fp8_last_k_layers, mixed_precision_steps)
+        if output_dir.exists():
+            raise FileExistsError(f"Choose a fresh output_dir to preserve {output_dir}")
+        stage = output_dir.parent / f".{output_dir.name}.quantized_transformer_{profile}.tmp"
+        if stage.exists():
+            raise FileExistsError(f"Quantization staging directory already exists: {stage}")
+        return stage
+
+    def layer_count(self, model, mixed_precision_steps):
+        depth = len(model.net.language_model.model.layers)
+        validate_recipe("nvfp4", self.fp8_last_k_layers, mixed_precision_steps, depth)
+        return depth
+
+    def calibrate(self, model, depth, quantize_reasoner, algo, forward_loop):
+        groups = (
+            _QKV,
+            (_ATTENTION, "qkv_proj_moe_gen", ["q_proj_moe_gen", "k_proj_moe_gen", "v_proj_moe_gen"]),
+            (r"net\.language_model\.model\.layers\.(\d+)\.mlp(?:_moe_gen)?$", "gate_up_proj", ["gate_proj", "up_proj"]),
+        )
+        with ExitStack() as stack:
+            for group in groups:
+                stack.enter_context(temporary_fuse_named_linears(model, *group))
+            config = build_nvfp4_quant_config(model, depth, self.fp8_last_k_layers, quantize_reasoner, algo)
+            mtq.quantize(model, config, forward_loop)
+        return config
+
+    export_transformer = staticmethod(export_nvfp4_transformer)
+
+
 def quantize_fp8_checkpoint(
     *,
     model_name_or_path: str | Path,
@@ -149,9 +214,51 @@ def quantize_fp8_checkpoint(
     ``quantization_metadata.json`` records the producing environment, source
     identity, and calibration recipe independently of inherited source configs.
     """
+    return _quantize_checkpoint(
+        _FP8Recipe(),
+        model_name_or_path=model_name_or_path,
+        output_dir=output_dir,
+        sampler=sampler,
+        shape=shape,
+        profile=profile,
+        num_samples=num_samples,
+        quant_algo=quant_algo,
+        seed=seed,
+        negative_prompt=negative_prompt,
+        fps=fps,
+        quantize_language_model=quantize_language_model,
+        i2v_cond_dir=i2v_cond_dir,
+        i2v_cond_dataset=i2v_cond_dataset,
+        keep_model=keep_model,
+        calibration_behavior=calibration_behavior,
+        mixed_precision_steps=mixed_precision_steps,
+    )
+
+
+def _quantize_checkpoint(
+    recipe: _FP8Recipe | _NVFP4Recipe,
+    *,
+    model_name_or_path: str | Path,
+    output_dir: str | Path,
+    sampler: Sampler,
+    shape: Shape,
+    profile: str = "t2v",
+    num_samples: int = 8,
+    quant_algo: str = "max",
+    seed: int = 0,
+    negative_prompt: str = "",
+    fps: float = 24.0,
+    quantize_language_model: bool = True,
+    i2v_cond_dir: str | Path | None = None,
+    i2v_cond_dataset: str | None = None,
+    keep_model: bool = False,
+    calibration_behavior: Literal["framework", "legacy"] = "framework",
+    mixed_precision_steps: int = 3,
+):
     input_dir, output_dir = resolve_checkpoint_path(model_name_or_path), Path(output_dir)
     if profile not in ("t2v", "t2i", "i2v"):
         raise ValueError(f"profile must be t2v/t2i/i2v, got {profile!r}")
+    staging_dir = recipe.staging_dir(output_dir, profile, mixed_precision_steps)
     i2v = profile == "i2v"
     legacy_behavior = calibration_behavior == "legacy"
 
@@ -167,7 +274,7 @@ def quantize_fp8_checkpoint(
         scheduler = model.fixed_step_sampler or model.sampler
     vae = model.tokenizer_vision_gen if i2v else _StubVAE()
 
-    num_gen_layers = _calib.count_gen_layers(model)
+    num_gen_layers = recipe.layer_count(model, mixed_precision_steps)
     print(f"[init] gen_layers={num_gen_layers} profile={profile} sampler={sampler.label!r}")
 
     prompts = _calib.prepare_calibration_prompts(num_samples=num_samples)
@@ -193,7 +300,7 @@ def quantize_fp8_checkpoint(
         source=model_name_or_path,
         input_dir=input_dir,
         recipe={
-            "format": "fp8",
+            **recipe.metadata,
             "profile": profile,
             "shape": asdict(shape),
             "sampler": asdict(sampler),
@@ -236,32 +343,32 @@ def quantize_fp8_checkpoint(
         use_legacy_scheduler=legacy_behavior,
     )
 
-    skip_filter = _calib.build_filter(
-        num_gen_layers=num_gen_layers,
-        quantize_language_model=quantize_language_model,
-    )
-    quant_cfg = _calib.build_quant_config(model, quant_algo, skip_filter=skip_filter)
-
-    print(f"[quant] format=fp8 algo={quant_algo}")
-    with temporary_fuse_named_linears(
-        model, r"net\.language_model\.model\.layers\.(\d+)\.self_attn$", "qkv_proj", ["q_proj", "k_proj", "v_proj"]
-    ):
-        mtq.quantize(model, quant_cfg, forward_loop)
+    print(f"[quant] format={recipe.metadata['format']} algo={quant_algo}")
+    quant_cfg = recipe.calibrate(model, num_gen_layers, quantize_language_model, quant_algo, forward_loop)
     mtq.print_quant_summary(model)
-
-    staging_dir = output_dir.parent / f".quantized_transformer_{profile}.tmp"
-    _export.export_quantized_transformer(
+    recipe.export_transformer(
         model,
         staging_dir,
         transformer_dir,
         mixed_precision_steps=mixed_precision_steps,
         modelopt_config=quant_cfg,
     )
-    _export.assemble_output_dir(input_dir, output_dir, staging_dir)
+    _export.assemble_output_dir(input_dir, output_dir, staging_dir, write_modelopt_state=recipe.write_modelopt_state)
     write_quantization_metadata(output_dir, metadata)
 
     print(f"[done] {output_dir}")
     return (output_dir, model) if keep_model else output_dir
+
+
+def quantize_nvfp4_checkpoint(*, fp8_last_k_layers: int = 0, **kwargs):
+    """Export NVFP4 generator weights with an optional FP8 tail and FP8 reasoner.
+
+    Accepts the calibration arguments of :func:`quantize_fp8_checkpoint`.
+    ``fp8_last_k_layers`` counts final generator blocks, not diffusion steps.
+    Set ``quantize_language_model=False`` to retain the BF16 reasoner, and
+    ``mixed_precision_steps=0`` for native activations at every diffusion step.
+    """
+    return _quantize_checkpoint(_NVFP4Recipe(fp8_last_k_layers), **kwargs)
 
 
 def diffusers_input_scales(model) -> dict[str, torch.Tensor]:
@@ -287,6 +394,7 @@ __all__ = [
     "SAMPLER_IMAGE_BASE",
     "SAMPLER_DISTILLED",
     "quantize_fp8_checkpoint",
+    "quantize_nvfp4_checkpoint",
     "diffusers_input_scales",
     "load_transformer",
     "load_legacy_scheduler",
