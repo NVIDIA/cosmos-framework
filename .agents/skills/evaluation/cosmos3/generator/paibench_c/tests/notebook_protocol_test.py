@@ -2509,9 +2509,288 @@ PY
     ns["ensure_paibench_evaluator"](eval_root=eval_root, eval_venv=eval_venv, allow_download=True)
     assert not stray_tmp.exists()
 
-    # 4. Missing get_checkpoint.sh fails cleanly when an actual download is required.
+    # 4. Partial repair succeeds when all REQUIRED artifacts are valid even if get_checkpoint.sh emits non-UTF-8
+    #    bytes and exits non-zero on an already-healthy artifact (e.g. HF CLI failing with exit 37).
+    dover_live = eval_root / "checkpoint" / "DOVER" / "DOVER.pth"
+    gdino_marker = eval_root / "checkpoint" / "IDEA-Research" / "grounding-dino-tiny" / "model.safetensors"
+    gdino_orig_bytes = gdino_marker.read_bytes()
+    dover_live.unlink()
+    _write_executable(
+        eval_root / "get_checkpoint.sh",
+        """#!/usr/bin/env bash
+python3 - <<'PY'
+import pathlib, sys, zipfile
+for rel, sz in (
+    ("checkpoint/sam2/sam2_hiera_large.pt", 1_111_000),
+    ("checkpoint/DOVER/DOVER.pth", 1_060_000),
+    ("checkpoint/video_depth_anything/video_depth_anything_vits.pth", 1_222_000),
+):
+    p = pathlib.Path(rel)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(p, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("archive/version", "3\\n")
+        zf.writestr("archive/data.pkl", b"\\x80\\x02}}q\\x00.")
+        zf.writestr("archive/data/0", b"\\x00" * sz)
+sys.stderr.buffer.write(b"hf download failed: \\xff\\xfe endpoint unreachable\\n")
+PY
+exit 37
+""",
+    )
+    ns["ensure_paibench_evaluator"](eval_root=eval_root, eval_venv=eval_venv, allow_download=True)
+    assert dover_live.is_file()
+    assert healthy_sam2.read_bytes() == sam2_orig_bytes
+    assert healthy_vda.read_bytes() == vda_orig_bytes
+    assert gdino_marker.read_bytes() == gdino_orig_bytes
+    assert not list(eval_root.glob(".paibench_ckpt_stage_*"))
+
+    # 5. Even if get_checkpoint.sh exits 0 (no set -e: early wget failed with 503, final hf command succeeded
+    #    and flooded >3000 chars of progress), retain BOTH stdout/stderr excerpts AND a full untruncated log file,
+    #    and promote NOTHING when any required artifact is missing.
+    dover_live.unlink()
+    healthy_sam2.unlink()
+    _write_executable(
+        eval_root / "get_checkpoint.sh",
+        """#!/usr/bin/env bash
+python3 - <<'PY'
+import pathlib, sys, zipfile
+p = pathlib.Path("checkpoint/DOVER/DOVER.pth")
+p.parent.mkdir(parents=True, exist_ok=True)
+with zipfile.ZipFile(p, "w", compression=zipfile.ZIP_STORED) as zf:
+    zf.writestr("archive/version", "3\\n")
+    zf.writestr("archive/data.pkl", b"\\x80\\x02}}q\\x00.")
+    zf.writestr("archive/data/0", b"\\x00" * 1_060_000)
+sys.stdout.write("stdout: hf fallback ran after wget failure\\n")
+sys.stderr.write("wget sam2 failed: 503 Service Unavailable\\n")
+sys.stderr.write("P" * 1200 + "\\nMIDDLE_DIAGNOSTIC_TOKEN\\n" + "Q" * 2000 + "\\n")
+PY
+exit 0
+""",
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        ns["ensure_paibench_evaluator"](eval_root=eval_root, eval_venv=eval_venv, allow_download=True)
+    err_msg = str(exc_info.value)
+    assert "503 Service Unavailable" in err_msg
+    assert "stdout: hf fallback ran after wget failure" in err_msg
+    assert "sam2_hiera_large.pt" in err_msg
+    assert "full log: " in err_msg
+    log_path_str = err_msg.split("full log: ", 1)[1].split(";", 1)[0].split(").", 1)[0].strip()
+    full_log_path = Path(log_path_str)
+    assert full_log_path.is_file()
+    full_log_text = full_log_path.read_text(encoding="utf-8")
+    assert "503 Service Unavailable" in full_log_text
+    assert "MIDDLE_DIAGNOSTIC_TOKEN" in full_log_text
+    assert "stdout: hf fallback ran after wget failure" in full_log_text
+    # Neither missing weight was promoted; untouched healthy artifacts remain intact.
+    assert not dover_live.exists()
+    assert not healthy_sam2.exists()
+    assert healthy_vda.read_bytes() == vda_orig_bytes
+    assert gdino_marker.read_bytes() == gdino_orig_bytes
+
+    # 6. Promotion failure on a later weight rolls back earlier promoted weights cleanly (atomic set repair),
+    #    and a rollback failure on one artifact (e.g. GroundingDINO) still rolls back earlier promoted ZIPs
+    #    and reports BOTH the original failure and the rollback error.
+    _write_executable(
+        eval_root / "get_checkpoint.sh",
+        """#!/usr/bin/env bash
+python3 - <<'PY'
+import json, pathlib, struct, zipfile
+for rel, sz in (
+    ("checkpoint/sam2/sam2_hiera_large.pt", 1_111_000),
+    ("checkpoint/DOVER/DOVER.pth", 1_060_000),
+):
+    p = pathlib.Path(rel)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(p, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("archive/version", "3\\n")
+        zf.writestr("archive/data.pkl", b"\\x80\\x02}}q\\x00.")
+        zf.writestr("archive/data/0", b"\\x00" * sz)
+gd = pathlib.Path("checkpoint/IDEA-Research/grounding-dino-tiny")
+gd.mkdir(parents=True, exist_ok=True)
+for cfg in ("config.json", "preprocessor_config.json", "tokenizer_config.json", "special_tokens_map.json", "tokenizer.json"):
+    (gd / cfg).write_text("{}", encoding="utf-8")
+hdr = json.dumps({"w": {"dtype": "F32", "shape": [32], "data_offsets": [0, 128]}}).encode("utf-8")
+with (gd / "model.safetensors").open("wb") as fh:
+    fh.write(struct.pack("<Q", len(hdr)))
+    fh.write(hdr)
+    fh.write(b"\\x00" * 128)
+PY
+exit 0
+""",
+    )
+    real_replace = os.replace
+
+    def _fail_on_dover(src, dst):
+        if Path(dst).name == "DOVER.pth" and not Path(src).name.startswith(".DOVER"):
+            raise OSError("simulated rename failure on DOVER.pth")
+        return real_replace(src, dst)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ns["os"], "replace", _fail_on_dover)
+        with pytest.raises(OSError, match="simulated rename failure on DOVER.pth"):
+            ns["ensure_paibench_evaluator"](eval_root=eval_root, eval_venv=eval_venv, allow_download=True)
+    # SAM2 promotion was rolled back when DOVER promotion failed!
+    assert not healthy_sam2.exists()
+    assert not dover_live.exists()
+
+    # Corrupt live GroundingDINO so all 3 (SAM2, DOVER, GroundingDINO) need promotion; fail BOTH
+    # GroundingDINO promotion AND GroundingDINO backup restore -> SAM2 & DOVER must STILL roll back!
+    live_gdino_dir = eval_root / "checkpoint" / "IDEA-Research" / "grounding-dino-tiny"
+    (live_gdino_dir / "model.safetensors").write_bytes(b"corrupt")
+
+    def _fail_gdino_promote_and_restore(src, dst):
+        if Path(dst).name == "grounding-dino-tiny":
+            if Path(src).name.startswith(".grounding-dino-tiny.old_"):
+                raise PermissionError("simulated gdino restore failure")
+            raise PermissionError("simulated gdino promote failure")
+        return real_replace(src, dst)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ns["os"], "replace", _fail_gdino_promote_and_restore)
+        with pytest.raises(RuntimeError) as rb_exc:
+            ns["ensure_paibench_evaluator"](eval_root=eval_root, eval_venv=eval_venv, allow_download=True)
+    rb_msg = str(rb_exc.value)
+    assert "simulated gdino promote failure" in rb_msg
+    assert "simulated gdino restore failure" in rb_msg
+    assert not healthy_sam2.exists()
+    assert not dover_live.exists()
+
+    # 7. Restore sam2, place a stray regular file at live_gdino, and verify failed download retains exit-37
+    #    diagnostic, does NOT crash with FileExistsError, and preserves + reports the staged HF .cache.
+    healthy_sam2.write_bytes(sam2_orig_bytes)
+    shutil.rmtree(eval_root / "checkpoint" / "IDEA-Research")
+    (eval_root / "checkpoint" / "IDEA-Research").mkdir(parents=True, exist_ok=True)
+    live_gdino_file = eval_root / "checkpoint" / "IDEA-Research" / "grounding-dino-tiny"
+    live_gdino_file.write_bytes(b"stray-file-blocking-dir")
+    _write_executable(
+        eval_root / "get_checkpoint.sh",
+        """#!/usr/bin/env bash
+mkdir -p checkpoint/IDEA-Research/grounding-dino-tiny/.cache/huggingface/download
+printf '%s' 'partial-after-37' > checkpoint/IDEA-Research/grounding-dino-tiny/.cache/huggingface/download/model.safetensors.incomplete
+echo "hf download failed with 37" >&2
+exit 37
+""",
+    )
+    with pytest.raises(RuntimeError, match="status 37") as gdino_file_exc:
+        ns["ensure_paibench_evaluator"](eval_root=eval_root, eval_venv=eval_venv, allow_download=True)
+    gdino_file_msg = str(gdino_file_exc.value)
+    assert "hf download failed with 37" in gdino_file_msg
+    assert "retained staged HF cache at " in gdino_file_msg
+    retained_cache_1 = Path(gdino_file_msg.split("retained staged HF cache at ", 1)[1].split(" (", 1)[0])
+    assert (retained_cache_1 / "huggingface" / "download" / "model.safetensors.incomplete").read_bytes() == (
+        b"partial-after-37"
+    )
+    assert live_gdino_file.is_file()
+
+    # 8. Regular file blocking live_gdino/.cache ALSO retains staged resume data and reports its path.
+    live_gdino_file.unlink()
+    live_gdino_dir.mkdir(parents=True, exist_ok=True)
+    live_cache_file = live_gdino_dir / ".cache"
+    live_cache_file.write_bytes(b"regular-file-at-cache")
+    with pytest.raises(RuntimeError, match="status 37") as cache_file_exc:
+        ns["ensure_paibench_evaluator"](eval_root=eval_root, eval_venv=eval_venv, allow_download=True)
+    cache_file_msg = str(cache_file_exc.value)
+    assert "hf download failed with 37" in cache_file_msg
+    assert "retained staged HF cache at " in cache_file_msg
+    retained_cache_2 = Path(cache_file_msg.split("retained staged HF cache at ", 1)[1].split(" (", 1)[0])
+    assert (retained_cache_2 / "huggingface" / "download" / "model.safetensors.incomplete").read_bytes() == (
+        b"partial-after-37"
+    )
+    assert live_cache_file.read_bytes() == b"regular-file-at-cache"
+    live_cache_file.unlink()
+
+    # 9. Unreadable staged .cache (chmod 000) does NOT mask exit 37 with PermissionError and retains cache.
+    if os.geteuid() != 0:
+        _write_executable(
+            eval_root / "get_checkpoint.sh",
+            """#!/usr/bin/env bash
+mkdir -p checkpoint/IDEA-Research/grounding-dino-tiny/.cache/huggingface
+printf '%s' 'locked-partial' > checkpoint/IDEA-Research/grounding-dino-tiny/.cache/huggingface/part
+chmod 000 checkpoint/IDEA-Research/grounding-dino-tiny/.cache
+echo "hf download failed with 37" >&2
+exit 37
+""",
+        )
+        retained_cache_3: Path | None = None
+        try:
+            with pytest.raises(RuntimeError, match="status 37") as unreadable_cache_exc:
+                ns["ensure_paibench_evaluator"](eval_root=eval_root, eval_venv=eval_venv, allow_download=True)
+            unreadable_msg = str(unreadable_cache_exc.value)
+            assert "hf download failed with 37" in unreadable_msg
+            assert "retained staged HF cache at " in unreadable_msg
+            retained_cache_3 = Path(unreadable_msg.split("retained staged HF cache at ", 1)[1].split(" (", 1)[0])
+            assert retained_cache_3.exists()
+        finally:
+            if retained_cache_3 is not None and retained_cache_3.exists():
+                os.chmod(retained_cache_3, 0o700)
+
+    # 10. Cross-filesystem EXDEV when seeding live_hf_cache uses atomic os.rename (never shutil.move
+    #     copy-then-delete), so even with a non-writable cache subdirectory the intact live cache is
+    #     completely untouched and never partially deleted or overwritten on failure.
+    shutil.rmtree(live_gdino_dir, ignore_errors=True)
+    live_cache_dir = live_gdino_dir / ".cache" / "huggingface"
+    live_cache_dir.mkdir(parents=True, exist_ok=True)
+    (live_cache_dir / "entry_a.bin").write_bytes(b"entry-a-intact")
+    (live_cache_dir / "entry_b.bin").write_bytes(b"entry-b-intact")
+    real_os_rename = os.rename
+
+    def _exdev_on_live_cache(src, dst, *args, **kwargs):
+        if Path(src) == live_gdino_dir / ".cache":
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return real_os_rename(src, dst, *args, **kwargs)
+
+    _write_executable(
+        eval_root / "get_checkpoint.sh",
+        """#!/usr/bin/env bash
+mkdir -p checkpoint/IDEA-Research/grounding-dino-tiny/.cache/huggingface
+printf '%s' 'new-staged-cache' > checkpoint/IDEA-Research/grounding-dino-tiny/.cache/huggingface/staged.part
+echo "hf download failed with 37" >&2
+exit 37
+""",
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "rename", _exdev_on_live_cache)
+        with pytest.raises(RuntimeError, match="status 37") as exdev_exc:
+            ns["ensure_paibench_evaluator"](eval_root=eval_root, eval_venv=eval_venv, allow_download=True)
+    assert "existing non-empty live cache" in str(exdev_exc.value)
+    assert (live_cache_dir / "entry_a.bin").read_bytes() == b"entry-a-intact"
+    assert (live_cache_dir / "entry_b.bin").read_bytes() == b"entry-b-intact"
+
+    # 11. Symlinked live_gdino target's .cache is NOT drained into staging on failed download.
+    shutil.rmtree(live_gdino_dir, ignore_errors=True)
+    symlink_target = tmp_path / "external_gdino_target"
+    (symlink_target / ".cache" / "huggingface").mkdir(parents=True, exist_ok=True)
+    (symlink_target / ".cache" / "huggingface" / "keep.part").write_bytes(b"symlink-target-cache")
+    live_gdino_dir.symlink_to(symlink_target)
+    _write_executable(
+        eval_root / "get_checkpoint.sh",
+        """#!/usr/bin/env bash
+echo "hf download failed with 37" >&2
+exit 37
+""",
+    )
+    with pytest.raises(RuntimeError, match="status 37"):
+        ns["ensure_paibench_evaluator"](eval_root=eval_root, eval_venv=eval_venv, allow_download=True)
+    assert (symlink_target / ".cache" / "huggingface" / "keep.part").read_bytes() == b"symlink-target-cache"
+    live_gdino_dir.unlink()
+
+    # 12. Normal missing GroundingDINO with exit 37 retains error AND persists HF .cache into live_gdino.
+    _write_executable(
+        eval_root / "get_checkpoint.sh",
+        """#!/usr/bin/env bash
+mkdir -p checkpoint/IDEA-Research/grounding-dino-tiny/.cache/huggingface/download
+printf '%s' 'partial-after-37' > checkpoint/IDEA-Research/grounding-dino-tiny/.cache/huggingface/download/model.safetensors.incomplete
+echo "hf download failed with 37" >&2
+exit 37
+""",
+    )
+    shutil.rmtree(live_gdino_dir, ignore_errors=True)
+    with pytest.raises(RuntimeError, match="status 37") as gdino_exc:
+        ns["ensure_paibench_evaluator"](eval_root=eval_root, eval_venv=eval_venv, allow_download=True)
+    assert "hf download failed with 37" in str(gdino_exc.value)
+    assert hf_resumable.read_bytes() == b"partial-after-37"
+
+    # 13. Missing get_checkpoint.sh fails cleanly when an actual download is required.
     (eval_root / "get_checkpoint.sh").unlink()
-    (eval_root / "checkpoint" / "DOVER" / "DOVER.pth").unlink()
     with pytest.raises(FileNotFoundError, match="get_checkpoint.sh"):
         ns["ensure_paibench_evaluator"](eval_root=eval_root, eval_venv=eval_venv, allow_download=True)
 

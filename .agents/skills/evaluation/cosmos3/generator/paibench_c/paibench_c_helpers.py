@@ -19,6 +19,7 @@ import signal
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import zipfile
@@ -1892,63 +1893,260 @@ def _repair_evaluator_checkpoints_staged(eval_root: Path, eval_python: Path, eva
     live_hf_cache = live_gdino / ".cache"
     staged_hf_cache = staged_gdino / ".cache"
     promoted_gdino = False
+    live_cache_staged = False
+    downloader_ran = False
+    cache_handled = False
+    retain_stage_dir = False
+
+    def _persist_staged_hf_cache() -> str | None:
+        nonlocal cache_handled, retain_stage_dir
+        if cache_handled:
+            return None
+        cache_handled = True
+        if gdino_valid or promoted_gdino or not (live_cache_staged or downloader_ran):
+            return None
+        try:
+            if not staged_hf_cache.is_dir() or staged_hf_cache.is_symlink():
+                return None
+        except OSError as exc:
+            retain_stage_dir = True
+            return f"retained staged HF cache at {staged_hf_cache} (cache inspection failed: {exc})"
+        try:
+            has_entries = any(staged_hf_cache.iterdir())
+        except OSError as exc:
+            retain_stage_dir = True
+            return f"retained staged HF cache at {staged_hf_cache} (could not inspect cache contents: {exc})"
+        if not has_entries:
+            return None
+        try:
+            if live_gdino.is_symlink() or (live_gdino.exists() and not live_gdino.is_dir()):
+                retain_stage_dir = True
+                return f"retained staged HF cache at {staged_hf_cache} (cannot move into non-directory {live_gdino})"
+            live_gdino.mkdir(parents=True, exist_ok=True)
+            if live_hf_cache.is_symlink():
+                live_hf_cache.unlink()
+            elif live_hf_cache.is_dir():
+                if any(live_hf_cache.iterdir()):
+                    retain_stage_dir = True
+                    return (
+                        f"retained staged HF cache at {staged_hf_cache} "
+                        f"(existing non-empty live cache at {live_hf_cache} was left untouched)"
+                    )
+                live_hf_cache.rmdir()
+            elif live_hf_cache.exists():
+                retain_stage_dir = True
+                return f"retained staged HF cache at {staged_hf_cache} (cannot replace non-directory {live_hf_cache})"
+            try:
+                os.rename(staged_hf_cache, live_hf_cache)
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+                tmp_live_cache = live_gdino / f".cache.tmp_{os.getpid()}"
+                shutil.rmtree(tmp_live_cache, ignore_errors=True)
+                try:
+                    shutil.copytree(staged_hf_cache, tmp_live_cache)
+                    os.rename(tmp_live_cache, live_hf_cache)
+                except OSError:
+                    shutil.rmtree(tmp_live_cache, ignore_errors=True)
+                    raise
+            return None
+        except OSError as exc:
+            retain_stage_dir = True
+            return f"retained staged HF cache at {staged_hf_cache} (move to {live_hf_cache} failed: {exc})"
+
     try:
-        if not gdino_valid and live_hf_cache.is_dir() and not live_hf_cache.is_symlink():
+        if (
+            not gdino_valid
+            and not live_gdino.is_symlink()
+            and live_hf_cache.is_dir()
+            and not live_hf_cache.is_symlink()
+        ):
             staged_gdino.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(live_hf_cache), str(staged_hf_cache))
+            try:
+                os.rename(live_hf_cache, staged_hf_cache)
+                live_cache_staged = True
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
 
         dl_env = _clean_subprocess_env(
             {
                 "PATH": f"{eval_venv / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}",
             }
         )
-        subprocess.run(
+        downloader_ran = True
+        dl_proc = subprocess.run(
             ["bash", str(get_ckpt_script)],
             cwd=str(stage_dir),
             env=dl_env,
-            check=True,
+            capture_output=True,
+            check=False,
         )
 
-        # Validate every needed staged artifact BEFORE promoting anything into eval_root.
+        # Validate every artifact required for this repair BEFORE promoting anything into eval_root.
+        # Even if get_checkpoint.sh exited non-zero on an already-healthy artifact (e.g. a cached
+        # GroundingDINO download failing while the needed PyTorch weights succeeded), promote the
+        # repair iff all required artifacts pass validation.
         missing_zips = [rel for rel in EVAL_ZIP_WEIGHT_RELPATHS if rel not in valid_zips]
+        validation_errors: list[tuple[str, Exception]] = []
         for rel_path in missing_zips:
-            verify_zip_weight_file(stage_dir / rel_path)
-        if not gdino_valid:
-            _verify_gdino_dir(staged_gdino, eval_python)
-
-        # Atomically promote only the missing/repaired weights; healthy live weights remain untouched.
-        for rel_path in missing_zips:
-            dst = eval_root / rel_path
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(stage_dir / rel_path, dst)
-
-        if not gdino_valid:
-            live_gdino.parent.mkdir(parents=True, exist_ok=True)
-            backup_gdino: Path | None = None
-            if live_gdino.exists() or live_gdino.is_symlink():
-                backup_gdino = live_gdino.parent / f".{live_gdino.name}.old_{os.getpid()}"
-                if backup_gdino.exists():
-                    shutil.rmtree(backup_gdino)
-                os.replace(live_gdino, backup_gdino)
             try:
+                verify_zip_weight_file(stage_dir / rel_path)
+            except Exception as exc:
+                validation_errors.append((rel_path, exc))
+        if not gdino_valid:
+            try:
+                _verify_gdino_dir(staged_gdino, eval_python)
+            except Exception as exc:
+                validation_errors.append((str(gdino_rel), exc))
+
+        if validation_errors:
+            first_label, first_exc = validation_errors[0]
+            stderr_raw = (dl_proc.stderr or b"").decode("utf-8", errors="replace")
+            stdout_raw = (dl_proc.stdout or b"").decode("utf-8", errors="replace")
+            stderr_text = stderr_raw.strip()
+            stdout_text = stdout_raw.strip()
+            log_path: Path | None = None
+            if stderr_text or stdout_text:
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        mode="w",
+                        encoding="utf-8",
+                        prefix=".paibench_get_checkpoint_failed_",
+                        suffix=".log",
+                        dir=str(eval_root),
+                        delete=False,
+                    ) as log_fh:
+                        log_fh.write(f"exit_status: {dl_proc.returncode}\n")
+                        log_fh.write("--- STDOUT ---\n")
+                        log_fh.write(stdout_raw)
+                        if stdout_raw and not stdout_raw.endswith("\n"):
+                            log_fh.write("\n")
+                        log_fh.write("--- STDERR ---\n")
+                        log_fh.write(stderr_raw)
+                        if stderr_raw and not stderr_raw.endswith("\n"):
+                            log_fh.write("\n")
+                        log_path = Path(log_fh.name)
+                except OSError:
+                    log_path = None
+            output_parts: list[str] = []
+            if stderr_text:
+                if len(stderr_text) > 1500:
+                    stderr_text = f"{stderr_text[:750]}\n...[truncated]...\n{stderr_text[-750:]}"
+                output_parts.append(f"stderr: {stderr_text}")
+            if stdout_text:
+                if len(stdout_text) > 1500:
+                    stdout_text = f"{stdout_text[:750]}\n...[truncated]...\n{stdout_text[-750:]}"
+                output_parts.append(f"stdout: {stdout_text}")
+            if log_path is not None:
+                output_parts.append(f"full log: {log_path}")
+            cache_note = _persist_staged_hf_cache()
+            if cache_note:
+                output_parts.append(cache_note)
+            detail_suffix = f"; {'; '.join(output_parts)}" if output_parts else ""
+            summary = "; ".join(f"{lbl}: {err}" for lbl, err in validation_errors)
+            raise RuntimeError(
+                f"Evaluator checkpoint repair failed (get_checkpoint.sh exited with status "
+                f"{dl_proc.returncode}{detail_suffix}). Required artifacts failed validation: {summary}"
+            ) from first_exc
+
+        if dl_proc.returncode != 0:
+            print(
+                f"Note: get_checkpoint.sh exited with status {dl_proc.returncode}, "
+                f"but all {len(missing_zips) + (0 if gdino_valid else 1)} required repair artifact(s) "
+                "passed validation and will be promoted."
+            )
+
+        # Atomically promote only the missing/repaired weights with full independent rollback on any
+        # promotion error; already-healthy live weights remain completely untouched.
+        promoted_zips: list[tuple[Path, Path | None, bool]] = []
+        backup_gdino: Path | None = None
+        try:
+            for rel_path in missing_zips:
+                dst = eval_root / rel_path
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                backup_zip: Path | None = None
+                if dst.exists() or dst.is_symlink():
+                    backup_zip = dst.parent / f".{dst.name}.old_{os.getpid()}"
+                    if backup_zip.is_symlink() or backup_zip.is_file():
+                        backup_zip.unlink()
+                    elif backup_zip.is_dir():
+                        shutil.rmtree(backup_zip)
+                    os.replace(dst, backup_zip)
+                    promoted_zips.append((dst, backup_zip, False))
+                os.replace(stage_dir / rel_path, dst)
+                if backup_zip is not None:
+                    promoted_zips[-1] = (dst, backup_zip, True)
+                else:
+                    promoted_zips.append((dst, None, True))
+
+            if not gdino_valid:
+                live_gdino.parent.mkdir(parents=True, exist_ok=True)
+                if live_gdino.exists() or live_gdino.is_symlink():
+                    backup_gdino = live_gdino.parent / f".{live_gdino.name}.old_{os.getpid()}"
+                    if backup_gdino.is_symlink() or backup_gdino.is_file():
+                        backup_gdino.unlink()
+                    elif backup_gdino.is_dir():
+                        shutil.rmtree(backup_gdino)
+                    os.replace(live_gdino, backup_gdino)
                 os.replace(staged_gdino, live_gdino)
                 promoted_gdino = True
-            except Exception:
-                if backup_gdino is not None and backup_gdino.exists() and not live_gdino.exists():
-                    os.replace(backup_gdino, live_gdino)
-                raise
-            if backup_gdino is not None and backup_gdino.exists():
+        except Exception as promote_exc:
+            rollback_errors: list[str] = []
+            if promoted_gdino or backup_gdino is not None:
+                try:
+                    if promoted_gdino and (live_gdino.exists() or live_gdino.is_symlink()):
+                        if live_gdino.is_symlink() or live_gdino.is_file():
+                            live_gdino.unlink(missing_ok=True)
+                        else:
+                            shutil.rmtree(live_gdino)
+                        promoted_gdino = False
+                    if backup_gdino is not None and (backup_gdino.exists() or backup_gdino.is_symlink()):
+                        if not live_gdino.exists() and not live_gdino.is_symlink():
+                            os.replace(backup_gdino, live_gdino)
+                except Exception as rb_exc:
+                    rollback_errors.append(f"{live_gdino}: {rb_exc}")
+
+            for dst, backup_zip, dst_promoted in reversed(promoted_zips):
+                try:
+                    if dst_promoted:
+                        if dst.is_symlink() or dst.is_file():
+                            dst.unlink(missing_ok=True)
+                        elif dst.is_dir():
+                            shutil.rmtree(dst)
+                    if backup_zip is not None and (backup_zip.exists() or backup_zip.is_symlink()):
+                        if not dst.exists() and not dst.is_symlink():
+                            os.replace(backup_zip, dst)
+                except Exception as rb_exc:
+                    rollback_errors.append(f"{dst}: {rb_exc}")
+
+            if rollback_errors:
+                cache_note = _persist_staged_hf_cache()
+                cache_suffix = f"; {cache_note}" if cache_note else ""
+                raise RuntimeError(
+                    f"Evaluator checkpoint promotion failed ({promote_exc}); "
+                    f"rollback also failed: {'; '.join(rollback_errors)}{cache_suffix}"
+                ) from promote_exc
+            raise
+
+        # All promotions succeeded; discard backups.
+        for _, backup_zip, _ in promoted_zips:
+            if backup_zip is not None:
+                if backup_zip.is_symlink() or backup_zip.is_file():
+                    backup_zip.unlink(missing_ok=True)
+                elif backup_zip.is_dir():
+                    shutil.rmtree(backup_zip, ignore_errors=True)
+        if backup_gdino is not None:
+            if backup_gdino.is_symlink() or backup_gdino.is_file():
+                backup_gdino.unlink(missing_ok=True)
+            elif backup_gdino.is_dir():
                 shutil.rmtree(backup_gdino, ignore_errors=True)
     finally:
-        # Persist both pre-existing AND newly created HF resumable .cache data if promotion did not complete.
-        if not gdino_valid and not promoted_gdino and staged_hf_cache.is_dir() and any(staged_hf_cache.iterdir()):
-            live_gdino.mkdir(parents=True, exist_ok=True)
-            if live_hf_cache.is_symlink():
-                live_hf_cache.unlink()
-            elif live_hf_cache.is_dir():
-                shutil.rmtree(live_hf_cache)
-            shutil.move(str(staged_hf_cache), str(live_hf_cache))
-        shutil.rmtree(stage_dir, ignore_errors=True)
+        cache_note = _persist_staged_hf_cache()
+        if cache_note:
+            print(f"Warning: {cache_note}", file=sys.stderr)
+        if not retain_stage_dir:
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def ensure_paibench_evaluator(
