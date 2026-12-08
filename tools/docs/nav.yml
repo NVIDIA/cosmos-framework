@@ -25,7 +25,7 @@ nav:
   - Inference & Deploy:
       - Run inference: inference.md
       - Prompt upsampling: prompt_upsampling.md
-      - Prompting the Reasoner: skills/cosmos3-inference-reasoning/references/prompt-guide.md
+      - Prompting the Reasoner: https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-reasoning/references/prompt-guide.md
       - World simulation:
           - Transfer-Auto: inference_auto.md
           - Sim-Auto: inference_sim_auto.md
@@ -37,12 +37,12 @@ nav:
           - Serve DROID policies: action_policy_droid_server.md
           - Backend environments: skills/cookbooks/cosmos3/README.md
           - Deploy with NIM: skills/cookbooks/cosmos3/nim/README.md # the other NIM pages are extra_pages
-      - Notebooks:
-          - Generation: skills/cosmos3-inference-generate-media/SKILL.md
-          - Action: skills/cosmos3-inference-action/SKILL.md
-          - Control-to-video transfer: skills/cosmos3-inference-transfer/SKILL.md
-          - Reasoner: skills/cosmos3-inference-reasoning/SKILL.md
-          - Simulation: skills/cosmos3-inference-simulation/SKILL.md
+      - Inference recipes:
+          - Generation: https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-generate-media/SKILL.md
+          - Action: https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-action/SKILL.md
+          - Control-to-video transfer: https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-transfer/SKILL.md
+          - Reasoner: https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-reasoning/SKILL.md
+          - Simulation: https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation/SKILL.md
   - Post-Training:
       - Choose a path: post_training/choose_path.md
       - Model and algorithm support: post_training/model_algorithm_support.md
@@ -56,6 +56,7 @@ nav:
               - DROID forward dynamics: action_fd_droid_posttrain.md
               - LIBERO-10 policy: action_policy_libero_posttrain.md
           - Transfer-Auto: training_transfer_auto.md
+          - Multi-control transfer LoRA: transfer_multicontrol_lora_nano.md
       # A multi-stage chain lives in the section of its final (distilled) model.
       - Distillation:
           - Sim-Auto: training_sim_auto.md
@@ -111,6 +112,7 @@ nav:
       - Security: develop/security.md
 
 sources:
+  transfer_multicontrol_lora_nano.md: .agents/skills/cosmos3-post-train-bonsai-vineyard-lora/references/partner-recipe.md
   index.md: tools/docs/site/index.md # landing page, exists only on the site
   get_started/agent_skills.md: tools/docs/site/agent_skills.md # its table is built from the SKILL.md files
   posttrain/package-overview.md: docs/posttrain/README.md # README.md would clash with index.md
@@ -138,12 +140,11 @@ extra_pages:
 hold:
   - docs/transfer_numerical_preservation.md
   - docs/posttrain/reference/compatibility.md
-  # These simulation pages clone the code from a fork; publish once they use this repo.
-  - .agents/skills/cosmos3-inference-simulation-auto/references/transfer-auto-guide.md
-  - .agents/skills/cosmos3-inference-simulation-transfer/references/transfer-guide.md
 
 # Repo-only pages: links to them go to GitHub.
 not_on_site:
+  # GitHub entry point for the vineyard guide. The site renders the full skill reference above.
+  - docs/transfer_multicontrol_lora_nano.md
   # How to maintain the docs, for doc developers.
   - docs/README.md
   # Migration record: where each retired cookbook notebook and README went in its agent skill.
