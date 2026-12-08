@@ -521,6 +521,17 @@ recipe generates all three synthetic videos locally.
 - The output directory retains the actions, manifests, and provenance needed to review each result.
 - Actual outcomes are inspected before any generated clip is labeled as a failure.
 
+### CPU checks without the model
+
+Two checks need only the application package's base dependencies, with no GPU,
+checkpoint, or bundle download. Install them once from `assets/failuregen/` with
+`uv sync` (or `python -m pip install .`); PyAV, pyarrow, and NumPy come with it.
+
+- [Pickup-miss action window](assets/smoke/yam/README.md): transfer and normalize
+  the recorded actions for one donor/host pair.
+- [Resume decision](assets/smoke/resume/README.md): which finished runs are kept
+  and which are rendered again.
+
 ## Prompt and agent guide
 
 **Prompt.** Cosmos receives the neutral task caption from the selected host's

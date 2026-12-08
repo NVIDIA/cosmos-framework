@@ -14,6 +14,14 @@ therefore agreed across ranks before it is taken.
 **A claim needs an expiry.** Workers steal work from a shared directory by creating a lock file.
 A worker that dies mid-run leaves that lock behind with no output, and nothing will ever pick the
 run up again. Locks older than the timeout with nothing rendered are treated as abandoned.
+
+**A marker is not a video.** A run is skipped on resume only when its marker is there and its video
+still decodes. An empty or cut-off file under a marker, for example after a partial copy of the
+output directory, is rendered again. The claim left by the render that published the marker is
+older than the marker and does not hold the run. A newer claim does until it expires, and a copy
+that resets file times makes every claim look new. Rank 0 alone inspects the outputs and the others
+take its list: checking videos takes time, other workers publish runs meanwhile, and ranks that
+looked at different moments would walk different lists.
 """
 
 from __future__ import annotations
@@ -21,6 +29,8 @@ from __future__ import annotations
 import time
 from pathlib import Path
 from typing import Callable
+
+import av
 
 from .config import Profile
 
@@ -53,7 +63,11 @@ def run_manifest(
     # because a preempted or slow worker would otherwise strand its share.
     stride = runs[shard :: max(1, shards)]
     order = stride + [r for r in runs if r not in stride]
-    todo = [r for r in order if not is_complete(out_root / r["name"])]
+    pending = agree(unfinished(order, out_root) if is_rank0() else None)
+    if pending is None:  # not rank 0 and no process group to hear from: look for ourselves
+        pending = unfinished(order, out_root)
+    pending = set(pending)
+    todo = [r for r in order if r["name"] in pending]
     say(f"{len(todo)} runs to attempt of {len(runs)} in the manifest")
 
     done, failed, skipped = 0, [], 0
@@ -84,8 +98,8 @@ def run_manifest(
         if all_ok(ok):
             try:
                 if is_rank0():
-                    if not (run_dir / "synth.mp4").is_file() or (run_dir / "synth.mp4").stat().st_size == 0:
-                        raise RuntimeError("render produced no video")
+                    if not video_decodes(run_dir / "synth.mp4"):
+                        raise RuntimeError("render produced no readable video")
                     # Publish only after rendering has returned successfully on every rank.
                     (run_dir / ".complete").touch()
             except OSError as exc:
@@ -109,12 +123,34 @@ def run_manifest(
     return {"rendered": done, "failed": failed, "skipped": skipped, "attempted": len(todo)}
 
 
-def is_complete(run_dir: Path) -> bool:
-    """A finalized run has a video and a marker published after successful rendering.
+def unfinished(runs: list[dict], out_root: Path) -> list[str]:
+    """Names of the runs that still need rendering, in the order given."""
+    return [r["name"] for r in runs if not is_complete(out_root / r["name"])]
 
-    Videos without a marker, including outputs from older versions, are retried.
+
+def is_complete(run_dir: Path) -> bool:
+    """A finalized run has a marker published after successful rendering and a video that decodes.
+
+    Videos without a marker, including outputs from older versions, are retried. So is a marked run
+    whose video is empty or no longer decodes to the end.
     """
-    return (run_dir / ".complete").is_file() and (run_dir / "synth.mp4").is_file()
+    return (run_dir / ".complete").is_file() and video_decodes(run_dir / "synth.mp4")
+
+
+def video_decodes(mp4: Path) -> bool:
+    """True when ``mp4`` holds a video stream that decodes to its end with at least one frame.
+
+    Any failure to read it counts as not decodable: rendering a run again is the safe answer to a
+    video nobody can open.
+    """
+    try:
+        if mp4.stat().st_size == 0:
+            return False
+        with av.open(str(mp4)) as container:
+            frames = sum(1 for _ in container.decode(container.streams.video[0]))
+    except Exception:
+        return False
+    return frames > 0
 
 
 def decide(run_dir: Path, claim_timeout_s: float) -> str:
@@ -131,7 +167,11 @@ def decide(run_dir: Path, claim_timeout_s: float) -> str:
         return "take"
     except FileExistsError:
         pass
-    if time.time() - claim.stat().st_mtime > claim_timeout_s:
+    # A finished run keeps the claim of the render that published it. That claim is older than
+    # the marker, so it is nobody's any more and a damaged finished run need not wait it out.
+    marker = run_dir / ".complete"
+    spent = marker.is_file() and claim.stat().st_mtime < marker.stat().st_mtime
+    if spent or time.time() - claim.stat().st_mtime > claim_timeout_s:
         claim.touch()  # steal it, and reset the clock for whoever comes next
         return "take"
     return "claimed"

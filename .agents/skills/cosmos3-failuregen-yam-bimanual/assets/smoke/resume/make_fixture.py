@@ -1,6 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-"""Create three synthetic run directories for a CPU-only resume check."""
+"""Create three synthetic run directories for a CPU-only resume check.
+
+Needs PyAV and NumPy, which come with the application package's base dependencies. Install them first
+and run this script from ``assets/failuregen/`` as README.md in this directory shows: ``uv sync``, then
+``uv run python ../smoke/resume/make_fixture.py <new directory>``.
+"""
 
 import argparse
 from pathlib import Path
