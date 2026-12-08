@@ -24,7 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -414,13 +414,38 @@ def _render_summary(report: dict[str, Any]) -> str:
         )
         if report["sample_macro"] is not None:
             sm = report["sample_macro"]
+            tgt = report.get("rectified_target")
+            if isinstance(tgt, Mapping):
+                fov_v = float(tgt["fov_x_deg"])
+                fov_str = str(int(fov_v)) if fov_v.is_integer() else str(fov_v)
+                tgt_tag = f" @ {int(tgt['width'])}x{int(tgt['height'])} fov={fov_str}deg"
+            else:
+                tgt_tag = ""
             lines.append(
-                f"sample_macro ({sm['scored_samples']} samples): "
+                f"sample_macro ({sm['scored_samples']} samples{tgt_tag}): "
                 f"req_mean={sm['requested_rig_mean_px']:.3f}px "
                 f"fit_mean={sm['fitted_mean_px']:.3f}px "
                 f"gap={sm['adherence_gap_mean_px']:.3f}px "
                 f"ratio={_format_num(sm['adherence_ratio_mean'], '.2f')}"
             )
+        elif report.get("aggregates_by_rectified_target"):
+            lines.append(
+                f"cross-target aggregate declined ({report.get('cross_target_aggregate_reason')}); "
+                "per-target sample_macro:"
+            )
+            for grp in report["aggregates_by_rectified_target"]:
+                tgt = grp["rectified_target"]
+                sm = grp["sample_macro"]
+                fov_v = float(tgt["fov_x_deg"])
+                fov_str = str(int(fov_v)) if fov_v.is_integer() else str(fov_v)
+                lines.append(
+                    f"  [{int(tgt['width'])}x{int(tgt['height'])} fov={fov_str}deg, "
+                    f"{sm['scored_samples']} samples]: "
+                    f"req_mean={sm['requested_rig_mean_px']:.3f}px "
+                    f"fit_mean={sm['fitted_mean_px']:.3f}px "
+                    f"gap={sm['adherence_gap_mean_px']:.3f}px "
+                    f"ratio={_format_num(sm['adherence_ratio_mean'], '.2f')}"
+                )
     return "\n".join(lines)
 
 

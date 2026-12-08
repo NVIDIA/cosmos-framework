@@ -126,7 +126,14 @@ python -m cosmos_framework.scripts.evaluate_auto_rig \
 ```
 
 Pass `--manifest samples.jsonl` for multi-sample evaluation (`sample_macro`, `pair_macro`, and
-`match_micro` aggregate strictly over `"scored"` items).
+`match_micro` aggregate strictly over `"scored"` items). In manifest JSON reports (distinct from
+individual replay correspondence bundles), top-level `rectified_target` is derived from the scored
+samples' effective pinhole intrinsics (or all samples when none are scored); when scored samples
+span multiple distinct rectification targets, top-level `rectified_target`, `sample_macro`,
+`pair_macro`, and `match_micro` are `null`, `cross_target_aggregate_reason` explains why, and
+per-target summaries are reported in `aggregates_by_rectified_target`. Top-level
+`evaluation_config` is populated when the relevant samples share one identical effective
+configuration, and `null` otherwise (individual sample configs always remain in `samples[*].evaluation_config`).
 
 ## Calibration-to-output mapping policies
 

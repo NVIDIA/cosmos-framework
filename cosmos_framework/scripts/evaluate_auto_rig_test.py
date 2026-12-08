@@ -1459,3 +1459,196 @@ def test_save_correspondences_rejects_mismatched_confidence_and_export_handles_n
     loaded_legacy = load_correspondences(legacy_json)
     assert loaded_legacy.pairs[("cam0", "cam1")].frames[0].confidence is None
     assert len(loaded_legacy.pairs[("cam0", "cam1")].frames[0].kp0) == len(kp0)
+
+
+def test_manifest_derives_effective_rectified_target_and_declines_mixed_scale_aggregates(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Manifest reports effective sample rectification target and never averages incompatible pixel scales."""
+    rig_p = tmp_path / "rig.json"
+    target_960 = _write_pinhole_rig(rig_p, width=960, height=540, in_media=True)
+    rig = load_rig_json(rig_p)
+
+    # Create 50 noisy correspondences (same normalized rays, evaluated under two different pixel scales).
+    kp0, kp1 = _make_synthetic_matches(target_960, n=50, seed=11)
+    rng = np.random.default_rng(123)
+    kp0_noisy = kp0 + rng.normal(0.0, 0.35, size=kp0.shape)
+    kp1_noisy = kp1 + rng.normal(0.0, 0.35, size=kp1.shape)
+
+    def _save_bundle(path: Path, sample_id: str, rect_w: int, rect_h: int, *, fov_x_deg: float = 90.0) -> None:
+        cfg = EvaluationConfig(rectified_width=rect_w, rectified_height=rect_h, rectified_fov_x_deg=fov_x_deg)
+        ds = CorrespondenceDataset(
+            sample_id=sample_id,
+            views={
+                "cam0": ViewMetadata("cam0", 960, 540),
+                "cam1": ViewMetadata("cam1", 960, 540),
+            },
+            pairs={
+                ("cam0", "cam1"): PairCorrespondences(
+                    camera_0="cam0",
+                    camera_1="cam1",
+                    frames=(FrameCorrespondences(frame_index=0, kp0=kp0_noisy, kp1=kp1_noisy),),
+                )
+            },
+            evaluation_config=cfg.to_dict(),
+        )
+        save_correspondences(ds, path)
+
+    corr_480 = tmp_path / "corr_480.json"
+    corr_960 = tmp_path / "corr_960.json"
+    _save_bundle(corr_480, "sample_480", 480, 270)
+    _save_bundle(corr_960, "sample_960", 960, 540)
+
+    # 1. Single 480x270 sample with unset manifest config must report 480x270 (not default 960x540).
+    man_single_480 = tmp_path / "man_480.jsonl"
+    man_single_480.write_text(
+        json.dumps({"sample_id": "s480", "correspondences": str(corr_480), "rig": str(rig_p)}) + "\n",
+        encoding="utf-8",
+    )
+    rep_480 = evaluate_manifest(man_single_480, default_rig=None)
+    assert rep_480["manifest_status"] == "scored"
+    assert rep_480["rectified_target"]["width"] == 480
+    assert rep_480["rectified_target"]["height"] == 270
+    assert rep_480["evaluation_config"]["rectified_width"] == 480
+    assert rep_480["cross_target_aggregate_reason"] is None
+    assert len(rep_480["aggregates_by_rectified_target"]) == 1
+    mean_480 = rep_480["sample_macro"]["requested_rig_mean_px"]
+    assert rep_480["pair_macro"]["requested_rig_mean_px"] == pytest.approx(mean_480)
+    assert rep_480["match_micro"]["requested_rig_mean_px"] == pytest.approx(mean_480)
+
+    # 2. Mixed 480x270 + 960x540 manifest must decline cross-target pixel aggregates across sample_macro,
+    #    pair_macro, and match_micro while preserving individual scores and per-target aggregates.
+    man_mixed = tmp_path / "man_mixed.jsonl"
+    man_mixed.write_text(
+        "\n".join(
+            [
+                json.dumps({"sample_id": "s480", "correspondences": str(corr_480), "rig": str(rig_p)}),
+                json.dumps({"sample_id": "s960", "correspondences": str(corr_960), "rig": str(rig_p)}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rep_mixed = evaluate_manifest(man_mixed, default_rig=None)
+    assert rep_mixed["manifest_status"] == "scored"
+    assert rep_mixed["rectified_target"] is None
+    assert rep_mixed["evaluation_config"] is None
+    assert rep_mixed["sample_macro"] is None
+    assert rep_mixed["pair_macro"] is None
+    assert rep_mixed["match_micro"] is None
+    assert rep_mixed["cross_target_aggregate_reason"] is not None
+    assert rep_mixed["cross_target_aggregate_reason"].startswith("mixed_rectified_targets:")
+    assert len(rep_mixed["samples"]) == 2
+    assert len(rep_mixed["aggregates_by_rectified_target"]) == 2
+
+    grp_480, grp_960 = rep_mixed["aggregates_by_rectified_target"]
+    assert (grp_480["rectified_target"]["width"], grp_480["rectified_target"]["height"]) == (480, 270)
+    assert (grp_960["rectified_target"]["width"], grp_960["rectified_target"]["height"]) == (960, 540)
+    assert grp_480["scored_sample_ids"] == ["s480"]
+    assert grp_960["scored_sample_ids"] == ["s960"]
+    # Pixel error scales by exactly 2x between 480x270 and 960x540 at identical FoV.
+    assert grp_960["sample_macro"]["requested_rig_mean_px"] == pytest.approx(
+        2.0 * grp_480["sample_macro"]["requested_rig_mean_px"], rel=1e-5
+    )
+    assert grp_960["pair_macro"]["requested_rig_mean_px"] == pytest.approx(
+        2.0 * grp_480["pair_macro"]["requested_rig_mean_px"], rel=1e-5
+    )
+    assert grp_960["match_micro"]["requested_rig_mean_px"] == pytest.approx(
+        2.0 * grp_480["match_micro"]["requested_rig_mean_px"], rel=1e-5
+    )
+
+    # CLI exit code stays 0 for scored mixed-target manifest and prints per-target summary cleanly.
+    mixed_out = tmp_path / "mixed_out.json"
+    assert run_cli(["--manifest", str(man_mixed), "--output-json", str(mixed_out)]) == 0
+    cli_rep = json.loads(mixed_out.read_text(encoding="utf-8"))
+    assert cli_rep["sample_macro"] is None
+    assert len(cli_rep["aggregates_by_rectified_target"]) == 2
+
+    # 3. Unscorable single-target 480x270 manifest still derives 480x270 target (not default 960x540).
+    rig_unres_p = tmp_path / "rig_unres.json"
+    _write_pinhole_rig(rig_unres_p, width=640, height=360, in_media=False)
+    man_unscorable = tmp_path / "man_unscorable_480.jsonl"
+    man_unscorable.write_text(
+        json.dumps({"sample_id": "s480_bad", "correspondences": str(corr_480), "rig": str(rig_unres_p)}) + "\n",
+        encoding="utf-8",
+    )
+    rep_unsc = evaluate_manifest(man_unscorable, default_rig=None)
+    assert rep_unsc["manifest_status"] == "unscorable"
+    assert rep_unsc["rectified_target"]["width"] == 480
+    assert rep_unsc["rectified_target"]["height"] == 270
+    assert rep_unsc["aggregates_by_rectified_target"] == []
+
+    # 4. Mixed manifest where only the 480x270 sample is scored reports 480x270 across top-level aggregates.
+    man_mixed_one_scored = tmp_path / "man_mixed_one_scored.jsonl"
+    man_mixed_one_scored.write_text(
+        "\n".join(
+            [
+                json.dumps({"sample_id": "s480", "correspondences": str(corr_480), "rig": str(rig_p)}),
+                json.dumps({"sample_id": "s960_bad", "correspondences": str(corr_960), "rig": str(rig_unres_p)}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rep_one = evaluate_manifest(man_mixed_one_scored, default_rig=None)
+    assert rep_one["manifest_status"] == "scored"
+    assert rep_one["rectified_target"]["width"] == 480
+    assert rep_one["rectified_target"]["height"] == 270
+    assert rep_one["sample_macro"]["scored_samples"] == 1
+    assert rep_one["cross_target_aggregate_reason"] is None
+
+    # Sanity-check explicit manifest-level override still unifies both samples onto the overridden target.
+    rep_unified = evaluate_manifest(
+        man_mixed, default_rig=rig, config_overrides={"rectified_width": 640, "rectified_height": 360}
+    )
+    assert rep_unified["rectified_target"]["width"] == 640
+    assert rep_unified["rectified_target"]["height"] == 360
+    assert rep_unified["sample_macro"]["scored_samples"] == 2
+    assert rep_unified["cross_target_aggregate_reason"] is None
+
+    # 5. Targets with bit-for-bit identical pinhole intrinsics (120.0 vs 119.99999999999999 deg) group together.
+    corr_fov_a = tmp_path / "corr_fov_a.json"
+    corr_fov_b = tmp_path / "corr_fov_b.json"
+    _save_bundle(corr_fov_a, "fov_a", 960, 540, fov_x_deg=120.0)
+    _save_bundle(corr_fov_b, "fov_b", 960, 540, fov_x_deg=119.99999999999999)
+    man_same_k = tmp_path / "man_same_k.jsonl"
+    man_same_k.write_text(
+        "\n".join(
+            [
+                json.dumps({"sample_id": "fov_a", "correspondences": str(corr_fov_a), "rig": str(rig_p)}),
+                json.dumps({"sample_id": "fov_b", "correspondences": str(corr_fov_b), "rig": str(rig_p)}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rep_same_k = evaluate_manifest(man_same_k, default_rig=None)
+    assert rep_same_k["sample_macro"]["scored_samples"] == 2
+    assert rep_same_k["cross_target_aggregate_reason"] is None
+    assert len(rep_same_k["aggregates_by_rectified_target"]) == 1
+
+    # 6. Distinct close FoVs (120.00001 vs 120.00002 deg) produce distinct labels in both JSON reason and CLI stdout.
+    corr_fov_1 = tmp_path / "corr_fov_1.json"
+    corr_fov_2 = tmp_path / "corr_fov_2.json"
+    _save_bundle(corr_fov_1, "fov_1", 960, 540, fov_x_deg=120.00001)
+    _save_bundle(corr_fov_2, "fov_2", 960, 540, fov_x_deg=120.00002)
+    man_close_fov = tmp_path / "man_close_fov.jsonl"
+    man_close_fov.write_text(
+        "\n".join(
+            [
+                json.dumps({"sample_id": "fov_1", "correspondences": str(corr_fov_1), "rig": str(rig_p)}),
+                json.dumps({"sample_id": "fov_2", "correspondences": str(corr_fov_2), "rig": str(rig_p)}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    close_out = tmp_path / "close_out.json"
+    assert run_cli(["--manifest", str(man_close_fov), "--output-json", str(close_out)]) == 0
+    cli_stdout = capsys.readouterr().out
+    close_rep = json.loads(close_out.read_text(encoding="utf-8"))
+    assert "120.00001" in close_rep["cross_target_aggregate_reason"]
+    assert "120.00002" in close_rep["cross_target_aggregate_reason"]
+    assert "fov=120.00001deg" in cli_stdout
+    assert "fov=120.00002deg" in cli_stdout

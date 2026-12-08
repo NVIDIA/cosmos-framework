@@ -1972,6 +1972,61 @@ def _load_manifest_entries(manifest_path: Path) -> list[dict[str, Any]]:
     return [dict(e) for e in entries]
 
 
+def _rectified_target_key(target: Mapping[str, Any]) -> tuple[int, int, float, float, float, float]:
+    """Return a canonical hashable key for a serialized ``IdealPinholeTarget`` dict.
+
+    Keys on dimensions and exact effective pinhole intrinsics so targets with bit-for-bit
+    identical projection matrices are grouped together regardless of nominal FoV representation.
+    """
+    return (
+        int(target["width"]),
+        int(target["height"]),
+        float(target["fx"]),
+        float(target["fy"]),
+        float(target["cx_px"]),
+        float(target["cy_px"]),
+    )
+
+
+def _format_fov_deg(fov_deg: float) -> str:
+    val = float(fov_deg)
+    return str(int(val)) if val.is_integer() else str(val)
+
+
+def _format_rectified_target_label(target: Mapping[str, Any]) -> str:
+    return f"{int(target['width'])}x{int(target['height'])}@fov{_format_fov_deg(target['fov_x_deg'])}"
+
+
+def _aggregate_scored_samples(
+    scored_samples: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+    """Compute homogeneous sample_macro, pair_macro, and match_micro across scored samples."""
+    if not scored_samples:
+        return None, None, None
+
+    s_ratios = [
+        float(s["pair_macro"]["adherence_ratio_mean"])
+        for s in scored_samples
+        if s["pair_macro"]["adherence_ratio_mean"] is not None
+    ]
+    sample_macro: dict[str, Any] = {
+        "scored_samples": len(scored_samples),
+        "requested_rig_mean_px": float(np.mean([s["pair_macro"]["requested_rig_mean_px"] for s in scored_samples])),
+        "requested_rig_frame_mean_px": float(
+            np.mean([s["pair_macro"]["requested_rig_frame_mean_px"] for s in scored_samples])
+        ),
+        "requested_rig_median_px": float(np.mean([s["pair_macro"]["requested_rig_median_px"] for s in scored_samples])),
+        "fitted_mean_px": float(np.mean([s["pair_macro"]["fitted_mean_px"] for s in scored_samples])),
+        "fitted_frame_mean_px": float(np.mean([s["pair_macro"]["fitted_frame_mean_px"] for s in scored_samples])),
+        "fitted_median_px": float(np.mean([s["pair_macro"]["fitted_median_px"] for s in scored_samples])),
+        "adherence_gap_mean_px": float(np.mean([s["pair_macro"]["adherence_gap_mean_px"] for s in scored_samples])),
+        "adherence_ratio_mean": float(np.mean(s_ratios)) if s_ratios else None,
+    }
+    scored_pairs = [p for s in scored_samples for p in s["pairs"] if p["status"] == "scored"]
+    pair_macro, match_micro = _aggregate_scored_pairs(scored_pairs)
+    return sample_macro, pair_macro, match_micro
+
+
 def evaluate_manifest(
     manifest_path: Path | str,
     *,
@@ -1987,7 +2042,6 @@ def evaluate_manifest(
     entries = _load_manifest_entries(m_path)
 
     sample_reports: list[dict[str, Any]] = []
-    all_scored_pairs: list[dict[str, Any]] = []
     status_counts: dict[str, int] = {"scored": 0, "unscorable": 0, "no_overlapping_pairs": 0}
     reason_counts: dict[str, int] = {}
 
@@ -2043,48 +2097,67 @@ def evaluate_manifest(
         st = report["sample_status"]
         status_counts[st] = status_counts.get(st, 0) + 1
         for p in report["pairs"]:
-            if p["status"] == "scored":
-                all_scored_pairs.append(p)
-            else:
+            if p["status"] != "scored":
                 for r in p["unscorable_reasons"]:
                     reason_counts[r] = reason_counts.get(r, 0) + 1
 
     scored_samples = [s for s in sample_reports if s["sample_status"] == "scored" and s["pair_macro"] is not None]
-    if scored_samples:
-        s_ratios = [
-            float(s["pair_macro"]["adherence_ratio_mean"])
-            for s in scored_samples
-            if s["pair_macro"]["adherence_ratio_mean"] is not None
-        ]
-        sample_macro: dict[str, Any] | None = {
-            "scored_samples": len(scored_samples),
-            "requested_rig_mean_px": float(np.mean([s["pair_macro"]["requested_rig_mean_px"] for s in scored_samples])),
-            "requested_rig_frame_mean_px": float(
-                np.mean([s["pair_macro"]["requested_rig_frame_mean_px"] for s in scored_samples])
-            ),
-            "requested_rig_median_px": float(
-                np.mean([s["pair_macro"]["requested_rig_median_px"] for s in scored_samples])
-            ),
-            "fitted_mean_px": float(np.mean([s["pair_macro"]["fitted_mean_px"] for s in scored_samples])),
-            "fitted_frame_mean_px": float(np.mean([s["pair_macro"]["fitted_frame_mean_px"] for s in scored_samples])),
-            "fitted_median_px": float(np.mean([s["pair_macro"]["fitted_median_px"] for s in scored_samples])),
-            "adherence_gap_mean_px": float(np.mean([s["pair_macro"]["adherence_gap_mean_px"] for s in scored_samples])),
-            "adherence_ratio_mean": float(np.mean(s_ratios)) if s_ratios else None,
-        }
-    else:
-        sample_macro = None
-
-    pair_macro, match_micro = _aggregate_scored_pairs(all_scored_pairs)
     manifest_status = (
         "scored"
         if scored_samples
         else ("no_overlapping_pairs" if status_counts.get("unscorable", 0) == 0 else "unscorable")
     )
 
-    report_config = (
-        EvaluationConfig.from_saved_and_overrides(None, config_overrides)
-        if config is None
-        else (replace(config, **dict(config_overrides)) if config_overrides is not None else config)
+    # Group scored samples by their effective rectification target so pixel-scale aggregates never mix scales.
+    groups_by_key: dict[tuple[int, int, float, float, float, float], list[dict[str, Any]]] = {}
+    for sample in scored_samples:
+        key = _rectified_target_key(sample["rectified_target"])
+        groups_by_key.setdefault(key, []).append(sample)
+
+    aggregates_by_rectified_target: list[dict[str, Any]] = []
+    for key in sorted(groups_by_key):
+        grp_samples = groups_by_key[key]
+        grp_sample_macro, grp_pair_macro, grp_match_micro = _aggregate_scored_samples(grp_samples)
+        aggregates_by_rectified_target.append(
+            {
+                "rectified_target": grp_samples[0]["rectified_target"],
+                "scored_sample_ids": [s["sample_id"] for s in grp_samples],
+                "sample_macro": grp_sample_macro,
+                "pair_macro": grp_pair_macro,
+                "match_micro": grp_match_micro,
+            }
+        )
+
+    cross_target_aggregate_reason: str | None = None
+    if len(aggregates_by_rectified_target) == 1:
+        only_grp = aggregates_by_rectified_target[0]
+        manifest_rectified_target: dict[str, Any] | None = only_grp["rectified_target"]
+        sample_macro = only_grp["sample_macro"]
+        pair_macro = only_grp["pair_macro"]
+        match_micro = only_grp["match_micro"]
+    elif len(aggregates_by_rectified_target) > 1:
+        target_labels = ", ".join(
+            _format_rectified_target_label(g["rectified_target"]) for g in aggregates_by_rectified_target
+        )
+        manifest_rectified_target = None
+        sample_macro = None
+        pair_macro = None
+        match_micro = None
+        cross_target_aggregate_reason = (
+            f"mixed_rectified_targets: scored samples use multiple rectification targets ({target_labels}); "
+            "see aggregates_by_rectified_target for per-target pixel-scale summaries"
+        )
+    else:
+        all_targets = {_rectified_target_key(s["rectified_target"]): s["rectified_target"] for s in sample_reports}
+        manifest_rectified_target = next(iter(all_targets.values())) if len(all_targets) == 1 else None
+        sample_macro = None
+        pair_macro = None
+        match_micro = None
+
+    config_source_samples = scored_samples if scored_samples else sample_reports
+    first_cfg = config_source_samples[0]["evaluation_config"]
+    manifest_eval_config: dict[str, Any] | None = (
+        first_cfg if all(s["evaluation_config"] == first_cfg for s in config_source_samples[1:]) else None
     )
 
     return {
@@ -2092,13 +2165,15 @@ def evaluate_manifest(
         "mode": "manifest",
         "manifest_path": str(m_path),
         "manifest_status": manifest_status,
-        "rectified_target": report_config.target_pinhole().to_dict(),
-        "evaluation_config": report_config.to_dict(),
+        "rectified_target": manifest_rectified_target,
+        "evaluation_config": manifest_eval_config,
         "total_samples": len(sample_reports),
         "sample_status_counts": status_counts,
         "unscorable_pair_reason_counts": reason_counts,
+        "cross_target_aggregate_reason": cross_target_aggregate_reason,
         "sample_macro": sample_macro,
         "pair_macro": pair_macro,
         "match_micro": match_micro,
+        "aggregates_by_rectified_target": aggregates_by_rectified_target,
         "samples": sample_reports,
     }
