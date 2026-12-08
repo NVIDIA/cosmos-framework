@@ -52,7 +52,7 @@ from ..schemas.droid import (
     build_policy_droid_extra_args,
 )
 from ..schemas.shapes import MAX_IMAGE_INPUT_BYTES, MAX_LIDAR_INPUT_BYTES
-from .upsampling import upsample_prompt
+from .upsampling import UpsamplerRequestError, upsample_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -142,7 +142,8 @@ def prepare_request(request: GeneratorRequest, config: GeneratorConfig) -> dict[
                     cfg=config.prompt_upsampling,
                 )
             except Exception as exc:
-                logger.warning("Prompt upsampling failed; using raw prompt: %s: %s", type(exc).__name__, exc)
+                reason = str(exc) if isinstance(exc, UpsamplerRequestError) else type(exc).__name__
+                logger.warning("Prompt upsampling failed (%s). Using the original prompt.", reason)
 
         normalized = {
             "model_mode": request.model_mode,

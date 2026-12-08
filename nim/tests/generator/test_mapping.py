@@ -570,7 +570,11 @@ def test_four_step_profiles_require_sampling_fields_omitted():
             )
 
 
-def test_prompt_upsampling_success_and_fallback(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("failure", "safe_reason"),
+    [(mapping.UpsamplerRequestError("HTTP 400"), "HTTP 400"), (ValueError("private upstream details"), "ValueError")],
+)
+def test_prompt_upsampling_success_and_fallback(monkeypatch, tmp_path, caplog, failure, safe_reason):
     request_dir(monkeypatch, tmp_path)
     config = SimpleNamespace(enabled=True)
     monkeypatch.setattr(mapping, "upsample_prompt", lambda *a, **k: "expanded")
@@ -585,7 +589,11 @@ def test_prompt_upsampling_success_and_fallback(monkeypatch, tmp_path):
     other_dir = tmp_path / "other"
     other_dir.mkdir()
     monkeypatch.setattr(mapping.tempfile, "mkdtemp", lambda **_: str(other_dir))
-    monkeypatch.setattr(mapping, "upsample_prompt", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("down")))
+
+    def fail(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(mapping, "upsample_prompt", fail)
     fallback = private(
         mapping.prepare_request(
             request({"model_mode": "text2video", "prompt": "raw", "seed": 1}),
@@ -593,6 +601,8 @@ def test_prompt_upsampling_success_and_fallback(monkeypatch, tmp_path):
         )
     )
     assert fallback["prompt"] == "raw"
+    assert f"Prompt upsampling failed ({safe_reason})" in caplog.text
+    assert "private upstream details" not in caplog.text
 
 
 def action_output(mode="policy"):

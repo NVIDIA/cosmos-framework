@@ -69,6 +69,32 @@ def test_frame_size_limit_checks_decoded_size_too(streaming):
     assert caught.value.status_code == 413
 
 
+@pytest.mark.parametrize(
+    ("content_type", "body", "frame"),
+    [("image/jpeg", b"abc", b"abc"), ("application/json; charset=utf-8", b'{"image_b64":"YWJj"}', b"abc")],
+)
+def test_chunked_frame_size_boundary(streaming, monkeypatch, content_type, body, frame):
+    router = streaming.rest_router
+    monkeypatch.setattr(router, "MAX_FRAME_BYTES", len(frame))
+    monkeypatch.setattr(router, "MAX_BODY_BYTES", len(b'{"image_b64":"YWJj"}'))
+
+    async def chunks(extra):
+        yield body[:2]
+        yield body[2:]
+        if extra:
+            yield b" "
+            pytest.fail("the route read another chunk after exceeding the limit")
+
+    def read(extra):
+        request = SimpleNamespace(headers={"content-type": content_type}, stream=lambda: chunks(extra))
+        return asyncio.run(router._frame_bytes(request))
+
+    assert read(False) == (frame, "")
+    with pytest.raises(streaming.protocol.StreamingError) as caught:
+        read(True)
+    assert caught.value.status_code == 413
+
+
 def test_disabled_streaming_and_invalid_create_requests(streaming):
     app = FastAPI()
     streaming.rest_router.attach_rest_router(app)

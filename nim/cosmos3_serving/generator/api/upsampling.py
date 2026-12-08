@@ -172,6 +172,10 @@ def _content_text(content: Any) -> str:
     return text
 
 
+class UpsamplerRequestError(RuntimeError):
+    """A transport error category or HTTP status that is safe to log."""
+
+
 def _chat_completion(cfg: PromptUpsamplingConfig, messages: list[dict[str, Any]]) -> str:
     # Accepts bare hosts, /v1 bases, or full .../chat/completions URLs;
     # always targets {base}/v1/chat/completions.
@@ -195,9 +199,12 @@ def _chat_completion(cfg: PromptUpsamplingConfig, messages: list[dict[str, Any]]
     if api_key := cfg.api_key.get_secret_value():
         headers["Authorization"] = f"Bearer {api_key}"
     url = f"{base}/chat/completions"
-    response = requests.post(url, json=payload, headers=headers, timeout=cfg.timeout_s)
+    try:
+        response = requests.post(url, json=payload, headers=headers, timeout=cfg.timeout_s)
+    except requests.RequestException as exc:
+        raise UpsamplerRequestError(type(exc).__name__) from None
     if not response.ok:
-        raise RuntimeError(f"HTTP {response.status_code} from {url}: {response.text[:500]}")
+        raise UpsamplerRequestError(f"HTTP {response.status_code}")
     return _content_text(response.json()["choices"][0]["message"]["content"])
 
 

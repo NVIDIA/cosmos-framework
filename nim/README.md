@@ -156,6 +156,10 @@ Inspect startup with `docker logs -f cosmos3-serving`. The server logs its resol
 
 To tune inference, choose a setting for your runtime, add its `-e` option before the image name in the launch command, and recreate the container. [Generator inference settings](docs/generator-optimizations.md) · [Reasoner inference settings](docs/reasoner-optimizations.md)
 
+Generator prompt upsampling is optional. When you set `COSMOS3_PROMPT_UPSAMPLING__ENABLED=true`,
+the Generator sends the prompt to `COSMOS3_PROMPT_UPSAMPLING__ENDPOINT_URL`. For image-to-video
+requests it also sends the starting frame. If upsampling fails, generation continues with the original prompt.
+
 ## Run a smoke test
 
 To test the image from step 1 with one request, choose a command below. Each target starts its own temporary server on GPU 0, waits for readiness, saves the result, and removes the container. Use a free GPU. Docker assigns a unique container name for each run. If you supply an occupied name with `CONTAINER=`, the smoke test fails and leaves the existing container running.

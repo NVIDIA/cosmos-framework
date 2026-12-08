@@ -9,6 +9,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from vllm.logger import init_logger
 
+from cosmos3_serving.streaming.http_body import MAX_BODY_BYTES, read_body
+
 from .protocol import (
     MAX_FRAME_BYTES,
     SessionRequest,
@@ -39,11 +41,14 @@ def _require_serving(app: FastAPI):
 
 async def _frame_bytes(request: Request) -> tuple[bytes, str]:
     """Read raw image bytes or a JSON body with image_b64 and optional text."""
-    body = await request.body()
+    content_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    limit = MAX_BODY_BYTES if content_type == "application/json" else MAX_FRAME_BYTES
+    body = await read_body(request, limit)
+    if body is None:
+        raise StreamingError(f"frame body exceeds {limit} bytes", 413)
     if not body:
         raise StreamingError("empty frame body")
 
-    content_type = (request.headers.get("content-type") or "").split(";")[0].strip()
     text = ""
     if content_type == "application/json":
         try:
@@ -62,8 +67,6 @@ async def _frame_bytes(request: Request) -> tuple[bytes, str]:
     else:
         frame = body
 
-    if len(frame) > MAX_FRAME_BYTES:
-        raise StreamingError(f"frame exceeds {MAX_FRAME_BYTES} bytes", 413)
     if not frame:
         raise StreamingError("empty frame image")
     return frame, text

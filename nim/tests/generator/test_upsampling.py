@@ -382,8 +382,8 @@ def test_payload_includes_set_sampling_params_and_extra_body(monkeypatch):
     assert payload["reasoning_effort"] == "low"
 
 
-def test_http_error_surfaces_status_and_body(monkeypatch):
-    body = '{"error": {"message": "Unknown parameter: \'top_k\'"}}'
+def test_http_error_reports_only_status(monkeypatch):
+    body = '{"error": {"message": "Rejected customer prompt"}}'
     _patch_requests(
         monkeypatch,
         "",
@@ -391,7 +391,18 @@ def test_http_error_surfaces_status_and_body(monkeypatch):
         response=_FakeResponse("", ok=False, status_code=400, text=body),
     )
 
-    with pytest.raises(RuntimeError, match=r"HTTP 400 .*top_k"):
+    with pytest.raises(upsampling.UpsamplerRequestError, match=r"^HTTP 400$"):
         upsampling.upsample_prompt(
             _request("a cat"), image_path="", height=720, width=1280, cfg=_cfg()
         )
+
+
+def test_transport_error_reports_only_category(monkeypatch):
+    import requests
+
+    def timeout(*args, **kwargs):
+        raise requests.Timeout("private endpoint and request details")
+
+    monkeypatch.setattr(upsampling.requests, "post", timeout)
+    with pytest.raises(upsampling.UpsamplerRequestError, match=r"^Timeout$"):
+        upsampling._chat_completion(_cfg(), [])

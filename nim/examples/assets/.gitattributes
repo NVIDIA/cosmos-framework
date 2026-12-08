@@ -1,0 +1,6 @@
+# Ship the bundled examples in Git so first requests also work without Git LFS.
+av_action.jpg -filter -diff -merge -text
+car_driving.jpg -filter -diff -merge -text
+policy_droid_observation.jpg -filter -diff -merge -text
+robot_153.jpg -filter -diff -merge -text
+video_caption.mp4 -filter -diff -merge -text

@@ -28,10 +28,11 @@ import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response
 
+from cosmos3_serving.streaming.http_body import MAX_BODY_BYTES, read_body
+
 logger = logging.getLogger(__name__)
 PREFIX = "/v1/streaming/sessions"
 CONFIG_PATH = "/v1/streaming/config"
-MAX_BODY_BYTES = 12 * 1024 * 1024  # includes base64 JSON around an 8 MiB frame
 DEFAULT_REQUEST_TIMEOUT_S = 180.0
 _PUBLIC_SESSION_ID = re.compile(
     r"(?P<worker_instance_id>[0-9]{1,20})\."
@@ -86,15 +87,6 @@ def get_request_timeout() -> float:
 
 def error(message, status):
     return JSONResponse({"error": {"message": message, "code": status}}, status)
-
-
-async def read_body(request):
-    body = bytearray()
-    async for chunk in request.stream():
-        if len(body) + len(chunk) > MAX_BODY_BYTES:
-            return None
-        body.extend(chunk)
-    return bytes(body)
 
 
 def attach_proxy_routes(app, forward):
@@ -173,7 +165,7 @@ class SessionBridge:
             target_worker_id = target
         try:
             async with asyncio.timeout(self.timeout):
-                body = await read_body(request)
+                body = await read_body(request, MAX_BODY_BYTES)
                 if body is None:
                     return error("streaming request body is too large", 413)
                 payload = {
