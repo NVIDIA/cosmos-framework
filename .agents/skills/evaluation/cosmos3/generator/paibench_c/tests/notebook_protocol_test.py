@@ -9,6 +9,7 @@ import errno
 import json
 import os
 import re
+import shutil
 import signal
 import stat
 import struct
@@ -84,8 +85,9 @@ def _write_fake_zip_weight(path: Path, *, min_bytes: int = 1_000_000) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as zf:
         zf.writestr("archive/version", "3\n")
+        zf.writestr("archive/data.pkl", b"\x80\x02}q\x00.")
         if min_bytes > 0:
-            zf.writestr("archive/data.bin", b"\x00" * min_bytes)
+            zf.writestr("archive/data/0", b"\x00" * min_bytes)
 
 
 def _make_fake_torch_python(
@@ -374,7 +376,9 @@ def _run_shell_jsonl_oracle(modality: str, dataset_root: Path, out_dir: Path, nu
         "PAIBENCH_C_SPEC": str(SPECS_DIR_PATH / f"{modality}.json"),
     }
     subprocess.run([sys.executable, "-c", py_code], env=env, check=True)
-    return [json.loads(line) for line in (out_dir / "input.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [
+        json.loads(line) for line in (out_dir / "input.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
 
 
 @pytest.mark.parametrize("modality", ["edge", "blur", "depth", "seg"])
@@ -442,6 +446,7 @@ def test_competing_root_symlinks_checkpoints_and_cell4(
     (nb_in_b / "assets").mkdir(parents=True)
     (nb_in_b / "specs").mkdir(parents=True)
     (nb_in_b / "assets" / "tasks.json").symlink_to(TASKS_JSON_PATH)
+    (nb_in_b / "paibench_c_helpers.py").symlink_to(PAIBENCH_C_DIR / "paibench_c_helpers.py")
     for spec_f in SPECS_DIR_PATH.glob("*.json"):
         (nb_in_b / "specs" / spec_f.name).symlink_to(spec_f)
 
@@ -793,14 +798,18 @@ for line in in_file.read_text().splitlines():
     # (a) Extra flat MP4
     extra_mp4 = demo_dir / "videos" / "task_0099.mp4"
     extra_mp4.write_bytes(b"e" * 52_000)
-    r_extra = subprocess.run(["bash", "-c", cell23_bash], env=dict(os.environ), capture_output=True, text=True, check=False)
+    r_extra = subprocess.run(
+        ["bash", "-c", cell23_bash], env=dict(os.environ), capture_output=True, text=True, check=False
+    )
     assert r_extra.returncode != 0
     extra_mp4.unlink()
 
     # (b) Tampered manifest with wrong task ID
     orig_manifest = (demo_dir / "input.jsonl").read_text()
     (demo_dir / "input.jsonl").write_text(json.dumps({"name": "task_0099"}) + "\n")
-    r_man = subprocess.run(["bash", "-c", cell23_bash], env=dict(os.environ), capture_output=True, text=True, check=False)
+    r_man = subprocess.run(
+        ["bash", "-c", cell23_bash], env=dict(os.environ), capture_output=True, text=True, check=False
+    )
     assert r_man.returncode != 0
     (demo_dir / "input.jsonl").write_text(orig_manifest)
 
@@ -809,7 +818,9 @@ for line in in_file.read_text().splitlines():
     raw_bytes = raw_mp4.read_bytes()
     raw_st = raw_mp4.stat()
     raw_mp4.unlink()
-    r_raw = subprocess.run(["bash", "-c", cell23_bash], env=dict(os.environ), capture_output=True, text=True, check=False)
+    r_raw = subprocess.run(
+        ["bash", "-c", cell23_bash], env=dict(os.environ), capture_output=True, text=True, check=False
+    )
     assert r_raw.returncode != 0
     raw_mp4.write_bytes(raw_bytes)
     os.utime(raw_mp4, ns=(raw_st.st_atime_ns, raw_st.st_mtime_ns))
@@ -821,7 +832,9 @@ for line in in_file.read_text().splitlines():
         pkl.write_bytes(b"gt")
         pkl.chmod(stat.S_IRUSR)
         try:
-            r_ro = subprocess.run(["bash", "-c", cell23_bash], env=dict(os.environ), capture_output=True, text=True, check=False)
+            r_ro = subprocess.run(
+                ["bash", "-c", cell23_bash], env=dict(os.environ), capture_output=True, text=True, check=False
+            )
             assert r_ro.returncode != 0
             assert "not writable" in r_ro.stderr
         finally:
@@ -1095,7 +1108,9 @@ exec(compile("".join(nb["cells"][28]["source"]), "cell_28", "exec"), ns)
             "_PAIBENCH_C_TEST_REGISTER_PAUSE_MS": pause_ms,
         }
         env.pop("CUDA_VISIBLE_DEVICES", None)
-        proc = subprocess.Popen([sys.executable, str(runner)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        proc = subprocess.Popen(
+            [sys.executable, str(runner)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
         deadline = time.monotonic() + 8.0
         while not ready_file.is_file() and time.monotonic() < deadline:
             assert proc.poll() is None, f"Harness exited prematurely: {proc.stderr.read()}"
@@ -1168,7 +1183,9 @@ def test_downloader_invalidation_order_external_dataset_and_three_state_machine(
     # Externally materialized dataset (even if an older demo marker exists for a DIFFERENT task, when NO download is pending) MUST be accepted!
     ds_root = tmp_path / "dataset"
     _make_fake_dataset(ds_root, ["task_0000", "task_0001"], mode=None)
-    (ds_root / ".paibench_dataset_ready.json").write_text(json.dumps({"mode": "demo", "task_ids": ["task_0000"], "count": 1}))
+    (ds_root / ".paibench_dataset_ready.json").write_text(
+        json.dumps({"mode": "demo", "task_ids": ["task_0000"], "count": 1})
+    )
     ns["verify_dataset_inputs_ready"](ds_root, ["task_0001"], "edge", require_full_mode=False)
 
     # Pre-set stale "ready" states, then run Cell 10 with INVALID DOWNLOAD_MODE -> ALL stages MUST be invalidated!
@@ -1187,7 +1204,9 @@ def test_downloader_invalidation_order_external_dataset_and_three_state_machine(
 
     # When download IS pending for THIS dataset and marker only covers task_0000, requesting task_0001 fails
     ds_marker_path.unlink()
-    (ds_root / ".paibench_dataset_ready.json").write_text(json.dumps({"mode": "demo", "task_ids": ["task_0000"], "count": 1}))
+    (ds_root / ".paibench_dataset_ready.json").write_text(
+        json.dumps({"mode": "demo", "task_ids": ["task_0000"], "count": 1})
+    )
     with pytest.raises(RuntimeError, match="does not cover requested task"):
         ns["verify_dataset_inputs_ready"](ds_root, ["task_0001"], "edge", require_full_mode=False)
 
@@ -1313,11 +1332,10 @@ def test_evaluator_weight_integrity_special_tokens_incomplete_and_nonexec_torchr
     eval_root, eval_venv = _make_fake_eval_checkout_and_venv(tmp_path)
     eval_py = eval_venv / "bin" / "python"
 
-    # With PAIBENCH_EVAL_SKIP_WEIGHT_SIZE_CHECK=1, custom >= 1_000_000-byte ZIPs pass while tiny ZIPs MUST fail!
-    monkeypatch.setenv("PAIBENCH_EVAL_SKIP_WEIGHT_SIZE_CHECK", "1")
+    # Structural validation passes on non-trivial >= 1_000_000-byte ZIPs and valid safetensors framing (no exact upstream byte counts)
     ns["verify_evaluator_checkpoints"](eval_root, eval_py)
 
-    # A tiny 115-byte non-empty ZIP for DOVER.pth MUST be rejected even with PAIBENCH_EVAL_SKIP_WEIGHT_SIZE_CHECK=1!
+    # A tiny 115-byte non-empty ZIP for DOVER.pth MUST be rejected
     dover_pth = eval_root / "checkpoint" / "DOVER" / "DOVER.pth"
     orig_dover = dover_pth.read_bytes()
     with zipfile.ZipFile(dover_pth, "w") as zf:
@@ -1325,15 +1343,92 @@ def test_evaluator_weight_integrity_special_tokens_incomplete_and_nonexec_torchr
     assert dover_pth.stat().st_size < 1_000_000
     with pytest.raises(RuntimeError, match="too small"):
         ns["verify_evaluator_checkpoints"](eval_root, eval_py)
+
+    # A >=1 MB non-PyTorch ZIP (missing data.pkl) MUST be rejected
+    with zipfile.ZipFile(dover_pth, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("notes.txt", b"a" * 1_050_000)
+    with pytest.raises(RuntimeError, match="data.pkl"):
+        ns["verify_evaluator_checkpoints"](eval_root, eval_py)
+
+    # A >=1 MB ZIP with data.pkl but missing PyTorch version / data/ storage records MUST be rejected
+    with zipfile.ZipFile(dover_pth, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("archive/data.pkl", b"\x80\x02}q\x00.")
+        zf.writestr("archive/padding.bin", b"\x00" * 1_050_000)
+    with pytest.raises(RuntimeError, match="PyTorch ZIP archive layout"):
+        ns["verify_evaluator_checkpoints"](eval_root, eval_py)
+
+    # A CRC-corrupted PyTorch ZIP MUST be rejected
+    dover_pth.write_bytes(orig_dover)
+    corrupted_zip = bytearray(orig_dover)
+    corrupted_zip[len(corrupted_zip) // 2] ^= 0xFF
+    dover_pth.write_bytes(bytes(corrupted_zip))
+    with pytest.raises(RuntimeError, match="ZIP CRC|corrupt"):
+        ns["verify_evaluator_checkpoints"](eval_root, eval_py)
     dover_pth.write_bytes(orig_dover)
 
-    # Truncating 4 bytes from model.safetensors STILL fails framing even with PAIBENCH_EVAL_SKIP_WEIGHT_SIZE_CHECK=1
+    # Truncating 4 bytes from model.safetensors fails structural framing
     st_file = eval_root / "checkpoint" / "IDEA-Research" / "grounding-dino-tiny" / "model.safetensors"
     orig_st = st_file.read_bytes()
     st_file.write_bytes(orig_st[:-4])
     with pytest.raises(RuntimeError, match="framing mismatch|Invalid data_offsets"):
         ns["verify_evaluator_checkpoints"](eval_root, eval_py)
+
+    # Safetensors with dtype/shape byte mismatch fails structural verification
+    bad_shape_hdr = json.dumps({"w": {"dtype": "F32", "shape": [16], "data_offsets": [0, 128]}}).encode("utf-8")
+    st_file.write_bytes(struct.pack("<Q", len(bad_shape_hdr)) + bad_shape_hdr + b"\x00" * 128)
+    with pytest.raises(RuntimeError, match="byte-length mismatch|byte span"):
+        ns["verify_evaluator_checkpoints"](eval_root, eval_py)
+
+    # Safetensors with overlapping tensor byte ranges fails structural verification
+    overlap_hdr = json.dumps(
+        {
+            "a": {"dtype": "F32", "shape": [8], "data_offsets": [0, 32]},
+            "b": {"dtype": "F32", "shape": [8], "data_offsets": [16, 48]},
+        }
+    ).encode("utf-8")
+    st_file.write_bytes(struct.pack("<Q", len(overlap_hdr)) + overlap_hdr + b"\x00" * 48)
+    with pytest.raises(RuntimeError, match="Overlapping safetensors"):
+        ns["verify_evaluator_checkpoints"](eval_root, eval_py)
+
+    # Safetensors with an offset gap between tensors fails structural verification
+    gap_hdr = json.dumps(
+        {
+            "a": {"dtype": "F32", "shape": [8], "data_offsets": [0, 32]},
+            "b": {"dtype": "F32", "shape": [8], "data_offsets": [48, 80]},
+        }
+    ).encode("utf-8")
+    st_file.write_bytes(struct.pack("<Q", len(gap_hdr)) + gap_hdr + b"\x00" * 80)
+    with pytest.raises(RuntimeError, match="offset gap"):
+        ns["verify_evaluator_checkpoints"](eval_root, eval_py)
+
+    # Safetensors with non-string __metadata__ value fails structural verification
+    bad_meta_hdr = json.dumps(
+        {
+            "__metadata__": {"format": 123},
+            "w": {"dtype": "F32", "shape": [8], "data_offsets": [0, 32]},
+        }
+    ).encode("utf-8")
+    st_file.write_bytes(struct.pack("<Q", len(bad_meta_hdr)) + bad_meta_hdr + b"\x00" * 32)
+    with pytest.raises(RuntimeError, match="__metadata__"):
+        ns["verify_evaluator_checkpoints"](eval_root, eval_py)
+
+    # Grounding-DINO pytorch_model.bin fallback: valid PyTorch ZIP passes, corrupt ZIP fails
+    st_file.unlink()
+    pt_bin = st_file.parent / "pytorch_model.bin"
+    _write_fake_zip_weight(pt_bin, min_bytes=1_050_000)
+    ns["verify_evaluator_checkpoints"](eval_root, eval_py)
+    pt_bin.write_bytes(b"not a zip")
+    with pytest.raises(RuntimeError, match="corrupt|too small"):
+        ns["verify_evaluator_checkpoints"](eval_root, eval_py)
+    pt_bin.unlink()
     st_file.write_bytes(orig_st)
+
+    # HuggingFace resumable .cache/*.incomplete files do NOT trip stray-partial validation
+    hf_cache_inc = st_file.parent / ".cache" / "huggingface" / "download" / "model.safetensors.incomplete"
+    hf_cache_inc.parent.mkdir(parents=True, exist_ok=True)
+    hf_cache_inc.write_bytes(b"resumable")
+    ns["verify_evaluator_checkpoints"](eval_root, eval_py)
+    hf_cache_inc.unlink()
 
     # Missing special_tokens_map.json rejected
     stm = eval_root / "checkpoint" / "IDEA-Research" / "grounding-dino-tiny" / "special_tokens_map.json"
@@ -1342,10 +1437,10 @@ def test_evaluator_weight_integrity_special_tokens_incomplete_and_nonexec_torchr
         ns["verify_evaluator_checkpoints"](eval_root, eval_py)
     stm.write_text("{}")
 
-    # Leftover *.incomplete file inside GroundingDINO dir rejected
+    # Leftover *.incomplete file inside checkpoint tree rejected
     inc = eval_root / "checkpoint" / "IDEA-Research" / "grounding-dino-tiny" / "model.safetensors.incomplete"
     inc.write_bytes(b"partial")
-    with pytest.raises(RuntimeError, match="Incomplete GroundingDINO"):
+    with pytest.raises(RuntimeError, match="Incomplete evaluator checkpoint"):
         ns["verify_evaluator_checkpoints"](eval_root, eval_py)
     inc.unlink()
 
@@ -1368,7 +1463,7 @@ def test_section13_markdown_snippet_fresh_shell_end_to_end(tmp_path: Path) -> No
     md_45 = _cell_source(nb, 45)
     m = re.search(r"```bash\n(.*?)```", md_45, flags=re.S)
     assert m is not None, "Section 13 Option A bash snippet not found in Cell 45"
-    snippet = m.group(1).replace('"/path/to/run_with_cosmos_framework.ipynb"', f'"{NOTEBOOK_PATH}"')
+    snippet = m.group(1).replace('"/path/to/paibench_c"', f'"{PAIBENCH_C_DIR}"')
 
     all_600 = [r["task_id"] for r in json.loads(TASKS_JSON_PATH.read_text())]
     ds_root = tmp_path / "full_ds"
@@ -1398,7 +1493,6 @@ def test_section13_markdown_snippet_fresh_shell_end_to_end(tmp_path: Path) -> No
         "COSMOS3_CACHE_ROOT": str(tmp_path / "cache"),
         "PAIBENCH_EVAL_GIT_COMMIT": "",
         "PAIBENCH_EVAL_PATCH": "",
-        "PAIBENCH_EVAL_SKIP_WEIGHT_SIZE_CHECK": "1",
         "SKIP_INSTALL": "1",
         "LD_LIBRARY_PATH": "/keep/cuda/lib64",
         "MPLBACKEND": "module://matplotlib_inline.backend_inline",
@@ -1508,7 +1602,7 @@ def test_section13_fresh_shell_full_default_bootstrap_offline(tmp_path: Path) ->
     md_45 = _cell_source(nb, 45)
     m = re.search(r"```bash\n(.*?)```", md_45, flags=re.S)
     assert m is not None
-    snippet = m.group(1).replace('"/path/to/run_with_cosmos_framework.ipynb"', f'"{NOTEBOOK_PATH}"')
+    snippet = m.group(1).replace('"/path/to/paibench_c"', f'"{PAIBENCH_C_DIR}"')
 
     # Build a local physical-ai-bench origin git repo with TWO commits so pin checkout to commit1 is genuinely exercised
     origin_repo = tmp_path / "paibench_origin"
@@ -1634,7 +1728,6 @@ sys.exit(0)
         "PAIBENCH_EVAL_GIT_BRANCH": "main",
         "PAIBENCH_EVAL_GIT_COMMIT": commit1,
         "PAIBENCH_EVAL_PATCH": str(patch_file),
-        "PAIBENCH_EVAL_SKIP_WEIGHT_SIZE_CHECK": "1",
     }
     env.pop("CUDA_VISIBLE_DEVICES", None)
     env.pop("SKIP_INSTALL", None)
@@ -1686,6 +1779,7 @@ def _populate_relocated_paibench_c(recipe_dir: Path) -> Path:
     (recipe_dir / "assets").mkdir(parents=True, exist_ok=True)
     (recipe_dir / "specs").mkdir(parents=True, exist_ok=True)
     (recipe_dir / "assets" / "tasks.json").symlink_to(TASKS_JSON_PATH)
+    (recipe_dir / "paibench_c_helpers.py").symlink_to(PAIBENCH_C_DIR / "paibench_c_helpers.py")
     for spec_f in SPECS_DIR_PATH.glob("*.json"):
         (recipe_dir / "specs" / spec_f.name).symlink_to(spec_f)
     return recipe_dir.resolve()
@@ -1866,3 +1960,637 @@ def test_nested_cosmos_and_framework_checkouts_anchor_owning_recipe_and_eloop_me
     loop_b.symlink_to(loop_a)
     with pytest.raises(RuntimeError, match="symlink loop"):
         ns_reverse["ensure_framework_checkout"](loop_a, "https://invalid.example/repo.git")
+
+
+def test_helpers_extracted_and_zero_notebook_self_exec() -> None:
+    """Reusable orchestration code lives in paibench_c_helpers.py; notebook cells stay concise with zero .ipynb self-exec."""
+    helpers_path = PAIBENCH_C_DIR / "paibench_c_helpers.py"
+    assert helpers_path.is_file()
+    helpers_src = helpers_path.read_text(encoding="utf-8")
+    assert "urllib.request" not in helpers_src
+    assert "EXPECTED_EVAL_WEIGHT_SPECS" not in helpers_src
+    assert "EXPECTED_GDINO_SAFETENSORS_BYTES" not in helpers_src
+    assert "get_checkpoint.sh" in helpers_src
+
+    nb = _read_notebook()
+    cell2_lines = _cell_source(nb, 2).splitlines()
+    cell15_lines = _cell_source(nb, 15).splitlines()
+    cell17_src = _cell_source(nb, 17)
+    cell19_src = _cell_source(nb, 19)
+    cell23_src = _cell_source(nb, 23)
+    cell45_src = _cell_source(nb, 45)
+    assert len(cell2_lines) < 120
+    assert len(cell15_lines) < 30
+    assert "spec_from_file_location" in "\n".join(cell2_lines)
+    assert "export_config_namespace" in "\n".join(cell2_lines)
+    assert "export_helpers_namespace" in "\n".join(cell15_lines)
+    assert "materialize_inference_checkpoint" in cell17_src
+    assert "DEMO_CHECKPOINT_ARG" in cell19_src
+    assert "exec(" not in cell23_src and 'paibench_c_helpers.py" validate-demo-eval' in cell23_src
+    assert "exec(" not in cell45_src and 'paibench_c_helpers.py" evaluate' in cell45_src
+
+
+def test_resolve_checkpoint_supports_hf_repo_ids_uris_and_local_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    ns = _load_tagged_namespace(monkeypatch, tmp_path)
+    resolve_checkpoint = ns["resolve_checkpoint"]
+    materialize_inference_checkpoint = ns["materialize_inference_checkpoint"]
+    out_root = ns["PAIBENCH_C_OUTPUT_ROOT"]
+    cwd = tmp_path / "caller_cwd"
+    cwd.mkdir()
+
+    # 1. Official nvidia/<registered> repo IDs and hf:// URIs map directly to native registered names.
+    ckpt_nv, slug_nv = resolve_checkpoint("nvidia/Cosmos3-Nano", cwd, out_root)
+    assert ckpt_nv == "Cosmos3-Nano"
+    assert slug_nv == "Cosmos3-Nano"
+    assert materialize_inference_checkpoint(ckpt_nv) == "Cosmos3-Nano"
+
+    ckpt_hf_nv, slug_hf_nv = resolve_checkpoint("hf://nvidia/Cosmos3-Super", cwd, out_root)
+    assert ckpt_hf_nv == "Cosmos3-Super"
+    assert slug_hf_nv == "Cosmos3-Super"
+    assert materialize_inference_checkpoint(ckpt_hf_nv) == "Cosmos3-Super"
+
+    # 2. Custom HuggingFace org/repo IDs & hf:// URIs canonicalize to explicit hf:// scheme with collision-safe slugs.
+    ckpt_custom, slug_custom = resolve_checkpoint("my-org/custom-cosmos.v2", cwd, out_root)
+    assert ckpt_custom == "hf://my-org/custom-cosmos.v2"
+    assert re.fullmatch(r"hf-my-org-custom-cosmos\.v2-[0-9a-f]{8}", slug_custom)
+
+    ckpt_hf_custom, slug_hf_custom = resolve_checkpoint("hf://my-org/custom-cosmos.v2", cwd, out_root)
+    assert ckpt_hf_custom == "hf://my-org/custom-cosmos.v2"
+    assert slug_hf_custom == slug_custom
+
+    # Distinct org/repo pairs that normalize to the same stem must not collide.
+    _, slug_a = resolve_checkpoint("a-b/c", cwd, out_root)
+    _, slug_b = resolve_checkpoint("a/b-c", cwd, out_root)
+    assert slug_a != slug_b
+
+    # Malformed hf:// URIs are rejected.
+    for bad_hf in ("hf://onlyone", "hf://org/..", "hf://org/bad repo"):
+        with pytest.raises(ValueError, match="Invalid HuggingFace"):
+            resolve_checkpoint(bad_hf, cwd, out_root)
+
+    # 3. Custom HF repo IDs materialize via huggingface_hub.snapshot_download inside cosmos3_venv
+    #    preserving HF_TOKEN/HF_HOME, NEVER falling back to same-named local directories, and
+    #    pinning the resolved revision across resumes.
+    snap_dir_a = tmp_path / "hf_cache" / "snapshots" / "rev_a1111111"
+    snap_dir_b = tmp_path / "hf_cache" / "snapshots" / "rev_b2222222"
+    snap_dir_a.mkdir(parents=True)
+    snap_dir_b.mkdir(parents=True)
+    capture_hf = tmp_path / "hf_download_capture.jsonl"
+    latest_rev_file = tmp_path / "hub_latest_rev.txt"
+    latest_rev_file.write_text("rev_a1111111", encoding="utf-8")
+    worker_ckpt_log = tmp_path / "worker_ckpt_log.jsonl"
+    fake_venv = tmp_path / "fake_cosmos3_venv"
+    (fake_venv / "pyvenv.cfg").parent.mkdir(parents=True, exist_ok=True)
+    (fake_venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    _write_executable(
+        fake_venv / "bin" / "python",
+        f"""#!{sys.executable}
+import json, os, pathlib, sys, types
+
+mod = types.ModuleType("huggingface_hub")
+def snapshot_download(repo_id, token=None, revision=None):
+    latest = pathlib.Path({str(latest_rev_file)!r}).read_text(encoding="utf-8").strip()
+    chosen = revision if revision else latest
+    rec = {{
+        "repo_id": repo_id,
+        "token": token,
+        "revision": revision,
+        "chosen": chosen,
+        "hf_home": os.environ.get("HF_HOME"),
+        "pypath": os.environ.get("PYTHONPATH"),
+    }}
+    with pathlib.Path({str(capture_hf)!r}).open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec) + "\\n")
+    return str(pathlib.Path({str(tmp_path / "hf_cache" / "snapshots")!r}) / chosen)
+mod.snapshot_download = snapshot_download
+sys.modules["huggingface_hub"] = mod
+
+if len(sys.argv) >= 3 and sys.argv[1] == "-c":
+    code = sys.argv[2]
+    sys.argv = [sys.argv[0], *sys.argv[3:]]
+    exec(code, {{"__name__": "__main__"}})
+elif sys.argv[1:3] == ["-m", "cosmos_framework.scripts.inference"]:
+    ckpt = sys.argv[sys.argv.index("--checkpoint-path") + 1]
+    out_dir = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    inp = pathlib.Path(sys.argv[sys.argv.index("-i") + 1])
+    for line in inp.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        with pathlib.Path({str(worker_ckpt_log)!r}).open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({{"task": row["name"], "ckpt": ckpt}}) + "\\n")
+        v = out_dir / row["name"] / "vision.mp4"
+        v.parent.mkdir(parents=True, exist_ok=True)
+        v.write_bytes(b"0" * 60000)
+""",
+    )
+    monkeypatch.setenv("HF_TOKEN", "hf_custom_secret")
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf_home"))
+    monkeypatch.setenv("PYTHONPATH", "/drop/me")
+
+    # Even when a same-named local directory exists in CWD, hf://org/repo MUST stay remote (never pick local dir).
+    local_collision = cwd / "my-org" / "custom-cosmos.v2"
+    local_collision.mkdir(parents=True)
+    monkeypatch.chdir(cwd)
+    resolved_snap = materialize_inference_checkpoint("hf://my-org/custom-cosmos.v2", cosmos3_venv=fake_venv)
+    assert Path(resolved_snap) == snap_dir_a.resolve()
+    assert Path(resolved_snap) != local_collision.resolve()
+    hf_calls = [json.loads(ln) for ln in capture_hf.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert hf_calls[-1] == {
+        "repo_id": "my-org/custom-cosmos.v2",
+        "token": "hf_custom_secret",
+        "revision": None,
+        "chosen": "rev_a1111111",
+        "hf_home": str(tmp_path / "hf_home"),
+        "pypath": None,
+    }
+
+    # Sharded modality workers stay remote despite local_collision AND pin the Hub revision across resumes.
+    ns_hf = _load_tagged_namespace(
+        monkeypatch,
+        tmp_path / "hf_cfg",
+        {
+            "PAIBENCH_C_ROOT": str(PAIBENCH_C_DIR),
+            "PAIBENCH_C_CHECKPOINT": "hf://my-org/custom-cosmos.v2",
+        },
+        cwd=cwd,
+    )
+    assert ns_hf["CHECKPOINT"] == "hf://my-org/custom-cosmos.v2"
+    fw_repo = _make_fake_framework_checkout(tmp_path / "fw_for_hf")
+    ckpt_out_root = tmp_path / "hf_sweep_root"
+    run_dir = ckpt_out_root / "edge"
+    manifest_p = run_dir / "input.jsonl"
+    manifest_p.parent.mkdir(parents=True, exist_ok=True)
+    manifest_p.write_text(json.dumps({"name": "task_hf_001"}) + "\n", encoding="utf-8")
+    monkeypatch.setenv("EDGE_FULL_STATE", "ready")
+    monkeypatch.setenv("EDGE_HANDOFF_EPOCH", ns_hf["CONFIG_EPOCH_ID"])
+    monkeypatch.setenv("EDGE_HANDOFF_CHECKPOINT", "hf://my-org/custom-cosmos.v2")
+    monkeypatch.setenv("EDGE_FULL_INPUT", str(manifest_p))
+    monkeypatch.setenv("EDGE_FULL_OUTPUT_DIR", str(run_dir / "outputs"))
+    monkeypatch.setenv("EDGE_FULL_MODALITY_DIR", str(run_dir))
+    ns_hf["run_sharded_modality_workers"](
+        "edge",
+        cosmos3_repo=fw_repo,
+        cosmos3_venv=fake_venv,
+        checkpoint="hf://my-org/custom-cosmos.v2",
+        gpu_tokens_override=["0"],
+    )
+    pin_file = ckpt_out_root / ".hf_checkpoint_revision.json"
+    assert pin_file.is_file()
+    assert json.loads(pin_file.read_text(encoding="utf-8"))["revision"] == "rev_a1111111"
+
+    # Upstream Hub advances to rev_b2222222; resuming the sweep MUST stay pinned to rev_a1111111.
+    latest_rev_file.write_text("rev_b2222222", encoding="utf-8")
+    manifest_p.write_text(
+        json.dumps({"name": "task_hf_001"}) + "\n" + json.dumps({"name": "task_hf_002"}) + "\n",
+        encoding="utf-8",
+    )
+    ns_hf["run_sharded_modality_workers"](
+        "edge",
+        cosmos3_repo=fw_repo,
+        cosmos3_venv=fake_venv,
+        checkpoint="hf://my-org/custom-cosmos.v2",
+        gpu_tokens_override=["0"],
+    )
+    worker_rows = [json.loads(ln) for ln in worker_ckpt_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert [r["task"] for r in worker_rows] == ["task_hf_001", "task_hf_002"]
+    assert all(Path(r["ckpt"]) == snap_dir_a.resolve() for r in worker_rows)
+
+    # Removing the revision pin while outputs already exist (even in a DIFFERENT modality under the
+    # same shared pin!) MUST fail fast rather than creating a new revision B pin alongside revision A.
+    pin_file.unlink()
+    with pytest.raises(RuntimeError, match="without a pinned HuggingFace revision"):
+        ns_hf["run_sharded_modality_workers"](
+            "edge",
+            cosmos3_repo=fw_repo,
+            cosmos3_venv=fake_venv,
+            checkpoint="hf://my-org/custom-cosmos.v2",
+            gpu_tokens_override=["0"],
+        )
+
+    blur_dir = ckpt_out_root / "blur"
+    blur_manifest = blur_dir / "input.jsonl"
+    blur_manifest.parent.mkdir(parents=True, exist_ok=True)
+    blur_manifest.write_text(json.dumps({"name": "task_blur_001"}) + "\n", encoding="utf-8")
+    monkeypatch.setenv("BLUR_FULL_STATE", "ready")
+    monkeypatch.setenv("BLUR_HANDOFF_EPOCH", ns_hf["CONFIG_EPOCH_ID"])
+    monkeypatch.setenv("BLUR_HANDOFF_CHECKPOINT", "hf://my-org/custom-cosmos.v2")
+    monkeypatch.setenv("BLUR_FULL_INPUT", str(blur_manifest))
+    monkeypatch.setenv("BLUR_FULL_OUTPUT_DIR", str(blur_dir / "outputs"))
+    monkeypatch.setenv("BLUR_FULL_MODALITY_DIR", str(blur_dir))
+    with pytest.raises(RuntimeError, match="without a pinned HuggingFace revision"):
+        ns_hf["run_sharded_modality_workers"](
+            "blur",
+            cosmos3_repo=fw_repo,
+            cosmos3_venv=fake_venv,
+            checkpoint="hf://my-org/custom-cosmos.v2",
+            gpu_tokens_override=["0"],
+        )
+    assert not pin_file.exists()
+
+    # Concurrent first-publication race: if another caller publishes rev_a1111111 while this caller
+    # resolved rev_b2222222, exclusive publication MUST NOT overwrite the pin and MUST adopt rev_a1111111.
+    race_pin = tmp_path / "race_run" / ".hf_checkpoint_revision.json"
+    race_venv = tmp_path / "race_cosmos3_venv"
+    (race_venv / "pyvenv.cfg").parent.mkdir(parents=True, exist_ok=True)
+    (race_venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    _write_executable(
+        race_venv / "bin" / "python",
+        f"""#!{sys.executable}
+import json, pathlib, sys, types
+
+mod = types.ModuleType("huggingface_hub")
+def snapshot_download(repo_id, token=None, revision=None):
+    pin = pathlib.Path({str(race_pin)!r})
+    if revision is None:
+        # Simulate a concurrent peer winning the initial pin publication with rev_a1111111
+        # right before this caller finishes resolving rev_b2222222.
+        pin.parent.mkdir(parents=True, exist_ok=True)
+        pin.write_text(json.dumps({{
+            "repo_id": repo_id,
+            "revision": "rev_a1111111",
+            "snapshot_path": {str(snap_dir_a.resolve())!r},
+        }}), encoding="utf-8")
+        return {str(snap_dir_b.resolve())!r}
+    return str(pathlib.Path({str(tmp_path / "hf_cache" / "snapshots")!r}) / revision)
+mod.snapshot_download = snapshot_download
+sys.modules["huggingface_hub"] = mod
+code = sys.argv[2]
+sys.argv = [sys.argv[0], *sys.argv[3:]]
+exec(code, {{"__name__": "__main__"}})
+""",
+    )
+    race_resolved = materialize_inference_checkpoint(
+        "hf://my-org/custom-cosmos.v2",
+        cosmos3_venv=race_venv,
+        revision_pin_file=race_pin,
+    )
+    assert Path(race_resolved) == snap_dir_a.resolve()
+    assert json.loads(race_pin.read_text(encoding="utf-8"))["revision"] == "rev_a1111111"
+
+    # Force the non-hardlink fallback path (os.link raises EXDEV): verify atomic publication and race adoption.
+    orig_link = os.link
+    fallback_pin = tmp_path / "fallback_run" / ".hf_checkpoint_revision.json"
+    monkeypatch.setattr(os, "link", lambda _src, _dst: (_ for _ in ()).throw(OSError(errno.EXDEV, "no hardlinks")))
+    fb_first = materialize_inference_checkpoint(
+        "hf://my-org/custom-cosmos.v2",
+        cosmos3_venv=fake_venv,
+        revision_pin_file=fallback_pin,
+    )
+    assert Path(fb_first) == snap_dir_b.resolve()
+    assert json.loads(fallback_pin.read_text(encoding="utf-8"))["revision"] == "rev_b2222222"
+
+    # Race under forced fallback: pre-existing winner is never overwritten and loser adopts winning revision.
+    race_pin_fb = tmp_path / "race_fb_run" / ".hf_checkpoint_revision.json"
+    race_fb_venv = tmp_path / "race_fb_venv"
+    (race_fb_venv / "pyvenv.cfg").parent.mkdir(parents=True, exist_ok=True)
+    (race_fb_venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    _write_executable(
+        race_fb_venv / "bin" / "python",
+        f"""#!{sys.executable}
+import json, pathlib, sys, types
+
+mod = types.ModuleType("huggingface_hub")
+def snapshot_download(repo_id, token=None, revision=None):
+    pin = pathlib.Path({str(race_pin_fb)!r})
+    if revision is None:
+        pin.parent.mkdir(parents=True, exist_ok=True)
+        pin.write_text(json.dumps({{
+            "repo_id": repo_id,
+            "revision": "rev_a1111111",
+            "snapshot_path": {str(snap_dir_a.resolve())!r},
+        }}), encoding="utf-8")
+        return {str(snap_dir_b.resolve())!r}
+    return str(pathlib.Path({str(tmp_path / "hf_cache" / "snapshots")!r}) / revision)
+mod.snapshot_download = snapshot_download
+sys.modules["huggingface_hub"] = mod
+code = sys.argv[2]
+sys.argv = [sys.argv[0], *sys.argv[3:]]
+exec(code, {{"__name__": "__main__"}})
+""",
+    )
+    fb_race_resolved = materialize_inference_checkpoint(
+        "hf://my-org/custom-cosmos.v2",
+        cosmos3_venv=race_fb_venv,
+        revision_pin_file=race_pin_fb,
+    )
+    assert Path(fb_race_resolved) == snap_dir_a.resolve()
+    assert json.loads(race_pin_fb.read_text(encoding="utf-8"))["revision"] == "rev_a1111111"
+
+    # Mixed-path concurrency: a fallback publisher (os.link -> EXDEV) and a normal hardlink publisher
+    # racing on the same pin file MUST serialize via the shared lock and converge on one revision.
+    mixed_pin = tmp_path / "mixed_race" / ".hf_checkpoint_revision.json"
+    mixed_lock = mixed_pin.parent / f".{mixed_pin.name}.lock"
+    fallback_tid: list[int] = []
+    mixed_results: list[str] = []
+    mixed_errors: list[BaseException] = []
+    import threading
+
+    barrier = threading.Barrier(2)
+
+    def _mixed_link(src: object, dst: object) -> None:
+        if fallback_tid and threading.get_ident() == fallback_tid[0]:
+            raise OSError(errno.EXDEV, "simulated EXDEV on fallback caller")
+        orig_link(src, dst)
+
+    monkeypatch.setattr(os, "link", _mixed_link)
+    venv_a = tmp_path / "mixed_venv_a"
+    venv_b = tmp_path / "mixed_venv_b"
+    for venv_dir, default_rev in ((venv_a, "rev_a1111111"), (venv_b, "rev_b2222222")):
+        (venv_dir / "pyvenv.cfg").parent.mkdir(parents=True, exist_ok=True)
+        (venv_dir / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+        _write_executable(
+            venv_dir / "bin" / "python",
+            f"""#!{sys.executable}
+import pathlib, sys, types
+mod = types.ModuleType("huggingface_hub")
+def snapshot_download(repo_id, token=None, revision=None):
+    chosen = revision if revision else {default_rev!r}
+    return str(pathlib.Path({str(tmp_path / "hf_cache" / "snapshots")!r}) / chosen)
+mod.snapshot_download = snapshot_download
+sys.modules["huggingface_hub"] = mod
+code = sys.argv[2]
+sys.argv = [sys.argv[0], *sys.argv[3:]]
+exec(code, {{"__name__": "__main__"}})
+""",
+        )
+
+    def _run_caller(venv_dir: Path, is_fallback: bool) -> None:
+        try:
+            if is_fallback:
+                fallback_tid.append(threading.get_ident())
+            barrier.wait(timeout=10)
+            res = materialize_inference_checkpoint(
+                "hf://my-org/custom-cosmos.v2",
+                cosmos3_venv=venv_dir,
+                revision_pin_file=mixed_pin,
+            )
+            mixed_results.append(res)
+        except BaseException as exc:  # pragma: no cover
+            mixed_errors.append(exc)
+
+    t1 = threading.Thread(target=_run_caller, args=(venv_a, True))
+    t2 = threading.Thread(target=_run_caller, args=(venv_b, False))
+    t1.start()
+    t2.start()
+    t1.join(timeout=15)
+    t2.join(timeout=15)
+    assert not mixed_errors, f"Mixed-path race errors: {mixed_errors!r}"
+    assert len(mixed_results) == 2
+    assert mixed_results[0] == mixed_results[1]
+    assert mixed_lock.is_file()
+    assert json.loads(mixed_pin.read_text(encoding="utf-8"))["revision"] == Path(mixed_results[0]).name
+
+    # Demo path (Cell 17) also ignores local_collision for hf:// URIs and pins its revision.
+    demo_pin = tmp_path / "demo_run" / ".hf_checkpoint_revision.json"
+    demo_ckpt = materialize_inference_checkpoint(
+        "hf://my-org/custom-cosmos.v2",
+        cosmos3_venv=fake_venv,
+        revision_pin_file=demo_pin,
+    )
+    assert Path(demo_ckpt) == snap_dir_b.resolve()
+    assert json.loads(demo_pin.read_text(encoding="utf-8"))["revision"] == "rev_b2222222"
+
+    # 4. Existing local directory shaped like org/repo (without hf://) still resolves locally.
+    local_org_dir = cwd / "local_org" / "my_ckpt"
+    local_org_dir.mkdir(parents=True)
+    ckpt_loc, slug_loc = resolve_checkpoint("local_org/my_ckpt", cwd, out_root)
+    assert ckpt_loc == str(local_org_dir.resolve())
+    assert re.fullmatch(r"my_ckpt-[0-9a-f]{8}", slug_loc)
+
+    # 5. Explicit local prefixes (./, ../, /) and unknown bare names still fail fast (never treated as HF repo IDs).
+    for missing in ("./missing_ckpt", "../missing_ckpt", str(tmp_path / "missing_abs")):
+        with pytest.raises(RuntimeError, match="Cannot resolve"):
+            resolve_checkpoint(missing, cwd, out_root)
+    with pytest.raises(FileNotFoundError, match="neither a registered checkpoint name"):
+        resolve_checkpoint("Cosmos3-UnknownTypo", cwd, out_root)
+
+
+def test_ensure_paibench_evaluator_uses_get_checkpoint_sh_with_hf_token_and_structural_validation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    ns = _load_tagged_namespace(monkeypatch, tmp_path)
+    eval_root = tmp_path / "physical-ai-bench" / "conditional_generation"
+    eval_root.mkdir(parents=True)
+    (eval_root / "decord.py").write_text("# stub\n", encoding="utf-8")
+
+    # Pre-seed TWO healthy weights, ONE corrupt weight, ONE HF resumable .cache/*.incomplete, and ONE stray partial.
+    healthy_sam2 = eval_root / "checkpoint" / "sam2" / "sam2_hiera_large.pt"
+    healthy_vda = eval_root / "checkpoint" / "video_depth_anything" / "video_depth_anything_vits.pth"
+    _write_fake_zip_weight(healthy_sam2, min_bytes=1_050_000)
+    _write_fake_zip_weight(healthy_vda, min_bytes=1_060_000)
+    sam2_orig_bytes = healthy_sam2.read_bytes()
+    vda_orig_bytes = healthy_vda.read_bytes()
+
+    corrupt_dover = eval_root / "checkpoint" / "DOVER" / "DOVER.pth"
+    corrupt_dover.parent.mkdir(parents=True)
+    corrupt_dover.write_bytes(b"corrupt")
+
+    hf_resumable = (
+        eval_root
+        / "checkpoint"
+        / "IDEA-Research"
+        / "grounding-dino-tiny"
+        / ".cache"
+        / "huggingface"
+        / "download"
+        / "model.safetensors.incomplete"
+    )
+    hf_resumable.parent.mkdir(parents=True)
+    hf_resumable.write_bytes(b"resumable-hf-chunk")
+
+    stale_partial = eval_root / "checkpoint" / "sam2" / "sam2_hiera_large.pt.incomplete"
+    stale_partial.write_bytes(b"partial")
+
+    eval_venv = tmp_path / "eval_venv"
+    _make_fake_torch_python(eval_venv, total_gpus=2)
+    _write_executable(eval_venv / "bin" / "torchrun", "#!/usr/bin/env bash\nexit 0\n")
+
+    monkeypatch.setenv("PAIBENCH_EVAL_GIT_COMMIT", "")
+    monkeypatch.setenv("PAIBENCH_EVAL_PATCH", "")
+    monkeypatch.setenv("SKIP_INSTALL", "1")
+    monkeypatch.setenv("HF_TOKEN", "hf_test_secret_token")
+    monkeypatch.setenv("PYTHONPATH", "/drop/me")
+
+    # 1. Failing FIRST get_checkpoint.sh (exits 0 after writing a 0-byte sam2 weight and a brand-new HF .cache
+    #    resumable partial, with NO pre-existing live .cache) MUST fail validation, leave healthy live weights
+    #    untouched, AND persist the newly created HF resumable .cache into eval_root for the next retry!
+    hf_resumable.unlink()
+    shutil.rmtree(eval_root / "checkpoint" / "IDEA-Research")
+    _write_executable(
+        eval_root / "get_checkpoint.sh",
+        """#!/usr/bin/env bash
+mkdir -p checkpoint/sam2 checkpoint/DOVER checkpoint/IDEA-Research/grounding-dino-tiny/.cache/huggingface/download
+: > checkpoint/sam2/sam2_hiera_large.pt
+: > checkpoint/DOVER/DOVER.pth
+printf '%s' 'fresh-resumable-hf-chunk' > checkpoint/IDEA-Research/grounding-dino-tiny/.cache/huggingface/download/model.safetensors.incomplete
+exit 0
+""",
+    )
+    with pytest.raises(RuntimeError):
+        ns["ensure_paibench_evaluator"](eval_root=eval_root, eval_venv=eval_venv, allow_download=True)
+    assert healthy_sam2.read_bytes() == sam2_orig_bytes
+    assert healthy_vda.read_bytes() == vda_orig_bytes
+    assert hf_resumable.read_bytes() == b"fresh-resumable-hf-chunk"
+
+    # 2. Succeeding get_checkpoint.sh runs inside an isolated staging dir with PAIBENCH_UV_ENV/bin first on PATH,
+    #    HF_TOKEN preserved, PYTHONPATH stripped, promotes repaired weights atomically, and never overwrites healthy ones.
+    captured_log = tmp_path / "get_ckpt_env.json"
+    _write_executable(
+        eval_root / "get_checkpoint.sh",
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+python3 - <<'PY'
+import json, os, pathlib, struct, zipfile
+log_p = pathlib.Path({str(captured_log)!r})
+root = pathlib.Path.cwd()
+log_p.write_text(json.dumps({{
+    "cwd": str(root),
+    "is_staged_cwd": root.resolve() != pathlib.Path({str(eval_root)!r}).resolve(),
+    "path_first": os.environ.get("PATH", "").split(os.pathsep)[0],
+    "hf_token": os.environ.get("HF_TOKEN"),
+    "pypath": os.environ.get("PYTHONPATH"),
+    "hf_resumable_staged": (
+        root
+        / "checkpoint/IDEA-Research/grounding-dino-tiny/.cache/huggingface/download/model.safetensors.incomplete"
+    ).is_file(),
+}}))
+for rel, sz in (
+    ("checkpoint/sam2/sam2_hiera_large.pt", 1_111_000),
+    ("checkpoint/DOVER/DOVER.pth", 1_050_000),
+    ("checkpoint/video_depth_anything/video_depth_anything_vits.pth", 1_222_000),
+):
+    p = root / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(p, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("archive/version", "3\\n")
+        zf.writestr("archive/data.pkl", b"\\x80\\x02}}q\\x00.")
+        zf.writestr("archive/data/0", b"\\x00" * sz)
+gd = root / "checkpoint/IDEA-Research/grounding-dino-tiny"
+gd.mkdir(parents=True, exist_ok=True)
+for cfg in ("config.json", "preprocessor_config.json", "tokenizer_config.json", "special_tokens_map.json", "tokenizer.json"):
+    (gd / cfg).write_text("{{}}", encoding="utf-8")
+hdr = json.dumps({{"w": {{"dtype": "F32", "shape": [32], "data_offsets": [0, 128]}}}}).encode("utf-8")
+with (gd / "model.safetensors").open("wb") as fh:
+    fh.write(struct.pack("<Q", len(hdr)))
+    fh.write(hdr)
+    fh.write(b"\\x00" * 128)
+PY
+""",
+    )
+
+    got_root, got_venv = ns["ensure_paibench_evaluator"](
+        eval_root=eval_root,
+        eval_venv=eval_venv,
+        allow_download=True,
+    )
+    assert got_root == eval_root.resolve()
+    assert got_venv == eval_venv.resolve()
+
+    meta = json.loads(captured_log.read_text(encoding="utf-8"))
+    assert meta["is_staged_cwd"] is True
+    assert Path(meta["path_first"]).resolve() == (eval_venv / "bin").resolve()
+    assert meta["hf_token"] == "hf_test_secret_token"
+    assert meta["pypath"] is None
+    assert meta["hf_resumable_staged"] is True
+    # Already-healthy weights were preserved in place without replacement; stray partial removed.
+    assert healthy_sam2.read_bytes() == sam2_orig_bytes
+    assert healthy_vda.read_bytes() == vda_orig_bytes
+    assert not stale_partial.exists()
+
+    # 3. A stray .tmp beside otherwise healthy GroundingDINO weights cleans up WITHOUT running get_checkpoint.sh.
+    stray_tmp = eval_root / "checkpoint" / "IDEA-Research" / "grounding-dino-tiny" / "stray.tmp"
+    stray_tmp.write_bytes(b"leftover")
+    _write_executable(eval_root / "get_checkpoint.sh", "#!/usr/bin/env bash\nexit 99\n")
+    ns["ensure_paibench_evaluator"](eval_root=eval_root, eval_venv=eval_venv, allow_download=True)
+    assert not stray_tmp.exists()
+
+    # 4. Missing get_checkpoint.sh fails cleanly when an actual download is required.
+    (eval_root / "get_checkpoint.sh").unlink()
+    (eval_root / "checkpoint" / "DOVER" / "DOVER.pth").unlink()
+    with pytest.raises(FileNotFoundError, match="get_checkpoint.sh"):
+        ns["ensure_paibench_evaluator"](eval_root=eval_root, eval_venv=eval_venv, allow_download=True)
+
+
+def test_cell2_strict_helper_loading_and_eloop_in_fresh_subprocess(tmp_path: Path) -> None:
+    """Cell 2 loads paibench_c_helpers strictly from the resolved recipe root with clean sys.path and surfaces ELOOP."""
+    nb = _read_notebook()
+    cell2_src = _cell_source(nb, 2)
+    cell2_script = tmp_path / "run_cell2.py"
+    cell2_script.write_text(cell2_src, encoding="utf-8")
+
+    # 1. Relocated layout auto-discovers paibench_c_helpers.py without PAIBENCH_C_ROOT or sys.path injection.
+    cosmos = tmp_path / "relocated_cosmos"
+    recipe_dir = _populate_relocated_paibench_c(cosmos / "evaluation" / "cosmos3" / "generator" / "paibench_c")
+    fw_repo = _make_fake_framework_checkout(cosmos / "packages" / "cosmos-framework")
+    docs_dir = cosmos / "docs"
+    docs_dir.mkdir(parents=True)
+    env_clean = {
+        k: v for k, v in os.environ.items() if not k.startswith(("PAIBENCH_C_", "_PAIBENCH_C_", "COSMOS3_", "PYTHON"))
+    }
+    cache_dir = tmp_path / "cache"
+    _write_executable(cache_dir / "bin" / "uv", "#!/usr/bin/env bash\nexit 0\n")
+    env_clean["COSMOS3_CACHE_ROOT"] = str(cache_dir)
+    env_clean["PAIBENCH_C_OUTPUT_ROOT"] = str(tmp_path / "out")
+    res_ok = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            "import pathlib, runpy; ns = runpy.run_path(pathlib.Path(r'"
+            + str(cell2_script)
+            + "')); print('RESULT:', ns['PAIBENCH_C_ROOT'], ns['COSMOS3_REPO'])",
+        ],
+        cwd=docs_dir,
+        env=env_clean,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    result_line = [ln for ln in res_ok.stdout.splitlines() if ln.startswith("RESULT:")][-1]
+    _, got_recipe, got_fw = result_line.split(" ", 2)
+    assert Path(got_recipe) == recipe_dir
+    assert Path(got_fw) == fw_repo.resolve()
+
+    # 2. Explicit PAIBENCH_C_ROOT missing sibling paibench_c_helpers.py fails fast (never imports from CWD).
+    no_helper_recipe = tmp_path / "recipe_without_helper"
+    (no_helper_recipe / "assets").mkdir(parents=True)
+    (no_helper_recipe / "specs").mkdir(parents=True)
+    (no_helper_recipe / "assets" / "tasks.json").symlink_to(TASKS_JSON_PATH)
+    for spec_f in SPECS_DIR_PATH.glob("*.json"):
+        (no_helper_recipe / "specs" / spec_f.name).symlink_to(spec_f)
+    env_missing = dict(env_clean, PAIBENCH_C_ROOT=str(no_helper_recipe))
+    res_missing = subprocess.run(
+        [sys.executable, "-I", str(cell2_script)],
+        cwd=PAIBENCH_C_DIR,
+        env=env_missing,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_missing.returncode != 0
+    assert "Missing sibling helper module" in res_missing.stderr
+
+    # 3. Looping PAIBENCH_C_ROOT symlink from an unrelated CWD raises ELOOP RuntimeError (not ModuleNotFoundError).
+    loop_a = tmp_path / "cell2_loop_a"
+    loop_b = tmp_path / "cell2_loop_b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+    unrelated = tmp_path / "unrelated_cwd"
+    unrelated.mkdir()
+    env_loop = dict(env_clean, PAIBENCH_C_ROOT=str(loop_a))
+    res_loop = subprocess.run(
+        [sys.executable, "-I", str(cell2_script)],
+        cwd=unrelated,
+        env=env_loop,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_loop.returncode != 0
+    assert "RuntimeError: Cannot resolve PAIBENCH_C_ROOT" in res_loop.stderr
+    assert "ModuleNotFoundError" not in res_loop.stderr
