@@ -124,8 +124,8 @@ def run(
             record_qlora_phase("family_evaluation_publication_complete", reset_peak=True)
             return result
         finally:
-            if objective.close is not None:
-                objective.close()
+            if (close := getattr(objective, "close", None)) is not None:
+                close()
 
 
 def main():

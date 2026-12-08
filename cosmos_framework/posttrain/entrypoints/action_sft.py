@@ -364,8 +364,8 @@ def run(config, *, config_path: str, opts: list[str]):
             return result
         finally:
             trainer.finalize_checkpoints()
-            if objective.close is not None:
-                objective.close()
+            if (close := getattr(objective, "close", None)) is not None:
+                close()
 
 
 def main():
