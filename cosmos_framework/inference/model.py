@@ -69,14 +69,14 @@ except ImportError:
     _ROOT_DIR = Path(__file__).parents[1].absolute()
 
 
-def _configure_inference_cudnn() -> None:
-    """Enable cuDNN benchmarking and nondeterministic algorithms for inference.
+def _configure_inference_cudnn(*, deterministic: bool = False) -> None:
+    """Configure cuDNN determinism and autotuning flags for inference.
 
     Configure these flags before constructing the model, since direct model
     loading does not run the trainer setup.
     """
-    torch.backends.cudnn.deterministic = False
-    torch.backends.cudnn.benchmark = True
+    torch.backends.cudnn.deterministic = deterministic
+    torch.backends.cudnn.benchmark = not deterministic
 
 
 _DIFFUSERS_ROOT_INDEX = "model.safetensors.index.json"
@@ -687,6 +687,7 @@ class Cosmos3OmniModel(transformers.PreTrainedModel):
         parallelism_config: ParallelismConfig | None = None,
         compile_config: CompileConfig | None = None,
         quantization_config: QuantizationConfig | None = None,
+        cudnn_deterministic: bool = False,
     ):
         from cosmos_framework.inference.bimanual import load_bimanual_action_contract
 
@@ -743,7 +744,7 @@ class Cosmos3OmniModel(transformers.PreTrainedModel):
             lidar_tokenizer["bucket_name"] = ""
             lidar_tokenizer["object_store_credential_path_pretrained"] = None
 
-        _configure_inference_cudnn()
+        _configure_inference_cudnn(deterministic=cudnn_deterministic)
         model = cls(config)
         model.model._bimanual_action_contract = action_contract
         # Sample argument validation reads the config, not the loaded model.
