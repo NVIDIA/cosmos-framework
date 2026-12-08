@@ -1237,6 +1237,12 @@ def _transfer_with_cli_or_sdk(
     sdk_transfer: Callable[[], str],
 ) -> str:
     """Transfer using locked ``uv`` HF CLI when available, falling back to ``sdk_transfer`` on bootstrap/spawn failure."""
+    if sys.platform == "win32":
+        # The hf CLI is a Click program, and on Windows Click expands glob patterns in its own
+        # argv. `--include *` then reaches the CLI as the file names of the working directory,
+        # and a pattern such as `*.bin` is expanded whenever it matches a file there. The SDK
+        # call takes the patterns as Python values, so Windows transfers with it directly.
+        return sdk_transfer()
     for uv_bin in _iter_uv_candidates():
         try:
             return _run_hf_cli_transfer(cmd_args, uv_executable=uv_bin)
