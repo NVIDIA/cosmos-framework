@@ -1,7 +1,7 @@
 {
  "_destination_dir": "cosmos_framework",
  "_file_count": 2556,
- "_generated_at": "2026-12-08T06:48:53Z",
+ "_generated_at": "2026-12-08T07:36:11Z",
  "_source_dir": "projects/cosmos3/cosmos_framework",
  "files": {
   "projects/cosmos3/cosmos_framework/__init__.py": {
@@ -5450,7 +5450,7 @@
   },
   "projects/cosmos3/cosmos_framework/inference/preprocessing/images.py": {
    "destination": "cosmos_framework/inference/preprocessing/images.py",
-   "sha256": "b8886906e7332431c4da608d449cde6cf9479aeb5638697606780ba92152f3fc"
+   "sha256": "bf39f101059b8e3d401e6787ff57a633f3d11619f3c290a7df80f54cd8af5852"
   },
   "projects/cosmos3/cosmos_framework/inference/preprocessing/images_test.py": {
    "destination": "cosmos_framework/inference/preprocessing/images_test.py",
@@ -7726,7 +7726,7 @@
   },
   "projects/cosmos3/cosmos_framework/parallelism/strategies/fsdp_opaque_input_test.py": {
    "destination": "cosmos_framework/parallelism/strategies/fsdp_opaque_input_test.py",
-   "sha256": "6d74fc95385a64ad34b1fe7f0b34293da11b1abb800514918dc2939d638a1d14"
+   "sha256": "186961668fda5d8cfed6d2b2b266d398af24326b8dbe80269bd26d2be9de4dae"
   },
   "projects/cosmos3/cosmos_framework/parallelism/strategies/fsdp_wrap_test.py": {
    "destination": "cosmos_framework/parallelism/strategies/fsdp_wrap_test.py",
@@ -8678,7 +8678,7 @@
   },
   "projects/cosmos3/cosmos_framework/tools/data/sft/caption_from_video.py": {
    "destination": "cosmos_framework/tools/data/sft/caption_from_video.py",
-   "sha256": "4a9ff4ba51fde997a6263b75fab62c9be25a7e4983111010efc0a04c18eb7d52"
+   "sha256": "c26186c9feecbb2e58373985618e46dd3cfa69433485d2d4d0c73a6e9954c86b"
   },
   "projects/cosmos3/cosmos_framework/tools/data/sft/captions_to_sft_jsonl.py": {
    "destination": "cosmos_framework/tools/data/sft/captions_to_sft_jsonl.py",

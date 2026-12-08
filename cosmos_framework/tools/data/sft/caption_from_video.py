@@ -46,6 +46,7 @@ from tqdm import tqdm
 
 from cosmos_framework.inference.preprocessing.omni_requests import OmniSampleOverrides
 from cosmos_framework.inference.preprocessing.requests import VIDEO_EXTENSIONS
+from cosmos_framework.runtime.logging import log
 from cosmos_framework.tools.data.sft.structured_caption import (
     assemble_caption_json,
     extract_xml_tag,
@@ -53,7 +54,6 @@ from cosmos_framework.tools.data.sft.structured_caption import (
     parse_structured_caption,
 )
 from cosmos_framework.tools.data.sft.video_metadata import probe_video_metadata
-from cosmos_framework.runtime.logging import log
 
 _PACKAGE_DIR = Path(__file__).parents[3].absolute()
 

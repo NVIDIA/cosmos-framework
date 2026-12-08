@@ -11,8 +11,7 @@ from typing import Any, NamedTuple
 import pytest
 import torch
 import torch.distributed as dist
-from torch.distributed.fsdp import fully_shard
-from torch.distributed.fsdp._common_utils import collect_grad_tensors
+from torch.distributed.fsdp import _common_utils, fully_shard
 from torch.multiprocessing import spawn
 
 from cosmos_framework.parallelism.strategies.fsdp_opaque_input import (
@@ -62,8 +61,23 @@ def _pack(grad_leaf: torch.Tensor | None) -> _Pack:
 @pytest.mark.CPU
 def test_holds_grad_tensors_agrees_with_fsdp_walk() -> None:
     grad_leaf = torch.ones(2, requires_grad=True)
-    for value in (_pack(None), _pack(grad_leaf), [_pack(None), {"x": grad_leaf}], (1, "a", None), grad_leaf):
-        assert holds_grad_tensors(value) == bool(collect_grad_tensors(value))
+    # An inherited slot is absent from the visible attribute dictionary.
+    child = _ChildOfSlotted(weight=grad_leaf)
+    assert "weight" not in vars(child)
+    cases = [
+        (_pack(None), False),
+        (_pack(grad_leaf), True),
+        ([_pack(None), {"x": grad_leaf}], True),
+        ((1, "a", None), False),
+        (grad_leaf, True),
+        (child, True),
+    ]
+    # Some PyTorch builds expose their internal gradient walk for a direct comparison.
+    collect_grad_tensors = getattr(_common_utils, "collect_grad_tensors", None)
+    for value, expected in cases:
+        assert holds_grad_tensors(value) is expected
+        if collect_grad_tensors is not None:
+            assert bool(collect_grad_tensors(value)) is expected
     cyclic: list[Any] = [torch.zeros(1)]
     cyclic.append(cyclic)
     assert not holds_grad_tensors(cyclic)
@@ -71,10 +85,6 @@ def test_holds_grad_tensors_agrees_with_fsdp_walk() -> None:
     pack = _pack(None)
     pack.cache = grad_leaf  # type: ignore[attr-defined]
     assert holds_grad_tensors(pack)
-    # A field inherited from a slotted dataclass is not in the child's __dict__, but FSDP2 visits it.
-    child = _ChildOfSlotted(weight=grad_leaf)
-    assert "weight" not in vars(child)
-    assert holds_grad_tensors(child) == bool(collect_grad_tensors(child)) is True
 
 
 class _Consumer(torch.nn.Module):

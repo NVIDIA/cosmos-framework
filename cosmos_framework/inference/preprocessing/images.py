@@ -13,7 +13,6 @@ import numpy as np
 import torch
 import torchvision.io
 from PIL import Image
-
 from torchvision.transforms import functional as TF
 
 from cosmos_framework.runtime.device import host_threads_per_local_rank, torch_host_threads
