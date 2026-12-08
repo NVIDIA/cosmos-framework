@@ -4,7 +4,7 @@
 
 ## Data instructions
 
-The shared [reference scene](../../cosmos3-inference-simulation-auto/references/reference-scene.md)
+The shared [reference scene](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/reference-scene.md)
 provides an HF download of `daytime_scene` and its native training index.
 It is a format example, not a training corpus. Use
 [Transfer-Auto data preparation](../SKILL.md#prepare-a-local-training-bundle)
@@ -19,7 +19,7 @@ Keep caption files as scene descriptions only. The native training transforms
 add the camera-rig/current-view direction and FOV description and the joint
 WSM/HD-map task instruction automatically during formatting and tokenization.
 Do not duplicate either in your labels; see
-[automatic prefixes](../../cosmos3-inference-simulation-auto/references/caption-policy.md#caption-text-and-automatic-prefixes).
+[automatic prefixes](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/caption-policy.md#caption-text-and-automatic-prefixes).
 
 ## Three stages
 

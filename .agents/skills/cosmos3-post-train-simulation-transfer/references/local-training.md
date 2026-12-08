@@ -7,11 +7,11 @@ so the same bundle supports all four stages.
 
 ## Prepare local assets
 
-Complete [Framework setup](../../cosmos3-inference-simulation-transfer/references/setup.md), including native
+Complete [Framework setup](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/references/setup.md), including native
 libraries and the CUDA toolkit, on every compute node. Export `FRAMEWORK_DIR`
 and `SIM_TRANSFER_SKILL` as absolute locations. All model, data and output paths
 must resolve identically on every rank.
-For the example run, [download example2](../../cosmos3-inference-simulation-transfer/references/hf-sample.md) and
+For the example run, [download example2](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/references/hf-sample.md) and
 [prepare its native training bundle](local-dataset.md) to set
 `SIM_TRANSFER_TRAINING_BUNDLE`.
 Follow [Nano conversion](nano-conversion.md) to download the model and video
