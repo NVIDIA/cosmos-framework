@@ -1,24 +1,24 @@
 # Troubleshoot Auto post-training
 
-> **Skill note (not in the source):** this file holds what the Transfer-Auto and Sim-Auto troubleshooting skills say about training, checkpoints, resume and distillation (cosmos-framework `main` 45fecab), word for word: the Transfer-Auto troubleshooting body, then its symptom guide, then the Sim-Auto troubleshooting body. Changed: the three titles and the headings below them are one or two levels down, the two "References" headings carry the model name, and link targets are re-pointed (links between the three files are anchors in this file). The inference half is in [Auto inference troubleshooting](../../cosmos3-inference-simulation-auto/references/troubleshooting.md). For [Transfer-Auto](../../cosmos3-inference-simulation-auto/references/troubleshooting.md#transfer-auto): the checks for a video timing or dimension problem and for side/rear failures, the inference sections of the symptom guide (side/rear morphing; weather/road intent; frame count; LiDAR; import error, OOM or distributed failure) and the two sections that serve inference and training alike ("Collect one failing example" and "Diagnose, correct, verify"). For [Sim-Auto](../../cosmos3-inference-simulation-auto/references/troubleshooting.md#sim-auto): the inference rows of the symptom table (side/rear geometry; short output or caption transition; missing metadata / HF load rejected; CFG or sampler behavior; LiDAR) and the text around the table that serves both (what to collect for one failing example; preserving inputs, applying the smallest correction and reporting).
+> **Skill note (not in the source):** this file holds what the Transfer-Auto and Sim-Auto troubleshooting skills say about training, checkpoints, resume and distillation (cosmos-framework `main` 45fecab), word for word: the Transfer-Auto troubleshooting body, then its symptom guide, then the Sim-Auto troubleshooting body. Changed: the three titles and the headings below them are one or two levels down, the two "References" headings carry the model name, and link targets are re-pointed (links between the three files are anchors in this file). The inference half is in [Auto inference troubleshooting](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/troubleshooting.md). For [Transfer-Auto](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/troubleshooting.md#transfer-auto): the checks for a video timing or dimension problem and for side/rear failures, the inference sections of the symptom guide (side/rear morphing; weather/road intent; frame count; LiDAR; import error, OOM or distributed failure) and the two sections that serve inference and training alike ("Collect one failing example" and "Diagnose, correct, verify"). For [Sim-Auto](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/troubleshooting.md#sim-auto): the inference rows of the symptom table (side/rear geometry; short output or caption transition; missing metadata / HF load rejected; CFG or sampler behavior; LiDAR) and the text around the table that serves both (what to collect for one failing example; preserving inputs, applying the smallest correction and reporting).
 
 ## Troubleshoot Cosmos3-Nano-Transfer-Auto
 
 `cosmos3-nano-transfer-auto` generates driving videos and optional LiDAR from layout
 controls and per-camera captions. Start with one failing example and choose the
 matching section of the [symptom guide](#cosmos3-nano-transfer-auto-common-problems-and-checks).
-Use the [shared model contract](../../cosmos3-inference-simulation-auto/references/model-contract.md) for compatibility checks;
+Use the [shared model contract](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/model-contract.md) for compatibility checks;
 this model does not use the causal Sim-Auto inference workflow.
 
 ### References (Transfer-Auto)
 
 - [Symptom guide and checks](#cosmos3-nano-transfer-auto-common-problems-and-checks)
-- [Model contract](../../cosmos3-inference-simulation-auto/references/model-contract.md)
+- [Model contract](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/model-contract.md)
 
 ### cosmos3-nano-transfer-auto: common problems and checks
 
-Use the [shared contract](../../cosmos3-inference-simulation-auto/references/model-contract.md),
-[inference reference](../../cosmos3-inference-simulation-auto/references/input-and-execution.md)
+Use the [shared contract](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/model-contract.md),
+[inference reference](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/input-and-execution.md)
 and [training recipe](transfer-auto-recipe.md).
 
 #### Storage read errors while training
@@ -65,8 +65,8 @@ limit; leave independent healthy jobs running and allow saves/exports to finish.
 
 ### References (Sim-Auto)
 
-- [Shared camera and WSM input checks](../../cosmos3-inference-simulation-auto/references/input-preparation.md)
-- [Sim-Auto input and request settings](../../cosmos3-inference-simulation-auto/references/sim-auto-inputs.md)
+- [Shared camera and WSM input checks](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/input-preparation.md)
+- [Sim-Auto input and request settings](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/sim-auto-inputs.md)
 - [Checkpoint handoffs, resume and student export](sim-auto-checkpoints.md)
 - [Training data and camera mappings](sim-auto-data.md)
 - [Short training, save and resume checks](sim-auto-smoke.md)
