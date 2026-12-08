@@ -10,6 +10,8 @@ description: >
 
 # Cosmos3 Inference
 
+For Generate Media, Reasoning, Transfer, NIM, Action or Simulation recipes, open [the inference skills in NVIDIA/cosmos](https://github.com/NVIDIA/cosmos/tree/main/skills). This guide covers the Framework inference runtime.
+
 ## When to use this skill
 
 - Use when a user wants to generate images or videos with Cosmos3

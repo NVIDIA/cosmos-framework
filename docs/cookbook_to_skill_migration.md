@@ -1,5 +1,7 @@
 # Cookbook notebooks → agent skills: migration record
 
+The paths below record the original notebook migrations. The current Generate Media, Reasoning, Transfer, NIM, Action and Simulation inference skills live under [NVIDIA/cosmos/skills](https://github.com/NVIDIA/cosmos/tree/main/skills). Simulation post-training skills remain in Framework.
+
 Where each retired file of `.agents/skills/cookbooks/cosmos3/generator/audiovisual/` went. The sources are the files'
 last version on `main` before their retirement (`7738e9e`, after #329). Notebook cells were migrated 1:1 (Jupyter
 plumbing and preview/viewer cells aside); everything the skill adds is marked "Skill note (not in the notebook)" or
