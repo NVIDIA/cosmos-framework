@@ -68,6 +68,30 @@ per node under the site's launcher, with the same reachable c10d rendezvous endp
 Set `COSMOS_QLORA_METRICS_FILE` to collect phase-specific allocator and host readings. Each rank
 appends its rank number to the file stem. Compare the maximum across workers for each precision arm.
 
+### Four-worker pilot measurements
+
+These paired measurements use training seed 17 on A100 80 GiB GPUs. Each pair has identical
+trainable modules, global batch and data order. The memory columns give the largest sampled
+GPU-process peak across the four ranks. Update times average steps 31 through the endpoint.
+Both two-node arms used the site's RoCE transport. The per-update overhead budget is 25%.
+
+| Model and head | Nodes × GPUs | Updates | NF4 / BF16 GiB | GiB saved | NF4 / BF16 seconds per update | Extra time |
+|---|---|---:|---:|---:|---:|---:|
+| Qwen3-VL-8B-Instruct | 1 × 4 | 300 | 14.332 / 23.936 | 9.604 | 4.7128 / 4.4670 | 5.50% |
+| Alpamayo-R1-10B | 1 × 4 | 512 | 68.422 / 77.559 | 9.137 | 4.0059 / 3.6943 | 8.44% |
+| GR00T N1.7, full action head | 1 × 4 | 200 | 31.242 / 32.350 | 1.107 | 0.6853 / 0.6775 | 1.15% |
+| GR00T N1.7, full action head | 2 × 2 | 200 | 29.844 / 30.951 | 1.107 | 0.9101 / 0.8922 | 2.00% |
+| GR00T N1.7, DiT-attention head LoRA | 1 × 4 | 200 | 13.111 / 14.240 | 1.129 | 0.5813 / 0.4502 | 29.12% |
+| GR00T N1.7, DiT-attention head LoRA | 2 × 2 | 200 | 11.713 / 12.842 | 1.129 | 0.5032 / 0.4732 | 6.35% |
+
+Alpamayo scored all 256 PhysicalAI-AV development clips. At 6.4 s, mean ADE was
+1.8817 / 1.8775 m and FDE was 5.7552 / 5.7390 m. Conditional on these checkpoints, paired
+resampling of 32 whole admission blocks gave one-sided 95% upper differences of 0.0193 m
+(1.08%) and 0.0610 m (1.11%). For each GR00T head and precision, all 160 offline action
+windows at updates 50 and 200 agreed across layouts. The full-head BF16 weights were
+byte-identical across layouts, and scored 385/400 and 379/400 on the same LIBERO-Spatial
+cases in separate simulator processes. These pilot results describe one trained seed.
+
 ## Install
 
 NF4 needs the optional `qlora` dependency group (bitsandbytes 0.49.2) of the Posttrain
