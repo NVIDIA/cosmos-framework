@@ -229,6 +229,8 @@ def preflight_adapter_resume(
     from cosmos_framework.posttrain.config.build import select_policy_backend
     from cosmos_framework.posttrain.config.model import native_adapter_config_identity, quantization_config_identity
     from cosmos_framework.posttrain.model.quantization.loader import validate_execution_policy_identity
+    from cosmos_framework.posttrain.model.quantization.replicated import adapter_training_contract
+    from cosmos_framework.posttrain.utils.dist import world_size_or_1
     from cosmos_framework.utils.lazy_config import instantiate
 
     if not checkpoint.resume_checkpoint:
@@ -247,7 +249,10 @@ def preflight_adapter_resume(
         require_resume=True,
         manager=checkpoint.manager,
     )
-    if metadata["identity"].get("training_contract") != training_identity:
+    world = world_size_or_1()
+    if metadata["topology"]["world_size"] != world:
+        raise ValueError("adapter checkpoint training resume requires the saved world size")
+    if metadata["identity"].get("training_contract") != adapter_training_contract(training_identity, world):
         raise ValueError("adapter checkpoint training_contract differs from the configured run")
     validate_execution_policy_identity(cfg, metadata["identity"])
 

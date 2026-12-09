@@ -19,8 +19,8 @@ import torch
 from torch import nn
 
 from cosmos_framework.posttrain.model.quantization.replicated import (
-    GRADIENT_REDUCTION,
     adapter_topology,
+    adapter_training_contract,
     valid_adapter_topology,
 )
 
@@ -200,8 +200,7 @@ class AdapterCheckpointCodec:
         contract = _json_copy(dict(identity))
         if not contract:
             raise ValueError("adapter training identity must not be empty")
-        if self.topology["strategy"] == "replicated":
-            contract["replicated_gradient_reduction"] = GRADIENT_REDUCTION
+        contract = adapter_training_contract(contract, self.topology["world_size"])
         previous = self.identity.get("training_contract")
         if previous is not None and previous != contract:
             raise ValueError("adapter checkpoint training identity is already bound to another recipe")

@@ -365,6 +365,29 @@ def test_preflight_accepts_same_identity_and_skips_fresh_checkpoint_io(tmp_path:
     sft.preflight_adapter_resume(config, checkpoint, *contract)
 
 
+def test_replica_resume_preflight_matches_the_writer_contract(tmp_path, monkeypatch):
+    from cosmos_framework.posttrain.model.quantization.replicated import adapter_training_contract
+    from cosmos_framework.posttrain.utils import dist
+
+    config = make_config()
+    checkpoint = _checkpoint(config, tmp_path)
+    base, processor, training = sft._adapter_run_contract(config, _packer(config), _objective_identity(config))
+    path = Path(checkpoint.resume_checkpoint) / "model_metadata.pt"
+    metadata = torch.load(path, weights_only=True)
+    metadata["topology"] = {"world_size": 4, "strategy": "replicated"}
+    metadata["identity"]["training_contract"] = adapter_training_contract(training, 4)
+    torch.save(metadata, path)
+
+    with pytest.raises(ValueError, match="saved world size"):
+        sft.preflight_adapter_resume(config, checkpoint, base, processor, training)
+    monkeypatch.setattr(dist, "world_size_or_1", lambda: 4)
+    sft.preflight_adapter_resume(config, checkpoint, base, processor, training)
+    del metadata["identity"]["training_contract"]["replicated_gradient_reduction"]
+    torch.save(metadata, path)
+    with pytest.raises(ValueError, match="training_contract differs"):
+        sft.preflight_adapter_resume(config, checkpoint, base, processor, training)
+
+
 @pytest.mark.parametrize("resume", ["auto", "off"])
 def test_fresh_combined_execution_reaches_construction_without_checkpoint_io(tmp_path, monkeypatch, resume):
     from cosmos_framework.posttrain.config import build

@@ -57,6 +57,13 @@ GRADIENT_REDUCTION = "rank-ordered-mean-v1"
 _BUCKET_BYTES = 8 * 1024 * 1024
 
 
+def adapter_training_contract(identity: dict, world_size: int) -> dict:
+    """Include the gradient arithmetic in exact-resume checks for replicated training."""
+    if world_size > 1:
+        return {**identity, "replicated_gradient_reduction": GRADIENT_REDUCTION}
+    return identity
+
+
 def _average_bucket(views, packed, exchange, world):
     """Route each block to its owner, add in global rank order, then replicate the mean."""
     used = sum(view.numel() for view in views)
