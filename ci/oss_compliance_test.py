@@ -28,6 +28,7 @@ hygiene = _load_module("ci_check_public_hygiene", "check_public_hygiene.py")
 spdx = _load_module("ci_check_spdx_and_licenses", "check_spdx_and_licenses.py")
 deps = _load_module("ci_check_removed_license_dependencies", "check_removed_license_dependencies.py")
 docs_imports = _load_module("ci_check_docs_and_imports", "check_docs_and_imports.py")
+uv_audit = _load_module("ci_check_uv_audit", "check_uv_audit.py")
 
 
 class PublicHygieneTests(unittest.TestCase):
@@ -169,6 +170,25 @@ class DocsAndImportsTests(unittest.TestCase):
             self.assertIn(("docs/guide.md", "missing-doc-file-path", "cosmos_framework/missing.py"), findings)
             self.assertIn(("docs/guide.md", "missing-doc-module-cli", "cosmos_framework.not_here"), findings)
             self.assertIn(("docs/guide.md", "broken-doc-code-import", "cosmos_framework.removed_util"), findings)
+
+
+class UvAuditTests(unittest.TestCase):
+    def test_parses_vulnerabilities_and_adverse_statuses(self) -> None:
+        sample = json.dumps(
+            {
+                "vulnerabilities": [
+                    {
+                        "dependency": {"name": "vllm", "version": "0.19.1"},
+                        "id": "GHSA-test-1234",
+                        "summary": "Example advisory",
+                    }
+                ],
+                "adverse_statuses": [{"name": "rsa", "status": "archived", "reason": None}],
+            }
+        )
+        findings = uv_audit.parse_uv_audit_json(sample)
+        keys = {(f.kind, f.package, f.identifier) for f in findings}
+        self.assertEqual(keys, {("vuln", "vllm", "GHSA-test-1234"), ("adverse", "rsa", "archived")})
 
 
 if __name__ == "__main__":

@@ -147,6 +147,7 @@ train = [
   "pytz",
   "pyyaml",
   "robotmq",
+  "rsa",
   "s3fs",
   "scikit-image",
   "semver",

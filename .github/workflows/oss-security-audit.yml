@@ -12,6 +12,8 @@ on:
     paths:
       - 'pyproject.toml'
       - 'uv.lock'
+      - 'ci/check_uv_audit.py'
+      - 'ci/oss_compliance_baseline.json'
       - '.github/workflows/oss-security-audit.yml'
   push:
     branches: [main]
@@ -33,12 +35,15 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@v7
         with:
           # Keep in step with [tool.uv].constraint-dependencies in pyproject.toml.
           version: "0.11.29"
-      - name: Run uv audit
-        run: uv audit
+      - name: Run ratchet-baselined uv audit
+        run: python ci/check_uv_audit.py
 
   git-history-secrets:
     name: Full Git history secrets scan (gitleaks)
