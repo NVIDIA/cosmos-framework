@@ -46,7 +46,9 @@ For Alpamayo and GR00T, add `rl.replicated_data_parallel=true` to the action SFT
 launch one process per GPU. Microbatch one and accumulation one produce a global batch of four on
 four GPUs. Action SFT currently requires complete global batches per epoch. The primary rank scores
 each validation row once and restores its training RNG and module modes. Exact training resume
-requires the saved world size. A single-device evaluator can reconstruct the unsharded model from
+requires the saved world size and gradient-reduction version. Replicas exchange bounded blocks
+of trainable gradients and add contributions in global rank order so that changing NCCL routes
+does not change the summation order. A single-device evaluator can reconstruct the unsharded model from
 a replicated checkpoint or portable artifact.
 
 On two nodes with two workers each, start one `torchrun --nnodes=2 --nproc-per-node=2` launcher

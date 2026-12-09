@@ -52,17 +52,81 @@ def synchronize_initial_parameters(codec) -> None:
         dist.broadcast(parameter, src=0)
 
 
+# The identifier is part of exact resume. Inference only needs the committed tensors.
+GRADIENT_REDUCTION = "rank-ordered-mean-v1"
+_BUCKET_BYTES = 8 * 1024 * 1024
+
+
+def _average_bucket(views, packed, exchange, world):
+    """Route each block to its owner, add in global rank order, then replicate the mean."""
+    used = sum(view.numel() for view in views)
+    padded = ((used + world - 1) // world) * world
+    block = packed[:padded]
+    offset = 0
+    for view in views:
+        block.narrow(0, offset, view.numel()).copy_(view)
+        offset += view.numel()
+    block[used:].zero_()
+    received = exchange[:padded]
+    dist.all_to_all_single(received, block)
+    contributions = received.view(world, -1).unbind()
+    mean = contributions[0]
+    for contribution in contributions[1:]:
+        mean.add_(contribution)
+    mean.div_(world)
+    dist.all_gather_into_tensor(block, mean)
+    offset = 0
+    for view in views:
+        view.copy_(block.narrow(0, offset, view.numel()))
+        offset += view.numel()
+
+
+def _average_dtype_group(gradients, world):
+    first = gradients[0]
+    total = sum(grad.numel() for grad in gradients)
+    if not total:
+        return
+    capacity = min(total, max(world, _BUCKET_BYTES // first.element_size()))
+    capacity = ((capacity + world - 1) // world) * world
+    packed = first.new_empty(capacity)
+    exchange = torch.empty_like(packed)
+    views = []
+    used = 0
+    for gradient in gradients:
+        flat = gradient.view(-1)
+        start = 0
+        while start < flat.numel():
+            count = min(capacity - used, flat.numel() - start)
+            views.append(flat.narrow(0, start, count))
+            used += count
+            start += count
+            if used == capacity:
+                _average_bucket(views, packed, exchange, world)
+                views.clear()
+                used = 0
+    if views:
+        _average_bucket(views, packed, exchange, world)
+
+
 @torch.no_grad()
 def average_trainable_gradients(parameters) -> None:
-    """Average in canonical order, preserving AdamW's grad=None for globally unused weights."""
+    """Average only trainables, with the same FP additions on every physical placement.
+
+    NCCL may change the arithmetic order of an all-reduce when a resumed allocation
+    has different links. Both data-movement collectives below preserve rank order.
+    The two bounded staging buffers are shared by many small adapter tensors.
+    """
     parameters = list(parameters)
     present = torch.tensor([p.grad is not None for p in parameters], device=parameters[0].device, dtype=torch.int32)
     dist.all_reduce(present)
-    world = dist.get_world_size()
+    by_dtype = {}
     for parameter, count in zip(parameters, present.tolist(), strict=True):
         if not count:
             continue
         if parameter.grad is None:
-            parameter.grad = torch.zeros_like(parameter)
-        dist.all_reduce(parameter.grad)
-        parameter.grad.div_(world)
+            parameter.grad = torch.zeros_like(parameter, memory_format=torch.contiguous_format)
+        elif not parameter.grad.is_contiguous():
+            parameter.grad = parameter.grad.contiguous()
+        by_dtype.setdefault(parameter.grad.dtype, []).append(parameter.grad)
+    for gradients in by_dtype.values():
+        _average_dtype_group(gradients, dist.get_world_size())

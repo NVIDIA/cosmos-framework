@@ -24,6 +24,7 @@ def model(replicated):
     net._cosmos_adapter_checkpoint_codec = AdapterCheckpointCodec(
         net, identity={"base": "fixture"}, replicated=replicated
     )
+    net._cosmos_adapter_checkpoint_codec.bind_training_identity({"seed": 19})
     return net
 
 
@@ -63,6 +64,12 @@ def run_rank(rank, directory, rows, expected):
         assert local.training and torch.equal(torch.get_rng_state(), rng)
         shard = rows[:1] if rank == 0 else rows[1:]
         control = trainer(local)
+        codec = local._cosmos_adapter_checkpoint_codec
+        previous = codec.metadata(control.opt)
+        del previous["identity"]["training_contract"]["replicated_gradient_reduction"]
+        with pytest.raises(ValueError, match="identity"):
+            codec.validate_metadata(previous, control.opt, purpose="resume")
+        codec.validate_metadata(previous, purpose="inference")
         frozen = local.weight.detach().clone()
         for _ in range(2):
             control.train(shard)
@@ -131,3 +138,30 @@ def test_uneven_epochs_match_unsharded_stream_and_restore(world):
         assert cursor.consumed == 9
     for _ in range(7):
         assert [c.next_index() for c in restored] == [reference.next_index() for _ in range(world)]
+
+
+def _check_rank_order(rank, path):
+    from cosmos_framework.posttrain.model.quantization import replicated
+
+    dist.init_process_group("gloo", init_method=f"file://{path}", world_size=4, rank=rank)
+    try:
+        replicated._BUCKET_BYTES = 32
+        # The rank-ordered sum of these four FP32 numbers is 4. A reassociated
+        # reduction can drop the 3 completely. Cross bucket and parameter boundaries.
+        value = (1.0e20, -1.0e20, 1.0, 3.0)[rank]
+        tensors = [torch.nn.Parameter(torch.ones(n)) for n in (3, 17, 2, 1)]
+        for parameter in tensors[:2]:
+            parameter.grad = torch.full_like(parameter, value)
+        if rank == 1:
+            tensors[2].grad = torch.full_like(tensors[2], 8)
+        replicated.average_trainable_gradients(tensors)
+        for parameter in tensors[:2]:
+            assert torch.equal(parameter.grad, torch.ones_like(parameter))
+        assert torch.equal(tensors[2].grad, torch.full_like(tensors[2], 2))
+        assert tensors[3].grad is None
+    finally:
+        dist.destroy_process_group()
+
+
+def test_rank_ordered_gradient_mean_across_bucket_boundaries(tmp_path):
+    torch.multiprocessing.spawn(_check_rank_order, args=(str(tmp_path / "rendezvous"),), nprocs=4)

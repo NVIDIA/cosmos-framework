@@ -18,7 +18,11 @@ from typing import Any, Literal
 import torch
 from torch import nn
 
-from cosmos_framework.posttrain.model.quantization.replicated import adapter_topology, valid_adapter_topology
+from cosmos_framework.posttrain.model.quantization.replicated import (
+    GRADIENT_REDUCTION,
+    adapter_topology,
+    valid_adapter_topology,
+)
 
 ADAPTER_CHECKPOINT_PROTOCOL = "posttrain.adapter-checkpoint.v1"
 # Exact resume compares the whole identity, since any recorded field can change the continued
@@ -196,6 +200,8 @@ class AdapterCheckpointCodec:
         contract = _json_copy(dict(identity))
         if not contract:
             raise ValueError("adapter training identity must not be empty")
+        if self.topology["strategy"] == "replicated":
+            contract["replicated_gradient_reduction"] = GRADIENT_REDUCTION
         previous = self.identity.get("training_contract")
         if previous is not None and previous != contract:
             raise ValueError("adapter checkpoint training identity is already bound to another recipe")
@@ -256,7 +262,7 @@ class AdapterCheckpointCodec:
         if purpose == "resume" and optimizer is None:
             raise ValueError("adapter resume validation requires the live optimizer")
         expected = self.metadata(optimizer)
-        for key in ("protocol", "identity", "topology", "parameters"):
+        for key in ("protocol", "topology", "identity", "parameters"):
             saved_value, expected_value = metadata.get(key), expected[key]
             if key == "topology":
                 if not valid_adapter_topology(saved_value):
