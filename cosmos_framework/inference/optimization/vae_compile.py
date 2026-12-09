@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from cosmos_framework.inference.codecs.wan import WanVideoCodec
+from cosmos_framework.runtime.backends.torch import warn_if_triton_ptxas_unsupported
 
 WAN2PT2_ONLY_MESSAGE = (
     "--use-taehv-super-decoder, --use-vae-decode-compile and --use-vae-encode-compile are currently "
@@ -87,24 +88,31 @@ def configure_vision_codec(
     if options.use_taehv_super_decoder:
         if codec.active_decoder is codec.model:
             raise ValueError(TAEHV_UNAVAILABLE_MESSAGE)
+    codec_device = getattr(codec, "device", None)
     if options.use_vae_decode_compile:
         enable_decoder_compile = getattr(codec.active_decoder, "enable_decoder_compile", None)
         if not callable(enable_decoder_compile):
             raise ValueError(DECODE_COMPILE_UNSUPPORTED_MESSAGE)
-        enable_decoder_compile()
+        if warn_if_triton_ptxas_unsupported(
+            codec_device, scope="torch.compile for VAE decode (--use-vae-decode-compile)"
+        ):
+            enable_decoder_compile()
     if options.use_vae_encode_compile:
         resolution = sample_resolution or model_resolution
         if resolution is None:
             raise ValueError(ENCODE_COMPILE_RESOLUTION_MESSAGE)
         if output_dir is None:
             raise ValueError("--use-vae-encode-compile writes its AOT packages under the run's output directory")
-        from cosmos_framework.runtime.manifests.tokenizer_compile import Wan2pt2Compile
+        if warn_if_triton_ptxas_unsupported(
+            codec_device, scope="torch.compile for VAE encode (--use-vae-encode-compile)"
+        ):
+            from cosmos_framework.runtime.manifests.tokenizer_compile import Wan2pt2Compile
 
-        # legacy: projects/cosmos3/cosmos3/tokenizers/wan2pt2_vae_4x16x16.py:Wan2pt2VAEInterface.compile_encode
-        host = Wan2pt2Compile()
-        host.model = SimpleNamespace(model=codec.model, scale=(codec.scale_mean, codec.scale_inv_std))
-        host.encode_chunk_frames = codec.encode_chunk_frames
-        host.encode_exact_durations = codec.encode_exact_durations
-        host.compile_encode(
-            [resolution], output_dir=str(output_dir), aspect_ratio=sample_aspect_ratio or DEFAULT_ASPECT_RATIO
-        )
+            # legacy: projects/cosmos3/cosmos3/tokenizers/wan2pt2_vae_4x16x16.py:Wan2pt2VAEInterface.compile_encode
+            host = Wan2pt2Compile()
+            host.model = SimpleNamespace(model=codec.model, scale=(codec.scale_mean, codec.scale_inv_std))
+            host.encode_chunk_frames = codec.encode_chunk_frames
+            host.encode_exact_durations = codec.encode_exact_durations
+            host.compile_encode(
+                [resolution], output_dir=str(output_dir), aspect_ratio=sample_aspect_ratio or DEFAULT_ASPECT_RATIO
+            )
