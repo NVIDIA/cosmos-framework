@@ -24,10 +24,10 @@ BUILDKIT_PROGRESS=plain make build
 
 Make runs two builds in order. If you need to change what goes into the image, start with the recipe for the relevant stage.
 
-| Stage | What it does |
-| --- | --- |
-| [Engine base](../engine-base/Dockerfile) | Prepares vLLM and vLLM-Omni, compiles GPU kernels, and builds the media libraries. Make reuses the local engine base on later builds if its recipe is unchanged. |
-| [Serving image](../Dockerfile) | Adds the Cosmos3 server and its dependencies to the engine base. This is the image you run. The serving code defines the [runtime defaults](../cosmos3_serving/configs/) and [engine launch commands](../cosmos3_serving/commands/). |
+| Stage                                    | What it does                                                                                                                                                                                                                         |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [Engine base](../engine-base/Dockerfile) | Prepares vLLM and vLLM-Omni, compiles GPU kernels, and builds the media libraries. Make reuses the local engine base on later builds if its recipe is unchanged.                                                                     |
+| [Serving image](../Dockerfile)           | Adds the Cosmos3 server and its dependencies to the engine base. This is the image you run. The serving code defines the [runtime defaults](../cosmos3_serving/configs/) and [engine launch commands](../cosmos3_serving/commands/). |
 
 After compilation, BuildKit exports and loads the image. If export times out, check space on the Docker storage volume and rerun the build on the same builder. Completed layers and the engine base can be reused.
 

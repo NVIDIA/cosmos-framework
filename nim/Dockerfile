@@ -338,7 +338,7 @@ RUN --mount=type=bind,source=docker/os-packages/mime-support-provider,target=/tm
     mime_support_provider_root=/tmp/mime-support-provider-build; \
     install -d -m 0755 "$mime_support_provider_root"; \
     cp -a /tmp/mime-support-provider/. "$mime_support_provider_root/"; \
-    find "$mime_support_provider_root" -type d -exec chmod 0755 {} +; \
+    find "$mime_support_provider_root" -type d -exec chmod 00755 {} +; \
     test -z "$(find "$mime_support_provider_root" -type f \
         ! -path "$mime_support_provider_root/DEBIAN/control" \
         ! -path "$mime_support_provider_root/usr/share/doc/cosmos3-mime-support-provider/copyright" \

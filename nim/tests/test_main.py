@@ -23,6 +23,12 @@ from cosmos3_serving.model.profile_contract import MODEL_WORKSPACE, checkpoint_a
 from conftest import reasoner_workspace
 
 
+def _write_nano_generator_config(checkpoint):
+    transformer = checkpoint / "transformer"
+    transformer.mkdir(parents=True)
+    (transformer / "config.json").write_text('{"hidden_size":4096,"num_hidden_layers":36}')
+
+
 def test_entrypoint_logs_config_then_plan(caplog, monkeypatch):
     monkeypatch.setenv("COSMOS3_MODEL_TYPE", "reasoner")
     monkeypatch.setenv("COSMOS3_BATCHING__MAX_MODEL_LEN", "16384")
@@ -82,9 +88,7 @@ def test_entrypoint_builds_commands_for_selected_engine(monkeypatch, dynamo, str
 
 
 def test_entrypoint_uses_the_shared_launcher_for_generator(monkeypatch, tmp_path):
-    checkpoint = tmp_path / MODEL_WORKSPACE / "transformer"
-    checkpoint.mkdir(parents=True)
-    (checkpoint / "config.json").write_text("{}")
+    _write_nano_generator_config(tmp_path / MODEL_WORKSPACE)
     monkeypatch.setenv("COSMOS3_MODEL__WORKSPACE", str(tmp_path))
     monkeypatch.setitem(sys.modules, "ngcsdk", None)
     monkeypatch.setenv("COSMOS3_MODEL_TYPE", "generator")
@@ -99,6 +103,37 @@ def test_entrypoint_uses_the_shared_launcher_for_generator(monkeypatch, tmp_path
     [launcher] = launched
     assert launcher.main.executable[-1] == GeneratorCommand.RUNTIME
     assert launcher.sidecars[0].command.executable[-1] == GeneratorCommand.API
+
+
+@pytest.mark.parametrize("runtime", ["generator", "reasoner"])
+def test_read_only_workspace_must_match_requested_checkpoint(monkeypatch, tmp_path, runtime):
+    checkpoint = tmp_path / MODEL_WORKSPACE
+    if runtime == "reasoner":
+        shutil.copytree(reasoner_workspace() / MODEL_WORKSPACE, checkpoint)
+    else:
+        _write_nano_generator_config(checkpoint)
+    monkeypatch.setenv("COSMOS3_MODEL_TYPE", runtime)
+    monkeypatch.setenv("COSMOS3_MODEL__WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("COSMOS3_CORE__PRECISION", "bf16")
+    monkeypatch.setitem(sys.modules, "ngcsdk", None)
+    launch = Mock()
+    launch.return_value.run.return_value = 0
+    monkeypatch.setattr(entrypoint, "build_launcher", launch)
+    tmp_path.chmod(0o555)
+    try:
+        monkeypatch.setenv("COSMOS3_CORE__MODEL_VARIANT", "super")
+        with pytest.raises(ValueError, match="model_variant=super .*checkpoint: nano"):
+            entrypoint.main()
+        monkeypatch.setenv("COSMOS3_CORE__MODEL_VARIANT", "nano")
+        monkeypatch.setenv("COSMOS3_CORE__PRECISION", "fp8")
+        with pytest.raises(ValueError, match="precision=fp8 .*checkpoint: bf16"):
+            entrypoint.main()
+        launch.assert_not_called()
+        monkeypatch.setenv("COSMOS3_CORE__PRECISION", "bf16")
+        assert entrypoint.main() == 0
+        assert "model_path" not in launch.call_args.args[0].model.model_fields_set
+    finally:
+        tmp_path.chmod(0o755)
 
 
 @pytest.mark.parametrize("runtime", ["reasoner", "generator"])
@@ -124,9 +159,13 @@ def test_entrypoint_downloads_missing_checkpoints_and_restarts_offline(monkeypat
         folder.mkdir()
         (folder / "config.json").write_text("{}")
         (folder / "model.safetensors").write_text(model)
-        if runtime == "generator" and model.endswith(versions[0]):
-            (folder / "transformer").mkdir()
-            (folder / "transformer/config.json").write_text("{}")
+        if model.endswith(versions[0]):
+            if runtime == "generator":
+                _write_nano_generator_config(folder)
+            else:
+                source = reasoner_workspace(precision=precision) / MODEL_WORKSPACE
+                for name in ("config.json", "tokenizer.json", "preprocessor_config.json"):
+                    shutil.copyfile(source / name, folder / name)
         return SimpleNamespace(status="Completed", path=folder)
 
     sdk = Mock()

@@ -15,10 +15,10 @@ Start with the [main container README](../../../nim/README.md). It is the operat
 
 NVIDIA NIM packages optimized inference software as a microservice. An application calls its HTTP API, and the service runs the model on NVIDIA GPUs. This repository provides the open-source serving code used by the Cosmos3 NIM. You build one image from that code and choose the runtime and checkpoint when you start a server.
 
-| What the operator wants | Which runtime to use | Example result |
-| --- | --- | --- |
-| Generate images, video, or actions | Generator | A text prompt produces a saved video. |
-| Ask a question about an image or video | Reasoner | A photo of a robot produces a text caption. |
+| What the operator wants                | Which runtime to use | Example result                              |
+| -------------------------------------- | -------------------- | ------------------------------------------- |
+| Generate images, video, or actions     | Generator            | A text prompt produces a saved video.       |
+| Ask a question about an image or video | Reasoner             | A photo of a robot produces a text caption. |
 
 For “What is this?” or “Where do I start?”, explain the service in those terms, recommend the runtime that matches the user’s input and desired output, and share the relevant README section. An overview only needs the documentation. If the user supplies a running URL, go directly to [Call an existing endpoint](#call-an-existing-endpoint). For training a model, use the framework training workflow. For deploying NVIDIA’s prepackaged NIM, use its NGC deployment instructions.
 

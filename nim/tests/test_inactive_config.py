@@ -189,6 +189,6 @@ def test_logs_describe_resolved_disabled_features(monkeypatch, caplog, kind):
         assert "streaming: enabled=false max_sessions=null" in message
         assert "dynamo: worker=false frontend_port=null discovery_backend=null arguments={}" in message
     else:
-        assert 'prompt_upsampling: enabled=false endpoint_url="" model="" api_key="" template_style=null' in message
+        assert 'prompt_upsampling: enabled=false model="" api_key="" template_style=null' in message
         assert "guardrails: path=null enable_text=false enable_video=false enable_siglip=false" in message
         assert "unused-secret" not in message

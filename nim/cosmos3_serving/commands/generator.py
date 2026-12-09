@@ -43,7 +43,7 @@ class GeneratorCommand(Command):
 
     def __repr__(self) -> str:
         return Command.__repr__(
-            replace(self, environment={**self.environment, API_KEY_ENV: "<redacted>"})
+            replace(self, environment={**self.environment, CONFIG_ENV: "<resolved config>", API_KEY_ENV: "<redacted>"})
         )
 
 

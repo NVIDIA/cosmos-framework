@@ -55,9 +55,10 @@ def parse_config(*, prepare_checkpoints: bool = False) -> ReasonerConfig | Gener
     config = cls()
     if prepare_checkpoints:
         _prepare_checkpoints(config)
-    config.resolve()
+    config.resolve(validate_checkpoint=prepare_checkpoints)
     lines = [f"Resolved {config.model_type} config:"]
-    for group, values in config.model_dump(mode="json", exclude={"model_type"}).items():
+    logged = config.model_dump(mode="json", exclude={"model_type": True, "prompt_upsampling": {"endpoint_url"}})
+    for group, values in logged.items():
         fields = " ".join(
             f"{name}={value if value and isinstance(value, str) else json.dumps(value)}"
             for name, value in values.items()

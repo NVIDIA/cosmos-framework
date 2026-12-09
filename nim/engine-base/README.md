@@ -101,10 +101,10 @@ GPU. Each SageAttention 2.2 attention extension compiles only for its GPU family
 builds SM120a and SM121a cubins; it does not inspect the build worker's GPU when
 an explicit list is supplied.
 
-| Name | Backend identifier | Package | Supported GPU capabilities |
-|---|---|---|---|
-| SageAttention 2.2 | `SAGE_ATTN` | `sageattention` 2.2.0 | 8.0, 8.6, 8.9, 9.0, 12.0, 12.1 |
-| SageAttention 3 | `SAGE_ATTN_3` | `sageattn3` 1.0.0 | 12.0, 12.1 |
+| Name              | Backend identifier | Package               | Supported GPU capabilities     |
+| ----------------- | ------------------ | --------------------- | ------------------------------ |
+| SageAttention 2.2 | `SAGE_ATTN`        | `sageattention` 2.2.0 | 8.0, 8.6, 8.9, 9.0, 12.0, 12.1 |
+| SageAttention 3   | `SAGE_ATTN_3`      | `sageattn3` 1.0.0     | 12.0, 12.1                     |
 
 The corrected SageAttention 3 kernel uses SM120 block-scaled instructions. It does not
 support B200/GB200 (SM100), despite their Blackwell family name. GH200 (SM90)
@@ -176,9 +176,9 @@ The wrapper fetches the pinned public vLLM-Omni commit over HTTPS.
 Compile natively on each architecture. `TARGETARCH` automatically selects the
 matching vLLM build image:
 
-| Target | Build image |
-| --- | --- |
-| `linux/amd64` | `registry-1.docker.io/pytorch/manylinux2_28-builder:cuda13.0@sha256:dc360e1952f849737c4325b0e32b6cb3d5f247dcbaf83ef6776021cb8b6281f4` |
+| Target        | Build image                                                                                                                              |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `linux/amd64` | `registry-1.docker.io/pytorch/manylinux2_28-builder:cuda13.0@sha256:dc360e1952f849737c4325b0e32b6cb3d5f247dcbaf83ef6776021cb8b6281f4`    |
 | `linux/arm64` | `registry-1.docker.io/pytorch/manylinuxaarch64-builder:cuda13.0@sha256:bdc569fcc67b6a86b8467c0dbbe8a2be78e03a86bcce04e16bbde74b9bec4a80` |
 
 `MAX_JOBS` and `NVCC_THREADS` are optional build-tuning arguments. They do not

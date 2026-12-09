@@ -415,12 +415,12 @@ class GeneratorConfig(Cosmos3Settings):
     def transfer_allowed(self) -> bool:
         return self.runtime.allow_unsafe_transfer or self.memory.transfer_vram_ok
 
-    def resolve(self) -> Self:
+    def resolve(self, *, validate_checkpoint: bool = False) -> Self:
         core, model = self.core, self.model
         model.resolve()
         self.memory.resolve()
         self.runtime.resolve()
-        if "model_path" in model.model_fields_set:
+        if validate_checkpoint or "model_path" in model.model_fields_set:
             self._match_checkpoint()
         self.parallelism.resolve(
             core.num_gpus, core.performance_profile, self.default_steps is not None

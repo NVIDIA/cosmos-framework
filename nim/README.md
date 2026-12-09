@@ -7,15 +7,15 @@ This directory contains the open-source serving code used by the Cosmos3 NIM. Bu
 - Use the **Generator** to generate images, videos, or actions with vLLM-Omni, the multimodal inference engine.
 - Use the **Reasoner** to answer questions about images and videos with vLLM.
 
-| I want to… | Start here |
-| --- | --- |
-| Get a first caption or video on my GPU | [Get the serving checkout](#get-the-serving-checkout) · [Check the host](#prerequisites) · [Build the image](#1-build-the-image) · [Run one smoke test](#run-a-smoke-test) |
-| Keep a server running | [GPU compatibility](#gpu-compatibility) · [Prerequisites](#prerequisites) · [Build the image](#1-build-the-image) · [Start the server](#2-start-the-server) |
-| Understand or customize the image build | [How the container is built](docs/code-structure.md) |
-| Change Generator caching, attention, offloading, VAE, or multi-GPU settings | [Generator optimizations](docs/generator-optimizations.md) |
-| Change Reasoner video pruning, speculative decoding, memory, or batching | [Reasoner optimizations](docs/reasoner-optimizations.md) |
-| Send a request to a server that's already running | [Request examples](examples/README.md) |
-| Ask a coding agent to explain NIM or guide me from build to first request | [Container usage skill](../.agents/skills/cosmos3-serving/SKILL.md) |
+| I want to…                                                                  | Start here                                                                                                                                                                 |
+| --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Get a first caption or video on my GPU                                      | [Get the serving checkout](#get-the-serving-checkout) · [Check the host](#prerequisites) · [Build the image](#1-build-the-image) · [Run one smoke test](#run-a-smoke-test) |
+| Keep a server running                                                       | [GPU compatibility](#gpu-compatibility) · [Prerequisites](#prerequisites) · [Build the image](#1-build-the-image) · [Start the server](#2-start-the-server)                |
+| Understand or customize the image build                                     | [How the container is built](docs/code-structure.md)                                                                                                                       |
+| Change Generator caching, attention, offloading, VAE, or multi-GPU settings | [Generator optimizations](docs/generator-optimizations.md)                                                                                                                 |
+| Change Reasoner video pruning, speculative decoding, memory, or batching    | [Reasoner optimizations](docs/reasoner-optimizations.md)                                                                                                                   |
+| Send a request to a server that's already running                           | [Request examples](examples/README.md)                                                                                                                                     |
+| Ask a coding agent to explain NIM or guide me from build to first request   | [Container usage skill](../.agents/skills/cosmos3-serving/SKILL.md)                                                                                                        |
 
 ## Get the serving checkout
 
@@ -54,13 +54,13 @@ Before building, run these checks from the Framework checkout root. For a first 
 
 We tested the Cosmos3 OSS serving container on the following NVIDIA GPU SKUs.
 
-| NVIDIA GPU | Linux host | Compute capability | GPU count |
-| --- | --- | --- | --- |
-| H200 | x86-64 | 9.0 | 1 or 4 |
-| H20 (96 GB) | x86-64 | 9.0 | 1 or 4 |
-| GB200 | Arm64 | 10.0 | 1 or 4 |
-| RTX PRO 6000 Blackwell Server Edition | x86-64 | 12.0 | 1 |
-| L20 | x86-64 | 8.9 | 1 |
+| NVIDIA GPU                            | Linux host | Compute capability | GPU count |
+| ------------------------------------- | ---------- | ------------------ | --------- |
+| H200                                  | x86-64     | 9.0                | 1 or 4    |
+| H20 (96 GB)                           | x86-64     | 9.0                | 1 or 4    |
+| GB200                                 | Arm64      | 10.0               | 1 or 4    |
+| RTX PRO 6000 Blackwell Server Edition | x86-64     | 12.0               | 1         |
+| L20                                   | x86-64     | 8.9                | 1         |
 
 ## Prerequisites
 
@@ -154,10 +154,10 @@ uv run --no-config --script scripts/download_checkpoints.py --root "$model_root"
 
 Use the readiness URL for the runtime you started. When it returns HTTP 200, send a request.
 
-| Runtime | Check readiness | Send the first request |
-| --- | --- | --- |
+| Runtime   | Check readiness                                   | Send the first request                           |
+| --------- | ------------------------------------------------- | ------------------------------------------------ |
 | Generator | `curl -fsS http://localhost:8000/v1/health/ready` | [Generate a video](examples/README.md#generator) |
-| Reasoner | `curl -fsS http://localhost:8000/health` | [Caption an image](examples/README.md#reasoner) |
+| Reasoner  | `curl -fsS http://localhost:8000/health`          | [Caption an image](examples/README.md#reasoner)  |
 
 Stop this server with `docker stop cosmos3-serving`.
 
@@ -171,7 +171,7 @@ requests it also sends the starting frame. If upsampling fails, generation conti
 
 To test the image from step 1 with one request, choose a command below. Each target starts its own temporary server on GPU 0, waits for readiness, saves the result, and removes the container. Use a free GPU. Docker assigns a unique container name for each run. If you supply an occupied name with `CONTAINER=`, the smoke test fails and leaves the existing container running.
 
-**Generate a video**
+### Generate a video
 
 ```bash
 UV_NO_CONFIG=1 make gen-smoke-e2e RC=cosmos3-oss:local MODEL_ROOT="$HOME/cosmos3-models" CASE=t2v
@@ -179,7 +179,7 @@ UV_NO_CONFIG=1 make gen-smoke-e2e RC=cosmos3-oss:local MODEL_ROOT="$HOME/cosmos3
 
 Under the printed smoke output directory, open `t2v/vision.mp4`. Its sibling `result.json` records the frame count and HTTP status.
 
-**Caption an image**
+### Caption an image
 
 ```bash
 UV_NO_CONFIG=1 make reasoner-smoke-e2e RC=cosmos3-oss:local MODEL_ROOT="$HOME/cosmos3-models" REASONER_CASE=image_caption

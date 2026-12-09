@@ -12,6 +12,7 @@ from cosmos3_serving.configs.reasoner import (
     StreamingConfig,
     StreamingSettings,
 )
+from cosmos3_serving.launcher import build_launcher
 
 from conftest import config, reasoner_workspace
 @pytest.mark.parametrize(
@@ -42,14 +43,18 @@ def test_streaming_environment_round_trips(monkeypatch):
     for name, value in original.environment().items():
         monkeypatch.setenv(name, value)
     assert StreamingSettings().model_dump() == original.model_dump()
-def test_logged_config_masks_secret(caplog):
+def test_logged_config_masks_upsampler_credentials_and_endpoint(caplog):
     os.environ["COSMOS3_MODEL_TYPE"] = "generator"
     os.environ["COSMOS3_PROMPT_UPSAMPLING__ENABLED"] = "1"
-    os.environ["COSMOS3_PROMPT_UPSAMPLING__ENDPOINT_URL"] = "https://example.com"
+    url = "https://upsampler.example.com/private-endpoint"
+    os.environ["COSMOS3_PROMPT_UPSAMPLING__ENDPOINT_URL"] = url
     os.environ["COSMOS3_PROMPT_UPSAMPLING__MODEL"] = "model"
     os.environ["COSMOS3_PROMPT_UPSAMPLING__API_KEY"] = "secret-value"
     with caplog.at_level(logging.INFO, logger="cosmos3_serving"):
-        parse_config()
+        resolved = parse_config()
+    assert resolved.prompt_upsampling.endpoint_url == url
+    assert url not in build_launcher(resolved).format_plan()
+    assert url not in caplog.text
     assert "secret-value" not in caplog.text
     assert "**********" in caplog.text
     [message] = [r.getMessage() for r in caplog.records if "Resolved" in r.getMessage()]

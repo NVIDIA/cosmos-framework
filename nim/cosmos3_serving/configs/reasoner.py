@@ -454,11 +454,11 @@ class ReasonerConfig(Cosmos3Settings):
             data[group] = {**values, **dict(data.get(group) or {})}
         return data
 
-    def resolve(self) -> Self:
+    def resolve(self, *, validate_checkpoint: bool = False) -> Self:
         core, model = self.core, self.model
         core.resolve()
         model.resolve()
-        if "model_path" in model.model_fields_set:
+        if validate_checkpoint or "model_path" in model.model_fields_set:
             checkpoint = validate_checkpoint_directory(model.model_path)
             if mismatched := [
                 f"{name}={getattr(core, name)} (checkpoint: {getattr(checkpoint, name)})"
