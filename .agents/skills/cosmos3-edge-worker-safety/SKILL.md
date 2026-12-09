@@ -21,24 +21,24 @@ Keep the model and dataset revisions pinned in the recipe, and run it on the fra
 
 1. **Path convention.** Commands start from the framework repository root, the directory with `pyproject.toml`. `isafetybench/`, `scripts/` and `eval/` are relative to this skill directory, `.agents/skills/cosmos3-edge-worker-safety/`. `docs/` and `cosmos_framework/` are relative to the repository root.
 2. **Choose the job by GPU memory** in the table below. The authors measured full SFT at about 93 GB reserved, more than an 80 GB GPU has; there it is unverified and not a route.
-3. **The dataset is never copied.** iSafetyBench is CC BY-NC-SA 4.0. Every path downloads it at run time from the authors' Hugging Face repository at the pinned revision. Keep clips, frames and prepared media out of the repository and out of any shared output or artifact directory; share manifests, summaries, metrics and logs only.
+3. **The dataset is never copied.** iSafetyBench is CC BY-NC-SA 4.0. Every path downloads it at run time from the authors' Hugging Face repository at the pinned revision. Keep clips, frames and prepared media out of git (the default work folder is inside the checkout and git-ignored) and out of any shared output or artifact directory; share manifests, summaries, metrics and logs only.
 4. **README blocks share one shell.** Its exports and its sourcing of `isafetybench/env.sh` do not carry over to a new shell call (skill note at the start of its Commands section). The short check below is one self-contained command per step.
-5. **Give every step a long timeout.** Measured in a Linux container on one H100 NVL (2026-12-09): setup 7 minutes, most of it the `ffmpeg` packages; download 5 s; prepare 7 s; lora 3 minutes including the 9.2 GB snapshot; score 1 minute. Run each step as one shell call with a timeout of 20 minutes. Where the shell tool allows less, start the step detached, as `nohup bash .agents/skills/cosmos3-edge-worker-safety/scripts/run_subset.sh setup > setup.out 2>&1 &` (the same form for `lora` and `score`), and wait until the last lines of that file are the step's "Expected" lines or the process has ended. Never start a step again while it is still running.
+5. **Give every step a long timeout.** Measured in a Linux container on one H100 NVL (2026-12-09): setup 4 to 7 minutes in two runs, most of it the `ffmpeg` packages; download 5 s; prepare 7 s; lora 3 minutes including the 9.2 GB snapshot; score 1 minute. Run each step as one shell call with a timeout of 20 minutes. Where the shell tool allows less (a 10-minute cap, for example), start the step detached, as `nohup bash .agents/skills/cosmos3-edge-worker-safety/scripts/run_subset.sh setup > setup.out 2>&1 & echo $! > setup.pid` (the same form for `lora` and `score`), then wait for it in the foreground with `tail --pid="$(cat setup.pid)" -f /dev/null; tail -n 5 setup.out` and the longest timeout the shell allows. The step passed when the lines this prints are its "Expected" lines; otherwise they are the error. If the wait is cut off, repeat the wait, not the step. The setup time is mostly a 105 MB package download and varies with the mirror. Never start a step again while it is still running.
 6. **After a failure**, read "Things not obvious from the docs" below before changing a command.
 
 ## What fits which GPU
 
-| Job                                        | GPU memory                                                                       | Measured by                          | On the checkout that contains this skill            |
-| ------------------------------------------ | -------------------------------------------------------------------------------- | ------------------------------------ | --------------------------------------------------- |
-| Full SFT, two jobs of 200 iterations       | about 93 GB reserved on one RTX PRO 6000 Blackwell, 97.9 GB                      | the authors, one run each            | not re-measured; on 80 GB unverified, not a route   |
-| LoRA rank 16, two jobs of 300 iterations   | about 41 GB reserved on the same card                                            | the authors, one run each            | not re-measured; the job for 80 GB and 94 GB GPUs   |
-| Short check: 4 LoRA iterations on 33 clips | 36 GB used during training (`nvidia-smi`); scoring allocates 8.4 GiB at its peak | this skill, one H100 NVL, 2026-12-09 | the path this skill's eval runs; fits one 80 GB GPU |
+| Job                                        | GPU memory                                                                       | Measured by                          | On the checkout that contains this skill                                                                              |
+| ------------------------------------------ | -------------------------------------------------------------------------------- | ------------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
+| Full SFT, two jobs of 200 iterations       | about 93 GB reserved on one RTX PRO 6000 Blackwell, 97.9 GB                      | the authors, one run each            | not re-measured; on 80 GB unverified, not a route                                                                     |
+| LoRA rank 16, two jobs of 300 iterations   | about 41 GB reserved on the same card                                            | the authors, one run each            | not re-measured; the job for 80 GB and 94 GB GPUs                                                                     |
+| Short check: 4 LoRA iterations on 33 clips | 36 GB used during training (`nvidia-smi`); scoring allocates 8.4 GiB at its peak | this skill, one H100 NVL, 2026-12-09 | the path this skill's eval runs; fits one 80 GB GPU (scoring also passed limited to 78 GiB; not run on an 80 GB card) |
 
 The zero-shot baseline and the scoring of an export run on the same GPU as LoRA. Disk: the full recipe needs about 120 GB (README); the short check needs the 9.2 GB reasoner snapshot, one LoRA checkpoint and one export (9.2 GB and 4.6 GB for the authors' LoRA run).
 
 ## Short check on a small subset
 
-Five steps, in order, each one command from the repository root. The subset is fixed by the pinned dataset revision: per class, the first six source videos in sorted order and the first three clips of each, 33 clips (about 32 MB) from 12 source videos. The steps call the recipe's own functions and its LoRA launcher; [`scripts/run_subset.sh`](scripts/run_subset.sh) and [`scripts/subset.py`](scripts/subset.py) show every command. Compare the last lines of each step with its "Expected" before the next step, and stop at the first error. The scores of a 4-iteration run mean nothing; this is a check that the path runs, not a result.
+Five steps, in order, each one command from the repository root. The subset is fixed by the pinned dataset revision: per class, the first six source videos in sorted order and the first three clips of each, 33 clips (about 32 MB) from 12 source videos. The steps call the recipe's own functions and its LoRA launcher; [`scripts/run_subset.sh`](scripts/run_subset.sh) and [`scripts/subset.py`](scripts/subset.py) show every command. Steps 1 to 3 need no GPU and write every data file (split manifest, subset summary, balanced train manifest); a request for the prepared data only ends after step 3. Steps 4 and 5 need one GPU. Compare the last lines of each step with its "Expected" before the next step, and stop at the first error. The scores of a 4-iteration run mean nothing; this is a check that the path runs, not a result.
 
 ### 1. setup: tools and environment (no GPU)
 
@@ -71,6 +71,7 @@ prepared media: 33 files, 0 with audio, height [480]
 think-prefix check passed
 balanced train {"hazard": 12, "normal": 12} from {"normal": 12, "hazard": 11}
 restored unbalanced train manifest: 23 entries
+summary <repository root>/.agents/skills/cosmos3-edge-worker-safety/isafetybench/work/subset/data/isafety_sft/subset_summary.json
 ```
 
 ### 4. lora: four LoRA iterations with the Hugging Face export (GPU)
@@ -79,7 +80,7 @@ restored unbalanced train manifest: 23 entries
 bash .agents/skills/cosmos3-edge-worker-safety/scripts/run_subset.sh lora
 ```
 
-Checks that CUDA and the video decoder work, downloads `nvidia/Cosmos3-Edge` at the pinned revision (9.2 GB, the first time), restores the unbalanced manifest and runs `isafetybench/launch/launch_lora_isafety_edge.sh` on one GPU with the README's overrides shortened to 4 iterations, validation every 2 and one save with export at iteration 4. Expected: a `GPU ... free MiB` line, `reasoner snapshot ready:`, the launcher's settings, a `LoRA injection successful: N modules wrapped` line from the framework, then `export ready:` with a path that ends in hf_exports/iter_000000004. A `WARNING: no 'LoRA injection successful' line` means the run was not a LoRA run: stop and report it.
+Checks that CUDA and the video decoder work, downloads `nvidia/Cosmos3-Edge` at the pinned revision (9.2 GB, the first time), restores the unbalanced manifest and runs `isafetybench/launch/launch_lora_isafety_edge.sh` on one GPU with the README's overrides shortened to 4 iterations, validation every 2 and one save with export at iteration 4. Expected: a `GPU ... free MiB` line, `reasoner snapshot ready:`, the launcher's settings, a `LoRA injection successful: N modules wrapped` line from the framework, then `export ready:` with a path that ends in hf_exports/iter_000000004 and a last line `training log:` with the path of lora.log. Without the `LoRA injection successful` line the step stops with an error: the run was not a LoRA run. Report it.
 
 This is one command that runs for several minutes: use the long timeout or the detached form of "Read this first", and wait for `export ready:` or an error before the next step.
 
@@ -89,11 +90,11 @@ This is one command that runs for several minutes: use the long timeout or the d
 bash .agents/skills/cosmos3-edge-worker-safety/scripts/run_subset.sh score
 ```
 
-README step 6 on the 4 test clips, with the pinned 2 FPS sampling. Expected: `export: ... 0 lora_ keys (adapters merged)`, then the metrics file's path followed by `num_scored 4 balanced_accuracy ... json_parse_rate ...`. After 4 iterations the model still behaves like the base model, which may spend the 48-token budget thinking, so a `json_parse_rate` of 0 is not an error here. Only `num_scored 4` is a pass signal. During this step `nvidia-smi` can show most of the GPU's memory in use: PyTorch keeps freed blocks, the peak allocation was 8.4 GiB, and the step also passed with the process limited to 78 GiB.
+README step 6 on the 4 test clips, with the pinned 2 FPS sampling. Expected: `export: ... 0 lora_ keys (adapters merged)`, then the metrics file's path followed by `num_scored 4 balanced_accuracy ... json_parse_rate ... gpu_peak_allocated_gib ...`. The metrics file also records the export it scored (path, file and tensor counts, 0 `lora_` keys) and the peak GPU allocation of the step. Two messages before the scores are expected: a tokenizer warning about an "incorrect regex pattern" and `This processor does not use the size parameter`. After 4 iterations the model still behaves like the base model, which may spend the 48-token budget thinking, so a `json_parse_rate` of 0 is not an error here. Only `num_scored 4` is a pass signal. During this step `nvidia-smi` can show most of the GPU's memory in use: PyTorch keeps freed blocks, the peak allocation was 8.4 GiB, and the step also passed with the process limited to 78 GiB.
 
 ## Verify the output
 
-Everything the short check writes is under the work/subset folder inside `isafetybench/` (set `ISAFETY_SUBSET_WORK` to move it); `isafetybench/.gitignore` keeps it out of git.
+The results of the short check are under the work/subset folder inside `isafetybench/` (to move them, set `ISAFETY_SUBSET_WORK` to the same absolute path on every step; each step is its own shell call). Three locations do not move with it: the 9.2 GB reasoner snapshot in `isafetybench/checkpoints/Cosmos3-Edge` (set `EDGE_MODEL_PATH` to move it), `HF_HOME`, which the steps set to `isafetybench/.hf_cache` unless it is already set, and the environment in the checkout's `.venv`. The setup step also installs `ffmpeg` system-wide. `isafetybench/.gitignore` and the repository's `.gitignore` keep all of them out of git.
 
 ```text
 work/subset/datasets/isafety-bench/              the 33 downloaded clips: never copy or share
@@ -102,7 +103,7 @@ work/subset/data/isafety_sft/subset_summary.json     profile, split, source over
 work/subset/data/isafety_sft/train_meta_balanced.json   the balanced train manifest (24 entries)
 work/subset/logs/lora.log                        the training log of step 4
 work/subset/outputs/train/cosmos3/isafety/isafety_lora_edge_subset/hf_exports/iter_000000004/   the export
-work/subset/results/metrics_lora.json            the scores of step 5
+work/subset/results/metrics_lora.json            the scores of step 5 (class keys "0" = normal, "1" = hazard)
 ```
 
 | Step     | Correct when                                                                                                                                    |
@@ -116,10 +117,11 @@ work/subset/results/metrics_lora.json            the scores of step 5
 
 ## Things not obvious from the docs
 
-- **`error: Required uv version`**: a plain `uv sync` with a uv other than 0.11.29. Use the setup step, or `uvx --from uv==0.11.29 uv sync ...` as in the README.
+- **`error: Required uv version`, or `Failed to parse pyproject.toml during settings discovery` followed by `No solution found`**: a plain `uv sync` with a uv other than 0.11.29 (the first message from a newer uv, the second from an older one). Use the setup step, or `uvx --from uv==0.11.29 uv sync ...` as in the README.
 - **`Extra inputs are not permitted` for `lora_exclude_path_regex`**: a LoRA TOML written for the source's framework pins. This checkout's TOML schema has no such key; use `isafetybench/toml/isafety_lora_edge.toml` as shipped, which keeps adapters out of the vision tower with path-qualified target names.
 - **`libnppicc.so`: cannot open shared object file**: TorchCodec needs the NVIDIA libraries of the environment. `isafetybench/env.sh` and both launchers put them on `LD_LIBRARY_PATH`; run Python through them, and do not clear `LD_LIBRARY_PATH` afterwards.
 - **Fluent nonsense from the base model**: `nvidia/Cosmos3-Edge` was loaded with plain `transformers`. Score the base snapshot with the framework inference entry point and a training export with `isafetybench/isafety/hf_eval.py` (README, "Two loader rules").
+- **`IndexError: 7` in `cosmos_framework/runtime/io/tokenizer/lidar_paths.py`**: the README's zero-shot step starts the framework inference entry point, which at framework revision `6e79f71` cannot be imported from a checkout fewer than three directories below `/` (for example `/app/repo`). Move or clone the checkout to a deeper path for that step. The short check does not use that entry point and runs at any depth.
 - **Running `lora` a second time**: the step renames the earlier run directory with a timestamp and starts again from the base weights; nothing is deleted.
 - **`no CUDA GPU visible` or a TorchCodec import error at the start of `lora`**: the step stops there, before the 9.2 GB download. See `../cosmos3-env-troubleshoot/SKILL.md`.
 

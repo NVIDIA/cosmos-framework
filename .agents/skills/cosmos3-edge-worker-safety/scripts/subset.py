@@ -181,6 +181,18 @@ def score(args: argparse.Namespace) -> None:
         {k: hf_eval.finished(v) for k, v in raw.items()},
     )
     metrics["seconds_per_clip"] = round((time.time() - started) / len(test), 2)
+    # What was scored, and the peak GPU allocation of this step, next to the scores.
+    import torch
+
+    metrics["export"] = {
+        "path": str(export),
+        "safetensors_files": len(shards),
+        "tensors": len(keys),
+        "lora_keys": len(lora_keys),
+    }
+    metrics["gpu_peak_allocated_gib"] = (
+        round(torch.cuda.max_memory_allocated() / 2**30, 1) if torch.cuda.is_available() else None
+    )
     target = Path(args.metrics)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(metrics, indent=2))
@@ -192,6 +204,8 @@ def score(args: argparse.Namespace) -> None:
         round(metrics["balanced_accuracy"], 3),
         "json_parse_rate",
         round(metrics["json_parse_rate"], 3),
+        "gpu_peak_allocated_gib",
+        metrics["gpu_peak_allocated_gib"],
     )
 
 

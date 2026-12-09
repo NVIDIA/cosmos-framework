@@ -15,8 +15,10 @@
 #   lora       Cosmos3-Edge download (9.2 GB, once), then 4 LoRA iterations with HF export   GPU
 #   score      the export on the subset's 4 test clips, pinned 2 FPS sampling                GPU
 #
-# Each step sets its own paths, so each one runs in a fresh shell. Everything is written under
-# isafetybench/work/subset (ISAFETY_SUBSET_WORK), which isafetybench/.gitignore keeps out of git.
+# Each step sets its own paths, so each one runs in a fresh shell. Results are written under
+# isafetybench/work/subset (ISAFETY_SUBSET_WORK); the reasoner snapshot goes to isafetybench/checkpoints
+# (EDGE_MODEL_PATH) and the Hugging Face cache to isafetybench/.hf_cache unless HF_HOME is set.
+# isafetybench/.gitignore keeps all three out of git.
 # The scores of a 4-iteration run mean nothing; the full recipe is README.md.
 set -euo pipefail
 
@@ -64,7 +66,8 @@ activate() {
 setup() {
   if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
     if [ "$(id -u)" = 0 ]; then
-      apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends ffmpeg
+      apt-get update -q
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends ffmpeg
     else
       echo "ffmpeg and ffprobe are missing: sudo apt-get install -y ffmpeg, then run this step again" >&2
       exit 1
@@ -80,7 +83,7 @@ setup() {
       if [ -n "$driver" ] && [ "$driver" -lt 580 ]; then group=cu128-train; fi
     fi
   fi
-  echo "uv sync --all-extras --group=$group in $COSMOS_FRAMEWORK_DIR (driver ${driver:-not read})"
+  echo "$($UV --version): uv sync --all-extras --group=$group in $COSMOS_FRAMEWORK_DIR (driver ${driver:-not read: no GPU or no nvidia-smi})"
   (cd "$COSMOS_FRAMEWORK_DIR" && $UV sync --all-extras --group="$group")
   activate
   python -c "import sys, huggingface_hub, torch, isafety.prepare; print('environment ready: python', sys.version.split()[0], 'torch', torch.__version__, 'huggingface_hub', huggingface_hub.__version__)"
@@ -121,8 +124,10 @@ PY
   local overrides="job.name=$JOB trainer.max_iter=$ITERATIONS trainer.validation_iter=2 trainer.max_val_iter=2 trainer.logging_iter=1 checkpoint.save_iter=$ITERATIONS checkpoint.hf_export.enabled=true"
   python -c "import flash_attn" 2>/dev/null || overrides="$overrides model.config.policy.attn_implementation=sdpa"
   NPROC_PER_NODE=1 EXTRA_TAIL_OVERRIDES="$overrides" bash "$APP/launch/launch_lora_isafety_edge.sh" 2>&1 | tee "$WORK/logs/lora.log"
-  grep -m1 "LoRA injection successful" "$WORK/logs/lora.log" ||
-    echo "WARNING: no 'LoRA injection successful' line in $WORK/logs/lora.log; check that lora_enabled reached the model"
+  if ! grep -m1 "LoRA injection successful" "$WORK/logs/lora.log"; then
+    echo "no 'LoRA injection successful' line in $WORK/logs/lora.log: this was not a LoRA run; check that lora_enabled reached the model" >&2
+    exit 1
+  fi
   if [ ! -f "$EXPORT/config.json" ] || ! ls "$EXPORT"/*.safetensors >/dev/null 2>&1; then
     echo "no finished export in $EXPORT" >&2
     exit 1
