@@ -8,9 +8,9 @@ import pytest
 import torch
 
 from cosmos_framework.configs.simulation.common.auto_profiles import _dataset
-from cosmos_framework.data.generator.augmentors.first_caption_paragraph import FirstCaptionParagraph
-from cosmos_framework.data.generator.augmentors.text_tokenizer import TextTokenizerTransformForTransfer
-from cosmos_framework.data.generator.multiview.camera_attributes import CAMERA_VIEW_MAPPING
+from cosmos_framework.datasets.generator.augmentors.first_caption_paragraph import FirstCaptionParagraph
+from cosmos_framework.datasets.generator.augmentors.text_tokenizer import TextTokenizerTransformForTransfer
+from cosmos_framework.datasets.generator.multiview.camera_attributes import CAMERA_VIEW_MAPPING
 from cosmos_framework.data.generator.multiview.local_pipeline import make_auto_augmentations
 from cosmos_framework.data.generator.multiview.multiview_data_source import MADS_V1_400_ALL_CAPTION_KEY_MAPPING
 from cosmos_framework.data.generator.multiview.transforms import (

@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
+import json
 import math
 import os
 from collections.abc import Callable, Iterator
@@ -20,22 +21,30 @@ from einops import rearrange
 from PIL import Image, ImageDraw, ImageFont
 
 from cosmos_framework.callbacks.every_n import EveryN
-from cosmos_framework.model._base import ImaginaireModel
-from cosmos_framework.utils import distributed, log, misc
-from cosmos_framework.utils.easy_io import easy_io
-from cosmos_framework.tools.visualize.video import save_img_or_video
+from cosmos_framework.inference.postprocessing.media import save_img_or_video
+from cosmos_framework.parallelism import context as distributed
+from cosmos_framework.runtime import device as misc
+from cosmos_framework.runtime.io import easy_io
+from cosmos_framework.runtime.logging import log
+from cosmos_framework.runtime.profiling.timers import timer
+from cosmos_framework.trainer.pipelines.base import PipelineBase
 
-from cosmos_framework.data.generator.augmentors.text_tokenizer import (
-    _SYSTEM_PROMPT_TRANSFER,
-    TEXT_SYSTEM_PROMPT_KEY,
-)
-from cosmos_framework.model.generator.mot.context_parallel_utils import broadcast_context_parallel_object
-from cosmos_framework.model.generator.utils.moe_utils import preserve_moe_learning_accumulators
-from cosmos_framework.utils.generator.data_utils import slice_data_batch
-from cosmos_framework.utils.generator.multiview import (
+# isort: split
+# isort: split
+from cosmos_framework.data.generator.processors.data_utils import slice_data_batch
+from cosmos_framework.data.generator.processors.multiview import (
     decode_multiview_latent_per_view,
     split_multiview_tensor_by_view,
 )
+from cosmos_framework.datasets.generator.augmentors.text_tokenizer import (
+    _SYSTEM_PROMPT_TRANSFER,
+    TEXT_SYSTEM_PROMPT_KEY,
+)
+from cosmos_framework.model.common.moe import preserve_moe_learning_accumulators
+from cosmos_framework.parallelism.context import broadcast_context_parallel_object
+
+# "SMPL" in ASCII: domain tag of per-replica transfer sample seeds (independent_sample_seeds).
+_SAMPLE_SEED_DOMAIN_TAG: int = 0x534D504C
 
 
 class WandbAnimation(NamedTuple):
@@ -138,11 +147,12 @@ class MultiviewTransferSampleResult:
 class TransferGeneration:
     """Generated latents to draw, or the result the caller must return instead of drawing.
 
-    ``stop`` is set only when generation failed uniformly on every rank (for example the
-    model returned the wrong number of vision tensors). Ranks that only participate in
-    sampling to keep CP/FSDP collectives aligned return empty ``latents`` without ``stop``;
-    callers must still wait with those ranks at a post-materialize barrier before any
-    rank enters the callback-level NCCL barrier.
+    ``stop`` is set when the sampler's outputs did not match the expected streams (for example
+    the model returned the wrong number of vision tensors); it is decided only after every
+    guidance call, so a stopping rank still ran every sampling collective. Ranks that only
+    participate in sampling to keep CP/FSDP collectives aligned return empty ``latents``
+    without ``stop``. Callers take the post-materialize barrier on every path, ``stop``
+    included, before any rank enters the callback-level NCCL barrier.
     """
 
     # Per guidance scale, one entry per requested stream. Fully conditioned streams keep
@@ -158,6 +168,14 @@ class TransferGeneration:
         if any(latent is None for latent in item_latents):
             raise ValueError(f"Generated item {item_index} is missing at only some guidance scales.")
         return [latent for latent in item_latents if latent is not None]  # list[[B,C,T,H,W]]
+
+
+def _radar_target_latent_stats(model: Any) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """(mean, std) [C] mapping the radar-target latents the DiT sees back to the tokenizer's raw latent scale."""
+    # Shared with the inference route's radar KPI dump (evaluation/tokenizer/radar/kpi_dump).
+    from cosmos_framework.evaluation.tokenizer.radar.kpi_dump import radar_target_latent_stats
+
+    return radar_target_latent_stats(model)
 
 
 def _flatten_int_metadata(value: Any) -> list[int] | None:
@@ -328,7 +346,9 @@ def _decode_transfer_pixel_row(
     )  # [V,C,F,H,W] or None
     if decoded_by_view is None:
         return None
-    return decoded_by_view.detach().float().cpu()
+    # To the host first, then fp32: a bf16 decode (e.g. a ~3.1 GiB 265-scan radar clip) never gets an fp32 copy
+    # on the GPU. The values are the same either way.
+    return decoded_by_view.detach().cpu().float()
 
 
 def _decode_transfer_display_row(
@@ -680,6 +700,8 @@ def _synchronize_context_parallel_sampling_batch(
     model: Any,
     data_batch: dict[str, Any],
     n_viz_sample: int,
+    *,
+    cp_window_slot_source: Any,
 ) -> dict[str, Any]:
     """Give every CP rank the same raw batch slice for sampling.
 
@@ -688,7 +710,7 @@ def _synchronize_context_parallel_sampling_batch(
     sampling callback consumes the raw batch directly, so it must synchronize
     that input before any rank tokenizes or enters CP attention collectives.
 
-    The model advances ``_cp_window_slot`` during the training step, before this
+    The executor advances ``_cp_window_slot`` during the training step, before this
     callback runs. Therefore, the batch used by the just-finished step belongs
     to the preceding slot. Models without CP-window rotation use CP rank 0 as a
     stable source, matching the legacy synchronized-batch behavior.
@@ -699,7 +721,7 @@ def _synchronize_context_parallel_sampling_batch(
         return sampling_batch
 
     cp_size = parallel_dims.cp_mesh.size()
-    cp_window_slot = getattr(model, "_cp_window_slot", None)
+    cp_window_slot = getattr(cp_window_slot_source, "_cp_window_slot", None)
     if cp_window_slot is None:
         owner_rank = 0
     else:
@@ -790,6 +812,15 @@ class EveryNDrawSample(EveryN):
             conditioning inputs, when bounding the preview scan count. Defaults to False.
     """
 
+    def draws_training_samples_between(self, start: int, stop: int) -> bool:
+        """The callback draws from the training batch whenever it fires (``trainer.sample_only``)."""
+        return self.fires_between(start, stop)
+
+    @property
+    def draws_with_ema_weights(self) -> bool:
+        """An EMA draw (``is_ema``) reads the EMA weights and returns without drawing when the EMA is disabled."""
+        return bool(self.is_ema)
+
     def __init__(
         self,
         every_n: int,
@@ -832,7 +863,7 @@ class EveryNDrawSample(EveryN):
         # Overwritten in on_train_start once the model's meshes are known.
         self.is_replica_leader = True
 
-    def on_train_start(self, model: ImaginaireModel, iteration: int = 0) -> None:
+    def on_train_start(self, model: PipelineBase, iteration: int = 0) -> None:
         config_job = self.config.job
         self.local_dir = f"{config_job.path_local}/{self.name}"
         if distributed.get_rank() == 0:
@@ -872,12 +903,14 @@ class EveryNDrawSample(EveryN):
             )
         return MultiviewTransferSampleResult(handled=True)
 
-    @misc.timer("EveryNDrawSample: x0")
+    @timer("EveryNDrawSample: x0")
     @torch.no_grad()
     def x0_pred(self, trainer, model, data_batch, output_batch, loss, iteration):
         tag = "ema" if self.is_ema else "reg"
 
         log.debug("starting data and condition model", rank0_only=False)
+
+
         data_clean = model.get_data_and_condition(data_batch)
         raw_data = data_clean.raw_state_vision
         x0 = data_clean.x0_tokens_vision
@@ -909,6 +942,7 @@ class EveryNDrawSample(EveryN):
             log.debug(f"done denoising {sigma}", rank0_only=False)
             mse_loss = distributed.dist_reduce_tensor(F.mse_loss(sample, x0))
             mse_loss_list.append(mse_loss)
+
             if hasattr(model, "decode"):
                 sample = model.decode(sample)
             to_show.append(sample.float().cpu())
@@ -938,7 +972,9 @@ class EveryNDrawSample(EveryN):
         else:
             context = nullcontext
 
-        data_batch = _synchronize_context_parallel_sampling_batch(model, data_batch, self.n_viz_sample)
+        data_batch = _synchronize_context_parallel_sampling_batch(
+            model, data_batch, self.n_viz_sample, cp_window_slot_source=trainer.executor
+        )
         data_batch = prepare_training_sampling_batch(model, data_batch)
 
         tag = "ema" if self.is_ema else "reg"
@@ -1046,7 +1082,7 @@ class EveryNDrawSample(EveryN):
         runs that produced good zero-shot output.
         """
         should_materialize_sample = self._should_materialize_sample()
-        expected_streams = [("vision", True)]
+        expected_streams: list[tuple[str, bool, int | None]] = [("vision", True, None)]
         latents: list[list[torch.Tensor | None]] = []
         generation_batch = slice_data_batch(data_batch, start=0, limit=1)
         # LiDAR dropout deliberately leaves an empty list in the training batch so collation
@@ -1059,6 +1095,8 @@ class EveryNDrawSample(EveryN):
         if plans and not getattr(plans[0], "has_radar", False):
             generation_batch.pop("radar", None)
             generation_batch.pop("num_radar_items_per_sample", None)
+            generation_batch.pop("radar_doppler_ambiguity", None)
+            generation_batch.pop("radar_scan_seconds", None)
         # Conditioning dropout deliberately keeps the dense action carrier and its metadata in
         # the training batch while the selected plan turns action off. Remove that inactive
         # carrier before inference so the packer sees action metadata only for action items.
@@ -1087,46 +1125,51 @@ class EveryNDrawSample(EveryN):
         if text_system_prompt is not None and not isinstance(text_system_prompt, str):
             raise TypeError(f"{TEXT_SYSTEM_PROMPT_KEY} must be a string, got {type(text_system_prompt).__name__}.")
         generation_batch.setdefault("system_prompt", text_system_prompt or _SYSTEM_PROMPT_TRANSFER)
+        seed = iteration
+        # A sampler output that does not match the expected streams stops the draw, but only after every guidance
+        # call: sampling drives CP/FSDP collectives, and replicas drawing different samples may disagree on it.
+        mismatch: str | None = None
         for guidance in self.guidance:
-            sample = model.generate_samples_from_batch(
+            sample = self.trainer.executor.generate_samples_from_batch(
                 generation_batch,
                 guidance=guidance,
                 n_sample=1,
                 num_steps=self.num_sampling_step,
                 has_negative_prompt=True if self.use_negative_prompt else False,
-                seed=[iteration],
+                seed=[seed],
             )
+            if mismatch is not None:
+                continue
             per_stream: list[torch.Tensor | None] = []
-            for key, is_generation_target in expected_streams:
+            for key, is_generation_target, generated_index in expected_streams:
                 generated = sample.get(key, [])  # list[[B,C,T,H,W]]
                 if not is_generation_target:
-                    if generated:
-                        return TransferGeneration(
-                            latents=[],
-                            stop=self._skip_multiview_visualization(
-                                f"expected no generated {key} tensor for a fully conditioned stream, got {len(generated)}",
-                                metadata,
-                                iteration,
-                            ),
+                    # The sampler's return is shared with joint inference, which reads the camera target of a fully
+                    # conditioned rig, so the executor may still return it: the preview ignores a camera it labels
+                    # conditioned (no decode, no extra row) instead of requiring its absence.
+                    if (generated and key != "vision") or (key == "vision" and len(generated) > 1):
+                        mismatch = (
+                            f"expected no generated {key} tensor for a fully conditioned stream, got {len(generated)}"
                         )
+                        break
                     per_stream.append(None)
                     continue
                 if len(generated) != 1:
-                    return TransferGeneration(
-                        latents=[],
-                        stop=self._skip_multiview_visualization(
-                            f"expected one generated {key} tensor, got {len(generated)}",
-                            metadata,
-                            iteration,
-                        ),
-                    )
+                    mismatch = f"expected one generated {key} tensor, got {len(generated)}"
+                    break
                 per_stream.append(generated[0])  # [B,C,T,H,W]
+            if mismatch is not None:
+                continue
             if should_materialize_sample:
                 latents.append(
                     # One [B,C,T,H,W] tensor or None per sensor stream.
                     [item.clone() if item is not None else None for item in per_stream]
                 )
 
+        if mismatch is not None:
+            return TransferGeneration(
+                latents=[], stop=self._skip_multiview_visualization(mismatch, metadata, iteration)
+            )
         # Sampling drives CP/FSDP collectives, so every rank must finish every guidance call
         # above. Pixel decoding and visualization are local work for replica leaders only;
         # followers return empty latents and must still join the post-materialize barrier in
@@ -1175,6 +1218,8 @@ class EveryNDrawSample(EveryN):
 
         generation = self._generate_transfer_latents(model, data_batch, metadata, iteration)
         if generation.stop is not None:
+            # Same post-materialize barrier as a drawn sample, so a rank that stops keeps the others' collective path.
+            self._barrier_after_transfer_materialize()
             return generation.stop
 
         media: WandbMedia | None = None
@@ -1224,6 +1269,7 @@ class EveryNDrawSample(EveryN):
                             row_labels,
                             self._transfer_artifact_path(tag, iteration),
                             wandb_clip_preview="frames",
+                            fps=self._camera_playback_fps(data_batch),
                         )
 
         self._barrier_after_transfer_materialize()
@@ -1231,7 +1277,7 @@ class EveryNDrawSample(EveryN):
             return self._skip_multiview_visualization(skip_reason, metadata, iteration)
         return MultiviewTransferSampleResult(handled=True, media=media)
 
-    @misc.timer("EveryNDrawSample: sample")
+    @timer("EveryNDrawSample: sample")
     def sample(
         self,
         trainer: Any,
@@ -1337,7 +1383,7 @@ class EveryNDrawSample(EveryN):
             to_show.append(pad_images_and_cat(condition_images[:n_viz_sample], max_w, max_h, t_crop).float().cpu())
 
         for guidance in self.guidance:
-            sample = model.generate_samples_from_batch(
+            sample = trainer.executor.generate_samples_from_batch(
                 data_batch,
                 guidance=guidance,
                 n_sample=n_viz_sample,
@@ -1386,7 +1432,11 @@ class EveryNDrawSample(EveryN):
         row_labels: list[str],
         base_fp_wo_ext: str,
         wandb_clip_preview: WandbClipPreview = "frames",
+        fps: float | None = None,
     ) -> WandbMedia | None:
+        # A camera clip is played back at the rate it was cut at, which a strided sample can set
+        # below the callback's fps.
+        fps = self.fps if fps is None else fps
         display_rows = _build_labeled_multiview_display_rows(rows, row_labels)  # [N_rows,C,T,H,W_grid]
         is_single_frame = display_rows.shape[2] == 1
 
@@ -1395,12 +1445,12 @@ class EveryNDrawSample(EveryN):
             save_img_or_video(
                 video_grid,
                 f"s3://rundir/{self.name}/{base_fp_wo_ext}",
-                fps=self.fps,
+                fps=fps,
             )
         if self._should_save_local():
             local_video_path = f"{self.local_dir}/{base_fp_wo_ext}"
             os.makedirs(os.path.dirname(local_video_path), exist_ok=True)
-            save_img_or_video(video_grid, local_video_path, fps=self.fps)
+            save_img_or_video(video_grid, local_video_path, fps=fps)
 
         if self.rank == 0 and wandb.run:
             file_base_fp = f"{base_fp_wo_ext}_resize.jpg"
@@ -1428,7 +1478,7 @@ class EveryNDrawSample(EveryN):
                         "n c t h w -> t c (n h) w",
                     )  # [T,C,N_rows*H,W_grid]
                     animation_path = f"{self.local_dir}/{base_fp_wo_ext}.gif"
-                    _write_gif(animation_frames, animation_path, fps=self.fps, max_size=log_image_size)
+                    _write_gif(animation_frames, animation_path, fps=fps, max_size=log_image_size)
                     return WandbAnimation(animation_path, num_frames)
 
                 if wandb_clip_preview == "frames":

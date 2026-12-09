@@ -784,7 +784,7 @@ def test_missing_split_is_that_splits_load_refusal_and_never_blocks_the_other(
     """
     _packer_module()
     from cosmos_framework.posttrain.entrypoints import sft as entry
-    from cosmos_framework.utils.config import load_config
+    from cosmos_framework.configs.base.config import load_config
 
     _builder_for_this_transformers(monkeypatch)
     model = tmp_path / "model"
@@ -1830,7 +1830,7 @@ def test_native_seat_config_builds_the_packer_from_sft_policy_source(
     no ``globals()``."""
     _packer_module()
     from cosmos_framework.posttrain.entrypoints import sft as entry
-    from cosmos_framework.utils.config import load_config
+    from cosmos_framework.configs.base.config import load_config
 
     assert not hasattr(entry, "packer_source") and "globals()" not in Path(entry.__file__).read_text()
     _builder_for_this_transformers(monkeypatch)
@@ -2214,7 +2214,7 @@ def test_validate_from_config_builds_the_packer_with_the_runs_opener_mask(
     its packer without the knob and reported 118 under it (the opener counted as the student's where training leaves it
     at -100)."""
     _packer_module()
-    from cosmos_framework.utils.config import load_config
+    from cosmos_framework.configs.base.config import load_config
 
     _builder_for_this_transformers(monkeypatch)
     model = tmp_path / "model"

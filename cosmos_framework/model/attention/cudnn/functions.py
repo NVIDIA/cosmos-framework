@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 
 """
-Attention Subpackage:
+the internal repository Attention Subpackage:
 Unified implementation for all Attention implementations.
 
 cuDNN Backend: intermediate APIs
@@ -189,7 +189,7 @@ def cudnn_attention(
     if logsumexp.dim() == 4:
         logsumexp = logsumexp.squeeze(-1)  # [B,H,S_q]
 
-    # NOTE: Do NOT call .contiguous() on LSE. Attention merging's backward pass requires the
+
     # output and LSE tensors passed into `merge_attentions` to share the same (transposed)
     # data layout; forcing contiguity here makes that backward pass incorrect (see flash2).
     logsumexp = logsumexp.transpose(1, 2)  # [B,S_q,H]

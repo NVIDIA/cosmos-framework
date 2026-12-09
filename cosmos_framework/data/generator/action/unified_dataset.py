@@ -10,13 +10,13 @@ from typing import Any
 
 import torch
 
-from cosmos_framework.data.generator.action.utils.action_processing import ActionNormalizer
-from cosmos_framework.data.generator.action.utils.unified_action_schema import (
+from cosmos_framework.datasets.generator.action.utils.action_processing import ActionNormalizer
+from cosmos_framework.datasets.generator.action.utils.unified_action_schema import (
     ActionSchema,
     UnifiedActionCodec,
     get_dataset_action_mapping,
 )
-from cosmos_framework.data.generator.drop_sample_contract import DROP_SAMPLE_KEY, DROP_SAMPLE_REASON_KEY
+from cosmos_framework.datasets.generator.drop_sample_contract import DROP_SAMPLE_KEY, DROP_SAMPLE_REASON_KEY
 
 
 def prepare_action_sample_for_schema(

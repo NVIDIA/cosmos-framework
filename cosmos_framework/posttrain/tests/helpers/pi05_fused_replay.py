@@ -33,7 +33,7 @@ def write_json(path: Path, value) -> None:
 
 
 def qualification_config(path: str, output: Path):
-    from cosmos_framework.utils.config import load_config
+    from cosmos_framework.configs.base.config import load_config
 
     config = load_config(path, [])
     config.rl.validation.enabled = False

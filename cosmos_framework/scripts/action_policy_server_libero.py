@@ -63,13 +63,13 @@ from PIL import Image
 # Action-specific helpers live in the in-tree project tree. Imports stay as
 # `projects.cosmos3.vfm.*` and are auto-rewritten to `cosmos3._src.vfm.*` by the
 # cosmos-framework release script.
-from cosmos_framework.data.generator.action.utils.action_processing import (
+from cosmos_framework.datasets.generator.action.utils.action_processing import (
     ActionProcessingRecord,
     make_batched_action_processing_fields,
 )
-from cosmos_framework.data.generator.action.utils.domain_utils import get_domain_id
-from cosmos_framework.data.generator.action.utils.json_formatter import ActionPromptJsonFormatter
-from cosmos_framework.data.generator.action.utils.transforms import (
+from cosmos_framework.datasets.generator.action.utils.domain_utils import get_domain_id
+from cosmos_framework.datasets.generator.action.utils.json_formatter import ActionPromptJsonFormatter
+from cosmos_framework.datasets.generator.action.utils.transforms import (
     build_sequence_plan_from_mode,
     find_closest_target_size,
     reflection_pad_to_target,
@@ -92,7 +92,7 @@ from cosmos_framework.scripts.action_policy_server_utils import (
     maybe_init_distributed,
 )
 from cosmos_framework.utils import log
-from cosmos_framework.utils.generator.data_utils import get_vision_data_resolution
+from cosmos_framework.data.generator.processors.data_utils import get_vision_data_resolution
 from cosmos_framework.utils.lazy_config import instantiate
 
 _DEFAULT_ACTION_CHUNK_SIZE = 16
@@ -418,7 +418,7 @@ def _load_introspection_config_dict(setup_args: OmniSetupArgs) -> dict:
         import importlib
 
         from cosmos_framework.inference.common.config import unstructure_config
-        from cosmos_framework.utils import config_helper
+        from cosmos_framework.configs.base import config as config_helper
 
         config_module = importlib.import_module(config_helper.get_config_module(setup_args.config_file))
         config = config_module.make_config()

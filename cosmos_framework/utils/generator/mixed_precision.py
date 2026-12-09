@@ -100,7 +100,7 @@ class MixedPrecisionRuntime:
         """Discover, validate, and tag every ModelOpt FP8 linear under ``net``."""
         # Import here: quantization.py imports are lazy-torchao friendly and
         # mixed_precision must not become a hard torchao dependency at import.
-        from cosmos_framework.utils.generator.quantization import _ModelOptFloat8Linear
+        from cosmos_framework.runtime.transforms.quantization import _ModelOptFloat8Linear
 
         for fqn, module in net.named_modules():
             if not isinstance(module, _ModelOptFloat8Linear):
@@ -246,7 +246,7 @@ class _BlockWeightProvider:
 
     def initialize(self) -> None:
         """Build per-block inventories, allocate the two slots, install hooks."""
-        from cosmos_framework.utils.generator.quantization import _ModelOptFloat8Linear
+        from cosmos_framework.runtime.transforms.quantization import _ModelOptFloat8Linear
 
         for block in self._blocks:
             entries: list[tuple[nn.Module, int, int, int]] = []

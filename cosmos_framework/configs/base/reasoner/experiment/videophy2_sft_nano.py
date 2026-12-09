@@ -20,11 +20,12 @@ from hydra.core.config_store import ConfigStore
 from cosmos_framework.utils.lazy_config import LazyCall as L
 from cosmos_framework.utils.lazy_config import LazyDict
 from cosmos_framework.data.generator.dataflow import CosmosDataLoader, IterableDistributor, PoolPackingBatcher
-from cosmos_framework.data.generator.processors import build_processor
+from cosmos_framework.data.reasoner.processors.factory import build_processor
 from cosmos_framework.data.reasoner.local_sft_dataset import LocalSFTDataset
 from cosmos_framework.data.reasoner.data_sources_videophy2.videophy2 import DATAINFO
 from cosmos_framework.utils import log
-from cosmos_framework.utils.reasoner.constant import IGNORE_INDEX, PROCESSOR_KEYS_TO_ADD
+from cosmos_framework.contracts.training import IGNORE_INDEX
+from cosmos_framework.data.reasoner.processors.constants import PROCESSOR_KEYS_TO_ADD
 from cosmos_framework.configs.base.reasoner.experiment.dataflow_roles import VLMCollator
 from cosmos_framework.configs.base.reasoner.experiment.videophy2_dataflow_roles import VideoPhy2Processor
 

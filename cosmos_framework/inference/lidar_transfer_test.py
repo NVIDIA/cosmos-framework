@@ -16,7 +16,7 @@ import pydantic
 import pytest
 import torch
 
-from cosmos_framework.data.generator.sequence_packing import pack_input_sequence
+from cosmos_framework.data.sequence_packing import pack_input_sequence
 from cosmos_framework.inference.args import LidarTransferArgs, ModelMode, OmniSampleOverrides, TransferHintKey
 from cosmos_framework.inference.lidar_transfer import (
     JOINT_CAM_LIDAR_DATASET_NAME,
@@ -25,10 +25,10 @@ from cosmos_framework.inference.lidar_transfer import (
     joint_lidar_num_sweeps,
     load_joint_lidar_condition,
 )
-from cosmos_framework.model.generator.algorithm.loss.flow_matching import compute_flow_matching_loss
-from cosmos_framework.model.generator.diffusion.rectified_flow import RectifiedFlow
-from cosmos_framework.model.generator.tokenizers.lidar.range_projection import LidarRangeProjectionConfig
-from cosmos_framework.model.generator.utils.data_and_condition import GenerationDataClean
+from cosmos_framework.trainer.pipelines.mot.losses import compute_flow_matching_loss
+from cosmos_framework.generation.diffusion.process import RectifiedFlow
+from cosmos_framework.data.tokenizer.lidar.range_projection import LidarRangeProjectionConfig
+from cosmos_framework.data.generator.conditioning.data_and_condition import GenerationDataClean
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 

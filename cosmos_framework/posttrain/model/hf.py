@@ -318,7 +318,7 @@ class HFModel(nn.Module):
         # happen BEFORE setup()/parallelize() so FSDP captures the patched forward. Import is
         # guarded on the qwen3_vl model_type so the LLM path never imports the VLM monkey_patch.
         if hf_config.model_type == "qwen3_vl" and hasattr(self.model, "model"):
-            from cosmos_framework.utils.generator.monkey_patch import patch_qwen3_vl_forward
+            from cosmos_framework.runtime.manifests.reasoner_patches import patch_qwen3_vl_forward
 
             patch_qwen3_vl_forward(self.model.model)
             logger.info("HFModel: applied patch_qwen3_vl_forward for text-only batch support")

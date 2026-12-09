@@ -23,14 +23,17 @@ import attrs
 # * natten: fmha_forward
 # * flash2: _flash_attn_varlen_forward (varlen), _flash_attn_forward (dense)
 # * flash3: _flash_attn_forward (dense, varlen)
-# * flash4: fmha_fwd (imaginaire_flash4 custom op, dense and varlen)
+# * flash4: fmha_fwd (cosmos3_flash4 custom op, dense and varlen)
+# * flex_cudnn: flex_cudnn_fwd (packed multiview interval-mask attention); with learnable
 #
-# cuDNN is deliberately absent since it does not support varlen attention.
+# Ordinary ATen cuDNN SDPA is absent since it does not support our varlen attention.
+# The separate cuDNN Flex API implements the packed multiview mask explicitly.
 ATTENTION_FORWARD_OPS_REGEX = [
     "fmha_forward",
     "_flash_attn_varlen_forward",
     "_flash_attn_forward",
     "fmha_fwd",
+    "flex_cudnn_fwd",
 ]
 
 
@@ -45,8 +48,8 @@ class ActivationCheckpointingConfig:
 
     Read sites, both consuming every field:
 
-    - MoT path — cosmos_framework/model/generator/mot/parallelize_unified_mot.py.
-    - VLM path — cosmos_framework/model/generator/parallelize_vlm.py.
+    - MoT path — projects/cosmos3/cosmos3/models/mot/parallelize_unified_mot.py.
+    - VLM path — projects/cosmos3/cosmos3/models/parallelize_vlm.py.
     """
 
     # AC mode:

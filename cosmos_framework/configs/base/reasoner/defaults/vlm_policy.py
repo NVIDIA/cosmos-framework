@@ -5,12 +5,12 @@ from importlib.metadata import PackageNotFoundError, version
 
 from hydra.core.config_store import ConfigStore
 
-from cosmos_framework.configs.base.defaults.reasoner import VLMConfig
-from cosmos_framework.configs.base.reasoner.defaults.policy_config import PolicyConfig
+from cosmos_framework.configs.base.defaults.reasoner_policy import PolicyConfig
+from cosmos_framework.configs.base.defaults.reasoner_schema import VLMConfig
 
 # Each entry replaces cfg.model.config.policy via package="model.config.policy".
 # Sibling to the VFM vlm_config group at
-# cosmos_framework/configs/base/defaults/reasoner.py: that group binds VLMConfig
+# projects/cosmos3/cosmos3/configs/base/defaults/reasoner.py: that group binds VLMConfig
 # SKUs onto OmniMoTModelConfig.vlm_config; this group binds PolicyConfig SKUs
 # onto VLMModelConfig.policy. Both groups compose the same VLMConfig: VFM as
 # vlm_config: VLMConfig, VLM as policy.backbone: VLMConfig.

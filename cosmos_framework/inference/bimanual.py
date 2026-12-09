@@ -176,8 +176,8 @@ def recover_bimanual_camera_poses(action_path: Path) -> torch.Tensor:
     valid across AgiBot robot rows and inserted camera rows, so the full
     trajectory must be reconstructed without restarting at domain boundaries.
     """
-    from cosmos_framework.data.generator.action.utils.action_processing import make_camera_global_asinh_normalizer
-    from cosmos_framework.data.generator.action.utils.pose_utils import pose_rel_to_abs
+    from cosmos_framework.datasets.generator.action.utils.action_processing import make_camera_global_asinh_normalizer
+    from cosmos_framework.datasets.generator.action.utils.pose_utils import pose_rel_to_abs
 
     payload = json.loads(Path(action_path).read_text())
     if not isinstance(payload, dict) or payload.get("action_space") != "normalized_unified_v1":

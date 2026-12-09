@@ -15,8 +15,9 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from cosmos_framework.utils import distributed, log
-from cosmos_framework.utils.callback import Callback
+from cosmos_framework.parallelism import context as distributed
+from cosmos_framework.utils import log
+from cosmos_framework.callbacks.base import Callback
 
 
 def _to_json_value(value: Any) -> Any:

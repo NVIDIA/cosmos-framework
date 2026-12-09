@@ -40,7 +40,7 @@ from cosmos_framework.inference.common.config import deserialize_config_dict, st
 from cosmos_framework.inference.common.init import is_rank0 as is_rank0
 from cosmos_framework.inference.common.public_model_config import load_model_config_from_hf_config
 from cosmos_framework.utils.checkpoint_db import CheckpointDirHf
-from cosmos_framework.utils.config import Config
+from cosmos_framework.configs.base.config import Config
 from cosmos_framework.utils.flags import TRAINING, StrEnum
 
 if TYPE_CHECKING:
