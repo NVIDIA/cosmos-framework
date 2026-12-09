@@ -50,7 +50,7 @@ class _RecognizedRMSNorm(torch.nn.Module):
 
 # Give the test double one exact allowlisted runtime identity without importing the heavy model package.
 _RecognizedRMSNorm.__name__ = "Qwen3VLTextRMSNorm"
-_RecognizedRMSNorm.__module__ = "cosmos_framework.model.generator.reasoner.qwen3_vl.qwen3_vl"
+_RecognizedRMSNorm.__module__ = "cosmos_framework.model.reasoner.qwen3_vl.qwen3_vl"
 
 
 def _recognized_rmsnorm() -> _RecognizedRMSNorm:
@@ -71,7 +71,7 @@ def test_fp32_rmsnorm_registry_matches_real_cosmos3_types() -> None:
     }
     # Importing the MoE module loads Triton kernels, which the required CPU gate deliberately omits.
     # Pin its real source-qualified identity here. Exact equality makes a future LayerTypes variant fail closed.
-    expected_types.add("cosmos_framework.model.generator.reasoner.qwen3_vl_moe.qwen3_vl_moe.Qwen3VLMoeTextRMSNorm")
+    expected_types.add("cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe.Qwen3VLMoeTextRMSNorm")
     assert _COSMOS3_RMSNORM_TYPES == expected_types
 
 

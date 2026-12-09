@@ -275,7 +275,7 @@ ffmpeg -version
 python - <<'PY'
 import cv2
 import torch
-from cosmos_framework.utils.generator.torchcodec_dependencies import load_torchcodec
+from cosmos_framework.runtime.io.torchcodec_dependencies import load_torchcodec
 
 print(f"torch={torch.__version__}, CUDA build={torch.version.cuda}, OpenCV={cv2.__version__}")
 torch.cuda.init()
@@ -296,7 +296,7 @@ After downloading an example video, verify decoding too:
 export CHECK_VIDEO=/path/to/one/example.mp4
 python - <<'PY'
 import os
-from cosmos_framework.utils.generator.torchcodec_dependencies import load_torchcodec
+from cosmos_framework.runtime.io.torchcodec_dependencies import load_torchcodec
 
 codec = load_torchcodec()
 decoder = codec.decoders.VideoDecoder(os.environ["CHECK_VIDEO"], device="cpu")
@@ -394,7 +394,7 @@ TorchCodec, so an empty `LD_LIBRARY_PATH` does not require a system NPP install.
 Standalone TorchCodec callers can use the same preparation:
 
 ```python
-from cosmos_framework.utils.generator.torchcodec_dependencies import load_torchcodec
+from cosmos_framework.runtime.io.torchcodec_dependencies import load_torchcodec
 
 torchcodec = load_torchcodec()
 ```

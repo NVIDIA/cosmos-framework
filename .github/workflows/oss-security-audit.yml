@@ -1,0 +1,59 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
+# Lightweight CPU security & supply-chain audits:
+#   1. Dependency CVE audit via `uv audit` (honoring [tool.uv.audit] in pyproject.toml)
+#   2. Full Git history secret scan via `gitleaks git --log-opts="--all" --redact=100`
+name: OSS Security Audit
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - '.github/workflows/oss-security-audit.yml'
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 8 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oss-security-audit-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  uv-audit:
+    name: Dependency CVE audit (uv audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+        with:
+          # Keep in step with [tool.uv].constraint-dependencies in pyproject.toml.
+          version: "0.11.29"
+      - name: Run uv audit
+        run: uv audit
+
+  git-history-secrets:
+    name: Full Git history secrets scan (gitleaks)
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Install gitleaks v8.30.0
+        run: |
+          curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.30.0/gitleaks_8.30.0_linux_x64.tar.gz \
+            | tar -xz -C /usr/local/bin gitleaks
+          gitleaks version
+      - name: Scan full Git history for secrets (redacted)
+        run: |
+          gitleaks git . --log-opts="--all" --redact=100 --no-banner

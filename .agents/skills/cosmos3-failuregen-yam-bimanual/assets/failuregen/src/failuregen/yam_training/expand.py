@@ -9,7 +9,7 @@ from torch import nn
 
 
 def expand_action_domains(net: nn.Module, new_count: int, seed: int = 42) -> dict:
-    from cosmos_framework.model.generator.mot.domain_aware_linear import DomainAwareLinear
+    from cosmos_framework.model.common.domain_aware_linear import DomainAwareLinear
 
     projectors = [getattr(net, name, None) for name in ("action2llm", "llm2action")]
     if not all(isinstance(layer, DomainAwareLinear) for layer in projectors):

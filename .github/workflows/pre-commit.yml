@@ -28,6 +28,10 @@ jobs:
       - name: Verify license audit fixes
         run: |
           python ci/check_removed_license_dependencies.py
+          python ci/check_spdx_and_licenses.py
+          python ci/check_public_hygiene.py
+          python ci/check_docs_and_imports.py
+          python -m unittest discover -s ci -p '*_test.py' -v
           uv build --no-sources --out-dir "$RUNNER_TEMP/license-dist/framework"
           python ci/check_license_artifacts.py . "$RUNNER_TEMP/license-dist/framework"
           uv build --no-sources --out-dir "$RUNNER_TEMP/license-dist/ludus" packages/ludus-renderer

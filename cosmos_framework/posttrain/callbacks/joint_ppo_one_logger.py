@@ -58,7 +58,7 @@ class JointPPOOneLogger(OneLoggerLifecycleObserver):
         # Import explicitly: OneLoggerUtils otherwise swallows missing SDK errors.
         from one_logger.core import OneLogger  # noqa: F401
 
-        from cosmos_framework.utils.one_logger import one_logger_utils
+        from cosmos_framework.runtime.launch.one_logger import one_logger_utils
 
         self.updates_per_window = recipe.decisions // recipe.global_minibatch
         self.decisions = recipe.decisions
