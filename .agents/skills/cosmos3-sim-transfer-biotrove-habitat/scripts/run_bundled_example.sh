@@ -9,7 +9,7 @@
 #   run_bundled_example.sh prepare  <local_id> <work_dir>   CPU: photograph, mask, control video, spec
 #   run_bundled_example.sh generate <local_id> <work_dir>   one GPU: one habitat clip from that spec
 #
-# <local_id> is 62819, 84010 or 81606. <work_dir> is created when missing.
+# <local_id> is 62819, 84010 or 81606. <work_dir> is created when missing; when it is empty or left out, WORK is used.
 # generate reads COSMOS_FRAMEWORK_DIR (default: the checkout that contains this skill),
 # SIM_TRANSFER_CHECKPOINT (default: nvidia/Cosmos3-Nano-Sim-Transfer, resolved through the Hugging Face
 # cache) and COSMOS_UV_GROUP (default: cu130-train).
@@ -20,7 +20,7 @@ usage() {
     exit 2
 }
 
-[[ $# -eq 3 ]] || usage
+[[ $# -eq 2 || $# -eq 3 ]] || usage
 step=$1
 local_id=$2
 case "$local_id" in
@@ -31,8 +31,15 @@ case "$local_id" in
         ;;
 esac
 APP=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-mkdir -p -- "$3"
-work=$(cd -- "$3" && pwd)
+# An empty third argument is what `WORK=/some/dir run_bundled_example.sh ... "$WORK"` passes: the shell expands
+# "$WORK" before it sets the variable for the command. The variable itself still arrives, so use it.
+work_arg=${3:-${WORK:-}}
+if [[ -z "$work_arg" ]]; then
+    echo "No work directory: pass it as the third argument, or set WORK." >&2
+    exit 2
+fi
+mkdir -p -- "$work_arg"
+work=$(cd -- "$work_arg" && pwd)
 sample="biotrove_${local_id}"
 spec="$work/prepared/specs/${sample}_seg.json"
 control="$work/prepared/controls/seg/${sample}.mp4"
@@ -123,7 +130,7 @@ generate() {
         echo "Set COSMOS_FRAMEWORK_DIR to the checkout root (the directory with pyproject.toml)." >&2
         exit 2
     fi
-    # Skill note (not in the source): at the pinned revision, importing the inference entry point resolves
+    # Skill note (not in the source): at framework revision 6e79f71, importing the inference entry point resolves
     # a directory seven levels above cosmos_framework/runtime/io/tokenizer/lidar_paths.py. A checkout
     # fewer than three directories below / (for example /app/repo or /workspace/cosmos-framework) then
     # stops with "IndexError: 7". Stop here with the reason; the check is silent once that line is gone.
@@ -141,7 +148,7 @@ generate() {
     local out="$work/${local_id}_habitat_seg_seed42"
     echo "== generate $sample: framework $framework ($(git -C "$framework" rev-parse HEAD 2>/dev/null || echo "revision unknown")), checkpoint $checkpoint"
     cd "$framework"
-    if [[ ! -x "$python" ]] || ! env -u LD_LIBRARY_PATH "$python" -c 'import torch, wandb, av, tyro, cosmos_framework.inference' 2>/dev/null; then
+    if [[ -n "${COSMOS_UV_GROUP:-}" || ! -x "$python" ]] || ! env -u LD_LIBRARY_PATH "$python" -c 'import torch, wandb, av, tyro, cosmos_framework.inference' 2>/dev/null; then
         echo "Installing the framework environment: uv 0.11.29, Python 3.13, group $group"
         uv tool run --from uv==0.11.29 uv sync --locked --python 3.13 --all-extras --group "$group"
     fi
@@ -154,10 +161,13 @@ generate() {
         run=(env)
         if ! "${run[@]}" "$python" -c "$probe"; then
             echo "CUDA does not initialise in $framework/.venv. See docs/setup.md, section Troubleshooting." >&2
+            echo "On a driver without CUDA 13 run the same command with COSMOS_UV_GROUP=cu128-train." >&2
             exit 1
         fi
     fi
     local started=$SECONDS
+    echo "inference: seed 42, --no-use-torch-compile, --kv-cache-inference-size 30, --attention-sink-size 3, --no-guardrails"
+    echo "(the framework's log line 'Using random seed 0' is the process seed, not the sample seed)"
     # Skill note (not in the source): the README's command for step 4 without --condition-stream-encode,
     # which this repository's inference entry point refuses, and without --debug, which only adds tensor
     # dumps next to the clip.

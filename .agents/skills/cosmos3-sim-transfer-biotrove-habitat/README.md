@@ -74,7 +74,7 @@ This recipe calls that module with Cosmos3-Nano-Sim-Transfer and one segmentatio
 
 This recipe runs on a local GPU. One habitat clip at this output size, after the checkpoint was cached, took 32.9 s wall clock on one NVIDIA H100 80GB HBM3, with peak GPU memory 42,031 MiB. A cold start was 2 min 52 s. The saved `vision.mp4` is 544 wide by 736 high, 121 frames, 30 fps. Measure these seven photographs before quoting that time for them.
 
-> **Skill note (not in the source):** the authors measured these figures with the pre-release framework and checkpoint that the source named. With this repository at revision `6e79f71` and the public checkpoint, one clip of specimen 84010 from its bundled mask still was measured on 2026-12-09 on one NVIDIA H100 NVL: 73 s for the inference command including the model load with a cached checkpoint, peak GPU memory 40,195 MiB, and a `vision.mp4` of 544 by 736, 121 frames, 30 fps. The other six photographs and the SAM 2.1 masks are not measured with this repository.
+> **Skill note (not in the source):** the authors measured these figures with the pre-release framework and checkpoint that the source named. With this repository at revision `6e79f71` and the public checkpoint at revision `3af18a4`, one clip of specimen 84010 from its bundled mask still was measured on 2026-12-09 on one NVIDIA H100 NVL: 73 s for the inference command including the model load with a cached checkpoint, peak GPU memory 40,195 MiB, and a `vision.mp4` of 544 by 736, 121 frames, 30 fps. The other six photographs and the SAM 2.1 masks are not measured with this repository.
 
 To run the same steps on a rented machine, use [NVIDIA Brev](https://docs.nvidia.com/brev/latest/). Files in `/home/ubuntu/workspace` stay on disk when the instance is stopped.
 
@@ -273,7 +273,7 @@ done
 | 401 or 403 from Hugging Face                     | `HF_TOKEN` is set but not valid. The model is public     | set a valid `HF_TOKEN`, or unset it                                |
 | `vision_path` or multi-control rejected          | the spec is not one of this folder's `*_seg.json` files  | use `prepared/specs/biotrove_<filename_id>_seg.json`               |
 
-> **Skill note (not in the source):** the Hugging Face row named a pre-release organisation; the public model needs no access request. Three messages that this repository adds:
+> **Skill note (not in the source):** the Hugging Face row named a pre-release organisation; the public model needs no access request. Five messages that this repository adds:
 
 | Message                                                                                                          | Cause                                                                                                            | Fix                                                                                        |
 | ---------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
