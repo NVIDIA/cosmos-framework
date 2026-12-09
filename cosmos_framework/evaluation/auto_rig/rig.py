@@ -20,7 +20,11 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
-from cosmos_framework.data.generator.multiview.camera_geometry_contract import (
+from cosmos_framework.data.generator.conditioning.camera_rays import (
+    SUPPORTED_RAY_CAMERA_MODELS,
+    unproject_calibration,
+)
+from cosmos_framework.datasets.generator.multiview.camera_geometry_contract import (
     CAMERA_CALIBRATION_SCHEMA,
     CAMERA_CALIBRATION_SCHEMA_V1_1,
     POSE_SCHEMA,
@@ -32,14 +36,10 @@ from cosmos_framework.data.generator.multiview.camera_geometry_contract import (
     quaternion_xyzw_to_rotation_matrix,
     validate_camera_to_world_matrix,
 )
-from cosmos_framework.data.generator.multiview.camera_geometry_native import (
+from cosmos_framework.datasets.generator.multiview.camera_geometry_native import (
     MADS_FULL_FRAME_EXPORT,
     mads_media_from_calibration,
     parse_ftheta_intrinsic,
-)
-from cosmos_framework.model.generator.utils.camera_rays import (
-    SUPPORTED_RAY_CAMERA_MODELS,
-    unproject_calibration,
 )
 
 RESIZE_POLICIES: tuple[str, ...] = (

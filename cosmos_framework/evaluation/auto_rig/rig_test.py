@@ -16,7 +16,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from cosmos_framework.data.generator.multiview.camera_geometry_contract import (
+from cosmos_framework.datasets.generator.multiview.camera_geometry_contract import (
     CAMERA_CALIBRATION_SCHEMA,
     CAMERA_CALIBRATION_SCHEMA_V1_1,
     POSE_SCHEMA,

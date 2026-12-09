@@ -13,7 +13,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from cosmos_framework.model.generator.utils.camera_rays import unproject_calibration
+from cosmos_framework.data.generator.conditioning.camera_rays import unproject_calibration
 
 
 @dataclass(frozen=True)
