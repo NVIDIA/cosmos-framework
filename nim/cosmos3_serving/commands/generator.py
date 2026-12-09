@@ -26,9 +26,19 @@ class GeneratorCommand(Command):
         """``python -m module``: the Triton runtime by default, or ``API``, or another HTTP API."""
         payload = config.model_dump_json(exclude={"prompt_upsampling": {"api_key"}})
         api_key = config.prompt_upsampling.api_key.get_secret_value()
+        memory_env = {}
+        if config.resident_h200_transfer:
+            # Keep space for the second 93-frame Transfer window without changing the sampler.
+            if "PYTORCH_ALLOC_CONF" not in os.environ and "PYTORCH_CUDA_ALLOC_CONF" not in os.environ:
+                memory_env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+            cache = config.acceleration.cache_config or {}
+            history_device = "VLLM_OMNI_SEACACHE_HISTORY_DEVICE"
+            if config.acceleration.cache_backend == "sea_cache" and cache.get("sea_history_chunk_rows"):
+                memory_env[history_device] = os.environ.get(history_device, "cpu")
         return cls(
             executable=[sys.executable, "-m", module],
             environment={
+                **memory_env,
                 CONFIG_ENV: payload,
                 API_KEY_ENV: api_key,
                 # vLLM-Omni's default Quack FP8 GEMMs on Blackwell make CUDA graph

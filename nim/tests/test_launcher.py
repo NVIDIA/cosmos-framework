@@ -339,9 +339,10 @@ def test_build_launcher_serves_reasoner_with_vllm(monkeypatch):
     assert launcher.sidecars == []
     assert isinstance(launcher.main, VllmStartupCommand)
     assert launcher.main.environment == {
+        "COSMOS3_CORE__MODEL_VARIANT": reasoner.core.model_variant,
         **reasoner.streaming.environment(),
         "VLLM_VIDEO_LOADER_BACKEND": "pynvvc",
-        "VLLM_PLUGINS": plugins.vllm_plugins(streaming=False),
+        "VLLM_PLUGINS": plugins.vllm_plugins(streaming=False, endpoint="cosmos3_reasoner"),
     }
     argv = launcher.main._argv()
     assert argv[:4] == [sys.executable, "-m", "vllm.entrypoints.cli.main", "serve"]
@@ -402,7 +403,8 @@ def test_reasoner_keeps_installed_vllm_plugins_except_vllm_omni(monkeypatch, dyn
         EntryPoint("api", "api_pkg:Plugin", "vllm.endpoint_plugins"),
     ]
     monkeypatch.setattr(plugins, "entry_points", lambda: installed)
-    assert build_launcher(config()).main.environment["VLLM_PLUGINS"] == "other"
+    expected = "other" if dynamo else "other,cosmos3_reasoner"
+    assert build_launcher(config()).main.environment["VLLM_PLUGINS"] == expected
 
 
 def test_vllm_streaming_loads_the_endpoint_plugin(monkeypatch):
@@ -416,7 +418,35 @@ def test_vllm_streaming_loads_the_endpoint_plugin(monkeypatch):
 
     monkeypatch.setenv("VLLM_PLUGINS", "modelexpress, other")
     vllm = build_launcher(config()).main
-    assert vllm.environment["VLLM_PLUGINS"] == "modelexpress, other,cosmos3_streaming"
+    assert vllm.environment["VLLM_PLUGINS"] == "modelexpress, other,cosmos3_reasoner,cosmos3_streaming"
+
+
+def test_reasoner_discovery_and_readiness(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("COSMOS3_CORE__MODEL_VARIANT", "super")
+    [entry] = entry_points(group="vllm.endpoint_plugins", name="cosmos3_reasoner")
+    plugin = entry.load()()
+    native = pytest.importorskip("vllm.entrypoints.serve.instrumentator.health")
+    app = FastAPI()
+    app.include_router(native.router)
+    plugin.attach_router(app)
+    probe = AsyncMock()
+    app.state.engine_client = SimpleNamespace(check_health=probe)
+    with TestClient(app) as client:
+        assert client.get("/v1/metadata").json() == {
+            "model_type": "reasoner", "model_variant": "super",
+            "served_model_name": "nvidia/cosmos3-super-reasoner",
+            "streaming_enabled": False, "inference_endpoint": "/v1/chat/completions",
+        }
+        for error, status in [(None, 200), (native.EngineDeadError(), 503)]:
+            probe.side_effect = error
+            for path in ("/health", "/v1/health/live", "/v1/health/ready"):
+                assert client.get(path).status_code == status
+    assert probe.await_count == 6
 
 
 def test_streaming_plugin_is_registered_with_vllm():

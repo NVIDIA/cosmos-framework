@@ -6,6 +6,7 @@ from typing import Any, Self
 
 from ..configs import ReasonerConfig
 from ..plugins import vllm_plugins
+from ..plugins.reasoner import ReasonerEndpointPlugin
 from .command import Command
 
 
@@ -14,7 +15,8 @@ class VllmStartupCommand(Command):
 
     @classmethod
     def from_config(
-        cls, config: ReasonerConfig, *, host: str = "0.0.0.0", port: int | None = None
+        cls, config: ReasonerConfig, *, host: str = "0.0.0.0", port: int | None = None,
+        endpoint_plugin: str = ReasonerEndpointPlugin.name,
     ) -> Self:
         return cls(
             # The launcher's interpreter, so vLLM loads the plugins installed beside it.
@@ -29,9 +31,10 @@ class VllmStartupCommand(Command):
             },
             environment={
                 # In-process readers of StreamingSettings() see only the environment.
+                "COSMOS3_CORE__MODEL_VARIANT": config.core.model_variant,
                 **config.streaming.environment(),
                 **config.multimodal.environment(),
-                "VLLM_PLUGINS": vllm_plugins(streaming=config.streaming.enabled),
+                "VLLM_PLUGINS": vllm_plugins(streaming=config.streaming.enabled, endpoint=endpoint_plugin),
             },
         )
 

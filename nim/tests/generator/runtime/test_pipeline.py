@@ -83,7 +83,8 @@ class Guard:
         self.sleeps += 1
 
 
-def test_bind_registers_guard_diffusion_then_shallow_pipeline_replicas():
+@pytest.mark.parametrize(("engines", "offload", "pipelines"), [(2, False, 4), (1, False, 2), (1, True, 1)])
+def test_bind_registers_guard_diffusion_then_shallow_pipeline_replicas(engines, offload, pipelines):
     class TritonStub:
         _url = "grpc://test"
 
@@ -96,12 +97,17 @@ def test_bind_registers_guard_diffusion_then_shallow_pipeline_replicas():
     bound_guards = []
     text_guard = SimpleNamespace(bind=lambda triton, enable_warmup: bound_guards.append(enable_warmup))
     root = make_pipeline(
-        diffusion_replicas=[object(), object()],
+        diffusion_replicas=[object() for _ in range(engines)],
         text_guard=text_guard,
         replica_idx=99,
         _warmed_up=True,
     )
-    root.config = with_group(root.config, parallelism={"dp_replicas": 2}, runtime={"enable_warmup": False})
+    root.config = with_group(
+        root.config,
+        parallelism={"dp_replicas": engines},
+        memory={"text_guard_offload": offload},
+        runtime={"enable_warmup": False},
+    )
     triton = TritonStub()
     root.bind(triton)
 
@@ -110,7 +116,7 @@ def test_bind_registers_guard_diffusion_then_shallow_pipeline_replicas():
     assert triton.models[0]["infer_func"] == root.diffusion_replicas
     instances = triton.models[1]["infer_func"]
     assert instances[0] is root
-    assert [instance.replica_idx for instance in instances] == [0, 1, 2, 3]
+    assert [instance.replica_idx for instance in instances] == list(range(pipelines))
     assert all(instance.diffusion_replicas is root.diffusion_replicas for instance in instances)
     assert all(instance.text_guard is text_guard for instance in instances)
     assert all(instance._warmed_up is False for instance in instances)

@@ -430,6 +430,15 @@ class ReasonerConfig(Cosmos3Settings):
     def served_model_name(self) -> str:
         return f"nvidia/cosmos3-{self.core.model_variant}-reasoner"
 
+    def api_metadata(self) -> dict[str, str | bool]:
+        return {
+            "model_type": self.model_type,
+            "model_variant": self.core.model_variant,
+            "served_model_name": self.served_model_name,
+            "streaming_enabled": self.streaming.enabled,
+            "inference_endpoint": "/v1/chat/completions",
+        }
+
     @model_validator(mode="before")
     @classmethod
     def _apply_preset(cls, data: dict[str, Any]) -> dict[str, Any]:

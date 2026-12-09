@@ -19,8 +19,8 @@ dependencies = ["pydantic>=2.10", "pydantic-settings>=2.2", "pyyaml", "ngcsdk==5
 [project.scripts]
 cosmos3-serve = "cosmos3_serving.main:main"
 
-# `vllm serve` attaches the streaming API when VLLM_PLUGINS names this plugin.
 [project.entry-points."vllm.endpoint_plugins"]
+cosmos3_reasoner = "cosmos3_serving.plugins.reasoner:ReasonerEndpointPlugin"
 cosmos3_streaming = "cosmos3_serving.plugins.streaming:StreamingEndpointPlugin"
 
 [tool.setuptools.packages.find]

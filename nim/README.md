@@ -159,6 +159,8 @@ Use the readiness URL for the runtime you started. When it returns HTTP 200, sen
 | Generator | `curl -fsS http://localhost:8000/v1/health/ready` | [Generate a video](examples/README.md#generator) |
 | Reasoner  | `curl -fsS http://localhost:8000/health`          | [Caption an image](examples/README.md#reasoner)  |
 
+The default vLLM Reasoner also exposes `/v1/health/ready` and `/v1/health/live` for probes, and `/v1/metadata` for the served model name and variant.
+
 Stop this server with `docker stop cosmos3-serving`.
 
 To tune inference, choose a setting for your runtime, add its `-e` option before the image name in the launch command, and recreate the container. [Generator inference settings](docs/generator-optimizations.md) · [Reasoner inference settings](docs/reasoner-optimizations.md)

@@ -9,7 +9,7 @@ from importlib.metadata import entry_points
 from .streaming import StreamingEndpointPlugin
 
 
-def vllm_plugins(*, streaming: bool) -> str:
+def vllm_plugins(*, streaming: bool, endpoint: str | None = None) -> str:
     """VLLM_PLUGINS for a Reasoner engine: every plugin vLLM would load except vLLM-Omni's.
 
     vLLM-Omni serves only the Generator, but its plugin patches every vLLM process
@@ -25,6 +25,8 @@ def vllm_plugins(*, streaming: bool) -> str:
             and ep.group != "vllm.endpoint_plugins"
             and not ep.value.startswith("vllm_omni.")
         ]
+    if endpoint and endpoint not in names:
+        names.append(endpoint)
     if streaming:
         names.append(StreamingEndpointPlugin.name)
-    return ",".join(names)
+    return ",".join(filter(None, names))

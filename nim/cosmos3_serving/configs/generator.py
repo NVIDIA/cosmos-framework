@@ -426,6 +426,7 @@ class GeneratorConfig(Cosmos3Settings):
             core.num_gpus, core.performance_profile, self.default_steps is not None
         )
         validate_core("generator", core)
+        self._resolve_h200_latency_memory()
         self.guardrails.resolve(model.workspace / MODEL_WORKSPACE, core.model_variant)
         if not self.guardrails.enable_text:
             self.memory.text_guard_offload = False
@@ -434,15 +435,50 @@ class GeneratorConfig(Cosmos3Settings):
         self.acceleration.resolve(
             core, self.parallelism, self.memory, custom_model="model_path" in model.model_fields_set
         )
-        self._resolve_multiview_server()
+        if self.resident_h200_transfer and self.acceleration.cache_backend == "sea_cache":
+            self.acceleration.cache_config.setdefault("sea_history_chunk_rows", 16384)
+        self._resolve_server()
         self.prompt_upsampling.resolve()
         return self
 
-    def _resolve_multiview_server(self) -> None:
+    @property
+    def _h200_super_latency(self) -> bool:
+        core = self.core
+        return (
+            core.model_variant in ("super", "super-i2v-4step")
+            and core.precision == "bf16"
+            and core.performance_profile == "latency"
+            and "model_path" not in self.model.model_fields_set
+            and hardware.current_host().devices[0].name == "NVIDIA H200"
+        )
+
+    @property
+    def resident_h200_transfer(self) -> bool:
+        return (
+            self.core.num_gpus == 1 and self.core.model_variant == "super"
+            and self.memory.offload_mode == "none" and self._h200_super_latency
+        )
+
+    def _resolve_h200_latency_memory(self) -> None:
+        eight = self.parallelism.world_size == 8 and self._h200_super_latency
+        if not (eight or self.resident_h200_transfer):
+            return
+        if "text_guard_offload" not in self.memory.model_fields_set:
+            self.memory.text_guard_offload = True
+        if eight and self.acceleration.vae_spatial_temporal_chunk_size is None:
+            self.acceleration.vae_spatial_temporal_chunk_size = 1
+
+    def _resolve_server(self) -> None:
         multiview = self.core.model_variant == "multiview"
         server = self.server
         if server.request_timeout_s is None:
-            server.request_timeout_s = _MULTIVIEW_REQUEST_TIMEOUT_S if multiview else 1800.0
+            if multiview:
+                server.request_timeout_s = _MULTIVIEW_REQUEST_TIMEOUT_S
+            elif self.core.num_gpus == 1 and self.core.model_variant == "super" and self._h200_super_latency:
+                # Dual-control Transfer runs two full diffusion windows on this profile.
+                server.request_timeout_s = 2 * 60 * 60
+            else:
+                server.request_timeout_s = 1800.0
         if server.keep_alive_timeout_s is None and multiview:
             server.keep_alive_timeout_s = _MULTIVIEW_KEEP_ALIVE_TIMEOUT_S
 

@@ -17,6 +17,7 @@ from .commands import (
     VllmStartupCommand,
 )
 from .configs import GeneratorConfig, ReasonerConfig
+from .plugins.reasoner import ReasonerEndpointPlugin
 
 logger = logging.getLogger(__name__)
 
@@ -151,6 +152,7 @@ def build_launcher(
     frontend_host: str = "0.0.0.0",
     frontend_port: int | None = None,
     generator_api: bool = True,
+    reasoner_endpoint_plugin: str = ReasonerEndpointPlugin.name,
 ) -> Launcher:
     """The serving processes for ``config``, with the HTTP frontend on the API port by default.
 
@@ -171,4 +173,6 @@ def build_launcher(
         return Launcher(DynamoWorkerStartupCommand.from_config(config)).add_sidecar(
             frontend, before_main=True
         )
-    return Launcher(VllmStartupCommand.from_config(config, host=frontend_host, port=port))
+    return Launcher(VllmStartupCommand.from_config(
+        config, host=frontend_host, port=port, endpoint_plugin=reasoner_endpoint_plugin
+    ))

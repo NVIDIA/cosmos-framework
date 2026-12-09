@@ -60,6 +60,71 @@ def test_generator_vae_defaults(world_size, parallel, fast_path):
     assert result.acceleration.vae_fast_path == fast_path
 
 
+@pytest.mark.parametrize(
+    "variant,gpus,precision,profile,gpu_name,expected",
+    [
+        ("super", 1, "bf16", "latency", "NVIDIA H200", ("none", True, None)),
+        ("super", 8, "bf16", "latency", "NVIDIA H200", ("none", True, 1)),
+        ("super-i2v-4step", 8, "bf16", "latency", "NVIDIA H200", ("none", True, 1)),
+        ("super", 4, "bf16", "latency", "NVIDIA H200", ("none", False, None)),
+        ("super", 8, "bf16", "throughput", "NVIDIA H200", ("none", False, None)),
+        ("super", 8, "fp8", "latency", "NVIDIA H200", ("none", False, None)),
+        ("super", 8, "bf16", "latency", "NVIDIA B200", ("none", False, None)),
+    ],
+)
+def test_super_latency_memory(variant, gpus, precision, profile, gpu_name, expected):
+    use_host(host(name=gpu_name, memory=140))
+    result = GeneratorConfig(core={
+        "model_variant": variant, "precision": precision, "num_gpus": gpus,
+        "performance_profile": profile,
+    }).resolve()
+    assert (result.memory.offload_mode, result.memory.text_guard_offload,
+            result.acceleration.vae_spatial_temporal_chunk_size) == expected
+    assert result.guardrails.enable_text and result.guardrails.enable_video
+
+
+def test_super_latency_memory_respects_explicit_settings():
+    use_host(host(name="NVIDIA H200", memory=140))
+    single = GeneratorConfig(core={"model_variant": "super"}, memory={"offload_mode": "model"}).resolve()
+    assert single.memory.offload_mode == "model" and not single.resident_h200_transfer
+    eight = GeneratorConfig(core={"model_variant": "super", "num_gpus": 8},
+                            memory={"text_guard_offload": False},
+                            acceleration={"vae_spatial_temporal_chunk_size": 4}).resolve()
+    assert not eight.memory.text_guard_offload and eight.acceleration.vae_spatial_temporal_chunk_size == 4
+
+
+def test_single_h200_super_request_timeout(monkeypatch):
+    use_host(host(name="NVIDIA H200", memory=140))
+    assert config(model_variant="super").server.request_timeout_s == 7200
+    assert config(model_variant="super", num_gpus="4").server.request_timeout_s == 1800
+    monkeypatch.setenv("COSMOS3_SERVER__REQUEST_TIMEOUT_S", "2700")
+    assert config(model_variant="super", num_gpus="1").server.request_timeout_s == 2700
+
+
+def test_single_h200_transfer_memory_defaults_and_overrides(monkeypatch):
+    from cosmos3_serving.commands import GeneratorCommand
+
+    use_host(host(name="NVIDIA H200", memory=140))
+    core = {"model_variant": "super"}
+    for key in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF", "VLLM_OMNI_SEACACHE_HISTORY_DEVICE"):
+        monkeypatch.delenv(key, raising=False)
+    stock = GeneratorConfig(core=core).resolve()
+    env = GeneratorCommand.from_config(stock).environment
+    assert stock.acceleration.cache_config["sea_history_chunk_rows"] == 16384
+    assert env["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
+    assert env["VLLM_OMNI_SEACACHE_HISTORY_DEVICE"] == "cpu"
+
+    monkeypatch.setenv("PYTORCH_ALLOC_CONF", "expandable_segments:False")
+    monkeypatch.setenv("VLLM_OMNI_SEACACHE_HISTORY_DEVICE", "cuda")
+    custom = GeneratorConfig(core=core, acceleration={"cache_config": {"sea_history_chunk_rows": 4096}}).resolve()
+    env = GeneratorCommand.from_config(custom).environment
+    assert custom.acceleration.cache_config["sea_history_chunk_rows"] == 4096
+    assert "PYTORCH_CUDA_ALLOC_CONF" not in env
+    assert env["VLLM_OMNI_SEACACHE_HISTORY_DEVICE"] == "cuda"
+    uncached = GeneratorConfig(core=core, acceleration={"cache_backend": "none"}).resolve()
+    assert "VLLM_OMNI_SEACACHE_HISTORY_DEVICE" not in GeneratorCommand.from_config(uncached).environment
+
+
 def test_generator_vae_overrides(monkeypatch):
     monkeypatch.setenv("COSMOS3_ACCELERATION__VAE_FAST_PATH", "channels_last")
     assert config(tp="4", num_gpus="4").acceleration.enable_vae_parallelism

@@ -118,12 +118,15 @@ class Cosmos3(TritonModel):
         logger.info("Cosmos3 ready with %d diffusion replica(s).", len(self.diffusion_replicas))
 
     def bind(self, triton) -> None:
-        """Serve the guard model, the diffusion replicas, and two pipeline copies per replica."""
+        """Bind the guard, diffusion engines, and request pipelines to Triton."""
         warmup = self.config.runtime.enable_warmup
         if self.text_guard is not None:
             self.text_guard.bind(triton, enable_warmup=warmup)
         Cosmos3OmniDiffusion.bind_instances(triton, self.diffusion_replicas)
-        replicas = [self] + [copy.copy(self) for _ in range(2 * self.config.parallelism.dp_replicas - 1)]
+        engines = self.config.parallelism.dp_replicas
+        # A retry must wait for the single engine to release its shared offloaded text guard.
+        count = 1 if engines == 1 and self.config.memory.text_guard_offload else 2 * engines
+        replicas = [self] + [copy.copy(self) for _ in range(count - 1)]
         for replica_idx, replica in enumerate(replicas):
             replica.replica_idx = replica_idx
             replica._warmed_up = False
