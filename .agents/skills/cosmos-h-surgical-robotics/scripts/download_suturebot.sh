@@ -13,8 +13,8 @@
 # then moved to <root>/tissue_<N>/ with a completion marker (.download_complete). A rerun skips tissues
 # with the marker and redoes the others, so an interrupted run (job time limit, kill, full disk) is
 # completed by running the same command again; an incomplete tissue_<N>/ is replaced only after its new
-# copy is verified. The script exits non-zero if a tissue cannot be verified. Each zip is deleted after
-# a verified unzip unless KEEP_ZIPS=1.
+# copy is verified. The script exits non-zero if a tissue cannot be verified. A zip already in <root>
+# is reused if it passes `unzip -t`. Each zip is deleted after a verified unzip unless KEEP_ZIPS=1.
 
 set -euo pipefail
 
@@ -36,7 +36,12 @@ for t in "${TISSUES[@]}"; do
     fi
     [[ -e "$dst" ]] && echo "tissue_$t: $dst has no $MARKER (interrupted or older run); redoing it"
 
-    hf download "$REPO" "tissue_$t.zip" --repo-type dataset --revision "$REVISION" --local-dir "$SUTUREBOT_RAW_ROOT"
+    # Reuse a zip left by an earlier run if it passes the archive test; otherwise (re)download it.
+    if [[ -f "$zip" ]] && unzip -tqq "$zip" >/dev/null 2>&1; then
+        echo "tissue_$t: using the existing $zip (archive test passed)"
+    else
+        hf download "$REPO" "tissue_$t.zip" --repo-type dataset --revision "$REVISION" --local-dir "$SUTUREBOT_RAW_ROOT"
+    fi
     rm -rf "$staging"
     mkdir -p "$staging"
     unzip -q -o "$zip" -d "$staging"
