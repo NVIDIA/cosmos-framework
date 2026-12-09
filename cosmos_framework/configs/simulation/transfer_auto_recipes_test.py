@@ -13,22 +13,22 @@ import torch
 from omegaconf import OmegaConf
 
 from cosmos_framework.callbacks.stage_handoff import ResetNewStageLearningRate
-from cosmos_framework.configs.base.defaults.multiview_attention import MultiviewAttentionConfig
+from cosmos_framework.configs.base.defaults.multiview_attention import MultiviewAttentionConfig, upgrade_saved_multiview_attention
 from cosmos_framework.configs.simulation.common.auto_profiles import make_auto_experiment
 from cosmos_framework.configs.simulation.common.transfer_auto_recipes import make_transfer_auto_experiment
-from cosmos_framework.data.generator.augmentors.merge_datadict import NonRigVideoMetadata
-from cosmos_framework.data.generator.augmentors.text_tokenizer import (
+from cosmos_framework.datasets.generator.augmentors.merge_datadict import NonRigVideoMetadata
+from cosmos_framework.datasets.generator.augmentors.text_tokenizer import (
     TextTokenizerTransform,
     TextTokenizerTransformForTransfer,
 )
-from cosmos_framework.data.generator.local_simulation.auto_bundle import build_bundle, default_transforms
-from cosmos_framework.data.generator.local_simulation.core import decode_config
-from cosmos_framework.data.generator.local_simulation.dataloader import (
+from cosmos_framework.datasets.generator.local_simulation.auto_bundle import build_bundle, default_transforms
+from cosmos_framework.datasets.generator.local_simulation.core import decode_config
+from cosmos_framework.datasets.generator.local_simulation.dataloader import (
     LocalSimulationDataLoader,
     LocalSimulationJointDataLoader,
 )
 from cosmos_framework.data.generator.local_simulation.dataset import LocalSimulationDataset, _model_constructors
-from cosmos_framework.data.generator.local_simulation.resume import (
+from cosmos_framework.datasets.generator.local_simulation.resume import (
     LOCAL_SIMULATION_RESUME_KEY,
     LocalSimulationResumeCallback,
     consume_local_resume_state,
@@ -41,11 +41,11 @@ from cosmos_framework.data.generator.multiview.transforms import (
     ExtractLidarTransferWindow,
     JointCamLidarToTrainingFormat,
 )
-from cosmos_framework.data.imaginaire.webdataset.augmentors.image.padding import ReflectionPadding
-from cosmos_framework.data.imaginaire.webdataset.augmentors.image.resize import ResizeLargestSideAspectPreserving
-from cosmos_framework.model.generator.tokenizers.lidar.range_projection import V1P2_TRANSFER_RANGE_PROJECTION
+from cosmos_framework.data.augmentors.image.padding import ReflectionPadding
+from cosmos_framework.data.augmentors.image.resize import ResizeLargestSideAspectPreserving
+from cosmos_framework.data.tokenizer.lidar.range_projection import V1P2_TRANSFER_RANGE_PROJECTION
 from cosmos_framework.utils.lazy_config import lazy_call
-from cosmos_framework.utils.lazy_config.registry import locate
+from cosmos_framework.configs.core.registry import locate
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
@@ -228,10 +228,19 @@ def test_released_auto_training_attention_matches_runtime_schema(model: str, pha
     )
     assert attention.backend == "maskless"
     assert attention.mask.attention_scope == "decomposed"
-    assert tuple(attention.mask.cross_view_temporal_window.bounds) == (-0.4, 0.0)
-    assert attention.mask.cross_view_temporal_window.includes_first_frame is False
-    assert attention.mask.control_attends_sensor is True
-    assert all(bounds is None for bounds in attention.mask.same_view_temporal_window.values())
+    assert tuple(attention.mask.cross_view.temporal_window_bounds) == (-0.4, 0.0)
+    assert attention.mask.cross_view.attends_first_frame is False
+    # Compare the complete mask to the original published recipe after the runtime's checkpoint migration.
+    legacy = OmegaConf.create({
+        "backend": "maskless",
+        "mask": {
+            "attention_scope": "decomposed",
+            "cross_view_temporal_window": {"bounds": [-0.4, 0.0], "includes_first_frame": False},
+            "control_attends_sensor": True,
+        },
+    })
+    upgrade_saved_multiview_attention(legacy)
+    assert attention == OmegaConf.merge(OmegaConf.structured(MultiviewAttentionConfig(), flags={"allow_objects": True}), legacy)
     if model == "sim":
         # Replay policy is a different schema; its existing field names remain valid.
         replay = config.model.config.teacher_forcing_replay_policy
@@ -307,7 +316,7 @@ def test_changed_auto_policy_is_in_resume_identity(tmp_path: Path) -> None:
 
 
 def test_full_rig_default_sampling_and_native_constructor() -> None:
-    from cosmos_framework.data.generator.multiview.camera_attributes import CAMERA_VIEW_MAPPING
+    from cosmos_framework.datasets.generator.multiview.camera_attributes import CAMERA_VIEW_MAPPING
 
     policy = default_transforms(list(CAMERA_VIEW_MAPPING), 480)
     sampler = policy["camera_sampler"]

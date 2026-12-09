@@ -7,7 +7,7 @@ from hydra.core.config_store import ConfigStore
 
 from cosmos_framework.utils import config
 from cosmos_framework.checkpoint.dummy import Checkpointer as DummyCheckpointer
-from cosmos_framework.utils.config import CheckpointConfig
+from cosmos_framework.configs.base.config import CheckpointConfig
 from cosmos_framework.utils.lazy_config import LazyCall as L
 from cosmos_framework.checkpoint.dcp import DistributedCheckpointer
 

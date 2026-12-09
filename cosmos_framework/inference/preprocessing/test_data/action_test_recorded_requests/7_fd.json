@@ -1,0 +1,19 @@
+{
+  "name": "fd",
+  "model_mode": "forward_dynamics",
+  "vision_path": "assets/bridge_0.mp4",
+  "action_path": "assets/bridge_0.json",
+  "fps": 5,
+  "prompt": "Put the pot to the left of the purple item. This video is captured from a first-person perspective looking at the scene.",
+  "num_steps": 30,
+  "guidance": 1.0,
+  "shift": 5.0,
+  "seed": 0,
+  "domain_name": "bridge_orig_lerobot",
+  "extra": {
+    "golden_psnr_min": 14.0
+  },
+  "resolution": "480",
+  "num_frames": 17,
+  "prompt_upsampling": false
+}

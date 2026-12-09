@@ -17,53 +17,52 @@ def _run_cli(
     samples: list[dict[str, Any]],
     *,
     build_sample: Any = None,
-) -> tuple[Mock, list[str], Path]:
-    """Run ``scripts/inference.main`` with downloads, model construction and collectives stubbed out."""
-    from cosmos_framework.inference.common import init
-
-    monkeypatch.setattr(init, "init_script", Mock())
-    from cosmos_framework.inference.args import OmniSampleOverrides, OmniSetupOverrides
-    from cosmos_framework.inference.common import inference as common_inference
+) -> tuple[Any, list[str], Path]:
+    from cosmos_framework.inference import inferencer, runner
+    from cosmos_framework.inference.loading import pipeline as loading
+    from cosmos_framework.inference.preprocessing import omni_requests
+    from cosmos_framework.inference.runner_test import RecordingPipeline, _snapshot
     from cosmos_framework.scripts import inference
 
     input_path = tmp_path / "samples.jsonl"
-    input_path.write_text("".join(json.dumps(sample) + "\n" for sample in samples))
+    input_path.write_text("".join(json.dumps({"num_frames": 1, **sample}) + "\n" for sample in samples))
     output_dir = tmp_path / "outputs"
     monkeypatch.setattr(
         sys,
         "argv",
-        ["inference", "-i", str(input_path), "--output-dir", str(output_dir), "--checkpoint-path", "Cosmos3-Nano"],
+        [
+            "inference",
+            "-i",
+            str(input_path),
+            "--output-dir",
+            str(output_dir),
+            "--checkpoint-path",
+            "Cosmos3-Nano",
+            "--device",
+            "cpu",
+            "--no-guardrails",
+            "--no-diffusion-cache",
+            "--skip-invalid-samples",
+        ],
     )
-
+    monkeypatch.setattr(omni_requests, "_get_device_memory_bytes", lambda: 80 << 30)
     events: list[str] = []
-    setup = Mock(
-        output_dir=output_dir,
-        sample_overrides=None,
-        benchmark=False,
-        skip_invalid_samples=True,
-        experiment_overrides=[],
+    pipe = RecordingPipeline(_snapshot(tmp_path))
+    monkeypatch.setattr(runner, "init_cli_logging", lambda path: path.mkdir(parents=True, exist_ok=True))
+    monkeypatch.setattr(inferencer.DiffusersSnapshot, "from_pretrained", lambda *args, **kwargs: pipe.snapshot)
+    monkeypatch.setattr(loading, "load_mot_inference", lambda *args, **kwargs: events.append("create") or pipe)
+    monkeypatch.setattr(inferencer, "_rank_world_size", lambda: (0, 1))
+    monkeypatch.setattr(inferencer, "dist", Mock(is_initialized=lambda: True, barrier=lambda: events.append("barrier")))
+    monkeypatch.setattr(inferencer, "sync_distributed_errors", lambda *args: nullcontext())
+    monkeypatch.setattr(
+        runner.OmniSampleOverrides, "download", lambda self, path: events.append(f"download {self.name}")
     )
-    setup.get_sample_overrides_cls.return_value = OmniSampleOverrides
-    pipe = setup.get_inference_cls.return_value.create.return_value
-    setup.get_inference_cls.return_value.create.side_effect = lambda _setup: events.append("create") or pipe
-
-    def build_setup(overrides: OmniSetupOverrides) -> Mock:
-        setup.sample_overrides = overrides.sample_overrides
-        setup.model_dump_json.return_value = overrides.model_dump_json()
-        return setup
-
-    def download(self: OmniSampleOverrides, output_dir: Path) -> None:
-        events.append(f"download {self.name}")
-
-    monkeypatch.setattr(OmniSetupOverrides, "build_setup", build_setup)
-    monkeypatch.setattr(OmniSampleOverrides, "download", download)
-    monkeypatch.setattr(OmniSampleOverrides, "build_sample", build_sample or (lambda self, **kwargs: self))
-    monkeypatch.setattr(inference, "init_output_dir", lambda path: path.mkdir(parents=True, exist_ok=True))
-    monkeypatch.setattr(inference, "is_rank0", lambda: True)
-    monkeypatch.setattr(inference, "barrier", lambda: events.append("barrier"))
-    monkeypatch.setattr(common_inference, "sync_distributed_errors", nullcontext)
-
-    inference.main()
+    if build_sample is not None:
+        monkeypatch.setattr(runner.OmniSampleOverrides, "build_sample", build_sample)
+        with pytest.raises(ValueError, match="All 1 inference samples were skipped"):
+            inference.main()
+    else:
+        inference.main()
     return pipe, events, output_dir
 
 
@@ -77,7 +76,7 @@ def test_ranks_wait_for_rank0_downloads_before_building_the_pipeline(
     pipe, events, output_dir = _run_cli(tmp_path, monkeypatch, samples)
 
     assert events == ["download first", "download second", "barrier", "create"]
-    assert [sample.name for sample in pipe.generate.call_args.args[0]] == ["first", "second"]
+    assert [prompt.split(". This image is of ")[0] for call in pipe.calls for prompt in call["prompts"]] == ["a", "b"]
     receipt = json.loads((output_dir / "setup_args.json").read_text())
     assert receipt["checkpoint_path"] == "Cosmos3-Nano"
 
@@ -94,7 +93,7 @@ def test_skip_receipt_keeps_the_requested_sample_args(tmp_path: Path, monkeypatc
         tmp_path, monkeypatch, [{"name": "skipped", "prompt": "as requested"}], build_sample=build_sample
     )
 
-    assert pipe.generate.call_args.args[0] == []
+    assert pipe.calls == []
     receipt = json.loads((output_dir / "skipped" / "sample_outputs.json").read_text())
     assert receipt["status"] == "skip"
     assert receipt["args"]["prompt"] == "as requested"
@@ -105,8 +104,8 @@ def test_skip_receipt_keeps_the_requested_sample_args(tmp_path: Path, monkeypatc
 def test_nested_sample_names_stay_under_the_output_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pipe, _, output_dir = _run_cli(tmp_path, monkeypatch, [{"name": "inference_prompt/episode", "prompt": "a"}])
 
-    (sample,) = pipe.generate.call_args.args[0]
-    assert sample.output_dir == output_dir / "inference_prompt" / "episode"
+    assert pipe.calls
+    assert (output_dir / "inference_prompt" / "episode" / "sample_outputs.json").is_file()
 
 
 @pytest.mark.L0

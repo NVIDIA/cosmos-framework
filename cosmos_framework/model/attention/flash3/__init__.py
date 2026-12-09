@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 
 """
-Attention Subpackage:
+the internal repository Attention Subpackage:
 Unified implementation for all Attention implementations.
 
 Flash Attention v3 (flash3) Backend
@@ -10,8 +10,8 @@ Flash Attention v3 (flash3) Backend
 
 import torch
 
-from cosmos_framework.model.attention.utils.safe_ops import log
-from cosmos_framework.model.attention.utils.version import version_at_least
+from cosmos_framework.model.attention.support.safe_ops import log
+from cosmos_framework.model.attention.support.version import version_at_least
 
 FLASH_ATTENTION_V3_MIN_VERSION = "1.0.3"
 

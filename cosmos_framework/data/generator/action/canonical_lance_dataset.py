@@ -18,10 +18,10 @@ from cosmos_framework.data.generator.action.lance.lance_action_dataset import (
     LanceActionSampleRequest,
     MaterializedActionWindow,
 )
-from cosmos_framework.data.generator.action.utils.action_processing import ActionNormalizer
-from cosmos_framework.data.generator.action.utils.domain_utils import get_domain_id
+from cosmos_framework.datasets.generator.action.utils.action_processing import ActionNormalizer
+from cosmos_framework.datasets.generator.action.utils.domain_utils import get_domain_id
 from cosmos_framework.data.generator.lance.lance_action_source import LanceActionDatasetSpec
-from cosmos_framework.data.generator.local_simulation.core import LocalByteRangeBackend as ByteRangeBackend
+from cosmos_framework.datasets.generator.local_simulation.core import LocalByteRangeBackend as ByteRangeBackend
 
 CANONICAL_SOURCE_SAMPLE_ID_KEY: str = "__canonical_source_sample_id__"
 

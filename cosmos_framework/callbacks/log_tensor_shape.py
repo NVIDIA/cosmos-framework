@@ -5,8 +5,8 @@ from __future__ import annotations
 
 import torch
 
-from cosmos_framework.utils import log
-from cosmos_framework.utils.callback import Callback
+from cosmos_framework.callbacks.base import Callback
+from cosmos_framework.runtime.logging import log
 
 
 class LogTensorShapeCallback(Callback):

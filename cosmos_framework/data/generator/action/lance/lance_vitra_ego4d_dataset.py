@@ -40,15 +40,15 @@ from cosmos_framework.data.generator.action.lance.lance_action_dataset import (
     resolve_lance_action_mode,
 )
 from cosmos_framework.data.generator.action.training_view_keys import HAND_POSE_MAIN_VIEW
-from cosmos_framework.data.generator.action.utils.action_processing import ActionNormalizationMethod, ActionNormalizer
-from cosmos_framework.data.generator.action.utils.domain_utils import get_domain_id
-from cosmos_framework.data.generator.action.utils.pose_utils import RotationConvention
-from cosmos_framework.data.generator.action.utils.unified_action_schema import (
+from cosmos_framework.datasets.generator.action.utils.action_processing import ActionNormalizationMethod, ActionNormalizer
+from cosmos_framework.datasets.generator.action.utils.domain_utils import get_domain_id
+from cosmos_framework.datasets.generator.action.utils.pose_utils import RotationConvention
+from cosmos_framework.datasets.generator.action.utils.unified_action_schema import (
     UnifiedActionMapping,
     hand_pose_57d_mapping,
 )
-from cosmos_framework.data.generator.action.utils.viewpoint_utils import Viewpoint
-from cosmos_framework.data.generator.drop_sample_contract import DROP_SAMPLE_KEY, DROP_SAMPLE_REASON_KEY
+from cosmos_framework.datasets.generator.action.utils.viewpoint_utils import Viewpoint
+from cosmos_framework.datasets.generator.drop_sample_contract import DROP_SAMPLE_KEY, DROP_SAMPLE_REASON_KEY
 from cosmos_framework.data.generator.lance.lance_action_source import LanceActionDatasetSpec
 from cosmos_framework.utils import log
 

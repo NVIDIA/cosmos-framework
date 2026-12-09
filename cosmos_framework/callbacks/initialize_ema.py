@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 import torch
 
-from cosmos_framework.utils.callback import Callback
+from cosmos_framework.callbacks.base import Callback
 
 
 class InitializeEmaFromRegular(Callback):

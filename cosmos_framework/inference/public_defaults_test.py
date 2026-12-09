@@ -34,7 +34,7 @@ def test_custom_tokenizer_requires_a_checkpoint_before_instantiation() -> None:
     from omegaconf.errors import MissingMandatoryValue
 
     from cosmos_framework.configs.base.defaults import tokenizer
-    from cosmos_framework.utils.lazy_config import instantiate
+    from cosmos_framework.configs.core import instantiate
 
     config = copy.deepcopy(
         tokenizer.UniAE4x16x16C48T16to160MixpFpsMixEncoderNoncausalDecoderNoncausalNoganS3Nemotron2bVAEConfig
@@ -50,7 +50,7 @@ def test_public_backbone_uri_preserves_registered_revision(monkeypatch, tmp_path
     import huggingface_hub
 
     from cosmos_framework.inference.common.checkpoints import register_checkpoints
-    from cosmos_framework.model.generator.utils.safetensors_loader import _download_hf_checkpoint
+    from cosmos_framework.checkpoint.formats.huggingface import download_hf_safetensors_snapshot
     from cosmos_framework.utils.checkpoint_db import CheckpointConfig
 
     register_checkpoints()
@@ -63,7 +63,7 @@ def test_public_backbone_uri_preserves_registered_revision(monkeypatch, tmp_path
         return str(tmp_path)
 
     monkeypatch.setattr(huggingface_hub, "snapshot_download", download)
-    assert _download_hf_checkpoint(f"hf://{repo}{suffix}") == str(tmp_path)
+    assert download_hf_safetensors_snapshot(f"hf://{repo}{suffix}") == str(tmp_path)
     assert calls[0]["repo_id"] == repo
     assert calls[0]["revision"] == registered.hf.revision
     assert "*.safetensors" in calls[0]["allow_patterns"]

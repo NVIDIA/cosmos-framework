@@ -24,7 +24,7 @@ _VISION_END_TOKEN_ID = 119
 
 
 def _dense_config() -> Any:
-    from cosmos_framework.model.generator.reasoner.qwen3_vl.configuration_qwen3_vl import Qwen3VLConfig
+    from cosmos_framework.model.reasoner.qwen3_vl.configuration_qwen3_vl import Qwen3VLConfig
 
     return Qwen3VLConfig(
         text_config={
@@ -59,7 +59,7 @@ def _dense_config() -> Any:
 
 
 def _moe_config() -> Any:
-    from cosmos_framework.model.generator.reasoner.qwen3_vl_moe.configuration_qwen3_vl_moe import (
+    from cosmos_framework.model.reasoner.qwen3_vl_moe.configuration_qwen3_vl_moe import (
         Qwen3VLMoeConfig,
     )
 

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 
 """
-Attention Subpackage:
+the internal repository Attention Subpackage:
 Unified implementation for all Attention implementations.
 
 NATTEN backend checks
@@ -27,9 +27,9 @@ from cosmos_framework.model.attention.natten import (
     natten_version_satisfies,
 )
 from cosmos_framework.model.attention.natten.meta import get_bwd_dtypes, get_fwd_dtypes
-from cosmos_framework.model.attention.utils import get_arch_tag, is_fp8, log_or_raise_error
-from cosmos_framework.model.attention.utils.safe_ops import log
-from cosmos_framework.model.attention.utils.safe_ops.functools import lru_cache
+from cosmos_framework.model.attention.support import get_arch_tag, is_fp8, log_or_raise_error
+from cosmos_framework.model.attention.support.safe_ops import log
+from cosmos_framework.model.attention.support.safe_ops.functools import lru_cache
 
 
 def dtype_supported(
@@ -118,7 +118,7 @@ def choose_natten_backend(
 
     target_fn = partial(log_or_raise_error, raise_error=raise_error)
 
-    # NOTE: assumes attention_tensor_checks have already been run once!
+
     arch_tag = get_arch_tag(device)
 
     is_mla = query_shape[-1] != value_shape[-1]

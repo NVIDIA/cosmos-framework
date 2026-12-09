@@ -64,6 +64,15 @@ class ParallelismConfig:
     # inference-only, forces FSDP wrapping even for a singleton shard axis, and
     # requires a checkpoint load that initializes every parameter.
     fsdp_cpu_offload: bool = False
+    # Optionally offload only the first N decoder blocks, keeping the rest on the GPU.
+    fsdp_cpu_offload_blocks: int | None = None
+
+    # Inference-only. Shard each decoder block's reasoner ``mlp`` as its own FSDP2 unit,
+    # apart from the rest of the block. Diffusion inference with reused text K/V runs the
+    # reasoner MLP only on the first forward, so the generator-only forwards then skip
+    # gathering its weights (about half of a Qwen3-VL-235B-A22B block). Applies only when
+    # the text K/V reuse path is active.
+    fsdp_separate_reasoner_mlp: bool = False
 
     # Dtype of the FSDP-sharded "master" parameter copy: what nn.Parameter.data
     # holds on each rank, what the optimizer reads/writes against, and what the
@@ -89,3 +98,11 @@ class ParallelismConfig:
     # only the collective and its staging buffer change. The cost is precision, since
     # gradients are then summed across the shard group in bf16.
     fsdp_reduce_dtype: str | None = None
+
+    # Reasoner VLMs: wrap the trainable vision tower (Qwen3-VL-style ``model.visual``) and the
+    # trainable sound encoder each as one FSDP2 unit instead of one unit per layer. They stay
+    # sharded over dp_shard on the same mesh as every other unit; in training each unit stays
+    # gathered from its forward to its backward, so each encoder costs one all-gather and one
+    # gradient reduction per step instead of per-layer all-gathers in forward and backward and
+    # per-layer reductions. Frozen sound-encoder parameters stay outside FSDP as before.
+    fsdp_whole_encoders: bool = False
