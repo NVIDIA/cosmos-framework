@@ -58,6 +58,12 @@ VIEWS = {
 }
 IMAGE_SHAPES = {"left_img_dir": (540, 960, 3), "right_img_dir": (540, 960, 3), "endo_psm1": (480, 640, 3), "endo_psm2": (480, 640, 3)}
 TASKS = {"needle_pickup": "needle pickup", "needle_throw": "needle throw", "knot_tying": "knot tying"}
+# (episodes, left-endoscope frames) per tissue at the pinned dataset revision, from the zip listings.
+# A tissue that converts to other counts was downloaded or unzipped incompletely.
+EXPECTED_COUNTS = {
+    1: (211, 64643), 2: (381, 126348), 3: (130, 44245), 4: (162, 55508), 5: (312, 104343),
+    6: (197, 67984), 7: (303, 121204), 8: (70, 29342), 9: (113, 43988), 10: (12, 4693),
+}  # fmt: skip
 
 
 def modality(views: list[str]) -> dict:
@@ -116,7 +122,9 @@ def read_episode(ep: Path, views: list[str]) -> tuple[np.ndarray, np.ndarray, di
     return state, action, {v: p[:n] for v, p in frames.items()}
 
 
-def convert_tissue(raw_root: Path, out_root: Path, tissue: int, views: list[str], crf: int, threads: int) -> dict:
+def convert_tissue(
+    raw_root: Path, out_root: Path, tissue: int, views: list[str], crf: int, threads: int, count_check: bool = True
+) -> dict:
     from lerobot.datasets import lerobot_dataset, video_utils
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
@@ -171,6 +179,13 @@ def convert_tissue(raw_root: Path, out_root: Path, tissue: int, views: list[str]
     meta = dst / "meta"
     (meta / "modality.json").write_text(json.dumps(modality(views), indent=2) + "\n")
     (meta / "suturebot_episodes.json").write_text(json.dumps({"episodes": manifest, "skipped": skipped}, indent=2) + "\n")
+    if count_check and tissue in EXPECTED_COUNTS and (len(manifest), frames) != EXPECTED_COUNTS[tissue]:
+        want_episodes, want_frames = EXPECTED_COUNTS[tissue]
+        raise RuntimeError(
+            f"tissue_{tissue}: converted {len(manifest)} episodes / {frames} frames, expected {want_episodes} / "
+            f"{want_frames} at the pinned dataset revision ({len(skipped)} skipped, see {meta / 'suturebot_episodes.json'}). "
+            f"The raw tissue is incomplete: rerun scripts/download_suturebot.sh {tissue}, then convert again."
+        )
     return {"tissue": tissue, "episodes": len(manifest), "frames": frames, "skipped": len(skipped), "seconds": round(time.time() - t0)}
 
 
@@ -183,6 +198,11 @@ def main() -> None:
     parser.add_argument("--crf", type=int, default=20, help="H.264 CRF of the encoded videos.")
     parser.add_argument("--workers", type=int, default=1, help="Tissues converted in parallel.")
     parser.add_argument("--image-writer-threads", type=int, default=8)
+    parser.add_argument(
+        "--no-count-check",
+        action="store_true",
+        help="Do not compare episodes/frames per tissue with the pinned SutureBot revision (for other data).",
+    )
     args = parser.parse_args()
 
     views = list(VIEWS) if args.all_views else ["left_img_dir"]
@@ -190,7 +210,10 @@ def main() -> None:
     failed = False
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
         futures = {
-            pool.submit(convert_tissue, args.raw_root, args.out_root, t, views, args.crf, args.image_writer_threads): t
+            pool.submit(
+                convert_tissue, args.raw_root, args.out_root, t, views, args.crf, args.image_writer_threads,
+                not args.no_count_check,
+            ): t
             for t in args.tissues
         }
         for fut in as_completed(futures):
