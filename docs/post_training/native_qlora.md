@@ -54,6 +54,11 @@ of trainable gradients and add contributions in global rank order so that changi
 does not change the summation order. A single-device evaluator can reconstruct the unsharded model from
 a replicated checkpoint or portable artifact.
 
+For exact Qwen training resume, keep the verified tokenizer and model snapshot at the same
+absolute path inside every training container, including replacement allocations. The training
+contract includes the tokenizer's initialization settings. Node-local copies can use different
+host directories mounted at that common container path.
+
 On two nodes with two workers each, start one `torchrun --nnodes=2 --nproc-per-node=2` launcher
 per node under the site's launcher, with the same reachable c10d rendezvous endpoint and ID.
 Set `COSMOS_QLORA_METRICS_FILE` to collect phase-specific allocator and host readings. Each rank
