@@ -188,3 +188,46 @@ def test_replicated_action_validation_deadline(monkeypatch):
     monkeypatch.setenv("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", "0")
     with pytest.raises(ValueError, match="TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC"), single_process_group():
         pytest.fail("invalid collective deadline admitted")
+
+
+def _publication_views_worker(rank, rendezvous):
+    from types import SimpleNamespace
+
+    from cosmos_framework.posttrain.roles.trainer.validation.publication import PublicationJournal
+    from cosmos_framework.posttrain.roles.trainer.validation.state import ValidationState
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    try:
+        # Each scenario starts with rank 1 seeing a different inventory on the same path.
+        for scenario in ("stale peer", "persistent fork", "replaced writer", "different validation"):
+            journal = PublicationJournal(
+                ValidationState({"enabled": True, "split": rank if scenario == "different validation" else 0})
+            )
+            initial = "original" if rank == 0 else "other"
+            second = {"stale peer": "original", "persistent fork": initial, "replaced writer": "new"}.get(scenario)
+            generations = iter([initial, second])
+            manager = SimpleNamespace(
+                upload=False,
+                store=SimpleNamespace(is_object_store=False),
+                publication_identity=lambda path: {
+                    "destination": {"kind": "local"},
+                    "checkpoint_generation": next(generations),
+                },
+            )
+            if scenario == "stale peer":
+                assert journal._read_agreed_record("iter_000050", 50, manager, {})["step"] == 50
+            else:
+                error = {
+                    "persistent fork": "differs across ranks",
+                    "replaced writer": "generation changed on the publishing rank",
+                    "different validation": "validation publication inputs differs across ranks",
+                }[scenario]
+                with pytest.raises(RuntimeError, match=error):
+                    journal._read_agreed_record("iter_000050", 50, manager, {})
+            assert journal.record is None
+    finally:
+        dist.destroy_process_group()
+
+
+def test_shared_validation_publication_requires_every_rank_to_verify_the_original_generation(tmp_path):
+    torch.multiprocessing.spawn(_publication_views_worker, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2)
