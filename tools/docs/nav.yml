@@ -98,10 +98,10 @@ nav:
               - Troubleshooting: posttrain/troubleshooting.md
   - Evaluate:
       - Evaluate and score: evaluation.md
-      - PAI-Bench-C: skills/evaluation/cosmos3/generator/paibench_c/README.md
-      - PAI-Bench-G: skills/evaluation/cosmos3/generator/paibench_g/README.md
-      - Physics-IQ: skills/evaluation/cosmos3/generator/physics_iq/README.md
-      - R-Bench: skills/evaluation/cosmos3/generator/rbench/README.md
+      - PAI-Bench-C: https://github.com/NVIDIA/cosmos/blob/main/evaluation/cosmos3/generator/paibench_c/README.md
+      - PAI-Bench-G: https://github.com/NVIDIA/cosmos/blob/main/evaluation/cosmos3/generator/paibench_g/README.md
+      - Physics-IQ: https://github.com/NVIDIA/cosmos/blob/main/evaluation/cosmos3/generator/physics_iq/README.md
+      - R-Bench: https://github.com/NVIDIA/cosmos/blob/main/evaluation/cosmos3/generator/rbench/README.md
   - Reference:
       - SFT config: sft_config.md
       - Environment variables: environment_variables.md

@@ -1,14 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
-# Validate the remaining cookbook and evaluation notebooks and the NVFP4 recipe contracts.
+# Validate the cookbook notebooks and NVFP4 recipe contracts.
 name: Validate cookbooks
 on:
   push:
     branches: [main]
-    paths: ['.agents/skills/cookbooks/**', 'tests/skills/distillation_launcher_test.py', '.agents/skills/evaluation/**', '.agents/skills/.gitattributes', '.github/workflows/validate-cookbooks.yml', '.agents/skills/cosmos3-quantization/**', 'cosmos_framework/quantization/**', 'tests/quantization/nvfp4_recipe_test.py', 'tests/quantization/qkv_fusion_test.py']
+    paths: ['.agents/skills/cookbooks/**', 'tests/skills/distillation_launcher_test.py', '.agents/skills/.gitattributes', '.github/workflows/validate-cookbooks.yml', '.agents/skills/cosmos3-quantization/**', 'cosmos_framework/quantization/**', 'tests/quantization/nvfp4_recipe_test.py', 'tests/quantization/qkv_fusion_test.py']
   pull_request:
-    paths: ['.agents/skills/cookbooks/**', 'tests/skills/distillation_launcher_test.py', '.agents/skills/evaluation/**', '.agents/skills/.gitattributes', '.github/workflows/validate-cookbooks.yml', '.agents/skills/cosmos3-quantization/**', 'cosmos_framework/quantization/**', 'tests/quantization/nvfp4_recipe_test.py', 'tests/quantization/qkv_fusion_test.py']
+    paths: ['.agents/skills/cookbooks/**', 'tests/skills/distillation_launcher_test.py', '.agents/skills/.gitattributes', '.github/workflows/validate-cookbooks.yml', '.agents/skills/cosmos3-quantization/**', 'cosmos_framework/quantization/**', 'tests/quantization/nvfp4_recipe_test.py', 'tests/quantization/qkv_fusion_test.py']
   workflow_dispatch:
 permissions:
   contents: read
@@ -101,7 +101,9 @@ jobs:
         run: |
           mapfile -d '' notebooks < <(git ls-files -z -- '.agents/skills/*.ipynb')
           # Catch syntax and runtime-invalid constructs without enforcing style on legacy notebooks.
-          ruff check --output-format=github --select=E9,F63,F7,F82 -- "${notebooks[@]}"
+          if (( ${#notebooks[@]} )); then
+            ruff check --output-format=github --select=E9,F63,F7,F82 -- "${notebooks[@]}"
+          fi
 
   quantization-recipes:
     name: NVFP4 recipe CPU contracts

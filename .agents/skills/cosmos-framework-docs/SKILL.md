@@ -69,7 +69,7 @@ uv run --project tools/docs python tools/docs/stage.py
 uv run --project tools/docs mkdocs build --strict -f build/mkdocs.yml
 ```
 
-- Pre-commit formats Markdown and regenerates TOCs. Keep its changes, fix by hand what it reports but cannot fix, and run it again until it passes. It skips `.agents/skills/cookbooks/` and `.agents/skills/evaluation/`; for those pages only `stage.py` and the strict build check your edit.
+- Pre-commit formats Markdown and regenerates TOCs. Keep its changes, fix by hand what it reports but cannot fix, and run it again until it passes. For pages under `.agents/skills/cookbooks/`, pre-commit is skipped. Run `stage.py` and the strict build to check your edit.
 - `stage.py` prints each WARNING and ERROR with the file, often with the fix, ends with a `warnings: N, errors: N` line, and exits non-zero on any error. Fix every error and every warning about a file you changed.
 - Judge the strict build by its exit code. Its red banner about MkDocs 2.0 is not a warning; `NO_MKDOCS_2_WARNING=true` hides it.
 - Embedded images are copied next to their page. `*.png` and `*.jpg` are stored in Git LFS: if `stage.py` reports an LFS pointer, run the `git lfs pull` command it prints.
