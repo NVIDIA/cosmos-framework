@@ -358,6 +358,7 @@ class LLMTrainer(BaseTrainer):
             if codec.topology["strategy"] == "replicated":
                 from cosmos_framework.posttrain.model.quantization.replicated import synchronize_initial_parameters
 
+                self.checkpoint_manager.hash_validation_contents = True
                 synchronize_initial_parameters(codec)
             if self.n_mini != 1 or len(self.residency) or self.forward_replay is not None:
                 raise ValueError("adapter training v1 requires SFT with n_mini=1 and no auxiliary models or replay")

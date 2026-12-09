@@ -59,6 +59,10 @@ absolute path inside every training container, including replacement allocations
 contract includes the tokenizer's initialization settings. Node-local copies can use different
 host directories mounted at that common container path.
 
+When Qwen publishes validation on a shared filesystem, each replica streams the checkpoint
+files on CPU and verifies the same content digest. This adds a read of the adapter checkpoint
+per replica at each validation publication. Include that I/O in workflow timing.
+
 On two nodes with two workers each, start one `torchrun --nnodes=2 --nproc-per-node=2` launcher
 per node under the site's launcher, with the same reachable c10d rendezvous endpoint and ID.
 Set `COSMOS_QLORA_METRICS_FILE` to collect phase-specific allocator and host readings. Each rank

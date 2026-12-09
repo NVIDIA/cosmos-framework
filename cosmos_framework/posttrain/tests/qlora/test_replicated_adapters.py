@@ -64,6 +64,7 @@ def run_rank(rank, directory, rows, expected):
         assert local.training and torch.equal(torch.get_rng_state(), rng)
         shard = rows[:1] if rank == 0 else rows[1:]
         control = trainer(local)
+        assert control.checkpoint_manager.hash_validation_contents
         codec = local._cosmos_adapter_checkpoint_codec
         previous = codec.metadata(control.opt)
         del previous["identity"]["training_contract"]["replicated_gradient_reduction"]
@@ -231,3 +232,30 @@ def _publication_views_worker(rank, rendezvous):
 
 def test_shared_validation_publication_requires_every_rank_to_verify_the_original_generation(tmp_path):
     torch.multiprocessing.spawn(_publication_views_worker, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2)
+
+
+def test_replica_publication_binds_large_shard_bytes_across_filesystem_views(tmp_path):
+    import shutil
+
+    from cosmos_framework.posttrain.checkpoint.manager import CheckpointManager
+
+    first, peer = tmp_path / "writer", tmp_path / "peer"
+    first.mkdir()
+    for name in ("model", "optim", "trainer"):
+        (first / f"{name}.pt").write_bytes(b"fixture")
+    with (first / "model.pt").open("r+b") as f:
+        f.truncate(5 * 1024 * 1024)
+    shutil.copytree(first, peer)
+    manager = CheckpointManager()
+    assert manager.publication_identity(str(first)) != manager.publication_identity(str(peer))
+    manager.hash_validation_contents = True
+    original = manager.publication_identity(str(first))
+    assert manager.publication_identity(str(peer)) == original
+    with (peer / "model.pt").open("r+b") as f:
+        f.seek(-1, 2)
+        f.write(b"x")
+    assert manager.publication_identity(str(peer)) != original
+    (peer / "model.pt").unlink()
+    (peer / "model.pt").symlink_to(first / "model.pt")
+    with pytest.raises(ValueError, match="regular file"):
+        manager.publication_identity(str(peer))
