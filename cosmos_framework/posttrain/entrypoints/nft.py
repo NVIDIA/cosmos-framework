@@ -870,9 +870,9 @@ def make_setup(config_path: str, opts: list[str], resume_checkpoint: str | None)
     """Return the one-colocation setup closure run independently in each Ray actor."""
 
     def setup() -> dict[str, Any]:
-        from cosmos_framework.utils.config import load_config
+        from cosmos_framework.configs.base.config import load_config
         from cosmos_framework.utils.lazy_config import instantiate
-        from cosmos_framework.utils.misc import set_random_seed
+        from cosmos_framework.runtime.launch.process import set_random_seed
 
         config = load_config(config_path, ["--", *opts])
         rl = instantiate(config.rl)
@@ -1276,7 +1276,7 @@ def main() -> None:
         "Cosmos3 colocated online DiffusionNFT",
         default_config="cosmos_framework/posttrain/config/config_nft.py",
     )
-    from cosmos_framework.utils.config import load_config
+    from cosmos_framework.configs.base.config import load_config
 
     config = load_config(config_path, ["--", *opts])
     if validate:

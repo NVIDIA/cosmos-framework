@@ -167,8 +167,8 @@ def _build_is_blocked(blocklist_dir: str, whitelist_dir: str | None, add_phrase:
     directory, the sibling exact_match list and nltk_data are used as well, so
     the sweep sees what production sees.
     """
-    from cosmos_framework.auxiliary.guardrail.blocklist.blocklist import Blocklist
-    from cosmos_framework.auxiliary.guardrail.blocklist.utils import read_keyword_list_from_dir
+    from cosmos_framework.inference.services.guardrails.blocklist.blocklist import Blocklist
+    from cosmos_framework.inference.services.guardrails.blocklist.utils import read_keyword_list_from_dir
 
     entries = read_keyword_list_from_dir(blocklist_dir)
     whitelist = read_keyword_list_from_dir(whitelist_dir) if whitelist_dir else []

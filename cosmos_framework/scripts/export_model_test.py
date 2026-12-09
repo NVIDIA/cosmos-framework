@@ -951,7 +951,7 @@ def test_bundle_lidar_vae_copies_a_local_safetensors_verbatim(tmp_path):
 def test_bundle_lidar_vae_reserializes_a_torch_checkpoint_loadably(tmp_path):
     import torch
 
-    from cosmos_framework.model.generator.tokenizers.lidar.checkpoint import (
+    from cosmos_framework.checkpoint.tokenizer_lidar import (
         load_artifact,
         parse_lidar_checkpoint_stats,
         remap_checkpoint_state,

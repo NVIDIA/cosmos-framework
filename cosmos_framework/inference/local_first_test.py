@@ -21,7 +21,7 @@ from cosmos_framework.inference.inference import (
     _point_tokenizer_node_at_dir,
 )
 from cosmos_framework.inference.model import _raise_on_missing_vision_keys
-from cosmos_framework.model.generator.mot.unified_mot import _load_bundled_vision_tower
+from cosmos_framework.checkpoint.formats.huggingface import _load_bundled_vision_tower
 
 _VISION_SPEC = {
     "vision_config": {"hidden_size": 16},
@@ -305,7 +305,7 @@ def test_legacy_qwen2_node_rewritten_to_local_dir(tmp_path: Path):
     # bundled files from the local dir (the original defect was a TypeError:
     # unexpected keyword argument 'tokenizer_type').
     from cosmos_framework.configs.base.defaults.reasoner import create_qwen2_tokenizer_with_download
-    from cosmos_framework.data.generator.processors import LLMTokenizerProcessor
+    from cosmos_framework.data.reasoner.processors.factory import LLMTokenizerProcessor
 
     kwargs = {key: value for key, value in node.items() if key != "_target_"}
     processor = create_qwen2_tokenizer_with_download(**kwargs)

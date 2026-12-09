@@ -105,7 +105,7 @@ def read_keyword_files(directory: str | Path) -> list[str]:
     including any that start with "#"; only blank lines are dropped here, since
     an empty entry cannot be split.
     """
-    from cosmos_framework.auxiliary.guardrail.blocklist.utils import read_keyword_list_from_dir
+    from cosmos_framework.inference.services.guardrails.blocklist.utils import read_keyword_list_from_dir
 
     return [entry for entry in read_keyword_list_from_dir(str(directory)) if entry]
 
@@ -124,7 +124,7 @@ def build_reachability_probe(
     as reachable after the phrase had been whitelisted, which is the remedy this
     tool prints. The advice has to be checkable by the check that gives it.
     """
-    from cosmos_framework.auxiliary.guardrail.blocklist.blocklist import Blocklist
+    from cosmos_framework.inference.services.guardrails.blocklist.blocklist import Blocklist
 
     probe_blocklist = Blocklist.from_lists(list(blocklist_words), list(whitelist_words))
 

@@ -15,12 +15,12 @@ import os
 from pathlib import Path
 from typing import Any
 
-from cosmos_framework.data.generator.augmentor_provider import get_video_augmentor_v3_json_caption
-from cosmos_framework.data.generator.augmentors.merge_datadict import NonRigVideoMetadata
-from cosmos_framework.data.generator.indexed_transfer_webdataset_loader import _IndexedTarSampleURL
-from cosmos_framework.data.generator.lance.augment_timing import iter_augmented_with_timing
-from cosmos_framework.data.generator.lance.sample_rng import isolated_sample_rng
-from cosmos_framework.data.generator.local_simulation.core import local_path
+from cosmos_framework.datasets.generator.augmentor_provider import get_video_augmentor_v3_json_caption
+from cosmos_framework.datasets.generator.augmentors.merge_datadict import NonRigVideoMetadata
+from cosmos_framework.datasets.generator.indexed_transfer_webdataset_loader import _IndexedTarSampleURL
+from cosmos_framework.datasets.generator.lance.augment_timing import iter_augmented_with_timing
+from cosmos_framework.datasets.generator.lance.sample_rng import isolated_sample_rng
+from cosmos_framework.datasets.generator.local_simulation.core import local_path
 from cosmos_framework.data.generator.local_simulation.dataset import (
     LocalSimulationDataset,
     SampleRejectedError,

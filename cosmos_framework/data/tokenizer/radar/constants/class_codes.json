@@ -1,0 +1,453 @@
+{
+  "codes_32": {
+    "min_separation": 51.0,
+    "classes": {
+      "crosswalks": {
+        "R": 0,
+        "G": 0,
+        "return_rate": 0.055,
+        "source": "prior"
+      },
+      "wait_lines": {
+        "R": 0,
+        "G": 102,
+        "return_rate": 0.056,
+        "source": "prior"
+      },
+      "rm:ROAD_MARKING": {
+        "R": 0,
+        "G": 204,
+        "return_rate": 0.057,
+        "source": "pooled"
+      },
+      "rm:HOV": {
+        "R": 26,
+        "G": 51,
+        "return_rate": 0.057,
+        "source": "pooled"
+      },
+      "rm:BIKE_PAINT": {
+        "R": 26,
+        "G": 153,
+        "return_rate": 0.058,
+        "source": "pooled"
+      },
+      "rm:TEXT_PAINT": {
+        "R": 26,
+        "G": 255,
+        "return_rate": 0.058,
+        "source": "pooled"
+      },
+      "rm:DIRECTION_MERGE": {
+        "R": 51,
+        "G": 0,
+        "return_rate": 0.059,
+        "source": "pooled"
+      },
+      "rm:DIRECTION_RIGHT": {
+        "R": 51,
+        "G": 102,
+        "return_rate": 0.06,
+        "source": "pooled"
+      },
+      "rm:DIRECTION_LEFT": {
+        "R": 51,
+        "G": 204,
+        "return_rate": 0.061,
+        "source": "pooled"
+      },
+      "rm:DIRECTION_FWD": {
+        "R": 77,
+        "G": 51,
+        "return_rate": 0.062,
+        "source": "pooled"
+      },
+      "object:Animal": {
+        "R": 77,
+        "G": 153,
+        "return_rate": 0.09,
+        "source": "prior"
+      },
+      "lanelines": {
+        "R": 77,
+        "G": 255,
+        "return_rate": 0.096,
+        "source": "MEASURED"
+      },
+      "object:Person": {
+        "R": 102,
+        "G": 0,
+        "return_rate": 0.1,
+        "source": "prior"
+      },
+      "traffic_lights": {
+        "R": 102,
+        "G": 102,
+        "return_rate": 0.12,
+        "source": "prior"
+      },
+      "object:Stroller": {
+        "R": 102,
+        "G": 204,
+        "return_rate": 0.125,
+        "source": "prior"
+      },
+      "poles:SENTRY": {
+        "R": 128,
+        "G": 51,
+        "return_rate": 0.14,
+        "source": "MEASURED"
+      },
+      "poles:TEL": {
+        "R": 128,
+        "G": 153,
+        "return_rate": 0.15,
+        "source": "prior"
+      },
+      "poles:SIGN": {
+        "R": 128,
+        "G": 255,
+        "return_rate": 0.155,
+        "source": "prior"
+      },
+      "traffic_signs": {
+        "R": 153,
+        "G": 0,
+        "return_rate": 0.18,
+        "source": "prior"
+      },
+      "object:Protruding_object": {
+        "R": 153,
+        "G": 102,
+        "return_rate": 0.2,
+        "source": "prior"
+      },
+      "object:Rider": {
+        "R": 153,
+        "G": 204,
+        "return_rate": 0.22,
+        "source": "prior"
+      },
+      "object:Automobile": {
+        "R": 179,
+        "G": 51,
+        "return_rate": 0.308,
+        "source": "MEASURED"
+      },
+      "boundary:wall": {
+        "R": 179,
+        "G": 153,
+        "return_rate": 0.399,
+        "source": "MEASURED"
+      },
+      "boundary:fence": {
+        "R": 179,
+        "G": 255,
+        "return_rate": 0.42,
+        "source": "prior"
+      },
+      "boundary:tall_curb": {
+        "R": 204,
+        "G": 0,
+        "return_rate": 0.5,
+        "source": "prior"
+      },
+      "object:Other_vehicle": {
+        "R": 204,
+        "G": 102,
+        "return_rate": 0.55,
+        "source": "prior"
+      },
+      "boundary:obstacle_bars": {
+        "R": 204,
+        "G": 204,
+        "return_rate": 0.65,
+        "source": "prior"
+      },
+      "boundary:road_boundary": {
+        "R": 230,
+        "G": 51,
+        "return_rate": 0.675,
+        "source": "MEASURED"
+      },
+      "boundary:barrier": {
+        "R": 230,
+        "G": 153,
+        "return_rate": 0.692,
+        "source": "MEASURED"
+      },
+      "object:Heavy_truck": {
+        "R": 230,
+        "G": 255,
+        "return_rate": 0.74,
+        "source": "prior"
+      },
+      "object:Trailer": {
+        "R": 255,
+        "G": 0,
+        "return_rate": 0.76,
+        "source": "prior"
+      },
+      "object:Bus": {
+        "R": 255,
+        "G": 102,
+        "return_rate": 0.78,
+        "source": "prior"
+      }
+    }
+  },
+  "codes_36": {
+    "min_separation": 46.0,
+    "classes": {
+      "empty": {
+        "R": 0,
+        "G": 0,
+        "return_rate": -1.0,
+        "source": "n/a"
+      },
+      "crosswalks": {
+        "R": 0,
+        "G": 92,
+        "return_rate": 0.055,
+        "source": "prior"
+      },
+      "ground_clutter": {
+        "R": 0,
+        "G": 184,
+        "return_rate": 0.055,
+        "source": "table"
+      },
+      "wait_lines": {
+        "R": 23,
+        "G": 46,
+        "return_rate": 0.056,
+        "source": "prior"
+      },
+      "rm:ROAD_MARKING": {
+        "R": 23,
+        "G": 138,
+        "return_rate": 0.057,
+        "source": "pooled"
+      },
+      "rm:HOV": {
+        "R": 23,
+        "G": 230,
+        "return_rate": 0.057,
+        "source": "pooled"
+      },
+      "rm:BIKE_PAINT": {
+        "R": 46,
+        "G": 0,
+        "return_rate": 0.058,
+        "source": "pooled"
+      },
+      "rm:TEXT_PAINT": {
+        "R": 46,
+        "G": 92,
+        "return_rate": 0.058,
+        "source": "pooled"
+      },
+      "rm:DIRECTION_MERGE": {
+        "R": 46,
+        "G": 184,
+        "return_rate": 0.059,
+        "source": "pooled"
+      },
+      "rm:DIRECTION_RIGHT": {
+        "R": 69,
+        "G": 46,
+        "return_rate": 0.06,
+        "source": "pooled"
+      },
+      "rm:DIRECTION_LEFT": {
+        "R": 69,
+        "G": 138,
+        "return_rate": 0.061,
+        "source": "pooled"
+      },
+      "rm:DIRECTION_FWD": {
+        "R": 69,
+        "G": 230,
+        "return_rate": 0.062,
+        "source": "pooled"
+      },
+      "object:Animal": {
+        "R": 92,
+        "G": 0,
+        "return_rate": 0.09,
+        "source": "prior"
+      },
+      "lanelines": {
+        "R": 92,
+        "G": 92,
+        "return_rate": 0.096,
+        "source": "MEASURED"
+      },
+      "object:Person": {
+        "R": 92,
+        "G": 184,
+        "return_rate": 0.1,
+        "source": "prior"
+      },
+      "vegetation": {
+        "R": 115,
+        "G": 46,
+        "return_rate": 0.1,
+        "source": "table"
+      },
+      "traffic_lights": {
+        "R": 115,
+        "G": 138,
+        "return_rate": 0.12,
+        "source": "prior"
+      },
+      "object:Stroller": {
+        "R": 115,
+        "G": 230,
+        "return_rate": 0.125,
+        "source": "prior"
+      },
+      "poles:SENTRY": {
+        "R": 138,
+        "G": 0,
+        "return_rate": 0.14,
+        "source": "MEASURED"
+      },
+      "poles:TEL": {
+        "R": 138,
+        "G": 92,
+        "return_rate": 0.15,
+        "source": "prior"
+      },
+      "poles:SIGN": {
+        "R": 138,
+        "G": 184,
+        "return_rate": 0.155,
+        "source": "prior"
+      },
+      "traffic_signs": {
+        "R": 161,
+        "G": 46,
+        "return_rate": 0.18,
+        "source": "prior"
+      },
+      "object:Protruding_object": {
+        "R": 161,
+        "G": 138,
+        "return_rate": 0.2,
+        "source": "prior"
+      },
+      "object:Rider": {
+        "R": 161,
+        "G": 230,
+        "return_rate": 0.22,
+        "source": "prior"
+      },
+      "object:Automobile": {
+        "R": 184,
+        "G": 0,
+        "return_rate": 0.308,
+        "source": "MEASURED"
+      },
+      "boundary:wall": {
+        "R": 184,
+        "G": 92,
+        "return_rate": 0.399,
+        "source": "MEASURED"
+      },
+      "boundary:fence": {
+        "R": 184,
+        "G": 184,
+        "return_rate": 0.42,
+        "source": "prior"
+      },
+      "boundary:tall_curb": {
+        "R": 207,
+        "G": 46,
+        "return_rate": 0.5,
+        "source": "prior"
+      },
+      "object:Other_vehicle": {
+        "R": 207,
+        "G": 138,
+        "return_rate": 0.55,
+        "source": "prior"
+      },
+      "overhead_structure": {
+        "R": 207,
+        "G": 230,
+        "return_rate": 0.6,
+        "source": "table"
+      },
+      "boundary:obstacle_bars": {
+        "R": 230,
+        "G": 0,
+        "return_rate": 0.65,
+        "source": "prior"
+      },
+      "boundary:road_boundary": {
+        "R": 230,
+        "G": 92,
+        "return_rate": 0.675,
+        "source": "MEASURED"
+      },
+      "boundary:barrier": {
+        "R": 230,
+        "G": 184,
+        "return_rate": 0.692,
+        "source": "MEASURED"
+      },
+      "object:Heavy_truck": {
+        "R": 253,
+        "G": 46,
+        "return_rate": 0.74,
+        "source": "prior"
+      },
+      "object:Trailer": {
+        "R": 253,
+        "G": 138,
+        "return_rate": 0.76,
+        "source": "prior"
+      },
+      "object:Bus": {
+        "R": 253,
+        "G": 230,
+        "return_rate": 0.78,
+        "source": "prior"
+      }
+    }
+  },
+  "codes_28": {
+    "min_separation": 56.0,
+    "classes": {
+      "empty": {"R": 0, "G": 0, "return_rate": -1.0, "source": "n/a"},
+      "ground_clutter": {"R": 0, "G": 102, "return_rate": 0.055, "source": "table"},
+      "wait_lines": {"R": 0, "G": 204, "return_rate": 0.056, "source": "prior"},
+      "painted_marking": {"R": 28, "G": 51, "return_rate": 0.058, "source": "pooled"},
+      "object:Animal": {"R": 28, "G": 153, "return_rate": 0.09, "source": "prior"},
+      "lanelines": {"R": 28, "G": 255, "return_rate": 0.096, "source": "MEASURED"},
+      "object:Person": {"R": 57, "G": 0, "return_rate": 0.1, "source": "prior"},
+      "vegetation": {"R": 57, "G": 102, "return_rate": 0.1, "source": "table"},
+      "traffic_lights": {"R": 57, "G": 204, "return_rate": 0.12, "source": "prior"},
+      "object:Stroller": {"R": 85, "G": 51, "return_rate": 0.125, "source": "prior"},
+      "poles:SENTRY": {"R": 85, "G": 153, "return_rate": 0.14, "source": "MEASURED"},
+      "poles:TEL": {"R": 85, "G": 255, "return_rate": 0.15, "source": "prior"},
+      "poles:SIGN": {"R": 113, "G": 0, "return_rate": 0.155, "source": "prior"},
+      "traffic_signs": {"R": 113, "G": 102, "return_rate": 0.18, "source": "prior"},
+      "object:Protruding_object": {"R": 113, "G": 204, "return_rate": 0.2, "source": "prior"},
+      "object:Rider": {"R": 142, "G": 51, "return_rate": 0.22, "source": "prior"},
+      "object:Automobile": {"R": 142, "G": 153, "return_rate": 0.308, "source": "MEASURED"},
+      "boundary:wall": {"R": 142, "G": 255, "return_rate": 0.399, "source": "MEASURED"},
+      "boundary:fence": {"R": 170, "G": 0, "return_rate": 0.42, "source": "prior"},
+      "boundary:tall_curb": {"R": 170, "G": 102, "return_rate": 0.5, "source": "prior"},
+      "object:Other_vehicle": {"R": 170, "G": 204, "return_rate": 0.55, "source": "prior"},
+      "overhead_structure": {"R": 198, "G": 51, "return_rate": 0.6, "source": "table"},
+      "boundary:obstacle_bars": {"R": 198, "G": 153, "return_rate": 0.65, "source": "prior"},
+      "boundary:road_boundary": {"R": 198, "G": 255, "return_rate": 0.675, "source": "MEASURED"},
+      "boundary:barrier": {"R": 227, "G": 0, "return_rate": 0.692, "source": "MEASURED"},
+      "object:Heavy_truck": {"R": 227, "G": 102, "return_rate": 0.74, "source": "prior"},
+      "object:Trailer": {"R": 227, "G": 204, "return_rate": 0.76, "source": "prior"},
+      "object:Bus": {"R": 255, "G": 51, "return_rate": 0.78, "source": "prior"}
+    }
+  }
+}

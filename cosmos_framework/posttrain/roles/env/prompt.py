@@ -58,7 +58,7 @@ def validate_dataset_source(data_config: Any) -> None:
 
         validate_dataset_factory(data_config.factory)
     if data_config.items_fn:
-        from cosmos_framework.utils.serialization import load_callable
+        from cosmos_framework.runtime.serialization import load_callable
 
         try:
             load_callable(data_config.items_fn)
@@ -72,7 +72,7 @@ def dataset_items(data_config: Any) -> Any:
     """Load one explicit prompt dataset into the canonical prompt/reference view."""
     row_map = None
     if data_config.items_fn:
-        from cosmos_framework.utils.serialization import load_callable
+        from cosmos_framework.runtime.serialization import load_callable
 
         row_map = load_callable(data_config.items_fn)
     if data_config.name:

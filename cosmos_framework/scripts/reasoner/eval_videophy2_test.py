@@ -69,7 +69,7 @@ def test_real_edge_export_dispatches_to_edge():
 @requires_edge_export
 def test_real_edge_export_processor_builds():
     # CPU-only, weight-free: tokenizer + sub-processor configs from the export.
-    from cosmos_framework.data.generator.processors.cosmos3_edge_processing import build_cosmos3_edge_processor
+    from cosmos_framework.data.reasoner.processors.cosmos3_edge_processing import build_cosmos3_edge_processor
 
     processor = build_cosmos3_edge_processor(_EDGE_EXPORT_DIR)
     assert processor.tokenizer is not None

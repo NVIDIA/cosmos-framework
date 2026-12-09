@@ -1,0 +1,214 @@
+{
+  "_fixture": "nvidia/Cosmos3-Nano-Sim-Auto (public HF snapshot 612c1ce317e, 2026-10-30): the production causal rolling-KV 7-camera distilled student, model.config trimmed to the admission keys (+ compile, rolling_*, replay policy); tokenizer / vlm / lidar_tokenizer reduced to the keys the admission reads",
+  "architectures": [
+    "Cosmos3ForConditionalGeneration"
+  ],
+  "model": {
+    "_target": "cosmos_framework.trainer.pipelines.interactive.pipeline.InteractiveMoTPipeline",
+    "config": {
+      "_type": "omni_mot_causal_model_config",
+      "action_gen": false,
+      "attention_sink_size": 0,
+      "causal_training_strategy": "teacher_forcing",
+      "diffusion_expert_config": {
+        "base_fps": 30,
+        "num_view_embeddings": 12,
+        "patch_spatial": 2,
+        "enable_fps_modulation": true,
+        "lidar_patch_spatial_hw": 1
+      },
+      "ema": {
+        "_type": "ema_config",
+        "enabled": false,
+        "iteration_shift": 0,
+        "rate": 0.1
+      },
+      "fixed_step_sampler_config": {
+        "_type": "fixed_step_sampler_config",
+        "sample_type": "sde",
+        "t_list": [
+          1.0,
+          0.9375,
+          0.8333333333333334,
+          0.625
+        ]
+      },
+      "input_caption_key": "ai_caption",
+      "joint_attn_implementation": "multiview",
+      "kv_cache_dtype": null,
+      "kv_cache_inference_size": null,
+      "latent_downsample_factor": 16,
+      "max_action_dim": 32,
+      "multiview_attention": {
+        "_type": "flex_attention_config",
+        "backend": "maskless",
+        "geometry_position_encoding": "baseline",
+        "mask": {
+          "_type": "flex_attention_mask_config",
+          "attention_scope": "decomposed",
+          "control_attends_sensor": true,
+          "cross_view_temporal_window": {
+            "_type": "cross_view_temporal_window_config",
+            "bounds": [
+              -0.4,
+              0.0
+            ],
+            "includes_first_frame": false
+          },
+          "lidar_attends_captions": true,
+          "radar_attends_captions": true,
+          "same_view_temporal_window": {
+            "_type": "same_view_temporal_window_config",
+            "control_to_control_bounds": null,
+            "control_to_sensor_bounds": null,
+            "sensor_to_control_bounds": null,
+            "sensor_to_sensor_bounds": null
+          }
+        },
+        "maskless_cross_view_band_keys": "other_views",
+        "maskless_cross_view_band_radius": 0,
+        "maskless_cross_view_include_frame_zero": false,
+        "prope_intrinsics": false,
+        "rigrope_canonical_frame": false,
+        "rigrope_channels": "all",
+        "rigrope_head_fraction": 1.0,
+        "rigrope_include_time": false,
+        "rigrope_max_freq_exponent": 3.0,
+        "rigrope_min_freq_exponent": 0.0,
+        "rigrope_missing_geometry": "error",
+        "rigrope_moment_normalization": "fixed",
+        "rigrope_moment_scale_floor_m": 0.05,
+        "rigrope_moment_scale_m": 25.0,
+        "rigrope_pose_world_frame": "scene",
+        "rigrope_time_scale_s": 1.0
+      },
+      "parallelism": {
+        "_type": "parallelism_config",
+        "cfg_parallel_shard_degree": 1,
+        "context_parallel_shard_degree": 1,
+        "data_parallel_replicate_degree": 1,
+        "data_parallel_shard_degree": 1,
+        "enable_inference_mode": false,
+        "fsdp_cpu_offload": false,
+        "fsdp_master_dtype": "float32",
+        "fsdp_reduce_dtype": "bfloat16",
+        "vae_load_balance_group_size": 1
+      },
+      "precision": "bfloat16",
+      "rectified_flow_inference_config": {
+        "_type": "rectified_flow_inference_config",
+        "num_train_timesteps": 1000,
+        "scheduler_type": "unipc",
+        "shift": 1,
+        "use_dynamic_shifting": false
+      },
+      "resolution": "720",
+      "sound_gen": false,
+      "state_ch": 48,
+      "state_t": 300,
+      "teacher_forcing_frames_per_chunk": 3,
+      "teacher_forcing_kv_implementation": "multiview_maskless_kv",
+      "teacher_forcing_replay_policy": {
+        "_type": "teacher_forcing_replay_policy_config",
+        "clean_pass_causality": "chunk",
+        "control_visibility": "causal",
+        "controls_read_strict_past_clean_rgb": true,
+        "decomposed_temporal_window_seconds": 0.4,
+        "deduplicate_cross_view": true,
+        "multiview_attention_scope": "decomposed"
+      },
+      "tokenizer": {
+        "temporal_compression_factor": 4,
+        "spatial_compression_factor": 16,
+        "causal": true,
+        "temporal_window": null
+      },
+      "video_temporal_causal": true,
+      "vlm_config": {
+        "model_name": "nvidia/Cosmos3-Nano-Reasoner"
+      },
+      "compile": {
+        "_type": "compile_config",
+        "ar_post_saturation_mode": "default",
+        "compile_dynamic": true,
+        "compiled_region": "language",
+        "coordinate_descent_tuning": false,
+        "cuda_graph_scope": "block",
+        "enabled": false,
+        "mark_unbacked": false,
+        "max_autotune_pointwise": false,
+        "use_cuda_graphs": false
+      },
+      "lidar_fps": 10.0,
+      "lidar_state_ch": 128,
+      "rolling_kv_cache_chunks": 2,
+      "rolling_kv_sink_chunks": 1,
+      "rolling_media_rope_scale": 1.0,
+      "rolling_media_sink_age_cap_seconds": null,
+      "rolling_media_text_extent": null,
+      "rolling_prompt_context_after": 0,
+      "rolling_prompt_context_before": 0,
+      "rolling_prompt_policy": "segmented",
+      "rolling_static_caption_max_tokens": 1024,
+      "rolling_text_position_mode": "fixed",
+      "rolling_text_sink_tokens": 4,
+      "lidar_tokenizer": {
+        "_target": "lidar_tokenizer_v1_interface",
+        "spatial_compression_factor": 16,
+        "range_projection": {
+          "_target": "lidar_range_projection_config",
+          "azimuth_end_degrees": -180.0,
+          "azimuth_endpoint": false,
+          "azimuth_start_degrees": 180.0,
+          "coordinate_system": "x_forward_y_left_z_up",
+          "intensity_encoding": "unit",
+          "invalid_range_m": 0.0,
+          "max_range_m": 100.0,
+          "min_range_m": 5.0,
+          "model_width": 1808,
+          "model_width_transform": "circular_pad",
+          "native_height": 128,
+          "native_width": 3600,
+          "return_selection": "nearest",
+          "semantic_height": 128,
+          "semantic_width": 1800,
+          "sensor": "pandar128",
+          "validity_threshold": 0.5
+        },
+        "temporal_compression_factor": 1
+      }
+    }
+  },
+  "model_type": "cosmos3_omni",
+  "text_config": {
+    "attention_bias": false,
+    "attention_dropout": 0.0,
+    "bos_token_id": 151643,
+    "dtype": "bfloat16",
+    "eos_token_id": 151645,
+    "head_dim": 128,
+    "hidden_act": "silu",
+    "hidden_size": 4096,
+    "initializer_range": 0.02,
+    "intermediate_size": 12288,
+    "max_position_embeddings": 262144,
+    "model_type": "qwen3_vl_text",
+    "num_attention_heads": 32,
+    "num_hidden_layers": 36,
+    "num_key_value_heads": 8,
+    "rms_norm_eps": 1e-06,
+    "rope_scaling": {
+      "mrope_interleaved": true,
+      "mrope_section": [
+        24,
+        20,
+        20
+      ],
+      "rope_type": "default"
+    },
+    "rope_theta": 5000000,
+    "use_cache": true,
+    "vocab_size": 151936
+  },
+  "per_view_captions": true
+}

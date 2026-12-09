@@ -223,7 +223,7 @@ def make_bimanual_experiment(stage: int) -> dict[str, Any]:
 def make_local_bimanual_experiment(stage: int) -> dict[str, Any]:
     """Supply the matching local raw-data pipeline without changing stage roles."""
     from cosmos_framework.data.generator.local_simulation.bimanual_config import make_bimanual_local_dataloader
-    from cosmos_framework.data.generator.local_simulation.resume import LocalSimulationResumeCallback
+    from cosmos_framework.datasets.generator.local_simulation.resume import LocalSimulationResumeCallback
 
     experiment = make_bimanual_experiment(stage)
     experiment["job"]["name"] = LOCAL_EXPERIMENT_NAMES[stage]

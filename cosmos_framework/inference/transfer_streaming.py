@@ -29,8 +29,8 @@ from cosmos_framework.inference.vision import (
     read_and_resize_media,
     uint8_to_normalized_float,
 )
-from cosmos_framework.model.generator.omni_mot_model import OmniMoTModel
-from cosmos_framework.model.generator.reasoner.qwen3_vl.utils import _SYSTEM_PROMPT_TRANSFER
+from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline as OmniMoTModel
+from cosmos_framework.data.reasoner.processors.qwen3_vl import _SYSTEM_PROMPT_TRANSFER
 from cosmos_framework.utils import log
 
 # Longest trained framewise Transfer horizon; larger clips retain the same AR contract.

@@ -11,40 +11,40 @@ from typing import Literal
 import tomllib
 from pydantic import BaseModel, ConfigDict
 
-from cosmos_framework.callbacks.dmd2_metrics import DMD2Metrics
-from cosmos_framework.callbacks.grad_clip_distillation import GradClip
+from cosmos_framework.callbacks.interactive.dmd2_parity_ledger import DMD2Metrics
+from cosmos_framework.callbacks.interactive.grad_clip import GradClip
 from cosmos_framework.callbacks.iter_speed import IterSpeed
 from cosmos_framework.callbacks.manual_gc import ManualGarbageCollection
 from cosmos_framework.callbacks.skip_nan_step import SkipNaNStep
 from cosmos_framework.callbacks.wandb_log import WandbCallback
-from cosmos_framework.checkpoint.dcp_distill import DistributedCheckpointer
-from cosmos_framework.configs.base.config import make_config
+from cosmos_framework.checkpoint.interactive.distill import DistributedCheckpointer
+from cosmos_framework.configs.base.config import Config, make_config
 from cosmos_framework.configs.base.defaults.tokenizer import Wan2pt2VAEConfig
-from cosmos_framework.configs.base.experiment.distillation.dmd2_config import (
+from cosmos_framework.configs.base.defaults.interactive_dmd2 import (
     DMD2OptimizerConfig,
     DMD2RFConfig,
 )
 from cosmos_framework.configs.base.experiment.sft.models.super_model_config import (
     SUPER_MODEL_CONFIG,
 )
-from cosmos_framework.data.generator.joint_dataloader import (
+from cosmos_framework.datasets.generator.joint_dataloader import (
     PackingDataLoader,
     RankPartitionedDataLoader,
 )
-from cosmos_framework.data.generator.local_datasets.sft_dataset import get_sft_dataset
+from cosmos_framework.datasets.generator.local_datasets.sft_dataset import get_sft_dataset
 from cosmos_framework.inference.common.config import (
     deserialize_config,
     serialize_config,
     structure_config,
 )
-from cosmos_framework.model.generator.distillation.dmd2_rf import DMD2RFModel
-from cosmos_framework.model.generator.reasoner.qwen3_vl import (
+from cosmos_framework.trainer.pipelines.interactive.dmd2_rf import DMD2RFPipeline
+from cosmos_framework.model.reasoner.qwen3_vl import (
     configs as qwen3_vl_configs,
 )
-from cosmos_framework.trainer.distillation import DistillationTrainer
-from cosmos_framework.utils.callback import LowPrecisionCallback
-from cosmos_framework.utils.config import CheckpointConfig, Config
-from cosmos_framework.utils.generator.optimizer import build_lr_scheduler
+from cosmos_framework.trainer.interactive import DistillationTrainer
+from cosmos_framework.callbacks.low_precision import LowPrecisionCallback
+from cosmos_framework.configs.core.config import CheckpointConfig
+from cosmos_framework.trainer.optimization.optimizer_factory import build_lr_scheduler
 from cosmos_framework.utils.lazy_config import PLACEHOLDER, LazyDict
 from cosmos_framework.utils.lazy_config import LazyCall as L
 
@@ -355,7 +355,7 @@ def build_config(
     config.job.name = recipe.job.name
     config.job.wandb_mode = recipe.job.wandb_mode
 
-    config.model = L(DMD2RFModel)(config=model_config, _recursive_=False)
+    config.model = L(DMD2RFPipeline)(config=model_config, _recursive_=False)
     config.optimizer = _build_optimizer(recipe)
     config.scheduler = L(build_lr_scheduler)(
         optimizer=PLACEHOLDER,

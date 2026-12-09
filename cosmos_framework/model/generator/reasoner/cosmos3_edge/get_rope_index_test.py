@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import torch
 
-from cosmos_framework.model.generator.reasoner.cosmos3_edge.modeling_cosmos3_edge import (
+from cosmos_framework.model.reasoner.edge.modeling_cosmos3_edge import (
     Cosmos3EdgeModel,
 )
 

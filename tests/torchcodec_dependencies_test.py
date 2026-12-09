@@ -7,7 +7,7 @@ from importlib.metadata import PackageNotFoundError, PackagePath
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from cosmos_framework.utils.generator import torchcodec_dependencies as dependencies
+from cosmos_framework.runtime.io import torchcodec_dependencies as dependencies
 
 
 class NppDiscoveryTests(unittest.TestCase):

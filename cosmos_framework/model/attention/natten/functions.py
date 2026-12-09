@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 
 """
-Attention Subpackage:
+the internal repository Attention Subpackage:
 Unified implementation for all Attention implementations.
 
 NATTEN Backend: intermediate APIs
@@ -22,15 +22,18 @@ from cosmos_framework.model.attention.checks import (
     multi_dim_attention_param_filter,
 )
 from cosmos_framework.model.attention.masks import CausalType
-from cosmos_framework.model.attention.natten import NATTEN_VARLEN_MULTI_DIM_VERSION, natten_version_satisfies
+from cosmos_framework.model.attention.natten import (
+    NATTEN_VARLEN_MULTI_DIM_VERSION,
+    natten_version_satisfies,
+)
 from cosmos_framework.model.attention.natten.checks import (
     choose_natten_backend,
     choose_natten_multi_dim_backend,
     natten_attention_check,
     natten_multi_dim_attention_check,
 )
-from cosmos_framework.model.attention.utils import torch_deterministic_mode
-from cosmos_framework.model.attention.utils.environment import is_torch_compiling
+from cosmos_framework.model.attention.support import torch_deterministic_mode
+from cosmos_framework.model.attention.support.environment import is_torch_compiling
 
 set_memory_usage_preference("unrestricted")
 use_kv_parallelism_in_fused_na(True)

@@ -15,7 +15,7 @@ import pytest
 
 from cosmos_framework.data.generator.action.action_binary import get_action_binary_spec
 from cosmos_framework.data.generator.action.agibot_grippers import _manifest, action_episode_gripper, episode_gripper
-from cosmos_framework.data.generator.local_simulation import dataloader as loader_module
+from cosmos_framework.datasets.generator.local_simulation import dataloader as loader_module
 from cosmos_framework.data.generator.local_simulation.bimanual_config import make_bimanual_local_dataloader
 from cosmos_framework.data.generator.local_simulation.dataset import LocalSimulationDataset, _model_constructors
 

@@ -11,7 +11,7 @@ import tyro
 
 from cosmos_framework.inference.common.args import ParallelismOverrides
 from cosmos_framework.inference.inference import _configure_vae_compile
-from cosmos_framework.model.generator.tokenizers.wan2pt2_vae_4x16x16 import Wan2pt2VAEInterface
+from cosmos_framework.runtime.manifests.wan2pt2 import Wan2pt2VAEInterface
 
 
 class VaeCompileSetupTests(unittest.TestCase):
