@@ -1512,6 +1512,7 @@ def test_truncated_cached_weights_rejected_offline_and_online_pinned_shortcut(
             CheckpointDirHf(repository="org/mock-model", revision=_SHA_B).download()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="exercises the hf CLI route, which Windows does not take")
 def test_hf_cli_project_points_to_surviving_checkpoint_hf_cli_without_sdk_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1542,3 +1543,26 @@ def test_hf_cli_project_points_to_surviving_checkpoint_hf_cli_without_sdk_fallba
         sdk_transfer=lambda: (_ for _ in ()).throw(AssertionError("SDK fallback must not mask missing hf_cli project")),
     )
     assert result == "/cli/downloaded"
+
+
+def test_windows_transfers_with_the_sdk_and_never_runs_the_hf_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Click expands glob patterns in the hf CLI's argv on Windows, so the CLI is not used there."""
+
+    def _forbid_cli(*_args: Any, **_kwargs: Any) -> str:
+        raise AssertionError("the hf CLI must not run on Windows")
+
+    monkeypatch.setattr(checkpoint_db.sys, "platform", "win32")
+    monkeypatch.setattr(checkpoint_db, "_iter_uv_candidates", lambda: ["/fake/uv"])
+    monkeypatch.setattr(checkpoint_db, "_run_hf_cli_transfer", _forbid_cli)
+    cmd_args = ["org/mock-model", "--include", "*", "--exclude", "*.bin"]
+    assert checkpoint_db._transfer_with_cli_or_sdk(cmd_args, sdk_transfer=lambda: "/sdk/ok") == "/sdk/ok"
+
+
+def test_off_windows_the_hf_cli_still_runs_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _forbid_sdk() -> str:
+        raise AssertionError("the SDK fallback must not run when the hf CLI succeeds")
+
+    monkeypatch.setattr(checkpoint_db.sys, "platform", "linux")
+    monkeypatch.setattr(checkpoint_db, "_iter_uv_candidates", lambda: ["/fake/uv"])
+    monkeypatch.setattr(checkpoint_db, "_run_hf_cli_transfer", lambda cmd_args, *, uv_executable: "/cli/ok")
+    assert checkpoint_db._transfer_with_cli_or_sdk(["org/mock-model"], sdk_transfer=_forbid_sdk) == "/cli/ok"
