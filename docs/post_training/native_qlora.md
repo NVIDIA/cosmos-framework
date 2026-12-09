@@ -45,7 +45,10 @@ partial global batch of each epoch. Their rank cursors reconstruct the same next
 For Alpamayo and GR00T, add `rl.replicated_data_parallel=true` to the action SFT commands below and
 launch one process per GPU. Microbatch one and accumulation one produce a global batch of four on
 four GPUs. Action SFT currently requires complete global batches per epoch. The primary rank scores
-each validation row once and restores its training RNG and module modes. Exact training resume
+each validation row once and restores its training RNG and module modes. Replicated action SFT
+defaults to a 30-minute collective timeout. For longer primary-rank evaluations, set
+`TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC` above the duration of a full evaluation pass on every worker.
+Exact training resume
 requires the saved world size and gradient-reduction version. Replicas exchange bounded blocks
 of trainable gradients and add contributions in global rank order so that changing NCCL routes
 does not change the summation order. A single-device evaluator can reconstruct the unsharded model from
@@ -261,7 +264,8 @@ recipe in BF16.
 
 Limitations:
 
-- **Single GPU only:** the NF4 base is not sharded across GPUs.
+- **Per-device capacity.** Each replicated worker needs enough GPU memory for the entire frozen
+  base, trainables, optimizer state and activations. The measurements in this table used one worker.
 - **Small speed cost:** NF4 is slightly slower per update than BF16 LoRA; its benefit is memory.
 - **Limited quality evidence:** the results come from small development sets: Qwen3-VL one
   video multiple-choice task, Alpamayo-R1 three seeds on 256 clips (open-loop metrics only), and

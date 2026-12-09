@@ -9,6 +9,7 @@ import json
 import math
 import os
 from contextlib import contextmanager
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -116,12 +117,23 @@ def validate_policy_source(config, *, checkpoint, base, dense=False, unmerged=Fa
 
 @contextmanager
 def single_process_group():
-    """Initialize the one-process NCCL group if needed; destroy it on exit if this call created it."""
+    """Own the action entrypoint's NCCL group unless the caller initialized one."""
     import torch.distributed as dist
 
     owned = not dist.is_initialized()
     if owned:
-        dist.init_process_group("nccl")
+        if int(os.environ.get("WORLD_SIZE", "1")) > 1:
+            # Peers wait while the primary scores full trajectories. An archived 256-clip
+            # validation pass exceeds PyTorch's default ten-minute NCCL deadline.
+            # Use the same group timeout setting as cosmos_framework.utils.distributed.
+            seconds = os.environ.get("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", "1800")
+            if not seconds.isdecimal() or int(seconds) <= 0:
+                raise ValueError(
+                    "TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC must be a positive integer for replicated action SFT"
+                )
+            dist.init_process_group("nccl", timeout=timedelta(seconds=int(seconds)))
+        else:
+            dist.init_process_group("nccl")
     try:
         yield
     finally:

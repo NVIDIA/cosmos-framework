@@ -165,3 +165,26 @@ def _check_rank_order(rank, path):
 
 def test_rank_ordered_gradient_mean_across_bucket_boundaries(tmp_path):
     torch.multiprocessing.spawn(_check_rank_order, args=(str(tmp_path / "rendezvous"),), nprocs=4)
+
+
+def test_replicated_action_validation_deadline(monkeypatch):
+    from datetime import timedelta
+    from unittest.mock import Mock
+
+    from cosmos_framework.posttrain.entrypoints.action_common import single_process_group
+
+    init, destroy = Mock(), Mock()
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(dist, "init_process_group", init)
+    monkeypatch.setattr(dist, "destroy_process_group", destroy)
+    monkeypatch.setenv("WORLD_SIZE", "4")
+    monkeypatch.delenv("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", raising=False)
+    with single_process_group():
+        init.assert_called_once_with("nccl", timeout=timedelta(minutes=30))
+    destroy.assert_called_once_with()
+    monkeypatch.setenv("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", "3600")
+    with single_process_group():
+        init.assert_called_with("nccl", timeout=timedelta(hours=1))
+    monkeypatch.setenv("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", "0")
+    with pytest.raises(ValueError, match="TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC"), single_process_group():
+        pytest.fail("invalid collective deadline admitted")
