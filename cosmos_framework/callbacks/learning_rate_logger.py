@@ -4,8 +4,8 @@
 import torch
 import wandb
 
-from cosmos_framework.utils import distributed
-from cosmos_framework.utils.callback import Callback
+from cosmos_framework.callbacks.base import Callback
+from cosmos_framework.parallelism import context as distributed
 
 
 class LearningRateLogger(Callback):

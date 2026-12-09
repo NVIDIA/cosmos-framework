@@ -9,20 +9,20 @@ from dataclasses import replace
 
 import torch
 
-from cosmos_framework.configs.base.defaults.replay_attention import TeacherForcingReplayPolicyConfig
-from cosmos_framework.model.generator.mot.causal_flex_attention import (
+from cosmos_framework.configs.base.defaults.interactive_replay_attention import TeacherForcingReplayPolicyConfig
+from cosmos_framework.model.mot.causal.flex_attention import (
     TeacherForcingFlexMetadata,
     build_teacher_forcing_multiview_flex_metadata,
 )
-from cosmos_framework.model.generator.mot.flex_attention import CaptionMaskItem, SensorMaskItem
-from cosmos_framework.model.generator.mot.maskless_attention import ReplayMasklessPlan
-from cosmos_framework.model.generator.reasoner.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
-from cosmos_framework.model.generator.reasoner.qwen3_vl.qwen3_vl import Qwen3VLTextRotaryEmbedding, apply_rotary_pos_emb
-from cosmos_framework.model.generator.utils.rolling_kv.rolling_prompt import (
+from cosmos_framework.model.mot.attention.multiview_mask import CaptionMaskItem, SensorMaskItem
+from cosmos_framework.model.mot.causal.maskless_attention import ReplayMasklessPlan
+from cosmos_framework.model.reasoner.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
+from cosmos_framework.model.reasoner.qwen3_vl.qwen3_vl import Qwen3VLTextRotaryEmbedding, apply_rotary_pos_emb
+from cosmos_framework.model.mot.causal.rolling_kv.rolling_prompt import (
     RollingPromptSchedule,
     RollingPromptSegment,
 )
-from cosmos_framework.model.generator.utils.rolling_kv.rolling_replay import (
+from cosmos_framework.model.mot.causal.rolling_kv.rolling_replay import (
     RollingReplayRequest,
     build_rolling_replay_metadata,
 )

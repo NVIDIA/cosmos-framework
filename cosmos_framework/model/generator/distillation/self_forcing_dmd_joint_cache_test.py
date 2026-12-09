@@ -12,22 +12,22 @@ import attrs
 import pytest
 import torch
 
-from cosmos_framework.configs.base.defaults.replay_attention import TeacherForcingReplayPolicyConfig
-from cosmos_framework.data.generator.sequence_packing import ModalityData, PackedSequence, SequencePlan
+from cosmos_framework.configs.base.defaults.interactive_replay_attention import TeacherForcingReplayPolicyConfig
+from cosmos_framework.data.sequence_packing import ModalityData, PackedSequence, SequencePlan
 from cosmos_framework.model.generator.distillation.self_forcing_dmd_joint_test import AnalyticJointModel
-from cosmos_framework.model.generator.mot.causal_cosmos3_vfm_network import build_interactive_multiview_mask_items
-from cosmos_framework.model.generator.mot.causal_flex_attention import build_teacher_forcing_multiview_flex_metadata
-from cosmos_framework.model.generator.mot.flex_attention import CaptionMaskItem
-from cosmos_framework.model.generator.mot.maskless_attention import build_replay_maskless_plan
-from cosmos_framework.model.generator.omni_mot_causal_model import OmniMoTCausalModel
-from cosmos_framework.model.generator.utils.data_and_condition import GenerationDataClean
-from cosmos_framework.model.generator.utils.kv_cache import (
+from cosmos_framework.model.mot.causal.network import build_interactive_multiview_mask_items
+from cosmos_framework.model.mot.causal.flex_attention import build_teacher_forcing_multiview_flex_metadata
+from cosmos_framework.model.mot.attention.multiview_mask import CaptionMaskItem
+from cosmos_framework.model.mot.causal.maskless_attention import build_replay_maskless_plan
+from cosmos_framework.trainer.pipelines.interactive.pipeline import InteractiveMoTPipeline as OmniMoTCausalModel
+from cosmos_framework.data.generator.conditioning.data_and_condition import GenerationDataClean
+from cosmos_framework.model.mot.causal.kv_cache import (
     JointARMemoryValue,
     JointChunkMemory,
     TeacherForcingMemoryState,
     TFNoisyMemoryValue,
 )
-from cosmos_framework.model.generator.utils.multiview_ar import JointARCache, _build_replay_branch
+from cosmos_framework.trainer.pipelines.interactive.multiview_ar import JointARCache, _build_replay_branch
 from cosmos_framework.model.generator.utils.multiview_test_utils import _dense_reference, _pass_weights
 
 _WIDTH = 8

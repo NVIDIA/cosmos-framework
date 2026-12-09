@@ -12,15 +12,15 @@ from hydra.core.config_store import ConfigStore
 from omegaconf import DictConfig
 
 from cosmos_framework.configs.base.config import Config
-from cosmos_framework.configs.simulation.common.transfer_profiles import (
+from cosmos_framework.configs.base.experiment.interactive.shared.transfer_profiles import (
     make_transfer_teacher_forcing_dcm_experiment,
     make_transfer_teacher_forcing_experiment,
 )
 from cosmos_framework.configs.simulation.common.transfer_stage0_profiles import make_transfer_bidirectional_experiment
-from cosmos_framework.configs.simulation.common.transfer_stage3_profiles import (
+from cosmos_framework.configs.base.experiment.interactive.shared.transfer_stage3_profiles import (
     make_transfer_self_forcing_dmd_experiment,
 )
-from cosmos_framework.data.generator.local_simulation.config import make_local_experiment_config
+from cosmos_framework.datasets.generator.local_simulation.config import make_local_experiment_config
 
 
 def _local_transfer_experiment(
@@ -87,7 +87,7 @@ def make_config() -> Config:
     """Compose local recipes with the standard simulation model defaults."""
     # Loader config construction does not require the training-only model
     # imports performed by the full simulation entry point.
-    from cosmos_framework.configs.simulation.config import make_config as make_simulation_config
+    from cosmos_framework.configs.base.experiment.interactive.config import make_config as make_simulation_config
 
     config = make_simulation_config(experiment_registries=())
     register_local_experiments()

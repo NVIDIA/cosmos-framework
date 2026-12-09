@@ -12,7 +12,7 @@ import torch
 from cosmos_framework.inference import inference
 from cosmos_framework.inference.lidar_transfer import build_joint_cam_lidar_batch
 from cosmos_framework.inference.multiview import get_multiview_sample_data
-from cosmos_framework.model.generator.utils.rig_view_embedding import vision_view_ids
+from cosmos_framework.data.generator.conditioning.rig_view_embedding import vision_view_ids
 
 
 @pytest.mark.parametrize("num_embeddings", [0, 12])

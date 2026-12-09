@@ -12,8 +12,8 @@ import numpy as np
 import pytest
 import torch
 
-from cosmos_framework.utils.generator import rand_state
-from cosmos_framework.utils.generator.rand_state import (
+from cosmos_framework.runtime import device as rand_state
+from cosmos_framework.runtime.device import (
     MAX_PACKED_LEN,
     get_rand_state_dict,
     pad_packed_bytes,
@@ -21,7 +21,7 @@ from cosmos_framework.utils.generator.rand_state import (
     unpack_numpy_state,
     unpack_random_state,
 )
-from cosmos_framework.utils.safe_unpickle import ForbiddenPickleGlobalError
+from cosmos_framework.runtime.safe_unpickle import ForbiddenPickleGlobalError
 
 pytestmark = [pytest.mark.level(0), pytest.mark.gpus(0)]
 
@@ -93,14 +93,16 @@ def test_restore_reproduces_draws() -> None:
 
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_saved_format_is_unchanged_and_plain_pickle_readable() -> None:
+@pytest.mark.parametrize("has_cuda", [False, True])
+def test_saved_format_is_unchanged_and_plain_pickle_readable(monkeypatch: pytest.MonkeyPatch, has_cuda: bool) -> None:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: has_cuda)
     # Older readers decode these buffers with plain pickle.loads, so the saved layout must not change.
     _seed_and_advance()
     state_dict = get_rand_state_dict()
 
     assert set(state_dict) == {
         "torch",
-        "torch_cuda",
+        *({"torch_cuda"} if has_cuda else set()),
         "numpy_packed_len",
         "numpy_packed_bytes",
         "random_packed_len",

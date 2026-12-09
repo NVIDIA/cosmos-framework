@@ -16,7 +16,6 @@ from cosmos_framework.utils.checkpoint_db import (
     CheckpointFileHf,
     CheckpointFileS3,
     RepositoryType,
-    register_checkpoint,
 )
 from cosmos_framework.utils.flags import TRAINING
 
@@ -118,6 +117,14 @@ def _materialize_avae_ckpt(local_dir: str) -> None:
         shutil.copyfile(str(config_path), str(json_path))
 
 
+def _register_runtime_checkpoint(checkpoint: CheckpointConfig) -> None:
+    """Expose the released asset to both the public callers and the pipeline codecs."""
+    from cosmos_framework.checkpoint.loading import CheckpointConfig as PipelineCheckpoint
+
+    checkpoint.register()
+    PipelineCheckpoint(**checkpoint.model_dump(), post_download=checkpoint.post_download).register()
+
+
 @functools.cache
 def register_checkpoints():
     """Register checkpoints used in hydra configs (tokenizers, VLM)."""
@@ -133,7 +140,7 @@ def register_checkpoints():
             # 'cosmos_framework.utils.generator.vlm.pretrained_models_downloader.maybe_download_hf_model_from_s3'
             "cosmos_reason2/hf_models",
         ]:
-            register_checkpoint(
+            _register_runtime_checkpoint(
                 CheckpointConfig(
                     uuid=uuid4().hex,
                     name=repository,
@@ -153,7 +160,7 @@ def register_checkpoints():
     # training's backbone seeding needs the full repo (the root safetensors
     # index points into transformer/*); export_model narrows its own download
     # to EDGE_VIT_BUNDLE_HF_INCLUDE at the call site.
-    register_checkpoint(
+    _register_runtime_checkpoint(
         CheckpointConfig(
             uuid=uuid4().hex,
             name="Cosmos3-Edge",
@@ -167,7 +174,7 @@ def register_checkpoints():
         ),
     )
 
-    register_checkpoint(
+    _register_runtime_checkpoint(
         CheckpointConfig(
             uuid=uuid4().hex,
             name="Wan2.1/vae",
@@ -182,7 +189,7 @@ def register_checkpoints():
         ),
     )
 
-    register_checkpoint(
+    _register_runtime_checkpoint(
         CheckpointConfig(
             uuid=uuid4().hex,
             name="Wan2.2/vae",
@@ -197,7 +204,7 @@ def register_checkpoints():
         ),
     )
 
-    register_checkpoint(
+    _register_runtime_checkpoint(
         CheckpointConfig(
             uuid=uuid4().hex,
             name="AVAE",
@@ -216,7 +223,7 @@ def register_checkpoints():
         ),
     )
 
-    register_checkpoint(
+    _register_runtime_checkpoint(
         CheckpointConfig(
             uuid=uuid4().hex,
             name="LiDAR/vae",

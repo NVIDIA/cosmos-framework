@@ -5,7 +5,7 @@
 Minimal training demo — drive Cosmos's OmniMoTModel from a plain PyTorch loop.
 
 ⚠  THIS IS A WIRING DEMO. It shows the smallest possible call sequence to drive
-   `model.training_step` from your own loop — it is NOT a fine-tuning recipe.
+   `executor.training_step` from your own loop — it is NOT a fine-tuning recipe.
    Production SFT uses FSDP across ≥ 8 GPUs (AdamW), real datasets (not the
    random tensors used here), and a curriculum / callbacks / EMA. The TOML
    recipes in `examples/toml/*.toml` are the real entry points.
@@ -35,9 +35,9 @@ What we USE from cosmos_framework:
     cosmos_framework.inference.model.Cosmos3OmniModel          → model class (random-init in this demo;
                                                        use `.from_pretrained_dcp(...)` for real weights)
     cosmos_framework.inference.common.init.init_script         → 1-line torch.distributed init
-    cosmos_framework.model.generator.reasoner.qwen3_vl.utils.tokenize_caption
+    cosmos_framework.data.reasoner.processors.qwen3_vl.tokenize_caption
                                                      → text tokenizer (modelling pkg)
-    model.training_step(batch, iteration)            → THE training step (flow-matching loss)
+    executor.training_step(batch, iteration)            → THE training step (flow-matching loss)
     model.config.{action_gen,sound_gen,vision_gen,…} → modality flags
 
 What we DO NOT use:
@@ -58,7 +58,7 @@ group not initialized" errors.
 ================================================================================
 DATA BATCH CONTRACT (single-modality vision branch)
 ================================================================================
-The dict passed to `model.training_step(batch, iteration)` must contain:
+The dict passed to `executor.training_step(batch, iteration)` must contain:
 
     Key                            Type                       Shape / Notes
     ────────────────────────────────────────────────────────────────────────
@@ -121,12 +121,12 @@ import torch
 
 from cosmos_framework.configs.base.defaults.compile import CompileConfig
 from cosmos_framework.configs.base.defaults.parallelism import ParallelismConfig
-from cosmos_framework.data.generator.action.domain_utils import get_domain_id
-from cosmos_framework.data.generator.action.transforms import build_sequence_plan_from_mode
-from cosmos_framework.data.generator.sequence_packing import SequencePlan
+from cosmos_framework.datasets.generator.action.utils.domain_utils import get_domain_id
+from cosmos_framework.datasets.generator.action.utils.transforms import build_sequence_plan_from_mode
+from cosmos_framework.data.sequence_packing.common.sequence import SequencePlan
 from cosmos_framework.inference.args import DEFAULT_CHECKPOINT
 from cosmos_framework.inference.model import Cosmos3OmniConfig, Cosmos3OmniModel
-from cosmos_framework.model.generator.reasoner.qwen3_vl.utils import tokenize_caption
+from cosmos_framework.data.reasoner.processors.qwen3_vl import tokenize_caption
 
 
 def _load_omni_model(*, config_dir_arg: str | None):
@@ -156,26 +156,16 @@ def _load_omni_model(*, config_dir_arg: str | None):
         config_dir = config_dir / "model"
     print(f"Loading config from: {config_dir / 'config.json'}")
 
-    # Shipped configs carry stale `cosmos3._src.*` dotted module strings in `_type` / `_target_`
-    # fields. cosmos_framework's CONFIG_REPLACEMENTS_INVERSE only rewrites the slash-form
-    # paths, so we rewrite the dotted form here before constructing the config.
-    config_text = (config_dir / "config.json").read_text()
-    for _old, _new in [
-        ("cosmos3._src.vfm.configs.base.", "cosmos_framework.configs.base."),
-        ("cosmos3._src.vfm.models.", "cosmos_framework.model.generator."),
-        ("cosmos3._src.vfm.tokenizers.", "cosmos_framework.model.generator.tokenizers."),
-        ("cosmos3._src.imaginaire.", "cosmos_framework."),
-    ]:
-        config_text = config_text.replace(_old, _new)
-    config = Cosmos3OmniConfig(model=json.loads(config_text)["model"])
+    config = Cosmos3OmniConfig.from_pretrained(config_dir)
     config.parallelism = attrs.asdict(ParallelismConfig())
     config.compile = attrs.asdict(CompileConfig(enabled=False))
-    return Cosmos3OmniModel(config).model
+    wrapper = Cosmos3OmniModel(config, training_recipe=True)
+    return wrapper.model, wrapper.executor
 
 
 # ────────────────────────────────────────────────────────────────────────────
 # Per-modality batch builders. Each returns a B=1 dict in the shape that
-# model.training_step expects. Plug your own dataset in by producing the
+# executor.training_step expects. Plug your own dataset in by producing the
 # same keys per sample and collating into list-valued entries.
 # ────────────────────────────────────────────────────────────────────────────
 
@@ -335,7 +325,7 @@ def main():
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # 1) Build the bare OmniMoTModel (random weights — see module docstring) ---
-    model = _load_omni_model(config_dir_arg=args.config_dir)
+    model, executor = _load_omni_model(config_dir_arg=args.config_dir)
     model.train()
 
     print(f"Modality flags: vision_gen={model.config.vision_gen}, "
@@ -366,14 +356,14 @@ def main():
         return (kind, make_sound_video_batch(model, caption=caption_snd))
 
     # 4) Training loop ----------------------------------------------------
-    # model.training_step does, end-to-end:
+    # executor.training_step does, end-to-end:
     #   tokenize text → VAE-encode video → sample t & noise (rectified flow)
     #   → pack tokens → run MoT network → flow-matching velocity loss.
     # We just call it.
     for it in range(args.num_iters):
         kind, batch = next_batch(it)
 
-        aux, loss = model.training_step(batch, iteration=it)
+        aux, loss = executor.training_step(batch, iteration=it)
 
         loss.backward()
         optimizer.step()

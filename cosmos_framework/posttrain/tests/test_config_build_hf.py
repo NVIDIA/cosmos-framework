@@ -89,7 +89,7 @@ def test_build_backbone_hf_shards_over_actual_dist_world(monkeypatch):
     monkeypatch.setattr("cosmos_framework.utils.lazy_config.instantiate", lambda x: x)
     monkeypatch.setattr(
         "cosmos_framework.posttrain.model.hf.build_hf_model",
-        lambda cfg, pdims: captured.setdefault("pdims", pdims),
+        lambda cfg, pdims, *, precision: captured.setdefault("pdims", pdims),
     )
 
     config = SimpleNamespace(model_backend="hf", model_hf=HFModelConfig())

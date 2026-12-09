@@ -155,7 +155,7 @@ def get_free_port() -> int:
 
 
 def _init_distributed():
-    from cosmos_framework.utils import distributed
+    from cosmos_framework.parallelism import context as distributed
 
     distributed.init()
 

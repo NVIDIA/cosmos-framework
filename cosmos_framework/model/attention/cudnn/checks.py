@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 
 """
-Attention Subpackage:
+the internal repository Attention Subpackage:
 Unified implementation for all Attention implementations.
 
 cudNN backend checks
@@ -21,7 +21,7 @@ from cosmos_framework.model.attention.cudnn.meta import (
     get_max_head_dim,
 )
 from cosmos_framework.model.attention.masks import CausalType
-from cosmos_framework.model.attention.utils import get_arch_tag, log_or_raise_error
+from cosmos_framework.model.attention.support import get_arch_tag, log_or_raise_error
 
 
 def cudnn_sdpa_eligible(
@@ -189,6 +189,13 @@ def cudnn_attention_check(
         )
         return False
 
+    # Reject unsupported varlen calls before inspecting symbolic tensor shapes.
+    # Otherwise dense-only eligibility checks (notably KV length == 1) create
+    # compiler guards for a backend this call cannot use.
+    if is_varlen:
+        target_fn("Varlen for cuDNN Attention is not integrated yet.", exception=RuntimeError)
+        return False
+
     # cuDNN Attention supports both the forward (inference) and backward (training) passes: it runs on
     # native, differentiable PyTorch ops (F.scaled_dot_product_attention / the cuDNN SDPA ATen op), so
     # autograd handles the backward pass. attention_tensor_checks validates the backward dtype below
@@ -226,10 +233,6 @@ def cudnn_attention_check(
     ):
         return False
 
-    if is_varlen:
-        target_fn("Varlen for cuDNN Attention is not integrated yet.", exception=RuntimeError)
-        return False
-
     # Verifies causal_type is a CausalType instance when is_causal
     # Verifies DontCare is not used unless seqlen_q == seqlen_kv
     attention_param_checks(
@@ -239,6 +242,7 @@ def cudnn_attention_check(
         is_causal=is_causal,
         causal_type=causal_type,
     )
+
 
     if is_causal and causal_type not in [CausalType.TopLeft, CausalType.DontCare]:
         target_fn("cuDNN Attention only supports top-left causal masking for now.", exception=RuntimeError)

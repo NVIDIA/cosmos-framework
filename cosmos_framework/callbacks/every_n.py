@@ -1,15 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
+
+from __future__ import annotations
+
 from abc import abstractmethod
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from cosmos_framework.model._base import ImaginaireModel
-from cosmos_framework.trainer import ImaginaireTrainer
-from cosmos_framework.utils import distributed, log
-from cosmos_framework.utils.callback import Callback
+from cosmos_framework.trainer.pipelines.base import PipelineBase
+
+if TYPE_CHECKING:
+    from cosmos_framework.trainer.trainer import Trainer
+from cosmos_framework.callbacks.base import Callback
+from cosmos_framework.parallelism import context as distributed
+from cosmos_framework.runtime.logging import log
 
 
 class EveryN(Callback):
@@ -40,7 +46,7 @@ class EveryN(Callback):
 
     def on_training_step_end(
         self,
-        model: ImaginaireModel,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,
@@ -61,11 +67,27 @@ class EveryN(Callback):
                 if self.barrier_after_run:
                     distributed.barrier()
 
+    def fires_between(self, start: int, stop: int) -> bool:
+        """Whether :meth:`on_training_step_end` runs :meth:`every_n_impl` at some iteration in ``(start, stop]``.
+
+        Mirrors the condition in :meth:`on_training_step_end`: it runs at iteration ``i`` when
+        ``(i // step_size) % every_n == 0``, or at ``i == 1`` with ``run_at_start``; ``every_n == 0`` never runs there.
+        """
+        every_n = int(self.every_n or 0)
+        step_size = int(self.step_size or 1)
+        if every_n <= 0 or stop <= start:
+            return False
+        if start < 1 <= stop and self.run_at_start:
+            return True
+        # The first global step at or after iteration start + 1 that is a multiple of every_n, and its first iteration.
+        first_global_step = -(-((start + 1) // step_size) // every_n) * every_n
+        return max(first_global_step * step_size, start + 1) <= stop
+
     @abstractmethod
     def every_n_impl(
         self,
-        trainer: ImaginaireTrainer,
-        model: ImaginaireModel,
+        trainer: Trainer,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,

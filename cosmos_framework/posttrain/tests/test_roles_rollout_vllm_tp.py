@@ -16,7 +16,7 @@ import pytest
 torch = pytest.importorskip("torch")  # noqa: F841
 vllm = pytest.importorskip("vllm")  # noqa: F841
 
-from cosmos_framework.utils.helper_test import RunIf
+from cosmos_framework.runtime.testing import RunIf
 from cosmos_framework.posttrain.schema import Status
 
 TP = 2

@@ -7,16 +7,18 @@ import torch
 import torch.distributed as dist
 import wandb
 
-from cosmos_framework.model._base import ImaginaireModel
-from cosmos_framework.utils import distributed
-from cosmos_framework.utils.callback import Callback
-from cosmos_framework.model.generator.algorithm.loss.flow_matching import (
+from cosmos_framework.callbacks.base import Callback
+from cosmos_framework.callbacks.wandb_log import _LossRecord
+from cosmos_framework.datasets.generator.action.utils.domain_utils import EMBODIMENT_TO_DOMAIN_ID
+from cosmos_framework.datasets.generator.action.utils.unified_action_schema import (
+    UNIFIED_ACTION_SLOT_GROUPS,
+)
+from cosmos_framework.parallelism import context as distributed
+from cosmos_framework.trainer.pipelines.base import PipelineBase
+from cosmos_framework.trainer.pipelines.mot.losses import (
     ACTION_SLOT_SAMPLE_COUNT_KEY,
     ACTION_SLOT_SAMPLE_LOSS_KEY,
 )
-from cosmos_framework.callbacks.wandb_log import _LossRecord
-from cosmos_framework.data.generator.action.utils.domain_utils import EMBODIMENT_TO_DOMAIN_ID
-from cosmos_framework.data.generator.action.utils.unified_action_schema import UNIFIED_ACTION_SLOT_GROUPS
 
 # Build inverse mapping: domain_id -> embodiment_type. First occurrence wins when multiple embodiment names share the
 # same domain id.
@@ -29,7 +31,7 @@ NUM_ACTION_DOMAINS = max(DOMAIN_ID_TO_EMBODIMENT) + 1
 class TrainingStatsCallback(Callback):
     """Callback for tracking and logging training mode and embodiment statistics to wandb."""
 
-    def __init__(self, log_freq: int = 100):
+    def __init__(self, log_freq: int = 100) -> None:
         super().__init__()
         self.log_freq = log_freq
         self._mode_counts: dict[str, int] = {}
@@ -309,7 +311,7 @@ class TrainingStatsCallback(Callback):
     @torch.no_grad()
     def on_training_step_batch_end(
         self,
-        model: ImaginaireModel,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,
@@ -389,7 +391,7 @@ class TrainingStatsCallback(Callback):
     @torch.no_grad()
     def on_training_step_end(
         self,
-        model: ImaginaireModel,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,

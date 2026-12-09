@@ -16,12 +16,12 @@ fast path regardless of batch size, and differing values must disable it.
 import pytest
 import torch
 
-from cosmos_framework.data.generator.sequence_packing import (
+from cosmos_framework.data.sequence_packing import (
     build_sequence_plans_from_data_batch,
     pack_input_sequence,
 )
-from cosmos_framework.data.generator.sequence_packing.packers import uses_single_timestep
-from cosmos_framework.model.generator.utils.data_and_condition import GenerationDataClean
+from cosmos_framework.data.sequence_packing.generator.packers import uses_single_timestep
+from cosmos_framework.data.generator.conditioning.data_and_condition import GenerationDataClean
 
 SPECIAL_TOKENS = {
     "eos_token_id": 1,

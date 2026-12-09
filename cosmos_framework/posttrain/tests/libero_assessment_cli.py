@@ -379,7 +379,7 @@ def run_assessment(config: Any, *, manifest: str, output_dir: str) -> dict:
 def main() -> None:
     import argparse
 
-    from cosmos_framework.utils.config import load_config
+    from cosmos_framework.configs.base.config import load_config
     from cosmos_framework.posttrain.config.config_joint_ppo import validate_joint_ppo_config
     from cosmos_framework.posttrain.utils.mesh import detect_mesh
 

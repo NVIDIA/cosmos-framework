@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from cosmos_framework.data.generator.utils import VIDEO_RES_SIZE_INFO
+from cosmos_framework.inference.preprocessing.resolution_presets import VIDEO_RES_SIZE_INFO
 from cosmos_framework.posttrain.data.datasets.dpo_preference import DPOPreferenceDataset, _aspect_ratio_bin
 from cosmos_framework.posttrain.data.packer.preference import unpack_preferences
 from cosmos_framework.posttrain.roles.env.preference import (

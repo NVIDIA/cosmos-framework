@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
+"""Allow-listed DCP metadata and value loading (public cosmos-framework safe_dcp_test.py port)."""
+
 import builtins
 import pickle
 from pathlib import Path
@@ -13,9 +15,10 @@ import torch.distributed.checkpoint as dcp
 from torch.distributed.checkpoint.api import CheckpointException
 
 from cosmos_framework.checkpoint.safe_dcp import SafeFileSystemReader, SafeLoadPlanner
-from cosmos_framework.utils.functional.lr_scheduler import LambdaWarmUpCosineScheduler, WSDScheduler
-
-pytestmark = [pytest.mark.level(0), pytest.mark.gpus(0)]
+from cosmos_framework.trainer.optimization.lr_scheduler import (
+    LambdaWarmUpCosineScheduler,
+    WSDScheduler,
+)
 
 
 class _CallOnLoad:

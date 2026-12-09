@@ -27,7 +27,7 @@ tree the same modules live under ``cosmos_framework.data.generator.*``.
 from hydra.core.config_store import ConfigStore
 
 from cosmos_framework.configs.base.defaults.reasoner import create_qwen2_tokenizer_with_download
-from cosmos_framework.data.generator.joint_dataloader import (
+from cosmos_framework.datasets.generator.joint_dataloader import (
     PackingDataLoader,
     RankPartitionedDataLoader,
 )
