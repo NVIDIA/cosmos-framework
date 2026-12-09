@@ -20,6 +20,40 @@ tested on an A100 80GB; other GPUs with compute capability 8.0 or newer (native 
 accepted with a warning, and older GPUs such as V100 or T4 are refused. Multi-GPU sharding of the NF4 base is not supported, and
 validation refuses it, along with any silent fallback to a dense base.
 
+## Replicated data parallelism
+
+Each worker loads the verified frozen base on its local GPU. The trainer synchronizes the
+trainables at startup and averages their gradients before clipping and stepping the optimizer.
+This includes trainable action experts, projections and head parameters. Tensor storage and
+quantizer metadata remain local. The single-GPU measurements below apply to the original recipes.
+
+For Qwen, use one launcher process per GPU and set the replica degree to the total world size.
+With the same model, processor and data overrides as the single-device recipe, this example retains
+eight examples per optimizer update on four GPUs.
+
+```bash
+torchrun --standalone --nproc-per-node=4 -m cosmos_framework.posttrain.entrypoints.sft \
+    --config cosmos_framework/posttrain/configs/sft_qwen3_vl_8b_qlora.py -- \
+    model.parallelism.dp_replicate=4 model.parallelism.dp_shard=1 \
+    rl.micro_batch_size=1 rl.grad_accum=2 rl.data.continuous_shards=true \
+    model.model_config.adapter.rank=32 model.model_config.adapter.alpha=64 \
+    model.model_config.activation_checkpointing=none
+```
+
+With `continuous_shards`, workers stride through successive shuffled epochs, including the final
+partial global batch of each epoch. Their rank cursors reconstruct the same next rows on resume.
+For Alpamayo and GR00T, add `rl.replicated_data_parallel=true` to the action SFT commands below and
+launch one process per GPU. Microbatch one and accumulation one produce a global batch of four on
+four GPUs. Action SFT currently requires complete global batches per epoch. The primary rank scores
+each validation row once and restores its training RNG and module modes. Exact training resume
+requires the saved world size. A single-device evaluator can reconstruct the unsharded model from
+a replicated checkpoint or portable artifact.
+
+On two nodes with two workers each, start one `torchrun --nnodes=2 --nproc-per-node=2` launcher
+per node under the site's launcher, with the same reachable c10d rendezvous endpoint and ID.
+Set `COSMOS_QLORA_METRICS_FILE` to collect phase-specific allocator and host readings. Each rank
+appends its rank number to the file stem. Compare the maximum across workers for each precision arm.
+
 ## Install
 
 NF4 needs the optional `qlora` dependency group (bitsandbytes 0.49.2) of the Posttrain
