@@ -38,6 +38,7 @@ import asyncio
 import json
 from pathlib import Path
 from typing import Annotated
+from urllib.parse import urlsplit
 
 import openai
 import pydantic
@@ -45,7 +46,7 @@ import tyro
 from tqdm import tqdm
 
 from cosmos_framework.inference.preprocessing.omni_requests import OmniSampleOverrides
-from cosmos_framework.inference.preprocessing.requests import VIDEO_EXTENSIONS
+from cosmos_framework.inference.preprocessing.requests import VIDEO_EXTENSIONS, sample_output_dir
 from cosmos_framework.runtime.logging import log
 from cosmos_framework.tools.data.sft.structured_caption import (
     assemble_caption_json,
@@ -197,10 +198,14 @@ async def _process_single(
         sample_overrides = OmniSampleOverrides(
             name=name,
             prompt=final_prompt,
-            vision_path=video_ref,
+            vision_path=None if video_ref.startswith("data:") else video_ref,
             output_dir=output_dir,
         )
-        (output_dir / "sample_args.json").write_text(sample_overrides.model_dump_json())
+        receipt = sample_overrides.model_dump(mode="json")
+        if video_ref.startswith("data:"):
+            # Inline videos are valid caption-server inputs; the inference path validator only accepts files and URLs.
+            receipt["vision_path"] = video_ref
+        (output_dir / "sample_args.json").write_text(json.dumps(receipt))
         (output_dir / "caption.txt").write_text(final_prompt)
         (output_dir / "caption.json").write_text(json.dumps(caption_json, indent=2, ensure_ascii=False))
 
@@ -249,16 +254,25 @@ def _read_manifest_entries(input_files: list[Path]) -> list[tuple[str, str, dict
         else:
             data = json.loads(text)
             entries = data if isinstance(data, list) else [data]
-        for e in entries:
+        for index, e in enumerate(entries):
             vp = e.get("vision_path")
             name = e.get("name")
             if not vp:
                 log.warning(f"Skipping entry with no vision_path: {name or '?'}")
                 continue
-            if Path(vp).suffix.lower() not in VIDEO_EXTENSIONS:
-                log.warning(f"Skipping '{name or vp}': vision_path is not a video ({Path(vp).suffix})")
+            if vp.startswith("data:"):
+                header, comma, payload = vp.partition(",")
+                mime = header[5:].partition(";")[0].lower()
+                is_video = bool(comma and payload and mime.startswith("video/") and mime[6:])
+                default_name = f"{path.stem}_{index}"
+            else:
+                video_path = Path(urlsplit(vp).path if "://" in vp else vp)
+                is_video = video_path.suffix.lower() in VIDEO_EXTENSIONS
+                default_name = video_path.stem
+            if not is_video:
+                log.warning(f"Skipping entry {index} in {path}: vision_path is not a video")
                 continue
-            items.append((name or Path(vp).stem, vp, e.get("media")))
+            items.append((name or default_name, vp, e.get("media")))
     return items
 
 
@@ -283,6 +297,12 @@ def _collect_video_items(args: Args) -> list[tuple[str, str, dict | None]]:
 
     if not items:
         raise ValueError("No video inputs found. Provide --input_files (-i) or --video (-v).")
+    destinations: set[Path] = set()
+    for name, _, _ in items:
+        destination = sample_output_dir(args.output_dir, name, allow_nested=True).resolve()
+        if destination in destinations:
+            raise ValueError(f"Duplicate sample output name: {name!r}")
+        destinations.add(destination)
     return items
 
 

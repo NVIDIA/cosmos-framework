@@ -5,6 +5,9 @@
 import torch
 import torch.distributed as dist
 
+# Match the draw granularity used by checkpoints produced in each distribution.
+_DRAW_PACK_PER_ITEM = True
+
 
 class ParallelNoise:
     """Replay CP0's random stream while preserving each rank's original RNG advancement.
@@ -49,16 +52,8 @@ class ParallelNoise:
         return noise
 
     def randn_like_many(self, values: list[torch.Tensor]) -> list[torch.Tensor]:  # list[[*shape]] -> list[[*shape]]
-        """Draw per item for seeded replay, or in one float32 buffer for unseeded training.
-
-        A pack of a few hundred items otherwise launches one RNG kernel per item (two on a
-        non-source rank). The stream is replayed exactly as ``randn_like`` replays it, so CP
-        ranks still hold identical noise; the values differ from per-item draws because a
-        single draw advances the generator once.
-        """
-        # Historical seeded runs draw once per item. A flat draw changes the
-        # CUDA generator offsets for every item after the first.
-        if self.generator is not None:
+        """Draw float32 noise using the pack layout of this distribution's training stream."""
+        if _DRAW_PACK_PER_ITEM:
             return [self.randn_like(value) for value in values]
         if not values:
             return []

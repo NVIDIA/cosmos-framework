@@ -1,7 +1,7 @@
 {
  "_destination_dir": "cosmos_framework",
- "_file_count": 2556,
- "_generated_at": "2026-12-08T09:39:56Z",
+ "_file_count": 2557,
+ "_generated_at": "2026-12-09T02:38:58Z",
  "_source_dir": "projects/cosmos3/cosmos_framework",
  "files": {
   "projects/cosmos3/cosmos_framework/__init__.py": {
@@ -5530,7 +5530,7 @@
   },
   "projects/cosmos3/cosmos_framework/inference/preprocessing/omni_requests.py": {
    "destination": "cosmos_framework/inference/preprocessing/omni_requests.py",
-   "sha256": "d62db9a2f20ef20598bd575ea8fc5e6a9ba70af306e3d38c25d87423c29e6c04"
+   "sha256": "af21cb4e99f89b40507acd9df0eca62265eb967492e0e786239cb786b2397743"
   },
   "projects/cosmos3/cosmos_framework/inference/preprocessing/omni_requests_legacy_fields_test.py": {
    "destination": "cosmos_framework/inference/preprocessing/omni_requests_legacy_fields_test.py",
@@ -8678,7 +8678,11 @@
   },
   "projects/cosmos3/cosmos_framework/tools/data/sft/caption_from_video.py": {
    "destination": "cosmos_framework/tools/data/sft/caption_from_video.py",
-   "sha256": "c26186c9feecbb2e58373985618e46dd3cfa69433485d2d4d0c73a6e9954c86b"
+   "sha256": "913ba08da988a4c959b6f06d1b5a42da939ba92ba09f027cf85a454691acc85b"
+  },
+  "projects/cosmos3/cosmos_framework/tools/data/sft/caption_from_video_test.py": {
+   "destination": "cosmos_framework/tools/data/sft/caption_from_video_test.py",
+   "sha256": "dbbae18411d501d32eaed18bef53c167d6090d96e0228bca00c9cd01c3dc9e9a"
   },
   "projects/cosmos3/cosmos_framework/tools/data/sft/captions_to_sft_jsonl.py": {
    "destination": "cosmos_framework/tools/data/sft/captions_to_sft_jsonl.py",
@@ -9802,11 +9806,11 @@
   },
   "projects/cosmos3/cosmos_framework/trainer/pipelines/mot/parallel_noise.py": {
    "destination": "cosmos_framework/trainer/pipelines/mot/parallel_noise.py",
-   "sha256": "87501d8bf8c447c98faec9e7aeed218aff2178ec2198017bc0f97aa05551449f"
+   "sha256": "929f6f86f4ee3b306f1c85ea8571815e19d9d24bee5120f97d3a71227344043f"
   },
   "projects/cosmos3/cosmos_framework/trainer/pipelines/mot/parallel_noise_test.py": {
    "destination": "cosmos_framework/trainer/pipelines/mot/parallel_noise_test.py",
-   "sha256": "13f70154475a2671f5c0acbb9ce196ed056a1268e13a922be5ccf5d21f573b5f"
+   "sha256": "092ac9c3da425bdab5b86498fc5b7ca801b6b90e02ddbba062ee1ef70b7806d5"
   },
   "projects/cosmos3/cosmos_framework/trainer/pipelines/mot/pipeline.py": {
    "destination": "cosmos_framework/trainer/pipelines/mot/pipeline.py",

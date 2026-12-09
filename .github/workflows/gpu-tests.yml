@@ -514,7 +514,7 @@ jobs:
           export LD_LIBRARY_PATH=
           export COSMOS_DOWNLOAD_CACHE_DIR="$RUNNER_WORKSPACE/cosmos_input_cache"
           uv run --all-extras --group=cu128-train python -m pytest -v -s \
-            cosmos_framework/ -o addopts= -m L0 --skip-mapped-non-gpu-tests \
+            cosmos_framework/ tests/kv_cache_test.py -o addopts= -m L0 --skip-mapped-non-gpu-tests \
             --ignore=cosmos_framework/posttrain \
             --deselect cosmos_framework/model/attention/attention_test.py::test_two_way_attention_flex_matches_dense_across_batch_shapes
 

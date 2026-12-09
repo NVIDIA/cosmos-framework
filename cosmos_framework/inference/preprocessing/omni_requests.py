@@ -3452,7 +3452,8 @@ class OmniSampleOverrides(
         # Published Edge video requests default to five seconds at 24 FPS.
         # Keep explicit frame counts and the action and reasoner request contracts.
         if (
-            "num_frames" not in overrides
+            self.defaults_file is None
+            and "num_frames" not in overrides
             and sample_meta.vision_mode == VisionMode.VIDEO
             and not sample_meta.model_mode.is_action
             and not sample_meta.model_mode.is_reasoner

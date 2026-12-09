@@ -13,6 +13,17 @@ from torch.multiprocessing import spawn
 from cosmos_framework.trainer.pipelines.mot.parallel_noise import ParallelNoise
 
 
+def _flat_reference(shapes: tuple[tuple[int, ...], ...], generator: torch.Generator) -> torch.Tensor:
+    return torch.randn(sum(torch.Size(shape).numel() for shape in shapes), device=generator.device, generator=generator)
+
+
+def _per_item_reference(shapes: tuple[tuple[int, ...], ...], generator: torch.Generator) -> torch.Tensor:
+    return torch.cat([torch.randn(shape, device=generator.device, generator=generator).reshape(-1) for shape in shapes])
+
+
+_reference_pack = _per_item_reference
+
+
 def _noise_replay_check(rank: int, rendezvous: str) -> None:
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=90))
@@ -31,18 +42,12 @@ def _noise_replay_check(rank: int, rendezvous: str) -> None:
                 actual = noise.randn_like(torch.empty(shape))  # [*shape]
                 expected = torch.randn(shape, generator=expected_root)  # [*shape]
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-            # The seeded path replays historical per-item draws. The unseeded path batches them.
             shapes = ((2, 3), (0,), (1234,), (3, 5))
-            total = sum(torch.Size(shape).numel() for shape in shapes)
             if not deterministic:
-                torch.randn(total, generator=expected_local)  # [N]
+                _reference_pack(shapes, expected_local)
             many = noise.randn_like_many([torch.empty(shape) for shape in shapes])  # list[[*shape]]
             assert [value.shape for value in many] == [torch.Size(shape) for shape in shapes]
-            expected_many = (
-                torch.cat([torch.randn(shape, generator=expected_root).reshape(-1) for shape in shapes])
-                if deterministic
-                else torch.randn(total, generator=expected_root)
-            )
+            expected_many = _reference_pack(shapes, expected_root)
             torch.testing.assert_close(
                 torch.cat([value.reshape(-1) for value in many]),
                 expected_many,
@@ -76,30 +81,37 @@ def _cuda_noise_replay_check(rank: int, rendezvous: str) -> None:
     try:
         group = dist.group.WORLD
         assert group is not None
-        torch.cuda.manual_seed(301 + rank)
-        expected_local = torch.Generator(device=device).manual_seed(301 + rank)
-        expected_root = torch.Generator(device=device).manual_seed(301)
-        noise = ParallelNoise(device, group, iteration=7)
-        for shape in ((1,), (0,), (2, 3), (1234,), (1, 8, 3, 17, 13)):
-            torch.randn(shape, device=device, generator=expected_local)  # [*shape]
-            actual = noise.randn_like(torch.empty(shape, device=device))  # [*shape]
-            expected = torch.randn(shape, device=device, generator=expected_root)  # [*shape]
-            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         shapes = ((1,), (0,), (2, 3), (1234,), (1, 8, 3, 17, 13))
-        total = sum(torch.Size(shape).numel() for shape in shapes)
-        torch.randn(total, device=device, generator=expected_local)  # [N]
-        many = noise.randn_like_many([torch.empty(shape, device=device) for shape in shapes])  # list[[*shape]]
-        assert [value.shape for value in many] == [torch.Size(shape) for shape in shapes]
-        torch.testing.assert_close(
-            torch.cat([value.reshape(-1) for value in many]),
-            torch.randn(total, device=device, generator=expected_root),
-            rtol=0,
-            atol=0,
-        )  # [N]
-        torch.testing.assert_close(
-            torch.rand(8, device=device), torch.rand(8, device=device, generator=expected_local), rtol=0, atol=0
-        )  # [8]
+        for deterministic, iteration in ((True, 7), (True, None), (False, 7)):
+            torch.use_deterministic_algorithms(deterministic)
+            torch.cuda.manual_seed(301 + rank)
+            seeded = deterministic and iteration is not None
+            expected_local = torch.Generator(device=device).manual_seed(301 + rank)
+            expected_root = torch.Generator(device=device).manual_seed(
+                iteration * 65536 + 32768 if deterministic and iteration is not None else 301
+            )
+            noise = ParallelNoise(device, group, iteration=iteration)
+            for shape in shapes:
+                if not seeded:
+                    torch.randn(shape, device=device, generator=expected_local)
+                actual = noise.randn_like(torch.empty(shape, device=device))
+                expected = torch.randn(shape, device=device, generator=expected_root)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            for pack in (shapes, shapes[::-1]):
+                values = [torch.empty(shape, device=device) for shape in pack]
+                many = noise.randn_like_many(values)
+                assert [v.shape for v in many] == [v.shape for v in values]
+                torch.testing.assert_close(
+                    torch.cat([v.reshape(-1) for v in many]), _reference_pack(pack, expected_root), rtol=0, atol=0
+                )
+                if not seeded:
+                    _reference_pack(pack, expected_local)
+            assert noise.randn_like_many([]) == []
+            torch.testing.assert_close(
+                torch.rand(8, device=device), torch.rand(8, device=device, generator=expected_local), rtol=0, atol=0
+            )
     finally:
+        torch.use_deterministic_algorithms(False)
         dist.destroy_process_group()
 
 
