@@ -81,9 +81,10 @@ Before the first command of any variant — including a `DEMO=1` run:
 
 ## Bundled assets
 
-| Asset  | Path | Used by                                                                                                                           |
-| ------ | ---- | --------------------------------------------------------------------------------------------------------------------------------- |
-| (none) | —    | the notebooks reference no files; calibration prompts and the I2V fallback images are datasets fetched at run time (item 3 above) |
+| Asset                     | Path                          | Used by                                                                                                                                 |
+| ------------------------- | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| (none)                    | —                             | the notebooks reference no files; calibration prompts and the I2V fallback images are datasets fetched at run time (item 3 above)       |
+| Transfer-Auto CPU fixture | `assets/transfer-auto-smoke/` | Variant 4 CPU check (`references/quantize-transfer-auto.md`): synthetic checkpoint, two calibration shard files and an export inspector |
 
 ## Model sizes vs GPU
 
