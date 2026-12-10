@@ -140,22 +140,6 @@ def filter_attention_backends(default_backends: list[str], opt_in_backends: Sequ
     return parse_backend_filter(env_var_value, default_backends, opt_in_backends=opt_in_backends)
 
 
-def is_attention_backend_allowed(backend: str) -> bool:
-    """
-    Returns whether a backend is permitted by COSMOS_ATTN_BACKENDS, independently of whether
-    it appears in any default list.
-
-    True when no filter is set; with a ban list, `f"-{backend}" not in bans`; with an
-    allow list, `backend in allows`. A mixed ban/allow list raises a ValueError.
-    """
-    bans, allows = _split_backend_filter(os.environ.get("COSMOS_ATTN_BACKENDS"))
-    if bans:
-        return f"-{backend}" not in bans
-    if allows:
-        return backend in allows
-    return True
-
-
 def filter_multi_dim_attention_backends(default_backends: list[str]) -> list[str]:
     env_var_value = os.environ.get("COSMOS_ATTN_BACKENDS_MULTIDIM")
     return parse_backend_filter(env_var_value, default_backends)

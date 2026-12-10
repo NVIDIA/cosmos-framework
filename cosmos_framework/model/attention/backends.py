@@ -24,7 +24,6 @@ from cosmos_framework.model.attention.support import get_arch_tag
 from cosmos_framework.model.attention.support.environment import (
     filter_attention_backends,
     filter_multi_dim_attention_backends,
-    is_attention_backend_allowed,
 )
 from cosmos_framework.model.attention.support.safe_ops import log
 from cosmos_framework.model.attention.support.safe_ops.functools import lru_cache
@@ -119,7 +118,7 @@ def is_backend_compatible(
     )
 
 
-def get_backend_list(arch_tag: int) -> list[str]:
+def get_backend_list(arch_tag: int, *, is_exporting: bool = False) -> list[str]:
     """
     Returns list of supported backends according to arch tag (attention.utils.get_arch_tag).
     Backends are ordered by rollout priority and known performance, so that the first
@@ -131,17 +130,18 @@ def get_backend_list(arch_tag: int) -> list[str]:
     Parameters:
         arch_tag (int): Arch tag for the current CUDA device. Example: 80 for A100, 90 for H100.
 
+        is_exporting (bool): whether the call runs under ``torch.export``. When True, ``sdpa``
+            heads the list because the fused backends' ops have no ONNX translation.
+
     Returns:
-        backend_list (list[str]): a list of backend names (string). Empty if device is not supported.
+        backend_list (list[str]): a list of backend names (string).
 
     """
 
     if arch_tag < 75:
         log.debug(f"Minimum architecture supported for Attention is 75, got {arch_tag=}.")
-        return []
-
-    default_backends = []
-    if arch_tag == 90:
+        default_backends = []
+    elif arch_tag == 90:
         default_backends = [
             "flash3",
             "flash4",
@@ -172,8 +172,10 @@ def get_backend_list(arch_tag: int) -> list[str]:
     else:
         default_backends = ["natten"]
 
-    # Apply environment variable filtering. "sdpa" is opt-in only: COSMOS_ATTN_BACKENDS
-    # accepts it by name, but no default list ever includes it.
+    # Prefer SDPA during export because fused backend ops have no ONNX translation.
+    # Outside export, SDPA is available only by explicit opt-in.
+    if is_exporting:
+        return filter_attention_backends(["sdpa", *default_backends])
     return filter_attention_backends(default_backends, opt_in_backends=("sdpa",))
 
 
@@ -256,34 +258,8 @@ def choose_backend(
             return backend
         return None
 
-    # While exporting (torch.export / ONNX), prefer SDPA: the fused backends' ops have no ONNX
-    # translation, whereas F.scaled_dot_product_attention exports cleanly and TensorRT fuses it.
-    # The preference follows COSMOS_ATTN_BACKENDS like the arch list below, and is checked
-    # before it so it also applies on devices with no supported fused backend.
-    if (
-        is_exporting
-        and is_attention_backend_allowed("sdpa")
-        and is_backend_compatible(
-            backend="sdpa",
-            query_shape=query_shape,
-            key_shape=key_shape,
-            value_shape=value_shape,
-            dtype=dtype,
-            device=device,
-            requires_grad=requires_grad,
-            is_causal=is_causal,
-            causal_type=causal_type,
-            is_varlen=is_varlen,
-            deterministic=deterministic,
-            return_lse=return_lse,
-            is_compiling=is_compiling,
-            raise_error=False,
-        )
-    ):
-        return "sdpa"
-
     arch_tag = get_arch_tag(device)
-    backend_list = get_backend_list(arch_tag)
+    backend_list = get_backend_list(arch_tag, is_exporting=is_exporting)
     for backend in backend_list:
         if is_backend_compatible(
             backend=backend,

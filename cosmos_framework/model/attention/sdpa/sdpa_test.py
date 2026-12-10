@@ -142,7 +142,6 @@ def test_choose_backend_exporting_varlen_not_sdpa():
     "env_value,expected",
     [
         ("-sdpa", None),  # banned: export must not pick it
-        ("cudnn", None),  # allow-list without sdpa: not picked
         ("sdpa", "sdpa"),  # allow-list with the opt-in name: picked
     ],
 )
@@ -152,10 +151,33 @@ def test_choose_backend_export_respects_env_filter(monkeypatch, env_value, expec
 
 
 @pytest.mark.CPU
+def test_choose_backend_export_respects_env_filter_cudnn(monkeypatch):
+    # "cudnn" is only a valid allow-list name on an arch whose default list contains it.
+    monkeypatch.setenv("COSMOS_ATTN_BACKENDS", "cudnn")
+    monkeypatch.setattr("cosmos_framework.model.attention.backends.get_arch_tag", lambda device: 90)
+    assert _choose(is_exporting=True) != "sdpa"
+
+
+@pytest.mark.CPU
 def test_choose_backend_export_mixed_filter_raises(monkeypatch):
     monkeypatch.setenv("COSMOS_ATTN_BACKENDS", "-sdpa,cudnn")
     with pytest.raises(ValueError, match="Cannot mix ban-list"):
         _choose(is_exporting=True)
+
+
+@pytest.mark.CPU
+@pytest.mark.parametrize("is_exporting", [False, True])
+def test_choose_backend_rejects_unknown_allow_list_name(monkeypatch, is_exporting):
+    monkeypatch.setenv("COSMOS_ATTN_BACKENDS", "sdpa,definitely_a_typo")
+    with pytest.raises(ValueError, match=r"Invalid backend.*definitely_a_typo"):
+        _choose(is_exporting=is_exporting)
+
+
+@pytest.mark.CPU
+def test_frontend_attention_eager_cpu_sdpa_opt_in(monkeypatch):
+    monkeypatch.setenv("COSMOS_ATTN_BACKENDS", "sdpa")
+    q, k, v = torch.randn(3, 1, 4, 2, 32).unbind()
+    torch.testing.assert_close(attention(q, k, v), attention(q, k, v, backend="sdpa"))
 
 
 @pytest.mark.CPU
@@ -204,13 +226,13 @@ def test_frontend_attention_exports_to_sdpa():
         (True, CausalType.TopLeft),
     ],
 )
-def test_frontend_attention_onnx_parity(tmp_path, scale, is_causal, causal_type):
+def test_frontend_attention_onnx_parity(scale, is_causal, causal_type):
     """A dense frontend.attention call exported through torch.onnx must match the eager
     backend on every dynamic K/V length -- including a negative scale, which the exporter
     folds through sqrt(scale) and would otherwise emit as NaN."""
     pytest.importorskip("onnx")
     pytest.importorskip("onnxscript")
-    ort = pytest.importorskip("onnxruntime")
+    from onnx.reference import ReferenceEvaluator
 
     class _Attention(torch.nn.Module):
         def forward(self, query, key, value):
@@ -222,24 +244,22 @@ def test_frontend_attention_onnx_parity(tmp_path, scale, is_causal, causal_type)
     v = torch.randn(1, 8, 2, 32)  # [B,S_kv,H_kv,D_v]
     kv_len = torch.export.Dim("kv_len", min=2, max=128)
 
-    onnx_path = tmp_path / "sdpa_attention.onnx"
     onnx_prog = torch.onnx.export(
         _Attention(),
         (q, k, v),
         dynamo=True,
         dynamic_shapes={"query": None, "key": {1: kv_len}, "value": {1: kv_len}},
     )
-    onnx_prog.save(onnx_path)
-    sess = ort.InferenceSession(str(onnx_path))
-    input_names = [i.name for i in sess.get_inputs()]
+    evaluator = ReferenceEvaluator(onnx_prog.model_proto)
 
     for seqlen_kv in (8, 16):
         k_i = torch.randn(1, seqlen_kv, 2, 32)
         v_i = torch.randn(1, seqlen_kv, 2, 32)
-        out_ort = torch.from_numpy(sess.run(None, {n: t.numpy() for n, t in zip(input_names, [q, k_i, v_i])})[0])
+        inputs = {"query": q.numpy(), "key": k_i.numpy(), "value": v_i.numpy()}
+        out_onnx = torch.from_numpy(evaluator.run(None, inputs)[0])
         out_eager = attention(q, k_i, v_i, is_causal=is_causal, causal_type=causal_type, scale=scale, backend="sdpa")
-        assert not torch.isnan(out_ort).any()
-        torch.testing.assert_close(out_ort, out_eager, rtol=1e-4, atol=1e-5)
+        assert not torch.isnan(out_onnx).any()
+        torch.testing.assert_close(out_onnx, out_eager, rtol=1e-4, atol=1e-5)
 
 
 @pytest.mark.GPU
