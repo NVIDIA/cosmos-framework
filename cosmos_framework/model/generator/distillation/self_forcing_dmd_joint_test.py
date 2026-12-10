@@ -18,19 +18,19 @@ import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
 
 from cosmos_framework.callbacks.sigma_loss_analysis import SigmaLossAnalysis
-from cosmos_framework.data.generator.sequence_packing import SequencePlan
-from cosmos_framework.data.generator.sequence_packing.sequence import ModalityData, PackedSequence
+from cosmos_framework.data.sequence_packing.common.sequence import SequencePlan
+from cosmos_framework.data.sequence_packing.common.sequence import ModalityData, PackedSequence
 from cosmos_framework.model.generator.distillation import self_forcing_dmd_joint as joint
 from cosmos_framework.model.generator.distillation.self_forcing_dmd_joint import (
     JointRollout,
     JointSelfForcingDMDModel,
     active_mean_square,
 )
-from cosmos_framework.model.generator.mot.causal_cosmos3_vfm_network import build_interactive_multiview_mask_items
-from cosmos_framework.model.generator.omni_mot_causal_model import OmniMoTCausalModel
-from cosmos_framework.model.generator.omni_mot_model import OmniMoTModel
-from cosmos_framework.model.generator.utils.data_and_condition import GenerationDataClean, GenerationDataNoised
-from cosmos_framework.trainer.distillation import DistillationTrainer
+from cosmos_framework.model.mot.causal.network import build_interactive_multiview_mask_items
+from cosmos_framework.trainer.pipelines.interactive.pipeline import InteractiveMoTPipeline as OmniMoTCausalModel
+from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline as OmniMoTModel
+from cosmos_framework.data.generator.conditioning.data_and_condition import GenerationDataClean, GenerationDataNoised
+from cosmos_framework.trainer.interactive import DistillationTrainer
 
 pytestmark = [pytest.mark.gpus(0)]
 
@@ -697,7 +697,7 @@ class DistributedNoiseJointModel(AnalyticJointModel):
 def _distributed_joint_noise_worker(rank: int, rendezvous: str, data: GenerationDataClean, plans: list) -> None:
     # The model import initializes the loss package before RectifiedFlow; direct
     # module-level import would enter the legacy loss-package import cycle.
-    from cosmos_framework.model.generator.diffusion.rectified_flow import RectifiedFlow
+    from cosmos_framework.generation.diffusion.process import RectifiedFlow
 
     patches = pytest.MonkeyPatch()
     _install_analytic_replay(patches)

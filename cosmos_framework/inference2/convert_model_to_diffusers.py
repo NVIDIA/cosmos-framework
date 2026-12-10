@@ -78,6 +78,8 @@ def _build_public_export_model_config(model_dict: dict[str, Any]) -> dict[str, A
     quantization = public_model_dict.get("config", {}).pop("quantization", None)
     if quantization is not None:
         quantization_values = {key: value for key, value in quantization.items() if key not in {"_type", "_target_"}}
+        if quantization_values.get("_target") == "quantization_config":
+            del quantization_values["_target"]
         disabled_quantization = {
             "exclude_regex": [],
             "include_regex": [],

@@ -7,7 +7,7 @@ import pytest
 import torch
 from torch.utils.checkpoint import checkpoint
 
-from cosmos_framework.model.generator.mot import multiview_maskless_attention as maskless
+from cosmos_framework.model.mot.attention import multiview_maskless_attention as maskless
 
 
 def _reference(query, key, value):

@@ -22,18 +22,18 @@ from cosmos_framework.data.generator.action.lance.lance_action_dataset import (
     TargetFps,
     resolve_lance_action_mode,
 )
-from cosmos_framework.data.generator.action.utils.action_processing import (
+from cosmos_framework.datasets.generator.action.utils.action_processing import (
     ActionNormalizer,
     make_pose_action_scale_normalizer,
 )
-from cosmos_framework.data.generator.action.utils.domain_utils import get_domain_id
-from cosmos_framework.data.generator.action.utils.pose_utils import (
+from cosmos_framework.datasets.generator.action.utils.domain_utils import get_domain_id
+from cosmos_framework.datasets.generator.action.utils.pose_utils import (
     PoseConvention,
     RotationConvention,
     build_abs_pose_from_components,
     pose_abs_to_rel,
 )
-from cosmos_framework.data.generator.action.utils.unified_action_schema import UnifiedActionMapping, ego_pose_mapping
+from cosmos_framework.datasets.generator.action.utils.unified_action_schema import UnifiedActionMapping, ego_pose_mapping
 from cosmos_framework.data.generator.lance.lance_action_source import (
     ACTION_SOURCE_CAPTION_COLUMNS,
     LanceActionDatasetSpec,

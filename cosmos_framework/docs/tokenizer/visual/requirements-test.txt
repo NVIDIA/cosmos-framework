@@ -1,0 +1,3 @@
+# Tokenizer test dependencies intentionally absent from the root uv project.
+# Use with: uv run --with-requirements projects/cosmos3/tokenizer/uniae/requirements-test.txt pytest ...
+ftfy==6.3.1

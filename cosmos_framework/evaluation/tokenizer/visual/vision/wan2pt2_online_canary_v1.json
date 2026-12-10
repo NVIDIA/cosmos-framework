@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "label": "wan2.2 baseline",
+  "recon_model": "wan2pt2",
+  "checkpoint": "s3://bucket/pretrained/tokenizers/video/wan2pt2/Wan2.2_VAE.pth",
+  "checkpoint_sha256": "20eb789667fa5e60e7516bf509512f6cb61f01b0aa0695eadaea930c13892b36",
+  "precision": "bfloat16",
+  "selection_manifest": "online_canary_v1.json",
+  "source_bundle_manifest_sha256": "5b9cf3d905f74b7ac2c68071f2b07da922b119da84a35eb4e8649b04ec99cd27",
+  "source_bundle_sha256_manifest_sha256": "540fc7b5baee1758425d18ebc5d8fc5dba3c6a2bbe0526454ed84099c4b854f2",
+  "sample_count": 240,
+  "metrics": {
+    "val_vision/depth/d1": 0.9849913607944507,
+    "val_vision/depth/absrel": 0.06576426614309235,
+    "val_vision/normal/mean_deg": 6.159581430256367,
+    "val_vision/seg/ade20k_miou": 97.88299421133608,
+    "val_vision/seg/cityscapes_miou": 98.81387381300884
+  }
+}

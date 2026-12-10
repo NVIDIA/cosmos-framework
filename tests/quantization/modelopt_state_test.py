@@ -83,7 +83,7 @@ def tiny_reasoner(device="cpu"):
 
 
 def tiny_edge_config():
-    from cosmos_framework.model.generator.reasoner.cosmos3_edge.configuration_cosmos3_edge import Cosmos3EdgeConfig
+    from cosmos_framework.model.reasoner.edge.configuration_cosmos3_edge import Cosmos3EdgeConfig
 
     return Cosmos3EdgeConfig(
         text_config={
@@ -108,7 +108,7 @@ def tiny_edge_config():
 
 
 def tiny_edge():
-    from cosmos_framework.model.generator.reasoner.cosmos3_edge.modeling_cosmos3_edge import (
+    from cosmos_framework.model.reasoner.edge.modeling_cosmos3_edge import (
         Cosmos3EdgeForConditionalGeneration,
     )
 

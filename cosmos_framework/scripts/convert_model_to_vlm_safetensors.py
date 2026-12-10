@@ -45,6 +45,7 @@ from cosmos_framework.inference.args import OmniSetupOverrides
 from cosmos_framework.inference.common.args import CheckpointOverrides, ResolvedPath
 from cosmos_framework.inference.model import (
     Cosmos3OmniModel,
+    _diffusers_to_net_key,
     _diffusers_weight_map,
     _is_diffusers_checkpoint,
 )
@@ -75,29 +76,26 @@ def _remap_to_qwen3vl(key: str) -> str | None:
     return None
 
 
-def _load_vision_state(checkpoint_path: Path) -> dict[str, torch.Tensor]:
-    """Read the checkpoint's Qwen3-VL-shaped visual tower as ``model.visual.*``.
+def _load_diffusers_vlm_state(checkpoint_path: Path) -> dict[str, torch.Tensor]:
+    """Read the language and visual tensors directly from the published shards."""
+    keys_by_file: dict[str, list[tuple[str, str]]] = collections.defaultdict(list)
+    for key, shard in _diffusers_weight_map(checkpoint_path).items():
+        if shard.startswith(_VISION_ENCODER_PREFIX):
+            target = "model.visual." + key
+        else:
+            net_key = _diffusers_to_net_key(key, shard)
+            target = _remap_to_qwen3vl("net." + net_key) if net_key else None
+        if target is not None:
+            keys_by_file[shard].append((key, target))
 
-    The visual tower ships as a standalone ``vision_encoder/`` tree in the
-    diffusers checkpoint and is absent from the generation model's state dict,
-    so it must be loaded directly from the safetensors shards. Its tensor names
-    already match Qwen3VL's visual tower verbatim, so they only need the
-    ``model.visual.`` prefix. Returns ``{}`` for non-diffusers checkpoints or
-    checkpoints that ship no vision tower (e.g. Text2Image / Image2Video).
-    """
-    if not _is_diffusers_checkpoint(checkpoint_path):
-        return {}
-    weight_map = _diffusers_weight_map(checkpoint_path)
-    keys_by_file: dict[str, list[str]] = collections.defaultdict(list)
-    for diff_key, rel_path in weight_map.items():
-        if rel_path.startswith(_VISION_ENCODER_PREFIX):
-            keys_by_file[rel_path].append(diff_key)
-    vision_state: dict[str, torch.Tensor] = {}
-    for rel_path, diff_keys in keys_by_file.items():
-        with safe_open(str(checkpoint_path / rel_path), framework="pt") as f:
-            for diff_key in diff_keys:
-                vision_state["model.visual." + diff_key] = f.get_tensor(diff_key).to(torch.bfloat16)
-    return vision_state
+    state: dict[str, torch.Tensor] = {}
+    for shard, keys in keys_by_file.items():
+        with safe_open(str(checkpoint_path / shard), framework="pt") as tensors:
+            for key, target in keys:
+                if target in state:
+                    raise ValueError(f"Multiple source tensors map to {target}")
+                state[target] = tensors.get_tensor(key).to(torch.bfloat16)
+    return state
 
 
 class Args(pydantic.BaseModel):
@@ -113,25 +111,18 @@ def convert_model_to_vlm_safetensors(args: Args) -> None:
     print(f"Loading Cosmos3 checkpoint via CheckpointOverrides...")
     cosmos3_config = args.checkpoint.build_checkpoint(checkpoints=OmniSetupOverrides.CHECKPOINTS)
     cosmos3_path = Path(cosmos3_config.download_checkpoint())
-    cosmos3_model = Cosmos3OmniModel.from_pretrained_dcp(cosmos3_path)
-    cosmos3_state = get_model_state_dict(cosmos3_model.model)
-
-    lm_state: dict[str, torch.Tensor] = {}
-    for k, v in cosmos3_state.items():
-        new_k = _remap_to_qwen3vl(k)
-        if new_k is not None and isinstance(v, torch.Tensor):
-            lm_state[new_k] = v
-    del cosmos3_state, cosmos3_model
-
-    # The visual tower is a standalone tree in the checkpoint, not part of the
-    # generation model's state dict, so load it directly. Empty when the
-    # checkpoint ships no vision tower (keeps Qwen3-VL's tower in that case).
-    vision_state = _load_vision_state(cosmos3_path)
-    lm_state.update(vision_state)
-    print(
-        f"  extracted {len(lm_state)} tensors "
-        f"({len(lm_state) - len(vision_state)} LM + {len(vision_state)} visual)"
-    )
+    if _is_diffusers_checkpoint(cosmos3_path):
+        lm_state = _load_diffusers_vlm_state(cosmos3_path)
+    else:
+        cosmos3_model = Cosmos3OmniModel.from_pretrained_dcp(cosmos3_path)
+        cosmos3_state = get_model_state_dict(cosmos3_model.model)
+        lm_state = {}
+        for key, tensor in cosmos3_state.items():
+            target = _remap_to_qwen3vl(key)
+            if target is not None and isinstance(tensor, torch.Tensor):
+                lm_state[target] = tensor
+        del cosmos3_state, cosmos3_model
+    print(f"Extracted {len(lm_state)} Cosmos3 tensors")
 
     print(f"Loading {args.vlm_model_name} (visual tower + LM defaults, bf16, CPU)...")
     model = Qwen3VLForConditionalGeneration.from_pretrained(

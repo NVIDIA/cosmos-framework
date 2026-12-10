@@ -36,10 +36,10 @@ PINNED_MOE_FORWARD_NOISE_TOLERANCE = ForwardNoiseTolerance(per_token_nats=0.05, 
 
 def native_qwen3_vl_moe_classes() -> tuple[type[Any], type[nn.Module]]:
     """Resolve the vendored MoE config/model without importing it on dense-only paths."""
-    from cosmos_framework.model.generator.reasoner.qwen3_vl_moe.configuration_qwen3_vl_moe import (
+    from cosmos_framework.model.reasoner.qwen3_vl_moe.configuration_qwen3_vl_moe import (
         Qwen3VLMoeConfig,
     )
-    from cosmos_framework.model.generator.reasoner.qwen3_vl_moe.qwen3_vl_moe import (
+    from cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe import (
         Qwen3VLMoeForConditionalGeneration,
     )
 
@@ -58,7 +58,7 @@ def override_qwen3_vl_moe_for_padded_batches(net: nn.Module) -> int:
     bound on the instance (no class swap, so ``type(module)`` and the state dict are untouched) and
     must run before activation checkpointing/FSDP wrapping.
     """
-    from cosmos_framework.model.generator.reasoner.qwen3_vl_moe.qwen3_vl_moe import (
+    from cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe import (
         Qwen3VLMoeTextSparseMoeBlock,
     )
 
@@ -202,7 +202,7 @@ class Qwen3VLMoePolicy(Qwen3VLPolicy):
         self._replay_pinned_extent = (0, 0)  # (unpadded token rows, blocks) of the current pin
 
     def _adapted_blocks(self) -> list[nn.Module]:
-        from cosmos_framework.model.generator.reasoner.qwen3_vl_moe.qwen3_vl_moe import (
+        from cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe import (
             Qwen3VLMoeTextSparseMoeBlock,
         )
 
@@ -232,7 +232,7 @@ class Qwen3VLMoePolicy(Qwen3VLPolicy):
                 token rows), or is not an integer tensor. Nothing is staged when this raises.
         """
         prepared = super().prepare_policy_batch(batch)
-        from cosmos_framework.model.generator.reasoner.qwen3_vl_moe.qwen3_vl_moe import (
+        from cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe import (
             Qwen3VLMoeTextSparseMoeBlock,
         )
 

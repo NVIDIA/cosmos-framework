@@ -11,7 +11,7 @@ from cosmos_framework.configs.base.experiment.sft.models.nano_model_config impor
 from cosmos_framework.data.generator.action.datasets.action_sft_dataset import (
     get_action_droid_merged_lerobot_sft_dataset,
 )
-from cosmos_framework.data.generator.joint_dataloader import PackingDataLoader, RankPartitionedDataLoader
+from cosmos_framework.datasets.generator.joint_dataloader import PackingDataLoader, RankPartitionedDataLoader
 from cosmos_framework.utils.lazy_config import LazyCall as L
 from cosmos_framework.utils.lazy_config import LazyDict
 

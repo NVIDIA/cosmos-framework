@@ -37,7 +37,7 @@ import torch
 import torch.distributed as dist
 
 from cosmos_framework.utils import log
-from cosmos_framework.utils.callback import Callback
+from cosmos_framework.callbacks.base import Callback
 
 try:  # ImaginaireModel is only needed for type hints.
     from cosmos_framework.model._base import ImaginaireModel

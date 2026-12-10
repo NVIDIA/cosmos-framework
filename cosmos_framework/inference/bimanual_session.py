@@ -13,7 +13,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from cosmos_framework.model.generator.utils.action_stream import ARHistorySnapshot, StreamedActionChunk
+from cosmos_framework.inference.pipelines.action_stream import ARHistorySnapshot, StreamedActionChunk
 
 
 def require_idle_bimanual_model(model: Any) -> None:

@@ -122,7 +122,7 @@ def init_data_packer(
 
 def _load_data_packer_factory(factory_path: str) -> Callable[[], object]:
     """Load one configured factory and report its config path at the failure boundary."""
-    from cosmos_framework.utils.serialization import load_callable
+    from cosmos_framework.runtime.serialization import load_callable
 
     try:
         factory = load_callable(factory_path)

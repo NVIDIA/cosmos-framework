@@ -18,12 +18,12 @@ from cosmos_framework.callbacks.sim_auto_phase_metrics import PhaseMetrics
 from cosmos_framework.callbacks.wall_clock_checkpoint import WallClockCheckpoint
 from cosmos_framework.configs.base.defaults.reasoner import Cosmos3NanoReasoner_VLM_GCP_Config_0517
 from cosmos_framework.configs.simulation.common.auto_rigs import RIG_CATALOGS
-from cosmos_framework.data.generator.local_simulation.dataloader import (
+from cosmos_framework.datasets.generator.local_simulation.dataloader import (
     LocalSimulationDataLoader,
     LocalSimulationJointDataLoader,
 )
 from cosmos_framework.data.generator.local_simulation.dataset import LocalSimulationDataset
-from cosmos_framework.data.generator.local_simulation.resume import LocalSimulationResumeCallback
+from cosmos_framework.datasets.generator.local_simulation.resume import LocalSimulationResumeCallback
 from cosmos_framework.data.generator.multiview.multiview_data_source import (
     MADS_CAMERAS,
     MADS_V1_400_ALL_CAPTION_KEY_MAPPING,
@@ -31,7 +31,7 @@ from cosmos_framework.data.generator.multiview.multiview_data_source import (
 )
 from cosmos_framework.model.generator.distillation.self_forcing_dmd_joint import JointSelfForcingDMDModel
 from cosmos_framework.model.generator.sim_auto_models import SimAutoTeacherForcingDCMModel
-from cosmos_framework.model.generator.tokenizers.lidar.lidar_tokenizer_v1 import LidarTokenizerV1Interface
+from cosmos_framework.runtime.manifests.lidar_tokenizer_v1 import LidarTokenizerV1Interface
 from cosmos_framework.utils.lazy_config import LazyCall as L
 from cosmos_framework.utils.lazy_config import LazyDict
 
@@ -205,8 +205,7 @@ def make_auto_experiment(stage: int) -> LazyDict:
             backend="maskless",
             mask=dict(
                 attention_scope="decomposed",
-                cross_view_temporal_window=dict(bounds=[-0.4, 0.0], includes_first_frame=False),
-                control_attends_sensor=True,
+                cross_view=dict(temporal_window_bounds=[-0.4, 0.0], attends_first_frame=False),
             ),
         ),
         diffusion_expert_config=dict(

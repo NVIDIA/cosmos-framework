@@ -16,10 +16,9 @@ Notices:
   Copyright 2025 The Qwen Team and The HuggingFace Inc. team.
   Copyright 2025 HuggingFace Inc. team.
 Files:
-  cosmos_framework/model/generator/reasoner/qwen3_vl/configuration_qwen3_vl.py
-  cosmos_framework/model/generator/reasoner/qwen3_vl/qwen3_vl.py
-  cosmos_framework/model/generator/reasoner/qwen3_vl/utils.py
-  cosmos_framework/model/generator/reasoner/qwen3_vl/video_processing_qwen3_vl.py
+  cosmos_framework/model/reasoner/qwen3_vl/configuration_qwen3_vl.py
+  cosmos_framework/model/reasoner/qwen3_vl/qwen3_vl.py
+  cosmos_framework/model/reasoner/qwen3_vl/utils.py
 
 ByteDance-Seed Bagel / Qwen2 tokenizer
 Source: https://github.com/ByteDance-Seed/Bagel
@@ -27,7 +26,7 @@ License: Apache-2.0
 Notice:
   Copyright 2024 The Qwen Team and The HuggingFace Inc. team.
 File:
-  cosmos_framework/model/generator/tokenizers/tokenization_qwen2.py
+  cosmos_framework/data/reasoner/processors/tokenization_qwen2.py
 
 HuggingFace Diffusers UniPC scheduler
 Source: https://github.com/huggingface/diffusers
@@ -36,7 +35,7 @@ Notices:
   Copyright 2024 TSAIL Team and The HuggingFace Team. All rights reserved.
   Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
 File:
-  cosmos_framework/model/generator/diffusion/samplers/fm_solvers_unipc.py
+  cosmos_framework/generation/diffusion/solvers/unipc.py
 
 Detectron2 lazy config helpers
 Source: https://github.com/facebookresearch/detectron2
@@ -44,56 +43,70 @@ License: Apache-2.0
 Notice:
   Copyright (c) Facebook, Inc. and its affiliates.
 File:
-  cosmos_framework/utils/lazy_config/__init__.py
+  cosmos_framework/configs/core/lazy_dict.py
 
 Pytorch RetinaFace
 Source: https://github.com/biubug6/Pytorch_Retinaface
 License: MIT
 File:
-  cosmos_framework/auxiliary/guardrail/face_blur_filter/retinaface_utils.py
+  cosmos_framework/inference/services/guardrails/face_blur_filter/retinaface_utils.py
 
 HiFi-GAN
 Source: https://github.com/jik876/hifi-gan
 License: MIT
 Files:
-  cosmos_framework/model/generator/tokenizers/audio/avae_utils/env.py
-  cosmos_framework/model/generator/tokenizers/audio/avae_utils/models.py
-  cosmos_framework/model/generator/tokenizers/audio/avae_utils/modules.py
+  cosmos_framework/model/tokenizer/audio/avae_utils/env.py
+  cosmos_framework/model/tokenizer/audio/avae_utils/models.py
+  cosmos_framework/model/tokenizer/audio/avae_utils/modules.py
 
 EnCodec
 Source: https://github.com/facebookresearch/encodec
 License: MIT (shared text with ConvNeXt)
 File:
-  cosmos_framework/model/generator/tokenizers/audio/avae_utils/modules_encodec.py
+  cosmos_framework/model/tokenizer/audio/avae_utils/modules_encodec.py
 
 Alias-Free Torch
 Source: https://github.com/junjun3518/alias-free-torch
 Adaptation: https://github.com/NVIDIA/BigVGAN/tree/4dbc17bc01a59f2c2bca2c19d44c48f6d7eaec64/alias_free_activation/torch
 License: Apache-2.0
 Directory:
-  cosmos_framework/model/generator/tokenizers/audio/avae_utils/alias_free_torch/
+  cosmos_framework/model/tokenizer/audio/avae_utils/alias_free_torch/
 
 Julius
 Source: https://github.com/adefossez/julius
 License: MIT
 File:
-  cosmos_framework/model/generator/tokenizers/audio/avae_utils/alias_free_torch/filter.py
+  cosmos_framework/model/tokenizer/audio/avae_utils/alias_free_torch/filter.py
 
 BigVGAN / Snake
 Sources: https://github.com/NVIDIA/BigVGAN/blob/4dbc17bc01a59f2c2bca2c19d44c48f6d7eaec64/activations.py
   and https://github.com/EdwardDixon/snake
 License: MIT (separate notices for BigVGAN and Snake)
 File (Snake and SnakeBeta):
-  cosmos_framework/model/generator/tokenizers/audio/avae_utils/activations.py
+  cosmos_framework/model/tokenizer/audio/avae_utils/activations.py
 
 VITS
 Source: https://github.com/jaywalnut310/vits/blob/main/commons.py
 License: MIT
 File (fused_add_tanh_sigmoid_multiply):
-  cosmos_framework/model/generator/tokenizers/audio/avae_utils/activations.py
+  cosmos_framework/model/tokenizer/audio/avae_utils/activations.py
 
 Vocos and ConvNeXt
 Sources: https://github.com/gemelo-ai/vocos and https://github.com/facebookresearch/ConvNeXt
 License: MIT (separate notices for Vocos and ConvNeXt)
 File (ConvNeXtBlock):
-  cosmos_framework/model/generator/tokenizers/audio/avae_utils/modules.py
+  cosmos_framework/model/tokenizer/audio/avae_utils/modules.py
+
+BasicSR degradation kernels and noise operations
+Source: https://github.com/XPixelGroup/BasicSR/blob/8d56e3a045f9fb3e1d8872f92ee4a4f07f886b0a/basicsr/data/degradations.py
+License: Apache-2.0
+Files:
+  cosmos_framework/datasets/generator/augmentors/hr_lr_degradation/kernels.py
+  cosmos_framework/datasets/generator/augmentors/hr_lr_degradation/ops.py
+
+DiffJPEG
+Source: https://github.com/mlomnitz/DiffJPEG
+License: MIT
+Notice: Copyright (c) 2021 Michael R Lomnitz
+File:
+  cosmos_framework/datasets/generator/augmentors/hr_lr_degradation/diffjpeg.py
