@@ -1,0 +1,231 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
+"""Unit tests for the lightweight OSS compliance CI scripts under ``ci/``."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+CI_DIR = Path(__file__).resolve().parent
+
+
+def _load_module(name: str, filename: str):
+    spec = importlib.util.spec_from_file_location(name, CI_DIR / filename)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+hygiene = _load_module("ci_check_public_hygiene", "check_public_hygiene.py")
+spdx = _load_module("ci_check_spdx_and_licenses", "check_spdx_and_licenses.py")
+deps = _load_module("ci_check_removed_license_dependencies", "check_removed_license_dependencies.py")
+docs_imports = _load_module("ci_check_docs_and_imports", "check_docs_and_imports.py")
+uv_audit = _load_module("ci_check_uv_audit", "check_uv_audit.py")
+
+
+class PublicHygieneTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.config = hygiene.load_rules(CI_DIR / "public_hygiene_rules.json")
+
+    def test_upstream_hygiene_gate_contract(self) -> None:
+        """Verify load_rules / read_text / scan_line contract expected by upstream hygiene_gate.py."""
+        self.assertEqual(hygiene.read_text(b"hello\n"), "hello\n")
+        self.assertIsNone(hygiene.read_text(b"\x00\x01binary"))
+        hits = hygiene.scan_line("cosmos_framework/foo.py", 7, "# See /lustre/internal/run", self.config)
+        self.assertTrue(any(h.rule == "internal-resource" and h.line == 7 and len(h.line_sha256) == 64 for h in hits))
+
+    def test_private_ipv4_cgnat_and_ipv6_detection(self) -> None:
+        for line in (
+            "host = '10.12.34.56'",
+            "host = '172.20.1.2'",
+            "host = '192.168.10.5'",
+            "host = '100.64.12.34'",
+            "host = 'fc00::1'",
+            "host = 'fe80::1'",
+        ):
+            hits = hygiene.scan_line("cosmos_framework/net.py", 1, line, self.config)
+            self.assertIn("private-address-literal", {h.rule for h in hits}, msg=line)
+
+    def test_version_pins_not_flagged_as_private_ips(self) -> None:
+        for line in (
+            '"nvidia-curand-cu12==10.3.9.90",',
+            '"nvidia-cusparse==10.4.0.35",',
+            "version = '10.1.2.3'",
+        ):
+            hits = hygiene.scan_line("pyproject.toml", 1, line, self.config)
+            self.assertNotIn("private-address-literal", {h.rule for h in hits}, msg=line)
+
+    def test_public_vs_internal_nvidia_urls_and_emails(self) -> None:
+        pub = hygiene.scan_line("docs/a.md", 1, "See https://docs.nvidia.com/cosmos and security@nvidia.com", self.config)
+        self.assertEqual(pub, [])
+
+        priv_url = hygiene.scan_line("docs/a.md", 2, "See https://internal-tool.nvidia.com/dashboard", self.config)
+        self.assertIn("internal-link", {h.rule for h in priv_url})
+
+        priv_email = hygiene.scan_line("docs/a.md", 3, "Contact someone@nvidia.com", self.config)
+        self.assertIn("personal-contact", {h.rule for h in priv_email})
+
+    def test_notebook_output_scanning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nb = {
+                "cells": [
+                    {
+                        "cell_type": "code",
+                        "source": ["print('ok')\n"],
+                        "outputs": [{"output_type": "stream", "text": ["Traceback in /lustre/team/run.py\n"]}],
+                    }
+                ],
+                "metadata": {},
+                "nbformat": 4,
+                "nbformat_minor": 5,
+            }
+            (root / "demo.ipynb").write_text(json.dumps(nb), encoding="utf-8")
+            findings = hygiene.scan_tree(root, self.config)
+            self.assertIn("internal-resource", {f.rule for f in findings})
+
+
+class SpdxAndLicensesTests(unittest.TestCase):
+    def test_missing_spdx_third_party_override_binary_weight_and_nested_pyproject(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "NOTICE").write_text("Cosmos\n", encoding="utf-8")
+            pkg = root / "cosmos_framework"
+            pkg.mkdir(parents=True)
+            (pkg / "good.py").write_text(
+                "# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.\n"
+                "# SPDX-License-Identifier: OpenMDW-1.1\n",
+                encoding="utf-8",
+            )
+            (pkg / "missing.py").write_text(
+                "# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.\n",
+                encoding="utf-8",
+            )
+            (pkg / "third_party.py").write_text(
+                "# SPDX-FileCopyrightText: Copyright (c) 2025 Example Corp\n"
+                "# SPDX-License-Identifier: OpenMDW-1.1\n",
+                encoding="utf-8",
+            )
+            (pkg / "weights.pt").write_bytes(b"fake-weights")
+            (pkg / "pyproject.toml").write_text('[project]\nname = "x"\nlicense = { text = "Apache-2.0" }\n', encoding="utf-8")
+            (root / "tests" / "data").mkdir(parents=True)
+            (root / "tests" / "data" / "golden.pt").write_bytes(b"ok")
+
+            findings = {(f.path, f.rule) for f in spdx.scan_repo(root)}
+            self.assertNotIn(("cosmos_framework/good.py", "missing-spdx-header"), findings)
+            self.assertNotIn(("tests/data/golden.pt", "unapproved-binary-weight"), findings)
+            self.assertIn(("cosmos_framework/missing.py", "missing-spdx-header"), findings)
+            self.assertIn(("cosmos_framework/third_party.py", "third-party-license-override"), findings)
+            self.assertIn(("cosmos_framework/third_party.py", "missing-notice-attribution"), findings)
+            self.assertIn(("cosmos_framework/weights.pt", "unapproved-binary-weight"), findings)
+            self.assertIn(("cosmos_framework/pyproject.toml", "duplicate-package-manifest"), findings)
+            self.assertIn(("cosmos_framework/pyproject.toml", "license-metadata-conflict"), findings)
+
+
+class DependencyAuditTests(unittest.TestCase):
+    def test_scans_nested_uv_lock_and_unapproved_git_source(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sub = root / "skills" / "demo"
+            sub.mkdir(parents=True)
+            (sub / "uv.lock").write_text('[[package]]\nname = "pyyaml-include"\nversion = "1.4.1"\n', encoding="utf-8")
+            (sub / "pyproject.toml").write_text(
+                '[tool.uv.sources]\nfoo = { git = "https://github.com/random-user/foo.git" }\n'
+                'bar = { git = "https://github.com/NVIDIA/Megatron-LM.git" }\n',
+                encoding="utf-8",
+            )
+            findings = set(deps.scan_dependencies(root))
+            self.assertIn(("skills/demo/uv.lock", "removed-dependency:pyyaml-include"), findings)
+            self.assertIn(("skills/demo/pyproject.toml", "unapproved-git-source:foo:random-user"), findings)
+            self.assertNotIn(("skills/demo/pyproject.toml", "unapproved-git-source:bar:NVIDIA"), findings)
+
+
+class DocsAndImportsTests(unittest.TestCase):
+    def test_detects_broken_imports_and_doc_references(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "cosmos_framework" / "ok").mkdir(parents=True)
+            (root / "cosmos_framework" / "ok" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+            (root / "cosmos_framework" / "bad.py").write_text(
+                "from cosmos_framework.ok import mod\nfrom cosmos_framework.gone import nope\n",
+                encoding="utf-8",
+            )
+            (root / "docs").mkdir()
+            (root / "docs" / "guide.md").write_text(
+                "See `cosmos_framework/ok/mod.py` and `cosmos_framework/missing.py`.\n"
+                "Run `python -m cosmos_framework.not_here`.\n"
+                "```python\nfrom cosmos_framework.removed_util import fn\n```\n",
+                encoding="utf-8",
+            )
+            findings = {(f.path, f.rule, f.target) for f in docs_imports.scan_repo(root)}
+            self.assertIn(("cosmos_framework/bad.py", "broken-import", "cosmos_framework.gone"), findings)
+            self.assertIn(("docs/guide.md", "missing-doc-file-path", "cosmos_framework/missing.py"), findings)
+            self.assertIn(("docs/guide.md", "missing-doc-module-cli", "cosmos_framework.not_here"), findings)
+            self.assertIn(("docs/guide.md", "broken-doc-code-import", "cosmos_framework.removed_util"), findings)
+
+
+class UvAuditTests(unittest.TestCase):
+    def test_parses_vulnerabilities_and_adverse_statuses(self) -> None:
+        sample = json.dumps(
+            {
+                "vulnerabilities": [
+                    {
+                        "dependency": {"name": "vllm", "version": "0.19.1"},
+                        "id": "GHSA-test-1234",
+                        "summary": "Example advisory",
+                    }
+                ],
+                "adverse_statuses": [{"name": "rsa", "status": "archived", "reason": None}],
+            }
+        )
+        findings = uv_audit.parse_uv_audit_json(sample)
+        keys = {(f.kind, f.package, f.identifier) for f in findings}
+        self.assertEqual(keys, {("vuln", "vllm", "GHSA-test-1234"), ("adverse", "rsa", "archived")})
+
+    def test_rejects_incomplete_json_reports(self) -> None:
+        for bad_payload in (
+            "{}",
+            '{"vulnerabilities": []}',
+            '{"adverse_statuses": []}',
+            '{"vulnerabilities": null, "adverse_statuses": []}',
+            '{"vulnerabilities": [{"dependency": {}, "id": "GHSA-1"}], "adverse_statuses": []}',
+            "[]",
+        ):
+            with self.assertRaises(ValueError, msg=bad_payload):
+                uv_audit.parse_uv_audit_json(bad_payload)
+
+    def test_rejects_unexpected_exit_code_and_empty_exit_1(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Simulated exit code 2 with {} must raise RuntimeError, not succeed as zero findings.
+            fake_err = mock.Mock(returncode=2, stdout="{}", stderr="network error")
+            with mock.patch.object(uv_audit.subprocess, "run", return_value=fake_err):
+                with self.assertRaises(RuntimeError):
+                    uv_audit.run_uv_audit(root)
+
+            # Exit code 1 with zero findings indicates a failed/incomplete audit report.
+            fake_empty_fail = mock.Mock(
+                returncode=1, stdout='{"vulnerabilities": [], "adverse_statuses": []}', stderr=""
+            )
+            with mock.patch.object(uv_audit.subprocess, "run", return_value=fake_empty_fail):
+                with self.assertRaises(RuntimeError):
+                    uv_audit.run_uv_audit(root)
+
+            # Exit code 0 with complete empty report succeeds cleanly.
+            fake_clean = mock.Mock(returncode=0, stdout='{"vulnerabilities": [], "adverse_statuses": []}', stderr="")
+            with mock.patch.object(uv_audit.subprocess, "run", return_value=fake_clean):
+                self.assertEqual(uv_audit.run_uv_audit(root), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -8,7 +8,7 @@ import numpy as np
 import torch
 from torch.utils.data import IterableDataset, get_worker_info
 
-from cosmos_framework.data.generator.action.utils.transforms import ActionTransformPipeline
+from cosmos_framework.datasets.generator.action.utils.transforms import ActionTransformPipeline
 from failuregen.yam_training.contract import (
     CAMERAS,
     CHUNK,

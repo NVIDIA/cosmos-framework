@@ -7,7 +7,7 @@ import torch
 from torch import nn
 
 from cosmos_framework.data.sequence_packing.generator.packers import pack_input_sequence
-from cosmos_framework.model.generator.diffusion.samplers.fixed_step import FixedStepSampler
+from cosmos_framework.generation.diffusion.solvers.fixed_step import FixedStepSampler
 from cosmos_framework.model.mot.network import Cosmos3VFMNetwork
 from cosmos_framework.quantization.calibration import _run_framework_denoiser
 

@@ -168,3 +168,36 @@ def test_the_literal_switches_are_validated_at_construction() -> None:
         compile_module.validate_compile_switches("graph", "all")
     with pytest.raises(ValueError, match="compiled_region"):
         compile_module.validate_compile_switches("block", "vision")
+
+
+@pytest.mark.parametrize(
+    ("use_torch_compile", "ar_mode"),
+    [
+        (True, "cuda-graph"),
+        (False, "static-compile"),
+        (False, "cuda-graph"),
+    ],
+)
+def test_triton_ptxas_fallback_disables_compile_graphs_and_ar_mode(
+    monkeypatch: pytest.MonkeyPatch, use_torch_compile: bool, ar_mode: str
+) -> None:
+    monkeypatch.setattr(compile_module, "warn_if_triton_ptxas_unsupported", lambda *args, **kwargs: False)
+    config, _ = _translate(
+        monkeypatch,
+        use_torch_compile=use_torch_compile,
+        use_cuda_graphs=True,
+        ar_post_saturation_mode=ar_mode,
+    )
+    assert (config.enabled, config.use_cuda_graphs, config.ar_post_saturation_mode) == (False, False, "default")
+
+
+def test_triton_ptxas_fallback_skips_probe_when_compilation_not_requested(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        compile_module,
+        "warn_if_triton_ptxas_unsupported",
+        lambda *args, **kwargs: pytest.fail("must not probe when compilation is not requested"),
+    )
+    config, _ = _translate(
+        monkeypatch, use_torch_compile=False, use_cuda_graphs=True, ar_post_saturation_mode="default"
+    )
+    assert (config.enabled, config.use_cuda_graphs, config.ar_post_saturation_mode) == (False, True, "default")

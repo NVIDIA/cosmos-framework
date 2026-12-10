@@ -73,10 +73,8 @@ def _resolve_safetensors(checkpoint_path: str, credential_path: str | None) -> l
 
     # Hugging Face Hub (explicit hf:// URI or a bare org/repo id). Delegate the
     # download to cosmos3's resolver, then list the local snapshot.
-    from cosmos_framework.model.generator.utils.safetensors_loader import (
-        _download_hf_checkpoint,
-        _is_hf_checkpoint_candidate,
-    )
+    from cosmos_framework.checkpoint.formats.huggingface import _is_hf_checkpoint_candidate
+    from cosmos_framework.checkpoint.loading import _download_hf_checkpoint
 
     if _is_hf_checkpoint_candidate(checkpoint_path):
         local_dir = _download_hf_checkpoint(checkpoint_path)

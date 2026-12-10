@@ -70,9 +70,9 @@ _REFERENCE_SEMANTIC_CONFIG_FIELDS: tuple[str, ...] = (
 # ``models.mot.unified_mot.LayerTypes``. Keep it fail-closed: a new variant requires an explicit numerical review.
 _COSMOS3_RMSNORM_TYPES: frozenset[str] = frozenset(
     {
-        "cosmos_framework.model.generator.reasoner.nemotron_3_dense_vl.nemotron_3_dense_vl.Nemotron3DenseVLRMSNorm",
-        "cosmos_framework.model.generator.reasoner.qwen3_vl.qwen3_vl.Qwen3VLTextRMSNorm",
-        "cosmos_framework.model.generator.reasoner.qwen3_vl_moe.qwen3_vl_moe.Qwen3VLMoeTextRMSNorm",
+        "cosmos_framework.model.reasoner.nemotron.nemotron_3_dense_vl.Nemotron3DenseVLRMSNorm",
+        "cosmos_framework.model.reasoner.qwen3_vl.qwen3_vl.Qwen3VLTextRMSNorm",
+        "cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe.Qwen3VLMoeTextRMSNorm",
     }
 )
 
