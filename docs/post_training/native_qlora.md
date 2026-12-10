@@ -3,8 +3,8 @@
 Native QLoRA trains LoRA adapters on top of a frozen base whose language-model linear layers are
 stored in 4-bit NF4 ([bitsandbytes](https://github.com/bitsandbytes-foundation/bitsandbytes)).
 Qwen3-VL uses the existing Posttrain SFT entrypoint; Alpamayo-R1 and GR00T N1.7 use the new
-`action_sft` entrypoint. Both save adapter-only checkpoints that resume, evaluate and export with
-the base model. The aim is to reduce training memory while keeping task quality close to BF16 LoRA.
+`action_sft` entrypoint. Both save checkpoints of the trainable state that resume, evaluate and export with
+the pinned base model. Action checkpoints include any trained experts, projectors and head weights. The aim is to reduce training memory while keeping task quality close to BF16 LoRA.
 
 Supported scope:
 
@@ -24,7 +24,9 @@ validation refuses it, along with any silent fallback to a dense base.
 
 Each worker loads the verified frozen base on its local GPU. The trainer synchronizes the
 trainables at startup and averages their gradients before clipping and stepping the optimizer.
-This includes trainable action experts, projections and head parameters. Tensor storage and
+The normalization denominator spans participating workers and accumulation microsteps for
+supervised-token SFT. Action training uses the native flow objective and its validity masks.
+The gradient exchange includes trainable action experts, projections and head parameters. Tensor storage and
 quantizer metadata remain local. The single-GPU measurements below apply to the original recipes.
 
 For Qwen, use one launcher process per GPU and set the replica degree to the total world size.
@@ -68,29 +70,73 @@ per node under the site's launcher, with the same reachable c10d rendezvous endp
 Set `COSMOS_QLORA_METRICS_FILE` to collect phase-specific allocator and host readings. Each rank
 appends its rank number to the file stem. Compare the maximum across workers for each precision arm.
 
-### Four-worker pilot measurements
+### Four-worker measurements
 
-These paired measurements use training seed 17 on A100 80 GiB GPUs. Each pair has identical
-trainable modules, global batch and data order. The memory columns give the largest sampled
-GPU-process peak across the four ranks. Update times average steps 31 through the endpoint.
-Both two-node arms used the site's RoCE transport. The per-update overhead budget is 25%.
+Each pair used the same trainables, global batch, row order and evaluation cases on four A100
+80 GiB GPUs. Each memory value is the highest sampled GPU-process peak across the four ranks
+in a training allocation, including its native evaluations and checkpoint writes. Ranges span
+paired training seeds. The timing column gives the mean paired change in seconds per global
+optimizer update from step 31 through the endpoint. The last column counts seeds within the
+25% additional-time budget. All two-node training arms used RoCE.
 
-| Model and head | Nodes × GPUs | Updates | NF4 / BF16 GiB | GiB saved | NF4 / BF16 seconds per update | Extra time |
-|---|---|---:|---:|---:|---:|---:|
-| Qwen3-VL-8B-Instruct | 1 × 4 | 300 | 14.332 / 23.936 | 9.604 | 4.7128 / 4.4670 | 5.50% |
-| Alpamayo-R1-10B | 1 × 4 | 512 | 68.422 / 77.559 | 9.137 | 4.0059 / 3.6943 | 8.44% |
-| GR00T N1.7, full action head | 1 × 4 | 200 | 31.242 / 32.350 | 1.107 | 0.6853 / 0.6775 | 1.15% |
-| GR00T N1.7, full action head | 2 × 2 | 200 | 29.844 / 30.951 | 1.107 | 0.9101 / 0.8922 | 2.00% |
-| GR00T N1.7, DiT-attention head LoRA | 1 × 4 | 200 | 13.111 / 14.240 | 1.129 | 0.5813 / 0.4502 | 29.12% |
-| GR00T N1.7, DiT-attention head LoRA | 2 × 2 | 200 | 11.713 / 12.842 | 1.129 | 0.5032 / 0.4732 | 6.35% |
+| Model and head | Nodes × GPUs | Paired seeds | NF4 / BF16 peak GiB | Peak difference, GiB (%) | Mean extra update time | Within budget |
+|---|---|---:|---|---|---:|---:|
+| Qwen3-VL-8B-Instruct | 1 × 4 | 3 | 14.31–14.33 / 23.90–23.94 | 9.58–9.60 (40.1%) | +2.34% | 3/3 |
+| Qwen3-VL-8B-Instruct | 2 × 2 | 3 | 12.91–12.93 / 22.50–22.54 | 9.58–9.60 (42.6%) | +9.24% | 3/3 |
+| Alpamayo-R1-10B | 1 × 4 | 3 | 68.42 / 77.56 | 9.14 (11.8%) | +4.13% | 3/3 |
+| Alpamayo-R1-10B | 2 × 2 | 3 | 67.02 / 76.16 | 9.14 (12.0%) | +0.43% | 3/3 |
+| GR00T N1.7, full action head | 1 × 4 | 3 | 31.24 / 32.35 | 1.11 (3.4%) | +7.02% | 3/3 |
+| GR00T N1.7, full action head | 2 × 2 | 3 | 29.84–29.85 / 30.95 | 1.11 (3.6%) | +3.80% | 3/3 |
+| GR00T N1.7, DiT-attention head LoRA | 1 × 4 | 3 | 13.11 / 14.24 | 1.13 (7.9%) | +14.59% | 2/3 |
+| GR00T N1.7, DiT-attention head LoRA | 2 × 2 | 3 | 11.71 / 12.84 | 1.13 (8.8%) | +8.62% | 3/3 |
 
-Alpamayo scored all 256 PhysicalAI-AV development clips. At 6.4 s, mean ADE was
-1.8817 / 1.8775 m and FDE was 5.7552 / 5.7390 m. Conditional on these checkpoints, paired
-resampling of 32 whole admission blocks gave one-sided 95% upper differences of 0.0193 m
-(1.08%) and 0.0610 m (1.11%). For each GR00T head and precision, all 160 offline action
-windows at updates 50 and 200 agreed across layouts. The full-head BF16 weights were
-byte-identical across layouts, and scored 385/400 and 379/400 on the same LIBERO-Spatial
-cases in separate simulator processes. These pilot results describe one trained seed.
+**Qwen.** After 300 updates at global batch eight, both layouts gave identical per-example
+scores at fixed seed and precision. On the 584 development questions, NF4 / BF16 mean
+answer accuracy was 92.69% / 92.29% and answer-token NLL was 0.247005 / 0.248411. On the
+256 regression questions, accuracy was 89.71% / 90.10% and NLL was 0.299368 / 0.294642.
+Both point estimates met the one-point accuracy and 2% NLL margins on each split. The
+primary one-sided 95% upper bounds for accuracy loss and NLL increase were 0.36 points
+and 4.75% on development, and 1.12 points and 5.54% on regression. These bounds leave
+quality preservation unconfirmed. The 32-question diagnostic had equal accuracy (87.50%) and
+2.68% higher NF4 NLL. It contains one previously evaluated recording family.
+
+**Alpamayo.** At 512 updates on both layouts, three-seed NF4 / BF16 open-loop ADE was
+1.8644 / 1.8677 m and FDE was 5.6989 / 5.7129 m at 6.4 s on 256 PhysicalAI-AV clips.
+One-sided 95% upper differences were 0.0104 m (0.59%) for ADE and 0.0288 m (0.52%)
+for FDE. The study resamples training seeds and 32 eight-clip admission blocks.
+The uncertainty estimate is conditional on that grouping.
+Both displacement guards also passed at update 128, which matches the single-GPU recipe's
+sample count. At both endpoints every per-clip score matched across layouts at fixed seed and precision.
+
+**GR00T.** Each checkpoint ran the same 400 LIBERO-Spatial cases, with initial states
+10–49 on ten tasks and rollout seed 17. At update 200 with the full head, the upper
+bounds for NF4 rollout-success loss were
+1.25 and 1.17 percentage points on one and two nodes. With DiT-attention head LoRA,
+these bounds were 0.33 and 0.50 points. All four met the 2- and 10-point rollout
+margins. The separate offline action-MSE upper bound was +7.30% for the full head
+and +4.05% for head LoRA against the 5% margin. On one node the seed-17 head-LoRA
+update took 29.12% longer, exceeding the 25% timing budget.
+
+At the sample-matched update 50, both head policies missed the 5% offline MSE guard
+(upper bounds +10.32% for the full head and +9.27% for head LoRA). Both layouts and head
+policies passed the practical 10-point rollout margin. The two-node head-LoRA upper bound
+was 2.08 points against the original 2-point margin. The other three upper bounds were
+0.25–1.33 points.
+
+The fully trained and adapter-trained heads have different parameter and optimizer footprints.
+Comparing NF4 head LoRA to the BF16 full head saves about 19.24 GiB at peak on both layouts.
+At update 200 this deployment comparison had upper rollout-loss bounds of 0.25 and 1.00 points
+on one and two nodes. Its offline action-MSE upper bound was +66.0%. At update 50, its
+two-node rollout upper bound was 2.17 points. Quantizing the backbone alone accounts for
+about 1.11–1.13 GiB at fixed head policy.
+
+Offline predictions matched across layouts. Separate live simulator runs sometimes produced
+different observations and outcomes, even when a saved observation reproduced the same action.
+
+The two-GPU integration used real rows from each family. All 16 four-rank recovery
+comparisons reproduced the next update at fixed world size after interruption. Evaluations
+use the archived WTS splits, driving cohort and simulator initial states. Both topologies reuse the same cases when testing reproducibility. Independent confirmation
+would require new recordings, driving events or simulator tasks for the respective family.
 
 ## Install
 
