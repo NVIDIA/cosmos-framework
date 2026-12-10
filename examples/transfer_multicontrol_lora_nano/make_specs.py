@@ -14,6 +14,8 @@ One spec per clip x mode, named ``<clip>__<mode>``, in ``<eval_dir>/specs/``; se
 
 Settings match the recipe's results: seed 2026, 720p, 15 fps, 35 steps, shift 10. Seed image -> video: 149 frames,
 guidance 6. Control modes: one 61-frame chunk, no seed frame, guidance 3, control guidance 0.9, weight 1.0 each.
+
+Exits with an error if the set selects no clips, or if ``<eval_dir>/specs/`` already holds specs.
 """
 
 import argparse
@@ -65,6 +67,11 @@ def main() -> None:
         clips, modes = [r for r in rows if r["split"] == "stretch"], ("i2v", "segdepth")
     else:
         clips, modes = [r for r in rows if r["id"] == SMOKE_CLIP], ("segdepth",)
+    if not clips:
+        raise SystemExit(f"no clips for --set {a.set} in {data / 'metadata.csv'}")
+    # Inference reads <eval_dir>/specs/*.json, so specs left by an earlier run would be generated as if they were new.
+    if stale := sorted((out / "specs").glob("*.json")):
+        raise SystemExit(f"{out / 'specs'} already holds {len(stale)} spec(s); use a new eval_dir or delete them first")
     (out / "specs").mkdir(parents=True, exist_ok=True)
     (out / "seeds").mkdir(exist_ok=True)
     for r in clips:
