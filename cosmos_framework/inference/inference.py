@@ -26,6 +26,8 @@ from typing_extensions import Self
 from cosmos_framework.configs.base.defaults.compile import CompileConfig
 from cosmos_framework.configs.base.defaults.parallelism import ParallelismConfig
 from cosmos_framework.configs.base.defaults.quantization import QuantizationConfig
+from cosmos_framework.data.generator.processors.multiview import is_causal_multiview_config
+from cosmos_framework.data.reasoner.processors.qwen3_vl import _SYSTEM_PROMPT_IMAGE_EDITING
 from cosmos_framework.inference.args import (
     ModelMode,
     MultiviewCameraArgs,
@@ -59,6 +61,8 @@ from cosmos_framework.inference.common.multiview_captions import (
     exports_per_view_captions,
 )
 from cosmos_framework.inference.model import Cosmos3OmniConfig, Cosmos3OmniModel
+from cosmos_framework.inference.postprocessing.media import save_img_or_video
+from cosmos_framework.inference.services.prompts import is_upsampled_prompt
 from cosmos_framework.inference.transfer_output import restore_transfer_output_size
 from cosmos_framework.inference.vision import (
     build_conditioned_video_batch,
@@ -70,15 +74,11 @@ from cosmos_framework.inference.vision import (
     pil_to_conditioning_frames,
     resize_pil_image,
 )
-from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline as OmniMoTModel
-from cosmos_framework.data.reasoner.processors.qwen3_vl import _SYSTEM_PROMPT_IMAGE_EDITING
+from cosmos_framework.runtime.device import host_threads_per_local_rank, torch_host_threads
 from cosmos_framework.runtime.manifests.wan2pt2 import Wan2pt2VAEInterface
-from cosmos_framework.inference.services.prompts import is_upsampled_prompt
-from cosmos_framework.inference.postprocessing.media import save_img_or_video
+from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline as OmniMoTModel
 from cosmos_framework.utils import log
 from cosmos_framework.utils.checkpoint_db import CheckpointDirHf
-from cosmos_framework.runtime.device import host_threads_per_local_rank, torch_host_threads
-from cosmos_framework.data.generator.processors.multiview import is_causal_multiview_config
 
 if TYPE_CHECKING:
     from cosmos_framework.configs.base.defaults.model_config import OmniMoTModelConfig
@@ -216,11 +216,17 @@ def _configure_vae_compile(model: OmniMoTModel, setup_args: OmniSetupArgs) -> No
         enable_compile = getattr(tokenizer.active_decoder, "enable_decoder_compile", None)
         if not callable(enable_compile):
             raise ValueError("--use-vae-decode-compile is unsupported by the active vision decoder.")
-        enable_compile()
+        from cosmos_framework.runtime.backends.torch import warn_if_triton_ptxas_unsupported
+
+        if warn_if_triton_ptxas_unsupported(scope="torch.compile for VAE decode (--use-vae-decode-compile)"):
+            enable_compile()
     if setup_args.use_vae_encode_compile:
-        resolution = setup_args.sample_overrides.resolution or model.config.resolution
-        aspect_ratio = setup_args.sample_overrides.aspect_ratio or "16,9"
-        tokenizer.compile_encode([resolution], output_dir=str(setup_args.output_dir), aspect_ratio=aspect_ratio)
+        from cosmos_framework.runtime.backends.torch import warn_if_triton_ptxas_unsupported
+
+        if warn_if_triton_ptxas_unsupported(scope="torch.compile for VAE encode (--use-vae-encode-compile)"):
+            resolution = setup_args.sample_overrides.resolution or model.config.resolution
+            aspect_ratio = setup_args.sample_overrides.aspect_ratio or "16,9"
+            tokenizer.compile_encode([resolution], output_dir=str(setup_args.output_dir), aspect_ratio=aspect_ratio)
 
 
 def _warn_ignored_sampler_override(model_config: Any, sampler: str) -> None:
@@ -1567,16 +1573,20 @@ class OmniInference(Inference):
 
     @classmethod
     def _get_compile_config(cls, setup_args: ParallelismArgs) -> CompileConfig:
-        return CompileConfig(
-            # Translate the flat ``OmniSetupOverrides.use_torch_compile`` public
-            # surface into R1's nested ``CompileConfig.enabled`` knob.
-            enabled=setup_args.use_torch_compile,
-            use_cuda_graphs=setup_args.use_cuda_graphs
-            and setup_args.dp_shard_size * setup_args.cp_size * setup_args.cfgp_size == 1,
-            cuda_graph_scope=setup_args.cuda_graph_scope,
-            compiled_region=setup_args.compiled_region,
-            compile_dynamic=setup_args.compile_dynamic,
-            ar_post_saturation_mode=setup_args.ar_post_saturation_mode,
+        from cosmos_framework.inference.loading.compile import apply_triton_ptxas_compile_fallback
+
+        return apply_triton_ptxas_compile_fallback(
+            CompileConfig(
+                # Translate the flat ``OmniSetupOverrides.use_torch_compile`` public
+                # surface into R1's nested ``CompileConfig.enabled`` knob.
+                enabled=setup_args.use_torch_compile,
+                use_cuda_graphs=setup_args.use_cuda_graphs
+                and setup_args.dp_shard_size * setup_args.cp_size * setup_args.cfgp_size == 1,
+                cuda_graph_scope=setup_args.cuda_graph_scope,
+                compiled_region=setup_args.compiled_region,
+                compile_dynamic=setup_args.compile_dynamic,
+                ar_post_saturation_mode=setup_args.ar_post_saturation_mode,
+            )
         )
 
     @classmethod
@@ -2549,7 +2559,9 @@ class OmniInference(Inference):
                 with self._get_timer(f"{self.model.__class__.__name__}.decode"):
                     output_vision = outputs.pop("vision")
                     if "enable_per_camera_vae_encoding" in data_batch:
-                        from cosmos_framework.data.generator.processors.multiview import decode_multiview_latent_per_view
+                        from cosmos_framework.data.generator.processors.multiview import (
+                            decode_multiview_latent_per_view,
+                        )
 
                         _mv_n_views = int(data_batch["sample_n_views"].reshape(-1)[0].item())
                         _mv_frames_per_view = int(data_batch["num_video_frames_per_view"].reshape(-1)[0].item())
