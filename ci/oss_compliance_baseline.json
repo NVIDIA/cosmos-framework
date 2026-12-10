@@ -5414,6 +5414,11 @@
     [
       "vuln",
       "ray",
+      "GHSA-3pfc-79r8-p8r7"
+    ],
+    [
+      "vuln",
+      "ray",
       "GHSA-6wgj-66m2-xxp2"
     ],
     [
