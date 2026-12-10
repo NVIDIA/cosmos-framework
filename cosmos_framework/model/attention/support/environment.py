@@ -63,7 +63,10 @@ def _split_backend_filter(env_var_value: str | None) -> tuple[list[str], list[st
 
 
 def parse_backend_filter(
-    env_var_value: str | None, default_backends: list[str], opt_in_backends: Sequence[str] = ()
+    env_var_value: str | None,
+    default_backends: list[str],
+    opt_in_backends: Sequence[str] = (),
+    unavailable_backends: Sequence[str] = (),
 ) -> list[str]:
     """
     Parse backend filter from environment variable value.
@@ -78,12 +81,16 @@ def parse_backend_filter(
     - `opt_in_backends` are backends that the filter accepts by name but that are only ever
       included when allow-listed: they are valid allow-list names (appended after the defaults),
       banning one is a silent no-op, and no filter never adds them.
+    - `unavailable_backends` are known backends that cannot run on this device: they are valid
+      allow-list names but never appear in the result, and banning one is a silent no-op.
 
     Parameters:
         env_var_value (str | None): The environment variable value (comma-separated list)
         default_backends (list[str]): The default list of backends
         opt_in_backends (Sequence[str]): Backends valid for the filter but never included by
             default (e.g. backends reserved for explicit opt-in use cases).
+        unavailable_backends (Sequence[str]): Known backend names that are unavailable on this
+            device and should be accepted by filters without being returned.
 
     Returns:
         list[str]: Filtered list of backends
@@ -97,6 +104,7 @@ def parse_backend_filter(
 
     default_backends_set = set(default_backends)
     opt_in_backends_set = set(opt_in_backends)
+    unavailable_backends_set = set(unavailable_backends)
 
     if bans:
         # Ban-list mode: start with defaults and remove specified backends
@@ -104,7 +112,7 @@ def parse_backend_filter(
 
         # Warn about banned backends that exist in neither list
         # (they may not be available on this GPU, which is fine)
-        invalid_bans = ban_backends - default_backends_set - opt_in_backends_set
+        invalid_bans = ban_backends - default_backends_set - opt_in_backends_set - unavailable_backends_set
         if invalid_bans:
             log.warning(
                 f"Attempting to ban backend(s) that are not in the available list: {sorted(invalid_bans)}. "
@@ -119,8 +127,8 @@ def parse_backend_filter(
         # Allow-list mode: only include specified backends
         allow_backends = set(allows)
 
-        # Validate: all allowed backends must exist in the defaults or the opt-in list
-        valid_backends = default_backends_set | opt_in_backends_set
+        # Validate: allowed backends must be available, opt-in, or known but unavailable here.
+        valid_backends = default_backends_set | opt_in_backends_set | unavailable_backends_set
         invalid_allows = allow_backends - valid_backends
         if invalid_allows:
             raise ValueError(
@@ -130,14 +138,27 @@ def parse_backend_filter(
             )
 
         # Preserve order from default_backends, with opt-in backends appended after them
-        filtered = [b for b in [*default_backends, *opt_in_backends] if b in allow_backends]
+        filtered = [
+            b
+            for b in [*default_backends, *opt_in_backends]
+            if b in allow_backends and b not in unavailable_backends_set
+        ]
         log.debug(f"Backend filter (allow-list): allowing {allow_backends} from {default_backends}, result: {filtered}")
         return filtered
 
 
-def filter_attention_backends(default_backends: list[str], opt_in_backends: Sequence[str] = ()) -> list[str]:
+def filter_attention_backends(
+    default_backends: list[str],
+    opt_in_backends: Sequence[str] = (),
+    unavailable_backends: Sequence[str] = (),
+) -> list[str]:
     env_var_value = os.environ.get("COSMOS_ATTN_BACKENDS")
-    return parse_backend_filter(env_var_value, default_backends, opt_in_backends=opt_in_backends)
+    return parse_backend_filter(
+        env_var_value,
+        default_backends,
+        opt_in_backends=opt_in_backends,
+        unavailable_backends=unavailable_backends,
+    )
 
 
 def filter_multi_dim_attention_backends(default_backends: list[str]) -> list[str]:

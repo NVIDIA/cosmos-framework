@@ -138,8 +138,11 @@ def get_backend_list(arch_tag: int, *, is_exporting: bool = False) -> list[str]:
 
     """
 
+    unavailable_backends: tuple[str, ...] = ()
     if arch_tag < 75:
         log.debug(f"Minimum architecture supported for Attention is 75, got {arch_tag=}.")
+        # No fused backend runs below sm75, so their names count as unavailable here, not as typos.
+        unavailable_backends = tuple(backend for backend in BACKEND_CHECK_MAP if backend != "sdpa")
         default_backends = []
     elif arch_tag == 90:
         default_backends = [
@@ -175,8 +178,12 @@ def get_backend_list(arch_tag: int, *, is_exporting: bool = False) -> list[str]:
     # Prefer SDPA during export because fused backend ops have no ONNX translation.
     # Outside export, SDPA is available only by explicit opt-in.
     if is_exporting:
-        return filter_attention_backends(["sdpa", *default_backends])
-    return filter_attention_backends(default_backends, opt_in_backends=("sdpa",))
+        return filter_attention_backends(["sdpa", *default_backends], unavailable_backends=unavailable_backends)
+    return filter_attention_backends(
+        default_backends,
+        opt_in_backends=("sdpa",),
+        unavailable_backends=unavailable_backends,
+    )
 
 
 @lru_cache

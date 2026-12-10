@@ -103,6 +103,19 @@ class TestParseBackendFilter(unittest.TestCase):
         with pytest.raises(ValueError, match=r"Invalid backend\(s\) in allow-list: \['sdpa'\]"):
             parse_backend_filter("sdpa", default)
 
+    def test_unavailable_backends(self):
+        """Known unavailable backends validate but never enter the filtered list."""
+        filter_kwargs = {"opt_in_backends": ("sdpa",), "unavailable_backends": ("cudnn",)}
+
+        assert parse_backend_filter("cudnn", [], **filter_kwargs) == []
+        assert parse_backend_filter("cudnn,sdpa", [], **filter_kwargs) == ["sdpa"]
+        with pytest.raises(ValueError, match=r"Invalid backend\(s\) in allow-list: \['typo'\]"):
+            parse_backend_filter("cudnn,typo", [], **filter_kwargs)
+
+        with patch("cosmos_framework.model.attention.support.environment.log") as mock_log:
+            assert parse_backend_filter("-cudnn", [], **filter_kwargs) == []
+        mock_log.warning.assert_not_called()
+
     def test_error_case_sensitivity_allow(self):
         """Test that backend names are case-sensitive in allow-list."""
         default = ["flash2", "natten"]

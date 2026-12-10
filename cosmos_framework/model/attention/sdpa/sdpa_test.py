@@ -159,6 +159,22 @@ def test_choose_backend_export_respects_env_filter_cudnn(monkeypatch):
 
 
 @pytest.mark.CPU
+@pytest.mark.parametrize("env_value", ["cudnn", "flash4"])
+@pytest.mark.parametrize("is_exporting", [False, True])
+def test_choose_backend_cpu_unavailable_allow_list(monkeypatch, env_value, is_exporting):
+    monkeypatch.setenv("COSMOS_ATTN_BACKENDS", env_value)
+    assert _choose(is_exporting=is_exporting) is None
+
+
+@pytest.mark.CPU
+def test_frontend_attention_eager_cpu_unavailable_backend_raises(monkeypatch):
+    monkeypatch.setenv("COSMOS_ATTN_BACKENDS", "cudnn")
+    q, k, v = torch.randn(3, 1, 4, 2, 32).unbind()
+    with pytest.raises(ValueError, match=r"^Could not find a compatible Attention backend"):
+        attention(q, k, v)
+
+
+@pytest.mark.CPU
 def test_choose_backend_export_mixed_filter_raises(monkeypatch):
     monkeypatch.setenv("COSMOS_ATTN_BACKENDS", "-sdpa,cudnn")
     with pytest.raises(ValueError, match="Cannot mix ban-list"):
