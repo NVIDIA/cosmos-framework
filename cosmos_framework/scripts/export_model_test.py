@@ -242,7 +242,7 @@ def test_public_preset_backbones_agree_between_training_and_export(monkeypatch, 
     import huggingface_hub
 
     from cosmos_framework.configs.base.defaults import reasoner
-    from cosmos_framework.model.generator.utils.safetensors_loader import _download_hf_checkpoint
+    from cosmos_framework.checkpoint.loading import _download_hf_checkpoint
 
     register_checkpoints()
     calls = []

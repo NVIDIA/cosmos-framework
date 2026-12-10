@@ -76,12 +76,12 @@ def _sampler_semantics_identity(sampler: Any) -> dict[str, Any]:
             context="WFM rollout sampler identity",
         )
 
-    native_unipc_class = "cosmos_framework.model.generator.diffusion.samplers.unipc.UniPCSampler"
+    native_unipc_class = "cosmos_framework.inference.sampling.diffusion_policy.UniPCSampler"
     if sampler_class != native_unipc_class:
         raise TypeError(f"WFM rollout sampler {sampler_class} must implement validation_semantics_identity()")
     config = getattr(sampler, "cfg", None)
     config_class = "" if config is None else f"{type(config).__module__}.{type(config).__qualname__}"
-    native_config_class = "cosmos_framework.model.generator.diffusion.samplers.unipc.UniPCSamplerConfig"
+    native_config_class = "cosmos_framework.inference.sampling.diffusion_policy.UniPCSamplerConfig"
     if config_class != native_config_class:
         raise TypeError(f"native WFM UniPC sampler has unsupported config {config_class!r}")
     num_train_timesteps = _exact_int(
