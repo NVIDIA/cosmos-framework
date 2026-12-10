@@ -27,10 +27,15 @@ def is_torch_compiling() -> bool:
         return False
 
 
-# Controls regions guarded for torch.export (e.g. ONNX export).
+# Controls regions guarded for torch.export or legacy torch.onnx export.
 def is_torch_exporting() -> bool:
     try:
-        return torch.compiler.is_exporting()
+        # Read the flag behind torch.compiler.is_exporting(): Torch 2.10's Dynamo replaces that
+        # call with True whenever it traces, including under torch.compile.
+        exporting = getattr(torch.compiler, "_is_exporting_flag", None)
+        if exporting is None:
+            exporting = torch.compiler.is_exporting()
+        return bool(exporting) or torch.onnx.is_in_onnx_export()
     except Exception as e:
         log.exception(f"Exception occurred checking whether in torch export region: {e}")
         # Assume too old to support torch.export
@@ -133,7 +138,7 @@ def parse_backend_filter(
         if invalid_allows:
             raise ValueError(
                 f"Invalid backend(s) in allow-list: {sorted(invalid_allows)}. "
-                f"Available backends are: {default_backends}. "
+                f"Available backends are: {[*default_backends, *opt_in_backends]}. "
                 f"Check for typos in the backend names."
             )
 

@@ -11,11 +11,13 @@ import unittest
 from unittest.mock import patch
 
 import pytest
+import torch
 
 from cosmos_framework.model.attention.support.environment import (
     filter_attention_backends,
     filter_attention_merge_backends,
     filter_multi_dim_attention_backends,
+    is_torch_exporting,
     parse_backend_filter,
 )
 
@@ -124,6 +126,31 @@ class TestParseBackendFilter(unittest.TestCase):
         # and no error would be raised at all.
         with pytest.raises(ValueError, match=r"Invalid backend\(s\) in allow-list: \['Flash2'\]"):
             parse_backend_filter("Flash2", default)
+
+    @pytest.mark.CPU
+    def test_is_torch_exporting_detects_legacy_onnx_export(self):
+        with patch("torch.onnx.is_in_onnx_export", return_value=True):
+            assert is_torch_exporting()
+
+    @pytest.mark.CPU
+    def test_is_torch_exporting_flag_true(self):
+        with patch.object(torch.compiler, "_is_exporting_flag", True):
+            assert is_torch_exporting()
+
+    @pytest.mark.CPU
+    def test_is_torch_exporting_flag_takes_precedence(self):
+        with (
+            patch.object(torch.compiler, "_is_exporting_flag", False),
+            patch.object(torch.compiler, "is_exporting", return_value=True),
+        ):
+            assert not is_torch_exporting()
+
+    @pytest.mark.CPU
+    def test_is_torch_exporting_falls_back_without_flag(self):
+        with patch.dict(torch.compiler.__dict__):
+            del torch.compiler.__dict__["_is_exporting_flag"]
+            with patch.object(torch.compiler, "is_exporting", return_value=True):
+                assert is_torch_exporting()
 
 
 @pytest.mark.L0

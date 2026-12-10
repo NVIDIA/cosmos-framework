@@ -93,10 +93,12 @@ def test_tensor_varlen_attention_cpu_unavailable_backend_uses_segmented_fallback
     choose_backend.cache_clear()
     expected = tensor_varlen_scaled_dot_product_attention(*args, **kwargs)
 
-    monkeypatch.setenv("COSMOS_ATTN_BACKENDS", "cudnn")
-    choose_backend.cache_clear()
-    actual = tensor_varlen_scaled_dot_product_attention(*args, **kwargs)
-    choose_backend.cache_clear()
+    try:
+        monkeypatch.setenv("COSMOS_ATTN_BACKENDS", "cudnn")
+        choose_backend.cache_clear()
+        actual = tensor_varlen_scaled_dot_product_attention(*args, **kwargs)
+    finally:
+        choose_backend.cache_clear()
 
     torch.testing.assert_close(actual, expected)
 

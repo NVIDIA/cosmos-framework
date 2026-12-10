@@ -17,6 +17,7 @@ from cosmos_framework.model.attention.cudnn import CUDNN_SUPPORTED
 from cosmos_framework.model.attention.frontend import attention
 from cosmos_framework.model.attention.masks import CausalType
 from cosmos_framework.model.attention.sdpa.checks import sdpa_attention_check
+from cosmos_framework.model.attention.support.environment import is_torch_exporting
 
 pytestmark = pytest.mark.L0
 
@@ -234,6 +235,28 @@ def test_frontend_attention_exports_to_sdpa():
 
 
 @pytest.mark.CPU
+def test_is_torch_exporting_false_under_torch_compile():
+    """Torch 2.10's Dynamo replaces torch.compiler.is_exporting() with True under torch.compile."""
+
+    def probe(x):
+        return x + 1 if is_torch_exporting() else x - 1
+
+    x = torch.zeros(2)
+    torch._dynamo.reset()
+    assert torch.equal(torch.compile(probe, fullgraph=True)(x), x - 1)
+
+
+@pytest.mark.CPU
+def test_compiled_attention_does_not_prefer_sdpa():
+    """CPU has no backend without COSMOS_ATTN_BACKENDS, so compiled attention must fail like eager
+    attention instead of picking SDPA as if it were exporting."""
+    q, k, v = torch.randn(3, 1, 8, 4, 32).unbind()
+    torch._dynamo.reset()
+    with pytest.raises(Exception, match="Could not find a compatible Attention backend"):
+        torch.compile(attention, fullgraph=True)(q, k, v)
+
+
+@pytest.mark.CPU
 @pytest.mark.parametrize("scale", [None, -0.25])
 @pytest.mark.parametrize(
     "is_causal,causal_type",
@@ -301,3 +324,38 @@ def test_sdpa_matches_cudnn_cuda(is_causal, causal_type):
     out_cudnn = attention(q, k, v, is_causal=is_causal, causal_type=causal_type, backend="cudnn")
 
     torch.testing.assert_close(out_sdpa, out_cudnn, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.GPU
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not CUDNN_SUPPORTED,
+    reason="Requires CUDA and a supported cuDNN runtime.",
+)
+def test_sdpa_cuda_export_dynamic_kv_matches_cudnn():
+    class _Attention(torch.nn.Module):
+        def forward(self, query, key, value):
+            return attention(query, key, value)
+
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    q = torch.randn(2, 64, 8, 64, device=device, dtype=torch.bfloat16)
+    k = torch.randn(2, 128, 2, 64, device=device, dtype=torch.bfloat16)
+    v = torch.randn(2, 128, 2, 64, device=device, dtype=torch.bfloat16)
+    kv_len = torch.export.Dim("kv_len", min=2, max=256)
+
+    exported = torch.export.export(
+        _Attention(),
+        (q, k, v),
+        dynamic_shapes={"query": None, "key": {1: kv_len}, "value": {1: kv_len}},
+    )
+
+    targets = [str(node.target) for node in exported.graph.nodes]
+    assert any("scaled_dot_product_attention" in target for target in targets)
+    assert not any("cudnn" in target for target in targets)
+
+    for seqlen_kv in (64, 192):
+        k_i = torch.randn(2, seqlen_kv, 2, 64, device=device, dtype=torch.bfloat16)
+        v_i = torch.randn(2, seqlen_kv, 2, 64, device=device, dtype=torch.bfloat16)
+        exported_out = exported.module()(q, k_i, v_i)
+        cudnn_out = attention(q, k_i, v_i, backend="cudnn")
+        torch.testing.assert_close(exported_out, cudnn_out, rtol=2e-2, atol=2e-2)
