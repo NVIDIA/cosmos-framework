@@ -224,6 +224,8 @@ uv pip install "flash-attn==2.7.4.post1+$cuda_name.$torch_name" -f https://nvidi
 
 If there is no attention backend wheel for your torch/cuda versions, you can build one using [cosmos-dependencies](https://github.com/nvidia-cosmos/cosmos-dependencies).
 
+PyTorch's built-in SDPA is also available as the `sdpa` backend without any extra install; it is dense only, selected automatically during `torch.export`/ONNX export or with an explicit `backend="sdpa"`.
+
 </details>
 
 Optional package extras:

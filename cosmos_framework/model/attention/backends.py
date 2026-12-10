@@ -19,6 +19,7 @@ from cosmos_framework.model.attention.natten.checks import (
     natten_attention_check,
     natten_multi_dim_attention_check,
 )
+from cosmos_framework.model.attention.sdpa.checks import sdpa_attention_check
 from cosmos_framework.model.attention.support import get_arch_tag
 from cosmos_framework.model.attention.support.environment import (
     filter_attention_backends,
@@ -33,6 +34,7 @@ BACKEND_CHECK_MAP = {
     "flash2": flash2_attention_check,
     "flash3": flash3_attention_check,
     "flash4": flash4_attention_check,
+    "sdpa": sdpa_attention_check,
 }
 
 BACKEND_MULTI_DIM_CHECK_MAP = {
@@ -187,6 +189,7 @@ def choose_backend(
     deterministic: bool = False,
     return_lse: bool = False,
     is_compiling: bool = False,
+    is_exporting: bool = False,
     backend: str | None = None,
     raise_error: bool = True,
 ) -> str | None:
@@ -218,6 +221,10 @@ def choose_backend(
 
         deterministic (bool): Deterministic backward pass required.
 
+        is_exporting (bool): whether the call runs under ``torch.export``. When True and no
+            backend is selected, the portable ``sdpa`` backend is preferred, since the other
+            backends' fused ops have no ONNX translation.
+
         backend (str | None): selected backend, if any.
 
         raise_error (bool): whether to raise an error if any checks fail or no backend is selected,
@@ -246,6 +253,27 @@ def choose_backend(
         ):
             return backend
         return None
+
+    # While exporting (torch.export / ONNX), prefer SDPA: the fused backends' ops have no ONNX
+    # translation, whereas F.scaled_dot_product_attention exports cleanly and TensorRT fuses it.
+    # Checked before the arch list so it also applies on devices with no supported fused backend.
+    if is_exporting and is_backend_compatible(
+        backend="sdpa",
+        query_shape=query_shape,
+        key_shape=key_shape,
+        value_shape=value_shape,
+        dtype=dtype,
+        device=device,
+        requires_grad=requires_grad,
+        is_causal=is_causal,
+        causal_type=causal_type,
+        is_varlen=is_varlen,
+        deterministic=deterministic,
+        return_lse=return_lse,
+        is_compiling=is_compiling,
+        raise_error=False,
+    ):
+        return "sdpa"
 
     arch_tag = get_arch_tag(device)
     backend_list = get_backend_list(arch_tag)

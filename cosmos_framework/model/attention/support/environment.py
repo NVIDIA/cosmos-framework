@@ -26,6 +26,16 @@ def is_torch_compiling() -> bool:
         return False
 
 
+# Controls regions guarded for torch.export (e.g. ONNX export).
+def is_torch_exporting() -> bool:
+    try:
+        return torch.compiler.is_exporting()
+    except Exception as e:
+        log.exception(f"Exception occurred checking whether in torch export region: {e}")
+        # Assume too old to support torch.export
+        return False
+
+
 def parse_backend_filter(env_var_value: str | None, default_backends: list[str]) -> list[str]:
     """
     Parse backend filter from environment variable value.
