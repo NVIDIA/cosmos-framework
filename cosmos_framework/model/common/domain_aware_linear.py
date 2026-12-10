@@ -21,8 +21,13 @@ _USE_PUBLIC_GROUPED_MM = Version(torch.__version__.split("+")[0]).release[:2] >=
 
 
 def _is_exporting() -> bool:
-    """Whether the module is being exported (torch.export, dynamo or legacy ONNX)."""
-    return torch.compiler.is_exporting() or torch.onnx.is_in_onnx_export()
+    """Whether the module is being exported through torch.export or torch.onnx.export."""
+    # Read the flag behind torch.compiler.is_exporting(): Torch 2.10's Dynamo replaces that
+    # call with True whenever it traces, including under torch.compile.
+    exporting = getattr(torch.compiler, "_is_exporting_flag", None)
+    if exporting is None:
+        exporting = torch.compiler.is_exporting()
+    return bool(exporting) or torch.onnx.is_in_onnx_export()
 
 
 class DomainAwareLinear(nn.Module):
