@@ -1,7 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
-from typing import Protocol, cast
+
+from __future__ import annotations
+
+from typing import Any, Protocol, cast
 
 import matplotlib.colors
 import matplotlib.pyplot as plt
@@ -10,10 +13,11 @@ import torch
 import torch.distributed as dist
 import wandb
 
-from cosmos_framework.model._base import ImaginaireModel
-from cosmos_framework.utils import distributed, misc
-from cosmos_framework.utils.callback import Callback
-from cosmos_framework.utils.easy_io import easy_io
+from cosmos_framework.callbacks.base import Callback
+from cosmos_framework.parallelism import context as distributed
+from cosmos_framework.runtime.io import easy_io
+from cosmos_framework.runtime.profiling import timers as misc
+from cosmos_framework.trainer.pipelines.base import PipelineBase
 
 
 def _get_sigma_bins(n: int = 10) -> np.ndarray:
@@ -24,11 +28,108 @@ def _get_sigma_bins(n: int = 10) -> np.ndarray:
 class _SupportsIsImageBatch(Protocol):
     """VFM models that can tell image batches apart from video batches.
 
-    ``ImaginaireModel`` does not declare ``is_image_batch``, so the attribute
+    ``PipelineBase`` does not declare ``is_image_batch``, so the attribute
     otherwise resolves through ``torch.nn.Module.__getattr__``.
     """
 
-    def is_image_batch(self, data_batch: dict[str, torch.Tensor]) -> bool: ...
+    def is_image_batch(self, data_batch: dict[str, Any]) -> bool: ...
+
+
+def _flatten_int_metadata(value: Any) -> list[int] | None:
+    """Flatten integer metadata that may arrive as Python, NumPy, or Torch values."""
+    if value is None:
+        return None
+    if isinstance(value, torch.Tensor):
+        return [int(v) for v in value.detach().cpu().reshape(-1).tolist()]
+    if isinstance(value, np.ndarray):
+        return [int(v) for v in value.reshape(-1).tolist()]
+    if isinstance(value, (list, tuple)):
+        flattened: list[int] = []
+        for item in value:
+            item_values = _flatten_int_metadata(item)
+            if item_values is None:
+                return None
+            flattened.extend(item_values)
+        return flattened
+    try:
+        return [int(value)]
+    except (TypeError, ValueError):
+        return None
+
+
+def _align_sigma_and_loss_for_cache(
+    sigma: torch.Tensor,
+    loss: torch.Tensor,
+    data_batch: dict[str, Any],
+    vision_is_image: list[bool] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, list[bool] | None]:
+    """Return sample-level sigma/loss pairs (and image flags) for sigma-loss diagnostics.
+
+    Action/Lance samples can contain multiple vision items (for example multiple
+    camera rows). ``output_batch["sigma"]`` is dense over those vision items,
+    while ``flow_matching_loss_vision_per_instance`` is already reduced to one
+    value per training sample.  Reduce the per-vision-item sigmas back to the
+    sample level before pairing them with sample-level losses.
+
+    ``vision_is_image`` is dense over the same vision items as ``sigma``; whenever the
+    sigmas are reduced to the sample level, the flags are reduced the same way (a sample
+    counts as an image sample only if all of its vision items are images), so the
+    returned flags always index the returned sigma/loss.
+    """
+    if sigma.ndim > 2:
+        raise ValueError(f"Sigma should be [B], [B,1] or [B,T_max], got shape {tuple(sigma.shape)}")
+    if sigma.ndim == 2:
+        sigma = sigma.mean(dim=-1)  # [num_vision_items] or [B]
+    else:
+        sigma = sigma.reshape(-1)
+    loss = loss.reshape(-1)
+    # Flags can only be regrouped when they are item-level, i.e. one per sigma entry.
+    item_flags = list(vision_is_image) if vision_is_image is not None else None
+    if item_flags is not None and len(item_flags) != sigma.numel():
+        item_flags = None
+
+    if sigma.numel() == loss.numel():
+        return sigma, loss, vision_is_image
+    if loss.numel() == 0:
+        return sigma[:0], loss, [] if vision_is_image is not None else None
+
+    item_counts = _flatten_int_metadata(data_batch.get("num_vision_items_per_sample"))
+    if item_counts is not None and all(count >= 0 for count in item_counts) and sum(item_counts) == sigma.numel():
+        sample_flags: list[bool] | None = [] if item_flags is not None else None
+        if len(item_counts) == loss.numel():
+            sample_sigmas: list[torch.Tensor] = []
+            sample_losses: list[torch.Tensor] = []
+            offset = 0
+            for sample_idx, count in enumerate(item_counts):
+                if count > 0:
+                    sample_sigmas.append(sigma[offset : offset + count].mean())
+                    sample_losses.append(loss[sample_idx])
+                    if sample_flags is not None and item_flags is not None:
+                        sample_flags.append(all(item_flags[offset : offset + count]))
+                offset += count
+            if sample_sigmas:
+                return torch.stack(sample_sigmas), torch.stack(sample_losses), sample_flags
+            return sigma[:0], loss[:0], sample_flags
+
+        positive_counts = [count for count in item_counts if count > 0]
+        if len(positive_counts) == loss.numel():
+            sample_sigmas = []
+            offset = 0
+            for count in item_counts:
+                if count > 0:
+                    sample_sigmas.append(sigma[offset : offset + count].mean())
+                    if sample_flags is not None and item_flags is not None:
+                        sample_flags.append(all(item_flags[offset : offset + count]))
+                offset += count
+            return torch.stack(sample_sigmas), loss, sample_flags
+
+    # Conservative fallback for a single sample when metadata is absent.  This
+    # preserves the common multi-camera action case while leaving ambiguous
+    # multi-sample mismatches to _SigmaLossCache.add's explicit error.
+    if loss.numel() == 1:
+        return sigma.mean().reshape(1), loss, [all(item_flags)] if item_flags is not None else None
+
+    return sigma, loss, vision_is_image
 
 
 class _SigmaLossCache:
@@ -357,12 +458,17 @@ class SigmaLossAnalysis(Callback):
 
     def on_training_step_end(
         self,
-        model: ImaginaireModel,
-        data_batch: dict[str, torch.Tensor],
+        model: PipelineBase,
+        data_batch: dict[str, Any],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,
         iteration: int = 0,
     ) -> None:
+        # No training step ran (trainer.sample_only / skip_model_update): no sigma or loss to bin.
+        # Every rank skips alike, so the collective gather below is skipped on every rank.
+        config_trainer = getattr(getattr(self, "config", None), "trainer", None)
+        if getattr(config_trainer, "sample_only", False) or getattr(config_trainer, "skip_model_update", False):
+            return
         # Both keys are part of training_step's callback contract, including on a LiDAR-only
         # step (where sigma is an empty tensor). Index directly so a broken camera callback
         # payload still fails fast instead of silently stopping this analysis.
@@ -377,18 +483,14 @@ class SigmaLossAnalysis(Callback):
         # a numel mismatch on the first step. Only the caching is skipped -- the gather below is
         # collective across the world, so every rank has to reach it either way.
         if sigma.numel() > 0:
-            # sigma is [B] (base), [B,1] (TF), or [B,T_max] (DF); reduce to [B] for logging.
-            # Raise rather than assert, so ``python -O`` cannot strip the check: with it gone, a
-            # 3-D sigma survives the ``mean(dim=-1)`` below as [B,T] instead of [B] and reaches
-            # ``_SigmaLossCache.add``, which rejects it only for having a different element count
-            # than the loss -- a confusing numel error one frame away from the real problem,
-            # which is the shape arriving here.
-            if sigma.ndim > 2:
-                raise ValueError(f"Sigma should be [B], [B,1] or [B,T_max], got shape {tuple(sigma.shape)}")
-            if sigma.ndim == 2:
-                sigma = sigma.mean(dim=-1)  # [B]  (reduced from [B,T_max] or [B,1])
-
             vision_flags = output_batch.get("vision_is_image")
+            sigma, fm_loss_vision_per_instance, vision_flags = _align_sigma_and_loss_for_cache(
+                sigma,
+                fm_loss_vision_per_instance,
+                data_batch,
+                [bool(flag) for flag in vision_flags] if vision_flags is not None else None,
+            )
+
             if vision_flags is not None:
                 is_image = torch.tensor(vision_flags, dtype=torch.bool, device=sigma.device)  # [B_items]
                 self.image_cache.add(sigma[is_image], fm_loss_vision_per_instance[is_image])

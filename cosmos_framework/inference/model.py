@@ -43,20 +43,20 @@ from cosmos_framework.inference.common.public_model_config import (
     model_config_uses_public_aliases,
     restore_model_config_from_public_model_config,
 )
-from cosmos_framework.utils import misc
+from cosmos_framework.runtime.launch import process as misc
 from cosmos_framework.utils.flags import SMOKE
-from cosmos_framework.utils.generator.quantization import (
+from cosmos_framework.runtime.transforms.quantization import (
     apply_modelopt_fp8_checkpoint_inplace,
     is_modelopt_fp8_checkpoint,
     plan_modelopt_fp8_targets,
 )
 
 if TYPE_CHECKING:
-    from cosmos_framework.model.generator.omni_mot_model import OmniMoTModel
+    from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline as OmniMoTModel
 
 
 # Resolve to the release-tree root so relative-path checkpoint config entries
-# (e.g. `cosmos_framework/model/generator/vlm/qwen3_vl/configs/Qwen3-VL-8B-Instruct.json`) load
+# (e.g. `cosmos_framework/model/reasoner/qwen3_vl/configs/Qwen3-VL-8B-Instruct.json`) load
 # correctly under contextlib.chdir(_ROOT_DIR) in __init__. In the original
 # cosmos3 release the cosmos3 package lives at the tree root, so parents[1] is
 # the release root. In the cosmos_training release the package lives at
@@ -651,7 +651,7 @@ class Cosmos3OmniConfig(transformers.PretrainedConfig):
 class Cosmos3OmniModel(transformers.PreTrainedModel):
     config_class = Cosmos3OmniConfig  # type: ignore
 
-    def __init__(self, config: Cosmos3OmniConfig, *args, **kwargs):
+    def __init__(self, config: Cosmos3OmniConfig, *args, training_recipe: bool = False, **kwargs):
         super().__init__(config, *args, **kwargs)
 
         self.before_load_model()
@@ -660,13 +660,9 @@ class Cosmos3OmniModel(transformers.PreTrainedModel):
         # Disable training-only features
         model_dict.config.ema.enabled = False
         model_dict.config.activation_checkpointing.mode = "none"
-        # Training's `dp_enabled` is unconditionally True so the FSDP2 wrap can install
-        # the mixed-precision policy, and that wrap builds a device mesh, which needs an
-        # initialized process group. This wrapper is only ever built for inference and
-        # export -- including single-process runs with no torchrun rendezvous (the
-        # checkpoint conversion scripts) -- so it must not inherit that from a training
-        # config it was handed.
-        model_dict.config.parallelism.enable_inference_mode = True
+        # Public inference and conversion can run without a process group. The
+        # integration training demos initialize one before constructing their recipe.
+        model_dict.config.parallelism.enable_inference_mode = not training_recipe
         if SMOKE:
             # Minimize model size for smoke test
             vlm_dict = model_dict.config.vlm_config.model_instance
@@ -675,8 +671,32 @@ class Cosmos3OmniModel(transformers.PreTrainedModel):
                 vlm_dict.config.text_config_overrides = {"num_hidden_layers": 2, "num_window_layers": 2}
 
         # The model loads some files by relative path 'cosmos3/...'
+        from cosmos_framework.trainer.pipelines.mot.config import MoTExecutorConfig
+        from cosmos_framework.trainer.pipelines.mot.executor import MoTPipelineExecutor
+        from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline
+
+        target = model_dict._target_
+        target = hydra.utils.get_class(target) if isinstance(target, str) else target
+        self.executor = None
         with contextlib.chdir(_ROOT_DIR):
-            self.model: "OmniMoTModel" = hydra.utils.instantiate(model_dict)
+            if isinstance(target, type) and issubclass(target, MoTPipeline):
+                # Historical HF recipes stored execution and network settings in model.config.
+                execution = omegaconf.OmegaConf.structured(MoTExecutorConfig(), flags={"allow_objects": True})
+                for key in execution:
+                    if key not in model_dict.config:
+                        continue
+                    saved = model_dict.config[key]
+                    default = execution[key]
+                    if isinstance(default, omegaconf.DictConfig) and isinstance(saved, omegaconf.DictConfig):
+                        # Old training snapshots also carry retired scheduler settings.
+                        saved = omegaconf.OmegaConf.masked_copy(saved, list(default))
+                        execution[key] = omegaconf.OmegaConf.merge(default, saved)
+                    else:
+                        execution[key] = saved
+                self.model = hydra.utils.instantiate(model_dict, executor_config=execution)
+                self.executor = MoTPipelineExecutor(self.model, omegaconf.OmegaConf.to_object(execution))
+            else:
+                self.model = hydra.utils.instantiate(model_dict)
         self.after_load_model(self.model)
 
     @classmethod

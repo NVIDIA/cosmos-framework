@@ -220,7 +220,7 @@ def test_guardrail_runners_skip_video_construction(monkeypatch: pytest.MonkeyPat
     is to avoid paying for RetinaFace at all — asserting on ``video is None`` alone
     would still pass if the runner were built and then discarded.
     """
-    from cosmos_framework.auxiliary.guardrail.common import presets
+    from cosmos_framework.inference.services.guardrails import presets
 
     text_runner = cast(Any, object())
     video_builds: list[bool] = []
@@ -236,7 +236,7 @@ def test_guardrail_runners_skip_video_construction(monkeypatch: pytest.MonkeyPat
 
 
 def test_guardrail_runners_build_video_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    from cosmos_framework.auxiliary.guardrail.common import presets
+    from cosmos_framework.inference.services.guardrails import presets
 
     video_runner = cast(Any, object())
     monkeypatch.setattr(presets, "create_text_guardrail_runner", lambda **_: cast(Any, object()))
@@ -249,7 +249,7 @@ def test_guardrail_runners_build_video_by_default(monkeypatch: pytest.MonkeyPatc
 
 
 def test_guardrail_runners() -> None:
-    from cosmos_framework.auxiliary.guardrail.common import presets
+    from cosmos_framework.inference.services.guardrails import presets
 
     guardrail_args = GuardrailArgs(guardrails=True, offload_guardrail_models=False)
     runners = GuardrailRunners.create(guardrail_args)

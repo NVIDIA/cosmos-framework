@@ -24,11 +24,9 @@ the Nano baseline except the Cosmos3-Edge deltas sourced verbatim from
 """
 
 from cosmos_framework.configs.base.defaults.reasoner import create_vlm_config
-from cosmos_framework.data.generator.processors import build_processor_lazy
-from cosmos_framework.model.generator.mot.unified_mot import (
-    Nemotron3DenseVLMoTConfig,
-    Nemotron3DenseVLTextForCausalLM,
-)
+from cosmos_framework.data.reasoner.processors.factory import build_processor_lazy
+from cosmos_framework.model.mot.nemotron import Nemotron3DenseVLTextForCausalLM
+from cosmos_framework.model.mot.unified_mot import Nemotron3DenseVLMoTConfig
 from cosmos_framework.utils.lazy_config import LazyCall as L
 
 EDGE_MODEL_CONFIG = dict(

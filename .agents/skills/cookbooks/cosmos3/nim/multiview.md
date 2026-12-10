@@ -121,10 +121,10 @@ ID, and model variant `multiview` before you send a request.
 
 Install the [client tooling](prerequisites.md#client-tooling). The examples use
 the daytime sample shared by the
-[Cosmos3-Nano-Transfer-Auto](../../../cosmos3-inference-simulation-auto/SKILL.md) simulation skill.
+[Cosmos3-Nano-Transfer-Auto](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/SKILL.md) simulation skill.
 It is published on Hugging Face with
 [nvidia/Cosmos3-Nano-Transfer-Auto](https://huggingface.co/nvidia/Cosmos3-Nano-Transfer-Auto/tree/main/assets/sample_data)
-and described in [`assets/daytime_scene`](../../../cosmos3-inference-simulation-auto/assets/daytime_scene/README.md):
+and described in [`assets/daytime_scene`](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/assets/daytime_scene/README.md):
 
 | Sample input                                     | Contents                                                     |
 | ------------------------------------------------ | ------------------------------------------------------------ |
@@ -134,11 +134,20 @@ and described in [`assets/daytime_scene`](../../../cosmos3-inference-simulation-
 | `daytime_scene/captions/`                        | Original paragraph captions                                  |
 | `daytime_scene/lidar/control.tar`                | HD-map LiDAR range maps, 100 sweeps at 10 Hz                 |
 
-Download and verify the sample, and convert its LiDAR range maps to the numeric
-[LiDAR control](#lidar-control):
+Run the following from the Cosmos Framework checkout. The three multiview clients import helpers
+and read the negative prompt from the Auto skill in a separate NVIDIA/cosmos checkout.
+Set `COSMOS_DIR` to an existing checkout, or use the default sibling directory.
+For an existing sparse checkout, include `skills/cosmos3-inference-simulation-auto` with
+`git -C "$COSMOS_DIR" sparse-checkout add skills/cosmos3-inference-simulation-auto`.
 
 ```bash
-cd .agents/skills/cookbooks/cosmos3/nim
+FRAMEWORK_DIR="$(git rev-parse --show-toplevel)"
+export COSMOS_DIR="${COSMOS_DIR:-$(dirname "$FRAMEWORK_DIR")/cosmos}"
+if [ ! -d "$COSMOS_DIR" ]; then
+  GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --filter=blob:none --sparse https://github.com/NVIDIA/cosmos.git "$COSMOS_DIR"
+  GIT_LFS_SKIP_SMUDGE=1 git -C "$COSMOS_DIR" sparse-checkout set skills/cosmos3-inference-simulation-auto
+fi
+cd "$FRAMEWORK_DIR/.agents/skills/cookbooks/cosmos3/nim"
 export NIM_URL=${NIM_URL:-http://localhost:8000}
 export AUTO_SAMPLE_ROOT="$(uv run python examples/mv_sample.py | tail -n 1)"
 ```
@@ -249,7 +258,7 @@ sample provides seven.
 
 Run the complete editable case, which sends the sample's seven cameras with
 their per-camera captions and the model's bundled
-[negative prompt](../../../cosmos3-inference-simulation-auto/assets/negative-prompt.txt),
+[negative prompt](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/assets/negative-prompt.txt),
 and checks the returned camera order:
 
 ```bash
@@ -324,7 +333,7 @@ characters. Do not send a LiDAR preview image in place of the tensor. Raw
 HD-map range-map archives must first be projected into this numeric layout;
 `mv_sample.py` and `mv_joint.py` do this for the sample's `control.tar` with the
 Auto skill's
-[`lidar_rangemap.py`](../../../cosmos3-inference-simulation-auto/scripts/helpers/lidar_rangemap.py) converter.
+[`lidar_rangemap.py`](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/scripts/helpers/lidar_rangemap.py) converter.
 
 ### Condition on measured LiDAR sweeps (optional)
 
@@ -587,6 +596,6 @@ first. For other service-level failures, see
 - [Transfer](transfer.md) — single-view WSM, edge, blur, depth, and
 segmentation control.
 - [API reference](api-reference.md) — the shared Generator request envelope.
-- [Cosmos3-Nano-Transfer-Auto](../../../cosmos3-inference-simulation-auto/SKILL.md) — the same model on
+- [Cosmos3-Nano-Transfer-Auto](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/SKILL.md) — the same model on
 Cosmos Framework, vLLM-Omni, and SGLang, using the same daytime sample.
 

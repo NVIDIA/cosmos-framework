@@ -252,7 +252,7 @@ def test_build_trainer_seeds_random_init_rank_invariant_then_training_by_rank(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Frozen-ref construction is rank invariant, then each training shard owns its RNG stream."""
-    from cosmos_framework.utils import misc
+    from cosmos_framework.runtime.launch import process as misc
     from cosmos_framework.posttrain.config import build as build_module
     from cosmos_framework.posttrain.model import cosmos3 as cosmos3_model_module
 

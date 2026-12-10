@@ -6,7 +6,7 @@
 import pytest
 import torch
 
-from cosmos_framework.utils.generator.multiview import (
+from cosmos_framework.data.generator.processors.multiview import (
     decode_multiview_latent_per_view,
     split_multiview_video_by_view,
 )

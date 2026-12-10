@@ -23,15 +23,15 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from cosmos_framework.data.generator.augmentors.text_tokenizer import _SYSTEM_PROMPT_AV_JOINT_CAMERA_LIDAR_TRANSFER
-from cosmos_framework.data.generator.multiview.camera_attributes import CAMERA_VIEW_MAPPING
+from cosmos_framework.datasets.generator.augmentors.text_tokenizer import _SYSTEM_PROMPT_AV_JOINT_CAMERA_LIDAR_TRANSFER
+from cosmos_framework.datasets.generator.multiview.camera_attributes import CAMERA_VIEW_MAPPING
 from cosmos_framework.inference import inference
 from cosmos_framework.inference import multiview_causal as causal_entry
 from cosmos_framework.inference.args import OmniSampleArgs, OmniSampleOverrides
 from cosmos_framework.inference.common.args import CheckpointType, ConfigFileType, SampleOutputs
 from cosmos_framework.inference.inference import OmniInference, SampleDataset
-from cosmos_framework.model.generator.tokenizers.lidar.range_projection import LidarRangeProjectionConfig
-from cosmos_framework.utils.misc import TrainingTimer
+from cosmos_framework.data.tokenizer.lidar.range_projection import LidarRangeProjectionConfig
+from cosmos_framework.runtime.profiling.timers import TrainingTimer
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
@@ -208,7 +208,7 @@ def test_sample_dataset_leaves_causal_batches_to_the_causal_sampler(
 def test_diffusion_cache_is_not_installed_on_causal_multiview_replay(
     monkeypatch: pytest.MonkeyPatch, causal: bool, enabled: bool
 ) -> None:
-    from cosmos_framework.model.generator.mot import diffusion_cache
+    from cosmos_framework.inference.optimization import diffusion_cache
 
     install = MagicMock()
     info = MagicMock()

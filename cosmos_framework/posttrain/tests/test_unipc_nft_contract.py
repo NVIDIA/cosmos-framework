@@ -13,8 +13,8 @@ import torch
 
 pytest.importorskip("diffusers")
 
-from cosmos_framework.model.generator.diffusion.samplers.fm_solvers_unipc import FlowUniPCMultistepScheduler
-from cosmos_framework.model.generator.diffusion.samplers.unipc import UniPCSampler, UniPCSamplerConfig
+from cosmos_framework.generation.diffusion.solvers.unipc import FlowUniPCMultistepScheduler
+from cosmos_framework.inference.sampling.diffusion_policy import UniPCSampler, UniPCSamplerConfig
 from cosmos_framework.posttrain.model.unipc import build_unipc_sampler
 from cosmos_framework.posttrain.roles.rollout.wfm import WFMOnlineRollout
 from cosmos_framework.posttrain.tests.helpers.toy_model import ToyFlowModel

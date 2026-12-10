@@ -7,8 +7,8 @@ from __future__ import annotations
 import pytest
 from omegaconf import OmegaConf
 
-from cosmos_framework.utils.config import Config
-from cosmos_framework.utils.config_helper import override
+from cosmos_framework.configs.base.config import Config
+from cosmos_framework.configs.base.config import override
 from cosmos_framework.posttrain.config.config_dpo import PosttrainDPOConfig
 from cosmos_framework.posttrain.config.config_grpo import PosttrainGRPOConfig
 from cosmos_framework.posttrain.config.config_opd import PosttrainOPDConfig

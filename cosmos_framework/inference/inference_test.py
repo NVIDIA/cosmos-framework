@@ -241,7 +241,7 @@ def _bf16_model() -> Any:
 
 def _modelopt_fp8_model() -> Any:
     torch = pytest.importorskip("torch")
-    from cosmos_framework.utils.generator.quantization import _ModelOptFloat8Linear
+    from cosmos_framework.runtime.transforms.quantization import _ModelOptFloat8Linear
 
     # The loader swaps ModelOpt FP8 targets to this module type; its presence is
     # what marks a loaded model as W8A8-quantized.
@@ -250,7 +250,7 @@ def _modelopt_fp8_model() -> Any:
 
 def _patch_cache_install(monkeypatch: pytest.MonkeyPatch) -> tuple[Mock, Mock]:
     from cosmos_framework.inference import inference
-    from cosmos_framework.model.generator.mot import diffusion_cache
+    from cosmos_framework.inference.optimization import diffusion_cache
 
     install = Mock()
     warning = Mock()

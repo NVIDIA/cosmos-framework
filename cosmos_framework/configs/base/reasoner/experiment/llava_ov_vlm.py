@@ -59,8 +59,8 @@ from cosmos_framework.data.generator.dataflow import (
     MapDistributor,
     PoolPackingBatcher,
 )
-from cosmos_framework.data.generator.processors import build_processor
-from cosmos_framework.utils.reasoner.constant import IGNORE_INDEX
+from cosmos_framework.data.reasoner.processors.factory import build_processor
+from cosmos_framework.contracts.training import IGNORE_INDEX
 from cosmos_framework.configs.base.reasoner.experiment.dataflow_roles import VLMProcessor, VLMCollator
 from cosmos_framework.callbacks.cosmos_dataloader_state import CosmosDataLoaderStateCallback
 

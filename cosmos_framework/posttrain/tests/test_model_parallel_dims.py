@@ -8,7 +8,7 @@ factorization edge cases are cosmos3's own concern and are tested there, not re-
 import pytest
 
 pytest.importorskip("torch")
-from cosmos_framework.utils.generator.parallelism import ParallelDims as _Cosmos3ParallelDims
+from cosmos_framework.parallelism.mesh import ParallelDims as _Cosmos3ParallelDims
 from cosmos_framework.posttrain.model.parallel_dims import ParallelDims
 
 

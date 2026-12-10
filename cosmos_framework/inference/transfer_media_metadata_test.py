@@ -21,7 +21,7 @@ from PIL import Image
 from cosmos_framework.inference import transfer, transfer_streaming, vision
 from cosmos_framework.inference.args import OmniSampleArgs, TransferHintKey
 from cosmos_framework.inference.inference import _format_json_prompt_with_template
-from cosmos_framework.model.generator.omni_mot_model import OmniMoTModel
+from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline as OmniMoTModel
 
 
 class _Sample(SimpleNamespace):

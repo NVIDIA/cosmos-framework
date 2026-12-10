@@ -8,12 +8,12 @@ from types import SimpleNamespace
 import pytest
 from omegaconf.errors import InterpolationResolutionError
 
-from cosmos_framework.data.generator.local_simulation.dataloader import (
+from cosmos_framework.datasets.generator.local_simulation.dataloader import (
     LocalSimulationDataLoader,
     LocalSimulationJointDataLoader,
 )
 from cosmos_framework.data.generator.local_simulation.dataset import LocalSimulationDataset
-from cosmos_framework.utils.config import load_config
+from cosmos_framework.configs.base.config import load_config
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
@@ -97,7 +97,7 @@ def test_bidirectional_teacher_preserves_the_stage0_recipe(monkeypatch: pytest.M
 
 
 def test_stage0_satisfies_native_tokenizer_initialization_contract(monkeypatch: pytest.MonkeyPatch) -> None:
-    import cosmos_framework.model.generator.omni_mot_model as model_module
+    from cosmos_framework.trainer.pipelines.mot import pipeline as model_module
 
     config = _compose(monkeypatch).model.config
     tokenizer = SimpleNamespace(eos_token_id=1)
@@ -111,7 +111,7 @@ def test_stage0_satisfies_native_tokenizer_initialization_contract(monkeypatch: 
     monkeypatch.setattr(model_module, "lazy_instantiate", lambda _: next(tokenizers))
     monkeypatch.setattr(model_module, "add_special_tokens", lambda value: (value, {}))
     holder = SimpleNamespace(config=config)
-    model_module.OmniMoTModel.set_up_tokenizers(holder)
+    model_module.MoTPipeline.set_up_tokenizers(holder)
     assert holder.tokenizer_sound_gen.latent_ch == config.sound_dim
 
 

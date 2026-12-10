@@ -23,10 +23,10 @@ from typing_extensions import assert_never
 
 from cosmos_framework.utils import log
 from cosmos_framework.utils.flags import TRAINING
-from cosmos_framework.utils.lazy_config.registry import convert_target_to_string, locate
+from cosmos_framework.configs.core.registry import convert_target_to_string, locate
 
 if TYPE_CHECKING:
-    from cosmos_framework.utils.config import Config
+    from cosmos_framework.configs.base.config import Config
 
 ROOT_DIR = Path(__file__).parents[1].absolute()  # cosmos_framework/ (inference2 is one level below root)
 PACKAGE_DIR = ROOT_DIR / "inference2"
@@ -47,7 +47,7 @@ def load_config(
 ) -> "Config":
     """Load config from config store."""
     assert TRAINING
-    from cosmos_framework.utils import config_helper
+    from cosmos_framework.configs.base import config as config_helper
 
     config_module = importlib.import_module(config_helper.get_config_module(config_file))
     config = config_module.make_config()
@@ -178,7 +178,7 @@ def _join_prefix(prefix: tuple[Any, ...]) -> str:
 
 
 def get_default_params(tp: type) -> dict:
-    from cosmos_framework.utils.lazy_config.lazy_call import get_default_params
+    from cosmos_framework.configs.core.lazy_call import get_default_params
 
     return {k: v for k, v in get_default_params(tp).items() if v is not attrs.NOTHING}
 

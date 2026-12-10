@@ -10,22 +10,22 @@ import torch
 from torch import nn
 
 from cosmos_framework.configs.base.defaults.compile import CompileConfig
-from cosmos_framework.data.generator.sequence_packing.runtime import get_gen_seq
+from cosmos_framework.model.mot.sequence_pack import get_gen_seq
 from cosmos_framework.inference.component_offloading import Cosmos3CPUOffload
 from cosmos_framework.inference.layerwise_offloading import Cosmos3LayerwiseOffload
 from cosmos_framework.inference.offloading_storage import _LayerWeights
-from cosmos_framework.model.generator.mot.inference_text_kv_memory import (
+from cosmos_framework.model.mot.inference_text_kv_memory import (
     InferenceTextKVMemoryState,
     InferenceTextKVPrefill,
     install_inference_memory_attention_dispatch,
     make_inference_text_kv_cache,
     prefill_inference_text_kv,
 )
-from cosmos_framework.model.generator.mot.parallelize_unified_mot import apply_compile
+from cosmos_framework.model.mot.parallelize import apply_compile
 from cosmos_framework.model.generator.mot.text_prefill_test import _model, _pack
-from cosmos_framework.model.generator.omni_mot_model import _materialize_inference_net_on_cpu
-from cosmos_framework.model.generator.reasoner.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
-from cosmos_framework.model.generator.reasoner.qwen3_vl.qwen3_vl import Qwen3VLTextRotaryEmbedding
+from cosmos_framework.inference.optimization.component_offload import materialize_inference_net_on_cpu as _materialize_inference_net_on_cpu
+from cosmos_framework.model.reasoner.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
+from cosmos_framework.model.reasoner.qwen3_vl.qwen3_vl import Qwen3VLTextRotaryEmbedding
 
 pytestmark = [pytest.mark.L0, pytest.mark.GPU, pytest.mark.gpus(1)]
 
@@ -146,14 +146,17 @@ def test_fp8_mixed_precision_offload(offload_type, compiled, reasoner_policy):
 
 
 def _net(model):
+    from cosmos_framework.runtime.manifests.mot import build_packed_sequence
+
     net = nn.Module()
+    net.build_packed_sequence = build_packed_sequence
     net.language_model = nn.Module()
     net.language_model.model = model
     return net
 
 
 def test_cpu_materialization_preserves_fp8_payload_and_scales():
-    from cosmos_framework.utils.generator.quantization import swap_modelopt_fp8_linears_on_meta
+    from cosmos_framework.runtime.transforms.quantization import swap_modelopt_fp8_linears_on_meta
 
     class Net(nn.Module):
         def __init__(self):
@@ -249,7 +252,7 @@ def test_offload_matches_resident_across_requests(compile_layers, offload_type):
         torch._dynamo.reset()
         apply_compile(
             net.language_model,
-            CompileConfig(enabled=True, use_cuda_graphs=False, mark_unbacked=False, compile_dynamic=False),
+            CompileConfig(enabled=True, use_cuda_graphs=False, compile_dynamic=False),
         )
     keys = tuple(net.state_dict())
     net.cpu()  # Checkpoint loading leaves the complete net on CPU.

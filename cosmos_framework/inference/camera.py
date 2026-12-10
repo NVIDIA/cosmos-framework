@@ -8,7 +8,7 @@ per-frame action is derived from a camera trajectory rather than read from an
 action file.
 
 The trajectory maths itself lives in
-``cosmos_framework.data.generator.action.utils.camera_trajectory``, which is the
+``cosmos_framework.datasets.generator.action.utils.camera_trajectory``, which is the
 same module the native runtime uses. Keeping the primitives shared -- rather than
 transcribed -- is what makes camera conditioning reproduce across runtimes.
 """
@@ -24,30 +24,30 @@ from typing import Any
 import numpy as np
 import torch
 
-from cosmos_framework.data.generator.action.utils.action_processing import (
+from cosmos_framework.datasets.generator.action.utils.action_processing import (
     ActionProcessingRecord,
     make_batched_action_processing_fields,
     make_camera_global_asinh_normalizer,
     make_pose_action_scale_normalizer,
     pad_action_to_max_dim,
 )
-from cosmos_framework.data.generator.action.utils.camera_trajectory import (
+from cosmos_framework.datasets.generator.action.utils.camera_trajectory import (
     CameraTrainParams,
     load_custom_pose_jsons,
     parse_camera_string,
     trajectory_to_action,
 )
-from cosmos_framework.data.generator.action.utils.domain_utils import get_domain_id
-from cosmos_framework.data.generator.action.utils.pose_utils import PoseConvention
-from cosmos_framework.data.generator.action.utils.transforms import (
+from cosmos_framework.datasets.generator.action.utils.domain_utils import get_domain_id
+from cosmos_framework.datasets.generator.action.utils.pose_utils import PoseConvention
+from cosmos_framework.datasets.generator.action.utils.transforms import (
     find_closest_target_size,
     reflection_pad_to_target,
 )
-from cosmos_framework.data.generator.sequence_packing import SequencePlan
+from cosmos_framework.data.sequence_packing.common.sequence import SequencePlan
 from cosmos_framework.inference.args import CameraActionNormalization
 from cosmos_framework.inference.vision import crop_media_to_content, read_media_frames
 from cosmos_framework.utils import log
-from cosmos_framework.utils.generator.data_utils import get_vision_data_resolution
+from cosmos_framework.data.generator.processors.image_resize import get_vision_data_resolution
 
 _FORWARD_DYNAMICS_MODE = "forward_dynamics"
 

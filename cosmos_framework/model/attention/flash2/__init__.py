@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 
 """
-Attention Subpackage:
+the internal repository Attention Subpackage:
 Unified implementation for all Attention implementations.
 
 Flash Attention v2 (flash2) Backend
@@ -10,8 +10,8 @@ Flash Attention v2 (flash2) Backend
 
 import torch
 
-from cosmos_framework.model.attention.utils.safe_ops import log
-from cosmos_framework.model.attention.utils.version import version_in_range
+from cosmos_framework.model.attention.support.safe_ops import log
+from cosmos_framework.model.attention.support.version import version_in_range
 
 # We lock to safe releases of Flash 2
 # We will have a separate backend identifier for 2025 releases with CuTeDSL
