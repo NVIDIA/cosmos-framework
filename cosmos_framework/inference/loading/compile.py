@@ -7,12 +7,17 @@ from __future__ import annotations
 
 from typing import Any
 
+import attrs
+import torch
+
 from cosmos_framework.configs.base.defaults.compile import CompileConfig
 from cosmos_framework.inference.preprocessing.requests import ARPostSaturationMode
+from cosmos_framework.runtime.backends.torch import warn_if_triton_ptxas_unsupported
 from cosmos_framework.runtime.logging import log
 
 CUDA_GRAPH_SCOPES = ("block", "forward")
 COMPILED_REGIONS = ("all", "language")
+_COMPILED_AR_MODES = ("static-compile", "cuda-graph")
 
 
 def validate_compile_switches(cuda_graph_scope: str, compiled_region: str) -> None:
@@ -21,6 +26,24 @@ def validate_compile_switches(cuda_graph_scope: str, compiled_region: str) -> No
         raise ValueError(f"cuda_graph_scope must be one of {CUDA_GRAPH_SCOPES}, got {cuda_graph_scope!r}")
     if compiled_region not in COMPILED_REGIONS:
         raise ValueError(f"compiled_region must be one of {COMPILED_REGIONS}, got {compiled_region!r}")
+
+
+def apply_triton_ptxas_compile_fallback(
+    compile_config: CompileConfig,
+    *,
+    device: torch.device | str | None = None,
+) -> CompileConfig:
+    """Disable inference ``torch.compile`` paths when Triton's ``ptxas`` cannot target ``device``."""
+    if not (compile_config.enabled or compile_config.ar_post_saturation_mode in _COMPILED_AR_MODES):
+        return compile_config
+    if warn_if_triton_ptxas_unsupported(device, scope="torch.compile for inference"):
+        return compile_config
+    return attrs.evolve(
+        compile_config,
+        enabled=False,
+        use_cuda_graphs=False,
+        ar_post_saturation_mode="default",
+    )
 
 
 def compile_config_from_switches(
@@ -43,13 +66,15 @@ def compile_config_from_switches(
             f"(resolved dp_shard_size={dp_shard_size}, cp_size={cp_size}, cfgp_size={cfgp_size}); "
             "the run proceeds without CUDA graphs, as the original setup did silently."
         )
-    return CompileConfig(
-        enabled=use_torch_compile,
-        use_cuda_graphs=use_cuda_graphs and single_rank_mesh,
-        cuda_graph_scope=cuda_graph_scope,
-        compiled_region=compiled_region,
-        compile_dynamic=compile_dynamic,
-        ar_post_saturation_mode=ar_post_saturation_mode,
+    return apply_triton_ptxas_compile_fallback(
+        CompileConfig(
+            enabled=use_torch_compile,
+            use_cuda_graphs=use_cuda_graphs and single_rank_mesh,
+            cuda_graph_scope=cuda_graph_scope,
+            compiled_region=compiled_region,
+            compile_dynamic=compile_dynamic,
+            ar_post_saturation_mode=ar_post_saturation_mode,
+        )
     )
 
 

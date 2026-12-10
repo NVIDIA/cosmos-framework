@@ -17,6 +17,7 @@ import torch
 from cosmos_framework.configs.base.defaults.compile import CompileConfig
 from cosmos_framework.contracts.inference import LoadedPipelineComponents
 from cosmos_framework.inference.loading.catalog import resolve_public_model
+from cosmos_framework.inference.loading.compile import apply_triton_ptxas_compile_fallback
 from cosmos_framework.inference.loading.families import load_snapshot_processor
 from cosmos_framework.inference.loading.mot import DiffusersSnapshot, load_mot_network
 from cosmos_framework.inference.loading.settings import (
@@ -102,7 +103,7 @@ def load_mot_inference(
             "model_resolution": model_resolution,
         }
     if compile_config is not None:
-        config.compile = compile_config
+        config.compile = apply_triton_ptxas_compile_fallback(compile_config, device=device)
     if attention_io_layout is not None:
         # legacy: packages/cosmos3/cosmos3/model.py:Cosmos3OmniModel.from_pretrained_dcp -- the setup's layout, on the
         # config (the published metadata resolves to the config default otherwise).
