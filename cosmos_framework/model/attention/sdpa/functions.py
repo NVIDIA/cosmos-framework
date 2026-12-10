@@ -13,6 +13,7 @@ has an ONNX translation and no dynamic-KV meta guards, so this backend exports c
 no varlen and no logsumexp.
 """
 
+import torch
 import torch.nn.functional as F
 from torch import Tensor
 
@@ -124,12 +125,20 @@ def sdpa_attention(
     k = key.transpose(1, 2)  # [B,H_kv,S_kv,D]
     v = value.transpose(1, 2)  # [B,H_kv,S_kv,D_v]
 
+    if scale < 0:
+        # The ONNX exporter folds sqrt(scale) into Q and K; a negative scale would export as
+        # NaN. Negating Q carries the sign into the scores instead.
+        q, scale = -q, -scale
+
     # Expand grouped KV heads explicitly rather than through F.sdpa's enable_gqa: functional
     # replacements on the exported graph (e.g. ModelOpt's FP8-MHA quantization) cannot see
-    # inside enable_gqa.
+    # inside enable_gqa. index_select rather than repeat_interleave: repeat_interleave's
+    # output_size emits a min() guard on the K/V length that torch.export on Torch 2.10
+    # cannot prove.
     if group_size > 1:
-        k = k.repeat_interleave(group_size, dim=1, output_size=heads)  # [B,H,S_kv,D]
-        v = v.repeat_interleave(group_size, dim=1, output_size=heads)  # [B,H,S_kv,D_v]
+        head_index = torch.arange(heads, device=k.device) // group_size  # [H]
+        k = k.index_select(1, head_index)  # [B,H,S_kv,D]
+        v = v.index_select(1, head_index)  # [B,H,S_kv,D_v]
 
     output = F.scaled_dot_product_attention(q, k, v, is_causal=is_causal, scale=scale)  # [B,H,S_q,D_v]
 

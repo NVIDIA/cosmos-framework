@@ -9,6 +9,7 @@ Environment-related utilities.
 """
 
 import os
+from collections.abc import Sequence
 
 import torch
 
@@ -36,38 +37,17 @@ def is_torch_exporting() -> bool:
         return False
 
 
-def parse_backend_filter(env_var_value: str | None, default_backends: list[str]) -> list[str]:
+def _split_backend_filter(env_var_value: str | None) -> tuple[list[str], list[str]]:
     """
-    Parse backend filter from environment variable value.
+    Split a backend filter environment variable value into (bans, allows).
 
-    Logic:
-    - If env_var_value is None or empty: return default_backends (no filtering)
-    - If all items start with "-": start with default_backends and remove specified backends (ban-list)
-    - Otherwise: only include specified backends (allow-list)
-    - Mixing bans and allows raises a ValueError
-    - For ban-list: invalid backend names only issue a warning (may not be available on this GPU)
-    - For allow-list: invalid backend names raise a ValueError (explicit request for unavailable backend)
-
-    Parameters:
-        env_var_value (str | None): The environment variable value (comma-separated list)
-        default_backends (list[str]): The default list of backends
-
-    Returns:
-        list[str]: Filtered list of backends
-
-    Raises:
-        ValueError: If the list mixes bans and allows, or if any backend name in allow-list is invalid
+    Ban items keep their "-" prefix. Returns ([], []) for a None or empty value.
+    Mixing bans and allows raises a ValueError.
     """
     if not env_var_value:
-        return default_backends
+        return [], []
 
-    # Parse comma-separated list
     items = [item.strip() for item in env_var_value.split(",") if item.strip()]
-
-    if not items:
-        return default_backends
-
-    # Check if items are bans or allows
     bans = [item for item in items if item.startswith("-")]
     allows = [item for item in items if not item.startswith("-")]
 
@@ -79,15 +59,52 @@ def parse_backend_filter(env_var_value: str | None, default_backends: list[str])
             f"Either specify all bans (e.g., '-flash2,-cudnn') or all allows (e.g., 'natten,flash2')."
         )
 
+    return bans, allows
+
+
+def parse_backend_filter(
+    env_var_value: str | None, default_backends: list[str], opt_in_backends: Sequence[str] = ()
+) -> list[str]:
+    """
+    Parse backend filter from environment variable value.
+
+    Logic:
+    - If env_var_value is None or empty: return default_backends (no filtering)
+    - If all items start with "-": start with default_backends and remove specified backends (ban-list)
+    - Otherwise: only include specified backends (allow-list)
+    - Mixing bans and allows raises a ValueError
+    - For ban-list: invalid backend names only issue a warning (may not be available on this GPU)
+    - For allow-list: invalid backend names raise a ValueError (explicit request for unavailable backend)
+    - `opt_in_backends` are backends that the filter accepts by name but that are only ever
+      included when allow-listed: they are valid allow-list names (appended after the defaults),
+      banning one is a silent no-op, and no filter never adds them.
+
+    Parameters:
+        env_var_value (str | None): The environment variable value (comma-separated list)
+        default_backends (list[str]): The default list of backends
+        opt_in_backends (Sequence[str]): Backends valid for the filter but never included by
+            default (e.g. backends reserved for explicit opt-in use cases).
+
+    Returns:
+        list[str]: Filtered list of backends
+
+    Raises:
+        ValueError: If the list mixes bans and allows, or if any backend name in allow-list is invalid
+    """
+    bans, allows = _split_backend_filter(env_var_value)
+    if not bans and not allows:
+        return default_backends
+
     default_backends_set = set(default_backends)
+    opt_in_backends_set = set(opt_in_backends)
 
     if bans:
         # Ban-list mode: start with defaults and remove specified backends
         ban_backends = {item[1:] for item in bans}  # Remove "-" prefix
 
-        # Warn about banned backends that don't exist in default list
+        # Warn about banned backends that exist in neither list
         # (they may not be available on this GPU, which is fine)
-        invalid_bans = ban_backends - default_backends_set
+        invalid_bans = ban_backends - default_backends_set - opt_in_backends_set
         if invalid_bans:
             log.warning(
                 f"Attempting to ban backend(s) that are not in the available list: {sorted(invalid_bans)}. "
@@ -102,8 +119,9 @@ def parse_backend_filter(env_var_value: str | None, default_backends: list[str])
         # Allow-list mode: only include specified backends
         allow_backends = set(allows)
 
-        # Validate: all allowed backends must exist in default list
-        invalid_allows = allow_backends - default_backends_set
+        # Validate: all allowed backends must exist in the defaults or the opt-in list
+        valid_backends = default_backends_set | opt_in_backends_set
+        invalid_allows = allow_backends - valid_backends
         if invalid_allows:
             raise ValueError(
                 f"Invalid backend(s) in allow-list: {sorted(invalid_allows)}. "
@@ -111,15 +129,31 @@ def parse_backend_filter(env_var_value: str | None, default_backends: list[str])
                 f"Check for typos in the backend names."
             )
 
-        # Preserve order from default_backends for consistency
-        filtered = [b for b in default_backends if b in allow_backends]
+        # Preserve order from default_backends, with opt-in backends appended after them
+        filtered = [b for b in [*default_backends, *opt_in_backends] if b in allow_backends]
         log.debug(f"Backend filter (allow-list): allowing {allow_backends} from {default_backends}, result: {filtered}")
         return filtered
 
 
-def filter_attention_backends(default_backends: list[str]) -> list[str]:
+def filter_attention_backends(default_backends: list[str], opt_in_backends: Sequence[str] = ()) -> list[str]:
     env_var_value = os.environ.get("COSMOS_ATTN_BACKENDS")
-    return parse_backend_filter(env_var_value, default_backends)
+    return parse_backend_filter(env_var_value, default_backends, opt_in_backends=opt_in_backends)
+
+
+def is_attention_backend_allowed(backend: str) -> bool:
+    """
+    Returns whether a backend is permitted by COSMOS_ATTN_BACKENDS, independently of whether
+    it appears in any default list.
+
+    True when no filter is set; with a ban list, `f"-{backend}" not in bans`; with an
+    allow list, `backend in allows`. A mixed ban/allow list raises a ValueError.
+    """
+    bans, allows = _split_backend_filter(os.environ.get("COSMOS_ATTN_BACKENDS"))
+    if bans:
+        return f"-{backend}" not in bans
+    if allows:
+        return backend in allows
+    return True
 
 
 def filter_multi_dim_attention_backends(default_backends: list[str]) -> list[str]:

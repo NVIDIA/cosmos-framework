@@ -8,6 +8,7 @@ Unit tests for backend filtering via environment variables.
 
 import os
 import unittest
+from unittest.mock import patch
 
 import pytest
 
@@ -76,6 +77,31 @@ class TestParseBackendFilter(unittest.TestCase):
         # This should raise ValueError about invalid backend in allow-list
         with pytest.raises(ValueError, match=r"Invalid backend\(s\) in allow-list: \['flash3'\]"):
             parse_backend_filter("flash3", default)
+
+    def test_opt_in_backends(self):
+        """Opt-in backends validate as filter names but are only included when allow-listed."""
+        default = ["flash2", "natten", "cudnn"]
+        opt_in = ("sdpa",)
+
+        # No filter: defaults unchanged; opt-in backends are never added.
+        assert parse_backend_filter(None, default, opt_in_backends=opt_in) == default
+        assert parse_backend_filter("", default, opt_in_backends=opt_in) == default
+
+        # Allow-list: opt-in names are valid and sort after the defaults.
+        assert parse_backend_filter("sdpa", default, opt_in_backends=opt_in) == ["sdpa"]
+        assert parse_backend_filter("cudnn,sdpa", default, opt_in_backends=opt_in) == ["cudnn", "sdpa"]
+
+        # Ban-list: banning an opt-in name is a silent no-op (no warning, defaults kept).
+        with patch("cosmos_framework.model.attention.support.environment.log") as mock_log:
+            assert parse_backend_filter("-sdpa", default, opt_in_backends=opt_in) == default
+        mock_log.warning.assert_not_called()
+
+        # Banning a default still removes it; the opt-in backend is not added.
+        assert parse_backend_filter("-cudnn", default, opt_in_backends=opt_in) == ["flash2", "natten"]
+
+        # Without opt_in_backends the name is still invalid in an allow-list.
+        with pytest.raises(ValueError, match=r"Invalid backend\(s\) in allow-list: \['sdpa'\]"):
+            parse_backend_filter("sdpa", default)
 
     def test_error_case_sensitivity_allow(self):
         """Test that backend names are case-sensitive in allow-list."""

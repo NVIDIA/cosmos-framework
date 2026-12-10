@@ -88,6 +88,7 @@ def _clean_backend_state(monkeypatch):
         (4, 4, 8, 8, None, False, None),  # MHA
         (8, 2, 8, 16, None, False, None),  # GQA
         (4, 4, 8, 8, 0.25, False, None),  # custom scale
+        (4, 4, 8, 8, -0.25, False, None),  # negative scale (folded via -q for ONNX export)
         (4, 2, 4, 8, None, True, CausalType.TopLeft),  # causal, seqlen_q < seqlen_kv
         (8, 8, 8, 8, None, True, CausalType.DontCare),  # causal, seqlen_q == seqlen_kv
     ],
@@ -137,6 +138,27 @@ def test_choose_backend_exporting_varlen_not_sdpa():
 
 
 @pytest.mark.CPU
+@pytest.mark.parametrize(
+    "env_value,expected",
+    [
+        ("-sdpa", None),  # banned: export must not pick it
+        ("cudnn", None),  # allow-list without sdpa: not picked
+        ("sdpa", "sdpa"),  # allow-list with the opt-in name: picked
+    ],
+)
+def test_choose_backend_export_respects_env_filter(monkeypatch, env_value, expected):
+    monkeypatch.setenv("COSMOS_ATTN_BACKENDS", env_value)
+    assert _choose(is_exporting=True) == expected
+
+
+@pytest.mark.CPU
+def test_choose_backend_export_mixed_filter_raises(monkeypatch):
+    monkeypatch.setenv("COSMOS_ATTN_BACKENDS", "-sdpa,cudnn")
+    with pytest.raises(ValueError, match="Cannot mix ban-list"):
+        _choose(is_exporting=True)
+
+
+@pytest.mark.CPU
 def test_frontend_attention_exports_to_sdpa():
     """torch.export of a dense call to frontend.attention must emit the public SDPA op,
     not a fused-backend op with no ONNX translation."""
@@ -171,6 +193,53 @@ def test_frontend_attention_exports_to_sdpa():
         rtol=1e-5,
         atol=1e-6,
     )
+
+
+@pytest.mark.CPU
+@pytest.mark.parametrize("scale", [None, -0.25])
+@pytest.mark.parametrize(
+    "is_causal,causal_type",
+    [
+        (False, None),
+        (True, CausalType.TopLeft),
+    ],
+)
+def test_frontend_attention_onnx_parity(tmp_path, scale, is_causal, causal_type):
+    """A dense frontend.attention call exported through torch.onnx must match the eager
+    backend on every dynamic K/V length -- including a negative scale, which the exporter
+    folds through sqrt(scale) and would otherwise emit as NaN."""
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxscript")
+    ort = pytest.importorskip("onnxruntime")
+
+    class _Attention(torch.nn.Module):
+        def forward(self, query, key, value):
+            return attention(query, key, value, is_causal=is_causal, causal_type=causal_type, scale=scale)
+
+    torch.manual_seed(0)
+    q = torch.randn(1, 4, 8, 32)  # [B,S_q,H,D]
+    k = torch.randn(1, 8, 2, 32)  # [B,S_kv,H_kv,D]
+    v = torch.randn(1, 8, 2, 32)  # [B,S_kv,H_kv,D_v]
+    kv_len = torch.export.Dim("kv_len", min=2, max=128)
+
+    onnx_path = tmp_path / "sdpa_attention.onnx"
+    onnx_prog = torch.onnx.export(
+        _Attention(),
+        (q, k, v),
+        dynamo=True,
+        dynamic_shapes={"query": None, "key": {1: kv_len}, "value": {1: kv_len}},
+    )
+    onnx_prog.save(onnx_path)
+    sess = ort.InferenceSession(str(onnx_path))
+    input_names = [i.name for i in sess.get_inputs()]
+
+    for seqlen_kv in (8, 16):
+        k_i = torch.randn(1, seqlen_kv, 2, 32)
+        v_i = torch.randn(1, seqlen_kv, 2, 32)
+        out_ort = torch.from_numpy(sess.run(None, {n: t.numpy() for n, t in zip(input_names, [q, k_i, v_i])})[0])
+        out_eager = attention(q, k_i, v_i, is_causal=is_causal, causal_type=causal_type, scale=scale, backend="sdpa")
+        assert not torch.isnan(out_ort).any()
+        torch.testing.assert_close(out_ort, out_eager, rtol=1e-4, atol=1e-5)
 
 
 @pytest.mark.GPU

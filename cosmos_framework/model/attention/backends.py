@@ -24,6 +24,7 @@ from cosmos_framework.model.attention.support import get_arch_tag
 from cosmos_framework.model.attention.support.environment import (
     filter_attention_backends,
     filter_multi_dim_attention_backends,
+    is_attention_backend_allowed,
 )
 from cosmos_framework.model.attention.support.safe_ops import log
 from cosmos_framework.model.attention.support.safe_ops.functools import lru_cache
@@ -171,8 +172,9 @@ def get_backend_list(arch_tag: int) -> list[str]:
     else:
         default_backends = ["natten"]
 
-    # Apply environment variable filtering
-    return filter_attention_backends(default_backends)
+    # Apply environment variable filtering. "sdpa" is opt-in only: COSMOS_ATTN_BACKENDS
+    # accepts it by name, but no default list ever includes it.
+    return filter_attention_backends(default_backends, opt_in_backends=("sdpa",))
 
 
 @lru_cache
@@ -222,8 +224,8 @@ def choose_backend(
         deterministic (bool): Deterministic backward pass required.
 
         is_exporting (bool): whether the call runs under ``torch.export``. When True and no
-            backend is selected, the portable ``sdpa`` backend is preferred, since the other
-            backends' fused ops have no ONNX translation.
+            backend is selected, the portable ``sdpa`` backend is preferred (subject to
+            COSMOS_ATTN_BACKENDS), since the other backends' fused ops have no ONNX translation.
 
         backend (str | None): selected backend, if any.
 
@@ -256,22 +258,27 @@ def choose_backend(
 
     # While exporting (torch.export / ONNX), prefer SDPA: the fused backends' ops have no ONNX
     # translation, whereas F.scaled_dot_product_attention exports cleanly and TensorRT fuses it.
-    # Checked before the arch list so it also applies on devices with no supported fused backend.
-    if is_exporting and is_backend_compatible(
-        backend="sdpa",
-        query_shape=query_shape,
-        key_shape=key_shape,
-        value_shape=value_shape,
-        dtype=dtype,
-        device=device,
-        requires_grad=requires_grad,
-        is_causal=is_causal,
-        causal_type=causal_type,
-        is_varlen=is_varlen,
-        deterministic=deterministic,
-        return_lse=return_lse,
-        is_compiling=is_compiling,
-        raise_error=False,
+    # The preference follows COSMOS_ATTN_BACKENDS like the arch list below, and is checked
+    # before it so it also applies on devices with no supported fused backend.
+    if (
+        is_exporting
+        and is_attention_backend_allowed("sdpa")
+        and is_backend_compatible(
+            backend="sdpa",
+            query_shape=query_shape,
+            key_shape=key_shape,
+            value_shape=value_shape,
+            dtype=dtype,
+            device=device,
+            requires_grad=requires_grad,
+            is_causal=is_causal,
+            causal_type=causal_type,
+            is_varlen=is_varlen,
+            deterministic=deterministic,
+            return_lse=return_lse,
+            is_compiling=is_compiling,
+            raise_error=False,
+        )
     ):
         return "sdpa"
 
