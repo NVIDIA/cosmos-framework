@@ -190,6 +190,42 @@ class UvAuditTests(unittest.TestCase):
         keys = {(f.kind, f.package, f.identifier) for f in findings}
         self.assertEqual(keys, {("vuln", "vllm", "GHSA-test-1234"), ("adverse", "rsa", "archived")})
 
+    def test_rejects_incomplete_json_reports(self) -> None:
+        for bad_payload in (
+            "{}",
+            '{"vulnerabilities": []}',
+            '{"adverse_statuses": []}',
+            '{"vulnerabilities": null, "adverse_statuses": []}',
+            '{"vulnerabilities": [{"dependency": {}, "id": "GHSA-1"}], "adverse_statuses": []}',
+            "[]",
+        ):
+            with self.assertRaises(ValueError, msg=bad_payload):
+                uv_audit.parse_uv_audit_json(bad_payload)
+
+    def test_rejects_unexpected_exit_code_and_empty_exit_1(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Simulated exit code 2 with {} must raise RuntimeError, not succeed as zero findings.
+            fake_err = mock.Mock(returncode=2, stdout="{}", stderr="network error")
+            with mock.patch.object(uv_audit.subprocess, "run", return_value=fake_err):
+                with self.assertRaises(RuntimeError):
+                    uv_audit.run_uv_audit(root)
+
+            # Exit code 1 with zero findings indicates a failed/incomplete audit report.
+            fake_empty_fail = mock.Mock(
+                returncode=1, stdout='{"vulnerabilities": [], "adverse_statuses": []}', stderr=""
+            )
+            with mock.patch.object(uv_audit.subprocess, "run", return_value=fake_empty_fail):
+                with self.assertRaises(RuntimeError):
+                    uv_audit.run_uv_audit(root)
+
+            # Exit code 0 with complete empty report succeeds cleanly.
+            fake_clean = mock.Mock(returncode=0, stdout='{"vulnerabilities": [], "adverse_statuses": []}', stderr="")
+            with mock.patch.object(uv_audit.subprocess, "run", return_value=fake_clean):
+                self.assertEqual(uv_audit.run_uv_audit(root), [])
+
 
 if __name__ == "__main__":
     unittest.main()

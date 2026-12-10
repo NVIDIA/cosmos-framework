@@ -30,27 +30,45 @@ class AuditFinding:
 
 
 def parse_uv_audit_json(payload: str) -> list[AuditFinding]:
-    """Parse ``uv audit --output-format json`` stdout into sorted AuditFindings."""
+    """Parse and validate ``uv audit --output-format json`` stdout into sorted AuditFindings."""
     data = json.loads(payload)
+    if not isinstance(data, dict):
+        raise ValueError("Invalid uv audit JSON report: root must be an object.")
+    if "vulnerabilities" not in data or "adverse_statuses" not in data:
+        raise ValueError("Incomplete uv audit JSON report: missing 'vulnerabilities' or 'adverse_statuses'.")
+    raw_vulns = data["vulnerabilities"]
+    raw_adverse = data["adverse_statuses"]
+    if not isinstance(raw_vulns, list) or not isinstance(raw_adverse, list):
+        raise ValueError("Invalid uv audit JSON report: 'vulnerabilities' and 'adverse_statuses' must be lists.")
+
     findings: list[AuditFinding] = []
-    for vuln in data.get("vulnerabilities", []):
-        dep = vuln.get("dependency") or {}
+    for vuln in raw_vulns:
+        if not isinstance(vuln, dict):
+            raise ValueError("Invalid uv audit JSON report: vulnerability entry must be an object.")
+        dep = vuln.get("dependency")
+        if not isinstance(dep, dict) or not dep.get("name"):
+            raise ValueError("Invalid uv audit JSON report: vulnerability missing dependency.name.")
+        identifier = str(vuln.get("id") or vuln.get("display_id") or "")
+        if not identifier:
+            raise ValueError("Invalid uv audit JSON report: vulnerability missing advisory id.")
         findings.append(
             AuditFinding(
                 kind="vuln",
-                package=str(dep.get("name", "")),
+                package=str(dep["name"]),
                 version=str(dep.get("version", "")),
-                identifier=str(vuln.get("id") or vuln.get("display_id") or ""),
+                identifier=identifier,
                 summary=str(vuln.get("summary") or ""),
             )
         )
-    for adv in data.get("adverse_statuses", []):
+    for adv in raw_adverse:
+        if not isinstance(adv, dict) or not adv.get("name") or not adv.get("status"):
+            raise ValueError("Invalid uv audit JSON report: adverse status entry missing name or status.")
         findings.append(
             AuditFinding(
                 kind="adverse",
-                package=str(adv.get("name", "")),
+                package=str(adv["name"]),
                 version="",
-                identifier=str(adv.get("status", "")),
+                identifier=str(adv["status"]),
                 summary=str(adv.get("reason") or ""),
             )
         )
@@ -64,10 +82,19 @@ def run_uv_audit(root: Path, uv_bin: str = "uv") -> list[AuditFinding]:
         capture_output=True,
         text=True,
     )
-    # uv audit exits 1 when vulnerabilities are found while still emitting valid JSON to stdout.
+    # uv audit exits 0 (clean) or 1 (findings present); any other exit code indicates execution failure.
+    if proc.returncode not in (0, 1):
+        raise RuntimeError(
+            f"uv audit failed with unexpected exit code {proc.returncode}: {proc.stderr.strip() or proc.stdout.strip()}"
+        )
     if not proc.stdout.strip():
         raise RuntimeError(f"uv audit produced no JSON output (exit={proc.returncode}): {proc.stderr.strip()}")
-    return parse_uv_audit_json(proc.stdout)
+    findings = parse_uv_audit_json(proc.stdout)
+    if proc.returncode == 1 and not findings:
+        raise RuntimeError(
+            f"uv audit exited 1 but reported zero findings (incomplete report): {proc.stderr.strip()}"
+        )
+    return findings
 
 
 def _finding_key(f: AuditFinding) -> list[str]:
