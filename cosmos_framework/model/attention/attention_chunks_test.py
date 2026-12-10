@@ -27,6 +27,14 @@ def test_chunk_budget_rejects_flash4_allow_list(monkeypatch: pytest.MonkeyPatch)
 
 
 @pytest.mark.CPU
+@pytest.mark.parametrize("budget", ["vision_max_padded_tokens", "decoder_max_padded_tokens"])
+def test_chunk_budget_rejects_flash4_with_sdpa(monkeypatch: pytest.MonkeyPatch, budget: str) -> None:
+    monkeypatch.setenv("COSMOS_ATTN_BACKENDS", "flash4,sdpa")
+    with pytest.raises(ValueError, match="requires attention chunking to be disabled"):
+        validate_qwen3_vl_attention_chunk_budgets("qwen3_vl", "cosmos", **{budget: 1})
+
+
+@pytest.mark.CPU
 @pytest.mark.parametrize("backend_filter", ["-sdpa", "sdpa"])
 def test_chunk_budget_ignores_sdpa_filter_without_warning(monkeypatch: pytest.MonkeyPatch, backend_filter: str) -> None:
     monkeypatch.setenv("COSMOS_ATTN_BACKENDS", backend_filter)
