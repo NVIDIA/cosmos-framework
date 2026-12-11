@@ -1,0 +1,51 @@
+From: Cosmos3 maintainers
+Subject: [PATCH] Use a safe dummy bonus token for padded DFlash requests
+
+DFlash runs synthetic query rows even for partial-prefill requests whose
+sampled output is discarded. A later async iteration can overwrite the pinned
+CPU backup buffer with -1 output placeholders before an earlier nonblocking
+H2D copy reads it. The earlier batch then embeds -1 even when its CPU backup
+was valid when submitted, triggering a device-side assertion.
+
+Keep the fallback constant across iterations using the configured mask token.
+Synthetic DFlash queries do not need a token from CPU request state. Real sampled
+tokens still take precedence and valid-token counts remain unchanged. Also
+exclude every negative sentinel when counting valid sampled tokens.
+
+diff --git a/vllm/v1/spec_decode/llm_base_proposer.py b/vllm/v1/spec_decode/llm_base_proposer.py
+--- a/vllm/v1/spec_decode/llm_base_proposer.py
++++ b/vllm/v1/spec_decode/llm_base_proposer.py
+@@ -1071,10 +1071,17 @@
+         """
+         # Precompute backup token IDs for discarded requests.
+         num_reqs = gpu_input_batch.num_reqs
+-        for i in range(num_reqs):
+-            self.backup_next_token_ids.np[i] = requests[
+-                gpu_input_batch.req_ids[i]
+-            ].get_token_id(gpu_input_batch.num_tokens_no_spec[i] - 1)
++        if self.method == "dflash":
++            # Discarded DFlash queries are synthetic; CPU request state may
++            # contain -1 async placeholders that cannot be embedded.
++            self.backup_next_token_ids.np[:num_reqs].fill(
++                self.parallel_drafting_token_id
++            )
++        else:
++            for i in range(num_reqs):
++                self.backup_next_token_ids.np[i] = requests[
++                    gpu_input_batch.req_ids[i]
++                ].get_token_id(gpu_input_batch.num_tokens_no_spec[i] - 1)
+         self.backup_next_token_ids.copy_to_gpu(num_reqs)
+         backup_tokens_gpu = self.backup_next_token_ids.gpu
+ 
+diff --git a/vllm/v1/spec_decode/utils.py b/vllm/v1/spec_decode/utils.py
+--- a/vllm/v1/spec_decode/utils.py
++++ b/vllm/v1/spec_decode/utils.py
+@@ -216,7 +216,7 @@
+         token_ids = tl.load(row_ptr + token_offs, mask=token_mask, other=-1)
+ 
+         # Rejected tokens are -1, valid tokens are in [0, vocab_size)
+-        is_valid_mask = (token_ids != -1) & (token_ids < vocab_size) & token_mask
++        is_valid_mask = (token_ids >= 0) & (token_ids < vocab_size) & token_mask
+         valid_count = tl.sum(is_valid_mask)
+ 
+         if valid_count > 0:

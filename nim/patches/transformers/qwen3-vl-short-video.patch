@@ -1,0 +1,16 @@
+diff --git a/transformers/models/qwen3_vl/video_processing_qwen3_vl.py b/transformers/models/qwen3_vl/video_processing_qwen3_vl.py
+--- a/transformers/models/qwen3_vl/video_processing_qwen3_vl.py
++++ b/transformers/models/qwen3_vl/video_processing_qwen3_vl.py
+@@ -81,8 +81,10 @@
+     min_pixels: int = 112 * 112,
+     max_pixels: int = 14 * 14 * 2 * 2 * 2 * 6144,
+ ):
+-    if num_frames < temporal_factor:
+-        raise ValueError(f"t:{num_frames} must be larger than temporal_factor:{temporal_factor}")
++    if num_frames < 1:
++        raise ValueError("A video must contain at least one frame")
++    # patchify repeats the last frame to fill an incomplete temporal patch.
++    num_frames = max(num_frames, temporal_factor)
+     if height < factor or width < factor:
+         scale = max(factor / height, factor / width)
+         height = int(height * scale)

@@ -1,0 +1,47 @@
+diff --git a/vllm_omni/diffusion/models/cosmos3/transfer.py b/vllm_omni/diffusion/models/cosmos3/transfer.py
+index d491775..4ff0ac8 100644
+--- a/vllm_omni/diffusion/models/cosmos3/transfer.py
++++ b/vllm_omni/diffusion/models/cosmos3/transfer.py
+@@ -525,12 +525,12 @@ def media_hw(value: Any) -> tuple[int, int] | None:
+         if media_path.suffix.lower() in IMAGE_EXTENSIONS:
+             with PIL.Image.open(media_path) as image:
+                 return image.height, image.width
+-        try:
+-            import imageio.v3 as iio
+-        except ImportError:
+-            return None
+-        for frame in iio.imiter(media_path):
+-            array = np.asarray(frame)
++        # Videos decode only through the Cosmos3 codec policy; there is no fallback.
++        from cosmos3_serving.generator.media import decode_video_frames
++
++        frames = decode_video_frames(str(media_path), max_frames=1, keep="first")
++        if frames:
++            array = np.asarray(frames[0])
+             if array.ndim >= 2:
+                 return int(array.shape[0]), int(array.shape[1])
+         return None
+@@ -597,9 +597,20 @@ def _path_media_to_uint8_cthw(path: str | Path, max_frames: int | None) -> torch
+         array = _pil_to_uint8_rgb(media_path)
+         return torch.from_numpy(array).permute(2, 0, 1).unsqueeze(1).contiguous()
+ 
+-    rgb_frames = decode_path_video_frames(media_path, max_frames=max_frames, keep="first")
+-    stacked = [torch.from_numpy(frame).permute(2, 0, 1) for frame in rgb_frames]
+-    return torch.stack(stacked, dim=1).contiguous()
++    # Software VP8/VP9/AV1 or NVDEC H.264/HEVC/MPEG-4, as the Cosmos3 request
++    # validation decodes them; there is no fallback decoder.
++    from cosmos3_serving.generator.media import decode_video_frames
++    from cosmos3_serving.generator.schemas.multiview import MULTIVIEW_MAX_NUM_FRAMES
++
++    # With no caller limit, stop at the longest output instead of decoding it all.
++    limit = int(max_frames) if max_frames is not None else MULTIVIEW_MAX_NUM_FRAMES
++    frames = [
++        torch.from_numpy(_pil_to_uint8_rgb(frame)).permute(2, 0, 1)
++        for frame in decode_video_frames(str(media_path), max_frames=limit, keep="first")
++    ]
++    if not frames:
++        raise ValueError(f"Cosmos3 transfer control_path produced no frames: {media_path}")
++    return torch.stack(frames, dim=1).contiguous()
+ 
+ 
+ def media_to_uint8_cthw(value: Any, *, height: int, width: int, max_frames: int | None = None) -> torch.Tensor:

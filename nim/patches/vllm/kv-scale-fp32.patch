@@ -1,0 +1,13 @@
+diff --git a/vllm/model_executor/layers/quantization/kv_cache.py b/vllm/model_executor/layers/quantization/kv_cache.py
+index 6d6a8c5ce5..823b4367e2 100644
+--- a/vllm/model_executor/layers/quantization/kv_cache.py
++++ b/vllm/model_executor/layers/quantization/kv_cache.py
+@@ -28,7 +28,7 @@ class KVCacheScaleParameter(torch.nn.Parameter):
+     """
+ 
+     def __new__(cls) -> "KVCacheScaleParameter":
+-        return super().__new__(cls, torch.tensor(-1.0), requires_grad=False)
++        return super().__new__(cls, torch.tensor(-1.0, dtype=torch.float32), requires_grad=False)
+ 
+     @staticmethod
+     def weight_loader(param: torch.nn.Parameter, loaded_weight: torch.Tensor) -> None:

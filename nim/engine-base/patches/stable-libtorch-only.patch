@@ -1,0 +1,17 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1111,6 +1111,13 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
+     endif()
+   endif()
+ endif()
++
++# A build of the DFlash patch only needs the extension containing the changed
++# layernorm translation units. Avoid configuring or fetching unrelated native
++# extensions and external projects after this target has been defined.
++if(VLLM_STABLE_LIBTORCH_ONLY)
++  return()
++endif()
+ 
+ #
+ # _moe_C_stable_libtorch extension

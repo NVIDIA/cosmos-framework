@@ -1,0 +1,118 @@
+diff --git a/vllm/model_executor/models/cosmos3_edge.py b/vllm/model_executor/models/cosmos3_edge.py
+index c10fafd0b1..7c70c65c13 100644
+--- a/vllm/model_executor/models/cosmos3_edge.py
++++ b/vllm/model_executor/models/cosmos3_edge.py
+@@ -24,6 +24,7 @@ from vllm.utils.torch_utils import async_tensor_h2d
+ 
+ from .interfaces import (
+     MultiModalEmbeddings,
++    SupportsEagle3,
+     SupportsMRoPE,
+     SupportsMultiModal,
+     SupportsPP,
+@@ -487,6 +488,7 @@ class Cosmos3EdgeForConditionalGeneration(
+     SupportsMultiModal,
+     SupportsPP,
+     SupportsMRoPE,
++    SupportsEagle3,
+ ):
+     """Cosmos3 Edge model with a SigLIP2 vision encoder.
+ 
+@@ -495,6 +497,8 @@ class Cosmos3EdgeForConditionalGeneration(
+         - self.language_model: Cosmos3EdgeForCausalLM (pure attention + RoPE)
+     """
+ 
++    eagle_aux_hidden_state_layer_scale = 2
++
+     hf_to_vllm_mapper = WeightsMapper(
+         orig_to_new_stacked={
+             ".self_attn.q_proj": (".self_attn.qkv_proj", "q"),
+diff --git a/vllm/transformers_utils/configs/cosmos3_edge.py b/vllm/transformers_utils/configs/cosmos3_edge.py
+index ddf17933fd..34cb4ec54f 100644
+--- a/vllm/transformers_utils/configs/cosmos3_edge.py
++++ b/vllm/transformers_utils/configs/cosmos3_edge.py
+@@ -129,6 +129,7 @@ class Cosmos3EdgeConfig(PreTrainedConfig):
+         self.vision_config.out_hidden_size = self.projector_config.out_hidden_size
+ 
+         self.image_token_id = image_token_id
++        self.image_token_index = image_token_id
+         self.video_token_id = video_token_id
+         self.vision_start_token_id = vision_start_token_id
+         self.vision_end_token_id = vision_end_token_id
+diff --git a/vllm/v1/worker/gpu/spec_decode/eagle/eagle3_utils.py b/vllm/v1/worker/gpu/spec_decode/eagle/eagle3_utils.py
+index 6b0c5fe51d..ab126719d1 100644
+--- a/vllm/v1/worker/gpu/spec_decode/eagle/eagle3_utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/eagle/eagle3_utils.py
+@@ -23,6 +23,7 @@ def set_eagle3_aux_hidden_state_layers(
+     eagle3_model = cast(SupportsEagle3, model)
+ 
+     aux_layers = get_eagle3_aux_layers_from_config(spec_config)
++    aux_layers = apply_eagle3_aux_layer_scale(aux_layers, model)
+     if aux_layers:
+         logger.info("Using Eagle3 auxiliary layers from config: %s", aux_layers)
+     else:
+@@ -97,6 +98,47 @@ def reserve_aux_intermediate_tensor_slots(model: nn.Module) -> None:
+     model.make_empty_intermediate_tensors = make_empty_with_aux
+ 
+ 
++def apply_eagle3_aux_layer_scale(
++    layer_ids: tuple[int, ...] | list[int] | None,
++    model: object | None,
++) -> tuple[int, ...] | None:
++    """Scale capture ids declared by the target model.
++
++    Draft configs store Hugging Face block ids. The shared conversion adds 1,
++    which is correct when one HF block is one vLLM layer. A target whose config
++    or model class sets ``eagle_aux_hidden_state_layer_scale`` uses a different
++    capture index. Cosmos3-Edge sets this to 2 because each HF block is
++    attention then MLP, so the verified capture is ``2 * (i + 1)``.
++    """
++    if not layer_ids:
++        return None
++    scale = _eagle3_aux_layer_scale(model)
++    if scale == 1:
++        return tuple(layer_ids)
++    remapped = tuple(int(scale) * int(layer_id) for layer_id in layer_ids)
++    logger.info(
++        "Eagle3 aux layers scaled by %s: %s -> %s",
++        scale,
++        tuple(layer_ids),
++        remapped,
++    )
++    return remapped
++
++
++def _eagle3_aux_layer_scale(model: object | None) -> int:
++    if model is None:
++        return 1
++    sources: list[object] = []
++    config = getattr(model, "config", None)
++    if config is not None:
++        sources.append(config)
++    sources.append(model)
++    for source in sources:
++        if hasattr(source, "eagle_aux_hidden_state_layer_scale"):
++            return int(source.eagle_aux_hidden_state_layer_scale)
++    return 1
++
++
+ def get_eagle3_aux_layers_from_config(
+     spec_config: SpeculativeConfig,
+ ) -> tuple[int, ...] | None:
+diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
+index 5c96ee28a1..ca66220f77 100644
+--- a/vllm/v1/worker/gpu_model_runner.py
++++ b/vllm/v1/worker/gpu_model_runner.py
+@@ -5543,7 +5543,11 @@ class GPUModelRunner(
+                 layer_ids = eagle_config.get("eagle_aux_hidden_state_layer_ids")
+ 
+         if layer_ids and isinstance(layer_ids, (list, tuple)):
+-            return tuple(layer_ids)
++            from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
++                apply_eagle3_aux_layer_scale,
++            )
++
++            return apply_eagle3_aux_layer_scale(tuple(layer_ids), self.model)
+ 
+         return None
+ 

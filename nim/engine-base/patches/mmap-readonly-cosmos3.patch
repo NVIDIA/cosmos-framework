@@ -1,0 +1,146 @@
+Map the checkpoint read-only while safetensors streams it.
+
+WHAT
+    One mprotect(PROT_READ) per shard, immediately after safe_open(), plus the
+    unified-memory gate that decides whether to do it. The loader loop itself is
+    untouched upstream code.
+
+WHY
+    For framework="pt", safetensors does not use its own mapping for tensor
+    data. It hands the file to torch.UntypedStorage.from_file(shared=False), and
+    PyTorch's MapAllocator (aten/src/ATen/MapAllocator.cpp) always maps
+    PROT_READ|PROT_WRITE, MAP_PRIVATE -- "rw-p" in /proc/self/maps -- even
+    though it opened the file O_RDONLY. There is no read-only option on it.
+
+    Nothing in vLLM, vllm-omni or the model writes through that mapping. The
+    write permission alone costs the memory: the NVIDIA driver populates the
+    source range of a host-to-device copy with whatever access the VMA allows
+    (nvidia-uvm's populate inherits VM_WRITE), so on a writable VMA every page
+    the loader reads is faulted as a WRITE and copied-on-write into an anonymous
+    page the kernel can only evict to swap. Reading a checkpoint therefore
+    converts it, page by page, from droppable page cache into unreclaimable
+    memory.
+
+SCOPE
+    Gated on unified memory (Tegra probes, no torch.cuda call because this may
+    run before workers fork), so discrete SKUs are byte-for-byte unchanged.
+    VLLM_CHECKPOINT_MMAP_READONLY=0/1 forces it either way. Only covers the
+    single-threaded mmap iterator; cosmos3_omni.py must keep the multi-threaded
+    loader disabled on unified memory or none of this is reached.
+
+RISK
+    If a future loader ever writes to the mapped checkpoint it will now SIGSEGV
+    instead of silently duplicating the page. That is the better failure, but it
+    is a behaviour change -- hence the env kill switch.
+
+diff --git a/vllm/model_executor/model_loader/weight_utils.py b/vllm/model_executor/model_loader/weight_utils.py
+index feffff8cc7..a9d0a5a12d 100644
+--- a/vllm/model_executor/model_loader/weight_utils.py
++++ b/vllm/model_executor/model_loader/weight_utils.py
+@@ -4,6 +4,7 @@
+ 
+ import asyncio
+ import concurrent.futures
++import ctypes
+ import fnmatch
+ import glob
+ import hashlib
+@@ -15,6 +16,7 @@ import time
+ from collections.abc import Callable, Generator, Iterable
+ from contextlib import contextmanager, suppress
+ from pathlib import Path
++from functools import cache
+ from typing import IO, TYPE_CHECKING, Any
+ 
+ import filelock
+@@ -1076,6 +1078,81 @@ def _prefetch_all_checkpoints(
+     threading.Thread(target=_run_prefetch, daemon=True).start()
+ 
+ 
++# PROT_READ from <sys/mman.h>. Spelled out rather than imported from the mmap
++# module, which this file otherwise has no reason to pull in.
++_PROT_READ = 0x1
++
++
++@cache
++def _checkpoint_mmap_readonly_enabled() -> bool:
++    """Whether to drop write permission from the checkpoint's mapping.
++
++    For framework="pt" safetensors does not use its own (read-only) mapping for
++    tensor data; it hands the file to `torch.UntypedStorage.from_file(
++    shared=False)`, and PyTorch's MapAllocator always maps
++    PROT_READ|PROT_WRITE, MAP_PRIVATE ("rw-p" in /proc/self/maps) even though it
++    opened the file O_RDONLY, with no read-only option.
++
++    Nothing writes through the mapping, but the permission alone costs the
++    memory: the GPU driver populates the source range of a host-to-device copy
++    with whatever access the VMA allows, so on a writable VMA every page the
++    loader reads is faulted as a write and copied-on-write into an ANONYMOUS
++    page the kernel can only evict to swap. Reading a checkpoint converts it,
++    page by page, from droppable page cache into unreclaimable memory. Dropping
++    PROT_WRITE makes the driver populate the same pages read-only instead.
++
++    Invisible where host RAM and VRAM are separate pools; fatal where they are
++    the same DRAM. Anonymous pages compete with the resident model for
++    physical memory and can cause the loader to run out of memory. This is
++    gated on unified memory so discrete GPUs retain their default behavior.
++    Probe without touching torch.cuda because the loading process may later
++    fork its workers.
++    """
++
++    override = os.environ.get("VLLM_CHECKPOINT_MMAP_READONLY")
++    if override is not None:
++        return override.strip().lower() in ("1", "true", "yes")
++    if os.path.exists("/etc/nv_tegra_release"):
++        return True
++    try:
++        with open("/proc/device-tree/compatible", "rb") as handle:
++            if b"tegra" in handle.read().lower():
++                return True
++    except OSError:
++        pass
++    return os.path.exists("/dev/nvmap")
++
++
++def _map_file_readonly(path: str) -> None:
++    """mprotect(PROT_READ) every mapping backed by *path*.
++
++    Safe because the loader only reads the mapping: each tensor is copied into
++    the model as it is yielded. A write would now fault rather than silently
++    duplicate the page; VLLM_CHECKPOINT_MMAP_READONLY=0 disables this.
++
++    The HuggingFace/NGC cache symlinks snapshots to blobs, so the path in
++    /proc/self/maps is the resolved blob rather than the one we opened --
++    without realpath the scan silently matches nothing and this no-ops.
++    """
++
++    try:
++        resolved = os.path.realpath(path)
++        libc = ctypes.CDLL("libc.so.6", use_errno=True)
++        with open("/proc/self/maps") as maps:
++            for line in maps:
++                if resolved not in line:
++                    continue
++                span = line.split(maxsplit=1)[0]
++                start_hex, _, end_hex = span.partition("-")
++                start, end = int(start_hex, 16), int(end_hex, 16)
++                libc.mprotect(
++                    ctypes.c_void_p(start), ctypes.c_size_t(end - start), _PROT_READ
++                )
++    except (OSError, ValueError):
++        # Best-effort: a failed mprotect costs memory, never correctness.
++        logger.debug("Could not remap checkpoint read-only for %s", path, exc_info=True)
++
++
+ def safetensors_weights_iterator(
+     hf_weights_files: list[str],
+     use_tqdm_on_load: bool,
+@@ -1206,6 +1283,8 @@ def safetensors_weights_iterator(
+             yield from unflattened_state_dict.items()
+         else:
+             with safe_open(st_file, framework="pt") as f:
++                if _checkpoint_mmap_readonly_enabled():
++                    _map_file_readonly(st_file)
+                 for name in f.keys():  # noqa: SIM118
+                     if should_skip_weight(name, local_expert_ids):
+                         continue
