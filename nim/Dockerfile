@@ -517,7 +517,7 @@ RUN python3 /usr/share/cosmos3-engine-base/verify_image.py
 # The base leaves a root-owned flashinfer JIT cache under HOME=/home/dynamo; the
 # uid-1000 runtime user cannot JIT into it, so drop it (re-JITs on use).
 RUN mkdir -p /.cache && chmod -R 777 /.cache && \
-    rm -rf /home/dynamo/.cache/flashinfer && \
+    rm -rf "${HOME:?}/.cache/flashinfer" && \
     groupadd --gid 1000 --non-unique nvs && \
     useradd --create-home --shell /usr/sbin/nologin --uid 1000 --non-unique --gid 1000 nvs && \
     chmod 1777 /home/nvs
@@ -585,7 +585,7 @@ ENV PATH="/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/b
     IMAGEIO_FFMPEG_EXE=/usr/local/bin/ffmpeg \
     HOME=/home/nvs
 
-LABEL maintainer="NVIDIA CORPORATION <cudatools@nvidia.com>" \
+LABEL maintainer="NVIDIA CORPORATION" \
     org.opencontainers.image.title="Cosmos3 serving stack" \
     org.opencontainers.image.description="Cosmos3 serving image built on the project-owned engine base" \
     ai.nvidia.cosmos3.engine-base.provenance="/usr/share/cosmos3-engine-base/provenance.json" \

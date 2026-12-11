@@ -24,7 +24,7 @@ if str(ROOT) not in sys.path:
     [
         ("http://localhost:18000", "ws://localhost:18000/v1/streaming/ws"),
         ("http://localhost:18000/", "ws://localhost:18000/v1/streaming/ws"),
-        ("https://server.internal:443", "wss://server.internal:443/v1/streaming/ws"),
+        ("https://server.example:443", "wss://server.example:443/v1/streaming/ws"),
     ],
 )
 def test_example_builds_websocket_url(server_url, expected):

@@ -10,7 +10,7 @@ name = "cosmos3-serving"
 version = "0.1.0"
 description = "Cosmos3 Reasoner and Generator serving, configuration, and process supervision"
 requires-python = ">=3.12"
-# OpenMDW-1.1 is not an SPDX identifier yet, so ship the text instead of a `license` expression.
+license = "LicenseRef-OpenMDW-1.1 AND Apache-2.0"
 license-files = ["LICENSE", "licenses/Apache-2.0.txt", "THIRD_PARTY_NOTICES.md"]
 # The configuration API uses Pydantic settings and PyYAML. GPU serving requires the
 # prepared vLLM/Dynamo engine built by Dockerfile.

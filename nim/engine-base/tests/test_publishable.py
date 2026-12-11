@@ -11,7 +11,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-FORBIDDEN = re.compile(r"(?<![a-z])nim(?![a-z])|nimlib|LicenseRef-NvidiaProprietary", re.IGNORECASE)
+FORBIDDEN = re.compile(r"(?<![a-z])nim(?![a-z])|nimlib|LicenseRef-[A-Za-z0-9.-]*Proprietary", re.IGNORECASE)
 
 
 class PublishableTest(unittest.TestCase):
