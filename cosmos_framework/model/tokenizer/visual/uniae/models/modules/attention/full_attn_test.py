@@ -14,6 +14,7 @@ import torch.nn.functional as F
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_flatten
 
+from cosmos_framework.model.attention.backends import choose_backend
 from cosmos_framework.model.tokenizer.visual.uniae.models.modules.attention.full_attn import (
     _build_sparse_temporal_causal_plan,
     _get_sparse_temporal_causal_plan,
@@ -74,6 +75,32 @@ def test_tensor_varlen_attention_falls_back_to_segmented_sdpa(
     assert q.grad is not None and torch.isfinite(q.grad).all()
     assert k.grad is not None and torch.isfinite(k.grad).all()
     assert v.grad is not None and torch.isfinite(v.grad).all()
+
+
+@pytest.mark.CPU
+def test_tensor_varlen_attention_cpu_unavailable_backend_uses_segmented_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    q = torch.randn(3, 2, 4, dtype=torch.float32)  # [Tq,H,D]
+    k = torch.randn(5, 2, 4, dtype=torch.float32)  # [Tkv,H,D]
+    v = torch.randn(5, 2, 6, dtype=torch.float32)  # [Tkv,H,Dv]
+    cu_seqlens_q = torch.tensor([0, 2, 3], dtype=torch.int32)  # [B+1]
+    cu_seqlens_kv = torch.tensor([0, 3, 5], dtype=torch.int32)  # [B+1]
+    args = (q, k, v, cu_seqlens_q, cu_seqlens_kv)
+    kwargs = {"max_q_seqlen": 2, "max_kv_seqlen": 3}
+
+    monkeypatch.delenv("COSMOS_ATTN_BACKENDS", raising=False)
+    choose_backend.cache_clear()
+    expected = tensor_varlen_scaled_dot_product_attention(*args, **kwargs)
+
+    try:
+        monkeypatch.setenv("COSMOS_ATTN_BACKENDS", "cudnn")
+        choose_backend.cache_clear()
+        actual = tensor_varlen_scaled_dot_product_attention(*args, **kwargs)
+    finally:
+        choose_backend.cache_clear()
+
+    torch.testing.assert_close(actual, expected)
 
 
 def test_tensor_varlen_attention_does_not_hide_backend_execution_errors(
