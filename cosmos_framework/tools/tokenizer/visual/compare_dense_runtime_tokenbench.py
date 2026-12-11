@@ -21,6 +21,7 @@ from __future__ import annotations  # noqa: I001
 
 import argparse
 import json
+import logging
 import os
 from pathlib import Path
 from statistics import mean, pstdev
@@ -486,6 +487,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     """Run the real-video sparse-vs-dense comparison."""
+    logging.basicConfig(level=logging.INFO)
     parser = build_parser()
     args = parser.parse_args()
 
