@@ -361,9 +361,11 @@ def run(config, *, config_path: str, opts: list[str]):
             broadcast_from_rank0(
                 lambda: write_json(output / "completion.json", result), context="publish action completion"
             )
+            # Finalization is collective. Each save already waits for publication;
+            # a failed training rank cannot start a new collective during teardown.
+            trainer.finalize_checkpoints()
             return result
         finally:
-            trainer.finalize_checkpoints()
             if (close := getattr(objective, "close", None)) is not None:
                 close()
 
