@@ -62,6 +62,14 @@ We tested the Cosmos3 OSS serving container on the following NVIDIA GPU SKUs.
 | RTX PRO 6000 Blackwell Server Edition | x86-64     | 12.0               | 1         |
 | L20                                   | x86-64     | 8.9                | 1         |
 
+For the **Nano BF16 Generator on one L20**, the layer-offload profile requires at least 31 GiB of GPU memory and 64 GiB of host RAM. Add these options before the image name in `docker run` to move model layers and idle guardrails into host memory. With both guardrails enabled, we verified text-to-video and image-to-video in latency mode at the default `720` resolution and 189 frames, one request at a time. [Generator memory requirements](https://docs.nvidia.com/nim/cosmos/4.1.0/support-matrix.html#generator-profiles)
+
+```text
+-e COSMOS3_MEMORY__OFFLOAD_MODE=layer \
+-e COSMOS3_MEMORY__TEXT_GUARD_OFFLOAD=true \
+-e COSMOS3_MEMORY__VIDEO_GUARD_OFFLOAD=true \
+```
+
 ## Prerequisites
 
 **Building the image** requires a native Linux x86-64 or Arm64 builder with Make, Docker Engine and Buildx. A CPU host can build it. Start in the [serving checkout](#get-the-serving-checkout). Run the following on the Docker daemon host to see how much space is available on Docker’s own storage volume.
@@ -127,7 +135,7 @@ The build compiles native kernels and media libraries, then exports the image in
 
 ## 2. Start the server
 
-Choose `generator` or `reasoner`. This example serves Nano BF16 on GPU 0. The image downloads the selected weights from public NGC on the first start, including the Reasoner draft or Generator guardrails. It starts serving once the downloads and model loading finish. Mount a writable directory to keep the checkpoints when you replace the container.
+Choose `generator` or `reasoner`. This example serves Nano BF16 on GPU 0. For the Generator on one L20, add the [L20 memory settings](#gpu-compatibility). The image downloads the selected weights from public NGC on the first start, including the Reasoner draft or Generator guardrails. It starts serving once the downloads and model loading finish. Mount a writable directory to keep the checkpoints when you replace the container.
 
 ```bash
 runtime=generator  # or reasoner
