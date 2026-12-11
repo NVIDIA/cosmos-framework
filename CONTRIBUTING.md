@@ -12,6 +12,7 @@ ______________________________________________________________________
   - [Run Tests](#run-tests)
   - [Run a Single Test](#run-a-single-test)
 - [Code Reviews](#code-reviews)
+- [Release Licensing](#release-licensing)
 - [Signing Your Work](#signing-your-work)
 
 ______________________________________________________________________
@@ -73,6 +74,33 @@ just test-single <test_name> [--pdb]
 
 All submissions, including submissions by project members, require review. We use GitHub pull requests for this purpose. Consult
 [GitHub Help](https://help.github.com/articles/about-pull-requests/) for more information on using pull requests.
+
+## Release Licensing
+
+NVIDIA-authored Framework code, recipes and documentation use the root
+[OpenMDW-1.1 license](LICENSE). Files without a separate license declaration
+inherit it. New NVIDIA-only SPDX headers and package metadata must agree with
+that license. Keep upstream copyrights, license texts and attribution for
+third-party material; a dataset or model referenced by a recipe retains its
+own terms.
+
+The Pre-commit CI workflow runs `python ci/check_release_license.py` over tracked
+UTF-8 text, including Markdown, skills, legacy cookbooks and notebook cells and
+text outputs. It rejects conflicting ownership/use notices and explicit license
+overrides. It checks confidentiality and proprietary markings, restricted-use
+statements, skill license frontmatter and package metadata. It reports paths,
+locations and hashes without repeating potentially sensitive text in public logs.
+
+External-license references that need such wording must have an exact entry in
+`ci/release_license_exceptions.json` with a source and reason. Entries bind the
+path, rule, text hash and occurrence count; edits or additional occurrences
+require review, and obsolete entries fail. There are no cookbook exclusions or
+automatic baseline updates in this gate. CI maintainers review policy changes.
+
+Run its regression tests with
+`python -m unittest discover -s ci -p 'release_license_test.py' -v`.
+This text check does not establish rights to redistribute external assets or
+inspect license notices embedded in binary media. Those still need source review.
 
 ## Signing Your Work
 

@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: OpenMDW-1.1
 """CPU regression tests for the toolkit's endpoint and dataset-storage configuration.
 
 The toolkit's runtime dependencies (torch, model wrappers, s3fs) are not needed: the

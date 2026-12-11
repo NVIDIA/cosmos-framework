@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: OpenMDW-1.1
 
 [build-system]
-requires = ["setuptools>=69"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -11,7 +11,9 @@ version = "0.1.0"
 description = "External BF16 and FP8 CPU-offloaded execution for the Diffusers Cosmos 3 modular pipeline"
 readme = "README.md"
 requires-python = ">=3.12"
-license = {text = "Apache-2.0"}
+# PEP 639 requires a LicenseRef for identifiers absent from setuptools' SPDX list.
+license = "LicenseRef-OpenMDW-1.1"
+license-files = ["LICENSE"]
 dependencies = [
     "accelerate>=0.31.0",
     "av>=17.1.0",

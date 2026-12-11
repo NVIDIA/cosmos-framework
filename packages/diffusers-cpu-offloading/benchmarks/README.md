@@ -1,6 +1,6 @@
 <!--
 SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: OpenMDW-1.1
 -->
 
 # Reproduce Cosmos 3 Nano BF16 and FP8 benchmarks

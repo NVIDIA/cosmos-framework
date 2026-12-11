@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: OpenMDW-1.1
 """Public Perception Test validation inputs and offline MCQ top-1 scoring.
 
 The metric is official option-ID accuracy. The conservative text-to-option

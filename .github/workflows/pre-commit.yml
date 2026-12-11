@@ -36,6 +36,7 @@ jobs:
         run: |
           python ci/check_removed_license_dependencies.py
           python ci/check_spdx_and_licenses.py
+          python ci/check_release_license.py
           python ci/check_public_hygiene.py
           python ci/check_docs_and_imports.py
           python -m unittest discover -s ci -p '*_test.py' -v
@@ -43,6 +44,8 @@ jobs:
           python ci/check_license_artifacts.py . "$RUNNER_TEMP/license-dist/framework"
           uv build --no-sources --out-dir "$RUNNER_TEMP/license-dist/ludus" packages/ludus-renderer
           python ci/check_license_artifacts.py packages/ludus-renderer "$RUNNER_TEMP/license-dist/ludus"
+          uv build --no-sources --out-dir "$RUNNER_TEMP/license-dist/streaming" packages/diffusers-cpu-offloading
+          python ci/check_license_artifacts.py packages/diffusers-cpu-offloading "$RUNNER_TEMP/license-dist/streaming"
       - name: Verify Ludus is excluded from the Docker build context
         run: |
           image_root="$RUNNER_TEMP/license-image-context"

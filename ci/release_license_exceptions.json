@@ -1,0 +1,284 @@
+{
+  "exceptions": [
+    {
+      "path": ".agents/skills/cookbooks/cosmos3/nim/acknowledgements/2.0.0.md",
+      "rule": "restricted-use",
+      "sha256": "0feef866e2077fed0f65f14204dd729fe4a8e20b1f8463e42271192ec85d46e2",
+      "count": 1,
+      "reason": "Verbatim notices for dependencies distributed separately from Framework; preserve their original terms.",
+      "source": "https://github.com/NVIDIA/cosmos-framework/blob/ccc4d00d5c1fdc9eebbd4f46ab586c8260e5e0e7/.agents/skills/cookbooks/cosmos3/nim/acknowledgements/2.0.0.md"
+    },
+    {
+      "path": ".agents/skills/cookbooks/cosmos3/nim/acknowledgements/2.0.0.md",
+      "rule": "restricted-use",
+      "sha256": "28b7556a9e99b1ce7752facf3e322f056b698da09918f1137597c65b8d976ae2",
+      "count": 3,
+      "reason": "Verbatim notices for dependencies distributed separately from Framework; preserve their original terms.",
+      "source": "https://github.com/NVIDIA/cosmos-framework/blob/ccc4d00d5c1fdc9eebbd4f46ab586c8260e5e0e7/.agents/skills/cookbooks/cosmos3/nim/acknowledgements/2.0.0.md"
+    },
+    {
+      "path": ".agents/skills/cookbooks/cosmos3/nim/acknowledgements/2.0.0.md",
+      "rule": "restricted-use",
+      "sha256": "6a75d86cbbbc4046efeec176654bb1c8e1ed47bb5bb17f69f430f2a4ae34226a",
+      "count": 1,
+      "reason": "Verbatim notices for dependencies distributed separately from Framework; preserve their original terms.",
+      "source": "https://github.com/NVIDIA/cosmos-framework/blob/ccc4d00d5c1fdc9eebbd4f46ab586c8260e5e0e7/.agents/skills/cookbooks/cosmos3/nim/acknowledgements/2.0.0.md"
+    },
+    {
+      "path": ".agents/skills/cookbooks/cosmos3/nim/acknowledgements/2.0.0.md",
+      "rule": "restricted-use",
+      "sha256": "9c2a281eb1738b5f3e9f5556983fab6c4eb668c37f7149a112109293c438f3ee",
+      "count": 1,
+      "reason": "Verbatim notices for dependencies distributed separately from Framework; preserve their original terms.",
+      "source": "https://github.com/NVIDIA/cosmos-framework/blob/ccc4d00d5c1fdc9eebbd4f46ab586c8260e5e0e7/.agents/skills/cookbooks/cosmos3/nim/acknowledgements/2.0.0.md"
+    },
+    {
+      "path": ".agents/skills/cookbooks/cosmos3/nim/acknowledgements/2.0.0.md",
+      "rule": "restricted-use",
+      "sha256": "aa76ddbe6e70f64a2173de9e3107ddb8b28f077944b26489a77f68426872b437",
+      "count": 1,
+      "reason": "Verbatim notices for dependencies distributed separately from Framework; preserve their original terms.",
+      "source": "https://github.com/NVIDIA/cosmos-framework/blob/ccc4d00d5c1fdc9eebbd4f46ab586c8260e5e0e7/.agents/skills/cookbooks/cosmos3/nim/acknowledgements/2.0.0.md"
+    },
+    {
+      "path": ".agents/skills/cookbooks/cosmos3/nim/acknowledgements/2.1.0.md",
+      "rule": "restricted-notice",
+      "sha256": "635e652ad698a7145e1634e9541b99ba80d607f925de2bdcb4568cb53f1ddb7e",
+      "count": 1,
+      "reason": "Verbatim notices for dependencies distributed separately from Framework; preserve their original terms.",
+      "source": "https://github.com/NVIDIA/cosmos-framework/blob/ccc4d00d5c1fdc9eebbd4f46ab586c8260e5e0e7/.agents/skills/cookbooks/cosmos3/nim/acknowledgements/2.1.0.md"
+    },
+    {
+      "path": ".agents/skills/cookbooks/cosmos3/nim/acknowledgements/2.1.0.md",
+      "rule": "restricted-notice",
+      "sha256": "8c01ea76d932c450bde35aee5c5d626d9c774a04bc695f34342a82a80c5a8772",
+      "count": 1,
+      "reason": "Verbatim notices for dependencies distributed separately from Framework; preserve their original terms.",
+      "source": "https://github.com/NVIDIA/cosmos-framework/blob/ccc4d00d5c1fdc9eebbd4f46ab586c8260e5e0e7/.agents/skills/cookbooks/cosmos3/nim/acknowledgements/2.1.0.md"
+    },
+    {
+      "path": ".agents/skills/cookbooks/cosmos3/nim/acknowledgements/2.1.0.md",
+      "rule": "restricted-use",
+      "sha256": "0feef866e2077fed0f65f14204dd729fe4a8e20b1f8463e42271192ec85d46e2",
+      "count": 1,
+      "reason": "Verbatim notices for dependencies distributed separately from Framework; preserve their original terms.",
+      "source": "https://github.com/NVIDIA/cosmos-framework/blob/ccc4d00d5c1fdc9eebbd4f46ab586c8260e5e0e7/.agents/skills/cookbooks/cosmos3/nim/acknowledgements/2.1.0.md"
+    },
+    {
+      "path": ".agents/skills/cookbooks/cosmos3/nim/acknowledgements/2.1.0.md",
+      "rule": "restricted-use",
+      "sha256": "28b7556a9e99b1ce7752facf3e322f056b698da09918f1137597c65b8d976ae2",
+      "count": 2,
+      "reason": "Verbatim notices for dependencies distributed separately from Framework; preserve their original terms.",
+      "source": "https://github.com/NVIDIA/cosmos-framework/blob/ccc4d00d5c1fdc9eebbd4f46ab586c8260e5e0e7/.agents/skills/cookbooks/cosmos3/nim/acknowledgements/2.1.0.md"
+    },
+    {
+      "path": ".agents/skills/cookbooks/cosmos3/nim/acknowledgements/2.1.0.md",
+      "rule": "restricted-use",
+      "sha256": "6a75d86cbbbc4046efeec176654bb1c8e1ed47bb5bb17f69f430f2a4ae34226a",
+      "count": 1,
+      "reason": "Verbatim notices for dependencies distributed separately from Framework; preserve their original terms.",
+      "source": "https://github.com/NVIDIA/cosmos-framework/blob/ccc4d00d5c1fdc9eebbd4f46ab586c8260e5e0e7/.agents/skills/cookbooks/cosmos3/nim/acknowledgements/2.1.0.md"
+    },
+    {
+      "path": ".agents/skills/cookbooks/cosmos3/nim/acknowledgements/2.1.0.md",
+      "rule": "restricted-use",
+      "sha256": "aa76ddbe6e70f64a2173de9e3107ddb8b28f077944b26489a77f68426872b437",
+      "count": 1,
+      "reason": "Verbatim notices for dependencies distributed separately from Framework; preserve their original terms.",
+      "source": "https://github.com/NVIDIA/cosmos-framework/blob/ccc4d00d5c1fdc9eebbd4f46ab586c8260e5e0e7/.agents/skills/cookbooks/cosmos3/nim/acknowledgements/2.1.0.md"
+    },
+    {
+      "path": ".agents/skills/cosmos3-edge-worker-safety/README.md",
+      "rule": "restricted-use",
+      "sha256": "f51a4fe3f96836e6b55db28f5b80f81bf1c14a5c7252a1c310a9518d528b5eca",
+      "count": 1,
+      "reason": "Usage terms of the external iSafetyBench dataset, not the Framework recipe.",
+      "source": "https://huggingface.co/datasets/raiyaanabdullah/isafety-bench/tree/8336f1c57076d598677effa1da9870b300790804"
+    },
+    {
+      "path": ".agents/skills/cosmos3-edge-worker-safety/README.md",
+      "rule": "restricted-use",
+      "sha256": "f997a008b242fe2ce66ccea7538e8056d106dd498db9a8030e990d7fecc11856",
+      "count": 1,
+      "reason": "Usage terms of the external iSafetyBench dataset, not the Framework recipe.",
+      "source": "https://huggingface.co/datasets/raiyaanabdullah/isafety-bench/tree/8336f1c57076d598677effa1da9870b300790804"
+    },
+    {
+      "path": ".agents/skills/cosmos3-failuregen-yam-bimanual/assets/failuregen/docs/dataset-card.md",
+      "rule": "nvidia-license-override",
+      "sha256": "b2d5a89a3fc1b48f18dcfe388bc5416d9add392fa8152ea3af8e3ab3c23e07e5",
+      "count": 1,
+      "reason": "Frontmatter describes the separately published YAM recordings dataset under CC BY 4.0; it is not the license of this recipe.",
+      "source": "https://huggingface.co/datasets/nvidia/yam-bimanual-failuregen-unannotated"
+    },
+    {
+      "path": ".agents/skills/cosmos3-post-train-bonsai-vineyard-lora/references/partner-recipe.md",
+      "rule": "restricted-use",
+      "sha256": "38cb18a77c92c3adedaa15423fd05653890010dafc9a38e1ec52183267465d53",
+      "count": 1,
+      "reason": "Usage terms of the external Bonsai vineyard dataset, not the Framework recipe.",
+      "source": "https://huggingface.co/datasets/BonsaiRobotics/bonsai-vineyard-sample/tree/7bc0acbd8e4ccb8f6df8cd809a6bd839e09879bb"
+    },
+    {
+      "path": ".agents/skills/cosmos3-post-train-bonsai-vineyard-lora/references/partner-recipe.md",
+      "rule": "restricted-use",
+      "sha256": "42a93ca4e15feec9ad603d7b60244752e65c20f976782b69ee61b87ec67e9f62",
+      "count": 1,
+      "reason": "Usage terms of the external Bonsai vineyard dataset, not the Framework recipe.",
+      "source": "https://huggingface.co/datasets/BonsaiRobotics/bonsai-vineyard-sample/tree/7bc0acbd8e4ccb8f6df8cd809a6bd839e09879bb"
+    },
+    {
+      "path": ".agents/skills/cosmos3-post-train-bonsai-vineyard-lora/references/partner-recipe.md",
+      "rule": "restricted-use",
+      "sha256": "7b57dcad1028794700d0373c03c77aa5ddb4ca18a586940f974816c35b5f1727",
+      "count": 1,
+      "reason": "Usage terms of the external Bonsai vineyard dataset, not the Framework recipe.",
+      "source": "https://huggingface.co/datasets/BonsaiRobotics/bonsai-vineyard-sample/tree/7bc0acbd8e4ccb8f6df8cd809a6bd839e09879bb"
+    },
+    {
+      "path": ".agents/skills/evaluation/cosmos3/reasoner/vlmevalkit/vlmeval/config.py",
+      "rule": "restricted-notice",
+      "sha256": "f2a2934ea5f41e661c14c4e3aa74ec0f281a7fea409f4a858ea3f30aa735d1d3",
+      "count": 2,
+      "reason": "Preserved upstream VLMEvalKit annotation for an endpoint or dataset, not a license on Framework code.",
+      "source": "https://github.com/open-compass/VLMEvalKit/blob/main/vlmeval/config.py"
+    },
+    {
+      "path": ".agents/skills/evaluation/cosmos3/reasoner/vlmevalkit/vlmeval/dataset/image_mcq.py",
+      "rule": "restricted-notice",
+      "sha256": "b312ba581ac467a6c37957258aa1192369f7a4ee7c7b9705b48965f0c197a66f",
+      "count": 1,
+      "reason": "Preserved upstream VLMEvalKit annotation for an endpoint or dataset, not a license on Framework code.",
+      "source": "https://github.com/open-compass/VLMEvalKit/blob/main/vlmeval/dataset/image_mcq.py"
+    },
+    {
+      "path": "ATTRIBUTIONS.md",
+      "rule": "restricted-notice",
+      "sha256": "65ff350ff0da12bd132796341a10d05a263ba969b0e0cb162ac81161b37562e0",
+      "count": 1,
+      "reason": "Verbatim notices for dependencies distributed separately from Framework; preserve their original terms.",
+      "source": "https://github.com/NVIDIA/cosmos-framework/blob/ccc4d00d5c1fdc9eebbd4f46ab586c8260e5e0e7/ATTRIBUTIONS.md"
+    },
+    {
+      "path": "ATTRIBUTIONS.md",
+      "rule": "restricted-notice",
+      "sha256": "6f6c7ad4e4e26482697e88db932fc0fe622bdae39139000ec37f6b3e6cdd92be",
+      "count": 1,
+      "reason": "Verbatim notices for dependencies distributed separately from Framework; preserve their original terms.",
+      "source": "https://github.com/NVIDIA/cosmos-framework/blob/ccc4d00d5c1fdc9eebbd4f46ab586c8260e5e0e7/ATTRIBUTIONS.md"
+    },
+    {
+      "path": "ATTRIBUTIONS.md",
+      "rule": "restricted-notice",
+      "sha256": "cadbd9ec42d8720863721bf443e1236eb3665eaba1f1f144fe1a662068547fb9",
+      "count": 2,
+      "reason": "Verbatim notices for dependencies distributed separately from Framework; preserve their original terms.",
+      "source": "https://github.com/NVIDIA/cosmos-framework/blob/ccc4d00d5c1fdc9eebbd4f46ab586c8260e5e0e7/ATTRIBUTIONS.md"
+    },
+    {
+      "path": "ATTRIBUTIONS.md",
+      "rule": "restricted-notice",
+      "sha256": "e72dccdbfeecec7b98c1fb9ab880a2468dd0a172946d49c9ca53b50534b86457",
+      "count": 2,
+      "reason": "Verbatim notices for dependencies distributed separately from Framework; preserve their original terms.",
+      "source": "https://github.com/NVIDIA/cosmos-framework/blob/ccc4d00d5c1fdc9eebbd4f46ab586c8260e5e0e7/ATTRIBUTIONS.md"
+    },
+    {
+      "path": "ATTRIBUTIONS.md",
+      "rule": "restricted-notice",
+      "sha256": "f7bae5792ccd1ee3e7e5dd1fcbfbcb904f156abc464dae058e3fbe9e0458b791",
+      "count": 1,
+      "reason": "Verbatim notices for dependencies distributed separately from Framework; preserve their original terms.",
+      "source": "https://github.com/NVIDIA/cosmos-framework/blob/ccc4d00d5c1fdc9eebbd4f46ab586c8260e5e0e7/ATTRIBUTIONS.md"
+    },
+    {
+      "path": "ATTRIBUTIONS.md",
+      "rule": "restricted-use",
+      "sha256": "011b87c4bd19f7f8d6e6c4ed81f4865c84991546a7ac53b7776e98c073c0a295",
+      "count": 1,
+      "reason": "Verbatim notices for dependencies distributed separately from Framework; preserve their original terms.",
+      "source": "https://github.com/NVIDIA/cosmos-framework/blob/ccc4d00d5c1fdc9eebbd4f46ab586c8260e5e0e7/ATTRIBUTIONS.md"
+    },
+    {
+      "path": "ATTRIBUTIONS.md",
+      "rule": "restricted-use",
+      "sha256": "28b7556a9e99b1ce7752facf3e322f056b698da09918f1137597c65b8d976ae2",
+      "count": 4,
+      "reason": "Verbatim notices for dependencies distributed separately from Framework; preserve their original terms.",
+      "source": "https://github.com/NVIDIA/cosmos-framework/blob/ccc4d00d5c1fdc9eebbd4f46ab586c8260e5e0e7/ATTRIBUTIONS.md"
+    },
+    {
+      "path": "ATTRIBUTIONS.md",
+      "rule": "restricted-use",
+      "sha256": "4a62ad90552c16dad9fcbb658e0328bcdaee133f3d2a3b57a4206daf070528cc",
+      "count": 1,
+      "reason": "Verbatim notices for dependencies distributed separately from Framework; preserve their original terms.",
+      "source": "https://github.com/NVIDIA/cosmos-framework/blob/ccc4d00d5c1fdc9eebbd4f46ab586c8260e5e0e7/ATTRIBUTIONS.md"
+    },
+    {
+      "path": "ATTRIBUTIONS.md",
+      "rule": "restricted-use",
+      "sha256": "6a75d86cbbbc4046efeec176654bb1c8e1ed47bb5bb17f69f430f2a4ae34226a",
+      "count": 3,
+      "reason": "Verbatim notices for dependencies distributed separately from Framework; preserve their original terms.",
+      "source": "https://github.com/NVIDIA/cosmos-framework/blob/ccc4d00d5c1fdc9eebbd4f46ab586c8260e5e0e7/ATTRIBUTIONS.md"
+    },
+    {
+      "path": "ATTRIBUTIONS.md",
+      "rule": "restricted-use",
+      "sha256": "7af4c564c28bdbbb1c65d3dfd7ecfa5ef6219320bb2a61809ec8a1155cac88c9",
+      "count": 1,
+      "reason": "Verbatim notices for dependencies distributed separately from Framework; preserve their original terms.",
+      "source": "https://github.com/NVIDIA/cosmos-framework/blob/ccc4d00d5c1fdc9eebbd4f46ab586c8260e5e0e7/ATTRIBUTIONS.md"
+    },
+    {
+      "path": "ATTRIBUTIONS.md",
+      "rule": "restricted-use",
+      "sha256": "9c2a281eb1738b5f3e9f5556983fab6c4eb668c37f7149a112109293c438f3ee",
+      "count": 2,
+      "reason": "Verbatim notices for dependencies distributed separately from Framework; preserve their original terms.",
+      "source": "https://github.com/NVIDIA/cosmos-framework/blob/ccc4d00d5c1fdc9eebbd4f46ab586c8260e5e0e7/ATTRIBUTIONS.md"
+    },
+    {
+      "path": "cosmos_framework/configs/base/defaults/tokenizer.py",
+      "rule": "restricted-use",
+      "sha256": "6366b56afe04916a03292bd94877f6b991f663571ba3fe17f7665ecc09d9655a",
+      "count": 1,
+      "reason": "Retain the existing warning for the separately supplied legacy AVAE checkpoint at PRETRAINED_TOKENIZER_AVAE_PTH. The checkpoint is not shipped here and its license has not been independently verified; this exception does not authorize its use or redistribution.",
+      "source": "https://github.com/NVIDIA/cosmos-framework/blob/ccc4d00d5c1fdc9eebbd4f46ab586c8260e5e0e7/cosmos_framework/configs/base/defaults/tokenizer.py#L30"
+    },
+    {
+      "path": "packages/ludus-renderer/README.md",
+      "rule": "restricted-use",
+      "sha256": "8cb22b12f72a509effdb1f6c9bd6fe0f9cf3cc8a4408c99367e77d4ded923c37",
+      "count": 1,
+      "reason": "The nvdiffrast-derived component retains its separate source license; the Framework license does not replace those terms.",
+      "source": "https://github.com/NVIDIA/cosmos-framework/blob/ccc4d00d5c1fdc9eebbd4f46ab586c8260e5e0e7/packages/ludus-renderer/ludus_renderer/licenses/nvdiffrast/LICENSE.txt"
+    },
+    {
+      "path": "packages/ludus-renderer/ludus_renderer/licenses/nvdiffrast/LICENSE.txt",
+      "rule": "restricted-use",
+      "sha256": "011b87c4bd19f7f8d6e6c4ed81f4865c84991546a7ac53b7776e98c073c0a295",
+      "count": 1,
+      "reason": "The nvdiffrast-derived component retains its separate source license; the Framework license does not replace those terms.",
+      "source": "https://github.com/NVIDIA/cosmos-framework/blob/ccc4d00d5c1fdc9eebbd4f46ab586c8260e5e0e7/packages/ludus-renderer/ludus_renderer/licenses/nvdiffrast/LICENSE.txt"
+    },
+    {
+      "path": "packages/ludus-renderer/ludus_renderer/licenses/nvdiffrast/LICENSE.txt",
+      "rule": "restricted-use",
+      "sha256": "4a62ad90552c16dad9fcbb658e0328bcdaee133f3d2a3b57a4206daf070528cc",
+      "count": 1,
+      "reason": "The nvdiffrast-derived component retains its separate source license; the Framework license does not replace those terms.",
+      "source": "https://github.com/NVIDIA/cosmos-framework/blob/ccc4d00d5c1fdc9eebbd4f46ab586c8260e5e0e7/packages/ludus-renderer/ludus_renderer/licenses/nvdiffrast/LICENSE.txt"
+    },
+    {
+      "path": "packages/ludus-renderer/ludus_renderer/licenses/nvdiffrast/LICENSE.txt",
+      "rule": "restricted-use",
+      "sha256": "7af4c564c28bdbbb1c65d3dfd7ecfa5ef6219320bb2a61809ec8a1155cac88c9",
+      "count": 1,
+      "reason": "The nvdiffrast-derived component retains its separate source license; the Framework license does not replace those terms.",
+      "source": "https://github.com/NVIDIA/cosmos-framework/blob/ccc4d00d5c1fdc9eebbd4f46ab586c8260e5e0e7/packages/ludus-renderer/ludus_renderer/licenses/nvdiffrast/LICENSE.txt"
+    }
+  ]
+}

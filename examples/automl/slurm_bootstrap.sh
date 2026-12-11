@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: OpenMDW-1.1
 # Runs inside the reviewed image. Stage/seal this file and both probe scripts;
 # this is orchestration, not a replacement for code installed in the image.
 set -Eeuo pipefail

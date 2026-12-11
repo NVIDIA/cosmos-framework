@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: OpenMDW-1.1
 # Replace site placeholders and review CPU resources before submission.
 #SBATCH --job-name=cosmos-automl-controller
 #SBATCH --partition=REPLACE_CPU_PARTITION

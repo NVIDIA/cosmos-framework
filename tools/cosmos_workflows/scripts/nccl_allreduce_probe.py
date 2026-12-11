@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: OpenMDW-1.1
 
 """Minimal NCCL all-reduce probe — runs IN the container as a cheap 2-node/2-GPU
 job to prove the cluster's NCCL rendezvous works BEFORE a real multi-node run
