@@ -2,6 +2,6 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 
 interface:
-  display_name: "I2V Step Reduction"
-  short_description: "Find faster image-to-video recipes with fewer steps"
-  default_prompt: "Use $i2v-recipe-search to test fewer denoising steps on my image-to-video model. Compare runtime and quality against its baseline using my chosen metrics, then help me review the videos and choose the fastest recipe that meets my quality needs."
+  display_name: "I2V Hyperparameter Search for Fewer Steps"
+  short_description: "Find the best image-to-video hyperparameters for fewer steps"
+  default_prompt: "Use $i2v-recipe-search to find the best hyperparameters for generating my video in fewer denoising steps. Search lower step counts and supported settings such as scheduler shift or guidance. Compare the results with my model's baseline using my chosen metrics, then help me review the clips and choose a faster recipe that meets my quality needs."

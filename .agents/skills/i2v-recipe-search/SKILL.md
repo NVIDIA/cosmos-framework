@@ -1,22 +1,22 @@
 ---
 name: i2v-recipe-search
 description: >
-  Find a faster image-to-video (I2V) recipe by reducing denoising steps. Use when
-  asked how far to cut inference steps for an image, prompt, or intended motion.
-  Apply the workflow to any I2V model and runtime with adjustable denoising steps,
-  including Cosmos, Wan, and HunyuanVideo. Compare candidates with a matched
-  baseline using the user's quality metrics and budget. Tune scheduler shift or
-  guidance where supported, rank recorded trials, and review the videos before
-  recommending settings.
+  Search image-to-video (I2V) inference hyperparameters to find the best tested
+  recipe that meets the user's quality goals in fewer denoising steps. Use when
+  asked to reduce inference steps, tune scheduler shift or guidance at lower
+  step counts, or rank recorded I2V trials. Apply the workflow to any I2V model
+  and runtime with adjustable denoising steps, including Cosmos, Wan, and
+  HunyuanVideo. Compare candidates with a matched baseline using the user's
+  metrics and budget, and review the videos before recommending settings.
 license: OpenMDW-1.1
 ---
 
 <!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 SPDX-License-Identifier: OpenMDW-1.1 -->
 
-# I2V Step Reduction
+# I2V Hyperparameter Search for Fewer Steps
 
-Find how many denoising steps you can cut for your image-to-video inputs while preserving the quality and motion you care about. Start from your model's baseline and compare lower step counts on the same image, prompt, and seed. If the runtime supports other sampler controls, such as scheduler shift, tune them alongside steps to see whether they recover quality. Report measured runtime, quality, and search coverage, then review the videos before choosing a recipe.
+Find the best tested combination of denoising steps and inference hyperparameters for your image-to-video inputs. Start from your model's baseline, test fewer steps, and vary supported settings such as scheduler shift or guidance. Use the same image, prompt, and seed so you can compare runtime and quality. Review the videos and choose a lower-step recipe that preserves the motion and quality you care about.
 
 ## When to use this skill
 
