@@ -157,7 +157,7 @@ GPU usage across ranks, including native validation and checkpoint publication. 
 precision, every checked example had the same task result on both four-worker layouts.
 All 12 distributed arms reproduced the archived per-rank training IDs, learning rates and
 gradient norms for the first four updates. The largest absolute training-loss difference
-was `1.20e-7` (Qwen NF4).
+was `1.1921e-7` (Qwen NF4).
 
 Both two-node Alpamayo arms used `0bf246c0` and `NCCL_SHM_DISABLE=1` after NCCL
 failed to attach to local shared-memory segments. Both retained the IB network backend.
@@ -167,6 +167,8 @@ exception without entering checkpoint finalization on the failed path.
 On steps 2–4, NF4 exceeded the 25% update-time budget on all three Qwen layouts
 (+57.6%, +57.1%, +27.1%) and on one-node/four-GPU GR00T (+61.1%).
 The longer measurements above cover steady-state timing, task quality and recovery.
+Slurm accounted for 8.11 GPU-hours across 18 completed training arms, one completed
+fault test and six unsuccessful allocations, including scheduler and container setup failures.
 
 ## Install
 
