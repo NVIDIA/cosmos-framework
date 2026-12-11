@@ -4231,6 +4231,21 @@
     ],
     [
       "vuln",
+      "orjson",
+      "PYSEC-2026-4403"
+    ],
+    [
+      "vuln",
+      "orjson",
+      "PYSEC-2026-4405"
+    ],
+    [
+      "vuln",
+      "orjson",
+      "PYSEC-2026-4406"
+    ],
+    [
+      "vuln",
       "pillow",
       "GHSA-22hg-r758-rrw9"
     ],
