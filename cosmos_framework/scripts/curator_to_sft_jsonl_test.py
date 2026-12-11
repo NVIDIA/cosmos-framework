@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from cosmos_framework.scripts.curator_to_sft_jsonl import (
+from cosmos_framework.tools.data.sft.curator_to_sft_jsonl import (
     DEFAULT_TEMPORAL_INTERVAL,
     MAX_VIDEO_DURATION_S,
     MIN_WINDOW_FRAMES,

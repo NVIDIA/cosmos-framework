@@ -210,7 +210,7 @@ def _run_inference(args, rank, world_size, local_rank):
         # Importing the package registers model_type="cosmos3_edge" with the
         # transformers Auto classes (framework-native classes, no remote code).
         import cosmos_framework.model.generator.reasoner.cosmos3_edge  # noqa: F401
-        from cosmos_framework.data.generator.processors.cosmos3_edge_processing import build_cosmos3_edge_processor
+        from cosmos_framework.data.reasoner.processors.cosmos3_edge_processing import build_cosmos3_edge_processor
 
         model = AutoModelForImageTextToText.from_pretrained(
             args.hf_ckpt, torch_dtype=torch.bfloat16, device_map=device,
@@ -222,7 +222,7 @@ def _run_inference(args, rank, world_size, local_rank):
         # mirroring how training resolves it).
         processor_src = _edge_processor_source(args.hf_ckpt)
         if processor_src is None:
-            from cosmos_framework.utils.generator.reasoner.pretrained_models_downloader import (
+            from cosmos_framework.checkpoint.pretrained_models_downloader import (
                 maybe_download_hf_model_from_s3,
             )
 

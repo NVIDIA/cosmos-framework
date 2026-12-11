@@ -10,8 +10,8 @@ from cosmos_framework.inference.common.public_model_config import (
     load_model_config_from_hf_config,
     restore_model_config_from_public_model_config,
 )
-from cosmos_framework.model.generator.tokenizers.lidar.lidar_tokenizer_v1 import LidarTokenizerV1Interface
-from cosmos_framework.utils.lazy_config.registry import convert_target_to_string, locate
+from cosmos_framework.runtime.manifests.lidar_tokenizer_v1 import LidarTokenizerV1Interface
+from cosmos_framework.configs.core.registry import convert_target_to_string, locate
 
 
 def test_lidar_tokenizer_saved_target_round_trip() -> None:
@@ -63,7 +63,7 @@ def test_public_model_config_round_trip_removes_internal_metadata():
                         "_target_": "cosmos_framework.configs.base.defaults.reasoner.create_vlm_config",
                         "base_config": {
                             "_target_": "cosmos_framework.model.generator.mot.unified_mot.Qwen3VLMoTConfig.from_json_file",
-                            "json_file": "cosmos_framework/model/generator/reasoner/qwen3_vl/configs/Qwen3-VL-32B-Instruct.json",
+                            "json_file": "cosmos_framework/model/reasoner/qwen3_vl/configs/Qwen3-VL-32B-Instruct.json",
                         },
                     },
                 },

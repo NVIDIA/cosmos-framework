@@ -58,7 +58,7 @@ class FileObjects:
 @pytest.fixture
 def file_objects(tmp_path, monkeypatch):
     from cosmos_framework.checkpoint import s3_filesystem
-    from cosmos_framework.utils.easy_io import easy_io
+    from cosmos_framework.runtime.io import easy_io
 
     objects = FileObjects(tmp_path / "objects")
 

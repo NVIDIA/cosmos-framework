@@ -87,7 +87,7 @@ class NFTT2IRecipeContract:
     rollout_seed_clock: str = "optimizer_step"
     use_system_prompt: bool = False
     tokenizer_type: str = "Qwen/Qwen3-VL-32B-Instruct"
-    vlm_json_file: str = "cosmos_framework/model/generator/reasoner/qwen3_vl/configs/Qwen3-VL-32B-Instruct.json"
+    vlm_json_file: str = "cosmos_framework/model/reasoner/qwen3_vl/configs/Qwen3-VL-32B-Instruct.json"
     qk_norm_for_text: bool = True
     joint_attn_implementation: str = "two_way"
     backbone_path: str = ""
@@ -108,7 +108,7 @@ NFT_T2I_PUBLIC_HPSV3_CONTRACT = replace(
         "llm2action.fc.weight",
     ),
     tokenizer_type="Qwen/Qwen3-VL-8B-Instruct",
-    vlm_json_file="cosmos_framework/model/generator/reasoner/qwen3_vl/configs/Qwen3-VL-8B-Instruct.json",
+    vlm_json_file="cosmos_framework/model/reasoner/qwen3_vl/configs/Qwen3-VL-8B-Instruct.json",
 )
 NFT_T2I_PUBLIC_TOY_4GPU_CONTRACT = replace(
     NFT_T2I_PUBLIC_HPSV3_CONTRACT,

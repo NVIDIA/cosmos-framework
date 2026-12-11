@@ -118,7 +118,7 @@ class FrameworkTorchCodecVideoPreprocessor:
         return f"cuda:{local_rank}"
 
     def _decode(self, source_path: str) -> tuple[list[Image.Image], float]:
-        from cosmos_framework.utils.generator.torchcodec_video import TorchCodecVideoReader
+        from cosmos_framework.data.decoders.torchcodec_video import TorchCodecVideoReader
 
         resolved_path = self.video_overrides.get(source_path, source_path)
         resolved_path = str(Path(resolved_path).expanduser().resolve(strict=True))

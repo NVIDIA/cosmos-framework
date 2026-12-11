@@ -47,8 +47,8 @@ from cosmos_framework.data.generator.action.datasets.cosmos3_action_lerobot impo
     Rot,
     build_action_spec,
 )
-from cosmos_framework.data.generator.action.utils.pose_utils import PoseConvention, convert_rotation
-from cosmos_framework.data.generator.action.utils.viewpoint_utils import Viewpoint
+from cosmos_framework.datasets.generator.action.utils.pose_utils import PoseConvention, convert_rotation
+from cosmos_framework.datasets.generator.action.utils.viewpoint_utils import Viewpoint
 from cosmos_framework.utils import log
 
 # LeRobot column names (constant across all RoboCasa atomic tasks; see meta/info.json).

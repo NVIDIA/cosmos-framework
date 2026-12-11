@@ -10,4 +10,5 @@ name = "transformers-cosmos3"
 version = "0.1.0"
 description = "transformers plugin that loads Cosmos3 checkpoints"
 requires-python = ">=3.10"
+license = {text = "OpenMDW-1.1"}
 dependencies = ["transformers>=4.57"]

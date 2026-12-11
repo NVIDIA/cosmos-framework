@@ -1,0 +1,122 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
+# isafety_lora_edge — LoRA counterpart of isafety_sft_edge.
+#
+# REQUIRES VLM LoRA SUPPORT in the framework checkout.
+# Skill note (not in the source): the source named a framework pull request for
+# it and a file that the framework no longer has. The framework checkout that
+# contains this skill has VLM LoRA; the check below names its current file. On
+# a checkout without it, `lora_enabled` is silently inert on the VLM path, so
+# the run completes as an ordinary full fine-tune with a LoRA-shaped learning
+# rate. Check before launching:
+#     grep -q lora_enabled cosmos_framework/configs/base/defaults/reasoner_policy.py
+#
+# Same dataset, dataflow and backbone as the full fine-tune. LoRA mode makes
+# adapter-only trainability authoritative and bypasses the full-FT freeze
+# config, so the deltas are adapter injection plus a LoRA-scale learning rate.
+#
+# Launch:
+#   bash launch/launch_lora_isafety_edge.sh
+
+[job]
+task       = "vlm"
+experiment = "videophy2_sft_edge"     # dataflow SKU; LoRA is switched on below
+project    = "cosmos3"
+group      = "isafety"
+name       = "isafety_lora_edge"
+wandb_mode = "disabled"
+
+[model]
+attn_implementation = "flash_attention_2"
+precision           = "bfloat16"
+
+# Target names are matched by EXACT child name, not substring. Cosmos3-Edge
+# needs the vision tower kept out as well, because its LLM and its SigLIP2
+# vision tower share three of four projection names:
+#   LLM attention   : layers.N.mixer.{q_proj,k_proj,v_proj,o_proj}
+#   SigLIP2 ViT     : self_attn.{q_proj,k_proj,v_proj,out_proj}
+# Skill note (not in the source): the source did this with
+# `lora_target_modules = "q_proj,k_proj,v_proj,o_proj"` plus
+# `lora_exclude_path_regex = "^model\\.visual\\."`. The framework checkout that
+# contains this skill has no `lora_exclude_path_regex` (its TOML schema rejects
+# the key), and a target that contains a "." is matched there by path suffix
+# (cosmos_framework/runtime/transforms/lora.py), so the four targets below name
+# the language model's `mixer` blocks and select the same modules.
+# With the plain names, adapters would also land in the frozen vision tower.
+# That is not caught by any zero-adapter assertion — the adapters would still be
+# trainable, so the run would look healthy while training the wrong subnetwork.
+lora_enabled        = true
+lora_rank           = 16
+lora_alpha          = 32
+lora_target_modules = "mixer.q_proj,mixer.k_proj,mixer.v_proj,mixer.o_proj"
+
+[model.backbone]
+model_name = "${oc.env:EDGE_MODEL_PATH}"
+
+[model.ema]
+enabled         = false
+rate            = 0.1
+iteration_shift = 0
+
+[model.parallelism]
+data_parallel_shard_degree     = -1
+data_parallel_replicate_degree = 1
+context_parallel_shard_degree  = 1
+cfg_parallel_shard_degree      = 1
+
+[model.compile]
+enabled         = false
+compile_dynamic = true
+
+[model.activation_checkpointing]
+mode               = "full"
+save_ops_regex     = ["fmha"]
+preserve_rng_state = true
+determinism_check  = "default"
+
+[optimizer]
+betas          = [0.9, 0.95]
+eps            = 1.0e-8
+fused          = true
+# Adapter-only optimizer. Without this the optimizer would also carry (frozen,
+# zero-gradient) base weights, wasting the memory LoRA exists to save.
+keys_to_select = ["lora_"]
+# 5x the full fine-tune's 1e-6: lora_B starts at zero and only ~0.3% of the
+# parameters carry gradient, so the same LR barely moves the model.
+lr             = 5.0e-6
+weight_decay   = 0.1
+
+[scheduler]
+cycle_lengths      = [300]
+f_max              = [1.0]
+f_min              = [0.1]
+f_start            = [0.05]
+verbosity_interval = 0
+warm_up_steps      = [10]
+
+[trainer]
+distributed_parallelism = "fsdp"
+grad_accum_iter         = 8
+logging_iter            = 5
+# Longer than the full fine-tune's 200: a rank-16 adapter starting from zero
+# needs more steps to cover the same ground.
+max_iter                = 300
+
+[trainer.callbacks.compile_tokenizer]
+compile_after_iterations = 3
+enabled                  = false
+
+[trainer.callbacks.grad_clip]
+clip_norm    = 1.0
+force_finite = false
+
+[checkpoint]
+keys_to_skip_loading = []
+load_path            = "???"
+# The HF export runs from the save callback, so save once at the final step.
+save_iter            = 300
+
+[dataloader_train]
+max_samples_per_batch = 1
+max_sequence_length   = 16000

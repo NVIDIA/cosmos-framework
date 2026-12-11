@@ -20,8 +20,9 @@ from torch.utils.data._utils.collate import default_collate
 
 from cosmos_framework.data.generator.dataflow.base import BatchCollator, RawItemProcessor
 from cosmos_framework.data.generator.local_datasets.reasoning_qa import apply_reasoning_chat_template
-from cosmos_framework.utils.generator.torchcodec_video import TorchCodecVideoReader
-from cosmos_framework.utils.reasoner.constant import IGNORE_INDEX, PROCESSOR_KEYS_TO_ADD
+from cosmos_framework.data.decoders.torchcodec_video import TorchCodecVideoReader
+from cosmos_framework.contracts.training import IGNORE_INDEX
+from cosmos_framework.data.reasoner.processors.constants import PROCESSOR_KEYS_TO_ADD
 
 
 class VLMProcessor(RawItemProcessor):

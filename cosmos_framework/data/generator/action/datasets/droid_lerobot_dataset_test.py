@@ -29,7 +29,7 @@ from cosmos_framework.data.generator.action.datasets.action_sft_dataset import (
 )
 from cosmos_framework.data.generator.action.datasets.droid_lerobot_dataset import DROIDLeRobotDataset
 from cosmos_framework.data.generator.action.datasets.droid_merged_lerobot_dataset import DROIDMergedLeRobotDataset
-from cosmos_framework.utils.lazy_config.registry import convert_target_to_string, locate
+from cosmos_framework.configs.core.registry import convert_target_to_string, locate
 
 _IMAGE_FEATURES = {"wrist": "wrist_key", "left": "left_key", "right": "right_key"}
 

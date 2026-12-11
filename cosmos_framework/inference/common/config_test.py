@@ -22,7 +22,7 @@ from cosmos_framework.inference.common.config import (
 )
 from cosmos_framework.utils.flags import TRAINING
 from cosmos_framework.utils.lazy_config import LazyCall as L
-from cosmos_framework.utils.lazy_config.registry import convert_target_to_string
+from cosmos_framework.configs.core.registry import convert_target_to_string
 
 
 def test_is_type():

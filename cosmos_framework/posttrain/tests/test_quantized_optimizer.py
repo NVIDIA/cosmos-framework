@@ -60,8 +60,8 @@ def test_invalid_backend_hyperparameters_fail_in_config(name, invalid):
 def test_native_recipe_overrides_and_resolved_identity(name, tmp_path, monkeypatch):
     from hydra.errors import ConfigCompositionException
 
+    from cosmos_framework.configs.base.config import load_config
     from cosmos_framework.posttrain.entrypoints.sft import validate_config_structure
-    from cosmos_framework.utils.config import load_config
 
     monkeypatch.setenv("SFT_MODEL_PATH", str(tmp_path / "unallocated-model"))
     monkeypatch.setenv("SFT_DATA_ROOT", str(tmp_path / "unopened-data"))
@@ -572,10 +572,10 @@ def test_strategy_and_checkpoint_refusal_precedes_backend_allocation(monkeypatch
 
 def test_sft_preflight_is_pure_and_policy_aware(tmp_path, monkeypatch):
     """validate_config never probes CUDA; fp32_master admits what its owner supports end to end."""
+    from cosmos_framework.configs.base.config import load_config
     from cosmos_framework.posttrain.config.build import refuse_rounding_or_unavailable_optimizer
     from cosmos_framework.posttrain.entrypoints.sft import validate_config_structure
     from cosmos_framework.utils import quantized_optimizer
-    from cosmos_framework.utils.config import load_config
 
     def unexpected_backend(**kwargs):
         raise AssertionError("configuration validation must not import bitsandbytes or touch CUDA")
@@ -711,7 +711,7 @@ def test_empty_and_noncontiguous_trainables_fail():
 
 @pytest.mark.parametrize("name", ["adamw_bnb_8bit", "paged_adamw_8bit"])
 def test_mainline_bf16_base_lora_uses_only_fp32_adapters(name):
-    from cosmos_framework.utils.generator.lora import LoraInjectedLinear
+    from cosmos_framework.runtime.transforms.lora import LoraInjectedLinear
 
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")

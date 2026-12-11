@@ -10,6 +10,7 @@ name = "vllm-cosmos3"
 version = "0.1.0"
 description = "vLLM plugin that loads Cosmos3 checkpoints"
 requires-python = ">=3.10"
+license = {text = "OpenMDW-1.1"}
 dependencies = [
     "transformers-cosmos3",
     "vllm>=0.19",

@@ -43,11 +43,11 @@ from cosmos_framework.inference2._public_model_config import (
     model_config_uses_public_aliases,
     restore_model_config_from_public_model_config,
 )
-from cosmos_framework.utils import misc
+from cosmos_framework.runtime.launch import process as misc
 from cosmos_framework.utils.flags import SMOKE
 
 if TYPE_CHECKING:
-    from cosmos_framework.model.generator.omni_mot_model import OmniMoTModel
+    from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline as OmniMoTModel
 
 
 class CheckpointType(StrEnum):

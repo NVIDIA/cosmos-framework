@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     import torch
 
-    from cosmos_framework.data.generator.local_simulation.transfer_bundle import TransferClip
+    from cosmos_framework.datasets.generator.local_simulation.transfer_bundle import TransferClip
 
 MODALITIES = ("edge", "blur", "depth", "seg")
 OUTPUT_METADATA_KEYS = ("resolution", "aspect_ratio", "duration", "fps")
@@ -96,8 +96,8 @@ def select_aspect_ratio(width: int, height: int) -> str:
     """Select a shared native 480/720 bucket and apply its real direct-resize guard."""
     from PIL import Image
 
-    from cosmos_framework.data.generator.utils import VIDEO_RES_SIZE_INFO
-    from cosmos_framework.data.imaginaire.webdataset.augmentors.image.resize import ResizeToSize
+    from cosmos_framework.datasets.generator.utils import VIDEO_RES_SIZE_INFO
+    from cosmos_framework.data.augmentors.image.resize import ResizeToSize
 
     sizes = [VIDEO_RES_SIZE_INFO[tier] for tier in ("480", "720")]
     common = sorted(set(sizes[0]) & set(sizes[1]))
@@ -122,7 +122,7 @@ def select_aspect_ratio(width: int, height: int) -> str:
 
 def stage0_720_exclusions(metadata: dict[str, Any], caption: dict[str, Any], identity: str) -> dict[str, int]:
     """Check the same complete caption against the native 149-frame Stage-0 ceiling."""
-    from cosmos_framework.data.generator.transfer_length_index import LengthIndexPolicy, select_indexed_video
+    from cosmos_framework.datasets.generator.transfer_length_index import LengthIndexPolicy, select_indexed_video
 
     asset = {
         "data_uri": f"local-bundle://eligibility/{identity}/rgb.mp4",
@@ -150,7 +150,7 @@ def custom_clips(
     """Validate full-clip annotations before the native builder selects temporal buckets."""
     import av
 
-    from cosmos_framework.data.generator.local_simulation.transfer_bundle import TransferClip
+    from cosmos_framework.datasets.generator.local_simulation.transfer_bundle import TransferClip
     from cosmos_framework.inference.structured_caption import StructuredCaption
 
     seen: set[str] = set()
@@ -239,7 +239,7 @@ def custom_clips(
 
 def prepare_custom(manifest_path: Path, tokenizer: Path, output: Path, dataset_name: str) -> None:
     """Use the Framework builder, then retain both reviewed caption forms in each indexed record."""
-    from cosmos_framework.data.generator.local_simulation.transfer_bundle import build_transfer_bundle
+    from cosmos_framework.datasets.generator.local_simulation.transfer_bundle import build_transfer_bundle
 
     captions: dict[str, dict[str, Any]] = {}
     aspect_ratios: dict[str, str] = {}
@@ -309,7 +309,9 @@ def export_preview(path: Path, video: torch.Tensor, fps: float) -> None:  # vide
     import av
     import torch
 
-    pixels = ((video.detach().cpu() + 1) * 127.5).round().clamp(0, 255).to(torch.uint8)  # [3,T,H,W]
+    pixels = video.detach().cpu()
+    if pixels.dtype != torch.uint8:
+        pixels = ((pixels + 1) * 127.5).round().clamp(0, 255).to(torch.uint8)
     pixels = pixels.permute(1, 2, 3, 0).contiguous()  # [T,H,W,3]
     path.parent.mkdir(parents=True, exist_ok=True)
     with av.open(str(path), mode="w") as container:
@@ -334,9 +336,9 @@ def validate_runtime(root: Path, *, previews: bool = False, resolution: str | No
     import cv2
     import torch
 
-    from cosmos_framework.data.generator.local_simulation.config import make_local_experiment_config
-    from cosmos_framework.data.generator.local_simulation.dataset import LocalSimulationDataset
-    from cosmos_framework.data.generator.utils import VIDEO_RES_SIZE_INFO
+    from cosmos_framework.datasets.generator.local_simulation.config import make_local_experiment_config
+    from cosmos_framework.datasets.generator.local_simulation.dataset import LocalSimulationDataset
+    from cosmos_framework.datasets.generator.utils import VIDEO_RES_SIZE_INFO
     from cosmos_framework.utils.lazy_config import instantiate
 
     # The assertion CLI processes one clip at a time on CPU; avoid host-sized thread pools.
@@ -379,12 +381,12 @@ def validate_runtime(root: Path, *, previews: bool = False, resolution: str | No
                 control, target = sample["video"]  # two [3,T,H,W] tensors
                 for name, tensor in ((modality, control), ("rgb", target)):  # tensor: [3,T,H,W]
                     if (
-                        tensor.dtype != torch.float32
+                        tensor.dtype not in (torch.float32, torch.uint8)
                         or tuple(tensor.shape[:2]) != (3, frames)
                         or tuple(tensor.shape[2:]) not in canvases
                     ):
                         raise ValueError(f"Unexpected {name} dtype/shape: {tensor.dtype}, {tuple(tensor.shape)}")
-                    if (
+                    if tensor.is_floating_point() and (
                         not torch.isfinite(tensor).all().item()
                         or tensor.min().item() < -1.001
                         or tensor.max().item() > 1.001

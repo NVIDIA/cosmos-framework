@@ -13,22 +13,25 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import TYPE_CHECKING, Any
 
 import torch
 import wandb
 
-from cosmos_framework.model.attention.utils import is_blackwell_dc
 from cosmos_framework.callbacks.every_n import EveryN
-from cosmos_framework.tools.flops import (
+from cosmos_framework.runtime.profiling.device_capability import is_blackwell_dc
+from cosmos_framework.runtime.profiling.flops import (
     OmniMoTModelDescriptor,
     compute_omni_mot_flops_per_batch,
     compute_wan_vae_encoder_flops,
     get_omni_mot_model_descriptor,
 )
-from cosmos_framework.model._base import ImaginaireModel
-from cosmos_framework.trainer import ImaginaireTrainer
-from cosmos_framework.utils import log
-from cosmos_framework.utils.distributed import rank0_only
+from cosmos_framework.trainer.pipelines.base import PipelineBase
+
+if TYPE_CHECKING:
+    from cosmos_framework.trainer.trainer import Trainer
+from cosmos_framework.parallelism.context import rank0_only
+from cosmos_framework.runtime.logging import log
 
 
 @dataclass
@@ -79,13 +82,13 @@ class MFUCallback(EveryN):
 
     def __init__(
         self,
-        *args,
+        *args: Any,
         backwardpass_ratio: float = 2.0,
         hit_thres: int = 5,
         include_vae_encoder: bool = True,
         include_padding: bool = True,
         grad_accum_iter: int = 1,
-        **kwargs,
+        **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
         self.hardware_target = GB200 if is_blackwell_dc() else H100
@@ -117,7 +120,7 @@ class MFUCallback(EveryN):
     # Lazy initialisation from model
     # ------------------------------------------------------------------ #
 
-    def _ensure_initialised(self, model: ImaginaireModel) -> None:
+    def _ensure_initialised(self, model: PipelineBase) -> None:
         """Build the ``OmniMoTModelDescriptor`` from the live model config."""
         if self._model_descriptor is not None:
             return
@@ -139,6 +142,7 @@ class MFUCallback(EveryN):
         model_cfg = getattr(model, "config", None)
         ac_cfg = getattr(model_cfg, "activation_checkpointing", None)
         ac_mode = getattr(ac_cfg, "mode", "none")
+
 
         # Some activations don't need to be recomputed under selective AC, so
         # we need to remove them from the FLOP computation.
@@ -198,7 +202,7 @@ class MFUCallback(EveryN):
 
     def on_training_step_end(
         self,
-        model: ImaginaireModel,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,
@@ -283,8 +287,8 @@ class MFUCallback(EveryN):
     @rank0_only
     def every_n_impl(
         self,
-        trainer: ImaginaireTrainer,
-        model: ImaginaireModel,
+        trainer: Trainer,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,

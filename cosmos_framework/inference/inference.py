@@ -26,6 +26,8 @@ from typing_extensions import Self
 from cosmos_framework.configs.base.defaults.compile import CompileConfig
 from cosmos_framework.configs.base.defaults.parallelism import ParallelismConfig
 from cosmos_framework.configs.base.defaults.quantization import QuantizationConfig
+from cosmos_framework.data.generator.processors.multiview import is_causal_multiview_config
+from cosmos_framework.data.reasoner.processors.qwen3_vl import _SYSTEM_PROMPT_IMAGE_EDITING
 from cosmos_framework.inference.args import (
     ModelMode,
     MultiviewCameraArgs,
@@ -59,6 +61,8 @@ from cosmos_framework.inference.common.multiview_captions import (
     exports_per_view_captions,
 )
 from cosmos_framework.inference.model import Cosmos3OmniConfig, Cosmos3OmniModel
+from cosmos_framework.inference.postprocessing.media import save_img_or_video
+from cosmos_framework.inference.services.prompts import is_upsampled_prompt
 from cosmos_framework.inference.transfer_output import restore_transfer_output_size
 from cosmos_framework.inference.vision import (
     build_conditioned_video_batch,
@@ -70,15 +74,11 @@ from cosmos_framework.inference.vision import (
     pil_to_conditioning_frames,
     resize_pil_image,
 )
-from cosmos_framework.model.generator.omni_mot_model import OmniMoTModel
-from cosmos_framework.model.generator.reasoner.qwen3_vl.utils import _SYSTEM_PROMPT_IMAGE_EDITING
-from cosmos_framework.model.generator.tokenizers.wan2pt2_vae_4x16x16 import Wan2pt2VAEInterface
-from cosmos_framework.model.generator.upsampler.prompts import is_upsampled_prompt
-from cosmos_framework.tools.visualize.video import save_img_or_video
+from cosmos_framework.runtime.device import host_threads_per_local_rank, torch_host_threads
+from cosmos_framework.runtime.manifests.wan2pt2 import Wan2pt2VAEInterface
+from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline as OmniMoTModel
 from cosmos_framework.utils import log
 from cosmos_framework.utils.checkpoint_db import CheckpointDirHf
-from cosmos_framework.utils.generator.host_threads import host_threads_per_local_rank, torch_host_threads
-from cosmos_framework.utils.generator.multiview import is_causal_multiview_config
 
 if TYPE_CHECKING:
     from cosmos_framework.configs.base.defaults.model_config import OmniMoTModelConfig
@@ -216,11 +216,17 @@ def _configure_vae_compile(model: OmniMoTModel, setup_args: OmniSetupArgs) -> No
         enable_compile = getattr(tokenizer.active_decoder, "enable_decoder_compile", None)
         if not callable(enable_compile):
             raise ValueError("--use-vae-decode-compile is unsupported by the active vision decoder.")
-        enable_compile()
+        from cosmos_framework.runtime.backends.torch import warn_if_triton_ptxas_unsupported
+
+        if warn_if_triton_ptxas_unsupported(scope="torch.compile for VAE decode (--use-vae-decode-compile)"):
+            enable_compile()
     if setup_args.use_vae_encode_compile:
-        resolution = setup_args.sample_overrides.resolution or model.config.resolution
-        aspect_ratio = setup_args.sample_overrides.aspect_ratio or "16,9"
-        tokenizer.compile_encode([resolution], output_dir=str(setup_args.output_dir), aspect_ratio=aspect_ratio)
+        from cosmos_framework.runtime.backends.torch import warn_if_triton_ptxas_unsupported
+
+        if warn_if_triton_ptxas_unsupported(scope="torch.compile for VAE encode (--use-vae-encode-compile)"):
+            resolution = setup_args.sample_overrides.resolution or model.config.resolution
+            aspect_ratio = setup_args.sample_overrides.aspect_ratio or "16,9"
+            tokenizer.compile_encode([resolution], output_dir=str(setup_args.output_dir), aspect_ratio=aspect_ratio)
 
 
 def _warn_ignored_sampler_override(model_config: Any, sampler: str) -> None:
@@ -289,7 +295,7 @@ def _bundled_processor_serves_node(tokenizer_cfg: MutableMapping[str, Any], chec
         return False
     target = _tokenizer_node_target(tokenizer_cfg)
     if target == "build_processor_lazy":
-        from cosmos_framework.data.generator.processors.cosmos3_edge_processing import is_cosmos3_edge_native_snapshot
+        from cosmos_framework.data.reasoner.processors.cosmos3_edge_processing import is_cosmos3_edge_native_snapshot
 
         repository = tokenizer_cfg.get("repository")
         name = repository or tokenizer_cfg.get("tokenizer_type")
@@ -1533,6 +1539,7 @@ class _SamplePreparationFailure:
 class OmniInference(Inference):
     # pyrefly: ignore[bad-override]
     model: OmniMoTModel
+    executor: Any | None = None
     vae_decode_stream: torch.cuda.Stream | None = None
     # Exported caption metadata selects per-camera text on the caption-chunk path.
     # See inference/common/multiview_captions.py for the serialized field names.
@@ -1566,16 +1573,20 @@ class OmniInference(Inference):
 
     @classmethod
     def _get_compile_config(cls, setup_args: ParallelismArgs) -> CompileConfig:
-        return CompileConfig(
-            # Translate the flat ``OmniSetupOverrides.use_torch_compile`` public
-            # surface into R1's nested ``CompileConfig.enabled`` knob.
-            enabled=setup_args.use_torch_compile,
-            use_cuda_graphs=setup_args.use_cuda_graphs
-            and setup_args.dp_shard_size * setup_args.cp_size * setup_args.cfgp_size == 1,
-            cuda_graph_scope=setup_args.cuda_graph_scope,
-            compiled_region=setup_args.compiled_region,
-            compile_dynamic=setup_args.compile_dynamic,
-            ar_post_saturation_mode=setup_args.ar_post_saturation_mode,
+        from cosmos_framework.inference.loading.compile import apply_triton_ptxas_compile_fallback
+
+        return apply_triton_ptxas_compile_fallback(
+            CompileConfig(
+                # Translate the flat ``OmniSetupOverrides.use_torch_compile`` public
+                # surface into R1's nested ``CompileConfig.enabled`` knob.
+                enabled=setup_args.use_torch_compile,
+                use_cuda_graphs=setup_args.use_cuda_graphs
+                and setup_args.dp_shard_size * setup_args.cp_size * setup_args.cfgp_size == 1,
+                cuda_graph_scope=setup_args.cuda_graph_scope,
+                compiled_region=setup_args.compiled_region,
+                compile_dynamic=setup_args.compile_dynamic,
+                ar_post_saturation_mode=setup_args.ar_post_saturation_mode,
+            )
         )
 
     @classmethod
@@ -1622,7 +1633,7 @@ class OmniInference(Inference):
         exported_metadata: Any = None
         if _loads_training_experiment(setup_args):
             from cosmos_framework.inference.common.config import save_config
-            from cosmos_framework.utils.generator.model_loader import load_model_from_checkpoint
+            from cosmos_framework.runtime.manifests.mot_checkpoint import load_model_from_checkpoint
 
             if not setup_args.experiment:
                 raise ValueError("'experiment' is required")
@@ -1781,6 +1792,7 @@ class OmniInference(Inference):
             exported_per_view_captions = exports_per_view_captions(exported_metadata)
             exported_per_view_caption_task = exported_caption_task(exported_metadata)
             model = hf_model.model
+            kwargs["executor"] = getattr(hf_model, "executor", None)
             if model.config.rectified_flow_inference_config.scheduler_type != sampler_override:
                 model.config.rectified_flow_inference_config.scheduler_type = sampler_override
                 model.set_up_scheduler_and_sampler()
@@ -1886,7 +1898,7 @@ class OmniInference(Inference):
         if is_causal_multiview_config(getattr(pipe.model, "config", None)):
             log.info("Diffusion cache is disabled for causal multiview replay; its KV cache is model-controlled.")
             return
-        from cosmos_framework.model.generator.mot.diffusion_cache import install_diffusion_cache
+        from cosmos_framework.inference.optimization.diffusion_cache import install_diffusion_cache
 
         config_overrides: dict[str, Any] = {}
         if setup_args.diffusion_cache_thresh is not None:
@@ -2517,7 +2529,7 @@ class OmniInference(Inference):
                     )
 
                 with self._get_timer(f"{self.model.__class__.__name__}.generate_samples_from_batch"):
-                    outputs = self.model.generate_samples_from_batch(
+                    outputs = (self.executor or self.model).generate_samples_from_batch(
                         data_batch,
                         sampler=sampler,
                         **generation_kwargs,
@@ -2547,7 +2559,9 @@ class OmniInference(Inference):
                 with self._get_timer(f"{self.model.__class__.__name__}.decode"):
                     output_vision = outputs.pop("vision")
                     if "enable_per_camera_vae_encoding" in data_batch:
-                        from cosmos_framework.utils.generator.multiview import decode_multiview_latent_per_view
+                        from cosmos_framework.data.generator.processors.multiview import (
+                            decode_multiview_latent_per_view,
+                        )
 
                         _mv_n_views = int(data_batch["sample_n_views"].reshape(-1)[0].item())
                         _mv_frames_per_view = int(data_batch["num_video_frames_per_view"].reshape(-1)[0].item())
@@ -2693,7 +2707,7 @@ class OmniInference(Inference):
         leaves it to the encoder. ``max_workers`` encodes up to that many views at once, each with
         the same ``encoder_threads``; the files come back in camera order either way.
         """
-        from cosmos_framework.utils.generator.multiview import safe_multiview_camera_name
+        from cosmos_framework.data.generator.processors.multiview import safe_multiview_camera_name
 
         assert sample_args.multiview is not None
         assert sample_args.output_dir is not None
@@ -2748,7 +2762,7 @@ class OmniInference(Inference):
           ``vision_view{NN}_{safe_camera_key}{ext}``
           ``control_view{NN}_{safe_camera_key}{ext}``  (transfer mode only)
         """
-        from cosmos_framework.utils.generator.multiview import split_multiview_video_by_view
+        from cosmos_framework.data.generator.processors.multiview import split_multiview_video_by_view
 
         assert sample_args.multiview is not None
         assert sample_args.output_dir is not None

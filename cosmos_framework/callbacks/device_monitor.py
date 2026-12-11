@@ -1,8 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
+
+from __future__ import annotations
+
 import os
-from typing import Any, Dict, List, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Tuple
 
 import pandas as pd
 import psutil
@@ -11,10 +14,13 @@ import torch
 import wandb
 
 from cosmos_framework.callbacks.every_n import EveryN
-from cosmos_framework.model._base import ImaginaireModel
-from cosmos_framework.trainer import ImaginaireTrainer
-from cosmos_framework.utils import distributed, log
-from cosmos_framework.utils.easy_io import easy_io
+from cosmos_framework.trainer.pipelines.base import PipelineBase
+
+if TYPE_CHECKING:
+    from cosmos_framework.trainer.trainer import Trainer
+from cosmos_framework.parallelism import context as distributed
+from cosmos_framework.runtime.io import easy_io
+from cosmos_framework.runtime.logging import log
 
 
 def log_prof_data(
@@ -82,7 +88,7 @@ class DeviceMonitor(EveryN):
         save_s3: bool = False,
         upload_every_n_mul: int = 1,
         log_memory_detail: bool = True,
-    ):
+    ) -> None:
         super().__init__(every_n=every_n, step_size=step_size)
         self.name = self.__class__.__name__
         self.save_s3 = save_s3
@@ -91,7 +97,7 @@ class DeviceMonitor(EveryN):
 
         self.log_memory_detail = log_memory_detail
 
-    def on_train_start(self, model, iteration=0):
+    def on_train_start(self, model: Any, iteration: Any = 0) -> None:
         torch.cuda.reset_peak_memory_stats()
         self.world_size = distributed.get_world_size()
         self.rank = distributed.get_rank()
@@ -106,8 +112,8 @@ class DeviceMonitor(EveryN):
 
     def every_n_impl(
         self,
-        trainer: ImaginaireTrainer,
-        model: ImaginaireModel,
+        trainer: Trainer,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,

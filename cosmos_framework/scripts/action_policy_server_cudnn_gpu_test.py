@@ -20,7 +20,7 @@ import hashlib
 import json
 import torch
 from cosmos_framework.inference.model import _configure_inference_cudnn
-from cosmos_framework.model.generator.tokenizers.wan2pt2_vae_4x16x16 import WanVAE_
+from cosmos_framework.model.tokenizer.visual.wan_vae.wan2pt2 import WanVAE_
 
 _configure_inference_cudnn(deterministic=True)
 assert torch.backends.cudnn.deterministic is True

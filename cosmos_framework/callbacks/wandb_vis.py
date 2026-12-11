@@ -6,25 +6,28 @@ from __future__ import annotations
 import html
 import json
 import tempfile
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
 import wandb
 from einops import rearrange
 
-from cosmos_framework.utils.config import JobConfig
-from cosmos_framework.utils import callback, distributed
-from cosmos_framework.utils.easy_io import easy_io
+if TYPE_CHECKING:
+    from cosmos_framework.configs.core.config import Config, JobConfig
+    from cosmos_framework.trainer.trainer import Trainer
+from cosmos_framework.callbacks.wandb import WandBCallback
+from cosmos_framework.parallelism import context as distributed
+from cosmos_framework.runtime.io import easy_io
 
 
-class VisualizationLoggingCallback(callback.WandBCallback):
+class VisualizationLoggingCallback(WandBCallback):
     def __init__(
         self,
         every_n: int = 1,
         input_normalization: str | None = None,
         job: JobConfig | None = None,
-        config: callback.Config | None = None,
-        trainer: callback.ImaginaireTrainer | None = None,
+        config: Config | None = None,
+        trainer: Trainer | None = None,
     ):
         super().__init__(config, trainer)
         self.every_n = every_n

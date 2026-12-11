@@ -42,7 +42,7 @@ from cosmos_framework.data.generator.dataflow import (
     SequentialPackingBatcher,
     VFMListCollator,
 )
-from cosmos_framework.data.generator.joint_dataloader import (
+from cosmos_framework.datasets.generator.joint_dataloader import (
     PackingDataLoader,
     RankPartitionedDataLoader,
 )

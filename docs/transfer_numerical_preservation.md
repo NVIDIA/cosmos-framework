@@ -45,8 +45,8 @@ Noncausal or multiview Transfer paths are also outside this change's scope.
 Run the focused numerical and cache tests from the repository root:
 
 ```bash
-python -m cosmos_framework.model.generator.utils.numerics_test
-python -m pytest cosmos_framework/model/generator/utils/kv_cache_test.py -m CPU --num-gpus=0
+python -m cosmos_framework.model.common.numerics_test
+python -m pytest tests/kv_cache_test.py -m CPU --num-gpus=0
 ```
 
 These checks exercise numerical policy selection and cache behavior. Validate

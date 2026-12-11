@@ -242,7 +242,7 @@ def test_public_preset_backbones_agree_between_training_and_export(monkeypatch, 
     import huggingface_hub
 
     from cosmos_framework.configs.base.defaults import reasoner
-    from cosmos_framework.model.generator.utils.safetensors_loader import _download_hf_checkpoint
+    from cosmos_framework.checkpoint.loading import _download_hf_checkpoint
 
     register_checkpoints()
     calls = []
@@ -951,7 +951,7 @@ def test_bundle_lidar_vae_copies_a_local_safetensors_verbatim(tmp_path):
 def test_bundle_lidar_vae_reserializes_a_torch_checkpoint_loadably(tmp_path):
     import torch
 
-    from cosmos_framework.model.generator.tokenizers.lidar.checkpoint import (
+    from cosmos_framework.checkpoint.tokenizer_lidar import (
         load_artifact,
         parse_lidar_checkpoint_stats,
         remap_checkpoint_state,

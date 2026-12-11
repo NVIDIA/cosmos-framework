@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 """posttrain ParallelDims — a thin adapter over cosmos3's ParallelDims so the RL infra and the
-diffusion/VFM path share ONE mesh spec (``cosmos_framework.utils.generator.parallelism``) instead of
+diffusion/VFM path share ONE mesh spec (``cosmos_framework.parallelism.mesh``) instead of
 two that drift. It reuses cosmos3's mesh construction (``build_meshes``) + submesh accessors
 (``dp_mesh`` / ``dp_shard_mesh`` / ``dp_shard_enabled`` / …) verbatim and adds only what the RL call
 sites need:
@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from cosmos_framework.utils.generator.parallelism import ParallelDims as _Cosmos3ParallelDims
+from cosmos_framework.parallelism.mesh import ParallelDims as _Cosmos3ParallelDims
 
 _UNIMPLEMENTED_AXES = ("tp", "ep", "pp", "cp", "cfgp")
 

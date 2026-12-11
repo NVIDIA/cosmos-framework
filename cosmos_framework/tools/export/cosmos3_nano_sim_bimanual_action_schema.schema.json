@@ -1,0 +1,222 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://developer.nvidia.com/cosmos3-nano-sim-bimanual/action-schema-v3-v4.schema.json",
+  "title": "Cosmos3-Nano-Sim-Bimanual Per-Embodiment Action Schema v3/v4",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "action_tokens_per_frame", "model_action_dim", "num_embodiment_domains", "default_embodiment", "embodiments", "padding", "training_config_excerpt", "contract_sha256"],
+  "properties": {
+    "schema_version": {"enum": [3, 4]},
+    "action_tokens_per_frame": {"const": 4},
+    "model_action_dim": {"const": 64},
+    "num_embodiment_domains": {"const": 32},
+    "default_embodiment": {"enum": ["abc_yam", "agibotworld", "embodiment_c_gripper", "embodiment_c_gripper_ext", "camera_pose", "hand_pose", "molmoact2_yam", "xdof_yam"]},
+    "embodiments": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "abc_yam": {"$ref": "#/$defs/yam_embodiment"},
+        "agibotworld": {"$ref": "#/$defs/agibot_embodiment"},
+        "embodiment_c_gripper": {"$ref": "#/$defs/agibot_embodiment"},
+        "embodiment_c_gripper_ext": {"$ref": "#/$defs/agibot_embodiment"},
+        "camera_pose": {"oneOf": [{"$ref": "#/$defs/camera_embodiment"}, {"$ref": "#/$defs/camera_anchored_embodiment"}]},
+        "hand_pose": {"$ref": "#/$defs/hand_pose_embodiment"},
+        "molmoact2_yam": {"$ref": "#/$defs/yam_embodiment"},
+        "xdof_yam": {"$ref": "#/$defs/yam_embodiment"}
+      }
+    },
+    "padding": {"const": {"stage": "after_normalization", "value": 0.0}},
+    "training_config_excerpt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["datasets", "experiment"],
+      "properties": {
+        "datasets": {"type": "array", "minItems": 1, "items": {"oneOf": [{"$ref": "#/$defs/agibot_dataset_descriptor"}, {"$ref": "#/$defs/yam_dataset_descriptor"}, {"$ref": "#/$defs/camera_dataset_descriptor"}, {"$ref": "#/$defs/hand_pose_dataset_descriptor"}]}},
+        "experiment": {"type": "string", "minLength": 1}
+      }
+    },
+    "inference_camera_profile": {"const": {"pose_convention": "backward_chunk_anchored_16f", "action_normalization": "global_asinh", "translation_scale": 1.0}},
+    "contract_sha256": {"$ref": "#/$defs/sha256"}
+  },
+  "allOf": [{"if": {"properties": {"schema_version": {"const": 4}}}, "then": {"required": ["inference_camera_profile"], "properties": {"embodiments": {"required": ["camera_pose"], "properties": {"camera_pose": {"$ref": "#/$defs/camera_anchored_embodiment"}}}}}, "else": {"not": {"required": ["inference_camera_profile"]}, "properties": {"embodiments": {"properties": {"camera_pose": {"$ref": "#/$defs/camera_embodiment"}}}}}}],
+  "$defs": {
+    "camera_anchored_layout": {"const": {"id": "camera_pose_backward_chunk_anchored_16f_rot6d_v1", "pose_convention": "backward_chunk_anchored_16f", "delta_equation": "T_{16*floor(i/16)}^-1 @ T_{i+1}", "rotation_representation": "rot6d_columns", "fields": [{"name": "camera_translation", "offset": 0, "size": 3, "unit": "meter"}, {"name": "camera_rotation", "offset": 3, "size": 6, "unit": "dimensionless", "representation": "rot6d_columns"}]}},
+    "camera_statistics_pose_override": {
+      "const": {
+        "policy": "bimanual_camera_global_asinh_v1",
+        "source_allowed_pose_conventions": [
+          "backward_anchored"
+        ],
+        "effective_pose_convention": "backward_chunk_anchored_16f",
+        "authority": "inference_camera_profile"
+      }
+    },
+    "global_asinh": {"type": "object", "additionalProperties": false, "required": ["schema_version", "method", "transform", "derivation", "source", "training_config", "transform_sha256"], "properties": {"schema_version": {"const": 1}, "method": {"const": "global_asinh"}, "transform": {"type": "object", "additionalProperties": false, "required": ["type", "offset", "scale", "forward_clamp", "unit"], "properties": {"type": {"const": "asinh"}, "offset": {"type": "array", "minItems": 9, "maxItems": 9, "items": {"type": "number"}}, "scale": {"type": "array", "minItems": 9, "maxItems": 9, "items": {"type": "number", "exclusiveMinimum": 0}}, "forward_clamp": {"const": false}, "unit": {"const": 0.8813735842704773}}}, "derivation": {"type": "object", "additionalProperties": false, "required": ["statistics_block", "low_key", "high_key", "range_floor", "source_dim", "channel_start", "channel_count"], "properties": {"statistics_block": {"const": "global"}, "low_key": {"const": "q01"}, "high_key": {"const": "q99"}, "range_floor": {"const": 9.99999993922529e-09}, "source_dim": {"const": 59}, "channel_start": {"const": 0}, "channel_count": {"const": 9}}}, "source": {"type": "object", "additionalProperties": false, "required": ["path", "artifact_path", "sha256", "repository_revision", "pose_convention_override"], "properties": {"path": {"const": "projects/cosmos3/cosmos3/datasets/action/normalizers/global_asinh_v1_backward_anchored_gripper_metric.json"}, "artifact_path": {"type": "string", "pattern": "^cosmos3_nano_sim_bimanual_action_sources/[0-9a-f]{64}\\.json$"}, "sha256": {"$ref": "#/$defs/sha256"}, "repository_revision": {"$ref": "#/$defs/repository_revision"}, "pose_convention_override": {"$ref": "#/$defs/camera_statistics_pose_override"}}}, "training_config": {"$ref": "#/$defs/training_config"}, "transform_sha256": {"$ref": "#/$defs/sha256"}}},
+    "camera_anchored_embodiment": {"type": "object", "additionalProperties": false, "required": ["domain_id", "raw_action_dim", "layout", "normalizer"], "properties": {"domain_id": {"const": 2}, "raw_action_dim": {"const": 9}, "layout": {"$ref": "#/$defs/camera_anchored_layout"}, "normalizer": {"$ref": "#/$defs/global_asinh"}}},
+
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "repository_revision": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "training_config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["experiment", "resolved_sha256", "repository_revision"],
+      "properties": {
+        "experiment": {"type": "string", "minLength": 1},
+        "resolved_sha256": {"$ref": "#/$defs/sha256"},
+        "repository_revision": {"$ref": "#/$defs/repository_revision"}
+      }
+    },
+    "agibot_layout": {
+      "const": {"id": "agibot_backward_framewise_rot6d_v1", "pose_convention": "backward_framewise", "delta_equation": "T_i^-1 @ T_{i+1}", "rotation_representation": "rot6d_columns", "fields": [{"name": "head_translation", "offset": 0, "size": 3, "unit": "meter"}, {"name": "head_rotation", "offset": 3, "size": 6, "unit": "dimensionless", "representation": "rot6d_columns"}, {"name": "right_translation", "offset": 9, "size": 3, "unit": "meter"}, {"name": "right_rotation", "offset": 12, "size": 6, "unit": "dimensionless", "representation": "rot6d_columns"}, {"name": "right_gripper", "offset": 18, "size": 1, "unit": "open_fraction", "closed_value": 0.0, "open_value": 1.0}, {"name": "left_translation", "offset": 19, "size": 3, "unit": "meter"}, {"name": "left_rotation", "offset": 22, "size": 6, "unit": "dimensionless", "representation": "rot6d_columns"}, {"name": "left_gripper", "offset": 28, "size": 1, "unit": "open_fraction", "closed_value": 0.0, "open_value": 1.0}]}
+    },
+    "yam_layout": {
+      "const": {"id": "legacy_yam_fk_backward_framewise_rot6d_v1", "pose_convention": "backward_framewise", "delta_equation": "T_i^-1 @ T_{i+1}", "rotation_representation": "rot6d_columns", "fields": [{"name": "left_translation", "offset": 0, "size": 3, "unit": "meter"}, {"name": "left_rotation", "offset": 3, "size": 6, "unit": "dimensionless", "representation": "rot6d_columns"}, {"name": "left_gripper", "offset": 9, "size": 1, "unit": "open_fraction", "closed_value": 0.0, "open_value": 1.0}, {"name": "right_translation", "offset": 10, "size": 3, "unit": "meter"}, {"name": "right_rotation", "offset": 13, "size": 6, "unit": "dimensionless", "representation": "rot6d_columns"}, {"name": "right_gripper", "offset": 19, "size": 1, "unit": "open_fraction", "closed_value": 0.0, "open_value": 1.0}]}
+    },
+    "hand_pose_layout": {"const":{"id":"hand_pose_fingertips_backward_framewise_rot6d_v1","pose_convention":"backward_framewise","delta_equation":"camera/wrists: T_i^-1 @ T_{i+1}; fingertips: wrist-local at i+1","rotation_representation":"rot6d_columns","fields":[{"name":"camera_translation","offset":0,"size":3,"unit":"meter"},{"name":"camera_rotation","offset":3,"size":6,"unit":"dimensionless","representation":"rot6d_columns"},{"name":"right_wrist_translation","offset":9,"size":3,"unit":"meter"},{"name":"right_wrist_rotation","offset":12,"size":6,"unit":"dimensionless","representation":"rot6d_columns"},{"name":"right_thumb_tip_position","offset":18,"size":3,"unit":"meter","frame":"right_wrist"},{"name":"right_index_tip_position","offset":21,"size":3,"unit":"meter","frame":"right_wrist"},{"name":"right_middle_tip_position","offset":24,"size":3,"unit":"meter","frame":"right_wrist"},{"name":"right_ring_tip_position","offset":27,"size":3,"unit":"meter","frame":"right_wrist"},{"name":"right_pinky_tip_position","offset":30,"size":3,"unit":"meter","frame":"right_wrist"},{"name":"left_wrist_translation","offset":33,"size":3,"unit":"meter"},{"name":"left_wrist_rotation","offset":36,"size":6,"unit":"dimensionless","representation":"rot6d_columns"},{"name":"left_thumb_tip_position","offset":42,"size":3,"unit":"meter","frame":"left_wrist"},{"name":"left_index_tip_position","offset":45,"size":3,"unit":"meter","frame":"left_wrist"},{"name":"left_middle_tip_position","offset":48,"size":3,"unit":"meter","frame":"left_wrist"},{"name":"left_ring_tip_position","offset":51,"size":3,"unit":"meter","frame":"left_wrist"},{"name":"left_pinky_tip_position","offset":54,"size":3,"unit":"meter","frame":"left_wrist"}]}},
+    "camera_layout": {
+      "const": {"id": "camera_pose_backward_framewise_rot6d_v1", "pose_convention": "backward_framewise", "delta_equation": "T_i^-1 @ T_{i+1}", "rotation_representation": "rot6d_columns", "fields": [{"name": "camera_translation", "offset": 0, "size": 3, "unit": "meter"}, {"name": "camera_rotation", "offset": 3, "size": 6, "unit": "dimensionless", "representation": "rot6d_columns"}]}
+    },
+    "agibot_embodiment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["domain_id", "raw_action_dim", "layout", "normalizer"],
+      "properties": {"domain_id": {"const": 15}, "raw_action_dim": {"const": 29}, "layout": {"$ref": "#/$defs/agibot_layout"}, "normalizer": {"$ref": "#/$defs/quantile_rot"}}
+    },
+    "hand_pose_embodiment": {"type": "object", "additionalProperties": false, "required": ["domain_id", "raw_action_dim", "layout", "normalizer"], "properties": {"domain_id": {"const": 3}, "raw_action_dim": {"const": 57}, "layout": {"$ref": "#/$defs/hand_pose_layout"}, "normalizer": {"$ref": "#/$defs/hand_pose_quantile_rot"}}},
+    "yam_embodiment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["domain_id", "raw_action_dim", "layout", "normalizer"],
+      "properties": {"domain_id": {"const": 16}, "raw_action_dim": {"const": 20}, "layout": {"$ref": "#/$defs/yam_layout"}, "normalizer": {"$ref": "#/$defs/yam_quantile_rot"}}
+    },
+    "camera_embodiment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["domain_id", "raw_action_dim", "layout", "normalizer"],
+      "properties": {"domain_id": {"const": 2}, "raw_action_dim": {"const": 9}, "layout": {"$ref": "#/$defs/camera_layout"}, "normalizer": {"$ref": "#/$defs/pose_scale"}}
+    },
+    "agibot_dataset_descriptor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dataset_class", "embodiment", "method", "apply_forward_clamp", "pose_convention", "rotation_format", "stats_filename"],
+      "properties": {
+        "dataset_class": {"enum": ["AgiBotWorldBetaDataset", "EmbodimentCGripperDataset", "EmbodimentCGripperExtDataset"]},
+        "embodiment": {"enum": ["agibotworld", "embodiment_c_gripper", "embodiment_c_gripper_ext"]},
+        "method": {"const": "quantile_rot"},
+        "apply_forward_clamp": {"const": false},
+        "pose_convention": {"const": "backward_framewise"},
+        "rotation_format": {"const": "rot6d"},
+        "stats_filename": {"enum": ["agibot_backward_framewise_rot6d.json", "embodiment_c_gripper_backward_framewise_rot6d.json"]}
+      },
+      "allOf": [
+        {"if": {"properties": {"dataset_class": {"const": "AgiBotWorldBetaDataset"}}}, "then": {"properties": {"embodiment": {"const": "agibotworld"}, "stats_filename": {"const": "agibot_backward_framewise_rot6d.json"}}}},
+        {"if": {"properties": {"dataset_class": {"const": "EmbodimentCGripperDataset"}}}, "then": {"properties": {"embodiment": {"const": "embodiment_c_gripper"}}}},
+        {"if": {"properties": {"dataset_class": {"const": "EmbodimentCGripperExtDataset"}}}, "then": {"properties": {"embodiment": {"const": "embodiment_c_gripper_ext"}}}}
+      ]
+    },
+    "yam_dataset_descriptor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dataset_class", "embodiment", "method", "apply_forward_clamp", "pose_convention", "rotation_format", "stats_filename"],
+      "properties": {
+        "dataset_class": {"enum": ["ABCYAMLeRobotDataset", "MolmoAct2YAMDataset", "XDOFYAMDataset"]},
+        "embodiment": {"enum": ["abc_yam", "molmoact2_yam", "xdof_yam"]},
+        "method": {"const": "quantile_rot"},
+        "apply_forward_clamp": {"const": false},
+        "pose_convention": {"const": "backward_framewise"},
+        "rotation_format": {"const": "rot6d"},
+        "stats_filename": {"enum": ["abc_yam_backward_framewise_rot6d.json", "molmoact2_yam_backward_framewise_rot6d.json", "xdof_yam_backward_framewise_rot6d.json"]}
+      },
+      "allOf": [
+        {"if": {"properties": {"dataset_class": {"const": "ABCYAMLeRobotDataset"}}}, "then": {"properties": {"embodiment": {"const": "abc_yam"}, "stats_filename": {"const": "abc_yam_backward_framewise_rot6d.json"}}}},
+        {"if": {"properties": {"dataset_class": {"const": "MolmoAct2YAMDataset"}}}, "then": {"properties": {"embodiment": {"const": "molmoact2_yam"}, "stats_filename": {"const": "molmoact2_yam_backward_framewise_rot6d.json"}}}},
+        {"if": {"properties": {"dataset_class": {"const": "XDOFYAMDataset"}}}, "then": {"properties": {"embodiment": {"const": "xdof_yam"}, "stats_filename": {"const": "xdof_yam_backward_framewise_rot6d.json"}}}}
+      ]
+    },
+    "hand_pose_dataset_descriptor": {"type": "object", "additionalProperties": false, "required": ["dataset_class", "embodiment", "method", "apply_forward_clamp", "pose_convention", "rotation_format", "stats_filename", "keypoint_option"], "properties": {"dataset_class": {"const": "HandPoseDataset"}, "embodiment": {"const": "hand_pose"}, "method": {"const": "quantile_rot"}, "apply_forward_clamp": {"const": false}, "pose_convention": {"const": "backward_framewise"}, "rotation_format": {"const": "rot6d"}, "stats_filename": {"const": "hand_pose_backward_framewise_rot6d.json"}, "keypoint_option": {"const": "wrist_plus_finger_tips"}}},
+    "camera_dataset_descriptor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dataset_class", "embodiment", "method", "apply_forward_clamp", "mode", "pose_convention", "rotation_format", "translation_scale", "rotation_scale"],
+      "properties": {
+        "dataset_class": {"const": "CameraDatasetSharded"},
+        "embodiment": {"const": "camera_pose"},
+        "method": {"const": "pose_scale"},
+        "apply_forward_clamp": {"const": false},
+        "mode": {"const": "forward_dynamics"},
+        "pose_convention": {"const": "backward_framewise"},
+        "rotation_format": {"const": "rot6d"},
+        "translation_scale": {"type": "number", "exclusiveMinimum": 0},
+        "rotation_scale": {"type": "number", "exclusiveMinimum": 0}
+      }
+    },
+    "quantile_rot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "method", "transform", "derivation", "source", "training_config", "transform_sha256"],
+      "properties": {
+        "schema_version": {"const": 1},
+        "method": {"const": "quantile_rot"},
+        "transform": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "offset", "scale", "forward_clamp"],
+          "properties": {"type": {"const": "affine"}, "offset": {"type": "array", "minItems": 29, "maxItems": 29, "items": {"type": "number"}}, "scale": {"type": "array", "minItems": 29, "maxItems": 29, "items": {"type": "number", "exclusiveMinimum": 0}}, "forward_clamp": {"const": false}}
+        },
+        "derivation": {"type": "object", "additionalProperties": false, "required": ["statistics_block", "low_key", "high_key", "range_floor"], "properties": {"statistics_block": {"const": "global_raw"}, "low_key": {"const": "q01"}, "high_key": {"const": "q99"}, "range_floor": {"const": 9.99999993922529e-9}}},
+        "source": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["path", "artifact_path", "sha256", "repository_revision"],
+          "properties": {"path": {"enum": ["projects/cosmos3/cosmos3/datasets/action/normalizers/agibot_backward_framewise_rot6d.json", "projects/cosmos3/cosmos3/datasets/action/normalizers/embodiment_c_gripper_backward_framewise_rot6d.json"]}, "artifact_path": {"type": "string", "pattern": "^cosmos3_nano_sim_bimanual_action_sources/[0-9a-f]{64}\\.json$"}, "sha256": {"$ref": "#/$defs/sha256"}, "repository_revision": {"$ref": "#/$defs/repository_revision"}}
+        },
+        "training_config": {"$ref": "#/$defs/training_config"},
+        "transform_sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "hand_pose_quantile_rot": {"type":"object","additionalProperties":false,"required":["schema_version","method","transform","derivation","source","training_config","transform_sha256"],"properties":{"schema_version":{"const":1},"method":{"const":"quantile_rot"},"transform":{"type":"object","additionalProperties":false,"required":["type","offset","scale","forward_clamp"],"properties":{"type":{"const":"affine"},"offset":{"type":"array","minItems":57,"maxItems":57,"items":{"type":"number"}},"scale":{"type":"array","minItems":57,"maxItems":57,"items":{"type":"number","exclusiveMinimum":0}},"forward_clamp":{"const":false}}},"derivation":{"type":"object","additionalProperties":false,"required":["statistics_block","low_key","high_key","range_floor"],"properties":{"statistics_block":{"const":"global_raw"},"low_key":{"const":"q01"},"high_key":{"const":"q99"},"range_floor":{"const":9.99999993922529e-9}}},"source":{"type":"object","additionalProperties":false,"required":["path","artifact_path","sha256","repository_revision"],"properties":{"path":{"const":"projects/cosmos3/cosmos3/datasets/action/normalizers/hand_pose_backward_framewise_rot6d.json"},"artifact_path":{"type":"string","pattern":"^cosmos3_nano_sim_bimanual_action_sources/[0-9a-f]{64}\\.json$"},"sha256":{"$ref":"#/$defs/sha256"},"repository_revision":{"$ref":"#/$defs/repository_revision"}}},"training_config":{"$ref":"#/$defs/training_config"},"transform_sha256":{"$ref":"#/$defs/sha256"}}},
+    "yam_quantile_rot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "method", "transform", "derivation", "source", "training_config", "transform_sha256"],
+      "properties": {
+        "schema_version": {"const": 1},
+        "method": {"const": "quantile_rot"},
+        "transform": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "offset", "scale", "forward_clamp"],
+          "properties": {"type": {"const": "affine"}, "offset": {"type": "array", "minItems": 20, "maxItems": 20, "items": {"type": "number"}}, "scale": {"type": "array", "minItems": 20, "maxItems": 20, "items": {"type": "number", "exclusiveMinimum": 0}}, "forward_clamp": {"const": false}}
+        },
+        "derivation": {"type": "object", "additionalProperties": false, "required": ["statistics_block", "low_key", "high_key", "range_floor"], "properties": {"statistics_block": {"const": "global_raw"}, "low_key": {"const": "q01"}, "high_key": {"const": "q99"}, "range_floor": {"const": 9.99999993922529e-9}}},
+        "source": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["path", "artifact_path", "sha256", "repository_revision"],
+          "properties": {"path": {"enum": ["projects/cosmos3/cosmos3/datasets/action/legacy/normalizers/abc_yam_backward_framewise_rot6d.json", "projects/cosmos3/cosmos3/datasets/action/legacy/normalizers/molmoact2_yam_backward_framewise_rot6d.json", "projects/cosmos3/cosmos3/datasets/action/legacy/normalizers/xdof_yam_backward_framewise_rot6d.json"]}, "artifact_path": {"type": "string", "pattern": "^cosmos3_nano_sim_bimanual_action_sources/[0-9a-f]{64}\\.json$"}, "sha256": {"$ref": "#/$defs/sha256"}, "repository_revision": {"$ref": "#/$defs/repository_revision"}}
+        },
+        "training_config": {"$ref": "#/$defs/training_config"},
+        "transform_sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "pose_scale": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "method", "transform", "derivation", "training_config", "transform_sha256"],
+      "properties": {
+        "schema_version": {"const": 1},
+        "method": {"const": "pose_scale"},
+        "transform": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "offset", "scale", "forward_clamp"],
+          "properties": {"type": {"const": "affine"}, "offset": {"type": "array", "minItems": 9, "maxItems": 9, "items": {"const": 0.0}}, "scale": {"type": "array", "minItems": 9, "maxItems": 9, "items": {"type": "number", "exclusiveMinimum": 0}}, "forward_clamp": {"const": false}}
+        },
+        "derivation": {"type": "object", "additionalProperties": false, "required": ["translation_scale", "rotation_scale"], "properties": {"translation_scale": {"type": "number", "exclusiveMinimum": 0}, "rotation_scale": {"type": "number", "exclusiveMinimum": 0}}},
+        "training_config": {"$ref": "#/$defs/training_config"},
+        "transform_sha256": {"$ref": "#/$defs/sha256"}
+      }
+    }
+  }
+}

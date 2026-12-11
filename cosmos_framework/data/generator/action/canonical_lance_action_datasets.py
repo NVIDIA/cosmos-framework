@@ -37,9 +37,9 @@ from cosmos_framework.data.generator.action.lance.lance_agibot_dataset import (
 from cosmos_framework.data.generator.action.lance.lance_behavior1k_dataset import LanceBehavior1KDataset
 from cosmos_framework.data.generator.action.lance.lance_embodiment_a_dataset import Lanceembodiment_aDataset
 from cosmos_framework.data.generator.action.lance.lance_yam_dataset import LanceYAMDataset
-from cosmos_framework.data.generator.action.utils.domain_utils import get_action_dim, get_domain_id
-from cosmos_framework.data.generator.action.utils.image_augmentation import apply_synchronized_image_augmentation
-from cosmos_framework.data.generator.action.utils.pose_utils import (
+from cosmos_framework.datasets.generator.action.utils.domain_utils import get_action_dim, get_domain_id
+from cosmos_framework.datasets.generator.action.utils.image_augmentation import apply_synchronized_image_augmentation
+from cosmos_framework.datasets.generator.action.utils.pose_utils import (
     compute_framewise_idle_frames,
     convert_rotation,
     pose_abs_to_rel,

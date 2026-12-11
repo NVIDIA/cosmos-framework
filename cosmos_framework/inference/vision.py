@@ -11,9 +11,9 @@ import torch
 import torchvision.transforms.functional as TF
 from PIL import Image
 
-from cosmos_framework.data.generator.sequence_packing import SequencePlan
-from cosmos_framework.data.generator.utils import VIDEO_RES_SIZE_INFO
-from cosmos_framework.utils.generator.host_threads import host_threads_per_local_rank, torch_host_threads
+from cosmos_framework.data.sequence_packing.common.sequence import SequencePlan
+from cosmos_framework.inference.preprocessing.resolution_presets import VIDEO_RES_SIZE_INFO
+from cosmos_framework.runtime.device import host_threads_per_local_rank, torch_host_threads
 
 VideoDecoderBackend = Literal["torchcodec", "pyav"]
 
@@ -119,7 +119,7 @@ def decode_video_thwc_uint8(path: Path) -> tuple[torch.Tensor, float]:
     ``pytorch.vision.fb.io.video`` under ``except ImportError: pass``, so ``import
     torchvision.io`` still succeeds but calling ``read_video`` raises ``AttributeError``.
     """
-    from cosmos_framework.utils.generator.torchcodec_video import decode_frames_nhwc_uint8, probe_video
+    from cosmos_framework.data.decoders.torchcodec_video import decode_frames_nhwc_uint8, probe_video
 
     # torchcodec's core ops are CPU-only. Force CPU tensor creation so an active default-CUDA
     # device context (torch.set_default_device during generation) doesn't route torchcodec's
@@ -177,7 +177,7 @@ def load_conditioning_video(
     """
     # Imported here rather than at module scope: every inference module imports this one, and
     # importing torchcodec loads FFmpeg's shared libraries.
-    from cosmos_framework.utils.generator.torchcodec_dependencies import load_torchcodec
+    from cosmos_framework.runtime.io.torchcodec_dependencies import load_torchcodec
 
     load_torchcodec()
     from torchcodec.decoders import VideoDecoder

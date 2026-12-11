@@ -366,7 +366,7 @@ def one_logger_sink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 @pytest.mark.parametrize("hook", ["__init__", "on_app_start"])
 def test_telemetry_startup_failure_closes_client_before_model_setup(local_run, one_logger_sink, monkeypatch, hook):
-    from cosmos_framework.utils.one_logger.one_logger_utils import OneLoggerUtils
+    from cosmos_framework.runtime.launch.one_logger.one_logger_utils import OneLoggerUtils
 
     config, _, _, allocated = local_run
     failure = RuntimeError(f"injected telemetry {hook} failure after client creation")
@@ -565,7 +565,7 @@ def test_checkpoint_location_is_captured_before_later_save_and_delayed_delivery(
 def test_partial_initialization_error_survives_bounded_pending_sdk_finish(
     local_run, one_logger_sink, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from cosmos_framework.utils.one_logger.one_logger_utils import OneLoggerUtils
+    from cosmos_framework.runtime.launch.one_logger.one_logger_utils import OneLoggerUtils
     from cosmos_framework.posttrain.control import lifecycle
 
     config, _, _, allocated = local_run

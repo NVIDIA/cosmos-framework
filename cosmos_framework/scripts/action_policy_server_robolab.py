@@ -42,15 +42,15 @@ import torch.distributed as dist
 import torch.nn.functional as F
 import tyro
 
-from cosmos_framework.data.generator.action.utils.domain_utils import get_domain_id
-from cosmos_framework.data.generator.action.utils.pose_utils import (
+from cosmos_framework.datasets.generator.action.utils.domain_utils import get_domain_id
+from cosmos_framework.datasets.generator.action.utils.pose_utils import (
     build_abs_pose_from_components,
     convert_rotation,
     pose_abs_to_rel,
     pose_rel_to_abs,
 )
-from cosmos_framework.data.generator.action.utils.transforms import ActionTransformPipeline
-from cosmos_framework.data.generator.joint_dataloader import IterativeJointDataLoader
+from cosmos_framework.datasets.generator.action.utils.transforms import ActionTransformPipeline
+from cosmos_framework.datasets.generator.joint_dataloader import IterativeJointDataLoader
 from cosmos_framework.inference.args import GuidanceInterval, OmniSetupArgs, OmniSetupOverrides
 from cosmos_framework.inference.common.args import ConfigFileType, ConfigOverrides, tyro_cli
 from cosmos_framework.inference.common.config import deserialize_config, deserialize_config_dict, load_config
@@ -287,6 +287,30 @@ class _DummyDataset(torch.utils.data.IterableDataset):
         return iter(())
 
 
+def _place_observation_video(video: torch.Tensor, device: torch.device | str) -> torch.Tensor:
+    """Place a RoboLab observation video on the model device.
+
+    The video is one camera frame plus zero placeholder frames, and the model
+    only encodes frame 0, so the same uint8 tensor can be built on ``device``
+    by copying just frame 0 instead of the whole pageable clip (~40 MB per
+    request). The values are identical: frame 0 is copied as is and the other
+    frames are zeros either way. Returns the input unchanged when it does not
+    match that shape.
+    """
+    if (
+        not isinstance(video, torch.Tensor)
+        or video.ndim != 4
+        or video.dtype != torch.uint8
+        or video.device.type != "cpu"
+        or video.shape[1] < 2
+        or bool(video[:, 1:].any())
+    ):
+        return video
+    out = torch.zeros(video.shape, dtype=video.dtype, device=device)
+    out[:, :1] = video[:, :1].to(device)
+    return out
+
+
 @dataclass(frozen=True)
 class RobolabPolicyConfig:
     checkpoint_path: str
@@ -439,6 +463,7 @@ class RobolabPolicyService:
         self.model.eval()
         assert isinstance(pipe.setup_args, OmniSetupArgs)
         self.setup_args: OmniSetupArgs = pipe.setup_args
+        self._video_device: torch.device | str = self.model.tensor_kwargs["device"]
 
         training_config = _load_training_config(self.setup_args, args.checkpoint_path)
         self._transform, inferred = self._build_transform(training_config, args)
@@ -644,6 +669,7 @@ class RobolabPolicyService:
         sample = self._transform(sample, self.cfg.resolution)
         if isinstance(sample.get("ai_caption"), dict):
             sample["ai_caption"] = json.dumps(sample["ai_caption"])
+        sample["video"] = _place_observation_video(sample["video"], self._video_device)
         return sample
 
     def _generate(self, sample: dict[str, Any], seed: int) -> dict[str, Any]:

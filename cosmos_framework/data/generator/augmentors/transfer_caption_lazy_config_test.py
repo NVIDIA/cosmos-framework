@@ -6,8 +6,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from cosmos_framework.data.generator.augmentors import text_transforms_for_video
-from cosmos_framework.data.generator.augmentors.text_transforms_for_video import (
+from cosmos_framework.datasets.generator.augmentors import text_transforms_for_video
+from cosmos_framework.datasets.generator.augmentors.text_transforms_for_video import (
     TextTransformForVideoTransferChunkedFrames,
     TextTransformForVideoTransferFullFrames,
 )

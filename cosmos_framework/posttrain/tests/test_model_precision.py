@@ -9,7 +9,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from cosmos_framework.utils.helper_test import RunIf
+from cosmos_framework.runtime.testing import RunIf
 from cosmos_framework.posttrain.model.precision import compute_context, fsdp_param_dtype
 
 

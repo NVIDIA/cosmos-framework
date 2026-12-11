@@ -44,7 +44,7 @@ from cosmos_framework.data.generator.action.embodiment_c_spec import (
     get_embodiment_c_kind_spec,
     get_embodiment_c_urdf_path,
 )
-from cosmos_framework.data.generator.action.utils.pose_utils import convert_rotation
+from cosmos_framework.datasets.generator.action.utils.pose_utils import convert_rotation
 
 DEFAULT_GRIPPER_LENGTH_M = 0.14308
 

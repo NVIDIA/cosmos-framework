@@ -3,7 +3,7 @@
 
 """Multiview WSM inference: camera batch assembly, caption chunks, and output layout.
 
-Shared pixel operations remain in ``cosmos_framework.utils.generator.multiview``.
+Shared pixel operations remain in ``cosmos_framework.data.generator.processors.multiview``.
 RGB-only generation dispatches here; joint RGB/LiDAR generation uses
 ``inference.lidar_transfer`` with the same camera order.
 """
@@ -19,35 +19,35 @@ from typing import Any
 
 import torch
 
-from cosmos_framework.data.generator.augmentors.text_tokenizer import (
+from cosmos_framework.datasets.generator.augmentors.text_tokenizer import (
     _SYSTEM_PROMPT_AV_MULTIVIEW_TRANSFER,
     _SYSTEM_PROMPTS,
 )
-from cosmos_framework.data.generator.multiview.camera_attributes import CAMERA_ATTRIBUTES, CAMERA_VIEW_MAPPING
-from cosmos_framework.data.generator.multiview.caption_chunks import (
+from cosmos_framework.datasets.generator.multiview.camera_attributes import CAMERA_ATTRIBUTES, CAMERA_VIEW_MAPPING
+from cosmos_framework.datasets.generator.multiview.caption_chunks import (
     MultiviewCaptionChunk,
     caption_chunk_frame_count,
     load_multiview_caption_chunks,
 )
-from cosmos_framework.data.generator.multiview.caption_format import (
+from cosmos_framework.datasets.generator.multiview.caption_format import (
     DEFAULT_CAPTION_PREFIXES,
     first_caption_paragraph,
     format_multiview_caption,
     format_separate_view_captions,
     format_view_caption,
 )
-from cosmos_framework.data.generator.sequence_packing import SequencePlan
+from cosmos_framework.data.sequence_packing.common.sequence import SequencePlan
 from cosmos_framework.inference.args import ConditionVisionMode, OmniSampleArgs
 from cosmos_framework.inference.common.args import IMAGE_EXTENSIONS, MAX_SEED, VIDEO_EXTENSIONS
 from cosmos_framework.inference.common.multiview_captions import exported_caption_task
 from cosmos_framework.inference.vision import load_conditioning_image_pixels, load_conditioning_video
-from cosmos_framework.model.generator.mot.replica_partition import ReplicaPartitioner, WorkUnit
-from cosmos_framework.model.generator.omni_mot_model import OmniMoTModel
-from cosmos_framework.model.generator.reasoner.qwen3_vl.utils import _SYSTEM_PROMPT_TRANSFER
+from cosmos_framework.data.generator.conditioning.replica_partition import ReplicaPartitioner, WorkUnit
+from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline as OmniMoTModel
+from cosmos_framework.data.reasoner.processors.qwen3_vl import _SYSTEM_PROMPT_TRANSFER
 
 # Shared pixel-maths helpers — present after the next release sync.
 # These imports will fail until the release that ships the full shared module; see module docstring.
-from cosmos_framework.utils.generator.multiview import (
+from cosmos_framework.data.generator.processors.multiview import (
     build_camera_major_video,
     decode_multiview_latent_per_view,
     generated_multiview_condition_frames,

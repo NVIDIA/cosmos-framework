@@ -273,7 +273,7 @@ suggests.
 So `resolution: "256"` with the default `16,9` produces a 320x192 output, not 256 pixels
 tall. Use `aspect_ratio: "1,1"` or `"4,3"` if you need a 256-pixel short edge at that tier.
 The authoritative tables are `IMAGE_RES_SIZE_INFO` and `VIDEO_RES_SIZE_INFO` in
-`cosmos_framework/data/generator/utils.py`.
+`cosmos_framework/inference/preprocessing/resolution_presets.py`.
 
 Condition arguments:
 

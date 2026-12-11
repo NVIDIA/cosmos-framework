@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 
 """
-Attention Subpackage:
+the internal repository Attention Subpackage:
 Unified implementation for all Attention implementations.
 
 Flash Attention v2 (flash2) Backend: metadata
@@ -11,7 +11,7 @@ Always safe to import (as long as torch is available.)
 
 import torch
 
-from cosmos_framework.model.attention.utils.safe_ops import log
+from cosmos_framework.model.attention.support.safe_ops import log
 
 
 def get_fwd_dtypes(arch_tag: int) -> list[torch.dtype]:

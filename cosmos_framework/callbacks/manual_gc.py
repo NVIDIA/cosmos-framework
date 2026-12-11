@@ -1,11 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
+
+from __future__ import annotations
+
 import gc
 from typing import Any
 
 from cosmos_framework.callbacks.every_n import EveryN
-from cosmos_framework.utils import log
+from cosmos_framework.runtime.logging import log
 
 
 class ManualGarbageCollection(EveryN):

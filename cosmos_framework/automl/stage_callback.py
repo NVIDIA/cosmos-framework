@@ -8,7 +8,7 @@ from pathlib import Path
 
 import torch.distributed as dist
 
-from cosmos_framework.utils.callback import Callback
+from cosmos_framework.callbacks.base import Callback
 
 
 def verify_optimizer_configuration(optimizer, scheduler):

@@ -38,8 +38,8 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
+from cosmos_framework.callbacks.base import Callback
 from cosmos_framework.utils import log
-from cosmos_framework.utils.callback import Callback
 from cosmos_framework.utils.quantized_optimizer import copy_state_tensor, device_view
 from cosmos_framework.utils.quantized_optimizer_names import is_local_master_optimizer, is_quantized_optimizer
 

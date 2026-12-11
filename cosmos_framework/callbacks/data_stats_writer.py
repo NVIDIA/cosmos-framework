@@ -22,16 +22,18 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 import torch.distributed as dist
 
-from cosmos_framework.model._base import ImaginaireModel
-from cosmos_framework.utils import distributed, log
-from cosmos_framework.utils.callback import Callback
+if TYPE_CHECKING:
+    from cosmos_framework.trainer.pipelines.base import PipelineBase
+from cosmos_framework.callbacks.base import Callback
+from cosmos_framework.parallelism import context as distributed
+from cosmos_framework.runtime.logging import log
 
 DATA_STATS_DIRNAME = "data_stats"
 MERGED_FILE = "merged.parquet"
@@ -291,8 +293,8 @@ class DataStatsWriterCallback(Callback):
     job if it cannot succeed, so rank files never accumulate unnoticed. Rows recorded after the final save,
     which can only come from the last validation, are not saved.
 
-    With ``trainer.skip_model_update``, train rows retain sample metadata and trainable-token counts;
-    CE and objective fields are null because no model forward pass ran.
+    With ``trainer.skip_model_update`` or ``trainer.sample_only``, train rows retain sample metadata and
+    trainable-token counts; CE and objective fields are null because no model forward pass ran.
     """
 
     def __init__(
@@ -303,7 +305,7 @@ class DataStatsWriterCallback(Callback):
         flush_on_end: bool = False,
     ) -> None:
         super().__init__()
-        self.enabled = enabled
+        self._enabled = enabled
         self.merge_in_background = merge_in_background
         self.merge_timeout_seconds = merge_timeout_seconds
         self.flush_on_end = flush_on_end
@@ -331,12 +333,18 @@ class DataStatsWriterCallback(Callback):
         self._world_size = distributed.get_world_size()
         self._ready = True
 
-    def on_load_checkpoint_start(self, model: ImaginaireModel) -> None:
+    @property
+    def enabled(self) -> bool:
+        """Off under ``trainer.sample_only``: a read writes no stats, and must not discard or merge a job's history."""
+        config_trainer = getattr(getattr(self, "config", None), "trainer", None)
+        return self._enabled and not getattr(config_trainer, "sample_only", False)
+
+    def on_load_checkpoint_start(self, model: PipelineBase) -> None:
         del model
         if self.enabled:
             self._ensure_ready()
 
-    def on_train_start(self, model: ImaginaireModel, iteration: int = 0) -> None:
+    def on_train_start(self, model: PipelineBase, iteration: int = 0) -> None:
         del model, iteration
         if self.enabled:
             self._ensure_ready()
@@ -362,7 +370,10 @@ class DataStatsWriterCallback(Callback):
             )
         if data_batch.get("true_packing") or "cu_seq_lens_q" in data_batch:
             raise NotImplementedError("Per-sample data-stats logging currently requires padded batches")
-        if phase == "train" and getattr(self.config.trainer, "skip_model_update", False):
+        if phase == "train" and (
+            getattr(self.config.trainer, "skip_model_update", False)
+            or getattr(self.config.trainer, "sample_only", False)
+        ):
             output_batch = None
         missing = [key for key in _LOSS_KEYS if output_batch is not None and key not in output_batch]
         if missing:
@@ -447,7 +458,7 @@ class DataStatsWriterCallback(Callback):
 
     def on_training_step_batch_end(
         self,
-        model: ImaginaireModel,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,
@@ -461,7 +472,7 @@ class DataStatsWriterCallback(Callback):
 
     def on_validation_step_end(
         self,
-        model: ImaginaireModel,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,
@@ -532,7 +543,7 @@ class DataStatsWriterCallback(Callback):
         if last is not None:
             self._on_rank0(lambda: self._finish_save(last), f"complete {save_dir_name(last)}")
 
-    def on_save_checkpoint_start(self, model: ImaginaireModel, iteration: int = 0) -> None:
+    def on_save_checkpoint_start(self, model: PipelineBase, iteration: int = 0) -> None:
         """Require the previous save to be merged, then write this save's rows before the model."""
         del model
         if not self.enabled:
@@ -571,7 +582,7 @@ class DataStatsWriterCallback(Callback):
 
     def on_load_checkpoint_end(
         self,
-        model: ImaginaireModel,
+        model: PipelineBase,
         iteration: int = 0,
         checkpoint_path: str | None = None,
     ) -> None:

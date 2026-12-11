@@ -15,7 +15,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from cosmos_framework.data.generator.action.utils.pose_utils import PoseConvention, pose_abs_to_rel
+from cosmos_framework.datasets.generator.action.utils.pose_utils import PoseConvention, pose_abs_to_rel
 
 BEHAVIOR1K_AGIBOT_ACTION_DIM = 29
 

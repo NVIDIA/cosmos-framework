@@ -23,7 +23,7 @@ import pytest
 from cosmos_framework.inference.common.args import MEDIA_EXTENSIONS, ResolvedFilePath
 from cosmos_framework.inference.common.init import get_free_port
 from cosmos_framework.inference.fixtures.args import Level, NumGpus
-from cosmos_framework.utils.easy_io import easy_io
+from cosmos_framework.runtime.io import easy_io
 
 INPUT_DIR = Path("inputs").absolute()
 OUTPUT_DIR = Path("outputs").absolute()

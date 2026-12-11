@@ -1,0 +1,67 @@
+{
+  "grid": {
+    "range_bins": 1024,
+    "azimuth_cols": 1024,
+    "row_order": "row 0 is the nearest range bin; range increases with row index",
+    "column_order": "azimuth DECREASES with column index: column 0 is the left edge of the field of view (+azimuth) and the last column is the right edge. The sensor frame is y-left, so this is what makes the raster read like a forward-facing view instead of a mirror of one.",
+    "range_m": [
+      0.0,
+      256.0
+    ],
+    "azimuth_deg": [
+      -60.0,
+      60.0
+    ],
+    "cell": {
+      "range_m": 0.25,
+      "azimuth_deg": 0.1171875
+    },
+    "looks": "SINGLE. The ARS 620 emits one combined near/far detection list per 50 ms cycle (Continental's Chirped Chirp Configuration), so there is no near/far split to raster separately. The two-look near/far layout this file used to describe belonged to the older Hyperion 8 radar, which time-interleaved two scans ~41 ms apart.",
+    "provenance": "range bound 256.0 m is the next power-of-two cell count past the sensor's 251.7 m declared range_ambiguity (max measured distance 250.55 m). Azimuth bound +/-60 deg is the datasheet field of view; the RDI azimuth field is encoded over the full +/-90 deg, so returns beyond 60 deg exist but fall outside the specified FOV.",
+    "sensor": "radar_front_center on Hyperion 8.1 platforms, rigs declaring codec=conti_ars620_oms"
+  },
+  "scheme": "piecewise linear: lo -> -1, mid -> 0, hi -> +1, then clip",
+  "forward": "y = (x-mid)/(mid-lo) if x<mid else (x-mid)/(hi-mid)",
+  "inverse": "x = mid + y*(mid-lo) if y<0 else mid + y*(hi-mid)",
+  "constants": {
+    "elevation": {
+      "lo": -20.0,
+      "mid": 0.0,
+      "hi": 20.0,
+      "unit": "deg"
+    },
+    "snr": {
+      "lo": 10.0,
+      "mid": 15.5,
+      "hi": 50.0,
+      "unit": "dB"
+    },
+    "rcs": {
+      "lo": -50.0,
+      "mid": -7.6,
+      "hi": 50.0,
+      "unit": "dBsm"
+    }
+  },
+  "provenance": {
+    "snr": "round bounds [10,50] dB: the lo sits just under the sensor's 11.0 dB CFAR detection floor and the hi just over the 48.25 dB maximum measured on the ARS 620 RDI interface, so neither side clips. mid is the 15.5 dB pooled median of 2095011 detections over 16 declared-ARS 620 clips. The RDI field itself is 8-bit at 0.25 dB resolution, so its full scale is [0,63.75] dB; the upper region is unreachable in practice.",
+    "rcs": "round absolute bounds [-50,+50] dBsm, clipping 0.095% of detections (all on the low tail). mid is the -7.6 dBsm pooled median over the same 16 ARS 620 clips, replacing the +4.881 fitted on the old Hyperion 8 sensor. The RDI field is quantized at 0.2 dBsm.",
+    "elevation": "round bounds +/-20 deg, matching the elevation ambiguity interval the ARS 620 declares in every scan row (+/-0.348 rad = +/-19.939 deg). Clips 0.61% of detections, which are the unwrapped tails beyond the ambiguity interval (measured span -22.02..+23.07 deg). mid is 0 because the distribution is symmetric about boresight (median +0.26 deg). Elevation is valid on 100% of ARS 620 detections, unlike the old Hyperion 8 near look which reported none. The RDI field is quantized at 0.01 deg."
+  },
+  "raw_channels": {
+    "sin_phase": "[-1,1] native, do not rescale",
+    "cos_phase": "[-1,1] native, do not rescale",
+    "mask": "{0,1}",
+    "class_ch1": "code/127.5 - 1",
+    "class_ch2": "code/127.5 - 1"
+  },
+  "doppler_ambiguity": {
+    "note": "not a grid channel; needed only at decode time as a raw float. This is the WIDTH of the unambiguous interval, equal to the scan table's doppler_ambiguity_high - doppler_ambiguity_low, so a radial velocity is unambiguous only within +/-width/2.",
+    "width_mps": [
+      18.59,
+      25.98
+    ],
+    "width_median_mps": 22.18,
+    "provenance": "4435 scan rows over 16 declared-ARS 620 clips. Far narrower than the old Hyperion 8 radar (near 29.08-32.82, far 51.6-57.77 m/s), so the ARS 620 wraps velocity much more aggressively: the typical +/-11.09 m/s half-interval is about +/-40 km/h, and highway closing speeds wrap several times. unwrap_doppler() against the ego-induced range rate is therefore load-bearing, not a refinement."
+  }
+}

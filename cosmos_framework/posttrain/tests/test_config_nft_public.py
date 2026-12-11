@@ -20,7 +20,7 @@ pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
 def _build_public_config() -> PosttrainNFTConfig:
     from cosmos_framework.posttrain.config.config import build_root
-    from cosmos_framework.utils.config_helper import import_module, override
+    from cosmos_framework.configs.base.config import import_module, override
 
     import_module(
         "cosmos_framework.posttrain.config.experiment.nft.cosmos3_nft_t2i_public",
