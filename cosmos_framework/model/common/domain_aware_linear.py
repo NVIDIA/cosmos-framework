@@ -20,6 +20,16 @@ from torch import nn
 _USE_PUBLIC_GROUPED_MM = Version(torch.__version__.split("+")[0]).release[:2] >= (2, 10)
 
 
+def _is_exporting() -> bool:
+    """Whether the module is being exported through torch.export or torch.onnx.export."""
+    # Read the flag behind torch.compiler.is_exporting(): Torch 2.10's Dynamo replaces that
+    # call with True whenever it traces, including under torch.compile.
+    exporting = getattr(torch.compiler, "_is_exporting_flag", None)
+    if exporting is None:
+        exporting = torch.compiler.is_exporting()
+    return bool(exporting) or torch.onnx.is_in_onnx_export()
+
+
 class DomainAwareLinear(nn.Module):
     """Linear layer with domain-conditioned parameters (per-sample).
 
@@ -71,7 +81,9 @@ class DomainAwareLinear(nn.Module):
             weight = self.fc.weight[0].view(self.input_size, self.output_size)
             return x @ weight + self.bias.weight[0]
 
-        if _USE_PUBLIC_GROUPED_MM and x.is_cuda and x.dtype == torch.bfloat16:
+        # histc and grouped_mm have no export/ONNX translation, and the grouped path only
+        # works around a backward-pass bug that export never hits, so export via bmm.
+        if _USE_PUBLIC_GROUPED_MM and x.is_cuda and x.dtype == torch.bfloat16 and not _is_exporting():
             return self._grouped_linear(x, domain_id)
 
         batch_size = domain_id.shape[0]
