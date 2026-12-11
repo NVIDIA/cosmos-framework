@@ -138,6 +138,36 @@ comparisons reproduced the next update at fixed world size after interruption. E
 use the archived WTS splits, driving cohort and simulator initial states. Both topologies reuse the same cases when testing reproducibility. Independent confirmation
 would require new recordings, driving events or simulator tasks for the respective family.
 
+### Sanity check after the public package reorganization
+
+After merging upstream `ccc4d00d` in `bf4584cc`, each model ran four optimizer updates
+at seed 17 on A100 80 GiB GPUs. Each precision arm scored the same 16 development examples
+for its family. Qwen used global batch eight throughout and reloaded the committed checkpoint
+in a fresh process for multiple-choice scoring. The action recipes used one example per
+worker per update. Both GR00T arms trained the full action head.
+
+| Model | 1 × 1 peak GiB | 1 × 4 peak GiB | 2 × 2 peak GiB | Four-worker task result at update 4 |
+|---|---:|---:|---:|---|
+| Qwen3-VL-8B | 12.80 / 22.38 | 14.11 / 23.70 | 12.71 / 22.30 | 12/16 vs 11/16 correct, answer-token NLL 1.0877 / 1.1294 |
+| Alpamayo-R1-10B | 67.10 / 76.24 | 68.42 / 77.56 | 67.02 / 76.16 | 6.4 s ADE 2.3851 / 2.3630 m, FDE 7.6381 / 7.6039 m |
+| GR00T N1.7 | 29.92 / 31.03 | 31.24 / 32.35 | 29.84 / 30.95 | Normalized action MSE 0.079538 / 0.077924 |
+
+Values list NF4 first and BF16 second. Peak memory is the highest sampled training-process
+GPU usage across ranks, including native validation and checkpoint publication. At fixed
+precision, every checked example had the same task result on both four-worker layouts.
+All 12 distributed arms reproduced the archived per-rank training IDs, learning rates and
+gradient norms for the first four updates. The largest absolute training-loss difference
+was `1.20e-7` (Qwen NF4).
+
+Both two-node Alpamayo arms used `0bf246c0` and `NCCL_SHM_DISABLE=1` after NCCL
+failed to attach to local shared-memory segments. Both retained the IB network backend.
+A separate two-rank fault injection verified that action training preserves an update
+exception without entering checkpoint finalization on the failed path.
+
+On steps 2–4, NF4 exceeded the 25% update-time budget on all three Qwen layouts
+(+57.6%, +57.1%, +27.1%) and on one-node/four-GPU GR00T (+61.1%).
+The longer measurements above cover steady-state timing, task quality and recovery.
+
 ## Install
 
 NF4 needs the optional `qlora` dependency group (bitsandbytes 0.49.2) of the Posttrain
