@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-FileCopyrightText: Copyright (c) 2025 Physical Intelligence
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: OpenMDW-1.1 AND Apache-2.0
 """The fixed OpenPI π0.5 backbone/expert tree with reference checkpoint names.
 
 Adapted from OpenPI models_pytorch at the RLinf revision in config.py. Frozen

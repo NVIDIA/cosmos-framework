@@ -11,6 +11,7 @@ version = "0.1.0"
 description = "Generate candidate robot video continuations from transferred actions with a Cosmos3 forward-dynamics model"
 readme = {text = "Generate candidate robot video continuations with the adapted Cosmos3-Nano forward-dynamics checkpoint. See the recipe README two directories above this package.", content-type = "text/markdown"}
 requires-python = ">=3.10"
+license = {text = "OpenMDW-1.1"}
 dependencies = [
     "numpy>=1.24",
     "pyarrow>=14",
@@ -33,3 +34,7 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.uv]
+# 0.11.6 drops the GPLv3 pyyaml-include dependency pulled in by older draccus on Python <3.12.
+override-dependencies = ["draccus>=0.11.6"]
