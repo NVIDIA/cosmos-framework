@@ -765,6 +765,7 @@ def init_cli_logging(output_dir: Path) -> None:
     from cosmos_framework.runtime.launch import script_init
 
     script_init._init_log_console()
+    script_init.init_cli_console()
     script_init.init_output_dir(output_dir)
 
 

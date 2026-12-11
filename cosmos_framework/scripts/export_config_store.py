@@ -5,7 +5,7 @@
 
 from cosmos_framework.inference.common.init import init_script
 
-init_script(env={"COSMOS_TRAINING": "1"})
+init_script(env={"COSMOS_TRAINING": "1"}, cli=__name__ == "__main__")
 
 import importlib
 from typing import Annotated, Any, Generator

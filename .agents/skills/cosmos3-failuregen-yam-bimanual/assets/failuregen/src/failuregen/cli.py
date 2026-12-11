@@ -139,7 +139,7 @@ def cmd_run(args) -> None:
             torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
         from cosmos_framework.inference.common.init import init_script, is_rank0
 
-        init_script()
+        init_script(cli=True)
     except Exception:
 
         def is_rank0():
