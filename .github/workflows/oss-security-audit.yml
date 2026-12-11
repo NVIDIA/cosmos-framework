@@ -10,9 +10,10 @@ on:
   pull_request:
     branches: [main]
     paths:
-      - 'pyproject.toml'
-      - 'uv.lock'
+      - '**/pyproject.toml'
+      - '**/uv.lock'
       - 'ci/check_uv_audit.py'
+      - 'ci/check_lockfile_licenses.py'
       - 'ci/oss_compliance_baseline.json'
       - '.github/workflows/oss-security-audit.yml'
   push:
@@ -49,6 +50,22 @@ jobs:
           version: "0.11.29"
       - name: Run ratchet-baselined uv audit
         run: python ci/check_uv_audit.py
+
+  lockfile-license-audit:
+    name: PyPI dependency license audit (all uv.lock)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Authorize PR CI
+        if: github.event_name == 'pull_request'
+        timeout-minutes: 5
+        uses: NVIDIA/cosmos-framework/.github/actions/authorize-ci@ad054f0e71c57532610bccfc334d7977c204da76
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version-file: .python-version
+      - name: Audit PyPI package licenses across all tracked uv.lock files
+        run: python ci/check_lockfile_licenses.py
 
   git-history-secrets:
     name: Full Git history secrets scan (gitleaks)

@@ -9,6 +9,7 @@ build-backend = "setuptools.build_meta"
 name = "cosmos-reasoner-audio-vllm"
 version = "0.1.0"
 requires-python = ">=3.10"
+license = {text = "OpenMDW-1.1"}
 
 [project.entry-points."vllm.general_plugins"]
 cosmos_reasoner_audio = "cosmos_reasoner_audio_vllm:register"

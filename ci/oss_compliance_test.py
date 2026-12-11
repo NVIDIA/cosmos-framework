@@ -29,6 +29,7 @@ spdx = _load_module("ci_check_spdx_and_licenses", "check_spdx_and_licenses.py")
 deps = _load_module("ci_check_removed_license_dependencies", "check_removed_license_dependencies.py")
 docs_imports = _load_module("ci_check_docs_and_imports", "check_docs_and_imports.py")
 uv_audit = _load_module("ci_check_uv_audit", "check_uv_audit.py")
+lock_lic = _load_module("ci_check_lockfile_licenses", "check_lockfile_licenses.py")
 
 
 class PublicHygieneTests(unittest.TestCase):
@@ -64,7 +65,9 @@ class PublicHygieneTests(unittest.TestCase):
             self.assertNotIn("private-address-literal", {h.rule for h in hits}, msg=line)
 
     def test_public_vs_internal_nvidia_urls_and_emails(self) -> None:
-        pub = hygiene.scan_line("docs/a.md", 1, "See https://docs.nvidia.com/cosmos and security@nvidia.com", self.config)
+        pub = hygiene.scan_line(
+            "docs/a.md", 1, "See https://docs.nvidia.com/cosmos and security@nvidia.com", self.config
+        )
         self.assertEqual(pub, [])
 
         priv_url = hygiene.scan_line("docs/a.md", 2, "See https://internal-tool.nvidia.com/dashboard", self.config)
@@ -110,12 +113,13 @@ class SpdxAndLicensesTests(unittest.TestCase):
                 encoding="utf-8",
             )
             (pkg / "third_party.py").write_text(
-                "# SPDX-FileCopyrightText: Copyright (c) 2025 Example Corp\n"
-                "# SPDX-License-Identifier: OpenMDW-1.1\n",
+                "# SPDX-FileCopyrightText: Copyright (c) 2025 Example Corp\n# SPDX-License-Identifier: OpenMDW-1.1\n",
                 encoding="utf-8",
             )
             (pkg / "weights.pt").write_bytes(b"fake-weights")
-            (pkg / "pyproject.toml").write_text('[project]\nname = "x"\nlicense = { text = "Apache-2.0" }\n', encoding="utf-8")
+            (pkg / "pyproject.toml").write_text(
+                '[project]\nname = "x"\nlicense = { text = "Apache-2.0" }\n', encoding="utf-8"
+            )
             (root / "tests" / "data").mkdir(parents=True)
             (root / "tests" / "data" / "golden.pt").write_bytes(b"ok")
 
@@ -129,6 +133,54 @@ class SpdxAndLicensesTests(unittest.TestCase):
             self.assertIn(("cosmos_framework/pyproject.toml", "duplicate-package-manifest"), findings)
             self.assertIn(("cosmos_framework/pyproject.toml", "license-metadata-conflict"), findings)
 
+    def test_proprietary_header_and_compound_spdx_and_missing_pkg_license(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "NOTICE").write_text("Cosmos\ncosmos_framework/adapted.py\n", encoding="utf-8")
+            pkg = root / "cosmos_framework"
+            pkg.mkdir(parents=True)
+            (pkg / "leaked.py").write_text(
+                "# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.\n"
+                "# NVIDIA proprietary and confidential.\n",
+                encoding="utf-8",
+            )
+            (pkg / "adapted.py").write_text(
+                "# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.\n"
+                "# SPDX-FileCopyrightText: Copyright (c) 2025 Physical Intelligence\n"
+                "# SPDX-License-Identifier: OpenMDW-1.1 AND Apache-2.0\n",
+                encoding="utf-8",
+            )
+            subpkg = root / "packages" / "demo"
+            subpkg.mkdir(parents=True)
+            (subpkg / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
+
+            findings = {(f.path, f.rule) for f in spdx.scan_repo(root)}
+            self.assertIn(("cosmos_framework/leaked.py", "proprietary-confidential-header"), findings)
+            self.assertNotIn(("cosmos_framework/adapted.py", "third-party-license-override"), findings)
+            self.assertNotIn(("cosmos_framework/adapted.py", "missing-notice-attribution"), findings)
+            self.assertIn(("packages/demo/pyproject.toml", "missing-package-license"), findings)
+
+            # Verify proprietary-confidential-header cannot be suppressed via baseline JSON.
+            baseline = root / "baseline.json"
+            baseline.write_text(
+                json.dumps(
+                    {
+                        "spdx_and_licenses": [
+                            ["cosmos_framework/leaked.py", "proprietary-confidential-header"],
+                            ["cosmos_framework/leaked.py", "missing-spdx-header"],
+                            ["packages/demo/pyproject.toml", "missing-package-license"],
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            old_argv = sys.argv
+            try:
+                sys.argv = ["check_spdx_and_licenses.py", "--root", str(root), "--baseline", str(baseline)]
+                self.assertEqual(spdx.main(), 1)
+            finally:
+                sys.argv = old_argv
+
 
 class DependencyAuditTests(unittest.TestCase):
     def test_scans_nested_uv_lock_and_unapproved_git_source(self) -> None:
@@ -136,16 +188,51 @@ class DependencyAuditTests(unittest.TestCase):
             root = Path(tmp)
             sub = root / "skills" / "demo"
             sub.mkdir(parents=True)
-            (sub / "uv.lock").write_text('[[package]]\nname = "pyyaml-include"\nversion = "1.4.1"\n', encoding="utf-8")
+            (sub / "uv.lock").write_text(
+                '[[package]]\nname = "pyyaml-include"\nversion = "1.4.1"\n\n'
+                '[[package]]\nname = "frozendict"\nversion = "2.4.7"\n',
+                encoding="utf-8",
+            )
             (sub / "pyproject.toml").write_text(
+                '[project]\nname = "demo"\ndependencies = ["plyfile>=1.0"]\n'
                 '[tool.uv.sources]\nfoo = { git = "https://github.com/random-user/foo.git" }\n'
                 'bar = { git = "https://github.com/NVIDIA/Megatron-LM.git" }\n',
                 encoding="utf-8",
             )
             findings = set(deps.scan_dependencies(root))
             self.assertIn(("skills/demo/uv.lock", "removed-dependency:pyyaml-include"), findings)
+            self.assertIn(("skills/demo/uv.lock", "lgpl-dependency:frozendict"), findings)
+            self.assertIn(("skills/demo/pyproject.toml", "removed-dependency:plyfile"), findings)
             self.assertIn(("skills/demo/pyproject.toml", "unapproved-git-source:foo:random-user"), findings)
             self.assertNotIn(("skills/demo/pyproject.toml", "unapproved-git-source:bar:NVIDIA"), findings)
+
+            # Verify removed-dependency cannot be suppressed via baseline JSON.
+            baseline = root / "baseline.json"
+            baseline.write_text(
+                json.dumps(
+                    {
+                        "removed_license_dependencies": [
+                            ["skills/demo/uv.lock", "removed-dependency:pyyaml-include"],
+                            ["skills/demo/uv.lock", "lgpl-dependency:frozendict"],
+                            ["skills/demo/pyproject.toml", "removed-dependency:plyfile"],
+                            ["skills/demo/pyproject.toml", "unapproved-git-source:foo:random-user"],
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            old_argv = sys.argv
+            try:
+                sys.argv = [
+                    "check_removed_license_dependencies.py",
+                    "--root",
+                    str(root),
+                    "--baseline",
+                    str(baseline),
+                ]
+                self.assertEqual(deps.main(), 1)
+            finally:
+                sys.argv = old_argv
 
 
 class DocsAndImportsTests(unittest.TestCase):
@@ -225,6 +312,84 @@ class UvAuditTests(unittest.TestCase):
             fake_clean = mock.Mock(returncode=0, stdout='{"vulnerabilities": [], "adverse_statuses": []}', stderr="")
             with mock.patch.object(uv_audit.subprocess, "run", return_value=fake_clean):
                 self.assertEqual(uv_audit.run_uv_audit(root), [])
+
+
+class LockfileLicenseAuditTests(unittest.TestCase):
+    def test_classifies_spdx_expressions_classifiers_and_dual_licenses(self) -> None:
+        self.assertEqual(lock_lic.classify_pypi_metadata("foo", {"license_expression": "MIT"})[0], None)
+        self.assertEqual(lock_lic.classify_pypi_metadata("foo", {"license_expression": "MIT OR GPL-3.0-only"})[0], None)
+        self.assertEqual(
+            lock_lic.classify_pypi_metadata("foo", {"license_expression": "GPL-3.0-or-later WITH GCC-exception-3.1"})[
+                0
+            ],
+            None,
+        )
+        self.assertEqual(
+            lock_lic.classify_pypi_metadata("foo", {"license_expression": "GPL-3.0-only"})[0],
+            "disallowed-copyleft",
+        )
+        self.assertEqual(
+            lock_lic.classify_pypi_metadata("foo", {"license_expression": "AGPL-3.0-or-later"})[0],
+            "disallowed-copyleft",
+        )
+        self.assertEqual(
+            lock_lic.classify_pypi_metadata("foo", {"license_expression": "CC-BY-NC-4.0"})[0],
+            "disallowed-copyleft",
+        )
+        self.assertEqual(
+            lock_lic.classify_pypi_metadata("foo", {"license_expression": "LGPL-3.0-only"})[0],
+            "lgpl-dependency",
+        )
+        self.assertEqual(
+            lock_lic.classify_pypi_metadata(
+                "foo",
+                {"classifiers": ["License :: OSI Approved :: GNU General Public License v3 (GPLv3)"]},
+            )[0],
+            "disallowed-copyleft",
+        )
+        self.assertEqual(
+            lock_lic.classify_pypi_metadata(
+                "foo",
+                {
+                    "classifiers": [
+                        "License :: OSI Approved :: Apache Software License",
+                        "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
+                    ]
+                },
+            )[0],
+            None,
+        )
+        self.assertEqual(
+            lock_lic.classify_pypi_metadata(
+                "nvidia-cudnn-cu13",
+                {"license": "NVIDIA Proprietary Non-Commercial"},
+            )[0],
+            None,
+        )
+
+    def test_audit_lockfiles_and_non_baselinable_copyleft(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "uv.lock").write_text(
+                '[[package]]\nname = "bad-gpl"\nversion = "1.0.0"\n'
+                'source = { registry = "https://pypi.org/simple" }\n\n'
+                '[[package]]\nname = "some-lgpl"\nversion = "2.0.0"\n'
+                'source = { registry = "https://pypi.org/simple" }\n',
+                encoding="utf-8",
+            )
+            fake_meta = {
+                ("bad-gpl", "1.0.0"): {"license_expression": "GPL-3.0-only"},
+                ("some-lgpl", "2.0.0"): {"license_expression": "LGPL-3.0-only"},
+            }
+            findings, count = lock_lic.audit_lockfiles(root, fetcher=lambda n, v: fake_meta[(n, v)])
+            self.assertEqual(count, 2)
+            self.assertEqual(
+                {(f.lockfile, f.rule, f.package) for f in findings},
+                {
+                    ("uv.lock", "disallowed-copyleft", "bad-gpl"),
+                    ("uv.lock", "lgpl-dependency", "some-lgpl"),
+                },
+            )
 
 
 if __name__ == "__main__":

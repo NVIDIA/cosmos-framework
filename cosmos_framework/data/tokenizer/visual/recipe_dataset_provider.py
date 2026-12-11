@@ -7,7 +7,6 @@ import threading
 from typing import Any
 
 import torch.distributed as dist
-from psycopg2.extras import NamedTupleCursor
 
 from cosmos_framework.data.tokenizer.visual.tokenizer_data_sources import (
     _filter_wdinfo_files_by_resolution,
@@ -40,7 +39,7 @@ def _fetch_recipe_datasource_entries(
     dataset_resolution_type: str = "all",
     split: str = "train",
     is_production_database: bool = False,
-    postgres_cursor: NamedTupleCursor | None = None,
+    postgres_cursor: Any = None,
     max_datasources: int | None = None,
     max_wdinfo_per_datasource: int | None = None,
 ) -> list[dict[str, Any]]:
@@ -123,7 +122,7 @@ def get_tokenizer_dataset_infos_from_datacollection(
     dataset_resolution_type: str = "all",
     split: str = "train",
     is_production_database: bool = False,
-    postgres_cursor: NamedTupleCursor | None = None,
+    postgres_cursor: Any = None,
     max_datasources: int | None = None,
     max_wdinfo_per_datasource: int | None = None,
     resolve_dataset_infos_on_rank0: bool = False,

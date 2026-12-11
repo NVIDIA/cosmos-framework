@@ -1,6 +1,5 @@
-# -----------------------------------------------------------------------------
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# -----------------------------------------------------------------------------
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
 """The standalone runner's distilled choice (RF-030 fixed-step follow-up): for an inference-mode executor with a
 ``fixed_step_sampler`` the Inferencer passes that solver and guidance 1.0 to ``generate`` (the original entry,
 ``inference.py:3704-3707`` / ``:4085-4086``); a regular model gets neither."""
