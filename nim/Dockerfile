@@ -41,6 +41,9 @@ RUN --mount=type=bind,source=patches,target=/tmp/cosmos3_patches \
     VLLM_ROOT=$(python3 -c 'import vllm; print(vllm.__path__[0])') && \
     (cd "$VLLM_ROOT/.." && git apply -p1 /tmp/cosmos3_patches/vllm/early-cache-lookup.patch) && \
     (cd "$VLLM_ROOT/.." && git apply -p1 /tmp/cosmos3_patches/vllm/auto-derive-uuid.patch) && \
+    (cd "$VLLM_ROOT/.." && git apply -p1 /tmp/cosmos3_patches/vllm/chat-top-k.patch) && \
+    (cd "$(python3 -c 'import transformers; print(transformers.__path__[0])')/.." && \
+        git apply -p1 /tmp/cosmos3_patches/transformers/qwen3-vl-short-video.patch) && \
     python3 /tmp/cosmos3_patches/dynamo/patch_decode_to_vllm.py && \
     python3 /tmp/cosmos3_patches/vllm/patch_video_media.py && \
     python3 /tmp/cosmos3_patches/vllm/patch_mem_snapshot_retry.py && \

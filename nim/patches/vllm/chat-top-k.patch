@@ -1,0 +1,11 @@
+diff --git a/vllm/entrypoints/openai/chat_completion/protocol.py b/vllm/entrypoints/openai/chat_completion/protocol.py
+--- a/vllm/entrypoints/openai/chat_completion/protocol.py
++++ b/vllm/entrypoints/openai/chat_completion/protocol.py
+@@ -272,6 +272,6 @@
+     # --8<-- [start:chat-completion-sampling-params]
+     use_beam_search: bool = False
+-    top_k: int | None = None
++    top_k: Literal[-1] | Annotated[int, Field(ge=1)] | None = None
+     min_p: float | None = None
+     repetition_penalty: float | None = None
+     watermarking: bool | None = None
