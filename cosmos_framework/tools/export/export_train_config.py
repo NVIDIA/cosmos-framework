@@ -5,7 +5,7 @@
 
 from cosmos_framework.runtime.launch.script_init import init_script
 
-init_script()
+init_script(cli=__name__ == "__main__")
 
 from pathlib import Path
 from typing import Annotated

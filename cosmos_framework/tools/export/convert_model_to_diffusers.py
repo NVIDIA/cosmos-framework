@@ -13,7 +13,7 @@ def _init_conversion_script() -> None:
     torchrun_world_size = os.environ.get("WORLD_SIZE")
     os.environ["WORLD_SIZE"] = "1"
     try:
-        init_script(env={"COSMOS_DEVICE": "cpu"})
+        init_script(env={"COSMOS_DEVICE": "cpu"}, cli=__name__ == "__main__")
     finally:
         if torchrun_world_size is None:
             os.environ.pop("WORLD_SIZE", None)

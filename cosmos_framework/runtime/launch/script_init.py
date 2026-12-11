@@ -117,12 +117,17 @@ def _init_log_console(*, verbose: bool | None = None):
         filter=log._rank0_only_filter if verbose else _console_filter,
         catch=False,
     )
-    if not verbose:
-        logging.basicConfig(
-            level=logging.ERROR,
-        )
-        loguru.logger.remove()
-        warnings.filterwarnings("ignore")
+
+
+def init_cli_console() -> None:
+    """Hide other libraries' console output process-wide; call only where Cosmos is the program, never on import."""
+    from cosmos_framework.configs.core.flags import VERBOSE
+
+    if VERBOSE:
+        return
+    logging.basicConfig(level=logging.ERROR)
+    loguru.logger.remove()
+    warnings.filterwarnings("ignore")
 
 
 def _init_log_files(output_dir: Path, *, resume: bool = False):
@@ -191,7 +196,12 @@ def _distributed_excepthook(exc_type, value, traceback):
     sys.__excepthook__(exc_type, value, traceback)
 
 
-def _init_script(training: bool = False, env: dict[str, str] | None = None, default_env: dict[str, str] | None = None):
+def _init_script(
+    training: bool = False,
+    env: dict[str, str] | None = None,
+    default_env: dict[str, str] | None = None,
+    cli: bool = False,
+):
     """Initialize script."""
     if "imaginaire" in sys.modules:
         raise RuntimeError("'init_script' must be called first.")
@@ -212,6 +222,8 @@ def _init_script(training: bool = False, env: dict[str, str] | None = None, defa
         torch.set_grad_enabled(False)
 
     _init_log_console()
+    if cli:
+        init_cli_console()
     # Initialize distributed early so that:
     # 1. torch.cuda.set_device(local_rank) runs before any CUDA allocations,
     #    ensuring each rank places tensors on its own GPU (not all on cuda:0).
@@ -236,9 +248,13 @@ def _cleanup_script():
 
 
 def init_script(
-    *, training: bool = False, env: dict[str, str] | None = None, default_env: dict[str, str] | None = None
+    *,
+    training: bool = False,
+    env: dict[str, str] | None = None,
+    default_env: dict[str, str] | None = None,
+    cli: bool = False,
 ):
-    _init_script(training=training, env=env, default_env=default_env)
+    _init_script(training=training, env=env, default_env=default_env, cli=cli)
     atexit.register(_cleanup_script)
 
 

@@ -279,11 +279,12 @@ def configure_test_devices(detect_env_modifications, request: pytest.FixtureRequ
 
 @pytest.fixture(autouse=True)
 def init_cosmos_test(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    from cosmos_framework.inference.common.init import _init_log_console, _init_log_files
+    from cosmos_framework.inference.common.init import _init_log_console, _init_log_files, init_cli_console
 
     monkeypatch.setenv("IMAGINAIRE_OUTPUT_ROOT", str(tmp_path / "imaginaire4-output"))
 
     _init_log_console()
+    init_cli_console()
     _init_log_files(tmp_path)
 
     yield

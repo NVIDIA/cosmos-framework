@@ -6,7 +6,7 @@
 from cosmos_framework.runtime.launch.script_init import init_script
 
 if __name__ == "__main__":
-    init_script(env={"COSMOS_DEVICE": "cpu", "COSMOS_TRAINING": "1"})
+    init_script(env={"COSMOS_DEVICE": "cpu", "COSMOS_TRAINING": "1"}, cli=True)
 
 import argparse
 import copy

@@ -5,7 +5,7 @@
 
 from cosmos_framework.inference.common.init import init_script
 
-init_script()
+init_script(cli=__name__ == "__main__")
 
 from pathlib import Path
 from typing import Annotated
