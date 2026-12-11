@@ -8,7 +8,8 @@ from cosmos_framework.runtime.launch.script_init import init_script, is_rank0
 init_script(
     env={
         "COSMOS_TRAINING": "1",
-    }
+    },
+    cli=__name__ == "__main__",
 )
 
 import json
