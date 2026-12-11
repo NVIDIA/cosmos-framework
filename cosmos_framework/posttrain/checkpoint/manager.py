@@ -16,6 +16,7 @@ from cosmos_framework.posttrain.checkpoint.archive.publisher import archive_chec
 from cosmos_framework.posttrain.checkpoint.io import update_latest as _update_latest
 from cosmos_framework.posttrain.checkpoint.io import write_component_files
 from cosmos_framework.posttrain.checkpoint.manifest import iteration_name
+from cosmos_framework.posttrain.checkpoint.provenance import checkpoint_provenance
 from cosmos_framework.posttrain.checkpoint.provenance import load_with_stable_provenance as _load_with_stable_provenance
 from cosmos_framework.posttrain.checkpoint.retention import (
     prune_local_iterations,
@@ -44,6 +45,7 @@ if TYPE_CHECKING:
 
 _PHYSICAL_COMPONENT_FAMILIES: dict[str, CheckpointComponent] = {
     "model": "model",
+    "model_metadata": "model",
     "optim": "optimizer",
     "trainer": "training_state",
     "data": "training_state",
@@ -233,6 +235,7 @@ class CheckpointManager:
     upload: dict[str, Any] | None = None
     checkpoint_store: Mapping[str, Any] | CheckpointStore | None = None
     checkpoint_components: Iterable[str] | CheckpointComponentPlan | None = None
+    hash_validation_contents: bool = field(default=False, init=False, repr=False)
     _store: CheckpointStore = field(init=False, repr=False)
     _component_plan: CheckpointComponentPlan = field(init=False, repr=False)
     _warned_partial_plans: set[tuple[str, ...]] = field(init=False, repr=False)
@@ -690,7 +693,10 @@ class CheckpointManager:
         """Return the non-secret checkpoint generation and publication destination."""
         if self.store.is_object_store:
             return dict(self.store.publication_identity(iter_dir))
-        provenance = self.checkpoint_provenance(iter_dir)
+        if self.hash_validation_contents:
+            provenance = checkpoint_provenance(iter_dir, hash_contents=True)
+        else:
+            provenance = self.checkpoint_provenance(iter_dir)
         if self.upload:
             from cosmos_framework.posttrain.utils.object_store import upload_destination_identity
 

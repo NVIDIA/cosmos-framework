@@ -44,14 +44,20 @@ _METRIC_ADAPTER = MetricAdapter(
 )
 
 
-def make_objective(collate: Callable[[list[Trajectory]], dict], *, training_prefix: int, action_dim: int) -> Objective:
+def make_objective(
+    collate: Callable[[list[Trajectory]], dict],
+    *,
+    training_prefix: int,
+    action_dim: int,
+    local_evaluation: bool = False,
+) -> Objective:
     """`collate` rebuilds the model inputs, including the supervision mask over `[:training_prefix, :action_dim]`;
     the two ints are recorded in the identity so a resume cannot silently change the loss."""
 
     def fn(model: SupervisedFlowMatchingPolicy, batch: list[Trajectory]) -> tuple[torch.Tensor, dict[str, Any]]:
         out = model.flow_matching_loss(collate(batch))
         masked = int(out.action_mask.float().sum().item())  # the mask arrives in bf16 under the parameter-cast mode
-        denom = rank_mean_count(masked, out.loss.device)  # DP-mean supervised count; == masked outside a process group
+        denom = masked if local_evaluation else rank_mean_count(masked, out.loss.device)
         loss = out.loss * (masked / denom)  # x/x is exactly 1.0 in IEEE 754: equal shards stay bitwise identical
         metrics = {"flow_bc_loss": float(loss.detach()), "flow_bc_masked_elements": masked, OBJECTIVE_WEIGHT_SUM: denom}
         return loss, metrics

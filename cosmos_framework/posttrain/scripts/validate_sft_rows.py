@@ -507,6 +507,7 @@ def summarize(
     split: str,
     max_length: int,
     dp_world: int | None = None,
+    continuous_shards: bool = False,
     load_error: str | None = None,
     census: dict[str, Any] | None = None,
     census_error: str | None = None,
@@ -544,7 +545,11 @@ def summarize(
         round(summary["loss_tokens"] / summary["total_tokens"], 4) if summary["total_tokens"] else 0.0
     )
     summary["ok"] = (
-        not failed and not summary["dp_remainder"] and rows > 0 and load_error is None and census_error is None
+        not failed
+        and (not summary["dp_remainder"] or continuous_shards and rows >= dp_world)
+        and rows > 0
+        and load_error is None
+        and census_error is None
     )
     return summary
 
@@ -576,6 +581,7 @@ def validate_dataset(
     split: str = "train",
     allow_empty_assistant: bool = False,
     dp_world: int | None = None,
+    continuous_shards: bool = False,
     census: dict[str, Any] | None = None,
     census_error: str | None = None,
 ) -> tuple[list[RowReport], dict[str, Any]]:
@@ -607,7 +613,13 @@ def validate_dataset(
             )
         )
     return reports, summarize(
-        reports, split=split, max_length=max_length, dp_world=dp_world, census=census, census_error=census_error
+        reports,
+        split=split,
+        max_length=max_length,
+        dp_world=dp_world,
+        continuous_shards=continuous_shards,
+        census=census,
+        census_error=census_error,
     )
 
 
@@ -830,6 +842,7 @@ def validate_sources(
                 split=name,
                 allow_empty_assistant=allow_empty_assistant,
                 dp_world=world,
+                continuous_shards=getattr(source, "continuous_shards", False),
                 census=census,
                 census_error=census_error,
             )
@@ -837,7 +850,7 @@ def validate_sources(
             for report in reports:
                 if not report.ok:
                     print(f"FAIL {name} row {report.row}: " + "; ".join(report.reasons), file=stream)
-            if summary["dp_remainder"]:
+            if summary["dp_remainder"] and not (getattr(source, "continuous_shards", False) and len(reports) >= world):
                 print(
                     f"FAIL {name}: {summary['rows']} rows are not divisible by dp_world={summary['dp_world']} "
                     "(the SFT source refuses this at setup; no rows are dropped)",

@@ -24,11 +24,11 @@ from typing import TypeVar
 import attrs
 
 from cosmos_framework.configs.base import config as c3
+from cosmos_framework.configs.base.config import import_all_modules_from_package
 from cosmos_framework.posttrain.config.model import HF, NATIVE, QWEN3_VL, HFModelConfig, Qwen3VLModelConfig
 from cosmos_framework.posttrain.config.rl import GridConfig, RunConfig
 from cosmos_framework.posttrain.utils.log import logger
-from cosmos_framework.trainer import ImaginaireTrainer as Trainer
-from cosmos_framework.configs.base.config import import_all_modules_from_package
+from cosmos_framework.trainer.trainer import Trainer
 
 
 @attrs.define(slots=False)

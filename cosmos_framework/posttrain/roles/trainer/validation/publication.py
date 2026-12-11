@@ -7,11 +7,13 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from cosmos_framework.posttrain.roles.trainer.validation.state import ValidationState
-from cosmos_framework.posttrain.utils.dist import rank_identical, run_rank_converged
+from cosmos_framework.posttrain.utils.dist import rank_identical, rank_or_0, run_rank_converged, world_size_or_1
+from cosmos_framework.posttrain.utils.rank_state import gather_rank_states
 
 if TYPE_CHECKING:
     from cosmos_framework.posttrain.checkpoint.manager import CheckpointManager
@@ -113,6 +115,44 @@ class PublicationJournal:
             "manifest": f".validation-publication-v1-{publication_id}.json",
         }
 
+    def _read_agreed_record(
+        self,
+        path: str,
+        step: int,
+        manager: "CheckpointManager",
+        publication_identity: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        def read() -> dict[str, Any]:
+            return self._build_record(path, step, manager=manager, publication_identity=publication_identity)
+
+        first = run_rank_converged(read, "validation publication record preparation")
+        if world_size_or_1() == 1 or manager.store.is_object_store:
+            return rank_identical(first, "validation publication record")
+        views = gather_rank_states(first, context="local validation publication records")
+        writer = views[0]
+        if all(record == writer for record in views.values()):
+            return writer
+
+        # A shared filesystem can expose a transient inventory after a completed DCP write.
+        # Re-read before touching the journal. Only the writer's original generation is admissible.
+        rank_identical(
+            (path, step, self.state.identity, publication_identity, first["archive_required"], first["destination"]),
+            "validation publication inputs",
+        )
+        agreed = rank_identical(
+            run_rank_converged(read, "validation publication inventory reread"),
+            "validation publication record after inventory reread",
+        )
+        if agreed != writer:
+            raise RuntimeError(
+                "validation checkpoint generation changed on the publishing rank during inventory reread"
+            )
+        if rank_or_0() == 0:
+            logging.getLogger(__name__).warning(
+                "All ranks verified the original validation generation on reread: %s", path
+            )
+        return agreed
+
     def publish(
         self,
         path: str,
@@ -133,16 +173,7 @@ class PublicationJournal:
         if publication_step is None:
             raise RuntimeError("cannot persist validation completion when no publication is pending")
 
-        expected_record = run_rank_converged(
-            lambda: self._build_record(
-                path,
-                publication_step,
-                manager=manager,
-                publication_identity=publication_identity,
-            ),
-            "validation publication record preparation",
-        )
-        expected_record = rank_identical(expected_record, "validation publication record")
+        expected_record = self._read_agreed_record(path, publication_step, manager, publication_identity)
         self.record = copy.deepcopy(rank_identical(self.record, "validation publication durable record"))
         previous_record = copy.deepcopy(self.record)
         record_needs_persist = self.record is None
