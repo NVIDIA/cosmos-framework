@@ -11,10 +11,11 @@ import torch.distributed as dist
 import torch.utils.data
 import wandb
 
-from cosmos_framework.model._base import ImaginaireModel
-from cosmos_framework.utils import distributed, log
-from cosmos_framework.utils.callback import Callback
-from cosmos_framework.utils.easy_io import easy_io
+from cosmos_framework.callbacks.base import Callback
+from cosmos_framework.parallelism import context as distributed
+from cosmos_framework.runtime.io import easy_io
+from cosmos_framework.runtime.logging import log
+from cosmos_framework.trainer.pipelines.base import PipelineBase
 
 
 def _debug_enabled() -> bool:
@@ -157,38 +158,45 @@ class WandbCallback(Callback):
         self.unstable_count = torch.zeros(1, device="cuda")
         self._objective_numerator: torch.Tensor | None = None
         self._objective_denominator: torch.Tensor | None = None
-        self._union_names: set[str] | None = None
-        self._union_names_sorted: list[str] = []
+        # Dataset names and loss keys seen by any rank (see _union_names_across_ranks).
+        self._union_names: dict[str, set[str]] | None = None
+        self._union_names_sorted: dict[str, list[str]] = {"datasets": [], "loss_keys": []}
 
-    def _union_dataset_names(self) -> list[str]:
-        """Dataset names seen by any rank, in an order every rank agrees on.
+    def _union_names_across_ranks(self) -> tuple[list[str], list[str]]:
+        """Dataset names and loss keys seen by any rank, each in an order every rank agrees on.
 
-        The union only changes when some rank meets a dataset for the first time, which
-        after warm-up is rare, so the ``all_gather_object`` that exchanges the names is
-        skipped unless it would actually learn something. Whether to refresh has to be
-        agreed on collectively: if ranks decided locally they would disagree about which
-        collectives to run and deadlock.
+        Every rank packs one slot per name into the same all_reduce, so the ranks must agree
+        on the names: a loss key only some ranks produce (e.g. a metric present only for some
+        batches) would otherwise give the ranks different-sized tensors. The unions only change
+        when some rank meets a new name, which after warm-up is rare, so the
+        ``all_gather_object`` that exchanges the names is skipped unless it would actually learn
+        something. Whether to refresh has to be agreed on collectively: if ranks decided locally
+        they would disagree about which collectives to run and deadlock.
         """
-        local_names = set(self.final_loss_log_per_dataset)
+        local_names = {"datasets": set(self.final_loss_log_per_dataset), "loss_keys": set(self.final_all_loss_log)}
         distributed_run = dist.is_available() and dist.is_initialized()
-        stale = self._union_names is None or not local_names.issubset(self._union_names)
+        stale = self._union_names is None or any(
+            not names.issubset(self._union_names[kind]) for kind, names in local_names.items()
+        )
         if distributed_run:
             vote = torch.tensor([float(stale)], device="cuda")
             dist.all_reduce(vote, op=dist.ReduceOp.MAX)
             stale = bool(vote.item())
         if stale:
+            local_sorted = {kind: sorted(names) for kind, names in local_names.items()}
             if distributed_run:
-                gathered: list[list[str] | None] = [None for _ in range(dist.get_world_size())]
-                dist.all_gather_object(gathered, sorted(local_names))
+                gathered: list[dict[str, list[str]] | None] = [None for _ in range(dist.get_world_size())]
+                dist.all_gather_object(gathered, local_sorted)
             else:
-                gathered = [sorted(local_names)]
-            self._union_names = {name for names in gathered for name in names}
-            self._union_names_sorted = sorted(self._union_names)  # This is very important!
-        return self._union_names_sorted
+                gathered = [local_sorted]
+            self._union_names = {kind: {name for names in gathered for name in names[kind]} for kind in local_names}
+            # Sorted, so every rank packs the same name into the same slot. This is very important!
+            self._union_names_sorted = {kind: sorted(names) for kind, names in self._union_names.items()}
+        return self._union_names_sorted["datasets"], self._union_names_sorted["loss_keys"]
 
     def on_training_step_batch_end(
         self,
-        model: ImaginaireModel,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,
@@ -208,7 +216,7 @@ class WandbCallback(Callback):
 
     def on_training_step_end(
         self,
-        model: ImaginaireModel,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,
@@ -269,13 +277,15 @@ class WandbCallback(Callback):
                 self.final_all_loss_log[key].iter_count += 1
 
         if iteration % (self.config.trainer.logging_iter * self.logging_iter_multipler) == 0:
-            # Step 1: agree on the dataset names, so every rank packs the same entries in
-            # the same slots below.
-            union_dataset_names = self._union_dataset_names()
-            detail_keys = sorted(self.final_all_loss_log)
+            # Step 1: agree on the dataset names and loss keys, so every rank packs the same
+            # entries in the same slots below.
+            union_dataset_names, detail_keys = self._union_names_across_ranks()
+            for key in detail_keys:
+                # A key this rank never produced gets an empty record, which reports NaN.
+                self.final_all_loss_log.setdefault(key, _LossRecord())
 
             # Step 2: collect every per-rank average without touching the host. Ranks that
-            # never saw a dataset contribute NaN and are masked out by the reduction.
+            # never saw a dataset or loss key contribute NaN and are masked out by the reduction.
             missing = torch.tensor(float("nan"), device="cuda")
             local_averages = [self.final_loss_log.local_average()]
             local_averages += [self.final_all_loss_log[key].local_average() for key in detail_keys]
@@ -303,7 +313,10 @@ class WandbCallback(Callback):
                 self.final_all_loss_log[key].reset()
 
             avg_final_loss = stats[0][0]
-            avg_final_all_loss = {key: stats[1 + offset][0] for offset, key in enumerate(detail_keys)}
+            # A key no rank measured this window is left out rather than logged as 0.
+            avg_final_all_loss = {
+                key: stats[1 + offset][0] for offset, key in enumerate(detail_keys) if stats[1 + offset][1] > 0
+            }
 
             avg_final_loss_per_dataset = {}
             dataset_offset = 1 + len(detail_keys)

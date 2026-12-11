@@ -13,9 +13,9 @@ import torchvision
 import wandb
 
 from cosmos_framework.callbacks.every_n import EveryN
-from cosmos_framework.model._base import ImaginaireModel
-from cosmos_framework.trainer import ImaginaireTrainer
-from cosmos_framework.utils import distributed
+from cosmos_framework.parallelism import context as distributed
+from cosmos_framework.trainer.pipelines.base import PipelineBase
+from cosmos_framework.trainer.trainer import Trainer
 
 
 class DiTImageSampleCallback(EveryN):
@@ -42,8 +42,8 @@ class DiTImageSampleCallback(EveryN):
     @torch.no_grad()
     def every_n_impl(
         self,
-        trainer: ImaginaireTrainer,
-        model: ImaginaireModel,
+        trainer: Trainer,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,

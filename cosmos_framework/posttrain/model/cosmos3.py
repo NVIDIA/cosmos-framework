@@ -70,9 +70,9 @@ _REFERENCE_SEMANTIC_CONFIG_FIELDS: tuple[str, ...] = (
 # ``models.mot.unified_mot.LayerTypes``. Keep it fail-closed: a new variant requires an explicit numerical review.
 _COSMOS3_RMSNORM_TYPES: frozenset[str] = frozenset(
     {
-        "cosmos_framework.model.generator.reasoner.nemotron_3_dense_vl.nemotron_3_dense_vl.Nemotron3DenseVLRMSNorm",
-        "cosmos_framework.model.generator.reasoner.qwen3_vl.qwen3_vl.Qwen3VLTextRMSNorm",
-        "cosmos_framework.model.generator.reasoner.qwen3_vl_moe.qwen3_vl_moe.Qwen3VLMoeTextRMSNorm",
+        "cosmos_framework.model.reasoner.nemotron.nemotron_3_dense_vl.Nemotron3DenseVLRMSNorm",
+        "cosmos_framework.model.reasoner.qwen3_vl.qwen3_vl.Qwen3VLTextRMSNorm",
+        "cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe.Qwen3VLMoeTextRMSNorm",
     }
 )
 
@@ -981,7 +981,7 @@ class Cosmos3FlowPolicy:
             text_tokens = m._load_and_tokenize_text_data(batch, iteration=1)
         else:
             text_tokens, _ = m._get_inference_text_tokens(batch, has_negative_prompt=False)
-        from cosmos_framework.data.generator.sequence_packing import build_sequence_plans_from_data_batch
+        from cosmos_framework.data.sequence_packing import build_sequence_plans_from_data_batch
 
         sequence_plans = build_sequence_plans_from_data_batch(
             data_batch=batch,
@@ -1004,7 +1004,7 @@ class Cosmos3FlowPolicy:
         """Return per-sample keys for OmniMoT's resolution-dependent sigma shift."""
         if "image_size" not in batch:
             return None
-        from cosmos_framework.utils.generator.data_utils import get_vision_data_resolution
+        from cosmos_framework.data.generator.processors.data_utils import get_vision_data_resolution
 
         res = []
         for i in range(gdc.batch_size):

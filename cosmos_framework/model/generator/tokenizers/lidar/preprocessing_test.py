@@ -10,12 +10,12 @@ import tarfile
 import numpy as np
 import pytest
 
-from cosmos_framework.model.generator.tokenizers.lidar.preprocessing import (
+from cosmos_framework.data.tokenizer.lidar.preprocessing import (
     load_lidar_frames,
     load_prepared_lidar_video_3ch,
     load_prepared_range_video,
 )
-from cosmos_framework.model.generator.tokenizers.lidar.range_projection import (
+from cosmos_framework.data.tokenizer.lidar.range_projection import (
     V0_TRANSFER_RANGE_PROJECTION,
     V1_TRANSFER_RANGE_PROJECTION,
     V1P2_TRANSFER_RANGE_PROJECTION,

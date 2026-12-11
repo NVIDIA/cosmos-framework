@@ -3,17 +3,19 @@
 
 from hydra.core.config_store import ConfigStore
 
-from cosmos_framework.utils.lazy_config import LazyCall as L
-from cosmos_framework.configs.base.defaults.model_config import OmniMoTModelConfig
 from cosmos_framework.configs.base.defaults.parallelism import ParallelismConfig
-from cosmos_framework.model.generator.omni_mot_model import OmniMoTModel
+from cosmos_framework.configs.core import LazyCall as L
+from cosmos_framework.trainer.pipelines.mot.config import MoTPipelineConfig, make_executor_config
+from cosmos_framework.trainer.pipelines.mot.executor import MoTPipelineExecutor
+from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline
 
 MOT_FSDP_CONFIG = dict(
     trainer=dict(
         distributed_parallelism="fsdp",
     ),
-    model=L(OmniMoTModel)(
-        config=OmniMoTModelConfig(
+    model=L(MoTPipeline)(
+        executor_config="${executor.config}",
+        config=MoTPipelineConfig(
             parallelism=ParallelismConfig(
                 data_parallel_shard_degree=8,
                 fsdp_master_dtype="float32",
@@ -22,6 +24,7 @@ MOT_FSDP_CONFIG = dict(
         ),
         _recursive_=False,
     ),
+    executor=L(MoTPipelineExecutor)(config=make_executor_config(), _recursive_=False),
 )
 
 

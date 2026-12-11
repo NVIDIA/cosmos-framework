@@ -6,7 +6,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from cosmos_framework.utils.generator.lora import (
+from cosmos_framework.runtime.transforms.lora import (
     LoraInjectedLinear,
     apply_lora_trainable_scope,
     inject_lora_pre_fsdp,

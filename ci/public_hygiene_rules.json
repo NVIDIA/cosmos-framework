@@ -1,0 +1,100 @@
+{
+  "schema_version": 1,
+  "approved_public_nvidia_hosts": [
+    "nvidia.com",
+    "www.nvidia.com",
+    "docs.nvidia.com",
+    "developer.nvidia.com",
+    "forums.developer.nvidia.com",
+    "research.nvidia.com",
+    "build.nvidia.com",
+    "catalog.ngc.nvidia.com",
+    "helm.ngc.nvidia.com",
+    "ngc.nvidia.com",
+    "integrate.api.nvidia.com",
+    "api.nvidia.com",
+    "nvidianews.nvidia.com",
+    "blogs.nvidia.com",
+    "resources.nvidia.com",
+    "events.nvidia.com",
+    "assets.nvidia.com"
+  ],
+  "approved_public_nvidia_emails": [
+    "security@nvidia.com",
+    "psirt@nvidia.com",
+    "oss@nvidia.com",
+    "support@nvidia.com",
+    "noreply@nvidia.com"
+  ],
+  "skip_paths": [
+    "ATTRIBUTIONS.md",
+    "THIRD_PARTY_LICENSES",
+    "OSS_RELEASE_CRITERIA.md",
+    ".file_mapping.json",
+    ".file_mapping.legacy.json",
+    ".posttrain_file_mapping.json",
+    "ci/check_public_hygiene.py",
+    "ci/public_hygiene_rules.json",
+    "ci/oss_compliance_baseline.json",
+    "ci/oss_compliance_test.py"
+  ],
+  "skip_prefixes": [
+    ".agents/skills/cookbooks/cosmos3/nim/acknowledgements/",
+    ".agents/skills/evaluation/cosmos3/generator/paibench_c/assets/",
+    ".agents/skills/evaluation/cosmos3/generator/paibench_g/assets/",
+    ".agents/skills/evaluation/cosmos3/generator/rbench/assets/prompts/",
+    ".agents/skills/evaluation/cosmos3/generator/unigenbench/assets/",
+    ".agents/skills/evaluation/cosmos3/reasoner/vlmevalkit/",
+    ".git/"
+  ],
+  "skip_filenames": [
+    "uv.lock"
+  ],
+  "rules": [
+    {
+      "id": "internal-link",
+      "pattern": "(?i)https?://(?:gitlab-master\\.nvidia\\.com|[\\w.-]+\\.cm\\.cluster|(?:jirasw|confluence|nvbugs)[\\w.-]*\\.nvidia\\.com|[\\w.-]+\\.internal\\b)",
+      "message": "Drop internal corporate/cluster links or point to public docs."
+    },
+    {
+      "id": "internal-resource",
+      "pattern": "(?:/lustre/|/scratch/(?:fsw|fs\\d+)/portfolios/|nvcr\\.io/nvidian/|\\b[\\w.-]*s8k\\.io\\b|credentials/(?!example\\.secret|path/)[A-Za-z0-9_.-]+\\.secret|/home/(?!path/|user/|runner/|ubuntu/|root/|app/)[a-z][a-z0-9._-]+/)",
+      "message": "Use a placeholder, environment variable, or public location instead of internal infrastructure paths."
+    },
+    {
+      "id": "internal-provenance",
+      "pattern": "(?:\\bNVBug\\s*[#:]?\\s*\\d+\\b|\\b(?:internal\\s+)?MR\\s*#\\s*\\d+\\b|\\bDESIGN\\s*§|\\bmerge_request:\\s*\\d+\\b|\\bprojects/cosmos3/\\S+)",
+      "message": "Remove internal bug/MR/design/monorepo provenance references while keeping the technical explanation."
+    },
+    {
+      "id": "release-wording",
+      "pattern": "(?i)\\b(?:private preview|do not merge to main|PRE_RELEASE_INTERNAL|before[ -]+(?:EA|GA)|after[ -]+(?:EA|GA))\\b",
+      "prose_only": true,
+      "message": "Describe current public behavior instead of internal release-stage wording."
+    },
+    {
+      "id": "dependency-source",
+      "pattern": "(?i)(?:git\\+(?:https|ssh)://(?:git@)?|git\\s+clone\\s+https://)github\\.com[/:](?P<owner>[\\w.-]+)/[\\w.-]+",
+      "approved_owners": [
+        "NVIDIA",
+        "NVIDIA-TAO",
+        "NVlabs",
+        "nvidia-cosmos",
+        "huggingface",
+        "pytorch",
+        "meta-pytorch",
+        "facebookresearch",
+        "vllm-project",
+        "Dao-AILab",
+        "flashinfer-ai",
+        "SHI-Labs",
+        "deepseek-ai",
+        "google",
+        "openai",
+        "open-compass",
+        "astral-sh"
+      ],
+      "message": "Depend on a published package or a repository from an approved organization."
+    }
+  ]
+}

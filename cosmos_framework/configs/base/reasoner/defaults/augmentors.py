@@ -8,26 +8,38 @@ from typing import Any
 
 from omegaconf import OmegaConf
 
-from cosmos_framework.utils.lazy_config import LazyCall as L
-from cosmos_framework.data.generator.augmentors.reasoner.bytes_to_media import BytesToMedia
-from cosmos_framework.data.generator.augmentors.reasoner.filter_output_key import FilterOutputKey
-from cosmos_framework.data.generator.augmentors.reasoner.filter_seq_length import FilterSeqLength
-from cosmos_framework.data.generator.augmentors.reasoner.floating_number_format import FloatingNumberFormat
-from cosmos_framework.data.generator.augmentors.reasoner.format_describe_anything import FormatDescribeAnything
-from cosmos_framework.data.generator.augmentors.reasoner.format_hot_fixes import FormatHotFixes
-from cosmos_framework.data.generator.augmentors.reasoner.prompt_format import PromptFormat
-from cosmos_framework.data.generator.augmentors.reasoner.shuffle_text_media_order import ShuffleTextMediaOrder
-from cosmos_framework.data.generator.augmentors.reasoner.timestamp import TimeStamp
-from cosmos_framework.data.generator.augmentors.reasoner.timestamp_with_subject_tracking import (
+from cosmos_framework.configs.core import LazyCall as L
+from cosmos_framework.data.augmentors.deterministic_rng import DeterministicAugmentor
+from cosmos_framework.data.reasoner.processors.factory import build_processor_lazy
+from cosmos_framework.datasets.generator.augmentors.reasoner.bytes_to_media import BytesToMedia
+from cosmos_framework.datasets.generator.augmentors.reasoner.filter_output_key import FilterOutputKey
+from cosmos_framework.datasets.generator.augmentors.reasoner.filter_seq_length import FilterSeqLength
+from cosmos_framework.datasets.generator.augmentors.reasoner.floating_number_format import (
+    FloatingNumberFormat,
+)
+from cosmos_framework.datasets.generator.augmentors.reasoner.format_describe_anything import (
+    FormatDescribeAnything,
+)
+from cosmos_framework.datasets.generator.augmentors.reasoner.format_hot_fixes import FormatHotFixes
+from cosmos_framework.datasets.generator.augmentors.reasoner.prompt_format import PromptFormat
+from cosmos_framework.datasets.generator.augmentors.reasoner.shuffle_text_media_order import (
+    ShuffleTextMediaOrder,
+)
+from cosmos_framework.datasets.generator.augmentors.reasoner.system_prompt import (
+    SYSTEM_PROMPT_POLICY_FINGERPRINT,
+    SystemPromptInjection,
+)
+from cosmos_framework.datasets.generator.augmentors.reasoner.timestamp import TimeStamp
+from cosmos_framework.datasets.generator.augmentors.reasoner.timestamp_with_subject_tracking import (
     TimeStampWithSubjectTracking,
 )
-from cosmos_framework.data.generator.augmentors.reasoner.timestamp_without_augment_message import (
+from cosmos_framework.datasets.generator.augmentors.reasoner.timestamp_without_augment_message import (
     TimeStampWithoutAugmentMessage,
 )
-from cosmos_framework.data.generator.augmentors.reasoner.timestamp_without_end_time import TimeStampWithoutEndTime
-from cosmos_framework.data.generator.augmentors.reasoner.tokenize_data import TokenizeData
-from cosmos_framework.data.generator.processors import build_processor_lazy
-from cosmos_framework.utils.generator.deterministic_rng import DeterministicAugmentor
+from cosmos_framework.datasets.generator.augmentors.reasoner.timestamp_without_end_time import (
+    TimeStampWithoutEndTime,
+)
+from cosmos_framework.datasets.generator.augmentors.reasoner.tokenize_data import TokenizeData
 
 
 def _extract_video_audio(sound_und: bool, extract_audio_from_video: bool) -> bool:
@@ -37,7 +49,12 @@ def _extract_video_audio(sound_und: bool, extract_audio_from_video: bool) -> boo
     return sound_und and extract_audio_from_video
 
 
+def _system_prompt_fingerprint(prob: float | None) -> str | None:
+    return None if prob is None else SYSTEM_PROMPT_POLICY_FINGERPRINT
+
+
 def create_data_augmentor_config() -> dict[str, Any]:
+    OmegaConf.register_new_resolver("reasoner_system_prompt_fingerprint", _system_prompt_fingerprint, replace=True)
     OmegaConf.register_new_resolver("reasoner_video_audio", _extract_video_audio, replace=True)
     config = {
         "bytes_to_media": L(BytesToMedia)(
@@ -55,14 +72,23 @@ def create_data_augmentor_config() -> dict[str, Any]:
                 "${model.config.sound_und_config.extract_audio_from_video}}"
             ),
             is_input_pickle_byptes=False,  # If True, it means the input "media" is pickled bytes that needs to be unpickled first; if False, it means the input "media" is raw bytes that can be directly decoded to image/video. Set to False for most cases, and only set to True for some special datasets where media is stored as pickled bytes.
+            media_policy="${data_setting.qwen_media_policy}",
+            total_decoding_timeout="${data_setting.qwen_video_total_decoding_timeout}",
+            # media_policy="per_item": one video rule from the processor's saved config, each None below following it.
+            video_fps="${data_setting.qwen_video_fps}",
+            video_total_tokens="${data_setting.qwen_video_total_tokens}",
+            video_max_frames="${data_setting.qwen_video_max_frames}",
+            video_min_frames="${data_setting.qwen_video_min_frames}",
+            video_min_pair_tokens="${data_setting.qwen_video_min_pair_tokens}",
         ),  # takes "videos" and output "videos"
         "prompt_format": L(PromptFormat)(  # takes text_keys and output "conversation"
+            chat_template_path="${data_setting.chat_template_path}",
             input_keys=["texts"],
             text_chat_order="${data_setting.text_chat_order}",
             strip_thinking_prob="${data_setting.strip_thinking_prob}",
             mask_inserted_reasoning_prefix="${data_setting.mask_inserted_reasoning_prefix}",
         ),
-        "shuffle_text_media_order": L(ShuffleTextMediaOrder)(),
+        "shuffle_text_media_order": L(ShuffleTextMediaOrder)(shuffle_ratio="${data_setting.text_media_shuffle_ratio}"),
         "format_hot_fixes": L(FormatHotFixes)(),
         # ============================
         # TL data augmentation
@@ -124,9 +150,7 @@ def create_data_augmentor_config() -> dict[str, Any]:
         ),
         "format_describe_anything": L(FormatDescribeAnything)(
             input_key="media",
-            urls_needs_timestamp=[
-                "describe-anything-dataset",
-            ],
+            urls_needs_timestamp="${data_setting.describe_anything_timestamp_urls}",
         ),
         "timestamp_without_augment_message": L(TimeStampWithoutAugmentMessage)(
             input_key="media",
@@ -139,16 +163,22 @@ def create_data_augmentor_config() -> dict[str, Any]:
         # ============================
         # End of TL data augmentation
         # ============================
+        "system_prompt_injection": L(SystemPromptInjection)(
+            prob="${oc.select:data_setting.system_prompt_injection_prob,null}",
+            custom_system_prompt="${data_setting.custom_system_prompt}",
+            policy_fingerprint="${reasoner_system_prompt_fingerprint:${.prob}}",
+            strip_original_system_prompt="${data_setting.strip_original_system_prompt}",
+        ),
         "tokenize_data": L(TokenizeData)(
             processor=processor,
+            chat_template_path="${data_setting.chat_template_path}",
             max_video_token_length="${data_setting.qwen_max_video_token_length}",
             max_image_token_length="${data_setting.qwen_max_image_token_length}",
-            custom_system_prompt="${data_setting.custom_system_prompt}",
-            strip_original_system_prompt="${data_setting.strip_original_system_prompt}",
             data_stats_writer_enabled="${data_setting.data_stats_writer_enabled}",
             video_temporal_mode="${data_setting.qwen_video_temporal_mode}",
             video_timestamp_mode="${data_setting.video_timestamp_mode}",
             keep_raw_media="${data_setting.keep_raw_media}",
+            media_policy="${data_setting.qwen_media_policy}",
             text_only=False,
             sound_und="${model.config.sound_und}",
             audio_encoder_type="${model.config.sound_und_config.audio_encoder_type}",
@@ -164,6 +194,7 @@ def create_data_augmentor_config() -> dict[str, Any]:
         "filter_seq_length": L(FilterSeqLength)(
             max_token_length="${data_setting.max_tokens}",
             drop_over_max_length="${data_setting.qwen_drop_over_max_length}",
+            drop_without_training_target="${data_setting.qwen_drop_without_training_target}",
             processor=processor,
             sound_und="${model.config.sound_und}",
             audio_start_token="${model.config.sound_und_config.audio_start_token}",
@@ -172,6 +203,7 @@ def create_data_augmentor_config() -> dict[str, Any]:
         ),
     }
     for name in (
+        "system_prompt_injection",
         "prompt_format",
         "shuffle_text_media_order",
         "timestamp",

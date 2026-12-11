@@ -1,8 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
-from cosmos_framework.model._base import ImaginaireModel
-from cosmos_framework.utils.callback import Callback
+
+from __future__ import annotations
+
+from cosmos_framework.callbacks.base import Callback
+from cosmos_framework.trainer.pipelines.base import PipelineBase
 
 
 class LoadPretrained(Callback):
@@ -19,7 +22,7 @@ class LoadPretrained(Callback):
     ``CallBackGroup`` after instantiate) to build a probe checkpointer.
     """
 
-    def on_train_start(self, model: ImaginaireModel, iteration: int = 0) -> None:
+    def on_train_start(self, model: PipelineBase, iteration: int = 0) -> None:
         from cosmos_framework.checkpoint.dcp import DistributedCheckpointer
 
         probe = DistributedCheckpointer(self.config.checkpoint, self.config.job, callbacks=None, disable_async=True)

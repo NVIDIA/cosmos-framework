@@ -3,16 +3,21 @@
 
 """Low-frequency parameter geometry diagnostics for production VFM training."""
 
+from __future__ import annotations
+
 import math
+from typing import TYPE_CHECKING
 
 import torch
 import wandb
 from torch.distributed.tensor import DTensor
 
 from cosmos_framework.callbacks.every_n import EveryN
-from cosmos_framework.model._base import ImaginaireModel
-from cosmos_framework.trainer import ImaginaireTrainer
-from cosmos_framework.utils import distributed
+from cosmos_framework.trainer.pipelines.base import PipelineBase
+
+if TYPE_CHECKING:
+    from cosmos_framework.trainer.trainer import Trainer
+from cosmos_framework.parallelism import context as distributed
 
 
 def _materialize_tensor(tensor: torch.Tensor) -> torch.Tensor:
@@ -163,13 +168,13 @@ def compute_qk_geometry_metrics(vfm: torch.nn.Module) -> dict[str, torch.Tensor 
 class ParameterGeometryCallback(EveryN):
     """Log QK scale proxies and multimodal boundary norms."""
 
-    def __init__(self, every_n: int = 250):
+    def __init__(self, every_n: int = 250) -> None:
         super().__init__(every_n=every_n)
 
     def every_n_impl(
         self,
-        trainer: ImaginaireTrainer,
-        model: ImaginaireModel,
+        trainer: Trainer,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,

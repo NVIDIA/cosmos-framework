@@ -30,15 +30,15 @@ from cosmos_framework.data.generator.action.lance.lance_action_dataset import (
     require_action_caption,
     resolve_lance_action_mode,
 )
-from cosmos_framework.data.generator.action.utils.action_processing import (
+from cosmos_framework.datasets.generator.action.utils.action_processing import (
     ActionNormalizationMethod,
     ActionNormalizer,
     load_action_normalizer,
 )
-from cosmos_framework.data.generator.action.utils.domain_utils import get_domain_id
-from cosmos_framework.data.generator.action.utils.image_augmentation import apply_synchronized_image_augmentation
-from cosmos_framework.data.generator.action.utils.pose_utils import PoseConvention, compute_framewise_idle_frames
-from cosmos_framework.data.generator.action.utils.unified_action_schema import (
+from cosmos_framework.datasets.generator.action.utils.domain_utils import get_domain_id
+from cosmos_framework.datasets.generator.action.utils.image_augmentation import apply_synchronized_image_augmentation
+from cosmos_framework.datasets.generator.action.utils.pose_utils import PoseConvention, compute_framewise_idle_frames
+from cosmos_framework.datasets.generator.action.utils.unified_action_schema import (
     UnifiedActionMapping,
     dual_arm_pose_mapping,
 )

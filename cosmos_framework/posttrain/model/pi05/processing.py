@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-FileCopyrightText: Copyright (c) 2025 Physical Intelligence
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: OpenMDW-1.1 AND Apache-2.0
 """Stateless pi05_libero transforms, adapted from the pinned RLinf OpenPI path."""
 
 from __future__ import annotations

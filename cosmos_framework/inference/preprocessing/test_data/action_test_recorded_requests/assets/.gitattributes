@@ -1,0 +1,2 @@
+# RF-032-3: the robot action oracle clip stays a plain blob (CI checks out with GIT_LFS_SKIP_SMUDGE=1).
+bridge_0.mp4 -filter -text -diff -merge

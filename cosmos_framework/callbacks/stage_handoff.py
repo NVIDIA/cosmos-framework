@@ -9,7 +9,7 @@ from typing import Any
 
 import torch
 
-from cosmos_framework.utils.callback import Callback
+from cosmos_framework.callbacks.base import Callback
 
 
 class ResetNewStageLearningRate(Callback):

@@ -438,7 +438,7 @@ def run(config: Any, opts: list[str] | None = None) -> dict:
 
 
 def main() -> None:
-    from cosmos_framework.utils.config import load_config
+    from cosmos_framework.configs.base.config import load_config
     from cosmos_framework.posttrain.utils.entry import cli
     from cosmos_framework.posttrain.utils.mesh import detect_mesh
 

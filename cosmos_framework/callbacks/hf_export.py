@@ -21,29 +21,22 @@ HuggingFace transformer.  Parameter names are already HF-native — no weight_ma
 remapping is required.
 """
 
-import json
 import os
-import shutil
 import threading
 from typing import Any
 
 import torch
 
-from cosmos_framework.utils import log
-from cosmos_framework.utils.callback import Callback
-from cosmos_framework.utils.distributed import is_rank0
-from cosmos_framework.utils.generator.lora import LoraInjectedLinear
-
-try:
-    from safetensors.torch import save_file as _safetensors_save_file
-except ImportError:
-    _safetensors_save_file = None
-
-try:
-    from transformers import AutoTokenizer, GenerationConfig
-except ImportError:
-    AutoTokenizer = None
-    GenerationConfig = None
+from cosmos_framework.callbacks.base import Callback
+from cosmos_framework.checkpoint.formats.huggingface import (
+    _do_save_and_upload,
+    _gather_weights,
+    _safetensors_save_file,
+    _save_and_upload,
+    _upload_to_hf_hub,
+)
+from cosmos_framework.parallelism.context import is_rank0
+from cosmos_framework.runtime.logging import log
 
 # Map string dtype names (as stored in ParallelismConfig.precision) to torch dtypes.
 _DTYPE_MAP: dict[str, torch.dtype] = {
@@ -52,82 +45,6 @@ _DTYPE_MAP: dict[str, torch.dtype] = {
     "bfloat16": torch.bfloat16,
     "float64": torch.float64,
 }
-
-
-def _hf_parameter_name(name: str) -> str:
-    """Remove complete compile/checkpoint wrapper segments, including at the end."""
-    return ".".join(part for part in name.split(".") if part not in {"_orig_mod", "_checkpoint_wrapped_module"})
-
-
-def _lora_merge_plan(network: torch.nn.Module) -> tuple[dict[str, LoraInjectedLinear], set[str]]:
-    # Inspect every path before named_parameters() deduplicates shared weights.
-    # A plain path and an adapted path (or two distinct adapters) cannot share a
-    # single dense export weight: their effective weights may differ. Repeated
-    # aliases of the same LoRA module are safe, as are ordinary non-LoRA ties.
-    lora_owners = {
-        f"{name}.weight" if name else "weight": module
-        for name, module in network.named_modules(remove_duplicate=False)
-        if isinstance(module, LoraInjectedLinear)
-    }
-    aliases: dict[int, list[str]] = {id(module.weight): [] for module in lora_owners.values()}
-    if aliases:
-        for name, parameter in network.named_parameters(remove_duplicate=False):
-            if id(parameter) in aliases:
-                aliases[id(parameter)].append(name)
-        ambiguous = [
-            sorted(names)
-            for names in aliases.values()
-            if any(name not in lora_owners for name in names) or len({id(lora_owners[name]) for name in names}) > 1
-        ]
-        if ambiguous:
-            # This topology-only preflight runs on every rank before any tensor
-            # all-gather, so rejection does not leave peers waiting in a gather.
-            raise ValueError(f"Cannot export ambiguous shared LoRA base weights: {sorted(ambiguous)}")
-
-    merges: dict[str, LoraInjectedLinear] = {}
-    adapter_keys: set[str] = set()
-    for name, module in network.named_modules():
-        if isinstance(module, LoraInjectedLinear):
-            prefix = _hf_parameter_name(name)
-            prefix = f"{prefix}." if prefix else ""
-            weight_name = f"{prefix}weight"
-            if weight_name in merges:
-                raise ValueError(f"Multiple LoRA modules map to HF parameter {weight_name!r}")
-            merges[weight_name] = module
-            adapter_keys.update((f"{prefix}lora_A.weight", f"{prefix}lora_B.weight"))
-    return merges, adapter_keys
-
-
-def _gather_full(parameter: torch.Tensor) -> torch.Tensor:
-    if isinstance(parameter, torch.distributed.tensor.DTensor):
-        parameter = parameter.full_tensor()
-    return parameter.detach()
-
-
-def _upload_folder_to_s3(local_folder: str, bucket: str, s3_prefix: str, credential_path: str) -> None:
-    """Upload every file under *local_folder* to ``s3://{bucket}/{s3_prefix}/...``.
-
-    Uses the built-in ``easy_io`` S3 backend (Boto3Backend), which reads credentials from
-    *credential_path*.  Files are uploaded as streaming transfers via boto3's
-    ``upload_file()`` — the full shard is never loaded into memory.
-    """
-    from cosmos_framework.utils.easy_io import easy_io
-
-    backend = easy_io.get_file_backend(
-        backend_args={
-            "backend": "s3",
-            "s3_credential_path": credential_path,
-            "path_mapping": None,
-        }
-    )
-    for root, _, files in os.walk(local_folder):
-        for fname in sorted(files):
-            local_path = os.path.join(root, fname)
-            rel = os.path.relpath(local_path, local_folder)
-            s3_path = f"s3://{bucket}/{s3_prefix}/{rel}"
-            # Stream the local file through the backend's upload path.
-            backend.copyfile_from_local(local_path, s3_path)
-            log.info(f"[HFExportCallback] Uploaded {local_path} → {s3_path}")
 
 
 class HFExportCallback(Callback):
@@ -183,7 +100,7 @@ class HFExportCallback(Callback):
             return
 
         # Deferred import to avoid circular dependency at module load time.
-        from cosmos_framework.model.generator.vlm_model import VLMModel
+        from cosmos_framework.trainer.pipelines.reasoner.pipeline import ReasonerPipeline as VLMModel
 
         if not isinstance(model, VLMModel):
             # The legacy vlm/train.py path passes model_parts: list[nn.Module] (raw HF
@@ -255,104 +172,11 @@ class HFExportCallback(Callback):
     # Internal helpers
     # ------------------------------------------------------------------
 
+    # The export implementation lives in cosmos_framework.checkpoint.formats.huggingface (OWNERSHIP_MAP M-2.14, RF-056 MR-O2
+    # Q-125); each helper below delegates to it with this callback as ``self``.
+
     def _gather_weights(self, model: Any) -> tuple[list[dict[str, torch.Tensor]], dict[str, str], int]:
-        """Iterate model parameters, all-gather DTensor shards, and build CPU chunks.
-
-        Must be called on **all ranks**. Only rank 0 populates the returned
-        ``cpu_chunks`` and ``manifest``; other ranks return empty structures but still
-        participate in the distributed all-gathers.
-
-        LoRA updates are merged into detached export tensors. Adapter parameters
-        are gathered immediately after their base weight on every rank and are
-        omitted from the dense HF checkpoint. Live training weights stay intact.
-
-        Returns:
-            cpu_chunks:  List of ``{weight_name: cpu_tensor}`` dicts, one per shard file.
-            manifest:    Mapping of ``weight_name → shard_filename``.
-            total_size:  Total byte count of all exported tensors (for the index JSON).
-        """
-        cpu_chunks: list[dict[str, torch.Tensor]] = []
-        manifest: dict[str, str] = {}
-        current_chunk: dict[str, torch.Tensor] = {}
-        current_chunk_bytes: int = 0
-        total_size: int = 0
-        file_idx: int = 0
-
-        network = model.model.model
-        merges, adapter_keys = _lora_merge_plan(network)
-        merged_names: set[str] = set()
-        exported_names: set[str] = set()
-        duplicate_names: set[str] = set()
-
-        for name, param in network.named_parameters():
-            # Phase 2+: HFModel initialises _model via AutoModelForImageTextToText /
-            # AutoModelForCausalLM, so parameter names are HF-native and match the
-            # safetensors checkpoint keys loaded by _load_vlm_weights().
-            #
-            # MoE note: Qwen3VLMoeTextExpertsGroupedMm stores expert weights in HF-native
-            # grouped layout — gate_up_proj: [E, H, 2F], down_proj: [E, F, H] — matching
-            # the checkpoint format exactly.  No transposition or per-expert fan-out is
-            # needed.  (The legacy Phase 0 path stored tensors in a transposed internal
-            # format [E, 2F, H] under the name "gate_and_up_projs" and required
-            # weight_mapper.policy_map_local_key_for_export_tensor() to transpose back on
-            # export.  Phase 2 uses HFModel and has no such internal reformat.)
-            #
-            # torch.compile and gradient-checkpointing wrappers inject prefixes into
-            # named_parameters() output.  Strip them so exported keys are HF-native,
-            # matching what HFModel._load_vlm_weights() does for the in-memory state dict.
-            name = _hf_parameter_name(name)
-            if name in adapter_keys:
-                continue  # Already gathered at this adapter's base weight.
-
-            # Gather across FSDP / TP / CP ranks (collective — all ranks must call).
-            param = _gather_full(param)
-            if name in merges:
-                module = merges[name]
-                lora_a = _gather_full(module.lora_A.weight)
-                lora_b = _gather_full(module.lora_B.weight)
-                param = module.merged_weight(param, lora_a, lora_b, dtype=self._export_dtype)
-                merged_names.add(name)
-            elif self._export_dtype is not None:
-                param = param.to(dtype=self._export_dtype)
-            if name in exported_names:
-                duplicate_names.add(name)
-            exported_names.add(name)
-
-            tensor_bytes = param.element_size() * param.numel()
-
-            # Flush the current chunk when the shard size limit would be exceeded.
-            # current_chunk_bytes is tracked on ALL ranks so shard boundaries are
-            # consistent (the shard_name written into manifest must agree everywhere).
-            if current_chunk_bytes + tensor_bytes > self._MAX_SHARD_BYTES and current_chunk_bytes > 0:
-                if is_rank0():
-                    cpu_chunks.append(current_chunk)
-                    current_chunk = {}
-                file_idx += 1
-                current_chunk_bytes = 0
-
-            shard_name = f"{file_idx:05d}.safetensors"
-            if is_rank0():
-                # CPU parameters also need independent storage: the background
-                # writer must not observe subsequent optimizer updates.
-                current_chunk[name] = param.to(device="cpu", copy=True)
-                manifest[name] = shard_name
-                total_size += tensor_bytes
-            current_chunk_bytes += tensor_bytes
-
-        # After all collectives, ensure every planned merge was exported and
-        # normalized names stayed unambiguous. Keep this check on every rank.
-        missing_merges = merges.keys() - merged_names
-        if missing_merges or duplicate_names:
-            raise ValueError(
-                "Cannot export an unambiguous dense HF checkpoint: "
-                f"unmerged LoRA weights={sorted(missing_merges)}, duplicate keys={sorted(duplicate_names)}"
-            )
-
-        # Flush the final (possibly partial) chunk.
-        if current_chunk_bytes > 0 and is_rank0() and current_chunk:
-            cpu_chunks.append(current_chunk)
-
-        return cpu_chunks, manifest, total_size
+        return _gather_weights(self, model)
 
     def _save_and_upload(
         self,
@@ -364,23 +188,9 @@ class HFExportCallback(Callback):
         output_dir: str,
         iteration: int,
     ) -> None:
-        """Write safetensors shards, HF config, tokenizer; upload to S3 / HF Hub.
-
-        Runs on rank 0 inside a background thread.  Any exception is stored in
-        ``self._worker_exception`` so the main thread can re-raise it.
-        """
-        try:
-            self._do_save_and_upload(
-                cpu_chunks, manifest, total_size, hf_config, model_name_or_path, output_dir, iteration
-            )
-        except Exception as exc:
-            log.error(
-                "[HFExportCallback] Export worker for iter %d raised an exception: %s",
-                iteration,
-                exc,
-                exc_info=True,
-            )
-            self._worker_exception = exc
+        return _save_and_upload(
+            self, cpu_chunks, manifest, total_size, hf_config, model_name_or_path, output_dir, iteration
+        )
 
     def _do_save_and_upload(
         self,
@@ -392,157 +202,10 @@ class HFExportCallback(Callback):
         output_dir: str,
         iteration: int,
     ) -> None:
-        """Core export logic (called from the background thread via ``_save_and_upload``).
-
-        Error handling is tiered:
-        - Steps 1-4 (shards, index JSON, HF config, source-model file copy): any exception
-          propagates to the outer ``_save_and_upload`` wrapper so the main thread is notified.
-          A failed file copy leaves the checkpoint unusable for trust_remote_code models, so
-          it is treated as a hard failure like the shard writes.
-        - Steps 5-7 (tokenizer, generation_config, S3 upload, HF Hub upload): failures are
-          treated as soft warnings.  The tokenizer and generation config are best-effort; upload
-          failures do not invalidate the local safetensors export, so an outage must not abort
-          training.
-        """
-        hf_cfg = self.config.checkpoint.hf_export
-        os.makedirs(output_dir, exist_ok=True)
-        log.info(f"[HFExportCallback] Writing iter {iteration} export to {output_dir}")
-
-        # 1. Safetensors shards — one file per chunk (ordered by file_idx).
-        #    Each chunk is cleared after writing so its tensors can be GC'd
-        #    incrementally rather than being held until the whole loop completes.
-        for i in range(len(cpu_chunks)):
-            chunk = cpu_chunks[i]
-            shard_path = os.path.join(output_dir, f"{i:05d}.safetensors")
-            _safetensors_save_file(chunk, shard_path)
-            log.info(f"[HFExportCallback] Wrote {shard_path}")
-            cpu_chunks[i] = {}  # release tensor references for GC
-
-        # 2. model.safetensors.index.json
-        #    total_size is pre-computed in _gather_weights to avoid needing chunks here.
-        index_json = {"metadata": {"total_size": total_size}, "weight_map": manifest}
-        index_path = os.path.join(output_dir, "model.safetensors.index.json")
-        with open(index_path, "w") as fh:
-            json.dump(index_json, fh, indent=4)
-
-        # 3. HuggingFace model config.
-        hf_config.save_pretrained(output_dir)
-
-        # 4. Copy missing .py/.json files for trust_remote_code models.
-        #    Only applicable when model_name_or_path is a local directory.
-        #    The full directory layout is preserved so nested packages referenced by
-        #    auto_map are included (mirroring convert_checkpoint.py's copytree approach).
-        #    Files already present in the export dir (e.g., config.json written by
-        #    hf_config.save_pretrained) are never overwritten.
-        #    HARD failure: a broken copy leaves the checkpoint unloadable, so any I/O error
-        #    propagates to the background-worker wrapper (same as shard writes).
-        #    Native-format snapshots (e.g. nvidia/Cosmos3-Edge, model_type
-        #    "cosmos3_edge") ship no remote-code .py files — nothing to copy is
-        #    normal; the export loads through the framework-registered classes.
-        if model_name_or_path and os.path.isdir(model_name_or_path):
-            real_src = os.path.realpath(model_name_or_path)
-            real_out = os.path.realpath(output_dir)
-            copied = []
-            for root, dirs, files in os.walk(real_src):
-                real_root = os.path.realpath(root)
-                # Prune any subtree that is, leads to, or is inside output_dir.
-                # This prevents recursing into previously written export dirs when
-                # output_dir (or a parent of it) lives inside model_name_or_path.
-                dirs[:] = [
-                    d
-                    for d in dirs
-                    if not (
-                        (p := os.path.realpath(os.path.join(real_root, d))) == real_out
-                        or p.startswith(real_out + os.sep)
-                        or real_out.startswith(p + os.sep)
-                    )
-                ]
-                if real_root == real_out or real_root.startswith(real_out + os.sep):
-                    continue
-                rel_dir = os.path.relpath(real_root, real_src)
-                for fname in files:
-                    if not (fname.endswith(".py") or fname.endswith(".json")):
-                        continue
-                    src = os.path.join(real_root, fname)
-                    dst_dir = output_dir if rel_dir == "." else os.path.join(output_dir, rel_dir)
-                    dst = os.path.join(dst_dir, fname)
-                    if not os.path.exists(dst):
-                        os.makedirs(dst_dir, exist_ok=True)
-                        shutil.copy2(src, dst)
-                        copied.append(os.path.join(rel_dir, fname) if rel_dir != "." else fname)
-            if copied:
-                log.info(f"[HFExportCallback] Copied missing files from source model: {copied}")
-            else:
-                log.info(
-                    "[HFExportCallback] No missing .py/.json files to copy from source model "
-                    "(expected for native-format snapshots, which ship no remote code)."
-                )
-
-        # 5. Tokenizer (best-effort — may fail for custom / gated models).
-        if AutoTokenizer is not None and model_name_or_path:
-            try:
-                tok = AutoTokenizer.from_pretrained(model_name_or_path, trust_remote_code=True)
-                tok.save_pretrained(output_dir)
-            except Exception as exc:
-                log.warning(f"[HFExportCallback] Tokenizer save skipped: {exc}")
-
-        # 6. Generation config (best-effort — not all models expose one).
-        if GenerationConfig is not None and model_name_or_path:
-            try:
-                gen_cfg = GenerationConfig.from_pretrained(model_name_or_path, trust_remote_code=True)
-                gen_cfg.save_pretrained(output_dir)
-            except Exception as exc:
-                log.warning(f"[HFExportCallback] generation_config save skipped: {exc}")
-
-        # 7. S3 upload — soft failure: local export is intact regardless of upload outcome.
-        obj_store = hf_cfg.upload_to_object_store
-        if obj_store.enabled:
-            s3_prefix = f"{self.config.job.path}/hf_exports/iter_{iteration:09d}"
-            try:
-                _upload_folder_to_s3(output_dir, obj_store.bucket, s3_prefix, obj_store.credentials)
-                log.info(f"[HFExportCallback] S3 upload done: s3://{obj_store.bucket}/{s3_prefix}")
-            except Exception as exc:
-                # Intentionally soft: an upload outage must not crash training.
-                log.warning(f"[HFExportCallback] S3 upload failed (local export intact): {exc}")
-
-        # 8. HuggingFace Hub upload — soft failure: see comment above.
-        if hf_cfg.hf_repo_id:
-            self._upload_to_hf_hub(output_dir, hf_cfg.hf_repo_id)
-
-        log.info(f"[HFExportCallback] Export complete for iter {iteration}.")
+        return _do_save_and_upload(
+            self, cpu_chunks, manifest, total_size, hf_config, model_name_or_path, output_dir, iteration
+        )
 
     @staticmethod
     def _upload_to_hf_hub(output_dir: str, repo_id: str, max_retries: int = 3) -> None:
-        try:
-            from huggingface_hub import HfApi
-        except ImportError:
-            log.warning("[HFExportCallback] huggingface_hub not installed; skipping HF Hub upload.")
-            return
-
-        api = HfApi()
-        for attempt in range(1, max_retries + 1):
-            try:
-                api.create_repo(repo_id=repo_id, exist_ok=True)
-                break
-            except Exception as exc:
-                log.warning(f"[HFExportCallback] create_repo attempt {attempt}/{max_retries} failed: {exc}")
-                if attempt == max_retries:
-                    log.warning(
-                        f"[HFExportCallback] Could not create HF Hub repo '{repo_id}' after "
-                        f"{max_retries} attempts; skipping upload."
-                    )
-                    return
-
-        for attempt in range(1, max_retries + 1):
-            try:
-                api.upload_folder(
-                    folder_path=output_dir,
-                    repo_id=repo_id,
-                    commit_message=f"Upload checkpoint from {os.path.basename(output_dir)}",
-                )
-                log.info(f"[HFExportCallback] Uploaded to HF Hub: {repo_id}")
-                return
-            except Exception as exc:
-                log.warning(f"[HFExportCallback] HF Hub upload attempt {attempt}/{max_retries} failed: {exc}")
-
-        log.warning(f"[HFExportCallback] All {max_retries} HF Hub upload attempts failed for {repo_id}.")
+        return _upload_to_hf_hub(output_dir, repo_id, max_retries)

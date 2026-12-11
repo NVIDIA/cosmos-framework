@@ -11,11 +11,11 @@ from typing import Any
 import numpy as np
 import torch
 
-from cosmos_framework.data.generator.action.utils.transforms import remove_reflection_padding
-from cosmos_framework.inference.common.args import SampleOutputs
-from cosmos_framework.inference.metrics import compute_action_mse, compute_psnr
-from cosmos_framework.inference.vision import read_media_frames
-from cosmos_framework.utils import log
+from cosmos_framework.datasets.generator.action.utils.transforms import remove_reflection_padding
+from cosmos_framework.inference.preprocessing.requests import SampleOutputs
+from cosmos_framework.evaluation.action.metrics import compute_action_mse, compute_psnr
+from cosmos_framework.inference.preprocessing.images import read_media_frames
+from cosmos_framework.runtime.logging import log
 
 VIDEO_MODES = {"forward_dynamics"}
 ACTION_MODES = {"inverse_dynamics"}

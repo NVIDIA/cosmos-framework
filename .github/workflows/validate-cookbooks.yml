@@ -6,22 +6,30 @@ name: Validate cookbooks
 on:
   push:
     branches: [main]
-    paths: ['.agents/skills/cookbooks/**', '.agents/skills/evaluation/**', '.agents/skills/.gitattributes', '.github/workflows/validate-cookbooks.yml', '.agents/skills/cosmos3-quantization/**', 'cosmos_framework/quantization/**', 'tests/quantization/nvfp4_recipe_test.py', 'tests/quantization/qkv_fusion_test.py']
+    paths: ['.agents/skills/cookbooks/**', 'tests/skills/distillation_launcher_test.py', '.agents/skills/evaluation/**', '.agents/skills/.gitattributes', '.github/workflows/validate-cookbooks.yml', '.agents/skills/cosmos3-quantization/**', 'cosmos_framework/quantization/**', 'tests/quantization/nvfp4_recipe_test.py', 'tests/quantization/qkv_fusion_test.py']
   pull_request:
-    paths: ['.agents/skills/cookbooks/**', '.agents/skills/evaluation/**', '.agents/skills/.gitattributes', '.github/workflows/validate-cookbooks.yml', '.agents/skills/cosmos3-quantization/**', 'cosmos_framework/quantization/**', 'tests/quantization/nvfp4_recipe_test.py', 'tests/quantization/qkv_fusion_test.py']
+    paths: ['.agents/skills/cookbooks/**', 'tests/skills/distillation_launcher_test.py', '.agents/skills/evaluation/**', '.agents/skills/.gitattributes', '.github/workflows/validate-cookbooks.yml', '.agents/skills/cosmos3-quantization/**', 'cosmos_framework/quantization/**', 'tests/quantization/nvfp4_recipe_test.py', 'tests/quantization/qkv_fusion_test.py']
   workflow_dispatch:
 permissions:
   contents: read
+  pull-requests: read
 jobs:
   validate-cookbooks:
     name: Validate cookbooks
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - name: Authorize PR CI
+        if: github.event_name == 'pull_request'
+        timeout-minutes: 5
+        uses: NVIDIA/cosmos-framework/.github/actions/authorize-ci@ad054f0e71c57532610bccfc334d7977c204da76
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+
+      - name: Check distillation launcher commands
+        run: python tests/skills/distillation_launcher_test.py
 
       - name: Install notebook checks
         run: >-
@@ -100,6 +108,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Authorize PR CI
+        if: github.event_name == 'pull_request'
+        timeout-minutes: 5
+        uses: NVIDIA/cosmos-framework/.github/actions/authorize-ci@ad054f0e71c57532610bccfc334d7977c204da76
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:

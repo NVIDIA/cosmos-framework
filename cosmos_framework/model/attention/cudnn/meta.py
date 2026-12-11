@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 
 """
-Attention Subpackage:
+the internal repository Attention Subpackage:
 Unified implementation for all Attention implementations.
 
 cuDNN Backend: metadata
@@ -11,7 +11,7 @@ Always safe to import (as long as torch is available.)
 
 import torch
 
-from cosmos_framework.model.attention.utils.safe_ops import log
+from cosmos_framework.model.attention.support.safe_ops import log
 
 # cuDNN's fused attention (SDPA) requires every head dim (Q/K and V) to be a multiple of 8. This
 # mirrors PyTorch's own cuDNN SDPA eligibility logic (see check_cudnn_head_dim in sdp_utils.cpp).

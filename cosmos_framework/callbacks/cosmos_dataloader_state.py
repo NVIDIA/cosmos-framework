@@ -37,9 +37,9 @@ from typing import Any
 
 import torch
 
-from cosmos_framework.model._base import ImaginaireModel
+from cosmos_framework.trainer.pipelines.base import PipelineBase
 from cosmos_framework.utils import log
-from cosmos_framework.utils.callback import Callback
+from cosmos_framework.callbacks.base import Callback
 
 
 @dataclass
@@ -99,7 +99,7 @@ class CosmosDataLoaderStateCallback(Callback):
 
     def on_training_step_batch_end(
         self,
-        model: ImaginaireModel,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,
@@ -109,7 +109,7 @@ class CosmosDataLoaderStateCallback(Callback):
 
     def on_training_step_end(
         self,
-        model: ImaginaireModel,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,

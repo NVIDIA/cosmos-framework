@@ -15,7 +15,7 @@ import pynvml
 from typing_extensions import assert_never
 from tyro.conf import Suppress
 
-from cosmos_framework.data.generator.action.utils.pose_utils import PoseConvention
+from cosmos_framework.datasets.generator.action.utils.pose_utils import PoseConvention
 from cosmos_framework.inference.common.args import (
     IMAGE_EXTENSIONS,
     VIDEO_EXTENSIONS,
@@ -40,7 +40,7 @@ from cosmos_framework.inference.common.config import CONFIG_DIR, PACKAGE_DIR, de
 from cosmos_framework.utils import log
 from cosmos_framework.utils.checkpoint_db import CheckpointDirHf
 from cosmos_framework.utils.flags import SMOKE, TRAINING
-from cosmos_framework.utils.generator.multiview import is_causal_multiview_config, safe_multiview_camera_name
+from cosmos_framework.data.generator.processors.multiview import is_causal_multiview_config, safe_multiview_camera_name
 
 CameraActionNormalization = Literal["scale", "global_asinh"]
 CameraNumFrames = Annotated[int, pydantic.Field(ge=2)]
@@ -586,7 +586,7 @@ class VisionDataArgs(ArgsBase, _VisionDataBase):
         autodetect via cosmos_framework.inference.vision.read_and_resize_media before reaching
         this property and never observe the fallback.
         """
-        from cosmos_framework.data.generator.utils import IMAGE_RES_SIZE_INFO, VIDEO_RES_SIZE_INFO
+        from cosmos_framework.datasets.generator.utils import IMAGE_RES_SIZE_INFO, VIDEO_RES_SIZE_INFO
 
         assert self.resolution
         aspect_ratio: AspectRatio = self.aspect_ratio or "16,9"

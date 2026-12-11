@@ -4,7 +4,7 @@
 import pytest
 import torch
 
-from cosmos_framework.data.generator.augmentors.transfer_control_transform import AddSelectedControlFromVideo
+from cosmos_framework.datasets.generator.augmentors.transfer_control_transform import AddSelectedControlFromVideo
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
