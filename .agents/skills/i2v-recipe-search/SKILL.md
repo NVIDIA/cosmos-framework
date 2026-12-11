@@ -1,21 +1,22 @@
 ---
 name: i2v-recipe-search
 description: >
-  Search image-to-video inference parameters on Cosmos, Wan, HunyuanVideo,
-  and other compatible runtimes. Use when asked to reduce denoising steps,
-  tune scheduler shift or guidance, rank recorded I2V trials, or compare speed
-  and quality for a particular image, prompt, and intended motion. Generate
-  matched baselines for live searches and use the user's metrics and budget.
-  Review the selected videos before recommending settings.
+  Find a faster image-to-video (I2V) recipe by reducing denoising steps. Use when
+  asked how far to cut inference steps for an image, prompt, or intended motion.
+  Apply the workflow to any I2V model and runtime with adjustable denoising steps,
+  including Cosmos, Wan, and HunyuanVideo. Compare candidates with a matched
+  baseline using the user's quality metrics and budget. Tune scheduler shift or
+  guidance where supported, rank recorded trials, and review the videos before
+  recommending settings.
 license: OpenMDW-1.1
 ---
 
 <!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 SPDX-License-Identifier: OpenMDW-1.1 -->
 
-# I2V Recipe Search
+# I2V Step Reduction
 
-Search supported inference settings for the user's image-to-video cases. For example, test fewer denoising steps on a dashcam clip, compare each result with the baseline, and review the road motion before choosing a faster recipe. Deliver a table of measured trade-offs, the coverage of the search, and runnable settings for any reviewed choice.
+Find how many denoising steps you can cut for your image-to-video inputs while preserving the quality and motion you care about. Start from your model's baseline and compare lower step counts on the same image, prompt, and seed. If the runtime supports other sampler controls, such as scheduler shift, tune them alongside steps to see whether they recover quality. Report measured runtime, quality, and search coverage, then review the videos before choosing a recipe.
 
 ## When to use this skill
 
@@ -30,7 +31,7 @@ For existing records, go directly to [Rank recorded trials](#rank-recorded-trial
 1. **Identify what success means.** Record each starting image, complete prompt, negative prompt or explicit absence, seed, supported conditioning, and intended behavior. A single case is sufficient to tune that case. Cover more cases when the recipe must work across them.
 2. **Resolve the runtime and baseline.** Read [runtime integration and records](references/runtime-and-records.md). Pin the model revision, weights, runtime versions, compute placement, output format, and model-specific baseline. Check supported overrides and resolved scheduler settings. Verify the backend imports, CUDA is visible to the inference process, weights are accessible, and the output directory is writable before generation.
 3. **Choose what to measure.** Read [metrics and selection](references/metrics-and-selection.md). Record each metric's implementation and version, whether higher or lower is better, target, preprocessing, and cross-case aggregation. Use the user's metric or agree on a diagnostic. Matched RGB MSE and PSNR are optional pixel similarity metrics. User-supplied evaluators can score against the generated baseline, ground truth, an input, or without a target.
-4. **Declare the search and budget.** Choose supported parameter values close to the baseline and freeze the other controls. Check for fixed or coupled schedules. Estimate generation and evaluator costs separately. A pilot uses `cases × (1 + warm baseline repeats + candidates × candidate repeats)` generation requests, plus any extra warm-ups. Record the stop condition and update estimated wall time and GPU-hours from the first measurements.
+4. **Declare the search and budget.** Choose a few supported step counts below the baseline. Include the baseline shift to isolate the effect of fewer steps, then add supported shift or guidance values as useful. Freeze the other controls. If the checkpoint has a fixed schedule, check whether it offers a supported shorter schedule before planning live trials. Estimate generation and evaluator costs separately. A pilot uses `cases × (1 + warm baseline repeats + candidates × candidate repeats)` generation requests, plus any extra warm-ups. Record the stop condition and update estimated wall time and GPU-hours from the first measurements.
 
 Paths in links are relative to this file. Run the worked example from the repository root. For live runs, record the absolute path of the selected Python interpreter and artifact directory with each invocation.
 
