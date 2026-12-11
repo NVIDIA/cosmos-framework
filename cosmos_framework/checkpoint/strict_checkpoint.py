@@ -12,7 +12,7 @@ import torch.distributed.checkpoint as dcp
 from torch.distributed.checkpoint.default_planner import DefaultLoadPlanner
 from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict, set_model_state_dict
 
-from cosmos_framework.checkpoint.storage_reader import get_storage_reader
+from cosmos_framework.checkpoint.interactive.storage_reader import get_storage_reader
 from cosmos_framework.utils import log
 
 

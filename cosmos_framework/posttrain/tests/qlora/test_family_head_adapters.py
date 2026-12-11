@@ -30,7 +30,7 @@ from cosmos_framework.posttrain.tests.qlora.action_helpers import (
     SUBPROCESS_TIMEOUT_SECONDS,
     HeadTaskNet,
 )
-from cosmos_framework.utils.generator.lora import LoraInjectedLinear
+from cosmos_framework.runtime.transforms.lora import LoraInjectedLinear
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 LANGUAGE = {"backbone.0": (4, 3), "backbone.2": (4, 4)}
@@ -193,7 +193,7 @@ def test_fresh_process_head_reload_has_no_original_weights_quantizer_or_initiali
 import sys, torch
 from cosmos_framework.posttrain.tests.qlora.action_helpers import HeadTaskNet
 from cosmos_framework.posttrain.checkpoint import family_dense
-from cosmos_framework.utils.generator.lora import NativeLoRAMixin
+from cosmos_framework.runtime.transforms.lora import NativeLoRAMixin
 def forbidden(*args, **kwargs): raise AssertionError('original source/adapter initialization used')
 family_dense.load_adapter_weights = forbidden
 family_dense.effective_base_weight = forbidden

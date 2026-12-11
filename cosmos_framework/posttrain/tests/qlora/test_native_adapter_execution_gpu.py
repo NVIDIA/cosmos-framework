@@ -13,7 +13,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from cosmos_framework.configs.base.defaults.activation_checkpointing import ActivationCheckpointingConfig
-from cosmos_framework.model.generator.parallelize_vlm import apply_ac
+from cosmos_framework.model.reasoner.parallelize import apply_ac
 from cosmos_framework.posttrain.config.model import (
     NATIVE_ADAPTER_SAC_SAVE_OPS,
     NativeLoRAConfig,

@@ -12,7 +12,7 @@ from torch import nn
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 from torch.nn import functional as F
 
-from cosmos_framework.utils.generator.lora import LoraInjectedLinear
+from cosmos_framework.runtime.transforms.lora import LoraInjectedLinear
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 

@@ -4,7 +4,7 @@
 """Training callback that defers AOT compilation of the VAE tokenizer.
 
 The actual compilation logic lives in
-:meth:`~cosmos_framework.model.generator.tokenizers.wan2pt2_vae_4x16x16.Wan2pt2VAEInterface.compile_encode`.
+:meth:`~projects.cosmos3.cosmos3.tokenizers.wan2pt2_vae_4x16x16.Wan2pt2VAEInterface.compile_encode`.
 This module provides a :class:`CompileTokenizer` callback that invokes it
 at the right point during training (after ``compile_after_iterations``
 steps, to avoid NCCL timeouts during CUDA/cuDNN warm-up).
@@ -17,17 +17,22 @@ Typical config usage
         enabled=True,
         compile_after_iterations=3,
         warmup_resolutions=["256", "480", "720"],
+        warmup_shapes_hw=[(352, 640), (480, 640)],
     )
 """
 
+from __future__ import annotations
+
 from collections.abc import Sequence
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
 
-from cosmos_framework.utils import log
-from cosmos_framework.utils.callback import Callback
-from cosmos_framework.model.generator.omni_mot_model import OmniMoTModel
+from cosmos_framework.callbacks.base import Callback
+from cosmos_framework.runtime.logging import log
+
+if TYPE_CHECKING:
+    from cosmos_framework.trainer.pipelines.base import PipelineBase
 
 
 class CompileTokenizer(Callback):
@@ -48,7 +53,9 @@ class CompileTokenizer(Callback):
         mode: Literal["reduce-overhead", "max-autotune"] | None = "reduce-overhead",
         fullgraph: bool = False,
         dynamic: bool = False,
-    ):
+        warmup_shapes_hw: Sequence[tuple[int, int]] | None = None,
+        image_only: bool = False,
+    ) -> None:
         """
         Args:
             enabled: Master switch.  When ``False`` the callback is a
@@ -59,6 +66,11 @@ class CompileTokenizer(Callback):
             warmup_resolutions: Resolution keys (e.g. ``["256", "480", "720"]``)
                 to AOT-compile.  Should include every resolution used in
                 training.  Must be a non-empty list when *enabled* is ``True``.
+            warmup_shapes_hw: Additional pixel ``(height, width)`` shapes to
+                compile alongside the resolution buckets. Forwarded only when
+                configured, for compatibility with other tokenizer interfaces.
+            image_only: Compile only the first-frame variants for image-only runs.
+                Forwarded only when enabled, for compatibility with other tokenizer interfaces.
         """
         super().__init__()
         self.enabled: bool = enabled
@@ -70,10 +82,15 @@ class CompileTokenizer(Callback):
         self.warmup_resolutions: Sequence[str] | None = (
             None if warmup_resolutions is None else [str(resolution) for resolution in warmup_resolutions]
         )
+        # OmegaConf represents nested tuples as lists; restore immutable pairs.
+        self.warmup_shapes_hw: list[tuple[int, int]] | None = (
+            None if warmup_shapes_hw is None else [(height, width) for height, width in warmup_shapes_hw]
+        )
         self.backend: Literal["cudagraphs", "inductor"] = backend
         self.mode: Literal["reduce-overhead", "max-autotune"] | None = mode
         self.fullgraph: bool = fullgraph
         self.dynamic: bool = dynamic
+        self.image_only: bool = image_only
 
         if self.enabled:
             if self.warmup_resolutions is None:
@@ -82,7 +99,7 @@ class CompileTokenizer(Callback):
                 raise ValueError("warmup_resolutions must be a non-empty list when enabled, got an empty list")
 
     def on_training_step_start(
-        self, model: OmniMoTModel, data_batch: dict[str, torch.Tensor], iteration: int = 0
+        self, model: PipelineBase, data_batch: dict[str, torch.Tensor], iteration: int = 0
     ) -> None:
         """Called at the start of every training step.
 
@@ -90,7 +107,7 @@ class CompileTokenizer(Callback):
         via ``tokenizer.compile_encode``.
 
         Args:
-            model: The OmniMoTModel whose ``tokenizer_vision_gen`` will be compiled.
+            model: The PipelineBase whose ``tokenizer_vision_gen`` will be compiled.
             data_batch: Current training batch (unused, required by Callback API).
             iteration: Current training iteration (unused; we track our own counter
                 via ``skip_counter`` because this callback may be registered after
@@ -112,6 +129,11 @@ class CompileTokenizer(Callback):
 
         if self.skip_counter == self.compile_after_iterations:
             if self.warmup_resolutions is not None:
+                extra_kwargs: dict[str, list[tuple[int, int]] | bool] = {}
+                if self.warmup_shapes_hw is not None:
+                    extra_kwargs["warmup_shapes_hw"] = self.warmup_shapes_hw
+                if self.image_only:
+                    extra_kwargs["image_only"] = True
                 tokenizer.compile_encode(
                     self.warmup_resolutions,
                     output_dir=self.config.job.path_local,
@@ -119,6 +141,7 @@ class CompileTokenizer(Callback):
                     mode=self.mode,
                     fullgraph=self.fullgraph,
                     dynamic=self.dynamic,
+                    **extra_kwargs,
                 )
 
         self.skip_counter += 1

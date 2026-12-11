@@ -33,7 +33,7 @@ from cosmos_framework.posttrain.model.quantization.loader import (
     require_native_bf16_gpu,
     tensor_digest,
 )
-from cosmos_framework.utils.generator.lora import LoraInjectedLinear
+from cosmos_framework.runtime.transforms.lora import LoraInjectedLinear
 
 
 def family_tensor_record(tensor: torch.Tensor) -> dict:

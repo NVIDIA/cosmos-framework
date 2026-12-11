@@ -46,14 +46,14 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     import torch
 
+    from cosmos_framework.configs.base.config import load_config
     from cosmos_framework.posttrain.checkpoint.adapter import read_adapter_metadata
     from cosmos_framework.posttrain.checkpoint.family_dense import export_family_dense, export_family_unmerged
     from cosmos_framework.posttrain.entrypoints.action_common import load_factory, validate_config
     from cosmos_framework.posttrain.utils.determinism import enable_determinism
     from cosmos_framework.posttrain.utils.dist import destroy_process_group_if_initialized, init_local_process_group
     from cosmos_framework.posttrain.utils.qlora_metrics import record_qlora_phase
-    from cosmos_framework.utils import misc
-    from cosmos_framework.utils.config import load_config
+    from cosmos_framework.runtime.launch import process as misc
 
     read_adapter_metadata(args.checkpoint)
     config = load_config(args.config, ["--", *args.override])

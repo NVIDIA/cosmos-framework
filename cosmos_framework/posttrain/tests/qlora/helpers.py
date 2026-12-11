@@ -23,7 +23,7 @@ from cosmos_framework.posttrain.model.quantization import loader
 from cosmos_framework.posttrain.model.quantization.family import FamilyBackboneConfig, install_family_backbone
 from cosmos_framework.posttrain.roles.trainer.llm import LLMTrainer
 from cosmos_framework.posttrain.utils.rank_state import collect_rank_state
-from cosmos_framework.utils.generator.lora import LoraInjectedLinear, NativeLoRAMixin
+from cosmos_framework.runtime.transforms.lora import LoraInjectedLinear, NativeLoRAMixin
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[4]
 EXPORTER_BUILD = {"code_revision": "a" * 40, "wheel_sha256": "b" * 64}
@@ -281,7 +281,7 @@ VISION_END_TOKEN_ID = 119
 
 
 def tiny_qwen3_vl_config() -> Any:
-    from cosmos_framework.model.generator.reasoner.qwen3_vl.configuration_qwen3_vl import Qwen3VLConfig
+    from cosmos_framework.model.reasoner.qwen3_vl.configuration_qwen3_vl import Qwen3VLConfig
 
     return Qwen3VLConfig(
         text_config={

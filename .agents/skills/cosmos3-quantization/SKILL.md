@@ -13,9 +13,12 @@ description: >
   route of cosmos3-inference-generate-media and of the Reasoner / Action / Transfer cookbook
   notebooks (their skills follow in later rows) — nor for the framework's load-time
   --quantization-method flags.
+  Also use for local NVFP4 export of Nano and Super video checkpoints with a configurable FP8 generator tail.
 ---
 
-# Cosmos3 FP8 Quantization
+# Cosmos3 FP8 and NVFP4 Quantization
+
+For NVFP4 export, start with the [NVFP4 recipes](references/nvfp4.md). Choose Nano (six FP8 generator blocks by default) or Super (zero). Both use an FP8 reasoner and three A16 generator iterations at each end. Set `fp8_last_k_layers` to override the tail. The remaining sections describe FP8 export.
 
 One skill for part 2 of the retired quantization cookbook — making your own FP8 checkpoint: three variants (= the
 three notebooks) that share one API call and one output layout. The README (`references/quantization-readme.md`):
@@ -67,7 +70,7 @@ Before the first command of any variant — including a `DEMO=1` run:
 - Use to understand what the export contains (`hf_quant_config.json`, the
   `quantization_config.runtime.diffusion_step_policy` in `transformer/config.json`, the symlinked components) and how
   `DEMO=1` differs from a full calibration
-- Not for inference with a published or self-made FP8 checkpoint: `../cosmos3-inference-generate-media/SKILL.md` (Variant 1
+- Not for inference with a published or self-made FP8 checkpoint: [cosmos3-inference-generate-media skill](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-generate-media/SKILL.md) (Variant 1
   diffusers `COSMOS3_DIFFUSERS_PRECISION=fp8`, Variant 3 vLLM-Omni "Quantized Checkpoints", Variant 4 SGLang "FP8")
   and the Reasoner / Action / Transfer cookbook notebooks listed in the README reference's Inference table carry that
   route (their skills follow in later rows; "Serving the FP8 output" below)
@@ -78,9 +81,10 @@ Before the first command of any variant — including a `DEMO=1` run:
 
 ## Bundled assets
 
-| Asset  | Path | Used by                                                                                                                           |
-| ------ | ---- | --------------------------------------------------------------------------------------------------------------------------------- |
-| (none) | —    | the notebooks reference no files; calibration prompts and the I2V fallback images are datasets fetched at run time (item 3 above) |
+| Asset                     | Path                          | Used by                                                                                                                                 |
+| ------------------------- | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| (none)                    | —                             | the notebooks reference no files; calibration prompts and the I2V fallback images are datasets fetched at run time (item 3 above)       |
+| Transfer-Auto CPU fixture | `assets/transfer-auto-smoke/` | Variant 4 CPU check (`references/quantize-transfer-auto.md`): synthetic checkpoint, two calibration shard files and an export inspector |
 
 ## Model sizes vs GPU
 
@@ -96,7 +100,7 @@ Disk (§ 1 of every notebook): "You also need free disk for the Hugging Face che
 (each output is roughly the size of the bf16 source). Point `HF_HOME` at a large volume in the next step." Access
 (§ 1): "Use a Linux machine with an NVIDIA GPU, model access on Hugging Face, and either `uvx hf@latest auth login` or
 `HF_TOKEN` set." Skill note (not in the source): on one 80 GB or 94 GB GPU the Edge section is the single-GPU path this
-skill's eval exercises; Nano is unverified by any run of this skill. `../cosmos3-inference-generate-media/SKILL.md` measured
+skill's eval exercises; Nano is unverified by any run of this skill. [cosmos3-inference-generate-media skill](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-generate-media/SKILL.md) measured
 131.4 GB = 122.4 GiB of bf16 safetensors per 4-step student (a generate-media figure, not one of this skill's sources),
 so the 4-step students exceed such a GPU in bf16 by that measured figure; the 64B Super video checkpoint and the Super
 base models have no measured size in these sources (unknown) — attempt any Super section only to document the measured
@@ -339,6 +343,14 @@ The README's own "Run" command, quoted as text (retired `.ipynb`, no target here
 `cd "$FRAMEWORK_ROOT/.agents/skills/cookbooks/cosmos3/quantization"` then
 `DEMO=1 I2V_COND_DIR=/path/to/cond_images "$COSMOS3_QUANTIZE_VENV/bin/jupyter" nbconvert --to notebook --execute --output-dir "$RUN_ARTIFACTS" --ExecutePreprocessor.kernel_name=cosmos3-quantize --ExecutePreprocessor.timeout=7200 quantize_super_image2video.ipynb`.
 
+## Variant 4 — Nano Transfer-Auto (multiview)
+
+Reference: [`references/quantize-transfer-auto.md`](references/quantize-transfer-auto.md). This variant is not a
+notebook. `cosmos_framework/quantization/transfer_auto.py` calibrates through the native `OmniInference.generate` on
+request JSONL files (7 cameras, all 35 steps), optionally searches the weight scales, and exports 504 linears to
+static E4M3 from the BF16 source. Three commands: `calibrate`, `search`, `export`
+(`python -m cosmos_framework.quantization.transfer_auto <command>`). Read the reference before the first command.
+
 ## Demo vs. full runs (README)
 
 |                     | `DEMO=1` (default)              | `DEMO=0` (full calibration)                    |
@@ -429,13 +441,13 @@ checkpoint (and any backing HF cache) at its original absolute path inside Docke
 
 "**Runnable inference examples live in the other Cosmos3 cookbooks, not here.**" — today they are the inference skills:
 
-- `../cosmos3-inference-generate-media/SKILL.md` Variant 3 → [its vLLM-Omni reference § Quantized Checkpoints](../cosmos3-inference-generate-media/references/vllm-omni.md#quantized-checkpoints):
+- [cosmos3-inference-generate-media skill](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-generate-media/SKILL.md) Variant 3 → [its vLLM-Omni reference § Quantized Checkpoints](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-generate-media/references/vllm-omni.md#quantized-checkpoints):
   the `FP8_MODEL_DIR` / `FP8_SOURCE_DIR` mounts for a generated output, the table mapping `edge-fp8`, `nano-fp8`,
   `super-fp8`, `super-t2i-fp8`, `super-t2i-distilled-fp8`, `super-i2v-fp8`, `super-i2v-distilled-fp8` to their
   `SERVED_MODEL`, and the shared `vllm serve "$FP8_MODEL_DIR" --served-model-name "$SERVED_MODEL"` launch. Variant 1
-  → [its diffusers reference § Quantized Checkpoints (FP8)](../cosmos3-inference-generate-media/references/diffusers.md#quantized-checkpoints-fp8):
+  → [its diffusers reference § Quantized Checkpoints (FP8)](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-generate-media/references/diffusers.md#quantized-checkpoints-fp8):
   `COSMOS3_DIFFUSERS_PRECISION=fp8`; "Optional: point `COSMOS3_FP8_MODEL_PATH` at a local Diffusers checkpoint
-  directory." Variant 4 → [its SGLang reference § FP8](../cosmos3-inference-generate-media/references/sglang.md#fp8): "To
+  directory." Variant 4 → [its SGLang reference § FP8](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-generate-media/references/sglang.md#fp8): "To
   serve a checkpoint you quantized yourself, pass its local directory to `--model-path`. If the server runs in
   Docker, mount that directory and use its path inside the container."
 - The Reasoner, Action and Transfer cookbooks' vLLM / vLLM-Omni notebooks keep their "Quantized Checkpoints"
@@ -453,6 +465,7 @@ the top). Do not look for the notebooks; these files replace them.
 | `references/quantize-cosmos3.md`           | Variant 1 — the former `quantize_cosmos3.ipynb`: Edge, Nano and Super video models (`t2v`)                                                                |
 | `references/quantize-super-text2image.md`  | Variant 2 — the former `quantize_super_text2image.ipynb`: Super Text-to-Image base and 4-step distilled (`t2i`)                                           |
 | `references/quantize-super-image2video.md` | Variant 3 — the former `quantize_super_image2video.ipynb`: Super Image-to-Video base and 4-step distilled (`i2v`), conditioning images                    |
+| `references/quantize-transfer-auto.md`     | Variant 4 — Nano Transfer-Auto recipe (`cosmos_framework/quantization/transfer_auto.py`): calibrate, weight-scale search, export; 504 linears; MAPS       |
 | `../cookbooks/cosmos3/README.md`           | Shared environment setup guide (Cosmos Framework section, system packages, vLLM / vLLM-Omni server install); not part of this skill                       |
 
 Origin: the retired cookbooks/cosmos3/quantization notebooks and README of the public cosmos-framework repository
@@ -490,10 +503,10 @@ Skill notes (not in the source) unless a sentence is quoted:
 
 ## Related skills
 
-| Skill                                          | When to use                                                                                                          |
-| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `../cosmos3-setup/SKILL.md`                    | Framework checkout; the pinned uv is installed by the first line of Setup (once)                                     |
-| `../cosmos3-env-troubleshoot/SKILL.md`         | CUDA / import / library failures during `uv sync` or the GPU check                                                   |
-| `../cosmos3-inference-generate-media/SKILL.md` | Serve the FP8 output or a published FP8 checkpoint (Variant 1 diffusers, Variant 3 vLLM-Omni, Variant 4 SGLang)      |
-| `../cosmos3-inference/SKILL.md`                | Framework-native inference, including the load-time `--quantization-method` flags that are distinct from this export |
-| `../cosmos3-skill-authoring/SKILL.md`          | Editing this skill's eval cases                                                                                      |
+| Skill                                                                                                                                 | When to use                                                                                                          |
+| ------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `../cosmos3-setup/SKILL.md`                                                                                                           | Framework checkout; the pinned uv is installed by the first line of Setup (once)                                     |
+| `../cosmos3-env-troubleshoot/SKILL.md`                                                                                                | CUDA / import / library failures during `uv sync` or the GPU check                                                   |
+| [cosmos3-inference-generate-media skill](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-generate-media/SKILL.md) | Serve the FP8 output or a published FP8 checkpoint (Variant 1 diffusers, Variant 3 vLLM-Omni, Variant 4 SGLang)      |
+| `../cosmos3-inference/SKILL.md`                                                                                                       | Framework-native inference, including the load-time `--quantization-method` flags that are distinct from this export |
+| `../cosmos3-skill-authoring/SKILL.md`                                                                                                 | Editing this skill's eval cases                                                                                      |

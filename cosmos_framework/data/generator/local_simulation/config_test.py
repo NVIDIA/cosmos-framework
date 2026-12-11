@@ -6,8 +6,8 @@
 import pytest
 from omegaconf import OmegaConf
 
-from cosmos_framework.data.generator.local_simulation import resume
-from cosmos_framework.data.generator.local_simulation.config import make_local_experiment_config
+from cosmos_framework.datasets.generator.local_simulation import resume
+from cosmos_framework.datasets.generator.local_simulation.config import make_local_experiment_config
 from cosmos_framework.utils.lazy_config import instantiate
 
 pytestmark = [pytest.mark.level(0), pytest.mark.gpus(0)]

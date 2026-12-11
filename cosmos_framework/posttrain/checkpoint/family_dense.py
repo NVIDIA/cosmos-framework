@@ -46,7 +46,7 @@ from cosmos_framework.posttrain.checkpoint.dense_adapter import (
 from cosmos_framework.posttrain.checkpoint.io import atomic_write_json, fsync_directory
 from cosmos_framework.posttrain.checkpoint.provenance import checkpoint_inventory_signature
 from cosmos_framework.posttrain.model.quantization.loader import tensor_digest
-from cosmos_framework.utils.generator.lora import LoraInjectedLinear, NativeLoRAMixin
+from cosmos_framework.runtime.transforms.lora import LoraInjectedLinear, NativeLoRAMixin
 
 FAMILY_DENSE_MANIFEST = "cosmos_family_dense_export.json"
 FAMILY_DENSE_PROTOCOL = "cosmos.native-family-dense-export.v1"

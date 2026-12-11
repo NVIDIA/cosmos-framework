@@ -4,7 +4,7 @@
 import pytest
 import torch
 
-from cosmos_framework.model.generator.mot.diffusion_cache import DiffusionCache
+from cosmos_framework.inference.optimization.diffusion_cache import DiffusionCache
 
 
 def _const_indicator(value: float = 1.0) -> list[torch.Tensor]:

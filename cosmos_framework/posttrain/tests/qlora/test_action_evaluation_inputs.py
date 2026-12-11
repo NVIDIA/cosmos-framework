@@ -366,7 +366,7 @@ def test_entrypoints_install_wrapper_before_objective_captures_packer(tmp_path, 
     from cosmos_framework.posttrain.entrypoints import action_common, action_eval, action_sft
     from cosmos_framework.posttrain.model.alpamayo.sft import AlpamayoSFTPacker
     from cosmos_framework.posttrain.utils import determinism, entry
-    from cosmos_framework.utils import misc
+    from cosmos_framework.runtime.launch import process as misc
 
     config = cfg()
     config.rl.seed = 17

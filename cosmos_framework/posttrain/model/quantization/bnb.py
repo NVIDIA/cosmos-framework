@@ -16,7 +16,7 @@ import torch.nn.functional as F
 
 from cosmos_framework.posttrain.config.model import NF4_BLOCK_SIZE
 from cosmos_framework.posttrain.model.quantization import check_bitsandbytes_version
-from cosmos_framework.utils.generator.lora import NativeLoRAMixin
+from cosmos_framework.runtime.transforms.lora import NativeLoRAMixin
 
 
 @cache

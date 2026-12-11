@@ -39,7 +39,7 @@ def run(
     from cosmos_framework.posttrain.utils.determinism import enable_determinism
     from cosmos_framework.posttrain.utils.gr00t_evaluation_backbone import install_reuse, observations
     from cosmos_framework.posttrain.utils.qlora_metrics import record_qlora_phase
-    from cosmos_framework.utils import misc
+    from cosmos_framework.runtime.launch import process as misc
 
     start = time.monotonic()
     rl = validate_config(config)
@@ -129,7 +129,7 @@ def run(
 
 
 def main():
-    from cosmos_framework.utils.config import load_config
+    from cosmos_framework.configs.base.config import load_config
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)

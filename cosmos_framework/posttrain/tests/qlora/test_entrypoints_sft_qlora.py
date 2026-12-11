@@ -192,10 +192,10 @@ def test_native_adapter_driver_enables_strict_before_cuda_process_group(monkeypa
 @pytest.mark.parametrize("quantized", [False, True])
 @pytest.mark.parametrize("resumed", [False, True])
 def test_native_adapter_worker_enables_strict_before_construction_and_resume(monkeypatch, quantized, resumed):
+    from cosmos_framework.configs.base import config as config_loader
     from cosmos_framework.posttrain.control.checkpointing import CheckpointLifecycle
     from cosmos_framework.posttrain.roles.env import sft as data_env
     from cosmos_framework.posttrain.utils import determinism
-    from cosmos_framework.utils import config as config_loader
 
     config = make_config()
     config.rl.validation.enabled = False
@@ -262,7 +262,7 @@ def test_resume_rejects_a_different_determinism_mode_before_loading(tmp_path):
 
 
 def test_adapter_contract_survives_typed_dotlist_round_trip() -> None:
-    from cosmos_framework.utils.config_helper import override
+    from cosmos_framework.configs.base.config import override
 
     config = make_config()
     restored = override(config, ["--", f"rl.max_steps={config.rl.max_steps}"])
@@ -295,7 +295,7 @@ def test_resume_rejects_run_extension_when_it_changes_the_cosine_horizon(tmp_pat
 
 
 def test_cli_loaded_config_preflights_resume_without_dataclass_assumptions(tmp_path: Path) -> None:
-    from cosmos_framework.utils.config import load_config
+    from cosmos_framework.configs.base.config import load_config
 
     recipe = "cosmos_framework/posttrain/configs/sft_qwen3_vl_8b_qlora.py"
     options = ["--", "rl.max_steps=3", "rl.lr_schedule.cycle_steps=3", "rl.optimizer.warmup_steps=1"]
@@ -524,7 +524,7 @@ def _patch_construction(monkeypatch: pytest.MonkeyPatch, config: Any, events: li
     from cosmos_framework.posttrain.algorithm import sft as sft_algorithm
     from cosmos_framework.posttrain.config import build
     from cosmos_framework.posttrain.data.packer import sft as packer_module
-    from cosmos_framework.utils import misc
+    from cosmos_framework.runtime.launch import process as misc
 
     monkeypatch.setattr(sft, "sft_policy_source", lambda _config: ("/verified/snapshot", False))
     monkeypatch.setattr(packer_module, "build_sft_packer", lambda *args, **kwargs: _packer(config))
@@ -619,7 +619,7 @@ def test_native_entrypoint_resume_restores_real_cursor_optimizer_and_rng(tmp_pat
     from cosmos_framework.posttrain.model.quantization.loader import MODEL_IDENTITY_FORMAT, resolved_execution_policy
     from cosmos_framework.posttrain.roles.env.sft import build_sft_env
     from cosmos_framework.posttrain.tests.qlora.helpers import adapter_values, tiny_objective
-    from cosmos_framework.utils import misc
+    from cosmos_framework.runtime.launch import process as misc
 
     config = make_config()
     config.rl.grad_accum = 1

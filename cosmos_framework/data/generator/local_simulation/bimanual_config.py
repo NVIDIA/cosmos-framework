@@ -61,7 +61,7 @@ def make_bimanual_local_dataloader(
     retained. Stage-specific rendering choices remain a Framework concern and
     do not require users to author separate source tiers.
     """
-    from cosmos_framework.data.generator.local_simulation.dataloader import (
+    from cosmos_framework.datasets.generator.local_simulation.dataloader import (
         LocalSimulationDataLoader,
         LocalSimulationJointDataLoader,
     )

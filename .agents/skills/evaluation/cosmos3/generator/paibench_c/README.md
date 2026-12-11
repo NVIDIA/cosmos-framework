@@ -20,6 +20,13 @@ All modalities also report DOVER video quality. Each modality generates 121 fram
 
 ## Quick Start
 
+From a Cosmos Framework checkout, `run_paibench_c.sh` automatically reuses the containing
+checkout regardless of the working directory or symlink used to invoke it. Relocated Cosmos
+layouts (`evaluation/cosmos3/...`, `skills/evaluation/cosmos3/...`,
+`.agents/skills/evaluation/cosmos3/...`, legacy `cookbooks/cosmos3`) and standalone copies
+remain supported (a nested tree inside a Framework checkout still defaults to the outer
+checkout). Set `COSMOS3_REPO` to target a specific checkout or clone destination in any layout.
+
 ```bash
 # Set your HuggingFace token once (needed for gated model and dataset downloads)
 export HF_TOKEN=hf_...
@@ -54,6 +61,13 @@ SKIP_GEN=1 bash run_paibench_c.sh
 
 Alternatively, open `run_with_cosmos_framework.ipynb` for an interactive step-by-step walkthrough
 with inline video previews and metric display.
+
+Before scoring, the shell launcher checks that each modality's `videos/` directory
+contains exactly one MP4 per task in its `input.jsonl`. For evaluation-only runs
+without that manifest, the launcher uses the first `PAIBENCH_C_NUM_SAMPLES` tasks
+in sorted task-ID order. It rejects missing, extra, or duplicate task IDs
+and MP4s below the same 50 KB threshold used during generation. Each task
+also needs its reference video and caption in the evaluation dataset.
 
 ## Files
 

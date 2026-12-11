@@ -24,7 +24,7 @@ from cosmos_framework.posttrain.model.quantization.loader import (
     tensor_digest,
     validate_runtime,
 )
-from cosmos_framework.utils.generator.lora import LoraInjectedLinear, NativeLoRAMixin
+from cosmos_framework.runtime.transforms.lora import LoraInjectedLinear, NativeLoRAMixin
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 

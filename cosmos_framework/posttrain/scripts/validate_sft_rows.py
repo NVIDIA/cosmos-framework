@@ -967,7 +967,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error(f"unknown argument(s) {unknown}; overrides belong after `--`")
     opts = [item for item in rest if "=" in item]
 
-    from cosmos_framework.utils.config import load_config
+    from cosmos_framework.configs.base.config import load_config
 
     config = load_config(args.config, ["--", *opts])
     return validate_from_config(

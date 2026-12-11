@@ -31,7 +31,7 @@ from cosmos_framework.posttrain.tests.qlora.action_helpers import (
     export_family_artifact,
     prepare_family_artifact,
 )
-from cosmos_framework.utils.generator.lora import LoraInjectedLinear
+from cosmos_framework.runtime.transforms.lora import LoraInjectedLinear
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
@@ -88,7 +88,7 @@ import sys, torch
 from cosmos_framework.posttrain.tests.qlora.action_helpers import AliasedTaskNet
 from cosmos_framework.posttrain.checkpoint import family_dense, adapter
 from cosmos_framework.posttrain.model.quantization import family
-from cosmos_framework.utils.generator.lora import NativeLoRAMixin
+from cosmos_framework.runtime.transforms.lora import NativeLoRAMixin
 def forbidden(*a, **k): raise AssertionError('original source, quantizer or adapter initialization called')
 adapter.load_adapter_weights = forbidden
 family_dense.load_adapter_weights = forbidden

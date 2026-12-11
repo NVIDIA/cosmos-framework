@@ -153,7 +153,7 @@ run_training_phase() {
         "--node-rank=${NODE_RANK}" \
         "--master-addr=${MASTER_ADDR}" \
         "--master-port=${MASTER_PORT}" \
-        -m cosmos_framework.scripts._train \
+        -m cosmos_framework.scripts.training.train_yaml \
         -o "${invocation_root}" \
         --config-file "${config_path}" \
         "${resume_option}" \

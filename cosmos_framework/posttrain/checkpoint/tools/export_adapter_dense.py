@@ -38,6 +38,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         raise ValueError("--max-shard-size-bytes must be positive")
     if os.environ.get("WORLD_SIZE") != "1" or os.environ.get("RANK") != "0":
         raise ValueError("dense native export requires torchrun with one process")
+    from cosmos_framework.configs.base.config import load_config
     from cosmos_framework.posttrain.checkpoint.adapter import read_adapter_metadata
     from cosmos_framework.posttrain.checkpoint.dense_adapter import export_dense_adapter
     from cosmos_framework.posttrain.config.build import build_backbone
@@ -47,8 +48,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     from cosmos_framework.posttrain.utils.determinism import enable_determinism
     from cosmos_framework.posttrain.utils.dist import destroy_process_group_if_initialized, init_local_process_group
     from cosmos_framework.posttrain.utils.qlora_metrics import record_qlora_phase
-    from cosmos_framework.utils import misc
-    from cosmos_framework.utils.config import load_config
+    from cosmos_framework.runtime.launch import process as misc
 
     read_adapter_metadata(args.checkpoint)  # Fail before allocating the base.
     config = load_config(args.config, ["--", *args.override])

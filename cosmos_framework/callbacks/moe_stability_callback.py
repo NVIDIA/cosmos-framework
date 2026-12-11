@@ -125,7 +125,10 @@ Buffer ownership
   ExpertHeatmap's reset cycle.
 """
 
+from __future__ import annotations
+
 import math
+from typing import Any
 
 # Fraction of uniform fair-share below which an expert is considered "dead" (e.g. 0.1 → < 10% of K/N).
 DEAD_EXPERT_THRESHOLD_MULTIPLIER = 0.1
@@ -135,15 +138,19 @@ DEAD_EXPERT_THRESHOLD_MULTIPLIER = 0.1
 # MoE block when accumulating router entropy.
 ENTROPY_EPSILON = 1e-9
 
+from typing import TYPE_CHECKING
+
 import torch
 import wandb
 from torch.distributed.tensor import DTensor, Partial
 
 from cosmos_framework.callbacks.every_n import EveryN
-from cosmos_framework.model._base import ImaginaireModel
-from cosmos_framework.trainer import ImaginaireTrainer
-from cosmos_framework.utils import distributed
-from cosmos_framework.model.generator.reasoner.qwen3_vl_moe.qwen3_vl_moe import Qwen3VLMoeTextSparseMoeBlock
+from cosmos_framework.trainer.pipelines.base import PipelineBase
+
+if TYPE_CHECKING:
+    from cosmos_framework.trainer.trainer import Trainer
+from cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe import Qwen3VLMoeTextSparseMoeBlock
+from cosmos_framework.parallelism import context as distributed
 
 
 def _effective_experts(
@@ -415,7 +422,7 @@ def compute_loss_free_bias_metrics(vfm: torch.nn.Module) -> dict[str, torch.Tens
     }
 
 
-def compute_moe_param_counts(text_config) -> tuple[int, int, int]:
+def compute_moe_param_counts(text_config: Any) -> tuple[int, int, int]:
     """Analytically derive ``(per_expert_params, shared_params, num_experts)`` for the
     Effective Parameters metric, purely from the LLM (generator) text config.
 
@@ -512,7 +519,7 @@ class MoEStabilityCallback(EveryN):
         every_n (int): Logging interval in training steps.
     """
 
-    def __init__(self, every_n: int = 250):
+    def __init__(self, every_n: int = 250) -> None:
         super().__init__(every_n=every_n)
         # Static parameter counts for the Effective Parameters metric, computed lazily
         # on the first logging step (on rank 0) and cached thereafter.
@@ -522,8 +529,8 @@ class MoEStabilityCallback(EveryN):
 
     def every_n_impl(
         self,
-        trainer: ImaginaireTrainer,
-        model: ImaginaireModel,
+        trainer: Trainer,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,

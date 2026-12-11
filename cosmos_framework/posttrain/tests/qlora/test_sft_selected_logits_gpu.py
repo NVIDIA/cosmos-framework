@@ -30,7 +30,7 @@ def test_native_selected_head_preserves_quantized_backbone_and_adapter_gradients
     from cosmos_framework.posttrain.config.model import NativeLoRAConfig
     from cosmos_framework.posttrain.model.quantization.loader import quantized_state_record
     from cosmos_framework.posttrain.utils.determinism import enable_determinism
-    from cosmos_framework.utils.generator.lora import LoraInjectedLinear
+    from cosmos_framework.runtime.transforms.lora import LoraInjectedLinear
 
     enable_determinism(strict=True)
     device = torch.device("cuda", torch.cuda.current_device())

@@ -237,8 +237,8 @@ def test_paired_recipes_preserve_objective_data_processor_and_schedule(monkeypat
 
 
 def test_native_recipe_dotlist_roundtrip_keeps_typed_adapter_config():
+    from cosmos_framework.configs.base.config import override
     from cosmos_framework.posttrain.configs.sft_qwen3_vl_8b_qlora import make_config
-    from cosmos_framework.utils.config_helper import override
 
     config = override(
         make_config(),

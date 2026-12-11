@@ -21,7 +21,7 @@ from cosmos_framework.posttrain.model.checkpoint import build_adapter_checkpoint
 from cosmos_framework.posttrain.model.quantization.loader import MODEL_IDENTITY_FORMAT, resolved_execution_policy
 from cosmos_framework.posttrain.tests.qlora.helpers import EXPORTER_BUILD, TinyDenseAdapterModel, export_dense
 from cosmos_framework.posttrain.utils import adapter_source
-from cosmos_framework.utils.generator.lora import LoraInjectedLinear
+from cosmos_framework.runtime.transforms.lora import LoraInjectedLinear
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 BUILD = EXPORTER_BUILD
@@ -31,12 +31,12 @@ BUILD = EXPORTER_BUILD
 def test_cli_records_export_interval_and_preserves_primary_failure(tmp_path, monkeypatch, failure):
     from safetensors import torch as safetensors_torch
 
+    from cosmos_framework.configs.base import config as config_utils
     from cosmos_framework.posttrain.checkpoint.tools import export_adapter_dense as cli
     from cosmos_framework.posttrain.config import build as model_build
     from cosmos_framework.posttrain.data.packer import sft as packer_build
     from cosmos_framework.posttrain.entrypoints import sft
     from cosmos_framework.posttrain.utils import adapter_identity, determinism, dist, qlora_metrics
-    from cosmos_framework.utils import config as config_utils
 
     net, source, checkpoint = fixture(tmp_path)
     output, journal = tmp_path / "dense", tmp_path / "memory.jsonl"

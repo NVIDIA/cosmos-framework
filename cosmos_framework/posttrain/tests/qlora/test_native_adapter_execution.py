@@ -15,7 +15,7 @@ from torch import nn
 from torch.utils.checkpoint import CheckpointPolicy
 
 from cosmos_framework.configs.base.defaults.activation_checkpointing import ActivationCheckpointingConfig
-from cosmos_framework.model.generator import parallelize_vlm
+from cosmos_framework.model.reasoner import parallelize as parallelize_vlm
 from cosmos_framework.posttrain.config.model import (
     NATIVE_ADAPTER_SAC_SAVE_OPS,
     NativeLoRAConfig,

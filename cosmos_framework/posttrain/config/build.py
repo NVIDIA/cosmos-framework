@@ -621,7 +621,7 @@ def build_optimizer(
         # and opts the native fused expert tensors into a local expert-shard path. Router weights
         # and coupled 2-D fusions stay on AdamW unless a future model capability declares their
         # matrix semantics explicitly.
-        from cosmos_framework.utils.generator.muon_with_aux_adamw import MuonWithAuxAdamW
+        from cosmos_framework.trainer.optimization.muon_with_aux_adamw import MuonWithAuxAdamW
 
         optimizer = MuonWithAuxAdamW(
             params,

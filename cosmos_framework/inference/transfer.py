@@ -13,7 +13,7 @@ import av
 import torch
 from torchvision.transforms import InterpolationMode
 
-from cosmos_framework.data.generator.sequence_packing import SequencePlan
+from cosmos_framework.data.sequence_packing.common.sequence import SequencePlan
 from cosmos_framework.inference.args import (
     BlurTransferArgs,
     EdgeTransferArgs,
@@ -23,6 +23,7 @@ from cosmos_framework.inference.args import (
     TransferArgs,
     TransferHintKey,
 )
+from cosmos_framework.inference.common.args import MAX_SEED
 from cosmos_framework.inference.inference import _fallback_seed, _get_prompt_sample_data
 from cosmos_framework.inference.transfer_preprocessing import (
     TransferGeometry,
@@ -41,9 +42,10 @@ from cosmos_framework.inference.vision import (
     read_and_resize_media,
     uint8_to_normalized_float,
 )
-from cosmos_framework.model.generator.omni_mot_model import OmniMoTModel, VelocityPostprocess
-from cosmos_framework.model.generator.reasoner.qwen3_vl.utils import _SYSTEM_PROMPT_TRANSFER
-from cosmos_framework.model.generator.utils.data_and_condition import GenerationDataClean
+from cosmos_framework.inference.sampling.velocity_postprocess import VelocityPostprocess
+from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline as OmniMoTModel
+from cosmos_framework.data.reasoner.processors.qwen3_vl import _SYSTEM_PROMPT_TRANSFER
+from cosmos_framework.data.generator.conditioning.data_and_condition import GenerationDataClean
 from cosmos_framework.utils import log
 
 
@@ -127,7 +129,7 @@ def apply_transfer_control_augmentor(
     preset_blur_strength: PresetBlurStrength,
 ) -> torch.Tensor:
     """Compute edge/blur transfer controls on the fly from uint8 input frames."""
-    from cosmos_framework.data.generator.augmentors.transfer_control_input.control_input import (
+    from cosmos_framework.datasets.generator.augmentors.transfer_control_input.control_input import (
         AddControlInputBlur,
         AddControlInputEdge,
     )
@@ -1040,7 +1042,8 @@ def generate_transfer_sample(
                 control_guidance=sample_args.control_guidance,
                 control_guidance_interval=sample_args.control_guidance_interval,
             ),
-            seed=[seed + chunk_id],
+            # Wrap so a seed near the top of the accepted range stays valid for later chunks.
+            seed=[(seed + chunk_id) % (MAX_SEED + 1)],
             n_sample=1,
             has_negative_prompt=negative_prompt is not None,
             num_steps=sample_args.num_steps,

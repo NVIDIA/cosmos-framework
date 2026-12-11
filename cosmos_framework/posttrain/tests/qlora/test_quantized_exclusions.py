@@ -19,7 +19,7 @@ from cosmos_framework.posttrain.config.model import (
 )
 from cosmos_framework.posttrain.model.quantization import initialization, loader
 from cosmos_framework.posttrain.tests.qlora.helpers import make_lifecycle_fixture
-from cosmos_framework.utils.generator.lora import LoraInjectedLinear
+from cosmos_framework.runtime.transforms.lora import LoraInjectedLinear
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 

@@ -1,0 +1,10 @@
+# Created on the machine that runs the recipe. Do not commit them.
+data/
+metadata/
+seg/
+prepared/
+outputs/
+report/
+.venv/
+.venv-prep/
+*.mp4

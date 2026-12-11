@@ -30,7 +30,7 @@ from cosmos_framework.posttrain.config.model import (
     quantization_config_identity,
     validate_quantized_linear_execution,
 )
-from cosmos_framework.utils.generator.lora import LoraInjectedLinear, NativeLoRAMixin
+from cosmos_framework.runtime.transforms.lora import LoraInjectedLinear, NativeLoRAMixin
 
 PROFILE = NATIVE_ADAPTER_TARGET_PROFILE
 
@@ -510,7 +510,7 @@ def require_native_bf16_gpu(device: torch.device, purpose: str) -> None:
         raise ValueError(f"{purpose} requires a CUDA GPU with compute capability 8.0+ and BF16 kernels")
     props = torch.cuda.get_device_properties(device)
     if "A100" not in props.name or props.total_memory < 79_000_000_000:
-        from cosmos_framework.utils import log
+        from cosmos_framework.runtime.logging import log
 
         log.warning(f"{purpose} is tested on A100 80GB only; running on untested {props.name}")
 

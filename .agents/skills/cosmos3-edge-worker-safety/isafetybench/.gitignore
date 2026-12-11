@@ -1,0 +1,8 @@
+# Created on the machine that runs the recipe. Do not commit them.
+work/
+outputs/
+checkpoints/
+.hf_cache/
+results/
+report/
+*.mp4

@@ -6,7 +6,7 @@
 import pytest
 import torch
 
-from cosmos_framework.model.generator.mot import flex_attention as module
+from cosmos_framework.model.attention.flex import torch_backend as module
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 

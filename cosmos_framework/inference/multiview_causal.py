@@ -51,18 +51,27 @@ from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
-from cosmos_framework.data.generator.augmentors.duration_fps_text_timestamps import DurationFPSTextTimeStamps
-from cosmos_framework.data.generator.augmentors.resolution_text_info import ResolutionTextInfo
-from cosmos_framework.data.generator.augmentors.text_tokenizer import (
+from cosmos_framework.contracts.inference import ARGenerationInputs
+from cosmos_framework.data.generator.conditioning.replica_partition import WorkUnit, run_units_locally
+from cosmos_framework.data.generator.processors.multiview import (
+    MultiviewDecode,
+    iter_multiview_video_by_view,
+    pad_multiview_view_video,
+    require_multiview_tensor_by_view,
+    slice_multiview_view_frames,
+)
+from cosmos_framework.datasets.generator.augmentors.duration_fps_text_timestamps import DurationFPSTextTimeStamps
+from cosmos_framework.datasets.generator.augmentors.resolution_text_info import ResolutionTextInfo
+from cosmos_framework.datasets.generator.augmentors.text_tokenizer import (
     _SYSTEM_PROMPT_AV_MULTIVIEW_TRANSFER,
     _SYSTEM_PROMPT_TRANSFER,
 )
-from cosmos_framework.data.generator.multiview.camera_attributes import CAMERA_VIEW_MAPPING
-from cosmos_framework.data.generator.multiview.caption_chunks import (
+from cosmos_framework.datasets.generator.multiview.camera_attributes import CAMERA_VIEW_MAPPING
+from cosmos_framework.datasets.generator.multiview.caption_chunks import (
     MultiviewCaptionChunk,
     view_caption_texts,
 )
-from cosmos_framework.data.generator.multiview.caption_chunks import (
+from cosmos_framework.datasets.generator.multiview.caption_chunks import (
     load_multiview_caption_chunks_per_view as load_caption_chunks,
 )
 from cosmos_framework.inference.args import CAUSAL_MULTIVIEW_ROLLING_EXPORT_OVERRIDES, OmniSampleArgs
@@ -90,23 +99,17 @@ from cosmos_framework.inference.multiview import (
     _get_multiview_control_pixel_frames,
     get_multiview_sample_data,
 )
-from cosmos_framework.model.generator.mot.replica_partition import WorkUnit, run_units_locally
-from cosmos_framework.model.generator.utils.rolling_kv.rolling_prompt import (
+from cosmos_framework.inference.pipelines.interactive.ar_multiview_joint import sample_joint_ar
+from cosmos_framework.inference.pipelines.interactive.ar_video import iter_ar_latents_from_batch
+from cosmos_framework.model.mot.causal.rolling_kv.rolling_prompt import (
     RollingPromptSchedule,
     RollingPromptSegment,
 )
 from cosmos_framework.utils import log
-from cosmos_framework.utils.generator.multiview import (
-    MultiviewDecode,
-    iter_multiview_video_by_view,
-    pad_multiview_view_video,
-    require_multiview_tensor_by_view,
-    slice_multiview_view_frames,
-)
 
 if TYPE_CHECKING:
     from cosmos_framework.inference.inference import OmniInference
-    from cosmos_framework.model.generator.omni_mot_causal_model import OmniMoTCausalModel
+    from cosmos_framework.trainer.pipelines.interactive.pipeline import InteractiveMoTPipeline as OmniMoTCausalModel
 
 __all__ = [
     "CausalMultiviewResult",
@@ -347,7 +350,8 @@ def generate_rgb_chunk(
     # Each camera is one row of the decode batch, so the cached decoder carries every camera's
     # causal state from one chunk to the next instead of decoding the camera-major chunk as one clip.
     with model.tokenizer_vision_gen.use_cached_decoder():
-        for output in model.iter_samples_from_batch_autoregressive(
+        for output in iter_ar_latents_from_batch(
+            model,
             data,
             mode="video_transfer",
             guidance=1.0 if is_student else sample.guidance,
@@ -477,6 +481,9 @@ def generate_rolling_sample(
                 if sample.multiview.load_caption_from_data
                 else [MultiviewCaptionChunk(index=0, frame_start=0, frame_end=sample.num_frames, prompt=sample.prompt)]
             )
+            first_ranges = chunks[0].frame_ranges_by_camera or {}
+            if any(start != 0 for start, _ in first_ranges.values()):
+                raise ValueError("Rolling RGB/LiDAR inputs must share a source window starting at frame zero.")
             source_start = chunks[0].frame_start
             # Spans outside the requested prefix cannot establish its caption coverage.
             chunks = [chunk for chunk in chunks if chunk.frame_start < source_start + sample.num_frames]
@@ -693,6 +700,22 @@ def _decode_joint_outputs(
 
 
 @torch.no_grad()
+def _joint_from_batch(model, data, *, has_negative_prompt, **sampling_options):
+    plans, captions, clean = model.prepare_multiview_transfer_ar_batch(data)
+    conditional, unconditional = model.pipeline._get_inference_text_tokens(data, has_negative_prompt, captions)
+    inputs = ARGenerationInputs(
+        gen_data_clean=clean,
+        cond_text_tokens=conditional,
+        uncond_text_tokens=unconditional,
+        sequence_plans=plans,
+        rolling_prompt_schedule=data.get("rolling_prompt_schedule"),
+    )
+    on_prepared = data.pop("_on_ar_inputs_prepared", None)
+    if on_prepared is not None:
+        on_prepared()
+    return sample_joint_ar(model, inputs, **sampling_options)
+
+
 def generate_joint_chunk(
     model: OmniMoTCausalModel, sample: OmniSampleArgs, data: dict[str, Any], *, save_latents: bool = False
 ) -> dict[str, torch.Tensor]:
@@ -700,8 +723,8 @@ def generate_joint_chunk(
     is_student = model.config.fixed_step_sampler_config is not None
     # Sampling rewrites data["lidar"] into batched clips; keep the original control for the result.
     lidar_control = data["lidar"][0].detach().cpu()  # [Cl,F_lidar,Hl,Wl]
-    outputs = model.generate_joint_samples_from_batch_autoregressive(
-        data,
+    outputs = _joint_from_batch(
+        model, data,
         guidance=sample.guidance,
         seed=sample.seed if sample.seed is not None else _fallback_seed(sample),
         num_steps=sample.num_steps,

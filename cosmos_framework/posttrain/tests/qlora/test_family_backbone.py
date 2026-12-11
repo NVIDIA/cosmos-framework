@@ -32,7 +32,7 @@ from cosmos_framework.posttrain.tests.qlora.helpers import (
     install_task_backbone,
     task_batch,
 )
-from cosmos_framework.utils.generator.lora import NativeLoRAMixin
+from cosmos_framework.runtime.transforms.lora import NativeLoRAMixin
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 

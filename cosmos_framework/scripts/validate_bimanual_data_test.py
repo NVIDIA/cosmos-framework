@@ -181,7 +181,7 @@ def test_cli_requires_explicit_materialization_stage(bundle: Path, args: list[st
 def test_materialization_reports_native_batch(monkeypatch: pytest.MonkeyPatch, bundle: Path, stage: int) -> None:
     import torch
 
-    from cosmos_framework.data.generator.local_simulation import bimanual_config
+    from cosmos_framework.datasets.generator.local_simulation import bimanual_config
 
     def factory(**kwargs: Any) -> list[dict[str, Any]]:
         assert kwargs["stage"] == stage and kwargs["bundle_path"] == str(bundle)
@@ -205,7 +205,7 @@ def test_materialization_reports_native_batch(monkeypatch: pytest.MonkeyPatch, b
 def test_nonfinite_batch_fails(monkeypatch: pytest.MonkeyPatch, bundle: Path) -> None:
     import torch
 
-    from cosmos_framework.data.generator.local_simulation import bimanual_config
+    from cosmos_framework.datasets.generator.local_simulation import bimanual_config
 
     batch = {
         "_num_samples": 1,

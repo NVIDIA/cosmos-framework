@@ -29,10 +29,17 @@ from cosmos_framework.scripts.eval_utils import (
 # autograd for the whole process. Patch the underlying ``_init_script`` to a
 # no-op while importing it: none of that is needed by unit tests that do not run
 # inference.
-with patch("cosmos_framework.inference.common.init._init_script", lambda **kwargs: None):
+def _stub_init_script(**kwargs) -> None:
+    """Skip the process/device setup but bind the logger field the framework's log format expects."""
+    from cosmos_framework.runtime.logging import log
+
+    log.logger.configure(extra={"job_name": ""})
+
+
+with patch("cosmos_framework.runtime.launch.script_init._init_script", _stub_init_script):
     if "cosmos_framework.scripts.eval" in sys.modules:
         del sys.modules["cosmos_framework.scripts.eval"]
-    from cosmos_framework.inference.dataset import DatasetArgs  # noqa: E402
+    from cosmos_framework.inference.preprocessing.dataset_requests import DatasetArgs
     from cosmos_framework.scripts.eval import (
         EvalArgs,  # noqa: E402
         eval_vision,  # noqa: E402
@@ -256,7 +263,7 @@ def test_derive_match_key_and_group_rejects_path_outside_predictions_dir(tmp_pat
 
 def test_score_only_end_to_end(tmp_path, monkeypatch, requires_torchcodec):
     """Build a synthetic GT dir + predictions tree, run score_only, assert sidecars + aggregate."""
-    from cosmos_framework.inference.args import OmniSetupOverrides
+    from cosmos_framework.inference.preprocessing.omni_requests import OmniSetupOverrides
 
     gt_dir = tmp_path / "gt"
     pred_dir = tmp_path / "preds"
@@ -313,7 +320,7 @@ def test_score_only_end_to_end(tmp_path, monkeypatch, requires_torchcodec):
 
 
 def test_score_only_missing_gt_logs_warning_and_skips(tmp_path, caplog, requires_torchcodec):
-    from cosmos_framework.inference.args import OmniSetupOverrides
+    from cosmos_framework.inference.preprocessing.omni_requests import OmniSetupOverrides
 
     gt_dir = tmp_path / "gt"
     pred_dir = tmp_path / "preds"
@@ -350,7 +357,7 @@ def test_score_only_missing_gt_logs_warning_and_skips(tmp_path, caplog, requires
 
 def test_score_only_single_mode_bucket(tmp_path, requires_torchcodec):
     """Predictions under one mode subdir → one bucket in aggregate (no t2v/i2v/v2v assumption)."""
-    from cosmos_framework.inference.args import OmniSetupOverrides
+    from cosmos_framework.inference.preprocessing.omni_requests import OmniSetupOverrides
 
     gt_dir = tmp_path / "gt"
     pred_dir = tmp_path / "preds"
@@ -384,7 +391,7 @@ def test_score_only_single_mode_bucket(tmp_path, requires_torchcodec):
 
 def test_score_only_flat_layout_uses_default_bucket(tmp_path, requires_torchcodec):
     """No mode subfolder in ``<pred_dir>/<key>/<output_index>/vision.mp4`` → default bucket."""
-    from cosmos_framework.inference.args import OmniSetupOverrides
+    from cosmos_framework.inference.preprocessing.omni_requests import OmniSetupOverrides
 
     gt_dir = tmp_path / "gt"
     pred_dir = tmp_path / "preds"

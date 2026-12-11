@@ -14,17 +14,17 @@ from typing import Any
 
 from cosmos_framework.callbacks.stage_handoff import ResetNewStageLearningRate
 from cosmos_framework.configs.base.experiment.sft.models.nano_model_config import NANO_MODEL_CONFIG
-from cosmos_framework.data.generator.local_simulation.dataloader import (
+from cosmos_framework.datasets.generator.local_simulation.dataloader import (
     LocalSimulationDataLoader,
     LocalSimulationJointDataLoader,
 )
 from cosmos_framework.data.generator.local_simulation.dataset import LocalSimulationDataset, load_bundle_tokenizer
-from cosmos_framework.data.generator.local_simulation.resume import LocalSimulationResumeCallback
-from cosmos_framework.model.generator.tokenizers.lidar.lidar_tokenizer_v1 import (
+from cosmos_framework.datasets.generator.local_simulation.resume import LocalSimulationResumeCallback
+from cosmos_framework.runtime.manifests.lidar_tokenizer_v1 import (
     DEFAULT_NETWORK_CONFIG,
     LidarTokenizerV1Interface,
 )
-from cosmos_framework.model.generator.tokenizers.lidar.range_projection import V1P2_TRANSFER_RANGE_PROJECTION
+from cosmos_framework.data.tokenizer.lidar.range_projection import V1P2_TRANSFER_RANGE_PROJECTION
 from cosmos_framework.utils.lazy_config import LazyCall as L
 from cosmos_framework.utils.lazy_config import LazyDict
 
@@ -138,8 +138,7 @@ def make_transfer_auto_experiment(phase: int) -> LazyDict:
             backend="maskless",
             mask=dict(
                 attention_scope="decomposed",
-                control_attends_sensor=True,
-                cross_view_temporal_window=dict(bounds=[-0.4, 0.0], includes_first_frame=False),
+                cross_view=dict(temporal_window_bounds=[-0.4, 0.0], attends_first_frame=False),
             ),
         )
     streams: dict[str, Any] = {}

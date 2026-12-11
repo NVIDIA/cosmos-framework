@@ -11,8 +11,8 @@ from PIL import Image
 
 from cosmos_framework.inference.bimanual import BimanualActionContract
 from cosmos_framework.inference.inference import OmniInference
-from cosmos_framework.model.generator.utils.action_stream import ARHistorySnapshot
-from cosmos_framework.model.generator.utils.kv_cache import GenKVCache
+from cosmos_framework.inference.pipelines.action_stream import ARHistorySnapshot
+from cosmos_framework.model.mot.causal.kv_cache import GenKVCache
 
 
 class _SessionModel:

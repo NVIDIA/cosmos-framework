@@ -19,7 +19,7 @@ from torch import nn
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointImpl, checkpoint_wrapper
 from torch.utils.checkpoint import checkpoint
 
-from cosmos_framework.model.generator import parallelize_vlm
+from cosmos_framework.model.reasoner import parallelize as parallelize_vlm
 from cosmos_framework.posttrain.model import qwen3_vl
 from cosmos_framework.posttrain.model.quantization.loader import canonical_targets
 

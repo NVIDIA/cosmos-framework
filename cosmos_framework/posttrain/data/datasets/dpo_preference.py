@@ -49,7 +49,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from cosmos_framework.data.generator.utils import IMAGE_RES_SIZE_INFO, VIDEO_RES_SIZE_INFO
+from cosmos_framework.datasets.generator.utils import IMAGE_RES_SIZE_INFO, VIDEO_RES_SIZE_INFO
 
 # Canonical aspect-ratio binning, mirroring
 # cosmos_framework.data.generator.local_datasets.helper.get_aspect_ratio (`<` = [lo,hi)).

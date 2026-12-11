@@ -125,7 +125,7 @@ def single_process_group():
         if int(os.environ.get("WORLD_SIZE", "1")) > 1:
             # Peers wait while the primary scores full trajectories. An archived 256-clip
             # validation pass exceeds PyTorch's default ten-minute NCCL deadline.
-            # Use the same group timeout setting as cosmos_framework.utils.distributed.
+            # Use the same group timeout setting as cosmos_framework.parallelism.context.
             seconds = os.environ.get("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", "1800")
             if not seconds.isdecimal() or int(seconds) <= 0:
                 raise ValueError(

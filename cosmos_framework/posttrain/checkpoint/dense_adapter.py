@@ -31,7 +31,7 @@ from cosmos_framework.posttrain.checkpoint.io import atomic_write_json, fsync_di
 from cosmos_framework.posttrain.checkpoint.provenance import checkpoint_inventory_signature
 from cosmos_framework.posttrain.model.quantization.loader import safetensor_inventory, tensor_digest
 from cosmos_framework.posttrain.utils.adapter_source import verify_adapter_snapshot
-from cosmos_framework.utils.generator.lora import LoraInjectedLinear, NativeLoRAMixin
+from cosmos_framework.runtime.transforms.lora import LoraInjectedLinear, NativeLoRAMixin
 
 DENSE_EXPORT_MANIFEST = "cosmos_dense_export.json"
 DENSE_EXPORT_PROTOCOL = "cosmos.native-adapter-dense-export.v1"

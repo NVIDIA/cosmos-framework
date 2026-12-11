@@ -99,7 +99,7 @@ def physicalai_sample():
 
 
 def tiny_qwen3_vl_config():
-    from cosmos_framework.model.generator.reasoner.qwen3_vl.configuration_qwen3_vl import Qwen3VLConfig
+    from cosmos_framework.model.reasoner.qwen3_vl.configuration_qwen3_vl import Qwen3VLConfig
 
     return Qwen3VLConfig(
         text_config={

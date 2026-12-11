@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import pytest
 
-from cosmos_framework.utils.helper_test import RunIf
+from cosmos_framework.runtime.testing import RunIf
 from cosmos_framework.posttrain.config.build import Precision
 from cosmos_framework.posttrain.config.model import HFModelConfig
 from cosmos_framework.posttrain.model.hf import build_hf_model

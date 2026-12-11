@@ -160,7 +160,7 @@ class LightweightDcpModel(Cosmos3OmniModel):
     model: Any
 
     def __init__(self, config: Cosmos3OmniConfig, *args: object, **kwargs: object) -> None:
-        object.__setattr__(self, "model", SimpleNamespace(net=object()))
+        object.__setattr__(self, "model", SimpleNamespace(config=SimpleNamespace(), net=object()))
 
 
 def test_from_pretrained_dcp_matches_i4_cudnn_runtime(tmp_path: Path) -> None:
@@ -179,6 +179,31 @@ def test_from_pretrained_dcp_matches_i4_cudnn_runtime(tmp_path: Path) -> None:
 
         assert not torch.backends.cudnn.deterministic
         assert torch.backends.cudnn.benchmark
+    finally:
+        torch.backends.cudnn.deterministic = original_deterministic
+        torch.backends.cudnn.benchmark = original_benchmark
+
+
+def test_from_pretrained_dcp_honors_cudnn_deterministic(tmp_path: Path) -> None:
+    original_deterministic = torch.backends.cudnn.deterministic
+    original_benchmark = torch.backends.cudnn.benchmark
+    torch.backends.cudnn.deterministic = False
+    torch.backends.cudnn.benchmark = True
+    try:
+        with (
+            patch.object(CheckpointType, "from_path", return_value=CheckpointType.HF),
+            patch("cosmos_framework.inference.model._is_diffusers_checkpoint", return_value=False),
+            patch("cosmos_framework.inference.model.get_model_state_dict", return_value={}),
+            patch("cosmos_framework.inference.model.dcp.load"),
+        ):
+            LightweightDcpModel.from_pretrained_dcp(
+                checkpoint_path=tmp_path,
+                config=Cosmos3OmniConfig(),
+                cudnn_deterministic=True,
+            )
+
+        assert torch.backends.cudnn.deterministic
+        assert not torch.backends.cudnn.benchmark
     finally:
         torch.backends.cudnn.deterministic = original_deterministic
         torch.backends.cudnn.benchmark = original_benchmark

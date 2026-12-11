@@ -106,6 +106,7 @@ def main():
         raise FileExistsError(output)
     if not Path(args.sim_python).is_file():
         raise ValueError("the configured isolated LIBERO simulator Python is unavailable")
+    from cosmos_framework.configs.base.config import load_config
     from cosmos_framework.posttrain.embodied.sims.libero.protocol import (
         LIBERO_RUNTIME,
         SPATIAL_H8_EXECUTION_PROFILE,
@@ -115,7 +116,6 @@ def main():
     from cosmos_framework.posttrain.model.gr00t.rollout import NativeArtifactRollout
     from cosmos_framework.posttrain.roles.env.sim_gateway import SimGatewayBody
     from cosmos_framework.posttrain.utils.determinism import enable_determinism
-    from cosmos_framework.utils.config import load_config
 
     cases = load_cases(args.cases)
     config = load_config(args.config, ["--", *opts])

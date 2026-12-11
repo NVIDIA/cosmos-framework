@@ -257,8 +257,8 @@ def test_dataset_rows_split_only_on_newline(tmp_path):
 
 
 def test_native_recipe_loads_and_precise_modes_remain_explicit():
+    from cosmos_framework.configs.base.config import load_config
     from cosmos_framework.posttrain.entrypoints.action_common import validate_config
-    from cosmos_framework.utils.config import load_config
 
     config = load_config("cosmos_framework/posttrain/configs/gr00t_n1d7_libero_qlora.py", ["--", "rl.max_steps=3"])
     assert validate_config(config).max_steps == 3

@@ -17,14 +17,14 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from cosmos_framework.data.generator.action.action_caption_attribute_adapter import (
+from cosmos_framework.datasets.generator.action.action_caption_attribute_adapter import (
     ACTION_CAPTION_ATTRIBUTE_ADAPTER,
     ActionCaptionAttributeValue,
     ViewComposition,
 )
 from cosmos_framework.data.generator.lance.action_window_index import ActionWindowLocation
 from cosmos_framework.data.generator.lance.lance_action_source import LanceActionDatasetSpec
-from cosmos_framework.data.generator.local_simulation.core import LocalByteRangeBackend as ByteRangeBackend
+from cosmos_framework.datasets.generator.local_simulation.core import LocalByteRangeBackend as ByteRangeBackend
 
 DEFAULT_SOURCE_METADATA_BLOCK_SIZE: int = 64
 
@@ -335,7 +335,7 @@ class BaseLanceActionDataset(Dataset):
             raise ValueError(
                 f"Source video dimensions must be positive, got width={source_width}, height={source_height}."
             )
-        from cosmos_framework.data.generator.action.utils.transforms import find_closest_target_size
+        from cosmos_framework.datasets.generator.action.utils.transforms import find_closest_target_size
 
         target_width, target_height = find_closest_target_size(source_height, source_width, resolution)
         scaling_ratio = min(target_width / source_width, target_height / source_height, 1.0)
@@ -381,7 +381,7 @@ class BaseLanceActionDataset(Dataset):
         range reader; neither Lance nor object-store clients are instantiated.
         """
         from cosmos_framework.data.generator.action.utils.act2_range_reader import read_act2_window
-        from cosmos_framework.utils.generator.torchcodec_video import TorchCodecVideoReader
+        from cosmos_framework.data.decoders.torchcodec_video import TorchCodecVideoReader
 
         if source_rows is None or not isinstance(object_backend, ByteRangeBackend):
             raise ValueError("Bimanual materialization requires captured rows and a local byte-range backend.")

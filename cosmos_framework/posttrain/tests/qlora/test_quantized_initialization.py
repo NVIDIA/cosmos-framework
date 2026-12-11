@@ -20,7 +20,7 @@ from cosmos_framework.posttrain.config.model import (
 )
 from cosmos_framework.posttrain.model.quantization import initialization as init
 from cosmos_framework.posttrain.model.quantization import loader
-from cosmos_framework.utils.generator.lora import LoraInjectedLinear
+from cosmos_framework.runtime.transforms.lora import LoraInjectedLinear
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
@@ -419,7 +419,7 @@ def test_explicit_preparation_uses_per_matrix_backend_and_publishes_cache_last(t
 
 def test_native_load_finalize_and_checkpoint_rebuild_reuse_all_cached_factors_without_solver(tmp_path, monkeypatch):
     """Full 504-parameter CPU loading and checkpoint codec fixture (CPU stand-ins for NF4)."""
-    from cosmos_framework.utils.generator.lora import NativeLoRAMixin
+    from cosmos_framework.runtime.transforms.lora import NativeLoRAMixin
 
     targets = {f"layer_{index}": (2, 2) for index in range(252)}
     source = torch.tensor([[1, 2], [3, 4]], dtype=torch.bfloat16)

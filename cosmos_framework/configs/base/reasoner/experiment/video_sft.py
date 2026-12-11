@@ -17,10 +17,10 @@ from cosmos_framework.configs.base.reasoner.experiment.dataflow_roles import (
 from cosmos_framework.data.generator.dataflow import ContiguousBatcher, CosmosDataLoader, MapDistributor
 from cosmos_framework.data.generator.dataflow.distributors import MediaGroupedMapDistributor
 from cosmos_framework.data.generator.local_datasets.reasoning_qa import ReasoningQADataset, VideoConversationDataset
-from cosmos_framework.data.generator.processors import build_processor
+from cosmos_framework.data.reasoner.processors.factory import build_processor
 from cosmos_framework.utils.lazy_config import LazyCall as L
 from cosmos_framework.utils.lazy_config import LazyDict
-from cosmos_framework.utils.reasoner.constant import IGNORE_INDEX
+from cosmos_framework.contracts.training import IGNORE_INDEX
 
 
 def _video_conversation_dataloader(

@@ -26,11 +26,11 @@ pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 @pytest.fixture
 def runtime_startup(monkeypatch, tmp_path):
     """Run the native startup and real runtime validator with CUDA launch plumbing replaced."""
+    from cosmos_framework.configs.base.config import load_config
     from cosmos_framework.posttrain.control.checkpointing import CheckpointLifecycle
     from cosmos_framework.posttrain.entrypoints import action_common, action_sft
     from cosmos_framework.posttrain.model.quantization import family
     from cosmos_framework.posttrain.utils import determinism, entry, qlora_metrics
-    from cosmos_framework.utils.config import load_config
 
     calls = []
     initialized = False
@@ -231,9 +231,9 @@ def test_actual_native_recipe_training_identity_is_finite_json_and_binds_optimiz
     """CLI construction retains ListConfig leaves inside instantiated dataclasses."""
     import json
 
+    from cosmos_framework.configs.base.config import load_config
     from cosmos_framework.posttrain.entrypoints.action_common import validate_config
     from cosmos_framework.posttrain.entrypoints.action_sft import training_identity
-    from cosmos_framework.utils.config import load_config
 
     native = load_config(f"cosmos_framework/posttrain/configs/{recipe}.py", ["--", "rl.optimizer.lr=0.0002"])
     rl = validate_config(native)
@@ -650,8 +650,8 @@ def test_missing_native_inputs_fail_during_cpu_admission(monkeypatch):
 
 @pytest.mark.parametrize("recipe,enabled", [("gr00t_n1d7_libero_qlora", True), ("sft_alpamayo_qlora", False)])
 def test_entrypoint_tf32_follows_the_family_recipe(recipe, enabled):
+    from cosmos_framework.configs.base.config import load_config
     from cosmos_framework.posttrain.entrypoints.action_common import configure_tf32
-    from cosmos_framework.utils.config import load_config
 
     config = load_config(f"cosmos_framework/posttrain/configs/{recipe}.py", ["--"])
     previous = torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32

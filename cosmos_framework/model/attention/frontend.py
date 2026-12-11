@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 
 """
-Attention Subpackage:
+the internal repository Attention Subpackage:
 Unified implementation for all Attention implementations.
 
 Frontend APIs
@@ -29,8 +29,11 @@ from cosmos_framework.model.attention.flash3 import flash3_attention
 from cosmos_framework.model.attention.flash4 import flash4_attention
 from cosmos_framework.model.attention.masks import CausalType
 from cosmos_framework.model.attention.natten import natten_attention, natten_multi_dim_attention
-from cosmos_framework.model.attention.utils.environment import filter_attention_merge_backends, is_torch_compiling
-from cosmos_framework.model.attention.utils.safe_ops import log
+from cosmos_framework.model.attention.support.environment import (
+    filter_attention_merge_backends,
+    is_torch_compiling,
+)
+from cosmos_framework.model.attention.support.safe_ops import log
 
 # Map backend names to their frontend attention API
 BACKEND_MAP = {
@@ -405,7 +408,7 @@ def multi_dimensional_attention(
 
     # Automatic transformation for 1s in token layout
     # I.e. Attention over a (1, 16, 32) token layout is identical to over a (16, 32)
-    # NOTE: assumes QKV token layouts match
+
     token_layout_ones = [i for i in range(num_dims) if token_layout_shape[i] == 1]
     if len(token_layout_ones) > 0:
         token_layout_t = tuple(s for i, s in enumerate(token_layout_shape) if i not in token_layout_ones)

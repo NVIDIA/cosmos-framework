@@ -22,7 +22,7 @@ from cosmos_framework.posttrain.model.protocol import SelectedSFTPolicyOutput
 from cosmos_framework.posttrain.model.qwen3_vl import Qwen3VLPolicy
 from cosmos_framework.posttrain.roles.trainer.llm import LLMTrainer
 from cosmos_framework.posttrain.tests.helpers.sft_objective import MemoryPacker
-from cosmos_framework.utils.generator.lora import LoraInjectedLinear
+from cosmos_framework.runtime.transforms.lora import LoraInjectedLinear
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
