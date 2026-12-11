@@ -110,3 +110,39 @@ License: MIT
 Notice: Copyright (c) 2021 Michael R Lomnitz
 File:
   cosmos_framework/datasets/generator/augmentors/hr_lr_degradation/diffjpeg.py
+
+OpenPI and RLinf (pi0.5 model and Flow-SDE PPO components)
+Sources: https://github.com/Physical-Intelligence/openpi and https://github.com/RLinf/RLinf
+License: Apache-2.0
+Notices:
+  Copyright (c) 2025 Physical Intelligence
+  Copyright 2025 The RLinf Authors.
+Files:
+  cosmos_framework/posttrain/model/pi05/compat.py
+  cosmos_framework/posttrain/model/pi05/modeling.py
+  cosmos_framework/posttrain/model/pi05/ppo.py
+  cosmos_framework/posttrain/model/pi05/processing.py
+
+TAEHV (Tiny AutoEncoder for Hunyuan/Wan Video)
+Source: https://github.com/madebyollin/taehv
+License: MIT
+File:
+  cosmos_framework/model/tokenizer/visual/wan_vae/taehv.py
+
+Microsoft Dion and Muon optimizer components
+Sources: https://github.com/microsoft/dion and https://github.com/KellerJordan/Muon
+License: MIT
+File:
+  cosmos_framework/trainer/optimization/dion2_with_aux_adamw.py
+
+Lookup-Free Quantization references
+Sources: https://github.com/lucidrains/vector-quantize-pytorch and https://github.com/theAdamColton/ijepa-enhanced
+License: MIT
+File:
+  cosmos_framework/model/tokenizer/visual/uniae/models/modules/quantizers/lfq.py
+
+PerceptualSimilarity (LPIPS)
+Source: https://github.com/richzhang/PerceptualSimilarity
+License: BSD-2-Clause
+File:
+  cosmos_framework/trainer/pipelines/tokenizer/visual/losses/perceptuals/lpips.py

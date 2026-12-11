@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
-"""Catch regressions in license-audited dependency removals and unapproved git dependency orgs."""
+"""Catch regressions in license-audited dependency removals, tracked LGPL dependencies, and unapproved git sources."""
 
 from __future__ import annotations
 
@@ -9,12 +9,21 @@ import argparse
 import json
 import re
 import subprocess
-import tomllib
 from pathlib import Path
+
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BASELINE = Path(__file__).with_name("oss_compliance_baseline.json")
+
+# Hard-banned copyleft/restricted packages (GPL/AGPL/non-commercial removals); cannot be baselined.
 REMOVED = {"plyfile", "pyyaml-include", "polygon3", "distance", "levenshtein", "unidecode", "pymupdf"}
+
+# LGPL packages tracked via ratchet baseline so no new lockfile or dependency can introduce one silently.
+TRACKED_LGPL = {"frozendict", "psycopg2-binary", "pynput", "python-xlib", "chardet"}
+
+_NON_BASELINABLE_PREFIXES = ("removed-dependency:",)
+
 APPROVED_GIT_OWNERS = frozenset(
     owner.casefold()
     for owner in (
@@ -37,10 +46,41 @@ APPROVED_GIT_OWNERS = frozenset(
     )
 )
 _GITHUB_GIT_RE = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+)/[A-Za-z0-9_.-]+", re.IGNORECASE)
+_REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9_.-]*)")
 
 
 def normalize(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _is_non_baselinable(violation: str) -> bool:
+    return violation.startswith(_NON_BASELINABLE_PREFIXES)
+
+
+def _extract_pyproject_dep_names(data: dict) -> set[str]:
+    raw_specs: list[str] = []
+    project = data.get("project", {})
+    if isinstance(project, dict):
+        deps = project.get("dependencies", [])
+        if isinstance(deps, list):
+            raw_specs.extend(d for d in deps if isinstance(d, str))
+        opt = project.get("optional-dependencies", {})
+        if isinstance(opt, dict):
+            for group_deps in opt.values():
+                if isinstance(group_deps, list):
+                    raw_specs.extend(d for d in group_deps if isinstance(d, str))
+    dep_groups = data.get("dependency-groups", {})
+    if isinstance(dep_groups, dict):
+        for group_deps in dep_groups.values():
+            if isinstance(group_deps, list):
+                raw_specs.extend(d for d in group_deps if isinstance(d, str))
+
+    names: set[str] = set()
+    for spec in raw_specs:
+        m = _REQ_NAME_RE.match(spec)
+        if m:
+            names.add(normalize(m.group(1)))
+    return names
 
 
 def _tracked_files(root: Path) -> list[Path]:
@@ -67,10 +107,12 @@ def scan_dependencies(root: Path) -> list[tuple[str, str]]:
             pkg_names = {normalize(pkg["name"]) for pkg in lock.get("package", [])}
             for banned in sorted(pkg_names & REMOVED):
                 findings.append((rel, f"removed-dependency:{banned}"))
+            for lgpl_pkg in sorted(pkg_names & TRACKED_LGPL):
+                findings.append((rel, f"lgpl-dependency:{lgpl_pkg}"))
         elif name.startswith("requirements") and name.endswith(".txt"):
             names: set[str] = set()
             for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-                m = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9_.-]*)", line)
+                m = _REQ_NAME_RE.match(line)
                 if m:
                     names.add(normalize(m.group(1)))
             for banned in sorted(names & REMOVED):
@@ -80,6 +122,9 @@ def scan_dependencies(root: Path) -> list[tuple[str, str]]:
                 data = tomllib.loads(path.read_text(encoding="utf-8"))
             except Exception:
                 continue
+            declared = _extract_pyproject_dep_names(data)
+            for banned in sorted(declared & REMOVED):
+                findings.append((rel, f"removed-dependency:{banned}"))
             uv_sources = data.get("tool", {}).get("uv", {}).get("sources", {})
             if isinstance(uv_sources, dict):
                 for dep, spec in uv_sources.items():
@@ -104,20 +149,23 @@ def main() -> int:
     findings = scan_dependencies(args.root)
 
     if args.update_baseline:
+        non_baselinable = [item for item in findings if _is_non_baselinable(item[1])]
+        if non_baselinable:
+            for rel, violation in non_baselinable:
+                print(f"DEPENDENCY {rel}: {violation} (non-baselinable)")
+            return 1
         data = json.loads(args.baseline.read_text(encoding="utf-8")) if args.baseline.is_file() else {}
         data["removed_license_dependencies"] = [list(x) for x in findings]
         args.baseline.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        print(
-            f"Updated removed_license_dependencies baseline with {len(findings)} entries in {args.baseline}."
-        )
+        print(f"Updated removed_license_dependencies baseline with {len(findings)} entries in {args.baseline}.")
         return 0
 
     baseline_keys: set[tuple[str, str]] = set()
     if not args.no_baseline and args.baseline.is_file():
         raw = json.loads(args.baseline.read_text(encoding="utf-8")).get("removed_license_dependencies", [])
-        baseline_keys = {(item[0], item[1]) for item in raw}
+        baseline_keys = {(item[0], item[1]) for item in raw if not _is_non_baselinable(item[1])}
 
-    new_findings = [item for item in findings if item not in baseline_keys]
+    new_findings = [item for item in findings if _is_non_baselinable(item[1]) or item not in baseline_keys]
     baselined_count = len(findings) - len(new_findings)
 
     print(

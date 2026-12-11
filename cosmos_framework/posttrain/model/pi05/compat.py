@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-FileCopyrightText: Copyright (c) 2025 Physical Intelligence
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: OpenMDW-1.1 AND Apache-2.0
 """Local OpenPI Gemma extensions using unmodified Transformers components.
 
 The arithmetic follows OpenPI's Transformers 4.53.2 replacements distributed
