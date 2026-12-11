@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
+interface:
+  display_name: "I2V Recipe Search"
+  short_description: "Explore I2V speed and quality with your chosen metrics"
+  default_prompt: "Use $i2v-recipe-search to search supported inference parameters for my I2V inputs using my chosen metrics and budget, then help me review and choose a speed-quality trade-off."
