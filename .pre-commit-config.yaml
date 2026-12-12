@@ -3,9 +3,8 @@
 default_language_version:
   node: 25.2.1
   python: python3.13
-# .agents/skills/{cookbooks,evaluation}/ include third-party code (VLMEvalKit,
-# Apache-2.0); keep hooks off them until they are cleaned up.
-exclude: ^(?:tests/data/|\.agents/skills/(?:cookbooks|evaluation)/)
+# The cookbook tree contains third-party code excluded from repository-wide formatting.
+exclude: ^(?:tests/data/|\.agents/skills/cookbooks/)
 repos:
   - repo: https://github.com/google/addlicense
     rev: v1.2.0
