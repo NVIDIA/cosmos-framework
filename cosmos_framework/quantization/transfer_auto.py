@@ -716,6 +716,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     exp.add_argument("--mixed-precision-steps", type=int, default=3)
 
     args = parser.parse_args(argv)
+    from cosmos_framework.inference.common.init import init_cli_console
+
     if args.command == "calibrate":
         if args.merge:
             amax = load_activation_amax(args.merge)
@@ -727,10 +729,12 @@ def main(argv: Sequence[str] | None = None) -> None:
                 )
             )
         elif args.checkpoint and args.requests:
+            init_cli_console()
             calibrate_transfer_auto(args.checkpoint, args.requests, args.output, output_dir=args.output_dir)
         else:
             parser.error("calibrate needs --checkpoint and --requests, or --merge")
     elif args.command == "capture":
+        init_cli_console()
         capture_projection_inputs(
             args.checkpoint,
             args.requests,

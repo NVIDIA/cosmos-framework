@@ -32,7 +32,7 @@ def main() -> None:
     # Reuse the Framework HF loader; do not change attention or remap weights here.
     from cosmos_framework.inference.common.init import init_script
 
-    init_script(env={"COSMOS_DEVICE": "cpu"})
+    init_script(env={"COSMOS_DEVICE": "cpu"}, cli=True)
 
     import torch
     import torch.distributed.checkpoint as dcp

@@ -7,6 +7,7 @@ The public repository documents python -m cosmos_framework.scripts.convert_model
 cosmos_framework.tools.export.
 """
 
+from cosmos_framework.runtime.launch.script_init import init_cli_console
 from cosmos_framework.tools.export.convert_model_to_diffusers import (
     _copy_bundled_lidar_vae,
     _refuse_existing_weights,
@@ -33,4 +34,5 @@ def _carry_export_metadata(source_config: dict, config_dict: dict) -> None:
 
 
 if __name__ == "__main__":
+    init_cli_console()
     main()

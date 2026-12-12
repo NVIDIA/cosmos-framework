@@ -54,7 +54,7 @@ RUN
 
 from cosmos_framework.inference.common.init import init_script
 
-init_script()  # init torch.distributed + DCP wrappers (required even on 1 GPU)
+init_script(cli=__name__ == "__main__")  # init torch.distributed + DCP wrappers (required even on 1 GPU)
 
 import argparse
 import json

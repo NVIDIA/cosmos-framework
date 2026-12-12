@@ -23,7 +23,7 @@ Example:
 # the sibling LIBERO server just to share runtime utilities.
 from cosmos_framework.inference.common.init import init_script
 
-init_script()
+init_script(cli=__name__ == "__main__")
 
 import json
 import os

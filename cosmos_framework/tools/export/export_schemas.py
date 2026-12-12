@@ -5,7 +5,7 @@
 
 from cosmos_framework.runtime.launch.script_init import init_script
 
-init_script(default_env={"COSMOS_TRAINING": "0"})
+init_script(default_env={"COSMOS_TRAINING": "0"}, cli=__name__ == "__main__")
 
 import argparse
 import json

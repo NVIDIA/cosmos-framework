@@ -27,7 +27,8 @@ from cosmos_framework.inference.common.init import init_script
 init_script(
     env={
         "COSMOS_DEVICE": "cpu",
-    }
+    },
+    cli=__name__ == "__main__",
 )
 
 import collections
