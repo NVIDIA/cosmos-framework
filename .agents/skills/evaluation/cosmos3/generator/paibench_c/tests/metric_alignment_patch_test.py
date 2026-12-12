@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
 """Regression checks for the bundled PAI-Bench-C scorer patch.
 
 Point ``PAIBENCH_EVAL_ROOT`` at a ``physical-ai-bench/conditional_generation`` checkout

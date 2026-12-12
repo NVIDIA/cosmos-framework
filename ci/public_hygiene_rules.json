@@ -68,9 +68,14 @@
     },
     {
       "id": "release-wording",
-      "pattern": "(?i)\\b(?:private preview|do not merge to main|PRE_RELEASE_INTERNAL|before[ -]+(?:EA|GA)|after[ -]+(?:EA|GA))\\b",
+      "pattern": "(?i)\\b(?:private preview|do not merge to main|PRE_RELEASE_INTERNAL|before[ -]+(?:EA|GA)|after[ -]+(?:EA|GA)|(?:until|before)\\s+(?:this|the)\\s+PR\\s+is\\s+merged|gh\\s+pr\\s+checkout|switch\\s+to\\s+(?:its|the)\\s+combined\\s+branch)\\b",
       "prose_only": true,
-      "message": "Describe current public behavior instead of internal release-stage wording."
+      "message": "Describe current public behavior on main instead of internal release-stage or pre-merge PR wording."
+    },
+    {
+      "id": "legacy-internal-name",
+      "pattern": "(?i)\\bimaginaire4\\b",
+      "message": "Use Cosmos / Cosmos-Framework instead of the legacy internal project name Imaginaire4."
     },
     {
       "id": "dependency-source",

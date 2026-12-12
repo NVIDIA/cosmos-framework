@@ -80,9 +80,19 @@
       "fcff896e49178a234284b35d9a284f9a3ee0959c333fa7ba7bfec1041317243b"
     ],
     [
+      ".claude/skills/cosmos3-post-training/SKILL.md",
+      "legacy-internal-name",
+      "d859a7baaf6d6fa6cc1d612532ffc0ee05cd7dc2609d118328968ec6bc125ae2"
+    ],
+    [
       ".github/workflows/gpu-tests.yml",
       "internal-resource",
       "7cc276f7358991568c71f8a3bbdf48641cb3292cbea60567909c8969d7541995"
+    ],
+    [
+      "conftest.py",
+      "legacy-internal-name",
+      "866970bfda7a231b01f0711d6ba16ae9948d51ecc88686cb2714ff0cd2b7e9d9"
     ],
     [
       "cosmos_framework/callbacks/tokenizer/radar/heldout_validation.py",
@@ -1480,6 +1490,11 @@
       "cd5ed58fa94b3248deef9e778c7dcda3b73757b8fe014284e4e62113bfd14ee4"
     ],
     [
+      "cosmos_framework/posttrain/tests/test_utils_launch_multinode.py",
+      "legacy-internal-name",
+      "4853867e5d9992d613714e583a6dd8e3a677d9e6cc18bcfba09fd37a9947c1d2"
+    ],
+    [
       "cosmos_framework/runtime/device.py",
       "internal-provenance",
       "70bde52d63cf43f7d83cd45d1e8e1dcfdeed93d70a3de377634f10b5233db203"
@@ -1988,6 +2003,21 @@
       "docs/action_policy_libero_posttrain.md",
       "dependency-source",
       "b9d3049e0f7171280c18f66a2b72c3fffc6440f0dfe8a3c9b930c24bcd0e0dd7"
+    ],
+    [
+      "packages/ludus-renderer/ludus_renderer/clipgt.py",
+      "legacy-internal-name",
+      "0e03f2f866ca41cc574197a7fd2e477ae46e0545772c9c8875d5dfa9af39c49d"
+    ],
+    [
+      "packages/ludus-renderer/ludus_renderer/clipgt.py",
+      "legacy-internal-name",
+      "a6dbebd0b88d3b6d5bb767c50f857e7bc4e3c4410d6617ccdab78c1e304a346d"
+    ],
+    [
+      "packages/ludus-renderer/ludus_renderer/clipgt.py",
+      "legacy-internal-name",
+      "b5ed4caf58b245cc6e321c092f5e161dbccfdba137c3db28f47afaca79eda09a"
     ]
   ],
   "removed_license_dependencies": [
@@ -1998,6 +2028,10 @@
     [
       ".agents/skills/cosmos3-failuregen-yam-bimanual/assets/failuregen/uv.lock",
       "lgpl-dependency:python-xlib"
+    ],
+    [
+      ".agents/skills/evaluation/cosmos3/generator/rbench/setup_rbench_scorer.sh",
+      "unapproved-git-source:ReVidgen:DAGroup-PKU"
     ],
     [
       "docker/posttrain/environment/uv.lock",

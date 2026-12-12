@@ -17,7 +17,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BASELINE = Path(__file__).with_name("oss_compliance_baseline.json")
 
-_SPDX_RE = re.compile(r"SPDX-License-Identifier:\s*([^\n#]+)")
+_SPDX_RE = re.compile(r"(?m)^\s*(?:#|//|<!--)\s*SPDX-License-Identifier:\s*([^\n#]+)")
 _COPYRIGHT_RE = re.compile(r"Copyright\s+(?:\(c\)\s*)?[^\n]{0,120}", re.IGNORECASE)
 _PROPRIETARY_HEADER_RE = re.compile(
     r"(?i)(?:"
@@ -41,8 +41,24 @@ _PROPRIETARY_SCAN_SKIP_PATHS = frozenset(
     }
 )
 _PROPRIETARY_SCAN_SKIP_PREFIXES = (".agents/skills/cookbooks/cosmos3/nim/acknowledgements/",)
+_SPDX_SCAN_PREFIXES = (
+    "cosmos_framework/",
+    "packages/",
+    "nim/",
+    "tools/",
+    "examples/",
+    "tests/",
+    "ci/",
+    ".agents/skills/",
+)
+_SPDX_SKIP_PREFIXES = (
+    ".agents/skills/evaluation/cosmos3/reasoner/vlmevalkit/",
+    ".agents/skills/cookbooks/cosmos3/nim/acknowledgements/",
+)
+_ALLOWED_OUTER_SPDX = frozenset({"OpenMDW-1.1", "Apache-2.0"})
 _NON_BASELINABLE_RULES = frozenset({"proprietary-confidential-header"})
 _MAX_HEADER_SCAN_BYTES = 2 * 1024 * 1024
+_NOTICE_FILENAMES = ("NOTICE", "THIRD_PARTY_NOTICES.md")
 
 
 @dataclass(frozen=True)
@@ -69,10 +85,40 @@ def _tracked_files(root: Path) -> list[Path]:
         return sorted(p for p in root.rglob("*") if p.is_file() and ".git" not in p.parts)
 
 
+def _is_attributed_in_notices(rel: str, root: Path, notice_cache: dict[Path, str]) -> bool:
+    """Return True if ``rel`` is referenced in root NOTICE or an enclosing package NOTICE/THIRD_PARTY_NOTICES.md."""
+    file_path = root / rel
+    # Walk from enclosing directories up to repository root
+    for ancestor in (file_path.parent, *file_path.parent.parents):
+        try:
+            rel_from_ancestor = file_path.relative_to(ancestor).as_posix()
+        except ValueError:
+            break
+
+        for notice_name in _NOTICE_FILENAMES:
+            notice_file = ancestor / notice_name
+            if notice_file not in notice_cache:
+                notice_cache[notice_file] = (
+                    notice_file.read_text(encoding="utf-8", errors="ignore") if notice_file.is_file() else ""
+                )
+            text = notice_cache[notice_file]
+            if not text:
+                continue
+            if rel in text or rel_from_ancestor in text:
+                return True
+            # Also match structured directory + filename bullet lists (e.g., `dir/` heading + `- file.py`)
+            parent_rel = Path(rel_from_ancestor).parent.as_posix()
+            if parent_rel != "." and f"{parent_rel}/" in text and file_path.name in text:
+                return True
+
+        if ancestor == root:
+            break
+    return False
+
+
 def scan_repo(root: Path) -> list[LicenseFinding]:
     findings: list[LicenseFinding] = []
-    notice_path = root / "NOTICE"
-    notice_text = notice_path.read_text(encoding="utf-8", errors="ignore") if notice_path.is_file() else ""
+    notice_cache: dict[Path, str] = {}
 
     tracked = _tracked_files(root)
 
@@ -143,8 +189,8 @@ def scan_repo(root: Path) -> list[LicenseFinding]:
                             )
                         )
 
-        # 4. Check SPDX presence, OpenMDW compliance, and third-party copyright attributions in cosmos_framework/**/*.py
-        if not rel.startswith("cosmos_framework/") or not rel.endswith(".py"):
+        # 4. Check SPDX presence, license consistency, and third-party copyright attributions across all first-party .py files
+        if not rel.endswith(".py") or not rel.startswith(_SPDX_SCAN_PREFIXES) or rel.startswith(_SPDX_SKIP_PREFIXES):
             continue
 
         text = path.read_text(encoding="utf-8", errors="ignore")
@@ -160,7 +206,7 @@ def scan_repo(root: Path) -> list[LicenseFinding]:
                 LicenseFinding(
                     path=rel,
                     rule="missing-spdx-header",
-                    detail="Python file under cosmos_framework/ is missing SPDX-License-Identifier.",
+                    detail="Python file is missing SPDX-License-Identifier.",
                 )
             )
         elif non_nvidia_copyrights:
@@ -174,21 +220,31 @@ def scan_repo(root: Path) -> list[LicenseFinding]:
                     )
                 )
         else:
-            if any(spdx != "OpenMDW-1.1" for spdx in spdx_matches):
-                findings.append(
-                    LicenseFinding(
-                        path=rel,
-                        rule="non-openmdw-spdx",
-                        detail=f"Unexpected SPDX identifier(s): {', '.join(spdx_matches)}",
+            if rel.startswith("cosmos_framework/"):
+                if any(spdx != "OpenMDW-1.1" for spdx in spdx_matches):
+                    findings.append(
+                        LicenseFinding(
+                            path=rel,
+                            rule="non-openmdw-spdx",
+                            detail=f"Unexpected SPDX identifier(s): {', '.join(spdx_matches)}",
+                        )
                     )
-                )
+            else:
+                if any(spdx not in _ALLOWED_OUTER_SPDX for spdx in spdx_matches):
+                    findings.append(
+                        LicenseFinding(
+                            path=rel,
+                            rule="unexpected-spdx",
+                            detail=f"Unexpected SPDX identifier(s) for NVIDIA-authored file: {', '.join(spdx_matches)}",
+                        )
+                    )
 
-        if non_nvidia_copyrights and rel not in notice_text:
+        if non_nvidia_copyrights and not _is_attributed_in_notices(rel, root, notice_cache):
             findings.append(
                 LicenseFinding(
                     path=rel,
                     rule="missing-notice-attribution",
-                    detail="File carries non-NVIDIA copyright header but is not referenced in NOTICE.",
+                    detail="File carries non-NVIDIA copyright header but is not referenced in NOTICE or THIRD_PARTY_NOTICES.md.",
                 )
             )
 
