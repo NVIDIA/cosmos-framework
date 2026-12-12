@@ -45,7 +45,6 @@ from cosmos_framework.utils.workflow_status import (
 COMPONENT_NAME = "Cosmos Framework Evaluation"
 SEPARATOR = "-" * 50
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
 
@@ -336,6 +335,7 @@ def run_evaluation(args):
 
 def main():
     """Main entry point for the cosmos-reasoner-evaluate command."""
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
     args = parse_args()
 
     # Parse first so --help and argument errors never create run artifacts.
