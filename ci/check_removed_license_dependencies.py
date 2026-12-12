@@ -43,10 +43,20 @@ APPROVED_GIT_OWNERS = frozenset(
         "google",
         "openai",
         "open-compass",
+        "astral-sh",
+        "opencv",
+        "PyAV-Org",
+        "dmlc",
     )
 )
-_GITHUB_GIT_RE = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+)/[A-Za-z0-9_.-]+", re.IGNORECASE)
+_GITHUB_GIT_RE = re.compile(r"https?://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)", re.IGNORECASE)
+_GITHUB_REPO_SOURCE_RE = re.compile(
+    r"https?://(?:github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)\.git|codeload\.github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+))",
+    re.IGNORECASE,
+)
+_PIP_INSTALL_RE = re.compile(r"(?:^|[\s;&|])(?:uv\s+)?(?:python3?(?:\.\d+)?\s+-m\s+)?pip\s+install\b([^\n;&|]+)")
 _REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9_.-]*)")
+_DOCKER_SKIP_PREFIXES = (".agents/skills/evaluation/cosmos3/reasoner/vlmevalkit/",)
 
 
 def normalize(name: str) -> str:
@@ -80,6 +90,50 @@ def _extract_pyproject_dep_names(data: dict) -> set[str]:
         m = _REQ_NAME_RE.match(spec)
         if m:
             names.add(normalize(m.group(1)))
+    return names
+
+
+def _is_dockerfile(path: Path) -> bool:
+    lower = path.name.lower()
+    return lower == "dockerfile" or lower.startswith("dockerfile.") or lower.endswith(".dockerfile")
+
+
+def _extract_pip_install_pkg_names(text: str) -> set[str]:
+    # Join backslash-continued shell/Dockerfile lines so multi-line pip install blocks are scanned intact.
+    joined = re.sub(r"\\\r?\n", " ", text)
+    names: set[str] = set()
+    for m in _PIP_INSTALL_RE.finditer(joined):
+        args_str = m.group(1)
+        skip_next = False
+        for raw_tok in args_str.split():
+            tok = raw_tok.strip("\"'")
+            if skip_next:
+                skip_next = False
+                continue
+            if tok in {
+                "-r",
+                "--requirement",
+                "-c",
+                "--constraint",
+                "-i",
+                "--index-url",
+                "--extra-index-url",
+                "--python",
+                "--overrides",
+                "-e",
+                "--editable",
+                "-f",
+                "--find-links",
+                "-t",
+                "--target",
+            }:
+                skip_next = True
+                continue
+            if not tok or tok.startswith("-") or tok.startswith("$") or "://" in tok or "/" in tok:
+                continue
+            req = _REQ_NAME_RE.match(tok)
+            if req:
+                names.add(normalize(req.group(1)))
     return names
 
 
@@ -134,6 +188,16 @@ def scan_dependencies(root: Path) -> list[tuple[str, str]]:
                             m = _GITHUB_GIT_RE.search(entry["git"])
                             if m and m.group(1).casefold() not in APPROVED_GIT_OWNERS:
                                 findings.append((rel, f"unapproved-git-source:{dep}:{m.group(1)}"))
+        elif (_is_dockerfile(path) or path.suffix == ".sh") and not rel.startswith(_DOCKER_SKIP_PREFIXES):
+            text = path.read_text(encoding="utf-8", errors="ignore")
+            installed = _extract_pip_install_pkg_names(text)
+            for banned in sorted(installed & REMOVED):
+                findings.append((rel, f"removed-dependency:{banned}"))
+            for m in _GITHUB_REPO_SOURCE_RE.finditer(text):
+                owner = m.group(1) or m.group(3)
+                repo = m.group(2) or m.group(4)
+                if owner and owner.casefold() not in APPROVED_GIT_OWNERS:
+                    findings.append((rel, f"unapproved-git-source:{repo}:{owner}"))
 
     return sorted(set(findings))
 
