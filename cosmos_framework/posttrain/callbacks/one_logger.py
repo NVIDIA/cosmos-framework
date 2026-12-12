@@ -89,7 +89,7 @@ def load_one_logger_utils() -> Any | None:
     try:
         import one_logger  # noqa: F401  # the wheel from the hwinf-mlwfo index; absent in some containers
 
-        from cosmos_framework.utils.one_logger import one_logger_utils
+        from cosmos_framework.runtime.launch.one_logger import one_logger_utils
     except Exception as e:  # ImportError, or whatever the wheel raises while importing
         logger.warning(
             f"OneLogger requested (ENABLE_ONELOGGER=true) but unavailable: {type(e).__name__}: {e}. "

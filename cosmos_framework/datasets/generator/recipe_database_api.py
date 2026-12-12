@@ -3,14 +3,22 @@
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
-import psycopg2
 import yaml
-from psycopg2.extras import NamedTupleCursor
 
 
 @lru_cache(maxsize=1)
-def get_recipe_cursor(is_production_database: bool = False) -> NamedTupleCursor:
+def get_recipe_cursor(is_production_database: bool = False) -> Any:
+    try:
+        import psycopg2
+        from psycopg2.extras import NamedTupleCursor
+    except ImportError as exc:
+        raise ImportError(
+            "psycopg2 is required to query the PostgreSQL Recipe System database. "
+            "Install `psycopg2-binary` (LGPL) separately if you need Recipe DB access."
+        ) from exc
+
     config_path = Path("credentials/config.yaml")
 
     if not config_path.exists():

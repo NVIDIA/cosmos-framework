@@ -6,6 +6,7 @@
 Based on: https://github.com/richzhang/PerceptualSimilarity
 """
 
+import importlib.util
 import os
 import pickle
 from collections import namedtuple
@@ -20,10 +21,24 @@ from cosmos_framework.trainer.pipelines.tokenizer.visual.losses.perceptuals.cudn
     run_frozen_loss_with_cudnn_benchmark,
 )
 
-# Default path to pretrained LPIPS weights (relative to this file)
-_DEFAULT_LPIPS_WEIGHTS = os.path.join(os.path.dirname(__file__), "lpips.pt")
+# Default path to pretrained LPIPS weights (resolved from the installed `lpips` package,
+# which ships the identical v0.1/vgg.pth checkpoint under BSD-2-Clause).
+_BUNDLED_LPIPS_FALLBACK = os.path.join(os.path.dirname(__file__), "lpips.pt")
 _LPIPS_WEIGHTS_ENV_VAR = "TOKENIZER_LPIPS_WEIGHTS_PATH"
 _GIT_LFS_POINTER_PREFIX = b"version https://git-lfs.github.com/spec/v1"
+
+
+def _resolve_default_lpips_weights_path() -> str:
+    """Resolve the default LPIPS v0.1 VGG weights from the installed ``lpips`` package."""
+    spec = importlib.util.find_spec("lpips")
+    if spec is not None and spec.origin is not None:
+        candidate = os.path.join(os.path.dirname(spec.origin), "weights", "v0.1", "vgg.pth")
+        if os.path.exists(candidate):
+            return candidate
+    return _BUNDLED_LPIPS_FALLBACK
+
+
+_DEFAULT_LPIPS_WEIGHTS = _resolve_default_lpips_weights_path()
 
 
 def _resolve_lpips_weights_path(pretrained_weights_path: str | None) -> str:
@@ -37,7 +52,7 @@ def _resolve_lpips_weights_path(pretrained_weights_path: str | None) -> str:
     """
     if pretrained_weights_path is not None:
         return pretrained_weights_path
-    return os.environ.get(_LPIPS_WEIGHTS_ENV_VAR, _DEFAULT_LPIPS_WEIGHTS)
+    return os.environ.get(_LPIPS_WEIGHTS_ENV_VAR, _resolve_default_lpips_weights_path())
 
 
 def _is_git_lfs_pointer(weights_path: str) -> bool:
@@ -270,7 +285,7 @@ class LPIPS(nn.Module):
         if not os.path.exists(weights_path):
             raise FileNotFoundError(
                 f"LPIPS weights not found at {weights_path}. "
-                f"Set {_LPIPS_WEIGHTS_ENV_VAR} or fetch the bundled checkpoint with git lfs."
+                f"Install the `lpips` package (train extra) or set {_LPIPS_WEIGHTS_ENV_VAR}."
             )
 
         if _is_git_lfs_pointer(weights_path):

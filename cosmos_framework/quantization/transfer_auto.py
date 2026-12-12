@@ -318,7 +318,7 @@ def capture_projection_inputs(
     These rows are a bounded sample, not a population estimate. Needs a GPU.
     """
     pipe, samples, native = _load_native_pipeline(checkpoint_path, input_files, output_dir)
-    from cosmos_framework.data.generator.sequence_packing.runtime import get_num_real_tokens
+    from cosmos_framework.model.mot.sequence_pack import get_num_real_tokens
 
     net = pipe.model.net
     modules = dict(net.named_modules())
