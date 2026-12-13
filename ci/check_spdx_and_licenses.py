@@ -85,6 +85,28 @@ def _tracked_files(root: Path) -> list[Path]:
         return sorted(p for p in root.rglob("*") if p.is_file() and ".git" not in p.parts)
 
 
+def _matches_notice_directory_block(text: str, dir_prefix: str, filename: str) -> bool:
+    """Return True if ``filename`` appears in the notice block immediately scoped to ``dir_prefix``."""
+    lines = text.splitlines()
+    name_re = re.compile(rf"(?<![\w.-]){re.escape(filename)}(?![\w.-])")
+    for idx, line in enumerate(lines):
+        if dir_prefix not in line:
+            continue
+        seen_bullet = False
+        for follow in lines[idx : idx + 40]:
+            stripped = follow.strip()
+            if follow is not line and stripped.startswith("#"):
+                break
+            is_bullet = stripped.startswith(("- ", "* "))
+            if is_bullet:
+                seen_bullet = True
+            elif seen_bullet and not stripped:
+                break
+            if name_re.search(follow):
+                return True
+    return False
+
+
 def _is_attributed_in_notices(rel: str, root: Path, notice_cache: dict[Path, str]) -> bool:
     """Return True if ``rel`` is referenced in root NOTICE or an enclosing package NOTICE/THIRD_PARTY_NOTICES.md."""
     file_path = root / rel
@@ -106,9 +128,9 @@ def _is_attributed_in_notices(rel: str, root: Path, notice_cache: dict[Path, str
                 continue
             if rel in text or rel_from_ancestor in text:
                 return True
-            # Also match structured directory + filename bullet lists (e.g., `dir/` heading + `- file.py`)
+            # Also match structured directory + filename bullet lists (e.g., `dir/` intro followed by `- file.py`)
             parent_rel = Path(rel_from_ancestor).parent.as_posix()
-            if parent_rel != "." and f"{parent_rel}/" in text and file_path.name in text:
+            if parent_rel != "." and _matches_notice_directory_block(text, f"{parent_rel}/", file_path.name):
                 return True
 
         if ancestor == root:

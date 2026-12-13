@@ -97,7 +97,10 @@
         "google",
         "openai",
         "open-compass",
-        "astral-sh"
+        "astral-sh",
+        "opencv",
+        "PyAV-Org",
+        "dmlc"
       ],
       "message": "Depend on a published package or a repository from an approved organization."
     }
