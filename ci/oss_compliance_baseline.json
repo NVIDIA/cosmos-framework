@@ -2030,10 +2030,6 @@
       "lgpl-dependency:python-xlib"
     ],
     [
-      ".agents/skills/evaluation/cosmos3/generator/rbench/setup_rbench_scorer.sh",
-      "unapproved-git-source:ReVidgen:DAGroup-PKU"
-    ],
-    [
       "docker/posttrain/environment/uv.lock",
       "lgpl-dependency:frozendict"
     ],
