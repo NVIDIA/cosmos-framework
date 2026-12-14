@@ -27,6 +27,7 @@ Tests
 
 import json
 from collections.abc import Callable
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -649,3 +650,19 @@ def test_from_json_file_round_trips(tmp_path) -> None:
     assert isinstance(cfg, Qwen3VLMoTConfig)
     assert cfg.config_dict == payload
     assert cfg.text_config.num_hidden_layers == 5
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_edge_policy_legacy_nemotron_config_path(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    legacy = Path("cosmos_framework/model/reasoner/nemotron_3_dense_vl/configs/Nemotron-2B-Dense-VL.json")
+    current = Path(__file__).resolve().parents[1] / "reasoner/nemotron/configs" / legacy.name
+    config = Nemotron3DenseVLMoTConfig.from_json_file(str(legacy))
+    assert config.config_dict == json.loads(current.read_text(encoding="utf-8"))
+
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text('{"hidden_size": 64}', encoding="utf-8")
+    assert Nemotron3DenseVLMoTConfig.from_json_file(str(legacy)).config_dict == {"hidden_size": 64}
+    with pytest.raises(FileNotFoundError):
+        Nemotron3DenseVLMoTConfig.from_json_file(str(legacy.with_name("unknown.json")))

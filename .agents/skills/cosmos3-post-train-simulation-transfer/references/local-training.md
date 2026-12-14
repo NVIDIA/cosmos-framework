@@ -203,7 +203,7 @@ Framework owns these recipe factories under
 | 3     | `transfer_stage3_profiles.make_transfer_self_forcing_dmd_experiment` | `sim_local_transfer`              |
 
 The local config uses
-`cosmos_framework.data.generator.local_simulation.config.make_local_experiment_config`.
+`cosmos_framework.datasets.generator.local_simulation.config.make_local_experiment_config`.
 Stage 0 preserves the native 480/720 streams and overrides caption dropout,
 resize policy and minimum frames. Stages 1–2 override dropout to 0.1. Stage 3
 uses the matching 480/zero-dropout bundle policy. The native local loader

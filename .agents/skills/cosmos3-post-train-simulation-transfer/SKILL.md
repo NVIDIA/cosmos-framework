@@ -267,22 +267,36 @@ the full checkpoint for further training.
 
 ## Run inference from your trained checkpoint
 
-> **Skill note (not in the source):** this section is the Stage 3 DCP route of the Sim-Transfer inference skill, moved here because its block reads variables of the training shell. In the source it follows the Hugging Face download block of [1. Select the matched inference checkpoint](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/SKILL.md#1-select-the-matched-inference-checkpoint), which defines `SIM_TRANSFER_RESOURCE_OVERRIDES` ("the HF resource overrides") and the checkpoint argument array that the block below replaces, and it precedes [2. Prepare the example2 controls and prompt](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/SKILL.md#2-prepare-the-example2-controls-and-prompt) and the generation commands of that skill.
+> **Skill note (not in the source):** this section is the Stage 3 DCP route of the Sim-Transfer inference skill, moved here because its block reads variables of the training shell (`VIDEO_VAE_PATH`, `NANO_HF_DIR`, `STAGE0_CKPT_ROOT`, `STAGE2_CKPT_ROOT`, `SIM_TRANSFER_TRAINING_BUNDLE`). It replaces [1. Select the matched inference checkpoint](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/SKILL.md#1-select-the-matched-inference-checkpoint) for a trained DCP checkpoint and precedes [2. Prepare the example2 controls and prompt](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/SKILL.md#2-prepare-the-example2-controls-and-prompt) and the generation commands of that skill. Do **not** pass `--experiment-overrides` when running the published Hugging Face release directory (`nvidia/Cosmos3-Nano-Sim-Transfer`), which ships its own `config.json`, `text_tokenizer/` and `vae/` and rejects model-config overrides.
 
-For a **Stage 3 DCP produced by the training walkthrough**, replace only the
-checkpoint argument array below. Keep the HF resource overrides:
+For a **Stage 3 DCP produced by the training walkthrough**, define the local HF
+resource overrides and checkpoint argument array in your training shell:
 
 ```bash
 : "${SIM_TRANSFER_DCP_ROOT:?Select a completed Stage 3 checkpoint from your training run}"
 export COSMOS_SIM_TRANSFER_STAGE0_CHECKPOINT="${STAGE0_CKPT_ROOT:?Use the Stage 0 parent from the training walkthrough}"
 export COSMOS_SIM_TRANSFER_STAGE2_CHECKPOINT="${STAGE2_CKPT_ROOT:?Use the Stage 2 parent from the training walkthrough}"
 export COSMOS_SIM_TRANSFER_LOCAL_BUNDLE="${SIM_TRANSFER_TRAINING_BUNDLE:?Use the prepared example2 training bundle}"
+: "${VIDEO_VAE_PATH:?Use the HF video VAE path from the training walkthrough}"
+: "${NANO_HF_DIR:?Use the converted Nano snapshot directory from the training walkthrough}"
+SIM_TRANSFER_RESOURCE_OVERRIDES=(
+  model.config.tokenizer.bucket_name=
+  model.config.tokenizer.object_store_credential_path_pretrained=
+  "model.config.tokenizer.vae_path=$VIDEO_VAE_PATH"
+  model.config.vlm_config.tokenizer.config_variant=hf
+  "model.config.vlm_config.tokenizer.pretrained_model_name=$NANO_HF_DIR/text_tokenizer"
+  model.config.vlm_config.pretrained_weights.enabled=False
+  model.config.teacher_forcing_frames_per_chunk=1
+  model.config.kv_cache_dtype=null
+  "++model.config._auto_camera_fps=null"
+)
 SIM_TRANSFER_CHECKPOINT_ARGS=(
   --checkpoint-path "$SIM_TRANSFER_DCP_ROOT"
   --config-file cosmos_framework/configs/simulation/local.py
   --experiment sim_local_transfer
   --credential-path ""
   --use-ema-weights
+  --experiment-overrides "${SIM_TRANSFER_RESOURCE_OVERRIDES[@]}"
 )
 ```
 
@@ -292,12 +306,7 @@ loaders, parent initialization and teacher/score-model construction. The native
 route selects EMA from the checkpoint's `model/` child. Earlier stages use
 their own [inference profiles](references/canonical-recipe.md#check-intermediate-training-models).
 
-> **Skill note (not in the source):** the block below adds one override for this route. Framework inference sets the key `_auto_camera_fps` on the model configuration of every checkpoint it loads; here that configuration comes from the recipe (`--config-file` with `--experiment`), which does not declare the key. In a Framework checkout without `attach_auto_camera_fps` in `cosmos_framework/inference/common/auto_fps.py`, the run stops before generation with `Key '_auto_camera_fps' not in 'SelfForcingDMDConfig'` unless the override adds the key (measured on H200 GPUs with a Stage 3 checkpoint of the training walkthrough: the run stops without the override and completes with `+model.config._auto_camera_fps=null`). In a checkout with that function, Framework adds the key itself and the run completes without the override (measured with a second Stage 3 checkpoint and the depth request). There the override is redundant: `++` adds the key the same way as `+` and replaces it where it already exists, and Framework then sets the value. Not measured on GPUs: the `++` form together with that function. Run the block after the Hugging Face block of [1. Select the matched inference checkpoint](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/SKILL.md#1-select-the-matched-inference-checkpoint), in the same shell, and for this route only: the release directory is loaded with its own `config.json` and needs no such override.
-
-```bash
-: "${SIM_TRANSFER_RESOURCE_OVERRIDES:?Run the Hugging Face block of step 1 of the Sim-Transfer inference skill in this shell first}" &&
-  SIM_TRANSFER_RESOURCE_OVERRIDES+=("++model.config._auto_camera_fps=null")
-```
+> **Skill note (not in the source):** `SIM_TRANSFER_CHECKPOINT_ARGS` above already embeds `--experiment-overrides "${SIM_TRANSFER_RESOURCE_OVERRIDES[@]}"` (including `++model.config._auto_camera_fps=null` for checkouts with or without `attach_auto_camera_fps`) so the generation commands in step 3 of the Sim-Transfer inference skill work unchanged. If using an older copy of the inference skill whose generation commands also pass `--experiment-overrides "${SIM_TRANSFER_RESOURCE_OVERRIDES[@]}"` separately, omit that duplicate flag from the generation command.
 
 ## Troubleshooting
 

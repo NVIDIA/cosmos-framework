@@ -35,7 +35,12 @@ if [ -z "${CUDA_VISIBLE_DEVICES:-}" ] && command -v nvidia-smi >/dev/null; then
   GPU_INDEX=$(nvidia-smi --query-gpu=index,memory.total --format=csv,noheader,nounits | sort -t, -k2 -n -r | head -1 | cut -d, -f1)
   export CUDA_VISIBLE_DEVICES=$GPU_INDEX
 fi
-gpu() { nvidia-smi -i "${CUDA_VISIBLE_DEVICES:-0}" "$@"; }   # the selected GPU
+# torchrun launches a single process on the first visible GPU. Query just
+# that device so a multi-GPU allocation cannot trip pipefail via SIGPIPE.
+gpu() {
+  local visible=${CUDA_VISIBLE_DEVICES:-0}
+  nvidia-smi -i "${visible%%,*}" "$@"
+}
 SKILL_DIR="$PWD/.agents/skills/cosmos3-qwen3-vl-robovqa-sft"
 UV="uvx --from uv==0.11.29 uv"  # the checkout pins uv 0.11.29
 ART="$PWD/artifacts/qwen3-vl-robovqa"
@@ -161,7 +166,7 @@ build_apex() {
   # One compile job per 4 GiB of free host memory, at most 32 and at most one per CPU; built for this GPU.
   local jobs arch
   jobs=$(awk -v n="$(nproc)" '/MemAvailable/ {m = int($2 / 4194304); if (m > n) m = n; if (m > 32) m = 32; print m}' /proc/meminfo)
-  arch=$(gpu --query-gpu=compute_cap --format=csv,noheader | head -1)
+  arch=$(gpu --query-gpu=compute_cap --format=csv,noheader)
   echo "compiling apex for compute capability $arch with $jobs parallel jobs"
   # Running setup.py directly (not through pip) keeps the compiler's output, which the stage writes to the log.
   $UV pip install --python "$SFT_PY" wheel  # bdist_wheel needs it; not in the SFT lock
@@ -279,7 +284,7 @@ before() {
 
 train() {
   local free
-  free=$(gpu --query-gpu=memory.free --format=csv,noheader,nounits | head -1)
+  free=$(gpu --query-gpu=memory.free --format=csv,noheader,nounits)
   if [ "$free" -lt 150000 ]; then
     echo "${free} MiB free on GPU ${CUDA_VISIBLE_DEVICES:-0} ($(gpu --query-gpu=name --format=csv,noheader));" >&2
     echo "training the 8B model needs about 150 GB (measured peak 143,566 MiB)" >&2

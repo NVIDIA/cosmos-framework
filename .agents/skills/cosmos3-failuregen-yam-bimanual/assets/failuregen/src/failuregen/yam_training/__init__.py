@@ -5,10 +5,16 @@
 
 
 def register_domain(action_space="joint"):
-    from cosmos_framework.datasets.generator.action.utils.domain_utils import (
-        EMBODIMENT_TO_DOMAIN_ID,
-        EMBODIMENT_TO_RAW_ACTION_DIM,
-    )
+    try:
+        from cosmos_framework.datasets.generator.action.utils.domain_utils import (
+            EMBODIMENT_TO_DOMAIN_ID,
+            EMBODIMENT_TO_RAW_ACTION_DIM,
+        )
+    except ModuleNotFoundError:
+        from cosmos_framework.data.generator.action.utils.domain_utils import (
+            EMBODIMENT_TO_DOMAIN_ID,
+            EMBODIMENT_TO_RAW_ACTION_DIM,
+        )
 
     from .contract import DOMAIN, DOMAIN_ID
 

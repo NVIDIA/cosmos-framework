@@ -20,10 +20,10 @@ import torch
 import yaml
 from typing_extensions import assert_never
 
+from cosmos_framework.configs.core.registry import convert_target_to_string, locate
 from cosmos_framework.inference.common.init import is_rank0
 from cosmos_framework.utils import log
 from cosmos_framework.utils.flags import TRAINING
-from cosmos_framework.configs.core.registry import convert_target_to_string, locate
 
 if TYPE_CHECKING:
     from cosmos_framework.configs.base.config import Config
@@ -225,6 +225,21 @@ def _unstructure(obj: Any, prefix: tuple[Any, ...], options: _UnstructureOptions
         return [_unstructure(item, prefix=(*prefix, i), options=options) for i, item in enumerate(obj)]
     if isinstance(obj, dict):
         return {k: _unstructure(v, prefix=(*prefix, k), options=options) for k, v in obj.items()}
+
+    # Persist the live padding provider using the same lazy binding as YAML training configs.
+    # Leave custom providers subject to strict validation and keep debug output unchanged.
+    if (
+        options.invalid == "error"
+        and prefix[-2:] == ("sequence_packing_padding", "get_padding_stats")
+        and callable(obj)
+    ):
+        from cosmos_framework.runtime.manifests.mot import get_padding_stats
+
+        if obj is get_padding_stats:
+            return {
+                _TARGET_KEY: "cosmos_framework.configs.core.registry.locate",
+                "name": "cosmos_framework.runtime.manifests.mot.get_padding_stats",
+            }
 
     # Handle objects.
     try:

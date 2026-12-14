@@ -3,6 +3,7 @@
 
 import json
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -442,7 +443,15 @@ class _MoTConfigBase(object):
         :pyattr:`vision_config` and by HF downstream consumers reading
         the dict directly.
         """
-        with open(json_file, encoding="utf-8") as reader:
+        path = Path(json_file)
+        # Edge Policy DROID snapshots embed a repository-relative path from before
+        # the Nemotron package move. Keep explicit files and custom paths intact.
+        if (
+            path == Path("cosmos_framework/model/reasoner/nemotron_3_dense_vl/configs/Nemotron-2B-Dense-VL.json")
+            and not path.exists()
+        ):
+            path = Path(__file__).resolve().parents[1] / "reasoner/nemotron/configs" / path.name
+        with path.open(encoding="utf-8") as reader:
             config_dict = json.load(reader)
         return cls(config_dict=config_dict)
 
