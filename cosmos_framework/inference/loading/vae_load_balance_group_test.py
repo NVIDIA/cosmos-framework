@@ -136,9 +136,10 @@ def test_load_mot_network_reads_the_group_size_from_the_pipeline_configuration(
     load_mot_network(snapshot, device="cpu", pipeline_config=config)
     assert [entry["lb"] for entry in recorded] == [1, 2]
     assert all(
-        set(entry) == {"dp_shard_size", "cp_size", "cfgp_size", "lb", "fsdp_separate_reasoner_mlp"}
+        set(entry) == {"dp_shard_size", "cp_size", "cfgp_size", "lb", "fsdp_cpu_offload", "fsdp_separate_reasoner_mlp"}
         for entry in recorded
     )
+    assert [entry["fsdp_cpu_offload"] for entry in recorded] == [False, False]
     assert [entry["fsdp_separate_reasoner_mlp"] for entry in recorded] == [False, False]
 
 

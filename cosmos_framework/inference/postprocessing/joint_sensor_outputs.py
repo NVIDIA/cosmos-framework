@@ -28,6 +28,7 @@ collected views, so under a multi-rank replica the x264 thread count in the came
 from __future__ import annotations
 
 import tarfile
+import tempfile
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
@@ -111,37 +112,42 @@ def save_joint_camera_streams(
     if sample_n_views != len(sample.multiview.views):
         raise ValueError(f"Expected {len(sample.multiview.views)} camera views, got {sample_n_views}.")
     output_dir: Path = sample.output_dir
-    prepared: list[tuple[str, str, int, torch.Tensor]] = []
-    for artifact, video in (("vision", output_video), ("control", control_video)):
-        # (max, min) picks the conversion; a known range (the given cameras are in [-1, 1]) is passed in, since a bright
-        # given clip's own extrema (all pixels >= 128 -> min >= 0) would be read as unit range and darkened.
-        value_range = (
-            vision_value_range
-            if artifact == "vision" and vision_value_range is not None
-            else (float(video.max()), float(video.min()))
-        )
-        for index, pixels in enumerate(
-            iter_multiview_video_by_view(
-                video, sample_n_views=sample_n_views, num_video_frames_per_view=num_video_frames_per_view
-            )
-        ):  # pixels: [C,F,H,W]
-            camera_key = sample.multiview.views[index].camera_key
-            view = _camera_clip_to_unit(pixels.detach().cpu(), value_range=value_range)  # [C,F,H,W] in [0, 1]
-            if artifact == "vision" and run_video_guardrail is not None:
-                view = run_video_guardrail(f"{output_dir}/{camera_key}", view)
-            prepared.append((artifact, camera_key, index, view.cpu()))
-    _, encoder_threads = save_thread_budget(len(prepared))
+    _, encoder_threads = save_thread_budget(2 * sample_n_views)
     files: list[Path] = []
     by_camera: dict[str, dict[str, list[str]]] = {"vision": {}, "control": {}}
-    for artifact, camera_key, index, view in prepared:
-        output_file = (
-            output_dir / f"{artifact}_{safe_multiview_camera_name(camera_key, index)}{sample.vision_extension}"
-        )
-        written = _save_vision(
-            view, output_file, fps=int(round(fps)), sample_args=sample, encoder_threads=encoder_threads
-        )
-        by_camera[artifact][camera_key] = [str(path) for path in written]
-        files.extend(written)
+    # Publish camera files only after every view passes the guardrail and both streams are valid.
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output_dir, prefix=".joint-") as temporary:
+        staging = Path(temporary)
+        for artifact, video in (("vision", output_video), ("control", control_video)):
+            # (max, min) picks the conversion; a known range (the given cameras are in [-1, 1]) is passed in, since a bright
+            # given clip's own extrema (all pixels >= 128 -> min >= 0) would be read as unit range and darkened.
+            value_range = (
+                vision_value_range
+                if artifact == "vision" and vision_value_range is not None
+                else (float(video.max()), float(video.min()))
+            )
+            for index, pixels in enumerate(
+                iter_multiview_video_by_view(
+                    video, sample_n_views=sample_n_views, num_video_frames_per_view=num_video_frames_per_view
+                )
+            ):  # pixels: [C,F,H,W]
+                camera_key = sample.multiview.views[index].camera_key
+                view = _camera_clip_to_unit(pixels.detach().cpu(), value_range=value_range)  # [C,F,H,W] in [0, 1]
+                if artifact == "vision" and run_video_guardrail is not None:
+                    view = run_video_guardrail(f"{output_dir}/{camera_key}", view)
+                output_file = (
+                    staging / f"{artifact}_{safe_multiview_camera_name(camera_key, index)}{sample.vision_extension}"
+                )
+                written = _save_vision(
+                    view.cpu(), output_file, fps=int(round(fps)), sample_args=sample, encoder_threads=encoder_threads
+                )
+                del view
+                final_paths = [output_dir / path.name for path in written]
+                by_camera[artifact][camera_key] = [str(path) for path in final_paths]
+                files.extend(final_paths)
+        for path in files:
+            (staging / path.name).replace(path)
     return files, by_camera["vision"], by_camera["control"]
 
 
