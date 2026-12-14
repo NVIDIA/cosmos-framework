@@ -19,7 +19,7 @@ from typing import Any
 MODEL_REPO = "nvidia/Cosmos3-Nano"
 MODEL_REVISION = "e59a53c25979a090fa8706c9acc0c254a6e89b92"
 CONVERTER_MODULE = "cosmos_framework.scripts.convert_model_to_dcp"
-CONVERTER_SHA256 = "fd9fb5c09ee24605bf19915b17ee52e7b218defe23610122f083ecc8e9891339"
+CONVERTER_SHA256 = "02cd753b2c72914d2d99b8c97ace2239ddff34dec1e1363cda05b9d43f2d2934"
 WAN_REPO = "Wan-AI/Wan2.2-TI2V-5B"
 WAN_REVISION = "921dbaf3f1674a56f47e83fb80a34bac8a8f203e"
 WAN_FILE = "Wan2.2_VAE.pth"
@@ -257,10 +257,24 @@ def convert(framework: Path, source: Path, output: Path) -> None:
         cwd=framework,
         env=child_env,
     )
+    if (source / "sound_tokenizer").is_dir() and not all((source / rel).is_file() for rel in DERIVED_AUDIO):
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; from cosmos_framework.checkpoint.tokenizer_avae import materialize_avae_checkpoint; "
+                "materialize_avae_checkpoint(sys.argv[1])",
+                str(source / "sound_tokenizer"),
+            ],
+            check=True,
+            cwd=framework,
+            env=child_env,
+        )
     after = inventory(source, exclude_cache=True)
     derived = {name: record for name, record in after.items() if name not in source_files}
-    if set(derived) - DERIVED_AUDIO or {name: after.get(name) for name in source_files} != source_files:
-        raise ValueError("Conversion changed pinned source files or added unexpected files; no receipt written")
+    expected_derived = DERIVED_AUDIO if (source / "sound_tokenizer").is_dir() else set()
+    if set(derived) != expected_derived or {name: after.get(name) for name in source_files} != source_files:
+        raise ValueError("Conversion changed pinned source files or missed derived audio files; no receipt written")
     # Check bytes and HEAD again without rerunning the heavy import probe.
     if check_checkout(framework) != runtime["framework_revision"]:
         raise ValueError("Framework checkout changed during conversion; no receipt written")

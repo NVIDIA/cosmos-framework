@@ -12,6 +12,7 @@ init_script(
 )
 
 import math
+import os
 from pathlib import Path
 from typing import Annotated
 
@@ -23,6 +24,11 @@ from torch.distributed.checkpoint.filesystem import FileSystemWriter
 
 from cosmos_framework.checkpoint.dcp import CustomSavePlanner
 from cosmos_framework.checkpoint.formats.diffusers import DiffusersSnapshot
+from cosmos_framework.checkpoint.tokenizer_avae import (
+    AVAE_CHECKPOINT_NAME,
+    AVAE_CONFIG_NAME,
+    materialize_avae_checkpoint,
+)
 from cosmos_framework.inference.loading.settings import published_inference_config
 from cosmos_framework.inference.preprocessing.omni_requests import OmniSetupOverrides
 from cosmos_framework.inference.preprocessing.requests import (
@@ -40,9 +46,30 @@ class Args(pydantic.BaseModel):
     """Output DCP checkpoint directory."""
 
 
+_AVAE_PUBLISHED_WEIGHTS = ("diffusion_pytorch_model.safetensors", "model.safetensors")
+
+
 def _is_diffusers_layout(path: Path) -> bool:
     """A published Diffusers snapshot carries per-component folders; a flat export of export_model does not."""
     return (path / "transformer" / "config.json").is_file() or (path / "model_index.json").is_file()
+
+
+def _materialize_source_avae_if_present(hf_path: Path) -> None:
+    """Materialize native AVAE ``.ckpt`` + ``.json`` beside ``sound_tokenizer/`` when writable."""
+    sound_dir = hf_path / "sound_tokenizer"
+    if not sound_dir.is_dir():
+        return
+    if (sound_dir / AVAE_CHECKPOINT_NAME).is_file() and (sound_dir / AVAE_CONFIG_NAME).is_file():
+        return
+    has_published = (sound_dir / "config.json").is_file() and any(
+        (sound_dir / name).is_file() for name in _AVAE_PUBLISHED_WEIGHTS
+    )
+    if not has_published:
+        return
+    if not os.access(sound_dir, os.W_OK):
+        print(f"Skipping AVAE materialization in read-only directory {sound_dir}")
+        return
+    materialize_avae_checkpoint(str(sound_dir))
 
 
 def convert_model_to_dcp(args: Args):
@@ -72,6 +99,7 @@ def convert_model_to_dcp(args: Args):
     dcp.save(state_dict=state_dict, storage_writer=storage_writer, planner=CustomSavePlanner())
     source_model.copy_source_checkpoint_json(hf_path, args.output_path)
     source_model.write_source_config(args.output_path / "model", hf_model_dict)  # legacy: hf_config.save_pretrained
+    _materialize_source_avae_if_present(hf_path)
     print(f"Saved checkpoint to {args.output_path}")
 
 

@@ -10,8 +10,14 @@ from contextlib import contextmanager
 import numpy as np
 import torch
 
-from cosmos_framework.trainer import ImaginaireTrainer
-from cosmos_framework.utils import distributed, ema, misc
+try:
+    from cosmos_framework.parallelism import context as distributed
+    from cosmos_framework.runtime import device as misc
+    from cosmos_framework.trainer.optimization import ema
+    from cosmos_framework.trainer.trainer import Trainer as ImaginaireTrainer
+except ImportError:
+    from cosmos_framework.trainer import ImaginaireTrainer
+    from cosmos_framework.utils import distributed, ema, misc
 
 
 @contextmanager

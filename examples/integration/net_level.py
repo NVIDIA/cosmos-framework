@@ -24,7 +24,7 @@ Concretely, this demo deliberately simplifies four things:
        condition-mask zeroing, and `loss_scale=10` (with separate image/video
        scaling).
     4. SAMPLER — plain Euler, no CFG, ~8 steps.
-       Real inference uses UniPC (`cosmos_framework.model.generator.diffusion.samplers.unipc`)
+       Real inference uses UniPC (`cosmos_framework.generation.diffusion.solvers.unipc`)
        with `guidance=1.5` and 35 steps.
 
 If you train or sample with the demo's simplifications you will diverge from
@@ -84,7 +84,7 @@ to do that — they are unavoidable unless you re-implement the packer:
                                                     (just packs + calls net)
 
 If you wanted ZERO cosmos_framework imports at runtime, you would re-vendor
-`cosmos_framework/data/generator/sequence_packing.py` and the VAE into your own framework.
+`cosmos_framework/data/sequence_packing/common/sequence.py` and the VAE into your own framework.
 
 ================================================================================
 RUN
@@ -303,7 +303,7 @@ def train_one_step(model, executor, net, batch, *, iteration: int) -> torch.Tens
 def sample(model, executor, net, batch, *, num_steps: int = 12) -> dict:
     """N-step Euler integration of dx/dt = v(x,t) — no cosmos_framework sampler involved.
 
-    Production cosmos_framework uses UniPC/EDM (cosmos_framework.model.generator.diffusion.samplers.*).
+    Production cosmos_framework uses UniPC/EDM (cosmos_framework.generation.diffusion.solvers.*).
     Plain Euler keeps the loop on one screen and surfaces where `net` is called.
 
     Returns a dict:
