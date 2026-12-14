@@ -31,7 +31,7 @@
 - [Training (Supervised Fine-Tuning)](./docs/training.md)
   - [JSONL Dataset](./docs/dataset_jsonl.md)
 - [Inference](./docs/inference.md)
-  - [Optimized inference with NVIDIA NIM](./nim/)
+  - [Inference optimization with NVIDIA NIM](./nim/)
   - [Evaluation](./docs/evaluation.md)
 - [Policy Server](./docs/action_policy_droid_server.md)
 - [Post-training and RL](./docs/posttrain/index.md)
@@ -101,7 +101,7 @@ python -m cosmos_framework.scripts.inference \
     --seed=0
 ```
 
-### Optimized inference with NVIDIA NIM
+### Inference optimization with NVIDIA NIM
 
 Serve Cosmos3 over HTTP on NVIDIA GPUs. Use the **Generator** to create images, videos, or actions and the **Reasoner** to answer questions about images and videos.
 
