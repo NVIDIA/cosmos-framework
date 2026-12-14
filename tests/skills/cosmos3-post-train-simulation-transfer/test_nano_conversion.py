@@ -40,6 +40,9 @@ class ConverterCheckoutTest(unittest.TestCase):
         for directory in (self.module.parent, self.module.parent.parent):
             (directory / "__init__.py").write_text("")
         self.module.write_text('"""Fixture converter, without model dependencies."""\n')
+        self.impl = self.framework / "cosmos_framework/tools/export/convert_model_to_dcp.py"
+        self.impl.parent.mkdir(parents=True)
+        self.impl.write_text('"""Fixture implementation."""\n')
         self.git("init", "-q")
         self.git("config", "user.name", "Conversion Test")
         self.git("config", "user.email", "conversion-test@example.com")
@@ -47,6 +50,9 @@ class ConverterCheckoutTest(unittest.TestCase):
         supported_hash = patch.object(prep, "CONVERTER_SHA256", prep.fingerprint(self.module)["sha256"])
         supported_hash.start()
         self.addCleanup(supported_hash.stop)
+        impl_hash = patch.object(prep, "CONVERTER_IMPL_SHA256", prep.fingerprint(self.impl)["sha256"])
+        impl_hash.start()
+        self.addCleanup(impl_hash.stop)
 
     def git(self, *args: str) -> str:
         return subprocess.check_output(["git", "-C", str(self.framework), *args], text=True).strip()
@@ -68,6 +74,14 @@ class ConverterCheckoutTest(unittest.TestCase):
 
     def test_unreviewed_converter_stops_before_download(self) -> None:
         self.module.write_text("# Different converter implementation\n")
+        self.commit()
+        with patch.object(prep, "download_source") as download:
+            with self.assertRaisesRegex(ValueError, "supported SHA-256"):
+                prep.convert(self.framework, self.framework / "source", self.framework / "output")
+            download.assert_not_called()
+
+    def test_unreviewed_implementation_stops_before_download(self) -> None:
+        self.impl.write_text("# Different implementation behind the same public entry point\n")
         self.commit()
         with patch.object(prep, "download_source") as download:
             with self.assertRaisesRegex(ValueError, "supported SHA-256"):
@@ -200,7 +214,7 @@ class ConversionReceiptTest(unittest.TestCase):
         prep.verify(copied)
         # Intact payloads are insufficient when a loadable model's provenance
         # points to another source, converter or set of conversion options.
-        for field in ("source_revision", "converter_revision", "converter_hash", "options"):
+        for field in ("source_revision", "converter_revision", "converter_hash", "implementation_hash", "options"):
             with self.subTest(field=field):
                 changed = json.loads(json.dumps(receipt))
                 if field == "source_revision":
@@ -209,6 +223,8 @@ class ConversionReceiptTest(unittest.TestCase):
                     changed["identity"]["converter"]["revision"] = "b" * 40
                 elif field == "converter_hash":
                     changed["identity"]["converter"]["sha256"] = "b" * 64
+                elif field == "implementation_hash":
+                    changed["identity"]["converter"]["implementation"]["sha256"] = "c" * 64
                 else:
                     changed["identity"]["converter"]["environment"]["COSMOS_SMOKE"] = "1"
                 (copied / prep.RECEIPT).write_text(json.dumps(changed))
@@ -225,8 +241,57 @@ class ConversionReceiptTest(unittest.TestCase):
         receipt = json.loads(receipt_path.read_text())
         receipt["identity"]["converter"]["revision"] = "0123456789abcdef0123456789abcdef01234567"
         del receipt["runtime"]["framework_revision"]
-        receipt_path.write_text(json.dumps(receipt))
-        prep.verify(self.output)
+        receipt["identity"]["schema"] = 1
+        del receipt["identity"]["converter"]["implementation"]
+        for digest in (prep.LEGACY_CONVERTER_SHA256, prep.CONVERTER_SHA256):
+            receipt["identity"]["converter"]["sha256"] = digest
+            receipt_path.write_text(json.dumps(receipt))
+            prep.verify(self.output)
+
+    def test_incomplete_audio_after_fallback_writes_no_receipt(self) -> None:
+        def partial_conversion(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            if "-c" in command:
+                self.assertIn("materialize_avae_checkpoint", command[2])
+                return subprocess.CompletedProcess(command, 0)
+            result = self.native_conversion(command, **kwargs)
+            (self.source / next(iter(prep.DERIVED_AUDIO))).unlink()
+            return result
+
+        with (
+            patch.object(prep, "check_environment", return_value=FIXTURE_RUNTIME),
+            patch.object(prep.importlib, "import_module", return_value=self.hub),
+            patch.object(prep.subprocess, "run", side_effect=partial_conversion) as native,
+        ):
+            with self.assertRaisesRegex(ValueError, "audio inventory"):
+                prep.convert(self.framework, self.source, self.output)
+            self.assertEqual(native.call_count, 2)
+        self.assertFalse((self.output / prep.RECEIPT).exists())
+
+    def test_missing_or_invalid_audio_inventory_is_rejected(self) -> None:
+        self.run_fixture_conversion()
+        path = self.output / prep.RECEIPT
+        receipt = json.loads(path.read_text())
+        records = receipt.pop("derived_source_files")
+        name = next(iter(records))
+        for audio in (None, {}, {name: records[name]}, {**records, name: {}}, {**records, name: "bad"}):
+            with self.subTest(audio=audio):
+                changed = dict(receipt)
+                if audio is not None:
+                    changed["derived_source_files"] = audio
+                path.write_text(json.dumps(changed))
+                with self.assertRaisesRegex(ValueError, "audio"):
+                    prep.verify(self.output)
+
+    def test_verify_source_checks_audio_bytes(self) -> None:
+        self.run_fixture_conversion()
+        prep.verify(self.output, self.source)
+        path = self.source / next(iter(prep.DERIVED_AUDIO))
+        path.write_bytes(b"unexpected")
+        with self.assertRaisesRegex(ValueError, "changed derived audio"):
+            prep.verify(self.output, self.source)
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "Missing"):
+            prep.verify(self.output, self.source)
 
     def test_missing_or_malformed_checkout_provenance_is_rejected(self) -> None:
         self.run_fixture_conversion()
@@ -303,7 +368,11 @@ class ConversionReceiptTest(unittest.TestCase):
         with (
             patch.object(prep.subprocess, "check_output", return_value=FIXTURE_REVISION),
             patch.object(prep.subprocess, "run", side_effect=missing_framework),
-            patch.object(prep, "fingerprint", return_value={"sha256": prep.CONVERTER_SHA256}),
+            patch.object(
+                prep,
+                "fingerprint",
+                side_effect=[{"sha256": prep.CONVERTER_SHA256}, {"sha256": prep.CONVERTER_IMPL_SHA256}],
+            ),
             patch.object(prep, "download_source") as download,
         ):
             with self.assertRaises(subprocess.CalledProcessError):

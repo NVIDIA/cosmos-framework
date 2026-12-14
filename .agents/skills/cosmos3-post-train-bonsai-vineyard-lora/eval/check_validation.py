@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 """Check the skill's validation method using one visible CUDA GPU and the Framework training environment."""
 
+import inspect
 import random
 import sys
 from pathlib import Path
@@ -59,12 +60,24 @@ def main():
     trainer.config = SimpleNamespace(trainer=SimpleNamespace(max_val_iter=12))
     trainer.callbacks = RecordLosses()
     model = ToyModel()
+    # Match the installed base trainer's call site, independently of the
+    # vineyard override. In the new API only the executor owns training_step.
+    base_validate = VineyardTrainer.__base__.validate
+    uses_executor = "model" not in inspect.signature(base_validate).parameters
+    if uses_executor:
+        trainer.executor = SimpleNamespace(pipeline=model, training_step=model.training_step)
+        model.training_step = None
     batches = [{"x": torch.tensor(float(i))} for i in range(20)]
     runs = []
     for _ in range(2):
         model.train()
         before = rng_state()
-        trainer.validate(model, batches, iteration=50)
+        if uses_executor:
+            trainer.validate(batches, iteration=50)
+            if trainer.last_validation_iteration != 50:
+                raise AssertionError("The trainer did not record the completed validation.")
+        else:
+            trainer.validate(model, batches, iteration=50)
         if rng_state() != before:
             raise AssertionError("Validation changed the caller's RNG state.")
         if len(trainer.callbacks.losses) != 12:

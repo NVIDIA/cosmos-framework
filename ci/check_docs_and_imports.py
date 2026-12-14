@@ -11,7 +11,9 @@ import hashlib
 import json
 import re
 import subprocess
+import symtable
 from dataclasses import dataclass
+from importlib.util import resolve_name
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,8 +33,8 @@ _INLINE_PY_C_RE = re.compile(
     re.DOTALL,
 )
 _BACKTICK_DOTTED_RE = re.compile(r"`(cosmos_framework(?:\.[A-Za-z0-9_]+){2,})(?:\([^`\n]*\))?`")
-_CONVERTER_MOD_RE = re.compile(r'^\s*CONVERTER_MODULE\s*=\s*["\'](cosmos_framework\.[A-Za-z0-9_.]+)["\']', re.MULTILINE)
-_CONVERTER_SHA_RE = re.compile(r'^\s*CONVERTER_SHA256\s*=\s*["\']([0-9a-f]{64})["\']', re.MULTILINE)
+_CONVERTER_PIN_RE = re.compile(r"""^\s*(CONVERTER(?:_IMPL)?)_(MODULE|SHA256)\s*=\s*["']([^"']*)["']""", re.MULTILINE)
+_JSON_TARGET_RE = re.compile(r'"_target_?"\s*:\s*"(cosmos_framework(?:\.[A-Za-z0-9_]+)+)"')
 
 
 @dataclass(frozen=True)
@@ -57,12 +59,39 @@ def _module_exists(root: Path, mod: str) -> bool:
     return as_file.is_file() or as_dir.is_dir()
 
 
-def _make_symbol_checker(root: Path):
-    cache: dict[Path, tuple[bool, set[str]]] = {}
+def _literal_getattr_exports(node: ast.FunctionDef) -> set[str] | None:
+    """Recognize lazy exports guarded by literal names. Leave dynamic loaders unresolved."""
+    args = node.args.posonlyargs + node.args.args
+    body = node.body[1:] if ast.get_docstring(node) is not None else node.body
+    if not args or len(body) < 2:
+        return None
+    match body[-1]:
+        case ast.Raise(exc=ast.Call(func=ast.Name(id="AttributeError")) | ast.Name(id="AttributeError")):
+            pass
+        case _:
+            return None
+    exports = set()
+    for branch in body[:-1]:
+        if not isinstance(branch, ast.If) or branch.orelse:
+            return None
+        match branch.test:
+            case ast.Compare(left=ast.Name(id=arg), ops=[ast.Eq()], comparators=[ast.Constant(value=str(name))]) if (
+                arg == args[0].arg
+            ):
+                exports.add(name)
+            case _:
+                return None
+    return exports
 
-    def defines_or_exports(mod: str, attr: str) -> bool:
+
+def _make_symbol_checker(root: Path):
+    cache: dict[Path, tuple[set[str], list[str], set[str] | None, bool]] = {}
+
+    def defines_or_exports(mod: str, attr: str, seen: tuple[str, ...] = (), *, via_star: bool = False) -> bool:
+        if mod in seen:
+            return False
         if _module_exists(root, f"{mod}.{attr}"):
-            return True
+            return not via_star
         parts = mod.split(".")
         py_file = root / ("/".join(parts) + ".py")
         if not py_file.is_file():
@@ -72,39 +101,41 @@ def _make_symbol_checker(root: Path):
         if py_file not in cache:
             text = py_file.read_text(encoding="utf-8", errors="ignore")
             try:
+                table = symtable.symtable(text, str(py_file), "exec")
                 tree = ast.parse(text)
             except SyntaxError:
-                cache[py_file] = (True, set())
-                return True
-            names: set[str] = set()
-            dynamic = False
-            for node in ast.walk(tree):
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    names.add(node.name)
-                    if node.name == "__getattr__":
-                        dynamic = True
-                elif isinstance(node, ast.Import):
-                    for alias in node.names:
-                        names.add(alias.asname or alias.name.split(".")[0])
-                elif isinstance(node, ast.ImportFrom):
-                    for alias in node.names:
-                        if alias.name == "*":
-                            dynamic = True
-                        else:
-                            names.add(alias.asname or alias.name)
-                elif isinstance(node, ast.Assign):
-                    for tgt in node.targets:
-                        if isinstance(tgt, ast.Name):
-                            names.add(tgt.id)
-                        elif isinstance(tgt, (ast.Tuple, ast.List)):
-                            for elt in tgt.elts:
-                                if isinstance(elt, ast.Name):
-                                    names.add(elt.id)
-                elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-                    names.add(node.target.id)
-            cache[py_file] = (dynamic, names)
-        dynamic, names = cache[py_file]
-        return dynamic or (attr in names)
+                return False
+            # Function locals and class members are not module exports. Follow local
+            # wildcard shims without importing their optional GPU dependencies.
+            names = {s.get_name() for s in table.get_symbols() if s.is_imported() or s.is_assigned()}
+            dynamic = "__getattr__" in names
+            stars = []
+            public = None
+            package = mod if py_file.name == "__init__.py" else mod.rpartition(".")[0]
+            for node in tree.body:
+                if isinstance(node, ast.FunctionDef) and node.name == "__getattr__":
+                    exports = _literal_getattr_exports(node)
+                    if exports is not None:
+                        names.update(exports)
+                        dynamic = False
+                if isinstance(node, ast.ImportFrom) and node.names[0].name == "*":
+                    source = resolve_name("." * node.level + (node.module or ""), package)
+                    if source.startswith("cosmos_framework."):
+                        stars.append(source)
+                if isinstance(node, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets
+                ):
+                    if isinstance(node.value, (ast.List, ast.Tuple)) and all(
+                        isinstance(item, ast.Constant) and isinstance(item.value, str) for item in node.value.elts
+                    ):
+                        public = {item.value for item in node.value.elts}
+            cache[py_file] = (names, stars, public, dynamic)
+        names, stars, public, dynamic = cache[py_file]
+        if via_star and (attr not in public if public is not None else attr.startswith("_")):
+            return False
+        if attr in names or dynamic:
+            return True
+        return any(defines_or_exports(source, attr, (*seen, mod), via_star=True) for source in stars)
 
     return defines_or_exports
 
@@ -254,6 +285,34 @@ def _scan_doc_or_script_text(
             if not _dotted_resolves(root, dotted, defines_or_exports):
                 findings.append(RefFinding(path=rel, rule="broken-doc-dotted-ref", target=dotted))
 
+    if suffix == ".json":
+        for target in _JSON_TARGET_RE.findall(text):
+            if not _dotted_resolves(root, target, defines_or_exports):
+                findings.append(RefFinding(path=rel, rule="broken-json-target", target=target))
+
+    return findings
+
+
+def _converter_findings(root: Path, rel: str, text: str) -> list[RefFinding]:
+    pins: dict[str, dict[str, str]] = {}
+    for prefix, key, value in _CONVERTER_PIN_RE.findall(text):
+        pins.setdefault(prefix, {})[key] = value
+    findings = []
+    for prefix, fields in pins.items():
+        module = fields.get("MODULE", "")
+        expected = fields.get("SHA256", "")
+        if not re.fullmatch(r"cosmos_framework(?:\.\w+)+", module):
+            reason = f"{prefix}_MODULE missing or invalid"
+        else:
+            path = root / (module.replace(".", "/") + ".py")
+            if not path.is_file():
+                reason = f"{module} missing"
+            else:
+                actual = hashlib.sha256(path.read_bytes()).hexdigest()
+                if expected == actual:
+                    continue
+                reason = f"{module}: pinned {expected[:12]} != actual {actual[:12]}"
+        findings.append(RefFinding(path=rel, rule="stale-converter-sha256", target=reason))
     return findings
 
 
@@ -273,31 +332,31 @@ def scan_repo(root: Path) -> list[RefFinding]:
         if not in_scope:
             continue
         text = path.read_text(encoding="utf-8", errors="ignore")
-        check_symbols = not rel.startswith("cosmos_framework/") or rel.endswith("_test.py")
+        # Public posttrain recipes are consumed by the skills, but their independent
+        # test suite is excluded from the framework GPU job. Check their imports here.
+        check_symbols = (
+            not rel.startswith("cosmos_framework/")
+            or rel.startswith(("cosmos_framework/posttrain/config/", "cosmos_framework/posttrain/configs/"))
+            or rel.endswith("_test.py")
+        )
         for mod in _broken_imports_in_source(
             root, text, check_symbols=check_symbols, defines_or_exports=defines_or_exports
         ):
             findings.append(RefFinding(path=rel, rule="broken-import", target=mod))
 
         if rel.startswith(".agents/skills/"):
-            mod_match = _CONVERTER_MOD_RE.search(text)
-            sha_match = _CONVERTER_SHA_RE.search(text)
-            if mod_match and sha_match:
-                conv_mod = mod_match.group(1)
-                expected_sha = sha_match.group(1)
-                conv_file = root / ("/".join(conv_mod.split(".")) + ".py")
-                if not conv_file.is_file():
-                    findings.append(RefFinding(path=rel, rule="stale-converter-sha256", target=f"{conv_mod} missing"))
-                else:
-                    actual_sha = hashlib.sha256(conv_file.read_bytes()).hexdigest()
-                    if actual_sha != expected_sha:
-                        findings.append(
-                            RefFinding(
-                                path=rel,
-                                rule="stale-converter-sha256",
-                                target=f"{conv_mod}: pinned {expected_sha[:12]} != actual {actual_sha[:12]}",
-                            )
-                        )
+            findings.extend(_converter_findings(root, rel, text))
+        if rel.startswith("examples/") and "cosmos_framework" in text:
+            # Several integration walkthroughs document paths inside Python docstrings.
+            try:
+                tree = ast.parse(text)
+            except SyntaxError:
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                    doc = ast.get_docstring(node)
+                    if doc and "cosmos_framework" in doc:
+                        findings.extend(_scan_doc_or_script_text(root, rel, ".md", doc, defines_or_exports))
 
     # 2. Docs, examples, skills, and cookbooks (.md, .sh, .sbatch, .json) checks
     for path in tracked:
@@ -320,6 +379,8 @@ def scan_external_skills(framework_root: Path, skills_dir: Path) -> list[RefFind
     findings: list[RefFinding] = []
     defines_or_exports = _make_symbol_checker(framework_root)
     files = _tracked_files(skills_dir)
+    if not any(p.is_file() and p.suffix in {".py", ".md", ".sh", ".sbatch", ".json"} for p in files):
+        raise ValueError(f"No supported external skill files found in {skills_dir}")
 
     for path in files:
         if not path.is_file():
@@ -339,8 +400,13 @@ def scan_external_skills(framework_root: Path, skills_dir: Path) -> list[RefFind
     return sorted(set(findings), key=lambda f: (f.path, f.rule, f.target))
 
 
-def _finding_key(f: RefFinding) -> list[str]:
-    return [f.path, f.rule, f.target]
+def _finding_key(f: RefFinding, external_dir: Path | None = None) -> list[str]:
+    key = [f.path, f.rule, f.target]
+    if external_dir is not None:
+        # An exception for a known upstream reference expires when its source changes.
+        source = external_dir / f.path.removeprefix("external:")
+        key.append(hashlib.sha256(source.read_bytes()).hexdigest())
+    return key
 
 
 def main() -> int:
@@ -359,7 +425,10 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.external_skills_dir is not None:
-        findings = scan_external_skills(args.root, args.external_skills_dir)
+        try:
+            findings = scan_external_skills(args.root, args.external_skills_dir)
+        except ValueError as exc:
+            parser.error(str(exc))
         baseline_file = args.external_baseline
         baseline_section = "external_cosmos_skills"
         label = "external-cosmos-skills"
@@ -371,17 +440,19 @@ def main() -> int:
 
     if args.update_baseline:
         data = json.loads(baseline_file.read_text(encoding="utf-8")) if baseline_file.is_file() else {}
-        data[baseline_section] = [list(x) for x in sorted({tuple(_finding_key(f)) for f in findings})]
+        data[baseline_section] = [
+            list(x) for x in sorted({tuple(_finding_key(f, args.external_skills_dir)) for f in findings})
+        ]
         baseline_file.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         print(f"Updated {baseline_section} baseline with {len(data[baseline_section])} entries in {baseline_file}.")
         return 0
 
-    baseline_keys: set[tuple[str, str, str]] = set()
+    baseline_keys: set[tuple[str, ...]] = set()
     if not args.no_baseline and baseline_file.is_file():
         raw = json.loads(baseline_file.read_text(encoding="utf-8")).get(baseline_section, [])
-        baseline_keys = {(item[0], item[1], item[2]) for item in raw}
+        baseline_keys = {tuple(item) for item in raw}
 
-    new_findings = [f for f in findings if tuple(_finding_key(f)) not in baseline_keys]
+    new_findings = [f for f in findings if tuple(_finding_key(f, args.external_skills_dir)) not in baseline_keys]
     baselined_count = len(findings) - len(new_findings)
 
     print(
@@ -389,6 +460,10 @@ def main() -> int:
     )
     for f in new_findings:
         print(f"REF {f.path} [{f.rule}] -> {f.target}")
+    if args.external_skills_dir and baselined_count:
+        for f in findings:
+            if f not in new_findings:
+                print(f"KNOWN {f.path} [{f.rule}] -> {f.target}")
 
     if new_findings:
         return 1

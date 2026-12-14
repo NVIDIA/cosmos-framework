@@ -23,6 +23,27 @@ _PUBLISHED_WEIGHTS_NAMES = ("diffusion_pytorch_model.safetensors", "model.safete
 _PUBLISHED_CONFIG_NAME = "config.json"
 
 
+def materialize_source_avae_if_present(hf_path: Path, *, managed_snapshot: bool) -> None:
+    """Materialize native AVAE ``.ckpt`` + ``.json`` in ``sound_tokenizer/`` when writable."""
+    # Catalog downloads may be shared across users. Only augment an explicitly supplied local source.
+    if managed_snapshot:
+        return
+    sound_dir = hf_path / "sound_tokenizer"
+    if sound_dir.is_symlink() or not sound_dir.is_dir():
+        return
+    if (sound_dir / AVAE_CHECKPOINT_NAME).is_file() and (sound_dir / AVAE_CONFIG_NAME).is_file():
+        return
+    has_published = (sound_dir / _PUBLISHED_CONFIG_NAME).is_file() and any(
+        (sound_dir / name).is_file() for name in _PUBLISHED_WEIGHTS_NAMES
+    )
+    if not has_published:
+        return
+    if not os.access(sound_dir, os.W_OK):
+        print(f"Skipping AVAE materialization in read-only directory {sound_dir}")
+        return
+    materialize_avae_checkpoint(str(sound_dir))
+
+
 def materialize_avae_checkpoint(local_dir: str) -> None:
     """Write the ``.ckpt`` + ``.json`` pair :func:`load_avae_checkpoint` reads next to a published ``sound_tokenizer/``.
 

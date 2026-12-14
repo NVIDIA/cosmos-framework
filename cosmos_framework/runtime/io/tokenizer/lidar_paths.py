@@ -31,9 +31,7 @@ DEFAULT_DATA_ROOT = f"{DEFAULT_S3_ROOT}/data"
 
 DEFAULT_CREDENTIAL_PATH = "credentials/gcp_checkpoint.secret"
 
-# the internal repository repo root: .../tokenizers/lidar/paths.py -> parents[5]
-# Moved under the shadow runtime: parents[8] names the same directory source parents[5] did.
-_REPO_ROOT = Path(__file__).resolve().parents[7]
+_REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
 # =============================================================================

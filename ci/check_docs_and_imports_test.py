@@ -8,6 +8,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import runpy
 import sys
 import tempfile
 import types
@@ -22,6 +23,126 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class CheckDocsAndImportsTest(unittest.TestCase):
+    def test_lazy_exports_do_not_mask_removed_config_helpers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg = root / "cosmos_framework/utils"
+            pkg.mkdir(parents=True)
+            (pkg / "__init__.py").write_text(
+                'def __getattr__(name):\n    if name == "log":\n        return object()\n    raise AttributeError(name)\n',
+                encoding="utf-8",
+            )
+            (pkg / "dynamic.py").write_text("def __getattr__(key):\n    return globals()[key]\n", encoding="utf-8")
+            doc = root / "docs/sft_config.md"
+            doc.parent.mkdir()
+            doc.write_text("Calls `cosmos_framework.utils.config.load_config(path, overrides)`", encoding="utf-8")
+            test = root / "cosmos_framework/config_test.py"
+            test.write_text(
+                "from cosmos_framework.utils import log, config_helper\n"
+                "from cosmos_framework.utils.dynamic import plugin\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                [finding.target for finding in check_docs_and_imports.scan_repo(root)],
+                ["cosmos_framework.utils.config_helper", "cosmos_framework.utils.config.load_config"],
+            )
+
+    def test_examples_check_docstrings_but_ignore_arbitrary_strings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            example = root / "examples/integration/demo.py"
+            example.parent.mkdir(parents=True)
+            example.write_text(
+                '"""See `cosmos_framework/data/generator/sequence_packing.py`."""\n'
+                'def train():\n    """Use `cosmos_framework.utils.generator.parallelism.ParallelDims`."""\n'
+                '    return "cosmos_framework/other.py"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                [finding.target for finding in check_docs_and_imports.scan_repo(root)],
+                [
+                    "cosmos_framework.utils.generator.parallelism.ParallelDims",
+                    "cosmos_framework/data/generator/sequence_packing.py",
+                ],
+            )
+
+    def test_posttrain_configs_check_imported_trainer_symbol(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg = root / "cosmos_framework"
+            trainer = pkg / "trainer"
+            trainer.mkdir(parents=True)
+            (trainer / "__init__.py").write_text("", encoding="utf-8")
+            (trainer / "trainer.py").write_text("class Trainer: pass\n", encoding="utf-8")
+            config = pkg / "posttrain/config/config.py"
+            config.parent.mkdir(parents=True)
+            config.write_text("from cosmos_framework.trainer import ImaginaireTrainer as Trainer\n", encoding="utf-8")
+            self.assertEqual(
+                [finding.target for finding in check_docs_and_imports.scan_repo(root)],
+                ["cosmos_framework.trainer.ImaginaireTrainer"],
+            )
+            config.write_text("from cosmos_framework.trainer.trainer import Trainer\n", encoding="utf-8")
+            self.assertEqual(check_docs_and_imports.scan_repo(root), [])
+
+    def test_star_reexports_reject_missing_and_local_symbols(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg = root / "cosmos_framework"
+            pkg.mkdir()
+            (pkg / "source.py").write_text(
+                "class Available: pass\ndef f():\n    local = 1\nclass Hidden: pass\n__all__ = ['Available', 'f']\n",
+                encoding="utf-8",
+            )
+            (pkg / "shim.py").write_text("from .source import *\n", encoding="utf-8")
+            check = check_docs_and_imports._make_symbol_checker(root)
+            self.assertTrue(check("cosmos_framework.shim", "Available"))
+            self.assertFalse(check("cosmos_framework.shim", "Missing"))
+            self.assertFalse(check("cosmos_framework.shim", "Hidden"))
+            self.assertFalse(check("cosmos_framework.source", "local"))
+            targets = json.dumps(
+                [
+                    {"_target_": "cosmos_framework.shim.Available"},
+                    {"_target_": "cosmos_framework.shim.Missing.from_json_file"},
+                ]
+            )
+            findings = check_docs_and_imports._scan_doc_or_script_text(root, "targets.json", ".json", targets, check)
+            self.assertEqual([f.target for f in findings], ["cosmos_framework.shim.Missing.from_json_file"])
+
+    def test_external_scan_requires_inputs_and_expires_changed_exceptions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            skills = root / "skills"
+            with self.assertRaisesRegex(ValueError, "No supported external skill files"):
+                check_docs_and_imports.scan_external_skills(root, skills)
+            skills.mkdir()
+            (skills / "readme.txt").write_text("no recipes", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "No supported external skill files"):
+                check_docs_and_imports.scan_external_skills(root, skills)
+            doc = skills / "guide.md"
+            doc.write_text("`cosmos_framework.old_pkg.missing`", encoding="utf-8")
+            (finding,) = check_docs_and_imports.scan_external_skills(root, skills)
+            original = check_docs_and_imports._finding_key(finding, skills)
+            doc.write_text("Edited: `cosmos_framework.old_pkg.missing`", encoding="utf-8")
+            self.assertNotEqual(check_docs_and_imports._finding_key(finding, skills), original)
+
+    def test_exported_lidar_paths_work_from_a_shallow_checkout(self) -> None:
+        source = REPO_ROOT / "cosmos_framework/runtime/io/tokenizer/lidar_paths.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            shallow = root / source.relative_to(REPO_ROOT)
+            shallow.parent.mkdir(parents=True)
+            shallow.write_bytes(source.read_bytes())
+            asset = root / "test-credential-path.txt"
+            asset.touch()
+            sys.path.insert(0, str(REPO_ROOT))
+            try:
+                module = runpy.run_path(str(shallow))
+            finally:
+                sys.path.remove(str(REPO_ROOT))
+            self.assertEqual(module["_REPO_ROOT"], root)
+            with mock.patch.dict("os.environ", {"LIDAR_TOKENIZER_CREDENTIAL_PATH": ""}):
+                self.assertEqual(module["resolve_credential_path"](asset.name), str(asset))
+
     def test_cookbook_and_dotted_doc_refs_and_converter_sha_are_checked(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -120,12 +241,19 @@ class CheckDocsAndImportsTest(unittest.TestCase):
                 },
             )
 
-    def test_prepare_nano_dcp_converter_sha256_matches_current_forwarder(self) -> None:
+    def test_prepare_nano_dcp_pins_both_the_forwarder_and_implementation(self) -> None:
         prep = REPO_ROOT / ".agents/skills/cosmos3-post-train-simulation-transfer/scripts/prepare_nano_dcp.py"
-        conv = REPO_ROOT / "cosmos_framework/scripts/convert_model_to_dcp.py"
         text = prep.read_text(encoding="utf-8")
-        actual = hashlib.sha256(conv.read_bytes()).hexdigest()
-        self.assertIn(f'CONVERTER_SHA256 = "{actual}"', text)
+        for prefix, module in (("CONVERTER", "scripts"), ("CONVERTER_IMPL", "tools.export")):
+            with self.subTest(module=module):
+                path = f"cosmos_framework.{module}.convert_model_to_dcp"
+                self.assertIn(f'{prefix}_MODULE = "{path}"', text)
+                actual = hashlib.sha256((REPO_ROOT / (path.replace(".", "/") + ".py")).read_bytes()).hexdigest()
+                self.assertIn(f'{prefix}_SHA256 = "{actual}"', text)
+                broken = text.replace(actual, "0" * 64)
+                findings = check_docs_and_imports._converter_findings(REPO_ROOT, str(prep), broken)
+                self.assertEqual(len(findings), 1)
+                self.assertIn(path, findings[0].target)
 
     def test_failuregen_code_provenance_hashes_and_legacy_fallback_imports(self) -> None:
         skill_dir = REPO_ROOT / ".agents/skills/cosmos3-failuregen-yam-bimanual"
@@ -136,7 +264,7 @@ class CheckDocsAndImportsTest(unittest.TestCase):
             actual = hashlib.sha256(fp.read_bytes()).hexdigest()
             self.assertEqual(actual, entry["sha256"], f"Stale SHA-256 for {entry['path']}")
 
-        # Verify register_domain falls back cleanly when post-PR469 cosmos_framework.datasets is absent
+        # The YAM skill pins a checkout predating datasets and model.common.
         fake_cf = types.ModuleType("cosmos_framework")
         fake_data = types.ModuleType("cosmos_framework.data")
         fake_gen = types.ModuleType("cosmos_framework.data.generator")
@@ -145,6 +273,8 @@ class CheckDocsAndImportsTest(unittest.TestCase):
         fake_dom = types.ModuleType("cosmos_framework.data.generator.action.utils.domain_utils")
         fake_dom.EMBODIMENT_TO_DOMAIN_ID = {"xdof_yam": 16}
         fake_dom.EMBODIMENT_TO_RAW_ACTION_DIM = {"xdof_yam": 20}
+        transforms = types.SimpleNamespace(ActionTransformPipeline=object())
+        legacy_linear = types.SimpleNamespace(DomainAwareLinear=types.SimpleNamespace)
 
         src_root = str(skill_dir / "assets/failuregen/src")
         fake_failuregen = types.ModuleType("failuregen")
@@ -152,28 +282,43 @@ class CheckDocsAndImportsTest(unittest.TestCase):
         patched_modules = {
             "failuregen": fake_failuregen,
             "numpy": types.ModuleType("numpy"),
+            "torch": types.SimpleNamespace(nn=types.SimpleNamespace(Module=object)),
+            "torch.utils.data": types.SimpleNamespace(IterableDataset=object, get_worker_info=mock.Mock()),
             "cosmos_framework": fake_cf,
             "cosmos_framework.datasets": None,
             "cosmos_framework.datasets.generator": None,
             "cosmos_framework.datasets.generator.action": None,
             "cosmos_framework.datasets.generator.action.utils": None,
             "cosmos_framework.datasets.generator.action.utils.domain_utils": None,
+            "cosmos_framework.datasets.generator.action.utils.transforms": None,
+            "cosmos_framework.model.common.domain_aware_linear": None,
+            "cosmos_framework.model.generator.mot.domain_aware_linear": legacy_linear,
             "cosmos_framework.data": fake_data,
             "cosmos_framework.data.generator": fake_gen,
             "cosmos_framework.data.generator.action": fake_act,
             "cosmos_framework.data.generator.action.utils": fake_utils,
             "cosmos_framework.data.generator.action.utils.domain_utils": fake_dom,
+            "cosmos_framework.data.generator.action.utils.transforms": transforms,
         }
         sys.path.insert(0, src_root)
         try:
             with mock.patch.dict(sys.modules, patched_modules):
                 sys.modules.pop("failuregen.yam_training", None)
                 sys.modules.pop("failuregen.yam_training.contract", None)
+                sys.modules.pop("failuregen.yam_training.dataset", None)
+                sys.modules.pop("failuregen.yam_training.expand", None)
                 import failuregen.yam_training as yt
+                from failuregen.yam_training import dataset, expand
 
                 yt.register_domain("eef")
                 yt.register_domain("joint")
                 self.assertEqual(fake_dom.EMBODIMENT_TO_DOMAIN_ID.get("yam_reel_joint_delta"), 32)
+                self.assertIs(dataset.ActionTransformPipeline, transforms.ActionTransformPipeline)
+                # The projector type check runs after the lazy import and before accessing any tensors.
+                layer = legacy_linear.DomainAwareLinear(num_domains=16)
+                net = types.SimpleNamespace(action2llm=layer, llm2action=layer)
+                with self.assertRaisesRegex(ValueError, "Expansion must append rows after all 16 existing domains"):
+                    expand.expand_action_domains(net, new_count=16)
         finally:
             sys.path.remove(src_root)
             for mod_name in list(sys.modules):

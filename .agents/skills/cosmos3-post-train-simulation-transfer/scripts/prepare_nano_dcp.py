@@ -20,6 +20,10 @@ MODEL_REPO = "nvidia/Cosmos3-Nano"
 MODEL_REVISION = "e59a53c25979a090fa8706c9acc0c254a6e89b92"
 CONVERTER_MODULE = "cosmos_framework.scripts.convert_model_to_dcp"
 CONVERTER_SHA256 = "02cd753b2c72914d2d99b8c97ace2239ddff34dec1e1363cda05b9d43f2d2934"
+CONVERTER_IMPL_MODULE = "cosmos_framework.tools.export.convert_model_to_dcp"
+CONVERTER_IMPL_SHA256 = "51528fa490705ebe44ef78f70849898156a54310daf9c923e7121489745a4f5e"
+# The original converter and the first forwarder both issued schema-1 receipts.
+LEGACY_CONVERTER_SHA256 = "fd9fb5c09ee24605bf19915b17ee52e7b218defe23610122f083ecc8e9891339"
 WAN_REPO = "Wan-AI/Wan2.2-TI2V-5B"
 WAN_REVISION = "921dbaf3f1674a56f47e83fb80a34bac8a8f203e"
 WAN_FILE = "Wan2.2_VAE.pth"
@@ -67,12 +71,13 @@ def inventory(root: Path, *, exclude_cache: bool = False) -> dict[str, dict[str,
 
 def identity(framework_revision: str) -> dict[str, Any]:
     return {
-        "schema": 1,
+        "schema": 2,
         "source": {"repo": MODEL_REPO, "revision": MODEL_REVISION},
         "converter": {
             "revision": framework_revision,
             "module": CONVERTER_MODULE,
             "sha256": CONVERTER_SHA256,
+            "implementation": {"module": CONVERTER_IMPL_MODULE, "sha256": CONVERTER_IMPL_SHA256},
             "argv": ["-m", CONVERTER_MODULE, "--checkpoint-path", "<source>", "-o", "<output>"],
             "environment": CONVERTER_ENV,
         },
@@ -89,26 +94,28 @@ def check_checkout(framework: Path) -> str:
     subprocess.run(
         ["git", "-C", str(framework), "diff", "--exit-code", "HEAD", "--"], check=True, stdout=subprocess.DEVNULL
     )
-    module_path = framework / "cosmos_framework/scripts/convert_model_to_dcp.py"
-    if fingerprint(module_path)["sha256"] != CONVERTER_SHA256:
-        raise ValueError(
-            "Converter source differs from the supported SHA-256; review the converter before updating the hash"
-        )
+    for module, digest in ((CONVERTER_MODULE, CONVERTER_SHA256), (CONVERTER_IMPL_MODULE, CONVERTER_IMPL_SHA256)):
+        module_path = framework / (module.replace(".", "/") + ".py")
+        if fingerprint(module_path)["sha256"] != digest:
+            raise ValueError(
+                f"{module} differs from the supported SHA-256; review the converter before updating the hash"
+            )
     return revision
 
 
 def check_environment(framework: Path) -> dict[str, str]:
     """Fail before downloads if the interpreter cannot import the checked converter."""
     revision = check_checkout(framework)
-    module_path = framework / "cosmos_framework/scripts/convert_model_to_dcp.py"
-    probe = (
-        "import importlib, pathlib, sys; "
-        f"module = importlib.import_module({CONVERTER_MODULE!r}); "
-        "\nif pathlib.Path(module.__file__).resolve() != pathlib.Path(sys.argv[1]).resolve():\n"
-        "    raise RuntimeError('Converter imported from the wrong checkout')"
-    )
+    probe = """
+import importlib, pathlib, sys
+for name in sys.argv[1:]:
+    module = importlib.import_module(name)
+    expected = pathlib.Path(name.replace(".", "/") + ".py").resolve()
+    if pathlib.Path(module.__file__).resolve() != expected:
+        raise RuntimeError(f"{name} imported from the wrong checkout")
+"""
     subprocess.run(
-        [sys.executable, "-c", probe, str(module_path)],
+        [sys.executable, "-c", probe, CONVERTER_MODULE, CONVERTER_IMPL_MODULE],
         check=True,
         cwd=framework,
         env={**os.environ, **CONVERTER_ENV},
@@ -205,7 +212,26 @@ def check_auxiliary_files(files: object) -> None:
             raise ValueError("Invalid auxiliary file byte count or SHA-256 hash")
 
 
-def verify(output: Path) -> None:
+def check_audio_files(records: object, source: Path | None = None) -> None:
+    """A copied DCP carries the AVAE inventory; with its source we can also check the actual files."""
+    if not isinstance(records, dict) or set(records) != DERIVED_AUDIO:
+        raise ValueError("Missing or invalid derived audio inventory")
+    for name, record in records.items():
+        if not isinstance(record, dict):
+            raise ValueError(f"Invalid derived audio fingerprint: {name}")
+        size, digest = record.get("bytes"), record.get("sha256")
+        if (
+            type(size) is not int
+            or size <= 0
+            or not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        ):
+            raise ValueError(f"Invalid derived audio fingerprint: {name}")
+        if source is not None and (not (source / name).is_file() or fingerprint(source / name) != record):
+            raise ValueError(f"Missing or changed derived audio file: {name}")
+
+
+def verify(output: Path, source: Path | None = None) -> None:
     """Accept a copied conversion only with matching provenance and payload bytes."""
     receipt_path = output / RECEIPT
     if not receipt_path.is_file():
@@ -214,12 +240,18 @@ def verify(output: Path) -> None:
     recorded_identity = receipt.get("identity")
     converter = recorded_identity.get("converter", {}) if isinstance(recorded_identity, dict) else {}
     revision = converter.get("revision") if isinstance(converter, dict) else None
-    if (
-        not isinstance(revision, str)
-        or re.fullmatch(r"[0-9a-f]{40}", revision) is None
-        or recorded_identity != identity(revision)
-    ):
+    if not isinstance(revision, str) or re.fullmatch(r"[0-9a-f]{40}", revision) is None:
+        raise ValueError("Conversion source revision does not match")
+    expected = identity(revision)
+    # Older receipts predate the separate implementation pin. Only accept known entry point hashes.
+    if recorded_identity.get("schema") == 1:
+        expected["schema"] = 1
+        del expected["converter"]["implementation"]
+        if converter.get("sha256") == LEGACY_CONVERTER_SHA256:
+            expected["converter"]["sha256"] = LEGACY_CONVERTER_SHA256
+    if recorded_identity != expected:
         raise ValueError("Conversion source revision, converter, options or auxiliary identity does not match")
+    check_audio_files(receipt.get("derived_source_files"), source)
     check_auxiliary_files(receipt.get("auxiliary_files"))
     files = inventory(output)
     check_dcp_layout(files)
@@ -257,7 +289,7 @@ def convert(framework: Path, source: Path, output: Path) -> None:
         cwd=framework,
         env=child_env,
     )
-    if (source / "sound_tokenizer").is_dir() and not all((source / rel).is_file() for rel in DERIVED_AUDIO):
+    if not all((source / rel).is_file() for rel in DERIVED_AUDIO):
         subprocess.run(
             [
                 sys.executable,
@@ -272,9 +304,9 @@ def convert(framework: Path, source: Path, output: Path) -> None:
         )
     after = inventory(source, exclude_cache=True)
     derived = {name: record for name, record in after.items() if name not in source_files}
-    expected_derived = DERIVED_AUDIO if (source / "sound_tokenizer").is_dir() else set()
-    if set(derived) != expected_derived or {name: after.get(name) for name in source_files} != source_files:
-        raise ValueError("Conversion changed pinned source files or missed derived audio files; no receipt written")
+    check_audio_files(derived)
+    if {name: after.get(name) for name in source_files} != source_files:
+        raise ValueError("Conversion changed pinned source files; no receipt written")
     # Check bytes and HEAD again without rerunning the heavy import probe.
     if check_checkout(framework) != runtime["framework_revision"]:
         raise ValueError("Framework checkout changed during conversion; no receipt written")
@@ -305,6 +337,7 @@ def main() -> None:
     fresh.add_argument("--output-dir", type=Path, required=True)
     reuse = subparsers.add_parser("verify", help="Verify a receipt and every DCP file, without importing Framework")
     reuse.add_argument("--output-dir", type=Path, required=True)
+    reuse.add_argument("--source-dir", type=Path, help="Also verify the Stage 0 audio assets against the receipt")
     args = parser.parse_args()
     try:
         if args.operation == "check-env":
@@ -312,7 +345,7 @@ def main() -> None:
         elif args.operation == "convert":
             convert(args.framework_dir.resolve(), args.source_dir.resolve(), args.output_dir.resolve())
         else:
-            verify(args.output_dir.resolve())
+            verify(args.output_dir.resolve(), args.source_dir)
     except (ValueError, OSError, subprocess.CalledProcessError, importlib.metadata.PackageNotFoundError) as error:
         parser.exit(1, f"Nano conversion check failed: {error}\n")
 
