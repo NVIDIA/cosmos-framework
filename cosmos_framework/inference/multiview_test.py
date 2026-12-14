@@ -20,7 +20,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from cosmos_framework.data.generator.multiview.caption_chunks import MultiviewCaptionChunk
+from cosmos_framework.datasets.generator.multiview.caption_chunks import MultiviewCaptionChunk
 from cosmos_framework.inference import multiview
 from cosmos_framework.inference.args import ConditionVisionMode
 from cosmos_framework.inference.multiview import (
@@ -28,7 +28,7 @@ from cosmos_framework.inference.multiview import (
     load_multiview_caption_chunks,
     load_multiview_caption_chunks_per_view,
 )
-from cosmos_framework.model.generator.mot.replica_partition import WorkUnit
+from cosmos_framework.data.generator.conditioning.replica_partition import WorkUnit
 
 
 def _write(tmp_path: Path, payload: object) -> Path:
@@ -343,7 +343,7 @@ def test_the_system_prompt_follows_the_caption_layout() -> None:
     tokenize_caption, so this string is always part of what the model reads. Getting it wrong
     changes the text token ids deterministically, for every sample, with no other symptom.
     """
-    from cosmos_framework.data.generator.augmentors.text_tokenizer import (
+    from cosmos_framework.datasets.generator.augmentors.text_tokenizer import (
         _SYSTEM_PROMPT_AV_MULTIVIEW_TRANSFER,
         _SYSTEM_PROMPT_TRANSFER,
     )

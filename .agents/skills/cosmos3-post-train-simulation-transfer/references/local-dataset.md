@@ -7,8 +7,8 @@ describes that full interval.
 
 ## Build the example2 bundle
 
-Complete [setup](../../cosmos3-inference-simulation-transfer/references/setup.md) and
-[download and prepare example2](../../cosmos3-inference-simulation-transfer/references/hf-sample.md#download-and-prepare-example2).
+Complete [setup](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/references/setup.md) and
+[download and prepare example2](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/references/hf-sample.md#download-and-prepare-example2).
 The HF sample contains media and prompts. Build the manifest, sample index and
 tokenizer resources required by Framework's `LocalSimulationDataset`:
 
@@ -75,7 +75,7 @@ held-out recordings for model development.
 
 ## Prepare your own examples
 
-Use the [captioning guide](../../cosmos3-inference-simulation-transfer/references/caption-guide.md) to produce a
+Use the [captioning guide](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/references/caption-guide.md) to produce a
 structured caption with a nonempty `temporal_caption`. Each training-input row
 names one RGB clip, its optional depth and segmentation controls, and its
 structured caption. The example2 row demonstrates this format:

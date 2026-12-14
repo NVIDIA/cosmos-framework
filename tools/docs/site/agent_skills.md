@@ -9,6 +9,8 @@ agent-skills-table marker with a table built from every .agents/skills/**/SKILL.
 
 Cosmos-Framework ships skills for coding agents such as Claude Code and Codex: step-by-step instructions to install, run, post-train and troubleshoot Cosmos3 models, and to work on this repository. Each skill is a folder with a `SKILL.md` file; see [Agent Skills](https://agentskills.io).
 
+Find Generate Media, Reasoning, Transfer, NIM, Action and Simulation inference recipes in [the Cosmos skills directory](https://github.com/NVIDIA/cosmos/tree/main/skills). Framework setup and Simulation post-training recipes live in this repository.
+
 ## Load the skills
 
 The skills refer to files in the repository, so work in a clone:

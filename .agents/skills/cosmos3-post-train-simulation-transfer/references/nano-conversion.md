@@ -8,10 +8,10 @@ subsequent stages use your selected EMA checkpoints.
 ## Prepare the converter
 
 Use the clean Framework checkout and environment from
-[setup](../../cosmos3-inference-simulation-transfer/references/setup.md), installed with that checkout's
-lockfile. No separate historical checkout is needed. The helper checks the
-converter's SHA-256 and import location, then records the actual Framework
-commit and package versions in the conversion receipt. Keep the checkout
+[setup](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/references/setup.md), installed with that checkout's
+lockfile. No separate historical checkout is needed. The helper checks the SHA-256 and import
+location of both the converter entry point and its implementation, then
+records the Framework commit and package versions in the conversion receipt. Keep the checkout
 unchanged until conversion finishes.
 
 ```bash
@@ -22,7 +22,7 @@ cd "$FRAMEWORK_DIR"
 source .venv/bin/activate
 ```
 
-Preserve the [native-library environment](../../cosmos3-inference-simulation-transfer/references/environment.md#complete-the-cuda-130-environment).
+Preserve the [native-library environment](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/references/environment.md#complete-the-cuda-130-environment).
 Before downloading model weights, check the converter and installed runtime:
 
 ```bash
@@ -78,9 +78,11 @@ PY
 
 Conversion runs on CPU. Allocate 160 GiB of host memory and disk space for the
 Nano source, auxiliary cache and converted output. The DCP root contains
-`model/.metadata`, model shards and `model/config.json`. The native converter
-also derives the audio checkpoint and configuration under
-`NANO_HF_DIR/sound_tokenizer/` for Stage 0. Its text tokenizer is available at
+`model/.metadata`, model shards and `model/config.json`. The generic converter
+leaves the input snapshot unchanged. For Stage 0, `prepare_nano_dcp.py`
+creates the native audio checkpoint and configuration in the fresh local
+`NANO_HF_DIR/sound_tokenizer/` directory and records both files in the receipt.
+Keep that local snapshot for training. Its text tokenizer is available at
 `NANO_HF_DIR/text_tokenizer/`.
 
 > **Skill note (not in the source):** measured in four conversions on a host with 1 TB of memory: the command writes a DCP of about 30 GB; it takes 4 min 0 s to 4 min 30 s in the three conversions that time it; peak resident memory is about 37 GiB in the one conversion that records it (`/usr/bin/time -v`). No host with less memory is measured.
@@ -90,7 +92,16 @@ training initializes from that root, while model-only loaders use its `model/`
 child. Use the native full-state checkpoint path for later stage transitions
 and same-run resume.
 
-Receipt verification checks provenance and file integrity, not training
-compatibility. Complete the Stage 0 short training and save/resume checks before
-a longer run. Existing conversion receipts remain verifiable without the old
-converter checkout.
+When reusing a DCP, verify the model files and the two Stage 0 audio files
+against the conversion receipt before training.
+
+```bash
+python "$FRAMEWORK_DIR/.agents/skills/cosmos3-post-train-simulation-transfer/scripts/prepare_nano_dcp.py" verify \
+  --output-dir "$BASE_CKPT_ROOT" --source-dir "$NANO_HF_DIR"
+```
+
+For a portable DCP without its Nano source directory, omit `--source-dir`.
+That checks the recorded audio inventory and the DCP files. A Stage 0 run
+still needs the actual audio files. Existing complete receipts remain
+verifiable without the old converter checkout. Complete the Stage 0 short
+training and save/resume checks before a longer run.

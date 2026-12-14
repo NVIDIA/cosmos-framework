@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from cosmos_framework.utils.callback import Callback, CallBackGroup
+from cosmos_framework.callbacks.base import Callback, CallBackGroup
 
 
 def _foreign_callback_type() -> type[Any]:

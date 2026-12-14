@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cosmos-reasoner-audio-vllm"
+version = "0.1.0"
+requires-python = ">=3.10"
+license = {text = "OpenMDW-1.1"}
+
+[project.entry-points."vllm.general_plugins"]
+cosmos_reasoner_audio = "cosmos_reasoner_audio_vllm:register"
+
+[tool.setuptools]
+packages = ["cosmos_reasoner_audio_vllm"]
+package-dir = {cosmos_reasoner_audio_vllm = "."}

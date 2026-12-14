@@ -7,11 +7,11 @@ Logs a single, directly-comparable throughput number per logging window so that
 optimization ablations (compile, sharding strategy, comm dtype, packing budget)
 can be A/B'd on equal footing.
 
-Why this exists instead of ``MFUCallback`` (``cosmos_framework/callbacks/mfu.py``):
+Why this exists instead of ``MFUCallback`` (``projects/cosmos3/cosmos3/callbacks/mfu.py``):
 ``MFUCallback`` is written for the OmniMoT/VFM network -- it reads
 ``model.net.language_model.config`` and per-modality token counts
 (``output_batch["und_token_length"]`` etc.). ``VLMModel``
-(``cosmos_framework/model/generator/vlm_model.py``) is a plain HF wrapper: it exposes
+(``projects/cosmos3/cosmos3/models/vlm_model.py``) is a plain HF wrapper: it exposes
 ``self.model`` (no ``.net``) and its ``training_step`` returns only
 ``{"loss", "loss_avg", "labels"}``. ``MFUCallback`` would therefore silently
 no-op (token length is ``None``) or fail on ``model.net``. This callback instead
@@ -49,13 +49,17 @@ density" view, in four groups:
 All inputs are loader-emitted CPU ints/floats (``content_tokens``, ``supervised_tokens``,
 ``sum_len_sq``, ``seq_max_len``, ``predicted_runtime_ms`` from ``collate_fn.custom_collate``)
 plus tensor-shape metadata and a one-time parameter count, so the callback adds NO per-step
-device sync. ``COSMOS_VLM_TELEMETRY=0`` turns the whole callback into a no-op for the
-telemetry-overhead A/B. We intentionally do not log ``sec_per_useful_token`` (it is the exact
+device sync for window accumulation. Pack-length statistics additionally use
+two scalar-vector collectives per reporting window. ``COSMOS_VLM_TELEMETRY=0`` turns the whole
+callback into a no-op for the telemetry-overhead A/B. We intentionally do not log ``sec_per_useful_token`` (it is the exact
 reciprocal of ``useful_tokens_per_sec_per_gpu``).
 """
 
+from __future__ import annotations
+
 import os
 import time
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -63,11 +67,16 @@ import wandb
 from torch import Tensor
 
 from cosmos_framework.callbacks.every_n import EveryN
-from cosmos_framework.model._base import ImaginaireModel
-from cosmos_framework.trainer import ImaginaireTrainer
-from cosmos_framework.utils import log
-from cosmos_framework.utils.distributed import is_rank0
-from cosmos_framework.data.generator.packing_iterable_dataset import FP8_PAD_MULTIPLE, SingletonCause
+from cosmos_framework.datasets.generator.packing_iterable_dataset import (
+    FP8_PAD_MULTIPLE,
+    SingletonCause,
+)
+from cosmos_framework.parallelism.context import is_rank0
+from cosmos_framework.runtime.logging import log
+from cosmos_framework.trainer.pipelines.base import PipelineBase
+
+if TYPE_CHECKING:
+    from cosmos_framework.trainer.trainer import Trainer
 
 
 class VLMTokensPerSec(EveryN):
@@ -115,10 +124,17 @@ class VLMTokensPerSec(EveryN):
         self._flop_coeff_resolved: float | None = None  # cached auto-resolved coeff
         self._num_params: int | None = None  # lazily filled from model.parameters() (global/DTensor)
         self._context_parallel_size: int = 1
+        self._pack_lengths_in_window: list[int] = []
         self._hit_counter: int = 0
         self._tokens_in_window: int = 0
         self._useful_tokens_in_window: int = 0
         self._samples_in_window: int = 0
+        self._audio_conversations_in_window: int = 0
+        self._audio_conversation_tokens_in_window: int = 0
+        self._vision_conversation_tokens_in_window: int = 0
+        self._vision_conversations_in_window: int = 0
+        self._text_only_conversation_tokens_in_window: int = 0
+        self._text_only_conversations_in_window: int = 0
         self._singleton_steps_in_window: int = 0
         self._steps_in_window: int = 0
         self._optimizer_steps_in_window: int = 0
@@ -153,7 +169,7 @@ class VLMTokensPerSec(EveryN):
 
     def on_training_step_batch_start(
         self,
-        model: ImaginaireModel,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         iteration: int = 0,
     ) -> None:
@@ -167,7 +183,7 @@ class VLMTokensPerSec(EveryN):
 
     def on_training_step_batch_end(
         self,
-        model: ImaginaireModel,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,
@@ -179,6 +195,12 @@ class VLMTokensPerSec(EveryN):
         # Skip all microbatches belonging to warm-up optimizer steps.
         if self._hit_counter < self.hit_thres:
             return
+        # Pack lengths share the throughput reporting window and warm-up policy.
+        lengths = data_batch.get("pack_lengths")
+        if lengths is not None:
+            self._pack_lengths_in_window.extend(int(length) for length in lengths)
+        elif data_batch.get("true_packing") or "cu_seq_lens_q" in data_batch:
+            self._pack_lengths_in_window.append(int(data_batch["content_tokens"]))
 
         self._context_parallel_size = int(data_batch.get("context_parallel_size", 1))
         ids = data_batch.get(self.length_key)
@@ -190,6 +212,12 @@ class VLMTokensPerSec(EveryN):
             logical_batch_size = data_batch.get("logical_batch_size")
             n_samples = int(logical_batch_size) if logical_batch_size is not None else n_rows
             self._samples_in_window += n_samples
+            self._audio_conversations_in_window += int(data_batch.get("audio_conversation_count", 0))
+            self._audio_conversation_tokens_in_window += int(data_batch.get("audio_conversation_tokens", 0))
+            self._vision_conversation_tokens_in_window += int(data_batch.get("vision_conversation_tokens", 0))
+            self._vision_conversations_in_window += int(data_batch.get("vision_conversation_count", 0))
+            self._text_only_conversation_tokens_in_window += int(data_batch.get("text_only_conversation_tokens", 0))
+            self._text_only_conversations_in_window += int(data_batch.get("text_only_conversation_count", 0))
             if n_samples == 1:
                 self._singleton_steps_in_window += 1
             # USEFUL (non-pad) tokens. Prefer the loader-emitted CPU int
@@ -274,7 +302,7 @@ class VLMTokensPerSec(EveryN):
 
     def on_training_step_end(
         self,
-        model: ImaginaireModel,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,
@@ -289,7 +317,39 @@ class VLMTokensPerSec(EveryN):
         self._optimizer_steps_in_window += 1
         super().on_training_step_end(model, data_batch, output_batch, loss, iteration)
 
-    def _get_num_params(self, model: ImaginaireModel) -> int | None:
+    def _log_pack_lengths(self, iteration: int) -> None:
+        """Report actual unpadded pack lengths across this reporting window's ranks and microbatches."""
+        distributed = dist.is_available() and dist.is_initialized()
+        device = (
+            torch.device("cuda", torch.cuda.current_device())
+            if distributed and dist.get_backend() == "nccl"
+            else torch.device("cpu")
+        )
+        lengths = self._pack_lengths_in_window
+        extrema = torch.tensor(  # [2]
+            [max(lengths, default=0), -min(lengths, default=float("inf"))],
+            dtype=torch.float64,
+            device=device,
+        )
+        totals = torch.tensor([sum(lengths), len(lengths)], dtype=torch.float64, device=device)  # [2]
+        if distributed:
+            dist.all_reduce(extrema, op=dist.ReduceOp.MAX)
+            dist.all_reduce(totals, op=dist.ReduceOp.SUM)
+        maximum, negative_minimum = extrema.tolist()
+        total, count = totals.tolist()
+        lengths.clear()
+        # CP replicas duplicate both sum and count equally, leaving the mean and extrema unchanged.
+        if count and is_rank0() and wandb.run:
+            wandb.log(
+                {
+                    "packing/max_pack_length": maximum,
+                    "packing/min_pack_length": -negative_minimum,
+                    "packing/mean_pack_length": total / count,
+                },
+                step=iteration,
+            )
+
+    def _get_num_params(self, model: PipelineBase) -> int | None:
         """Global parameter count, cached. For FSDP2/DTensor params ``.numel()`` returns the
         logical (unsharded) size, so this is the true model size regardless of shard degree."""
         if self._num_params is None:
@@ -316,7 +376,7 @@ class VLMTokensPerSec(EveryN):
         log.warning(f"VLMTokensPerSec: unknown device '{name}', MFU not reported (set peak_flops_per_gpu)")
         return None
 
-    def _resolve_flop_coeff(self, model: ImaginaireModel) -> float:
+    def _resolve_flop_coeff(self, model: PipelineBase) -> float:
         """fwd+bwd FLOPs per parameter per token for useful_mfu. 6 without activation
         recomputation; 8 with full activation checkpointing (the +2 is the recompute
         forward during backward). Explicit override (``fwd_bwd_flop_coeff``) wins; else
@@ -370,6 +430,12 @@ class VLMTokensPerSec(EveryN):
                 self._collate_steps_in_window,
                 local_useful_tps,
                 *cause_values,
+                self._audio_conversations_in_window,
+                self._audio_conversation_tokens_in_window,
+                self._text_only_conversations_in_window,
+                self._text_only_conversation_tokens_in_window,
+                self._vision_conversations_in_window,
+                self._vision_conversation_tokens_in_window,
             ],
             dtype=torch.float64,
             device=reduce_device,
@@ -377,7 +443,7 @@ class VLMTokensPerSec(EveryN):
         # The callback sees complete inputs replicated across CP ranks. Deduplicate
         # token/sample/work totals, retaining physical-rank timing and step counts.
         # Divide in FP64 before the global sum so small supervised counts stay exact.
-        sums[[0, 1, 2, 6, 7, 8, 14, 15]] /= cp_size
+        sums[[0, 1, 2, 6, 7, 8, 14, 15, -6, -5, -4, -3, -2, -1]] /= cp_size
         peak_allocated_gb = torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0
         peak_reserved_gb = torch.cuda.max_memory_reserved() / 1e9 if torch.cuda.is_available() else 0.0
         maxima = torch.tensor(  # [N_MAX]
@@ -403,6 +469,12 @@ class VLMTokensPerSec(EveryN):
         self._tokens_in_window = int(sum_values[0])
         self._useful_tokens_in_window = int(sum_values[1])
         self._samples_in_window = int(sum_values[2])
+        self._audio_conversations_in_window = int(sum_values[-6])
+        self._audio_conversation_tokens_in_window = int(sum_values[-5])
+        self._text_only_conversations_in_window = int(sum_values[-4])
+        self._text_only_conversation_tokens_in_window = int(sum_values[-3])
+        self._vision_conversations_in_window = int(sum_values[-2])
+        self._vision_conversation_tokens_in_window = int(sum_values[-1])
         self._singleton_steps_in_window = int(sum_values[3])
         self._steps_in_window = int(sum_values[4])
         self._optimizer_steps_in_window = int(sum_values[5])
@@ -435,9 +507,16 @@ class VLMTokensPerSec(EveryN):
 
     def _reset_window(self) -> None:
         """Clear reduced counters for the next reporting interval."""
+        self._pack_lengths_in_window.clear()
         self._tokens_in_window = 0
         self._useful_tokens_in_window = 0
         self._samples_in_window = 0
+        self._audio_conversations_in_window = 0
+        self._audio_conversation_tokens_in_window = 0
+        self._vision_conversation_tokens_in_window = 0
+        self._vision_conversations_in_window = 0
+        self._text_only_conversation_tokens_in_window = 0
+        self._text_only_conversations_in_window = 0
         self._singleton_steps_in_window = 0
         self._steps_in_window = 0
         self._optimizer_steps_in_window = 0
@@ -461,8 +540,8 @@ class VLMTokensPerSec(EveryN):
 
     def every_n_impl(
         self,
-        trainer: ImaginaireTrainer,
-        model: ImaginaireModel,
+        trainer: Trainer,
+        model: PipelineBase,
         data_batch: dict[str, Tensor],
         output_batch: dict[str, Tensor],
         loss: Tensor,
@@ -483,6 +562,7 @@ class VLMTokensPerSec(EveryN):
         if elapsed <= 0 or self._tokens_in_window == 0 or self._steps_in_window == 0:
             self._reset_window()
             return
+        self._log_pack_lengths(iteration)
         if not is_rank0():
             self._reset_window()
             return
@@ -509,7 +589,7 @@ class VLMTokensPerSec(EveryN):
 
         # --- Extended packing telemetry (the "iteration speed per sample at a density" view) ---
         # sec_per_sample is only fair alongside the density terms below, so they are logged
-        # together. NOTE: we intentionally do NOT log a
+        # together.
         # sec_per_useful_token -- it is the exact reciprocal of useful_tokens_per_sec_per_gpu.
         sec_per_sample = elapsed * world_size / self._samples_in_window if self._samples_in_window else 0.0
         # rho_sup = U*/U : fraction of CONTENT tokens that carry a loss signal.
@@ -614,10 +694,34 @@ class VLMTokensPerSec(EveryN):
                 if frac > 0:
                     singleton_cause_str += f"{cause.name.lower()} {frac:.3f} "
 
+        audio_conversations_per_optimizer_step = self._audio_conversations_in_window / optimizer_rank_steps * world_size
+        audio_conversation_tokens_per_optimizer_step = (
+            self._audio_conversation_tokens_in_window / optimizer_rank_steps * world_size
+        )
+        text_only_conversations_per_optimizer_step = (
+            self._text_only_conversations_in_window / optimizer_rank_steps * world_size
+        )
+        text_only_conversation_tokens_per_optimizer_step = (
+            self._text_only_conversation_tokens_in_window / optimizer_rank_steps * world_size
+        )
+        vision_conversations_per_optimizer_step = (
+            self._vision_conversations_in_window / optimizer_rank_steps * world_size
+        )
+        vision_conversation_tokens_per_optimizer_step = (
+            self._vision_conversation_tokens_in_window / optimizer_rank_steps * world_size
+        )
         log.info(
             f"{iteration} : tokens_per_sec_per_gpu {tokens_per_sec_per_gpu:.1f} | "
             f"useful_tokens_per_sec_per_gpu {useful_tokens_per_sec_per_gpu:.1f} | "
             f"useful_supervised_tokens_per_sec_per_gpu {useful_supervised_tokens_per_sec_per_gpu:.1f} | "
+            f"tokens_global_per_optimizer_step {tokens_global_per_optimizer_step:.1f} | "
+            f"samples_global_per_optimizer_step {samples_global_per_optimizer_step:.2f} | "
+            f"audio_conversations_per_optimizer_step {audio_conversations_per_optimizer_step:.2f} | "
+            f"audio_conversation_tokens_per_optimizer_step {audio_conversation_tokens_per_optimizer_step:.1f} | "
+            f"text_only_conversations_per_optimizer_step {text_only_conversations_per_optimizer_step:.2f} | "
+            f"text_only_conversation_tokens_per_optimizer_step {text_only_conversation_tokens_per_optimizer_step:.2f} | "
+            f"vision_conversations_per_optimizer_step {vision_conversations_per_optimizer_step:.2f} | "
+            f"vision_conversation_tokens_per_optimizer_step {vision_conversation_tokens_per_optimizer_step:.2f} | "
             f"tokens_per_rank_per_optimizer_step {tokens_per_rank_per_optimizer_step:.1f} | "
             f"samples_per_rank_per_optimizer_step {samples_per_rank_per_optimizer_step:.2f} | "
             f"tokens_per_rank_per_microbatch {tokens_per_rank_per_microbatch:.1f} | "
@@ -660,6 +764,13 @@ class VLMTokensPerSec(EveryN):
                     "throughput/tokens_per_rank_per_optimizer_step": tokens_per_rank_per_optimizer_step,
                     "throughput/samples_per_rank_per_optimizer_step": samples_per_rank_per_optimizer_step,
                     "throughput/tokens_global_per_optimizer_step": tokens_global_per_optimizer_step,
+                    "throughput/audio_conversations_per_optimizer_step": audio_conversations_per_optimizer_step,
+                    "throughput/audio_conversation_tokens_per_optimizer_step": audio_conversation_tokens_per_optimizer_step,
+                    "throughput/text_only_conversations_per_optimizer_step": text_only_conversations_per_optimizer_step,
+                    "throughput/text_only_conversation_tokens_per_optimizer_step": text_only_conversation_tokens_per_optimizer_step,
+                    "throughput/vision_conversations_per_optimizer_step": vision_conversations_per_optimizer_step,
+                    "throughput/vision_conversation_tokens_per_optimizer_step": vision_conversation_tokens_per_optimizer_step,
+                    # Window average per optimizer step; counts conversations, not packs.
                     "throughput/samples_global_per_optimizer_step": samples_global_per_optimizer_step,
                     "throughput/tokens_per_rank_per_microbatch": tokens_per_rank_per_microbatch,
                     "throughput/samples_per_rank_per_microbatch": samples_per_rank_per_microbatch,

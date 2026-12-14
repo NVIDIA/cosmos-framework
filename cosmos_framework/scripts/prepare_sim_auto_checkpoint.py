@@ -15,6 +15,25 @@ import shutil
 from pathlib import Path
 
 
+def _load_transfer_auto_config(source: Path, lidar_vae: Path):
+    from cosmos_framework.configs.base.defaults.multiview_attention import upgrade_saved_model_multiview_attention
+    from cosmos_framework.inference.model import Cosmos3OmniConfig
+
+    config = Cosmos3OmniConfig.from_pretrained(source)
+    # Upgrade retired mask nodes before the loader resolves their saved class names.
+    config.model = upgrade_saved_model_multiview_attention(config.model)
+    model_config = config.model["config"]
+    model_config["vlm_config"]["pretrained_weights"]["enabled"] = False
+    model_config["diffusion_expert_config"]["load_weights_from_pretrained"] = False
+    model_config["lidar_tokenizer"].update(
+        vae_path=str(lidar_vae),
+        bucket_name="",
+        object_store_credential_path_pretrained=None,
+        device="cpu",
+    )
+    return config
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint-path", type=Path, required=True)
@@ -40,7 +59,7 @@ def main() -> None:
     from torch.distributed.checkpoint.metadata import StorageMeta
     from torch.distributed.checkpoint.state_dict import get_model_state_dict
 
-    from cosmos_framework.inference.model import Cosmos3OmniConfig, Cosmos3OmniModel
+    from cosmos_framework.inference.model import Cosmos3OmniModel
 
     class PortableWriter(FileSystemWriter):
         """Do not pickle Python-version-specific pathlib classes in storage metadata."""
@@ -51,16 +70,7 @@ def main() -> None:
                 metadata.checkpoint_id = str(metadata.checkpoint_id)
             return metadata
 
-    config = Cosmos3OmniConfig.from_pretrained(source)
-    model_config = config.model["config"]
-    model_config["vlm_config"]["pretrained_weights"]["enabled"] = False
-    model_config["diffusion_expert_config"]["load_weights_from_pretrained"] = False
-    model_config["lidar_tokenizer"].update(
-        vae_path=str(lidar_vae),
-        bucket_name="",
-        object_store_credential_path_pretrained=None,
-        device="cpu",
-    )
+    config = _load_transfer_auto_config(source, lidar_vae)
     model = Cosmos3OmniModel.from_pretrained_dcp(source, config=config)
     state = get_model_state_dict(model.model)  # name -> parameter-shaped tensors
     for prefix in ("net.lidar2llm.", "net.llm2lidar.", "net.rig_view_embed."):

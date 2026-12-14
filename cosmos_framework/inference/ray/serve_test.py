@@ -22,16 +22,16 @@ import requests
 import yaml
 from starlette.testclient import TestClient
 
-from cosmos_framework.inference.args import OmniSampleOverrides, _load_modality_defaults
-from cosmos_framework.inference.common.args import SampleOutput, SampleOutputs
+from cosmos_framework.inference.preprocessing.omni_requests import OmniSampleOverrides, _load_modality_defaults
+from cosmos_framework.inference.preprocessing.requests import SampleOutput, SampleOutputs
 from cosmos_framework.inference.common.init import get_free_port
-from cosmos_framework.inference.ray import serve
-from cosmos_framework.inference.ray.serve import (
+from cosmos_framework.inference.services import ray_serve as serve
+from cosmos_framework.inference.services.ray_serve import (
     OmniRouterDeployment,
     OmniRouterDeploymentArgs,
     OmniServeSampleOverrides,
 )
-from cosmos_framework.inference.ray.submit import handle_response
+from cosmos_framework.inference.services.submit import handle_response
 
 _CONFIGS_DIR = Path(__file__).parent / "configs"
 

@@ -1,6 +1,6 @@
 # One daytime scene for both Auto models
 
-> **Skill note (not in the source):** the other sections of this page (get the scene, files and meanings, caption styles, inference requests, own data and verification) moved to the [Auto inference skill's reference scene](../../cosmos3-inference-simulation-auto/references/reference-scene.md); `AUTO_SAMPLE_ROOT` and the edited index copy named below are set there.
+> **Skill note (not in the source):** the other sections of this page (get the scene, files and meanings, caption styles, inference requests, own data and verification) moved to the [Auto inference skill's reference scene](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/reference-scene.md); `AUTO_SAMPLE_ROOT` and the edited index copy named below are set there.
 
 ## Prepare the training bundle
 

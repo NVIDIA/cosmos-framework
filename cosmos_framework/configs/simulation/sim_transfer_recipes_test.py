@@ -12,7 +12,7 @@ import pytest
 from omegaconf import OmegaConf
 from omegaconf.errors import InterpolationResolutionError, MissingMandatoryValue
 
-from cosmos_framework.utils.config import load_config
+from cosmos_framework.configs.base.config import load_config
 from cosmos_framework.utils.lazy_config import LazyConfig
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]

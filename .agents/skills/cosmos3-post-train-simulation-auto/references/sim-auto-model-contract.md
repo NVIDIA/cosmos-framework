@@ -8,7 +8,7 @@ Cosmos3-Nano-Sim-Auto is the causal, four-step distilled descendant of
 Cosmos3-Nano-Transfer-Auto. Training constructs teachers and a fake-score network;
 inference loads only the exported student.
 
-> **Skill note (not in the source):** the section "Preserve these model settings" moved to the Sim-Auto section of the [Auto model contract](../../cosmos3-inference-simulation-auto/references/model-contract.md#sim-auto).
+> **Skill note (not in the source):** the section "Preserve these model settings" moved to the Sim-Auto section of the [Auto model contract](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/model-contract.md#sim-auto).
 
 ## Checkpoint handoffs
 
@@ -31,6 +31,6 @@ Tokenizers and other groups remain frozen. Keep teacher/student and regular/EMA
 identities explicit; do not weaken strict loading to conceal an incompatible artifact.
 
 Use [post-training](../SKILL.md#distill-sim-auto),
-[inference](../../cosmos3-inference-simulation-auto/SKILL.md#sim-auto), or
+[inference](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/SKILL.md#sim-auto), or
 [troubleshooting](troubleshooting.md#troubleshoot-cosmos3-nano-sim-auto) for the selected task.
 Keep both Auto bundles together so the shared guides remain available.

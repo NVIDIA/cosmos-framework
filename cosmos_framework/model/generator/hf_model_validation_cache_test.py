@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import torch
 
-from cosmos_framework.model.generator.hf_model import _ValidationVideoFeatureCache
+from cosmos_framework.model.reasoner.hf_model import _ValidationVideoFeatureCache
 
 
 def _visual_encoder(calls: list[tuple[int, int]]):

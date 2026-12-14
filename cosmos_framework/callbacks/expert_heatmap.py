@@ -1,16 +1,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import matplotlib.pyplot as plt
 import torch
 import wandb
 from torch.distributed.tensor import DTensor, Partial
 
 from cosmos_framework.callbacks.every_n import EveryN
-from cosmos_framework.model._base import ImaginaireModel
-from cosmos_framework.trainer import ImaginaireTrainer
-from cosmos_framework.utils import distributed
-from cosmos_framework.model.generator.reasoner.qwen3_vl_moe.qwen3_vl_moe import Qwen3VLMoeTextSparseMoeBlock
+from cosmos_framework.trainer.pipelines.base import PipelineBase
+
+if TYPE_CHECKING:
+    from cosmos_framework.trainer.trainer import Trainer
+from cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe import Qwen3VLMoeTextSparseMoeBlock
+from cosmos_framework.parallelism import context as distributed
 
 
 def compute_expert_heatmap(vfm: torch.nn.Module) -> dict[str, torch.Tensor]:
@@ -79,13 +86,13 @@ class ExpertHeatmap(EveryN):
         every_n (int): Number of iterations to log the expert heatmap.
     """
 
-    def __init__(self, every_n: int = 1000):
+    def __init__(self, every_n: int = 1000) -> None:
         super().__init__(every_n=every_n)
 
     def every_n_impl(
         self,
-        trainer: ImaginaireTrainer,
-        model: ImaginaireModel,
+        trainer: Trainer,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],
         output_batch: dict[str, torch.Tensor],
         loss: torch.Tensor,

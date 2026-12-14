@@ -145,5 +145,5 @@ inference Skill’s long-rollout settings.
 
 Follow the [inference Skill](../SKILL.md#run-inference-from-your-trained-checkpoint)
 to load Stage 3 student EMA directly from its DCP checkpoint. Use the
-[output comparison guide](../../cosmos3-inference-simulation-transfer/references/output.md)
+[output comparison guide](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/references/output.md)
 to compare control adherence, appearance and motion on held-out examples.

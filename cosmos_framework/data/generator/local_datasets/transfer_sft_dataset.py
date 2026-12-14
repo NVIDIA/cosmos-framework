@@ -59,8 +59,8 @@ from cosmos_framework.data.generator.local_datasets.helper import (
     parse_s3_url,
 )
 from cosmos_framework.data.generator.local_datasets.sft_dataset import SFTDataset
-from cosmos_framework.data.generator.sequence_packing import SequencePlan
-from cosmos_framework.data.generator.utils import VIDEO_RES_SIZE_INFO
+from cosmos_framework.data.sequence_packing.common.sequence import SequencePlan
+from cosmos_framework.inference.preprocessing.resolution_presets import VIDEO_RES_SIZE_INFO
 from cosmos_framework.utils import log
 from cosmos_framework.utils.flags import INTERNAL
 

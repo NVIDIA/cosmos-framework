@@ -148,7 +148,7 @@ def export_vlm_dcp(
 
     lora = infer_vlm_lora_config(config_path)
     if lora["enabled"]:
-        from cosmos_framework.utils.generator.lora import inject_lora_pre_fsdp
+        from cosmos_framework.runtime.transforms.lora import inject_lora_pre_fsdp
 
         inject_lora_pre_fsdp(
             model,
@@ -182,7 +182,7 @@ def export_vlm_dcp(
 
     merged_adapters = 0
     if lora["enabled"]:
-        from cosmos_framework.utils.generator.lora import merge_and_strip_lora_adapters_
+        from cosmos_framework.runtime.transforms.lora import merge_and_strip_lora_adapters_
 
         merged_adapters = merge_and_strip_lora_adapters_(model)
         if merged_adapters == 0:
@@ -195,7 +195,7 @@ def export_vlm_dcp(
         config_kwargs["revision"] = base_model_revision
     model_type = AutoConfig.from_pretrained(model_source, **config_kwargs).model_type
     if model_type == "cosmos3_edge":
-        from cosmos_framework.data.generator.processors.cosmos3_edge_processing import build_cosmos3_edge_processor
+        from cosmos_framework.data.reasoner.processors.cosmos3_edge_processing import build_cosmos3_edge_processor
 
         processor = build_cosmos3_edge_processor(model_source)
     else:

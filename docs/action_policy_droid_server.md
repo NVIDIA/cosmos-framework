@@ -88,6 +88,21 @@ Inside the container, start the policy server:
    timesteps in the inclusive range `[960, 1001]`. Omit
    `--guidance-interval` to apply guidance at every denoising step.
 
+By default, the policy server runs with deterministic cuDNN convolution
+selection (`--cudnn-deterministic`, which sets
+`torch.backends.cudnn.deterministic = True` and
+`torch.backends.cudnn.benchmark = False`) so cuDNN convolution selection during
+VAE observation encoding is repeatable across process restarts. `--seed` seeds
+a request RNG that advances on each call by default; pass
+`--deterministic-seed` to reuse `--seed` for every request. Because the server
+compiles with `torch.compile` by default, returning identical action chunks
+across restarts under `--deterministic-seed` also requires keeping a persistent
+TorchInductor cache (`TORCHINDUCTOR_CACHE_DIR`) on the same checkpoint,
+configuration, observation, and hardware/software stack; clearing or rebuilding
+the TorchInductor cache permits fresh compiler autotuning and can change the
+returned actions. Pass `--no-cudnn-deterministic` to opt back into cuDNN
+autotuning.
+
 ### Two-rank CFG parallelism
 
 To serve with classifier-free guidance parallelized across two local GPUs, launch

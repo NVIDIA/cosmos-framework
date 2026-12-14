@@ -6,10 +6,12 @@ import pytest
 import torch
 from torch import nn
 
-from cosmos_framework.data.generator.sequence_packing.packers import pack_input_sequence
-from cosmos_framework.model.generator.diffusion.samplers.fixed_step import FixedStepSampler
-from cosmos_framework.model.generator.mot.cosmos3_vfm_network import Cosmos3VFMNetwork
+from cosmos_framework.data.sequence_packing.generator.packers import pack_input_sequence
+from cosmos_framework.generation.diffusion.solvers.fixed_step import FixedStepSampler
+from cosmos_framework.model.mot.network import Cosmos3VFMNetwork
 from cosmos_framework.quantization.calibration import _run_framework_denoiser
+from cosmos_framework.trainer.pipelines.mot.executor import MoTPipelineExecutor
+from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline
 
 
 class GridDenoiser:
@@ -23,7 +25,7 @@ class GridDenoiser:
     def _derive_include_end_of_generation_token(self):
         return False
 
-    def _pack_input_sequence(self, *args, **kwargs):
+    def pack_input_sequence(self, *args, **kwargs):
         return pack_input_sequence(
             *args,
             special_tokens={"eos_token_id": 0, "start_of_generation": 1, "end_of_generation": 2},
@@ -79,3 +81,18 @@ def test_fixed_step_calibration_preserves_latent_shape_and_clean_frame(frames, i
     assert torch.isfinite(result).all()
     if i2v:
         torch.testing.assert_close(result[:, 0], reference[:, 0])
+
+
+def test_native_pipeline_and_executor_expose_the_calibration_api():
+    # GridDenoiser stands in for MoTPipeline; keep its methods in step with the real ones.
+    for name in (
+        "pack_input_sequence",
+        "denoise",
+        "_get_inference_text_tokens",
+        "_derive_include_end_of_generation_token",
+    ):
+        assert callable(getattr(MoTPipeline, name)), name
+        if name != "_get_inference_text_tokens":
+            assert hasattr(GridDenoiser, name), name
+    for name in ("sampler", "fixed_step_sampler"):
+        assert isinstance(getattr(MoTPipelineExecutor, name), property), name

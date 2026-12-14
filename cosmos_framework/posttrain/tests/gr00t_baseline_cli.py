@@ -470,7 +470,7 @@ def export_results(output: Path, native: list[dict], omni: list[dict]):
 def main():
     import ray
 
-    from cosmos_framework.utils.config import load_config
+    from cosmos_framework.configs.base.config import load_config
     from cosmos_framework.utils.lazy_config import instantiate
 
     parser = argparse.ArgumentParser(description=__doc__)

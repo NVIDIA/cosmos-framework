@@ -12,7 +12,7 @@ contains two runtimes, but each container runs only one:
   Completions and, when enabled, the Responses API.
 
 > Deployment commands pin the current release image,
-> `nvcr.io/nim/nvidia/cosmos3:2.1.0`. Compatible configurations are in the
+> `nvcr.io/nim/nvidia/cosmos3:2.2.0`. Compatible configurations are in the
 > [Support Matrix](support-matrix.md).
 
 ## Architecture
@@ -43,6 +43,7 @@ selects a compatible profile, as described in
 | Policy | Generator | Image + task/state | Video + predicted action | [Action](action.md#policy) |
 | Nano-DROID policy | Generator | Image + task/current state | Predicted action | [Action](action.md#edge-droid-and-nano-droid-policy) |
 | Edge-DROID policy ([experimental](support-matrix.md#choose-a-model)) | Generator | Composed camera views + task/current state | Predicted action | [Action](action.md#edge-droid-and-nano-droid-policy) |
+| Multiview driving video and LiDAR | Generator | Per-camera captions + WSM controls, optional RGB first frames; LiDAR control required for LiDAR output | One MP4 per camera, optional LiDAR tensor | [Multiview](multiview.md) |
 | Inverse dynamics | Generator | Video | Video + predicted action | [Action](action.md#inverse-dynamics) |
 | Video Transfer | Generator | Prompt + spatial control | Controlled MP4 video | [Transfer](transfer.md) |
 | Image/video reasoning | Reasoner | Media + text | Text or structured result | [Reasoning](reasoning.md) |
@@ -68,6 +69,16 @@ curl -fsS "$NIM_URL/v1/metadata" | python3 -m json.tool
 
 Confirm that metadata identifies the intended runtime and primary endpoint.
 Generator uses `/v1/infer`, and Reasoner uses `/v1/chat/completions`.
+
+The example images and videos are stored with [Git LFS](https://git-lfs.com/).
+If you cloned the repository without Git LFS, the media files are small text
+pointers and requests that use them will fail. Install `git-lfs`, then run this
+from the repository root:
+
+```bash
+git lfs install
+git lfs pull --include=".agents/skills/cookbooks/cosmos3/**/assets/**"
+```
 
 Run an example that matches the active runtime and model. For a general-purpose
 Generator, start with an image request:
@@ -99,11 +110,16 @@ Specialist variants accept only their task: run
 [`t2i_4step.py`](examples/t2i_4step.py),
 [`i2v_4step.py`](examples/i2v_4step.py), or
 [`policy_droid.py`](action.md#edge-droid-and-nano-droid-policy) only against the
-matching variant. Examples save outputs under the ignored `examples/outputs/`
-directory.
+matching variant. Multiview requests, including
+[`mv_rgb.py`](examples/mv_rgb.py) and [`mv_joint.py`](examples/mv_joint.py),
+require `NIM_MODEL_VARIANT=multiview`. Examples save outputs under the ignored
+`examples/outputs/` directory.
 
 Validate the selected configuration with representative requests before
 production use.
+
+For Reasoner tuning, refer to [Speculative Decoding](configuration.md#speculative-decoding)
+and [Video Decode Concurrency](configuration.md#video-decode-concurrency).
 
 ## AI-Assisted Usage
 
@@ -134,6 +150,7 @@ pages and examples as their source of truth and default to read-only assistance.
 - [Streaming Video](streaming.md)
 - [Action](action.md)
 - [Transfer](transfer.md)
+- [Multiview](multiview.md)
 - [Python Examples](examples/)
 
 ### Operate

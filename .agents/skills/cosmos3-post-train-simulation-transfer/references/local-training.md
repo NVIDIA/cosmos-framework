@@ -7,11 +7,11 @@ so the same bundle supports all four stages.
 
 ## Prepare local assets
 
-Complete [Framework setup](../../cosmos3-inference-simulation-transfer/references/setup.md), including native
+Complete [Framework setup](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/references/setup.md), including native
 libraries and the CUDA toolkit, on every compute node. Export `FRAMEWORK_DIR`
 and `SIM_TRANSFER_SKILL` as absolute locations. All model, data and output paths
 must resolve identically on every rank.
-For the example run, [download example2](../../cosmos3-inference-simulation-transfer/references/hf-sample.md) and
+For the example run, [download example2](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/references/hf-sample.md) and
 [prepare its native training bundle](local-dataset.md) to set
 `SIM_TRANSFER_TRAINING_BUNDLE`.
 Follow [Nano conversion](nano-conversion.md) to download the model and video
@@ -203,7 +203,7 @@ Framework owns these recipe factories under
 | 3     | `transfer_stage3_profiles.make_transfer_self_forcing_dmd_experiment` | `sim_local_transfer`              |
 
 The local config uses
-`cosmos_framework.data.generator.local_simulation.config.make_local_experiment_config`.
+`cosmos_framework.datasets.generator.local_simulation.config.make_local_experiment_config`.
 Stage 0 preserves the native 480/720 streams and overrides caption dropout,
 resize policy and minimum frames. Stages 1–2 override dropout to 0.1. Stage 3
 uses the matching 480/zero-dropout bundle policy. The native local loader

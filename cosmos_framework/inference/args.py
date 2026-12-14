@@ -15,7 +15,7 @@ import pynvml
 from typing_extensions import assert_never
 from tyro.conf import Suppress
 
-from cosmos_framework.data.generator.action.utils.pose_utils import PoseConvention
+from cosmos_framework.datasets.generator.action.utils.pose_utils import PoseConvention
 from cosmos_framework.inference.common.args import (
     IMAGE_EXTENSIONS,
     VIDEO_EXTENSIONS,
@@ -40,7 +40,7 @@ from cosmos_framework.inference.common.config import CONFIG_DIR, PACKAGE_DIR, de
 from cosmos_framework.utils import log
 from cosmos_framework.utils.checkpoint_db import CheckpointDirHf
 from cosmos_framework.utils.flags import SMOKE, TRAINING
-from cosmos_framework.utils.generator.multiview import is_causal_multiview_config, safe_multiview_camera_name
+from cosmos_framework.data.generator.processors.multiview import is_causal_multiview_config, safe_multiview_camera_name
 
 CameraActionNormalization = Literal["scale", "global_asinh"]
 CameraNumFrames = Annotated[int, pydantic.Field(ge=2)]
@@ -518,7 +518,8 @@ class TextDataOverrides(OverridesBase):
 
 
 Fps = Annotated[int, pydantic.Field(ge=1)]
-VideoSaveQuality = Annotated[int, pydantic.Field(ge=0, le=10)]
+# imageio-ffmpeg asserts 1 <= quality <= 10; rejecting 0 here fails fast instead of after generation.
+VideoSaveQuality = Annotated[int, pydantic.Field(ge=1, le=10)]
 ImageSaveQuality = Annotated[int, pydantic.Field(ge=0, le=100)]
 VideoSaveCrf = Annotated[int, pydantic.Field(ge=0, le=51)]
 
@@ -585,7 +586,7 @@ class VisionDataArgs(ArgsBase, _VisionDataBase):
         autodetect via cosmos_framework.inference.vision.read_and_resize_media before reaching
         this property and never observe the fallback.
         """
-        from cosmos_framework.data.generator.utils import IMAGE_RES_SIZE_INFO, VIDEO_RES_SIZE_INFO
+        from cosmos_framework.datasets.generator.utils import IMAGE_RES_SIZE_INFO, VIDEO_RES_SIZE_INFO
 
         assert self.resolution
         aspect_ratio: AspectRatio = self.aspect_ratio or "16,9"
@@ -648,7 +649,7 @@ class VisionDataOverrides(OverridesBase, _VisionDataBase):
     Cosmos3-Edge is documented as 50-150 video frames.
     """
     video_save_quality: VideoSaveQuality | None = None
-    """Quality of the saved video (0-10)."""
+    """Quality of the saved video (1-10)."""
     image_save_quality: Training[ImageSaveQuality | None] = None
     """Quality of the saved image (0-100)."""
     save_preview: Training[bool | None] = None
@@ -706,7 +707,8 @@ class VisionDataOverrides(OverridesBase, _VisionDataBase):
             if self.fps is None:
                 self.fps = 1
             if self.video_save_quality is None:
-                self.video_save_quality = 0
+                # Any in-range value works; 0 is outside the encoder's 1-10 range.
+                self.video_save_quality = 10
             if self.image_save_quality is None:
                 self.image_save_quality = 0
             self._fill_save_compression_defaults(enable_preview=False)

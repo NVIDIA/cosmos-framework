@@ -9,8 +9,8 @@ import pytest
 import torch
 
 import cosmos_framework.inference.args as args_module
-from cosmos_framework.data.generator.action.utils.action_processing import make_camera_global_asinh_normalizer
-from cosmos_framework.data.generator.action.utils.pose_utils import pose_abs_to_rel
+from cosmos_framework.datasets.generator.action.utils.action_processing import make_camera_global_asinh_normalizer
+from cosmos_framework.datasets.generator.action.utils.pose_utils import pose_abs_to_rel
 from cosmos_framework.inference.args import ActionDataArgs, OmniSampleOverrides
 from cosmos_framework.inference.bimanual import (
     load_bimanual_frustum_geometry,

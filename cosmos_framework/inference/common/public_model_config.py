@@ -35,6 +35,8 @@ _TARGET_ALIASES = {
     "projects.cosmos3.vfm.processors.build_processor_lazy": "build_processor_lazy",
     "cosmos_framework.model.generator.tokenizers.lidar.lidar_tokenizer_v1.LidarTokenizerV1Interface": "lidar_tokenizer_v1_interface",
     "cosmos_framework.model.generator.tokenizers.lidar.range_projection.LidarRangeProjectionConfig": "lidar_range_projection_config",
+    "cosmos_framework.data.tokenizer.lidar.range_projection.LidarRangeProjectionConfig": "lidar_range_projection_config",
+    "cosmos_framework.runtime.manifests.lidar_tokenizer_v1.LidarTokenizerV1Interface": "lidar_tokenizer_v1_interface",
     "projects.cosmos3.vfm.tokenizers.audio.avae.AVAEInterface": "avae_interface",
     "projects.cosmos3.vfm.tokenizers.wan2pt2_vae_4x16x16.Wan2pt2VAEInterface": "wan2pt2_vae_interface",
 }
@@ -214,6 +216,7 @@ def _canonicalize_module_path(path: str) -> str:
     if path == "cosmos_framework.model.generator.tokenizers.lidar.LidarTokenizerV1Interface":
         return "cosmos_framework.model.generator.tokenizers.lidar.lidar_tokenizer_v1.LidarTokenizerV1Interface"
     replacements = (
+        ("cosmos_framework.data.reasoner.processors.factory.build_processor_lazy", "projects.cosmos3.vfm.processors.build_processor_lazy"),
         # Legacy vlm → reasoner rename. Longer/more-specific rules first
         # so the reasoner subtree isn't shadowed by the general vfm rules below.
         ("cosmos_framework.configs.base.defaults.reasoner.", "projects.cosmos3.vfm.configs.base.defaults.vlm."),
@@ -259,6 +262,7 @@ def _runtime_module_path(canonical_path: str) -> str:
 
 def _replace_vfm_module_prefix(canonical_path: str, *, package: str) -> str:
     replacements = (
+        ("projects.cosmos3.vfm.processors.build_processor_lazy", f"{package}.data.reasoner.processors.factory.build_processor_lazy"),
         # vlm → reasoner (upstream rename). MUST precede the general vfm rules
         # so the specific vlm→reasoner subtree isn't shadowed by them.
         ("projects.cosmos3.vfm.configs.base.defaults.vlm.", f"{package}.configs.base.defaults.reasoner."),
@@ -303,6 +307,7 @@ def _public_string_from_runtime_file_prefix(value: str, *, package: str) -> str 
         # Mirrors the module-path rules in ``_canonicalize_module_path``.
         (f"{package}/configs/base/defaults/reasoner/", "configs/base/defaults/vlm/"),
         (f"{package}/configs/base/reasoner/", "configs/base/vlm/"),
+        (f"{package}/model/reasoner/", "models/vlm/"),
         (f"{package}/model/generator/reasoner/", "models/vlm/"),
         (f"{package}/data/generator/augmentors/reasoner/", "datasets/augmentors/vlm/"),
         (f"{package}/data/generator/reasoner/", "datasets/vlm/"),
@@ -342,7 +347,7 @@ def _replace_vfm_file_prefix(suffix: str, *, package: str) -> str:
         # the module-path rules in ``_replace_vfm_module_prefix``.
         ("configs/base/defaults/vlm/", f"{package}/configs/base/defaults/reasoner/"),
         ("configs/base/vlm/", f"{package}/configs/base/reasoner/"),
-        ("models/vlm/", f"{package}/model/generator/reasoner/"),
+        ("models/vlm/", "cosmos_framework/model/reasoner/" if package == "cosmos_framework" else f"{package}/model/generator/reasoner/"),
         ("datasets/augmentors/vlm/", f"{package}/data/generator/augmentors/reasoner/"),
         ("datasets/vlm/", f"{package}/data/generator/reasoner/"),
         ("utils/vlm/", f"{package}/utils/generator/reasoner/"),

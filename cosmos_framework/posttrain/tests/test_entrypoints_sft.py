@@ -259,7 +259,7 @@ def test_real_qwen_multimodal_recipe_cpu(tmp_path: Path, monkeypatch: pytest.Mon
     pytest.importorskip("transformers", minversion="5.8.1")
     from transformers import AutoModelForImageTextToText, Qwen3_5Config
 
-    from cosmos_framework.utils.config import load_config
+    from cosmos_framework.configs.base.config import load_config
     from cosmos_framework.posttrain.entrypoints.sft import run
     from cosmos_framework.posttrain.scripts.prepare_sft_example import prepare_example
     from cosmos_framework.posttrain.tests.helpers.sft_packer import local_processor, local_tokenizer

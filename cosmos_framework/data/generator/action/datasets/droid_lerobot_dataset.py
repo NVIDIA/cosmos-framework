@@ -38,13 +38,13 @@ from cosmos_framework.data.generator.action.datasets.droid_lerobot_dataset_confi
     STATE_FEATURES,
 )
 from cosmos_framework.data.generator.action.utils.episode_filters import normalize_episode_filter_keys
-from cosmos_framework.data.generator.action.utils.pose_utils import (
+from cosmos_framework.datasets.generator.action.utils.pose_utils import (
     PoseConvention,
     build_abs_pose_from_components,
     convert_rotation,
     pose_abs_to_rel,
 )
-from cosmos_framework.data.generator.action.utils.viewpoint_utils import Viewpoint
+from cosmos_framework.datasets.generator.action.utils.viewpoint_utils import Viewpoint
 from cosmos_framework.utils import log
 
 _NORMALIZER_PATH = Path(__file__).parent.parent / "normalizer_stats/droid_lerobot_stats.json"

@@ -13,14 +13,15 @@ import torch
 import torch.distributed as dist
 
 from cosmos_framework.checkpoint.strict_checkpoint import load_regular_checkpoint
-from cosmos_framework.data.generator.sequence_packing import PackedSequence, SequencePlan
-from cosmos_framework.model.generator.distillation.self_forcing_dmd import SelfForcingDMDModel
-from cosmos_framework.model.generator.mot.causal_cosmos3_vfm_network import build_interactive_multiview_mask_items
-from cosmos_framework.model.generator.mot.context_parallel_utils import context_parallel_broadcast_tensor_list
-from cosmos_framework.model.generator.omni_mot_model import OmniMoTModel
-from cosmos_framework.model.generator.utils.data_and_condition import GenerationDataClean, GenerationDataNoised
-from cosmos_framework.model.generator.utils.kv_cache import JointChunkMemory, TeacherForcingMemoryState
-from cosmos_framework.model.generator.utils.multiview_ar import (
+from cosmos_framework.data.sequence_packing import PackedSequence, SequencePlan
+from cosmos_framework.trainer.pipelines.interactive.self_forcing_dmd import SelfForcingDMDExecutor as SelfForcingDMDModel
+from cosmos_framework.model.mot.causal.network import build_interactive_multiview_mask_items
+from cosmos_framework.parallelism.context import context_parallel_broadcast_tensor_list
+from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline as OmniMoTModel
+from cosmos_framework.data.generator.conditioning.data_and_condition import GenerationDataClean, GenerationDataNoised
+from cosmos_framework.model.mot.causal.kv_cache import JointChunkMemory, TeacherForcingMemoryState
+from cosmos_framework.model.mot.causal.multiview_ar import joint_ar_chunks, multiview_conditioned_prefix_length
+from cosmos_framework.trainer.pipelines.interactive.multiview_ar import (
     JointARCache,
     JointARChunk,
     _build_persistent_branch,
@@ -30,11 +31,9 @@ from cosmos_framework.model.generator.utils.multiview_ar import (
     _current_chunk_data,
     _prefix_data,
     _validate_persistent_chunks,
-    joint_ar_chunks,
-    multiview_conditioned_prefix_length,
 )
 from cosmos_framework.model.generator.utils.multiview_negative_prompt import multiview_negative_captions
-from cosmos_framework.utils.generator.multiview import slice_camera_major_frames
+from cosmos_framework.data.generator.processors.multiview import slice_camera_major_frames
 
 
 @dataclass(frozen=True)

@@ -890,7 +890,7 @@ def load_experiment_from_toml(
             overrides.append(o)
 
     # Import lazily so this module stays cheap to import in non-training contexts.
-    from cosmos_framework.utils.config import load_config
+    from cosmos_framework.configs.base.config import load_config
 
     if task == "simulation":
         # Match train_experiment's public VAE/reasoner asset resolution.

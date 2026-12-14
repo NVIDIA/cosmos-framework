@@ -15,10 +15,10 @@ from torch.distributed.checkpoint.state_dict import StateDictOptions, get_optimi
 from torch.distributed.checkpoint.stateful import Stateful
 from torch.optim.lr_scheduler import LambdaLR
 
-from cosmos_framework.utils.config import make_freezable
-from cosmos_framework.utils.lazy_config import LazyDict
+from cosmos_framework.configs.core.config import make_freezable
+from cosmos_framework.configs.core.lazy_dict import LazyDict
 from cosmos_framework.utils import log
-from cosmos_framework.utils.reasoner.fused_adam import FusedAdam
+from cosmos_framework.trainer.optimization.fused_adam import FusedAdam
 
 
 @make_freezable

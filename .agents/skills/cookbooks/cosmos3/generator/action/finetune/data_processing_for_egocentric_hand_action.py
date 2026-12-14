@@ -32,9 +32,26 @@ import numpy as np
 import torch
 
 try:
-    from cosmos_framework.data.generator.action.utils.action_processing import (
-        ActionProcessor,
+    from cosmos_framework.datasets.generator.action.utils.action_processing import (
         ActionNormalizationMethod,
+        ActionProcessor,
+        load_action_stats,
+        resolve_action_normalization,
+    )
+    from cosmos_framework.datasets.generator.action.utils.pose_utils import (
+        build_abs_pose_from_components,
+        pose_abs_to_rel,
+        pose_rel_to_abs,
+    )
+except ModuleNotFoundError as exc:
+    if exc.name == "cosmos_framework":
+        raise ModuleNotFoundError(
+            "This script requires cosmos-framework. Install it and activate its environment, "
+            "or run with PYTHONPATH pointing to a cosmos-framework checkout."
+        ) from exc
+    from cosmos_framework.data.generator.action.utils.action_processing import (
+        ActionNormalizationMethod,
+        ActionProcessor,
         load_action_stats,
         resolve_action_normalization,
     )
@@ -43,13 +60,6 @@ try:
         pose_abs_to_rel,
         pose_rel_to_abs,
     )
-except ModuleNotFoundError as exc:
-    if exc.name != "cosmos_framework":
-        raise
-    raise ModuleNotFoundError(
-        "This script requires cosmos-framework. Install it and activate its environment, "
-        "or run with PYTHONPATH pointing to a cosmos-framework checkout."
-    ) from exc
 
 NUM_JOINTS = 21
 WRIST = 0
@@ -330,7 +340,9 @@ def main() -> None:
     parser.add_argument("--example-root", type=Path, default=DEFAULT_EXAMPLE_ROOT)
     parser.add_argument("--sample-id", type=str, default=None)
     parser.add_argument("--output-dir", type=Path, default=Path("hand_pose_57d_outputs"))
-    parser.add_argument("--pose-convention", choices=["backward_framewise", "backward_anchored"], default="backward_framewise")
+    parser.add_argument(
+        "--pose-convention", choices=["backward_framewise", "backward_anchored"], default="backward_framewise"
+    )
     parser.add_argument("--wrist-position-source", choices=["keypoint", "ee_pose"], default="keypoint")
     parser.add_argument("--normalizer-stats", type=Path, default=None)
     parser.add_argument("--normalizer-stats-key", type=str, default="global_raw")
@@ -348,13 +360,20 @@ def main() -> None:
     annotation, camera, caption = load_example(root, sample_id)
 
     num_frames = int(annotation["num_frames"])
-    left_keypoints = _as_float32_array(annotation["left_hand"]["hand_keypoints"], "left_hand.hand_keypoints", (NUM_JOINTS, 3))  # [N,21,3]
-    right_keypoints = _as_float32_array(annotation["right_hand"]["hand_keypoints"], "right_hand.hand_keypoints", (NUM_JOINTS, 3))  # [N,21,3]
+    left_keypoints = _as_float32_array(
+        annotation["left_hand"]["hand_keypoints"], "left_hand.hand_keypoints", (NUM_JOINTS, 3)
+    )  # [N,21,3]
+    right_keypoints = _as_float32_array(
+        annotation["right_hand"]["hand_keypoints"], "right_hand.hand_keypoints", (NUM_JOINTS, 3)
+    )  # [N,21,3]
     left_ee_pose = _as_float32_array(annotation["left_ee_pose"], "left_ee_pose", (7,))  # [N,7]
     right_ee_pose = _as_float32_array(annotation["right_ee_pose"], "right_ee_pose", (7,))  # [N,7]
     camera_world2cam = _as_float32_array(camera["camera"]["pose_world2cam"], "camera.pose_world2cam", (7,))  # [N,7]
 
-    if not all(array.shape[0] == num_frames for array in [left_keypoints, right_keypoints, left_ee_pose, right_ee_pose, camera_world2cam]):
+    if not all(
+        array.shape[0] == num_frames
+        for array in [left_keypoints, right_keypoints, left_ee_pose, right_ee_pose, camera_world2cam]
+    ):
         raise ValueError("All pose arrays must have num_frames rows.")
 
     left_wrist_pos_delta = np.linalg.norm(left_keypoints[:, WRIST, :] - left_ee_pose[:, 4:], axis=1)  # [N]

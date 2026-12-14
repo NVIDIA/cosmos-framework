@@ -36,7 +36,7 @@ Wan2.2 VAE `.pth` file, available from `Wan-AI/Wan2.2-TI2V-5B`.
 The user supplies synchronized real RGB, rendered WSM, target-grounded per-view
 captions, and measured/HD-map LiDAR ranges. The loader does not produce WSM or
 invent measured targets. Camera keys retain the physical IDs in
-[`camera_attributes.py`](../cosmos_framework/data/generator/multiview/camera_attributes.py).
+[`camera_attributes.py`](../cosmos_framework/datasets/generator/multiview/camera_attributes.py).
 RGB and WSM use the same temporal selection and resize/center crop. LiDAR uses
 the matched 128×1808 projection, metric range, normalized measured intensity,
 and validity; HD-map controls use unit intensity on occupied rays.
@@ -49,7 +49,7 @@ For a new Auto bundle, create a JSONL index with one scene interval per row:
 
 Paths are relative to the index. Add the same three camera members for every
 selected view. Supply the prepared range-video format accepted by
-[`load_prepared_lidar_video_3ch`](../cosmos_framework/model/generator/tokenizers/lidar/preprocessing.py),
+[`load_prepared_lidar_video_3ch`](../cosmos_framework/data/tokenizer/lidar/preprocessing.py),
 not arbitrary images reshaped to the same dimensions. These are sparse sweep
 archives containing the source-frame-keyed row/column/range NPZ members and,
 for measured targets, intensity members; they are not single dense NPZ files.

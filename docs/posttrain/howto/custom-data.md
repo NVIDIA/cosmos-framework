@@ -215,7 +215,7 @@ required only when adding a new key to the initially empty dataset `factory_kwar
 
   ```bash
   PYTHONPATH=.:<extension-root> python -c \
-    "from cosmos_framework.utils.serialization import load_callable; load_callable('my_project.posttrain_extensions.build_dataset')"
+    "from cosmos_framework.runtime.serialization import load_callable; load_callable('my_project.posttrain_extensions.build_dataset')"
   ```
 
 - The extension module, its dependencies, and any local data paths must exist in the same location on

@@ -27,9 +27,9 @@ import pytest
 import torch
 from safetensors.torch import load_file
 
-from cosmos_framework.data.generator.augmentors.duration_fps_text_timestamps import DurationFPSTextTimeStamps
-from cosmos_framework.data.generator.augmentors.resolution_text_info import ResolutionTextInfo
-from cosmos_framework.data.generator.augmentors.text_tokenizer import (
+from cosmos_framework.datasets.generator.augmentors.duration_fps_text_timestamps import DurationFPSTextTimeStamps
+from cosmos_framework.datasets.generator.augmentors.resolution_text_info import ResolutionTextInfo
+from cosmos_framework.datasets.generator.augmentors.text_tokenizer import (
     _SYSTEM_PROMPT_AV_JOINT_CAMERA_LIDAR_TRANSFER,
     _SYSTEM_PROMPT_AV_MULTIVIEW_TRANSFER,
 )
@@ -43,13 +43,13 @@ from cosmos_framework.inference.inference import (
     _format_sample_prompt,
     _get_per_view_prompt_sample_data,
 )
-from cosmos_framework.model.generator.mot.replica_partition import WorkUnit, plan_partition
-from cosmos_framework.model.generator.omni_mot_causal_model import OmniMoTCausalModel
-from cosmos_framework.model.generator.omni_mot_model import OmniMoTModel
-from cosmos_framework.model.generator.tokenizers.lidar.range_projection import LidarRangeProjectionConfig
-from cosmos_framework.model.generator.utils.rig_view_embedding import vision_view_ids
-from cosmos_framework.tools.visualize.video import save_img_or_video
-from cosmos_framework.utils.generator.multiview import safe_multiview_camera_name
+from cosmos_framework.data.generator.conditioning.replica_partition import WorkUnit, plan_partition
+from cosmos_framework.trainer.pipelines.interactive.pipeline import InteractiveMoTPipeline as OmniMoTCausalModel
+from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline as OmniMoTModel
+from cosmos_framework.data.tokenizer.lidar.range_projection import LidarRangeProjectionConfig
+from cosmos_framework.data.generator.conditioning.rig_view_embedding import vision_view_ids
+from cosmos_framework.inference.postprocessing.media import save_img_or_video
+from cosmos_framework.data.generator.processors.multiview import safe_multiview_camera_name
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
@@ -198,8 +198,9 @@ def test_caption_gaps_or_overlaps_cannot_shift_controls(tmp_path: Path, spans: l
     sample = _sample(tmp_path)
     _caption_file(tmp_path / "caption.json", spans)
     assert sample.multiview is not None
-    chunks = entry.load_caption_chunks(sample.multiview.views, first_only=False)
-    with pytest.raises(ValueError, match="contiguous"):
+    expected = "uncovered frame range" if spans[1][0] > spans[0][1] else "overlapping caption frame range"
+    with pytest.raises(ValueError, match=expected):
+        chunks = entry.load_caption_chunks(sample.multiview.views, first_only=False)
         entry.prepare_rolling_prompt_schedule(
             sample, _host(), chunks, per_view_captions=True, system_prompt=_SYSTEM_PROMPT_AV_MULTIVIEW_TRANSFER
         )
@@ -231,7 +232,8 @@ def test_undercovered_segmented_captions_are_rejected_before_loading_media(
     sample.multiview.use_first_chunk_only = False
     _caption_file(tmp_path / "caption.json", spans)
     loaders = _refuse_media(monkeypatch, "Media decoding preceded caption coverage validation.")
-    with pytest.raises(ValueError, match="caption spans must cover the requested.*horizon"):
+    expected = "uncovered frame range" if spans[1][0] > spans[0][1] else "caption spans must cover the requested.*horizon"
+    with pytest.raises(ValueError, match=expected):
         entry.generate_rolling_sample(_host(), sample, per_view_captions=True)
     assert not any(loader.called for loader in loaders)
 
@@ -578,7 +580,7 @@ def test_rolling_shared_negative_prompt_reaches_cfg_tokens(
     monkeypatch.setattr(host, "tokenizer_vision_gen", SimpleNamespace(use_cached_decoder=nullcontext), raising=False)
     observed: dict[str, Any] = {}
 
-    def capture_cfg_tokens(data: dict[str, Any], **settings: Any) -> None:
+    def capture_cfg_tokens(_model: Any, data: dict[str, Any], **settings: Any) -> None:
         observed.update(settings)
         observed["system_prompt"] = data["system_prompt"]
         _, observed["negative_tokens"] = OmniMoTModel._get_inference_text_tokens(
@@ -590,8 +592,8 @@ def test_rolling_shared_negative_prompt_reaches_cfg_tokens(
         raise RuntimeError("CFG tokenization reached")
 
     monkeypatch.setattr(
-        host,
-        "generate_joint_samples_from_batch_autoregressive" if joint else "iter_samples_from_batch_autoregressive",
+        entry,
+        "_joint_from_batch" if joint else "iter_ar_latents_from_batch",
         capture_cfg_tokens,
         raising=False,
     )
@@ -765,7 +767,7 @@ def test_ar_chunk_decode_round_trip_restores_camera_major_layout() -> None:
 
 
 @pytest.mark.parametrize("student", [False, True])
-def test_rgb_stream_preserves_sampler_and_decodes_each_camera(tmp_path: Path, student: bool) -> None:
+def test_rgb_stream_preserves_sampler_and_decodes_each_camera(tmp_path: Path, student: bool, monkeypatch) -> None:
     sample = _sample(tmp_path).model_copy(update={"guidance": 7.0, "seed": 19})
     # Two cameras, each with two logical chunks. Values identify camera ownership.
     chunks = [
@@ -778,7 +780,8 @@ def test_rgb_stream_preserves_sampler_and_decodes_each_camera(tmp_path: Path, st
     model.input_caption_key = "ai_caption"
     model.tokenizer_vision_gen = SimpleNamespace(use_cached_decoder=cached_decode, get_output_range=lambda: "[0,1]")
     model.decode.side_effect = lambda latent: latent.expand(-1, 3, -1, -1, -1)  # [V,3,T,1,1]
-    model.iter_samples_from_batch_autoregressive.return_value = iter({"vision": chunk} for chunk in chunks)
+    sample_rgb = MagicMock(return_value=iter({"vision": chunk} for chunk in chunks))
+    monkeypatch.setattr(entry, "iter_ar_latents_from_batch", sample_rgb)
     result = entry.generate_rgb_chunk(model, sample, {"ai_caption": [["front", "left"]]}, save_latents=True)
     expected = torch.tensor([0.1, 0.3, 0.2, 0.4]).reshape(1, 1, 4, 1, 1)  # [1,1,V*T,1,1]
     torch.testing.assert_close(result["vision"], expected.expand(-1, 3, -1, -1, -1))
@@ -786,7 +789,7 @@ def test_rgb_stream_preserves_sampler_and_decodes_each_camera(tmp_path: Path, st
     assert model.decode.call_count == 2
     assert all(call.args[0].shape == (2, 1, 1, 1, 1) for call in model.decode.call_args_list)
     assert cached_decode.call_count == 1
-    options = model.iter_samples_from_batch_autoregressive.call_args.kwargs
+    options = sample_rgb.call_args.kwargs
     assert options["mode"] == "video_transfer"
     assert options["guidance"] == (1.0 if student else 7.0)
     assert options["sampler_mode"] == ("distilled" if student else "rf")
@@ -794,7 +797,7 @@ def test_rgb_stream_preserves_sampler_and_decodes_each_camera(tmp_path: Path, st
 
 
 @pytest.mark.parametrize("student", [False, True])
-def test_joint_generation_keeps_both_modalities_and_per_camera_decode(tmp_path: Path, student: bool) -> None:
+def test_joint_generation_keeps_both_modalities_and_per_camera_decode(tmp_path: Path, student: bool, monkeypatch) -> None:
     sample = _sample(tmp_path).model_copy(update={"num_frames": 2})
     model = MagicMock(spec=OmniMoTCausalModel)
     model.config = SimpleNamespace(fixed_step_sampler_config=object() if student else None)
@@ -804,13 +807,14 @@ def test_joint_generation_keeps_both_modalities_and_per_camera_decode(tmp_path: 
     vision = torch.tensor([0.1, 0.2, 0.3, 0.4]).reshape(1, 1, 4, 1, 1)  # [1,1,V*T,1,1]
     lidar = torch.arange(6.0).reshape(1, 2, 3, 1, 1)  # [1,2,Tl,1,1]
 
-    def sample_joint(data: dict[str, Any], **kwargs: Any) -> dict[str, list[torch.Tensor]]:
+    def sample_joint(_model: Any, data: dict[str, Any], **kwargs: Any) -> dict[str, list[torch.Tensor]]:
         # Real sampling rewrites each LiDAR clip from [C,T,H,W] to [1,C,T,H,W].
         # Exercise that mutation so an extra batch dimension cannot reach the result.
         OmniMoTCausalModel._collect_lidar_stream(model, data, batch_size=1)
         return {"vision": [vision], "lidar": [lidar]}
 
-    model.generate_joint_samples_from_batch_autoregressive.side_effect = sample_joint
+    joint_sampler = MagicMock(side_effect=sample_joint)
+    monkeypatch.setattr(entry, "_joint_from_batch", joint_sampler)
     model.decode.side_effect = lambda latent: latent.expand(-1, 3, -1, -1, -1)  # [1,3,T,1,1]
     model.decode_lidar.side_effect = lambda latent: latent * 2  # [1,2,Tl,1,1]
     result = entry.generate_joint_chunk(
@@ -823,7 +827,7 @@ def test_joint_generation_keeps_both_modalities_and_per_camera_decode(tmp_path: 
     torch.testing.assert_close(result["lidar_latent"], lidar)
     assert model.decode.call_count == 2
     assert all(call.args[0].shape == (1, 1, 2, 1, 1) for call in model.decode.call_args_list)
-    options = model.generate_joint_samples_from_batch_autoregressive.call_args.kwargs
+    options = joint_sampler.call_args.kwargs
     assert options["guidance"] == sample.guidance
     assert options["sampler_mode"] == ("distilled" if student else "rf")
 

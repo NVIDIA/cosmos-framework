@@ -15,8 +15,8 @@ from cosmos_framework.data.generator.action.action_binary import (
     decode_action_per_clip,
     get_action_binary_spec,
 )
-from cosmos_framework.data.generator.local_simulation.core import LocalByteRangeBackend as ByteRangeBackend
-from cosmos_framework.utils.easy_io.transient_retry import retry_on_transient_error
+from cosmos_framework.datasets.generator.local_simulation.core import LocalByteRangeBackend as ByteRangeBackend
+from cosmos_framework.runtime.io.transient_retry import retry_on_transient_error
 
 
 @dataclass(frozen=True)

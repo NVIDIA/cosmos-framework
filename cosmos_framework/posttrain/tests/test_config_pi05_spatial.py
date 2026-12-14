@@ -81,7 +81,7 @@ def test_pi05_recipe_rejects_singleton_episode_before_loading_checkpoint():
 def test_pi05_preflight_accepts_complete_episode_inventory_and_simulator_overrides(
     tmp_path, monkeypatch, num_envs, ranks, episodes_per_lane, simulator_setting
 ):
-    from cosmos_framework.utils.config_helper import override
+    from cosmos_framework.configs.base.config import override
     from cosmos_framework.posttrain.embodied.sims.libero.protocol import fixed_manifest
     from cosmos_framework.posttrain.tests.helpers.pi05_loading import write_source
 

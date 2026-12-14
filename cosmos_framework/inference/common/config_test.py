@@ -10,6 +10,7 @@ import omegaconf
 import pytest
 import torch
 
+from cosmos_framework.configs.core.registry import convert_target_to_string
 from cosmos_framework.inference.common.args import DEFAULT_CONFIG_FILE
 from cosmos_framework.inference.common.config import (
     _is_type_cls,
@@ -22,7 +23,6 @@ from cosmos_framework.inference.common.config import (
 )
 from cosmos_framework.utils.flags import TRAINING
 from cosmos_framework.utils.lazy_config import LazyCall as L
-from cosmos_framework.utils.lazy_config.registry import convert_target_to_string
 
 
 def test_is_type():
@@ -121,12 +121,16 @@ if TRAINING:
 
     @pytest.mark.parametrize("config_file", sorted(set([DEFAULT_CONFIG_FILE])))
     def test_make_config(config_file: str):
-        from cosmos_framework.utils import config_helper
+        from cosmos_framework.configs.base import config as config_helper
 
         config_module = importlib.import_module(config_helper.get_config_module(config_file))
         config_module.make_config()
 
     def test_serialize_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        from cosmos_framework.configs.core.instantiate import instantiate
+        from cosmos_framework.model.mot import sequence_pack
+        from cosmos_framework.runtime.manifests.mot import get_padding_stats
+
         # vision_sft_nano interpolates the dataset location from ${oc.env:DATASET_PATH};
         # serialization only needs the variable defined, not a real dataset on disk.
         monkeypatch.setenv("DATASET_PATH", "/tmp/dataset")
@@ -135,7 +139,29 @@ if TRAINING:
             experiment="vision_sft_nano",
         )
 
+        callback = config.trainer.callbacks.sequence_packing_padding
+        assert callback.get_padding_stats is get_padding_stats
         for suffix in [".yaml", ".json"]:
             config_file = tmp_path / f"config{suffix}"
             serialize_config(config, config_file)
-            deserialize_config(config_file, type(config))
+            assert callback.get_padding_stats is get_padding_stats
+            restored = deserialize_config(config_file, type(config))
+            padding = instantiate(restored.trainer.callbacks.sequence_packing_padding)
+            assert padding.every_n == callback.every_n
+            assert padding._get_padding_stats is get_padding_stats
+            for size in (123, 456):
+                monkeypatch.setattr(sequence_pack, "MAX_CAUSAL_LEN_IMAGE_BATCH", size)
+                assert padding._get_padding_stats()["MAX_CAUSAL_LEN_IMAGE_BATCH"] == size
+
+    def test_padding_provider_is_strict_and_keeps_debug_output():
+        from cosmos_framework.runtime.manifests.mot import get_padding_stats
+
+        with pytest.raises(ValueError, match="sequence_packing_padding.get_padding_stats"):
+            unstructure_config({"sequence_packing_padding": {"get_padding_stats": lambda: {}}})
+        with pytest.raises(ValueError, match="unrelated.get_padding_stats"):
+            unstructure_config({"unrelated": {"get_padding_stats": get_padding_stats}})
+
+        config = {"sequence_packing_padding": {"get_padding_stats": get_padding_stats}}
+        for mode in ("ignore", "warn"):
+            debug = unstructure_config(config, invalid=mode)
+            assert debug["sequence_packing_padding"]["get_padding_stats"] == convert_target_to_string(get_padding_stats)

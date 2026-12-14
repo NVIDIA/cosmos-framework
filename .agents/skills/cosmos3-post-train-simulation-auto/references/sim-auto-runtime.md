@@ -1,6 +1,6 @@
 # Resolve and launch a Sim-Auto stage
 
-Use the [shared environment](../../cosmos3-inference-simulation-auto/references/framework-runtime.md)
+Use the [shared environment](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/framework-runtime.md)
 and [prepared assets](sim-auto-checkpoint-preparation.md). Run from the Framework repository
 root using the native Python experiment entry point, not generic RGB SFT TOML recipes.
 

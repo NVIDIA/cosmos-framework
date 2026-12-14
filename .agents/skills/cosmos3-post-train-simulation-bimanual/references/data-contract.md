@@ -36,9 +36,9 @@ The bundle is a small dataloader reference rather than a statistically
 representative training set.
 
 Read the [caption guide](caption-guide.md) before preparing annotations. Use
-the [prompt guide](../../cosmos3-inference-simulation-bimanual/references/prompt-guide.md) to keep inference wording and
+the [prompt guide](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-bimanual/references/prompt-guide.md) to keep inference wording and
 training caption policy consistent. Read the
-[59-index action schema](../../cosmos3-inference-simulation-bimanual/references/unified-v1-action-schema.md) before creating action
+[59-index action schema](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-bimanual/references/unified-v1-action-schema.md) before creating action
 records or validity masks.
 
 ## User-owned local bundle
@@ -121,7 +121,7 @@ costing unchanged during a same-run restart. The native
 The Hugging Face checkpoint publishes current AgiBot and YAM inference
 inputs, including mixed AgiBot rows that switch from `agibotworld` to
 `camera_pose` and back. Follow the
-[inference tutorial](../../cosmos3-inference-simulation-bimanual/SKILL.md) for download and validation.
+[inference tutorial](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-bimanual/SKILL.md) for download and validation.
 The checkpoint separately publishes duplicated AgiBot inputs, their GT videos,
 and a completed single-source robot bundle under `examples/training/`.
 Inference sidecars remain model inputs, not raw training actions; use the
@@ -144,7 +144,7 @@ Keep all windows from one episode in the same train, validation, or test split.
 Record video codec, source frame rate, resampling rule, resolution, coordinate
 frames, units, action rate, and calibration version.
 
-> **Skill note (not in the source):** the sections "Geometry and action mapping" (with the Domain 2 conversion) and "Timing and sampling" that stood here, and the inference action sidecar that closed this file, are now the Sim-Bimanual inference skill's [input contract](../../cosmos3-inference-simulation-bimanual/references/input-contract.md).
+> **Skill note (not in the source):** the sections "Geometry and action mapping" (with the Domain 2 conversion) and "Timing and sampling" that stood here, and the inference action sidecar that closed this file, are now the Sim-Bimanual inference skill's [input contract](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-bimanual/references/input-contract.md).
 
 ## Captions and conditioning
 

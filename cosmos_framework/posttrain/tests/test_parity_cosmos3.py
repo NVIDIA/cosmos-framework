@@ -22,8 +22,8 @@ from __future__ import annotations
 
 import pytest
 
-from cosmos_framework.utils.device import get_gpu_architecture
-from cosmos_framework.utils.helper_test import RunIf, run_command
+from cosmos_framework.runtime.device import get_gpu_architecture
+from cosmos_framework.runtime.testing import RunIf, run_command
 from cosmos_framework.posttrain.tests.helpers.parity import assert_loss_parity, parse_printed_losses
 from cosmos_framework.posttrain.tests.helpers.qualification import GoldenProfile
 
