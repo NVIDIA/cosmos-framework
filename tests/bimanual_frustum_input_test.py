@@ -80,7 +80,7 @@ def test_hf_hosted_bimanual_inputs_use_the_standard_download_hook(
     assert sample.kv_cache_frustum_path == str(tmp_path / "kv_cache_frustum.json")
 
 
-def _write_chunk16_actions(path: Path) -> torch.Tensor:
+def _write_chunk16_actions(path: Path, names: str | list[str] | None) -> torch.Tensor:
     frames = 65
     poses = torch.eye(4, dtype=torch.float64).repeat(frames, 1, 1)
     angle = torch.arange(frames, dtype=torch.float64) * 0.01 + 0.3
@@ -99,21 +99,17 @@ def _write_chunk16_actions(path: Path) -> torch.Tensor:
     normalizer = make_camera_global_asinh_normalizer(pose_convention="backward_chunk_anchored_16f")
     normalized = torch.zeros(frames - 1, 59)
     normalized[:, :9] = normalizer.normalize_action(raw)
-    path.write_text(
-        json.dumps(
-            {
-                "action_space": "normalized_unified_v1",
-                "action": normalized.tolist(),
-                "domain_names": "agibotworld",
-            }
-        )
-    )
+    payload = {"action_space": "normalized_unified_v1", "action": normalized.tolist()}
+    if names is not None:
+        payload["domain_names"] = names
+    path.write_text(json.dumps(payload))
     return torch.linalg.inv(poses[0]) @ poses
 
 
-def test_frustum_config_recovers_camera_poses_from_bimanual_sidecar(tmp_path: Path) -> None:
+@pytest.mark.parametrize("names", ["agibotworld", ["agibotworld"], ["agibotworld", "camera_pose"] * 32])
+def test_frustum_config_recovers_camera_poses_from_bimanual_sidecar(tmp_path: Path, names: str | list[str]) -> None:
     actions = tmp_path / "actions.json"
-    expected = _write_chunk16_actions(actions)
+    expected = _write_chunk16_actions(actions, names)
     config = tmp_path / "frustum.json"
     config.write_text(
         json.dumps(
@@ -139,11 +135,16 @@ def test_frustum_config_recovers_camera_poses_from_bimanual_sidecar(tmp_path: Pa
     assert "c2w" not in json.loads(config.read_text())
 
 
+@pytest.mark.parametrize("names", [None, [], ["agibotworld", "camera_pose"]])
+def test_frustum_recovery_requires_explicit_aligned_domains(tmp_path: Path, names: list[str] | None) -> None:
+    actions = tmp_path / "actions.json"
+    _write_chunk16_actions(actions, names)
+    with pytest.raises(ValueError, match="domain_names"):
+        recover_bimanual_camera_poses(actions)
+
+
 def test_frustum_camera_recovery_rejects_non_agibot_domains(tmp_path: Path) -> None:
     actions = tmp_path / "actions.json"
-    _write_chunk16_actions(actions)
-    payload = json.loads(actions.read_text())
-    payload["domain_names"] = "xdof_yam"
-    actions.write_text(json.dumps(payload))
+    _write_chunk16_actions(actions, "xdof_yam")
     with pytest.raises(ValueError, match="AgiBot/camera"):
         recover_bimanual_camera_poses(actions)

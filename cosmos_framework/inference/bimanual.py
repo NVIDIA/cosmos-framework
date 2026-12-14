@@ -51,14 +51,16 @@ def _invalid_action_slots(domain_name: str, action_dim: int) -> tuple[int, ...]:
 
 
 def _expand_domain_names(names: Any, *, action_count: int, fallback: str | None) -> list[str]:
-    """Resolve scalar or framewise domain routing."""
+    """Expand a scalar or singleton list to one domain name per action row."""
     if names is None:
         names = fallback
     if isinstance(names, str):
-        names = [names] * action_count
+        names = [names]
     if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
         raise ValueError("domain_names must contain strings")
-    if len(names) != action_count:
+    if len(names) == 1:
+        return names * action_count
+    if not names or len(names) != action_count:
         raise ValueError("domain_names must be one name or contain one name per action row")
     return names
 
