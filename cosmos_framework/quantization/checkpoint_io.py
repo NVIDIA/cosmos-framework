@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 """Checkpoint I/O for the Cosmos3 FP8 quantization cookbook.
 
-Loads a diffusers-layout Cosmos3 checkpoint through the supported
-:class:`~cosmos_framework.inference.inference.OmniInference` path and provides
+Loads a diffusers-layout Cosmos3 checkpoint through the native inference
+:class:`~cosmos_framework.inference.inferencer.Inferencer` and provides
 the sharded-safetensors helpers that export uses to overlay FP8 weights onto
 the original bf16 transformer layout.
 """
@@ -100,9 +100,9 @@ def _materialize_reasoner_visual_encoder(model) -> None:
 
 
 def load_transformer(model_name_or_path: str):
-    """Load the Cosmos3 model through the supported ``OmniInference`` path."""
-    from cosmos_framework.inference.args import OmniSetupOverrides
-    from cosmos_framework.inference.inference import OmniInference
+    """Load the Cosmos3 model through the native ``Inferencer``; returns ``(pipeline, sampler, transformer_dir)``."""
+    from cosmos_framework.inference.preprocessing.omni_requests import OmniSetupOverrides
+    from cosmos_framework.inference.runner import create_inferencer
 
     input_dir = resolve_checkpoint_path(model_name_or_path)
     transformer_dir = input_dir / "transformer"
@@ -120,15 +120,17 @@ def load_transformer(model_name_or_path: str):
         use_torch_compile=False,
         guardrails=False,
     ).build_setup(world_size=1, local_world_size=1)
-    inference = OmniInference.create(setup_args)
-    _materialize_reasoner_visual_encoder(inference.model)
-    return inference.model, transformer_dir
+    owner = create_inferencer(setup_args)
+    owner.load_published(setup_args)
+    executor = owner.executor
+    _materialize_reasoner_visual_encoder(executor.pipeline)
+    return executor.pipeline, executor.fixed_step_sampler or executor.sampler, transformer_dir
 
 
 def load_legacy_scheduler(input_dir: str | Path):
     """Load the checkpoint's Diffusers scheduler for equivalence experiments.
 
-    The normal cookbook path uses the scheduler supplied by ``OmniInference``.
+    The normal cookbook path uses the sampler supplied by the native executor.
     This opt-in helper exists solely to compare its sampling trajectory with the
     historical cookbook, whose scheduler was a Diffusers component in the
     checkpoint layout.
