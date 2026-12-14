@@ -24,6 +24,7 @@ from cosmos_framework.scripts.eval_utils import (
     extract_gt_video,
 )
 
+
 # ``cosmos_framework.scripts.eval`` calls ``init_script()`` at import time, which
 # initializes distributed state, error handlers and console logging and disables
 # autograd for the whole process. Patch the underlying ``_init_script`` to a
@@ -230,14 +231,24 @@ def test_compute_video_metrics_spatial_mismatch_still_errors(tmp_path, requires_
 # ---------------------------------------------------------------------------
 
 
-def test_derive_match_key_and_group_inference_py_output(tmp_path):
-    """Canonical inference.py output: <output_dir>/<sample.name>/<output_index>/vision.mp4."""
-    p = tmp_path / "t2v" / "episode_049683_clip000" / "0" / "vision.mp4"
-    p.parent.mkdir(parents=True)
-    p.touch()
-    key, group = derive_match_key_and_group(p, tmp_path)
-    assert key == "episode_049683_clip000"
-    assert group == "t2v"
+@pytest.mark.parametrize("group", ["", "selected", "model_x/t2v"])
+@pytest.mark.parametrize("index", ["", "0", "1"])
+def test_derive_match_key_and_group_inference_py_output(tmp_path, group, index):
+    """Native and indexed outputs of a sample share the same GT and group."""
+    p = tmp_path / group / "sample" / index / "vision.mp4"
+    assert derive_match_key_and_group(p, tmp_path) == ("sample", group)
+
+
+def test_derive_match_key_and_group_numeric_sample(tmp_path):
+    sample = tmp_path / "selected" / "123"
+    sample.mkdir(parents=True)
+    (sample / "sample_args.json").write_text(json.dumps({"name": "selected/123", "output_dir": str(sample)}))
+    assert derive_match_key_and_group(sample / "vision.mp4", tmp_path) == ("123", "selected")
+
+
+def test_derive_match_key_and_group_requires_sample_directory(tmp_path):
+    with pytest.raises(ValueError, match="expected"):
+        derive_match_key_and_group(tmp_path / "vision.mp4", tmp_path)
 
 
 def test_derive_match_key_and_group_non_vision_filename_uses_stem(tmp_path):
@@ -278,7 +289,9 @@ def test_score_only_end_to_end(tmp_path, monkeypatch, requires_torchcodec):
     for k in keys:
         frames = torch.randint(0, 256, (3, 5, 32, 32), generator=g, dtype=torch.int64).to(torch.uint8)
         _write_synthetic_mp4(gt_dir / f"{k}.mp4", frames)
-        bucket = pred_dir / "model_x" / "t2v" / k / "0"
+        bucket = pred_dir / "model_x" / "t2v" / k
+        if k != "clipC":
+            bucket = bucket / "0"
         bucket.mkdir(parents=True)
         # Pred = lightly-perturbed GT so PSNR is sane (codec lossy regardless).
         pred = (frames.float() + 4).clamp(0, 255).to(torch.uint8)
@@ -287,6 +300,12 @@ def test_score_only_end_to_end(tmp_path, monkeypatch, requires_torchcodec):
             second_output = bucket.parent / "1"
             second_output.mkdir()
             _write_synthetic_mp4(second_output / "vision.mp4", pred)
+
+    # A native request can cache its conditioning video next to the prediction.
+    inputs = pred_dir / "model_x/t2v/clipC/inputs"
+    inputs.mkdir()
+    (inputs / "vision.mp4").symlink_to(gt_dir / "clipC.mp4")
+    (inputs / "vision.mp4.meta").write_text(json.dumps({"url": "https://example.org/clipC.mp4"}))
 
     args = EvalArgs(
         setup=OmniSetupOverrides(output_dir=out_dir, checkpoint_path=""),
@@ -302,7 +321,7 @@ def test_score_only_end_to_end(tmp_path, monkeypatch, requires_torchcodec):
         (out_dir / "model_x/t2v/clipA/0/metrics.json", "clipA"),
         (out_dir / "model_x/t2v/clipA/1/metrics.json", "clipA"),
         (out_dir / "model_x/t2v/123/0/metrics.json", "123"),
-        (out_dir / "model_x/t2v/clipC/0/metrics.json", "clipC"),
+        (out_dir / "model_x/t2v/clipC/metrics.json", "clipC"),
     ]
     for sidecar, expected_name in sidecars:
         m = json.loads(sidecar.read_text())

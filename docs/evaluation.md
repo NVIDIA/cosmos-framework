@@ -75,14 +75,20 @@ python -m cosmos_framework.scripts.eval \
 ```
 
 No model is loaded in this mode. The CLI still requires `--checkpoint-path`, so pass an empty
-string.
+string. Use a fresh evaluation directory for each run.
+
+For example, if a native Sim-Bimanual or Sim-Transfer run writes
+`outputs/inference/selected/sample/vision.mp4`, the command above pairs it with
+`/path/to/gt_videos/sample.mp4` and writes `outputs/eval_vision/selected/sample/metrics.json`.
+Leave the inference directory intact, including `sample_args.json`. The evaluator uses that
+file to distinguish numeric sample names from output indices.
 
 - `--predictions-glob` (default `**/vision.mp4`) selects the prediction files under
   `--predictions-dir`.
-- Each prediction is paired with `<gt-dir>/<key><gt-extension>`. The default `--gt-extension`
-  is `.mp4`. For the inference output layout `<group>/<key>/<output_index>/vision.*`, the key is
-  the sample directory name. For any other file name, the key is the file stem. Predictions with
-  no matching ground truth are logged and skipped.
+- Both `<group>/<key>/vision.mp4` and `<group>/<key>/<output_index>/vision.mp4` use
+  `<gt-dir>/<key><gt-extension>` (default extension `.mp4`). Each numbered output gets its own
+  score against the same target. For other file names, the key is the file stem. Predictions
+  with no matching ground truth are logged and skipped.
 - If the frame counts differ, both clips are trimmed to the shorter one. Generation produces
   `4k+1` frames, while the ground truth keeps its original length. A difference in height or
   width skips that clip.

@@ -18,12 +18,13 @@ import pydantic
 import torch
 import tyro
 
-from cosmos_framework.inference.preprocessing.omni_requests import OmniSetupOverrides
-from cosmos_framework.inference.preprocessing.requests import SampleOutputs, SetupOverrides, tyro_cli
 from cosmos_framework.inference.common.checkpoints import register_checkpoints
-from cosmos_framework.runtime.launch.script_init import init_output_dir
 from cosmos_framework.inference.preprocessing.dataset_requests import DatasetArgs, create_dataset
 from cosmos_framework.inference.preprocessing.images import read_media_frames
+from cosmos_framework.inference.preprocessing.omni_requests import OmniSetupOverrides
+from cosmos_framework.inference.preprocessing.requests import SampleOutputs, SetupOverrides, tyro_cli
+from cosmos_framework.runtime.launch.script_init import init_output_dir
+from cosmos_framework.runtime.logging import log
 from cosmos_framework.scripts.eval_utils import (
     aggregate_metrics,
     compute_sample_metrics,
@@ -32,7 +33,6 @@ from cosmos_framework.scripts.eval_utils import (
     extract_gt_action,
     extract_gt_video,
 )
-from cosmos_framework.runtime.logging import log
 
 
 class EvalArgs(pydantic.BaseModel):
@@ -149,7 +149,13 @@ def eval_vision(args: EvalArgs) -> None:
     init_output_dir(output_dir)
     log.debug(f"{args.__class__.__name__}({args})")
 
-    pred_paths = sorted(args.predictions_dir.glob(args.predictions_glob))
+    # Native inference also caches remote conditioning videos as inputs/vision.mp4.
+    # Check the download metadata so a sample named "inputs" is still scored.
+    pred_paths = sorted(
+        path
+        for path in args.predictions_dir.glob(args.predictions_glob)
+        if not (path.parent.name == "inputs" and path.with_name(path.name + ".meta").is_file())
+    )
     log.info(f"Found {len(pred_paths)} prediction file(s) under {args.predictions_dir} / {args.predictions_glob!r}")
     if not pred_paths:
         raise ValueError(f"no prediction files matched {args.predictions_glob!r} under {args.predictions_dir}")

@@ -12,9 +12,12 @@ import numpy as np
 import torch
 
 from cosmos_framework.datasets.generator.action.utils.transforms import remove_reflection_padding
-from cosmos_framework.inference.preprocessing.requests import SampleOutputs
 from cosmos_framework.evaluation.action.metrics import compute_action_mse, compute_psnr
+from cosmos_framework.evaluation.inference_eval.metrics_glue import (
+    derive_match_key_and_group as derive_match_key_and_group,
+)
 from cosmos_framework.inference.preprocessing.images import read_media_frames
+from cosmos_framework.inference.preprocessing.requests import SampleOutputs
 from cosmos_framework.runtime.logging import log
 
 VIDEO_MODES = {"forward_dynamics"}
@@ -64,37 +67,6 @@ def _parse_mode_from_name(name: str) -> str:
     if mode not in ALL_MODES:
         raise ValueError(f"unexpected mode {mode!r} in sample name {name!r}; expected one of {sorted(ALL_MODES)}")
     return mode
-
-
-def derive_match_key_and_group(
-    pred_path: Path,
-    predictions_dir: Path,
-) -> tuple[str, str]:
-    """Path → ``(match_key, group)``. Used by vision eval to pair predictions with GT.
-
-    ``vision.*`` paths use the canonical ``<group>/<sample>/<output_index>/vision.*``
-    layout. Otherwise ``match_key`` is the filename stem.
-
-    Examples (with ``predictions_dir=/root``):
-        ``/root/t2v/episode_0/0/vision.mp4`` → ``("episode_0", "t2v")``
-        ``/root/sub/foo.mp4`` → ``("foo", "sub")``
-    """
-    pred_path = pred_path.resolve()
-    predictions_dir = predictions_dir.resolve()
-    if not pred_path.is_relative_to(predictions_dir):
-        raise ValueError(f"pred_path {pred_path} is not under predictions_dir {predictions_dir}")
-    rel = pred_path.relative_to(predictions_dir)
-    parts = rel.parts
-    if pred_path.name.startswith("vision."):
-        if len(parts) < 3 or not parts[-2].isdigit():
-            raise ValueError(f"expected <group>/<key>/<output_index>/vision.* under predictions_dir, got rel={rel}")
-        match_key = parts[-3]
-        group_parts = parts[:-3]
-    else:
-        match_key = pred_path.stem
-        group_parts = parts[:-1]
-    group = "/".join(group_parts)
-    return match_key, group
 
 
 def compute_video_metrics(
