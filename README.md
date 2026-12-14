@@ -103,7 +103,7 @@ python -m cosmos_framework.scripts.inference \
 
 ### Inference optimization with NVIDIA NIM
 
-Serve Cosmos3 over HTTP on NVIDIA GPUs. Use the **Generator** to create images, videos, or actions and the **Reasoner** to answer questions about images and videos.
+Simplify optimization and deployment of Cosmos 3 models with NVIDIA NIM. One container for reasoning, generation, and action prediction.
 
 [Build the Docker image](./nim/README.md) · [Run a smoke test](./nim/README.md#run-a-smoke-test)
 
