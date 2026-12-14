@@ -13,7 +13,7 @@
 
 # Cosmos-Framework
 
-**Cosmos-Framework** is an end-to-end framework for training and serving world models, including the **Cosmos3** model family. Everything lives in a single top-level [`cosmos_framework/`](./cosmos_framework) Python package:
+**Cosmos-Framework** is an end-to-end framework for training and serving world models, including the **Cosmos3** model family. The core Python package is [`cosmos_framework/`](./cosmos_framework).
 
 - **Training** — distributed FSDP / TP / CP / PP trainer, native DCP checkpoints with HuggingFace `safetensors` import/export, JSONL / WebDataset / LeRobot dataset adapters. Entry point: `cosmos_framework.scripts.train`. See [`docs/training.md`](./docs/training.md).
 - **Inference** — Diffusers / Transformers / vLLM backends with offline batch generation and online serving (Ray + Gradio). Entry point: `cosmos_framework.scripts.inference`. Ecosystem-facing shim libraries (lightweight standalone wrappers for downstream projects) live under [`packages/`](./packages). For Cosmos3-Nano generation on GPUs with limited VRAM, see the standalone [Diffusers CPU-GPU offloading adapter](./packages/diffusers-cpu-offloading/README.md).
@@ -31,6 +31,7 @@
 - [Training (Supervised Fine-Tuning)](./docs/training.md)
   - [JSONL Dataset](./docs/dataset_jsonl.md)
 - [Inference](./docs/inference.md)
+  - [Optimized inference with NVIDIA NIM](./nim/)
   - [Evaluation](./docs/evaluation.md)
 - [Policy Server](./docs/action_policy_droid_server.md)
 - [Post-training and RL](./docs/posttrain/index.md)
@@ -99,6 +100,12 @@ python -m cosmos_framework.scripts.inference \
     --checkpoint-path Cosmos3-Nano \
     --seed=0
 ```
+
+### Optimized inference with NVIDIA NIM
+
+The open-source code behind the Cosmos3 NIM lets you serve Cosmos3 over HTTP on NVIDIA GPUs. One Docker image supports two runtimes. Use the **Generator** to create images, videos, or actions and the **Reasoner** to answer questions about images and videos.
+
+Follow the [Cosmos3 serving guide](./nim/README.md) to check GPU requirements, build the image, and [run a smoke test](./nim/README.md#run-a-smoke-test).
 
 ## Policy Server
 
