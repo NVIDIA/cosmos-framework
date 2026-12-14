@@ -103,9 +103,9 @@ python -m cosmos_framework.scripts.inference \
 
 ### Optimized inference with NVIDIA NIM
 
-The open-source code behind the Cosmos3 NIM lets you serve Cosmos3 over HTTP on NVIDIA GPUs. One Docker image supports two runtimes. Use the **Generator** to create images, videos, or actions and the **Reasoner** to answer questions about images and videos.
+Serve Cosmos3 over HTTP on NVIDIA GPUs. Use the **Generator** to create images, videos, or actions and the **Reasoner** to answer questions about images and videos.
 
-Follow the [Cosmos3 serving guide](./nim/README.md) to check GPU requirements, build the image, and [run a smoke test](./nim/README.md#run-a-smoke-test).
+[Build the Docker image](./nim/README.md) · [Run a smoke test](./nim/README.md#run-a-smoke-test)
 
 ## Policy Server
 
