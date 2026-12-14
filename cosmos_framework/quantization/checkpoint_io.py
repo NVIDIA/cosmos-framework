@@ -120,9 +120,9 @@ def load_transformer(model_name_or_path: str):
         use_torch_compile=False,
         guardrails=False,
     ).build_setup(world_size=1, local_world_size=1)
-    owner = create_inferencer(setup_args)
-    owner.load_published(setup_args)
-    executor = owner.executor
+    inferencer = create_inferencer(setup_args)
+    inferencer.load_published(setup_args)
+    executor = inferencer.executor
     _materialize_reasoner_visual_encoder(executor.pipeline)
     return executor.pipeline, executor.fixed_step_sampler or executor.sampler, transformer_dir
 
