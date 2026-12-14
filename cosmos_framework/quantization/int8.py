@@ -274,7 +274,7 @@ def collect_channel_amax(
 ) -> dict[str, list[float]]:
     """Record the per-input-channel activation absmax of the 504 projections (SmoothQuant input).
 
-    Runs native ``OmniInference.generate`` on the request JSONL files in ``input_files`` (7 cameras,
+    Runs native ``Inferencer`` generation (the path of the inference CLI) on the request JSONL files in ``input_files`` (7 cameras,
     all denoising steps, eager and uncached) with a forward pre-hook on each projection. The hook
     keeps ``max |x|`` over all tokens and all calls, for each of the K input channels. Writes
     ``{"channel_amax": {weight_key: [K floats]}, ...metadata}`` to ``output_json``. Needs a GPU.
@@ -285,10 +285,11 @@ def collect_channel_amax(
     init_script()
     import tempfile
 
-    from cosmos_framework.inference.args import OmniSetupOverrides
-    from cosmos_framework.inference.common.args import sample_output_dir
     from cosmos_framework.inference.common.init import init_output_dir
     from cosmos_framework.inference.model import _diffusers_to_net_key
+    from cosmos_framework.inference.preprocessing.omni_requests import OmniSetupOverrides
+    from cosmos_framework.inference.preprocessing.requests import sample_output_dir
+    from cosmos_framework.inference.runner import create_inferencer
 
     checkpoint_path = Path(checkpoint_path)
     config = json.loads((checkpoint_path / "transformer/config.json").read_text())
@@ -318,10 +319,11 @@ def collect_channel_amax(
     for overrides in overrides_list:
         overrides.output_dir = sample_output_dir(setup_args.output_dir, overrides.name)
         overrides.download(overrides.output_dir / "inputs")
-    pipe = setup_args.get_inference_cls().create(setup_args)
-    samples = [overrides.build_sample(model_config=pipe.model_config) for overrides in overrides_list]
+    pipe = create_inferencer(setup_args)
+    pipe.load_published(setup_args)
+    samples = [overrides.build_sample(model_config=pipe.settings) for overrides in overrides_list]
 
-    modules = dict(pipe.model.net.named_modules())
+    modules = dict(pipe.executor.pipeline.net.named_modules())
     for key, name in native.items():
         if name not in modules or not isinstance(modules[name], torch.nn.Linear):
             raise ValueError(f"Missing native projection {key} -> {name}")
@@ -342,7 +344,7 @@ def collect_channel_amax(
     handles = [modules[name].register_forward_pre_hook(make_hook(key)) for key, name in native.items()]
     print(f"[amax] hooks on {len(handles)} linears, {len(samples)} native requests", flush=True)
     try:
-        results = pipe.generate(samples)
+        results = [item for sample in samples for item in pipe.generate_prepared_batch([sample])]
         if not results or any(str(item.status) != "success" for item in results):
             raise RuntimeError(f"Generation failed: {[str(item.status) for item in results]}")
     finally:
@@ -358,7 +360,7 @@ def collect_channel_amax(
             raise ValueError(f"Nonfinite channel amax for {key}")
     record = {
         "channel_amax": values,
-        "algorithm": "per-input-channel absmax over all tokens and calls, forward pre-hook on native OmniInference.generate",
+        "algorithm": "per-input-channel absmax over all tokens and calls, forward pre-hook on native Inferencer generation",
         "checkpoint": str(checkpoint_path),
         "requests": [str(p) for p in input_files],
         "samples": [sample.name for sample in samples],

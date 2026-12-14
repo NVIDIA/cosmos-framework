@@ -28,7 +28,7 @@ FP8 recipe for the same model is in `quantize-transfer-auto.md`; the two recipes
 ## Calibration
 
 SmoothQuant needs the per-input-channel absmax of the activations of each of the 504 linears. The
-`channel-amax` command records it with the native `OmniInference.generate` (GPU needed). The released
+`channel-amax` command records it with the native `Inferencer` (the inference CLI path; GPU needed). The released
 checkpoint used 4 calibration sessions of 7 cameras. All 35 denoising steps and both CFG branches count.
 The reduction is a max, so the order of the sessions does not matter.
 
