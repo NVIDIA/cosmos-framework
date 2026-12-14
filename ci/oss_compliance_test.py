@@ -76,6 +76,15 @@ class PublicHygieneTests(unittest.TestCase):
         priv_email = hygiene.scan_line("docs/a.md", 3, "Contact someone@nvidia.com", self.config)
         self.assertIn("personal-contact", {h.rule for h in priv_email})
 
+    def test_legacy_internal_name_and_pre_merge_pr_wording(self) -> None:
+        legacy = hygiene.scan_line(
+            "nim/schemas/multiview.py", 43, "# Follows the Imaginaire4 sampler recipe", self.config
+        )
+        self.assertIn("legacy-internal-name", {h.rule for h in legacy})
+
+        pre_merge = hygiene.scan_line("nim/README.md", 26, "Until the PR is merged, run gh pr checkout.", self.config)
+        self.assertIn("release-wording", {h.rule for h in pre_merge})
+
     def test_notebook_output_scanning(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -181,6 +190,34 @@ class SpdxAndLicensesTests(unittest.TestCase):
             finally:
                 sys.argv = old_argv
 
+    def test_scans_outer_packages_and_subpackage_third_party_notices(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "NOTICE").write_text("Cosmos\n", encoding="utf-8")
+            nim = root / "nim"
+            (nim / "cosmos3_serving" / "streaming").mkdir(parents=True)
+            (nim / "tests").mkdir(parents=True)
+            (nim / "THIRD_PARTY_NOTICES.md").write_text(
+                "The following modules in `cosmos3_serving/streaming/`:\n- `serving.py`\n",
+                encoding="utf-8",
+            )
+            (nim / "cosmos3_serving" / "streaming" / "serving.py").write_text(
+                "# SPDX-FileCopyrightText: Copyright contributors to the vLLM project\n"
+                "# SPDX-License-Identifier: Apache-2.0\n",
+                encoding="utf-8",
+            )
+            (nim / "tests" / "test_unlisted.py").write_text(
+                "# SPDX-FileCopyrightText: Copyright contributors to the vLLM project\n"
+                "# SPDX-License-Identifier: Apache-2.0\n",
+                encoding="utf-8",
+            )
+            (nim / "tests" / "missing_spdx.py").write_text("x = 1\n", encoding="utf-8")
+
+            findings = {(f.path, f.rule) for f in spdx.scan_repo(root)}
+            self.assertNotIn(("nim/cosmos3_serving/streaming/serving.py", "missing-notice-attribution"), findings)
+            self.assertIn(("nim/tests/test_unlisted.py", "missing-notice-attribution"), findings)
+            self.assertIn(("nim/tests/missing_spdx.py", "missing-spdx-header"), findings)
+
 
 class DependencyAuditTests(unittest.TestCase):
     def test_scans_nested_uv_lock_and_unapproved_git_source(self) -> None:
@@ -205,6 +242,19 @@ class DependencyAuditTests(unittest.TestCase):
             self.assertIn(("skills/demo/pyproject.toml", "removed-dependency:plyfile"), findings)
             self.assertIn(("skills/demo/pyproject.toml", "unapproved-git-source:foo:random-user"), findings)
             self.assertNotIn(("skills/demo/pyproject.toml", "unapproved-git-source:bar:NVIDIA"), findings)
+
+            # Verify Dockerfiles & shell scripts are also scanned for banned pip installs and unapproved git sources.
+            (root / "nim").mkdir()
+            (root / "nim" / "Dockerfile").write_text(
+                'ARG EXTRA_REPO="https://github.com/unapproved-org/fancy.git"\n'
+                'ARG OK_REPO="https://github.com/vllm-project/vllm.git"\n'
+                "RUN pip install --no-cache-dir \\\n    pyyaml-include==1.4.1\n",
+                encoding="utf-8",
+            )
+            docker_findings = set(deps.scan_dependencies(root))
+            self.assertIn(("nim/Dockerfile", "removed-dependency:pyyaml-include"), docker_findings)
+            self.assertIn(("nim/Dockerfile", "unapproved-git-source:fancy:unapproved-org"), docker_findings)
+            self.assertNotIn(("nim/Dockerfile", "unapproved-git-source:vllm:vllm-project"), docker_findings)
 
             # Verify removed-dependency cannot be suppressed via baseline JSON.
             baseline = root / "baseline.json"
