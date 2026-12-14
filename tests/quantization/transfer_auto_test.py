@@ -3,6 +3,7 @@
 """CPU tests for the Transfer-Auto FP8 recipe on a tiny synthetic safetensors checkpoint."""
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -156,6 +157,24 @@ def test_export_metadata_configs_and_layout(source, amax, tmp_path):
     assert {row["source_weight"] for row in metadata["tensor_coverage"]} == set(_projection_keys(DEPTH))
     assert json.loads((out / "model_index.json").read_text()) == {"_class_name": "Tiny"}
     assert not out.with_name("fp8.partial").exists()
+
+
+def test_export_resolves_hf_cache_symlinks(source, amax, tmp_path):
+    # An HF cache snapshot links every file to ../../blobs; the export must hold the files, not the links.
+    (source / "tokenizer").mkdir()
+    (source / "tokenizer/tokenizer_config.json").write_text("{}")
+    blobs = tmp_path / "blobs"
+    blobs.mkdir()
+    for path in (source / "model_index.json", source / "tokenizer/tokenizer_config.json"):
+        blob = blobs / path.name
+        path.rename(blob)
+        path.symlink_to(os.path.relpath(blob, path.parent))
+    out = tmp_path / "fp8"
+    ta.export_transfer_auto_fp8(source, out, amax, device="cpu")
+    for name in ("model_index.json", "tokenizer/tokenizer_config.json"):
+        assert not (out / name).is_symlink()
+    assert json.loads((out / "model_index.json").read_text()) == {"_class_name": "Tiny"}
+    assert json.loads((out / "tokenizer/tokenizer_config.json").read_text()) == {}
 
 
 def test_export_applies_weight_scale_map(source, amax, tmp_path):

@@ -6,7 +6,7 @@ SPDX-License-Identifier: OpenMDW-1.1 -->
 This recipe makes a static per-tensor FP8 (E4M3) checkpoint of `nvidia/Cosmos3-Nano-Transfer-Auto`.
 It lives in `cosmos_framework/quantization/transfer_auto.py`. It does not use `quantize_fp8_checkpoint`.
 That function runs its own single-view denoise loop. Transfer-Auto needs multiview inputs, WSM control
-videos and LiDAR, so the recipe calibrates through the native `OmniInference.generate` on request JSONL
+videos and LiDAR, so the recipe calibrates through the native `Inferencer` (the inference CLI path) on request JSONL
 files.
 
 The recipe has three steps. Each step runs alone. Step 2 is optional and has two commands.
@@ -98,7 +98,8 @@ sessions. `search` joins the rows of all captures for each projection, and each 
   `hf_quant_config.json`, both weight indexes.
 - `quantization_metadata.json`: provenance (`collect_quantization_metadata`), `activation_amax`,
   `tensor_coverage` and `candidate_changes.weight_scales`.
-- All other files of the source root are hard-linked (copied when the file systems differ).
+- All other files of the source root are hard-linked (copied when the file systems differ). A symlink, as in an
+  HF cache snapshot, is resolved first, so the output holds the file and not the link.
 
 ## Reproduce a published checkpoint
 
