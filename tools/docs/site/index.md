@@ -54,7 +54,7 @@ One Python package to train, post-train, evaluate and serve Cosmos3 omnimodal wo
 
     Score a checkpoint against ground truth, or reproduce PAI-Bench, Physics-IQ and R-Bench.
 
-    [Evaluate and score](evaluation.md) · [PAI-Bench-G](skills/evaluation/cosmos3/generator/paibench_g/README.md)
+    [Evaluate and score](evaluation.md) · [PAI-Bench-G](https://github.com/NVIDIA/cosmos/blob/main/evaluation/cosmos3/generator/paibench_g/README.md)
 
 - **Deploy**
 
