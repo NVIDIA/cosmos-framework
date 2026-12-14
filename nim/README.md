@@ -57,13 +57,51 @@ We tested the Cosmos3 OSS serving container on the following NVIDIA GPU SKUs.
 | RTX PRO 6000 Blackwell Server Edition | x86-64     | 12.0               | 1         |
 | L20                                   | x86-64     | 8.9                | 1         |
 
-For the **Nano BF16 Generator on one L20**, the layer-offload profile requires at least 31 GiB of GPU memory and 64 GiB of host RAM. Add these options before the image name in `docker run` to move model layers and idle guardrails into host memory. With both guardrails enabled, we verified text-to-video and image-to-video in latency mode at the default `720` resolution and 189 frames, one request at a time. [Generator memory requirements](https://docs.nvidia.com/nim/cosmos/4.1.0/support-matrix.html#generator-profiles)
+## Model memory requirements
+
+These tables list the minimum GPU memory and host RAM for common single-GPU configurations. Larger inputs and concurrent requests can require more memory. FP8 requires compute capability 8.9 or higher and NVFP4 requires 10.0 or higher.
+
+### Generator
+
+| Model        | Precision | GPU memory | System RAM | CPU offloading             |
+| ------------ | --------- | ---------: | ---------: | -------------------------- |
+| Nano         | BF16      |     58 GiB |     40 GiB | None                       |
+| Nano         | BF16      |     31 GiB |     64 GiB | Layers and both guardrails |
+| Nano         | FP8       |     44 GiB |     35 GiB | None                       |
+| Super        | BF16      |    150 GiB |    112 GiB | None                       |
+| Super (H200) | BF16      |    138 GiB |    150 GiB | Text guardrail (automatic) |
+| Super        | BF16      |     93 GiB |    150 GiB | Model                      |
+| Super        | BF16      |     42 GiB |    150 GiB | Layers                     |
+| Super        | FP8       |     93 GiB |     76 GiB | None                       |
+| Super        | FP8       |     38 GiB |     80 GiB | Layers                     |
+
+Transfer workloads require additional GPU memory. See the [Generator support matrix](https://docs.nvidia.com/nim/cosmos/4.1.0/support-matrix.html#generator-profiles) for Multiview, specialized models and other offloading options.
+
+### Reasoner
+
+| Model | Precision   | GPU memory | System RAM |
+| ----- | ----------- | ---------: | ---------: |
+| Edge  | BF16        |     16 GiB |      5 GiB |
+| Edge  | FP8         |   14.5 GiB |      5 GiB |
+| Nano  | BF16        |   23.1 GiB |     24 GiB |
+| Nano  | FP8 / NVFP4 |   23.1 GiB |     17 GiB |
+| Super | BF16        |    120 GiB |     72 GiB |
+| Super | FP8         |     67 GiB |     43 GiB |
+| Super | NVFP4       |     73 GiB |     33 GiB |
+
+See the [Reasoner support matrix](https://docs.nvidia.com/nim/cosmos/4.1.0/support-matrix.html#reasoner-profiles) for additional configurations.
+
+### Nano BF16 Generator on one L20
+
+CPU offloading moves model layers and idle guardrails into host memory. This reduces GPU memory use but requires more system RAM and can slow inference. This example requires at least 31 GiB of GPU memory and 64 GiB of system RAM. Add these options before the image name in `docker run`.
 
 ```text
 -e COSMOS3_MEMORY__OFFLOAD_MODE=layer \
 -e COSMOS3_MEMORY__TEXT_GUARD_OFFLOAD=true \
 -e COSMOS3_MEMORY__VIDEO_GUARD_OFFLOAD=true \
 ```
+
+With both guardrails enabled, we verified text-to-video and image-to-video generation in latency mode at 720p and 189 frames, one request at a time.
 
 ## Prerequisites
 
@@ -130,7 +168,7 @@ The build compiles native kernels and media libraries, then exports the image in
 
 ## 2. Start the server
 
-Choose `generator` or `reasoner`. This example serves Nano BF16 on GPU 0. For the Generator on one L20, add the [L20 memory settings](#gpu-compatibility). The image downloads the selected weights from public NGC on the first start, including the Reasoner draft or Generator guardrails. It starts serving once the downloads and model loading finish. Mount a writable directory to keep the checkpoints when you replace the container.
+Choose `generator` or `reasoner`. This example serves Nano BF16 on GPU 0. For the Generator on one L20, add the [L20 memory settings](#nano-bf16-generator-on-one-l20). The image downloads the selected weights from public NGC on the first start, including the Reasoner draft or Generator guardrails. It starts serving once the downloads and model loading finish. Mount a writable directory to keep the checkpoints when you replace the container.
 
 ```bash
 runtime=generator  # or reasoner
