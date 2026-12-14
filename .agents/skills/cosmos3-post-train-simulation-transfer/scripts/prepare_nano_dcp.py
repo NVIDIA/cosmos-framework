@@ -19,7 +19,7 @@ from typing import Any
 MODEL_REPO = "nvidia/Cosmos3-Nano"
 MODEL_REVISION = "e59a53c25979a090fa8706c9acc0c254a6e89b92"
 CONVERTER_MODULE = "cosmos_framework.scripts.convert_model_to_dcp"
-CONVERTER_SHA256 = "688d078919e6680c1240268e1678d01364d609ee1df66155cd3180f1cb80c380"
+CONVERTER_SHA256 = "e52221ce4b065d67146294d3de61b99e69a8afb1424bd159453a97c6e8d52ffe"
 CONVERTER_IMPL_MODULE = "cosmos_framework.tools.export.convert_model_to_dcp"
 CONVERTER_IMPL_SHA256 = "0adf22d2b0c8708ae96a5839afeb698c6e93bccadc094517af695f49863ded4f"
 # The original converter and the first forwarder both issued schema-1 receipts.

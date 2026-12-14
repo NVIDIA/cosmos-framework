@@ -13,6 +13,12 @@ SCRIPT_MODULES = [
     pytest.param("cosmos_framework.scripts.export_schemas", id="inference.common.init"),
     pytest.param("cosmos_framework.tools.export.export_schemas", id="runtime.launch.script_init"),
 ]
+WRAPPER_MODULES = [
+    "cosmos_framework.scripts.export_model",
+    "cosmos_framework.scripts.convert_model_to_dcp",
+    "cosmos_framework.scripts.convert_model_to_diffusers",
+    "cosmos_framework.scripts._train",
+]
 PROBES = ("probe-stdlib", "probe-warning", "probe-loguru")
 
 CALLER_SETUP = """
@@ -96,7 +102,7 @@ def test_run_as_main_hides_other_libraries_output_unless_verbose(module: str, ve
 
 @pytest.mark.L0
 @pytest.mark.CPU
-@pytest.mark.parametrize("module", SCRIPT_MODULES)
+@pytest.mark.parametrize("module", SCRIPT_MODULES + WRAPPER_MODULES)
 @pytest.mark.parametrize("verbose", [False, True], ids=["quiet", "verbose"])
 def test_run_as_main_hides_warnings_raised_during_startup_unless_verbose(module: str, verbose: bool, tmp_path) -> None:
     """transformers warns about TRANSFORMERS_CACHE when init_script's seeding first imports it."""

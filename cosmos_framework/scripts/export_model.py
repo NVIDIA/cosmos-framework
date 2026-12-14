@@ -7,9 +7,11 @@ The public repository documents python -m cosmos_framework.scripts.export_model;
 cosmos_framework.tools.export.
 """
 
-from cosmos_framework.runtime.launch.script_init import init_cli_console
-from cosmos_framework.tools.export.export_model import main
+import runpy
 
 if __name__ == "__main__":
-    init_cli_console()
-    main()
+    runpy.run_module("cosmos_framework.tools.export.export_model", run_name="__main__", alter_sys=True)
+else:
+    from cosmos_framework.tools.export.export_model import main
+
+    __all__ = ["main"]
