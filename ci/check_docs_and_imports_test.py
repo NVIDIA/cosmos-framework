@@ -147,7 +147,11 @@ class CheckDocsAndImportsTest(unittest.TestCase):
         fake_dom.EMBODIMENT_TO_RAW_ACTION_DIM = {"xdof_yam": 20}
 
         src_root = str(skill_dir / "assets/failuregen/src")
+        fake_failuregen = types.ModuleType("failuregen")
+        fake_failuregen.__path__ = [str(skill_dir / "assets/failuregen/src/failuregen")]
         patched_modules = {
+            "failuregen": fake_failuregen,
+            "numpy": types.ModuleType("numpy"),
             "cosmos_framework": fake_cf,
             "cosmos_framework.datasets": None,
             "cosmos_framework.datasets.generator": None,
@@ -164,7 +168,7 @@ class CheckDocsAndImportsTest(unittest.TestCase):
         try:
             with mock.patch.dict(sys.modules, patched_modules):
                 sys.modules.pop("failuregen.yam_training", None)
-                sys.modules.pop("failuregen", None)
+                sys.modules.pop("failuregen.yam_training.contract", None)
                 import failuregen.yam_training as yt
 
                 yt.register_domain("eef")
