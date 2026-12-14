@@ -12,20 +12,20 @@ from __future__ import annotations
 import inspect
 from typing import Any
 
-from cosmos_framework.data.generator.augmentors.duration_fps_text_timestamps import DurationFPSTextTimeStamps
-from cosmos_framework.data.generator.augmentors.first_caption_paragraph import FirstCaptionParagraph
-from cosmos_framework.data.generator.augmentors.image_editing_transform import RemoveKeys
-from cosmos_framework.data.generator.augmentors.resolution_text_info import ResolutionTextInfo
-from cosmos_framework.data.generator.augmentors.sequence_plan import (
+from cosmos_framework.datasets.generator.augmentors.duration_fps_text_timestamps import DurationFPSTextTimeStamps
+from cosmos_framework.datasets.generator.augmentors.first_caption_paragraph import FirstCaptionParagraph
+from cosmos_framework.datasets.generator.augmentors.image_editing_transform import RemoveKeys
+from cosmos_framework.datasets.generator.augmentors.resolution_text_info import ResolutionTextInfo
+from cosmos_framework.datasets.generator.augmentors.sequence_plan import (
     MultiviewSequencePlanAugmentor,
     SequencePlanAugmentor,
 )
-from cosmos_framework.data.generator.augmentors.text_tokenizer import (
+from cosmos_framework.datasets.generator.augmentors.text_tokenizer import (
     TextTokenizerTransform,
     TextTokenizerTransformForTransfer,
 )
-from cosmos_framework.data.generator.multiview.camera_attributes import CAMERA_ATTRIBUTES, CAMERA_VIEW_MAPPING
-from cosmos_framework.data.generator.multiview.caption_format import DEFAULT_CAPTION_PREFIXES
+from cosmos_framework.datasets.generator.multiview.camera_attributes import CAMERA_ATTRIBUTES, CAMERA_VIEW_MAPPING
+from cosmos_framework.datasets.generator.multiview.caption_format import DEFAULT_CAPTION_PREFIXES
 from cosmos_framework.data.generator.multiview.schema import (
     MADS_CAMERAS,
     MADS_V1_CAPTION_KEY_MAPPING,
@@ -47,7 +47,7 @@ from cosmos_framework.data.generator.multiview.transforms import (
     MultiviewTransferToTrainingFormat,
     NormalizeNestedRangemapKeys,
 )
-from cosmos_framework.data.imaginaire.webdataset.augmentors.augmentor import Augmentor
+from cosmos_framework.data.augmentors.augmentor import Augmentor
 
 
 def make_auto_augmentations(config: dict[str, Any]) -> list[Augmentor]:

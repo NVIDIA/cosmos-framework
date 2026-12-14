@@ -13,13 +13,8 @@ behaviour and the unchanged default.
 
 import torch.nn as nn
 
-from cosmos_framework.model.generator.mot.unified_mot import (
-    LayerTypes,
-    MoTDecoderLayer,
-    Nemotron3DenseVLMoTConfig,
-    PackedAttentionMoT,
-)
-from cosmos_framework.model.generator.reasoner.nemotron_3_dense_vl.configuration_nemotron_3_dense_vl import (
+from cosmos_framework.model.mot.unified_mot import LayerTypes, MoTDecoderLayer, Nemotron3DenseVLMoTConfig, PackedAttentionMoT
+from cosmos_framework.model.reasoner.nemotron.configuration_nemotron_3_dense_vl import (
     Nemotron3DenseVLTextConfig,
 )
 

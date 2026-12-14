@@ -8,14 +8,13 @@ import time
 
 import torch
 
-from cosmos_framework.utils import log
-from cosmos_framework.utils.callback import Callback
-from cosmos_framework.model.generator.hf_model import HFModel
-from cosmos_framework.model.generator.reasoner.qwen35_caption import Qwen35CaptionLoss
-from cosmos_framework.model.generator.vlm_model import VLMModel
+from cosmos_framework.callbacks.base import Callback
+from cosmos_framework.contracts.training import Qwen35CaptionLoss, Qwen35WarmupModelPort
+from cosmos_framework.runtime.logging import log
+from cosmos_framework.trainer.pipelines.reasoner.pipeline import ReasonerPipeline
 
 
-def warmup_caption_kernels(model: HFModel, max_length: int, bucket_multiple: int) -> None:
+def warmup_caption_kernels(model: Qwen35WarmupModelPort, max_length: int, bucket_multiple: int) -> None:
     """Run one text-only forward/backward per padded length without optimizer updates.
 
     This warms FLA/Triton even when torch.compile is disabled. It does not read a
@@ -82,7 +81,7 @@ class Qwen35CompileWarmup(Callback):
         self.max_length = max_length
         self.bucket_multiple = bucket_multiple
 
-    def on_train_start(self, model: VLMModel, iteration: int = 0) -> None:
+    def on_train_start(self, model: ReasonerPipeline, iteration: int = 0) -> None:
         del iteration
         if not self.enabled:
             return

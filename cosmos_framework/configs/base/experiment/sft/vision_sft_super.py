@@ -51,7 +51,7 @@ import copy
 from hydra.core.config_store import ConfigStore
 
 from cosmos_framework.configs.base.experiment.sft.models.super_model_config import SUPER_MODEL_CONFIG
-from cosmos_framework.data.generator.joint_dataloader import (
+from cosmos_framework.datasets.generator.joint_dataloader import (
     PackingDataLoader,
     RankPartitionedDataLoader,
 )

@@ -1,0 +1,85 @@
+{
+  "scene_imagination": "single string; verb-led scratchpad (focus:, define:, refine:, visualize:, analyze:); 6-12 concise prompts; under 250 words",
+  "temporal_caption": "single sentence describing the temporal arc of only the generated continuation clip",
+  "audio_description": "audio cues and soundscape for the generated continuation clip",
+  "subjects": [
+    {
+      "description": "full visual description of the subject (appearance, clothing, identifying features)",
+      "appearance_details": "additional visual details (accessories, distinguishing features)",
+      "relationship": "how this subject relates to others or to the scene",
+      "location": "where in frame (e.g., 'center foreground', 'left background')",
+      "relative_size": "size within frame (e.g., 'Small within frame', 'Medium within frame', 'Large within frame')",
+      "orientation": "direction subject faces relative to camera",
+      "pose": "body position and posture",
+      "action": "what the subject is doing (brief)",
+      "state_changes": "how pose or action changes; for static subjects, describe the object-specific unchanged state",
+      "clothing": "clothing and accessories; '' if non-human or not visible",
+      "expression": "facial expression; '' if non-human or not visible",
+      "gender": "one of 'Male', 'Female', 'Unknown'; '' if non-human",
+      "age": "age category (e.g., 'Child', 'Young adult', 'Adult', 'Middle-aged', 'Elderly')",
+      "skin_tone_and_texture": "skin tone description; '' if non-human",
+      "facial_features": "notable facial features, including eye shape/color, hair color/style, lip shape, wrinkles, moles, scars, freckles, facial hair, and other visible fine-grained facial attributes; '' if non-human or not visible",
+      "number_of_subjects": "int; total in this subject group, 0 if N/A",
+      "number_of_arms": "int; 2 for humans, 0 if non-human",
+      "number_of_legs": "int; 2 for humans, 0 if non-human"
+    }
+  ],
+  "background_setting": "full prose description of the environment and setting",
+  "lighting": {
+    "conditions": "type and quality of light (e.g., 'Bright daylight', 'Overcast', 'Studio lighting')",
+    "direction": "where light comes from (e.g., 'top-lit', 'front-lit', 'side-lit from right')",
+    "shadows": "description of shadows",
+    "illumination_effect": "overall effect of the lighting on the scene"
+  },
+  "aesthetics": {
+    "composition": "framing and compositional choices",
+    "color_scheme": "dominant colors and palette description",
+    "mood_atmosphere": "emotional atmosphere in short phrases",
+    "patterns": "notable repeating visual patterns; '' if none"
+  },
+  "cinematography": {
+    "camera_motion": "camera movement (e.g., 'Static', 'Pan left', 'Tracking shot', 'Handheld')",
+    "framing": "shot type (e.g., 'Close-up', 'Medium shot', 'Wide shot')",
+    "camera_angle": "angle (e.g., 'Eye-level', 'Low angle', 'High angle', 'Overhead')",
+    "depth_of_field": "'Shallow', 'Deep', or 'Uniform'",
+    "focus": "what is in sharp focus",
+    "lens_focal_length": "descriptive focal length"
+  },
+  "style_medium": "rendering style and medium (e.g., 'photoreal live-action', 'cel-shaded animation')",
+  "artistic_style": "broader artistic style if applicable (e.g., 'noir', 'pastoral painterly')",
+  "context": "broader narrative or situational context",
+  "actions": [
+    {
+      "time": "M:SS-M:SS time range (e.g., '0:00-0:05'); end must be <= duration",
+      "description": "what happens during this time range"
+    }
+  ],
+  "text_and_signage_elements": [
+    {
+      "text": "the exact visible text content",
+      "category": "one of 'physical_in_scene', 'scene_sign', 'ui_text', 'vehicle_graphic', 'logo', 'label'",
+      "appearance": "font, color, size, style",
+      "spatial_temporal": "position in scene and when visible",
+      "context": "purpose or meaning of the text"
+    }
+  ],
+  "segments": [
+    {
+      "segment_index": "int; 0-based ordinal of this segment",
+      "time_range": "M:SS-M:SS time range; end must be <= duration",
+      "description": "what happens in this segment",
+      "key_changes": "notable changes within this segment",
+      "camera": "segment-specific camera behavior; avoid repeating the exact same camera sentence across segments"
+    }
+  ],
+  "transitions": [
+    "transition description between segments; empty list [] if single continuous shot"
+  ],
+  "resolution": {
+    "H": "must follow resolution_ratio_dict",
+    "W": "must follow resolution_ratio_dict"
+  },
+  "aspect_ratio": "must be one of: '16,9', '1,1', '9,16', '4,3', '3,4'",
+  "duration": "must be copied from the output parameters in M:SS format",
+  "fps": "must be copied from the output parameters"
+}

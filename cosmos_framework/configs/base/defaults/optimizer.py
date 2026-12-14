@@ -5,10 +5,15 @@
 
 from typing import Any
 
-from cosmos_framework.utils.lazy_config import PLACEHOLDER
-from cosmos_framework.utils.lazy_config import LazyCall as L
-from cosmos_framework.utils.config_helper import ConfigStore
-from cosmos_framework.utils.generator.optimizer import build_lr_scheduler, build_optimizer
+from hydra.core.config_store import ConfigStore
+
+from cosmos_framework.configs.core import PLACEHOLDER
+from cosmos_framework.configs.core import LazyCall as L
+from cosmos_framework.trainer.optimization.optimizer_factory import (
+    build_dion2withauxadamw_adamh_optimizer,
+    build_lr_scheduler,
+    build_optimizer,
+)
 
 OPTIMIZER_KWARGS: dict[str, Any] = dict(
     # Learning rate for the optimizer.
@@ -64,13 +69,13 @@ MUON_OPTIMIZER_KWARGS: dict[str, Any] = dict(
     nesterov=True,
     use_distributed=True,
     # MoE expert gate/up split and multi-layer NS megabatching.
-    # split_expert_gate_up splits gate_up_proj [E,H,2I] into two [E,H,I] halves
+    # split_expert_gate_up splits gate_up_proj [E,2I,H] into two [E,I,H] halves
     # so gate, up, and down are orthogonalized independently.
     split_expert_gate_up=False,
     # When True (requires split_expert_gate_up), batches gate+up+transposed-down
     # from one layer into a single NS call.
     batch_split_expert_ns=False,
-    # Maximum total [E,H,I] matrices per NS call across K consecutive layers.
+    # Maximum total [E,I,H] matrices per NS call across K consecutive layers.
     # K = max(1, max_moe_expert_ns_matrices // (3 * E_local)).
     # 0 = K=1 (one layer at a time, same as batch_split_expert_ns alone).
     max_moe_expert_ns_matrices=0,
@@ -104,10 +109,16 @@ DION2_OPTIMIZER_KWARGS: dict[str, Any] = dict(
     max_dion2_megabatch_width=25,
     # Opt-in Torch/NVTX annotations for forward/NS/reverse/apply phases.
     dion2_profile_phases=False,
+    # Opt-in 2-D hierarchical redistribution (intra-domain all-to-all + inter-domain all-gather).
+    dion2_allgather_redistribute=False,
+    dion2_allgather_intra_group_size=1,
     # Shared and routed MoE expert gate/up splitting, plus multi-layer NS megabatching.
     split_expert_gate_up=False,
     batch_split_expert_ns=False,
     max_moe_expert_ns_matrices=0,
+    # Step every fused QKV weight (``qkv_proj`` of a module declaring ``qkv_split_rows``) as its
+    # separate Q, K and V matrices, like Megatron's split-QKV Muon / MuonH (--hyperp-split-qkv).
+    split_fused_qkv=False,
     # Opt-in Hyperball wrapper for every DION2 matrix update. When enabled,
     # DION2 skips DION2-side weight decay and preserves each matrix's initial
     # global Frobenius norm. Direct mode uses the group LR directly; exact
@@ -129,6 +140,7 @@ DION2_OPTIMIZER_KWARGS: dict[str, Any] = dict(
     dion2_hyperball_skip_patterns=(),
     hyperball_eps=1e-8,
 )
+
 
 LAMBDACOSINE_KWARGS: dict[str, Any] = dict(
     warm_up_steps=[2000],
@@ -193,6 +205,21 @@ def register_optimizers(optimizer_kwargs: dict[str, Any]) -> None:
             **{**DION2_OPTIMIZER_KWARGS, "dion2_hyperball": True},
         ),
     )
+    cs.store(
+        group="optimizer",
+        package="optimizer",
+        name="dion2h_adamh",
+        node=L(build_dion2withauxadamw_adamh_optimizer)(
+            model=PLACEHOLDER,
+            # Switching from dion2hwithauxadamw: start in a fresh run directory and set checkpoint.load_path to
+            # the old checkpoint. Set checkpoint.load_training_state=False and checkpoint.only_load_scheduler_state=False
+            # to load model weights only. Full resume requires a mixed checkpoint with matching parameter roles.
+            # Each experiment supplies its parameter roles and AdamH recipe.
+            adamh_patterns=PLACEHOLDER,
+            adamh_kwargs=PLACEHOLDER,
+            **{**DION2_OPTIMIZER_KWARGS, "dion2_hyperball": True},
+        ),
+    )
 
 
 def register_schedulers(lambdacosine_kwargs: dict[str, Any]) -> None:
@@ -210,6 +237,8 @@ def register_schedulers(lambdacosine_kwargs: dict[str, Any]) -> None:
             f_start=[1.0e-6],
             f_max=[1.0],
             f_min=[1.0],
+            # Registered so ``scheduler.hold_after_last_cycle=True`` overrides it without a ``+`` prefix.
+            hold_after_last_cycle=False,
         ),
     )
     cs.store(
@@ -219,7 +248,7 @@ def register_schedulers(lambdacosine_kwargs: dict[str, Any]) -> None:
         node=L(build_lr_scheduler)(
             optimizer=PLACEHOLDER,
             lr_scheduler_type="LambdaCosine",
-            **lambdacosine_kwargs,
+            **{"hold_after_last_cycle": False, **lambdacosine_kwargs},
         ),
     )
     # WSD (Warmup-Stable-Decay) scheduler for LLM pretraining

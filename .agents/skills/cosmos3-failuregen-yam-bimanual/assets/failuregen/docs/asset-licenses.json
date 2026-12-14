@@ -1,0 +1,44 @@
+{
+  "scope": "CC BY 4.0 applies to the NVIDIA-collected recordings, robot telemetry, dataset metadata, and prepared actions. Model weights, auxiliary assets, software, and documentation retain separately documented terms.",
+  "assets": [
+    {
+      "component": "NVIDIA-collected recordings, robot telemetry, dataset metadata, and prepared actions",
+      "owner": "NVIDIA Corporation",
+      "public_reuse_license": "CC-BY-4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "license_text": "licenses/CC-BY-4.0.txt",
+      "license_notice": "LICENSE-DATA.md",
+      "attribution": {
+        "creator": "NVIDIA Corporation",
+        "title": "YAM Bimanual FailureGen",
+        "source": "https://huggingface.co/datasets/nvidia/yam-bimanual-failuregen-unannotated"
+      }
+    },
+    {
+      "component": "Adapted Cosmos3-Nano checkpoint",
+      "upstream_repository": "nvidia/Cosmos3-Nano",
+      "upstream_url": "https://huggingface.co/nvidia/Cosmos3-Nano",
+      "upstream_license_url": "https://openmdw.ai/license/1-1/",
+      "upstream_license": "OpenMDW 1.1",
+      "license_text": "licenses/OpenMDW-1.1.txt"
+    },
+    {
+      "component": "Qwen tokenizer and configuration files",
+      "upstream_repository": "Qwen/Qwen3-VL-8B-Instruct",
+      "upstream_revision": "0c351dd01ed87e9c1b53cbc748cba10e6187ff3b",
+      "upstream_url": "https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct/tree/0c351dd01ed87e9c1b53cbc748cba10e6187ff3b",
+      "upstream_license": "Apache-2.0",
+      "license_text": "licenses/Apache-2.0.txt"
+    },
+    {
+      "component": "Wan2.2_VAE.pth",
+      "upstream_repository": "Wan-AI/Wan2.2-TI2V-5B",
+      "matching_upstream_revision": "921dbaf3f1674a56f47e83fb80a34bac8a8f203e",
+      "upstream_url": "https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B/tree/921dbaf3f1674a56f47e83fb80a34bac8a8f203e",
+      "file_sha256": "20eb789667fa5e60e7516bf509512f6cb61f01b0aa0695eadaea930c13892b36",
+      "upstream_license": "Apache-2.0",
+      "license_text": "licenses/Apache-2.0.txt"
+    }
+  ],
+  "notices": "THIRD_PARTY_NOTICES.md"
+}

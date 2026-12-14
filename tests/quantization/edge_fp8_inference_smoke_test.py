@@ -21,7 +21,7 @@ def test_edge_fp8_checkpoint_loads_into_framework() -> None:
     from cosmos_framework.inference.args import OmniSetupOverrides
     from cosmos_framework.inference.common.args import CheckpointOverrides
     from cosmos_framework.inference.model import Cosmos3OmniConfig, Cosmos3OmniModel
-    from cosmos_framework.utils.generator.quantization import collect_modelopt_fp8_params, is_modelopt_fp8_checkpoint
+    from cosmos_framework.runtime.transforms.quantization import collect_modelopt_fp8_params, is_modelopt_fp8_checkpoint
 
     checkpoint_path = Path(checkpoint)
     assert is_modelopt_fp8_checkpoint(checkpoint_path)

@@ -708,7 +708,7 @@ def make_setup(
         from cosmos_framework.posttrain.roles.reward import RewardWorker
         from cosmos_framework.posttrain.utils.determinism import enable_determinism
         from cosmos_framework.posttrain.utils.dist import run_rank_converged
-        from cosmos_framework.utils.config import load_config
+        from cosmos_framework.configs.base.config import load_config
         from cosmos_framework.utils.lazy_config import instantiate
 
         config = load_config(config_path, ["--", *opts])
@@ -1810,7 +1810,7 @@ def _validate_and_exit(config: Any) -> None:
 
 
 def main() -> None:
-    from cosmos_framework.utils.config import load_config
+    from cosmos_framework.configs.base.config import load_config
 
     config_path, opts, validate = cli(
         "Cosmos3 online GRPO (vLLM rollout)", default_config="cosmos_framework/posttrain/config/config_grpo.py"

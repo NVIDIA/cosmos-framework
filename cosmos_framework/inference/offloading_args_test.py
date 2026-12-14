@@ -32,7 +32,7 @@ def test_cpu_initialization_is_passed_explicitly_to_both_loaders(tmp_path, monke
     from types import SimpleNamespace
 
     from cosmos_framework.inference import inference as inference_module
-    from cosmos_framework.utils.generator import model_loader
+    from cosmos_framework.runtime.manifests import mot_checkpoint as model_loader
 
     setup = _setup(
         tmp_path,
@@ -99,7 +99,7 @@ def test_cpu_materialization_preserves_initialized_buffers():
     import torch
     from torch import nn
 
-    from cosmos_framework.model.generator.omni_mot_model import _materialize_inference_net_on_cpu
+    from cosmos_framework.inference.optimization.component_offload import materialize_inference_net_on_cpu as _materialize_inference_net_on_cpu
 
     class Net(nn.Module):
         def __init__(self):
@@ -135,7 +135,7 @@ def test_experiment_loader_preserves_cpu_initialization(monkeypatch, placement, 
 
     import torch
 
-    from cosmos_framework.utils.generator import model_loader
+    from cosmos_framework.runtime.manifests import mot_checkpoint as model_loader
 
     config = SimpleNamespace(
         model=SimpleNamespace(
@@ -149,6 +149,7 @@ def test_experiment_loader_preserves_cpu_initialization(monkeypatch, placement, 
                 exclude_reasoner_weights_from_checkpoint=False,
             )
         ),
+        executor=SimpleNamespace(config=SimpleNamespace(ema=SimpleNamespace(enabled=True))),
         trainer=SimpleNamespace(
             cudnn=SimpleNamespace(
                 deterministic=torch.backends.cudnn.deterministic,
@@ -164,12 +165,20 @@ def test_experiment_loader_preserves_cpu_initialization(monkeypatch, placement, 
     monkeypatch.setattr(model_loader, "get_config_module", lambda _: module.__name__)
     monkeypatch.setattr(model_loader, "override", lambda value, _: value)
     monkeypatch.setattr(model_loader, "_is_safetensors_checkpoint", lambda *_: False)
-    monkeypatch.setattr(model_loader.misc, "set_random_seed", lambda **_: None)
+    monkeypatch.setattr(model_loader, "set_random_seed", lambda **_: None)
     model = torch.nn.Linear(2, 2)
     cuda_calls = []
     monkeypatch.setattr(model, "cuda", lambda: cuda_calls.append(True) or model)
-    monkeypatch.setattr(model, "on_train_start", lambda: None, raising=False)
-    monkeypatch.setattr(model_loader, "instantiate", lambda _: model)
+    executor = SimpleNamespace(on_train_start=lambda: None)
+
+    def instantiate(component, **kwargs):
+        if component is config.executor:
+            assert kwargs == {"pipeline": model}
+            return executor
+        assert component is config.model and kwargs == {"executor_config": config.executor.config}
+        return model
+
+    monkeypatch.setattr(model_loader, "instantiate", instantiate)
     loaded = []
     monkeypatch.setattr(model_loader, "_load_model", lambda value, **_: loaded.append(value))
     monkeypatch.setattr(model_loader, "_reload_pretrained_reasoner_after_checkpoint_load", lambda _: None)
@@ -182,6 +191,6 @@ def test_experiment_loader_preserves_cpu_initialization(monkeypatch, placement, 
         assert not loaded and not cuda_calls
     else:
         actual, actual_config = model_loader.load_model_from_checkpoint(**kwargs)
-        assert actual is model and actual_config is config
+        assert actual is executor and actual_config is config
         assert loaded == [model]
         assert cuda_calls == ([True] if placement == "resident" else [])

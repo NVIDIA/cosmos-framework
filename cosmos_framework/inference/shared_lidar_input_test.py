@@ -18,7 +18,7 @@ from cosmos_framework.inference.lidar_transfer import (
     load_lidar_transfer_control,
     save_lidar_range_view,
 )
-from cosmos_framework.model.generator.tokenizers.lidar.range_projection import LidarRangeProjectionConfig
+from cosmos_framework.data.tokenizer.lidar.range_projection import LidarRangeProjectionConfig
 
 
 class SharedLidarInputTests(unittest.TestCase):

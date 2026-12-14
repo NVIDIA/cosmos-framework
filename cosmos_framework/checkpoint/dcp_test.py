@@ -1,273 +1,811 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
-import builtins
+"""DCP integration tests for DistributedCheckpointer through the VFM-side VLM path.
+
+The save/restore test lives next to ``dcp.py`` because it validates DCP save/restore
+behavior, but it intentionally launches ``scripts.train`` to exercise the full VLM
+training wiring: optimizer state, scheduler state, trainer/RNG state, and dataloader
+callback state.
+
+``TestAsyncSaveConfirmation`` is a unit test rather than part of that run: when an async
+save is confirmed is a queue-handling question, and reproducing the case that matters --
+a job killed between one save landing and the next starting -- means killing a job.
+"""
+
+import json
 import pickle
-import random
-from datetime import timedelta
+import queue
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest import mock
 
-import numpy as np
 import pytest
 import torch
-import torch.distributed as dist
-import torch.distributed.checkpoint as dcp
-from torch.distributed.checkpoint.api import CheckpointException
-from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import DTensor, Shard
 
-from cosmos_framework.checkpoint import dcp as checkpoint
-from cosmos_framework.checkpoint.dcp_distill import DistributedCheckpointer as DistillCheckpointer
-from cosmos_framework.utils.generator.rand_state import get_rand_state_dict, pad_packed_bytes
-
-pytestmark = [pytest.mark.level(0), pytest.mark.gpus(0)]
+from cosmos_framework.checkpoint import dcp as dcp_module
 
 
-def test_staging_bytes_count_local_allocations_and_page_rounding() -> None:
-    tensor = torch.empty(1025, dtype=torch.float32)  # [1025]
-    view = tensor[::2]  # [513]
-    scalar = torch.tensor(1)  # []
-    empty = torch.empty(0)  # [0]
-    state = {"model": (tensor, "output"), "optim": [view, view, scalar, empty], "iteration": 3}
-    # The two source views alias, but staging creates separate dense tensors.
-    assert checkpoint._staging_shared_memory_bytes(state, 4096) == 5 * 4096
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    ("keys_to_skip_loading", "expected_warnings"),
+    [
+        (None, []),
+        ([], []),
+        (
+            ["action2llm"],
+            [
+                "keys_to_skip_loading=['action2llm']; checkpoint parameters matching these patterns will not be "
+                "loaded. Set keys_to_skip_loading=[] to load all matching modules."
+            ],
+        ),
+    ],
+)
+def test_custom_load_planner_warns_only_for_configured_skip_keys(
+    monkeypatch: pytest.MonkeyPatch,
+    keys_to_skip_loading: list[str] | None,
+    expected_warnings: list[str],
+) -> None:
+    warnings: list[str] = []
+
+    def capture_warning(message: str) -> None:
+        warnings.append(message)
+
+    monkeypatch.setattr(dcp_module.log, "warning", capture_warning)
+
+    dcp_module.CustomLoadPlanner(keys_to_skip_loading=keys_to_skip_loading)
+
+    assert warnings == expected_warnings
 
 
-@pytest.mark.parametrize("checkpointer_type", [checkpoint.DistributedCheckpointer, DistillCheckpointer])
-def test_insufficient_capacity_stops_before_staging_allocation(checkpointer_type: type) -> None:
-    handler = object.__new__(checkpointer_type)
-    handler.async_mode = checkpoint.AsyncMode.ASYNC_WITH_PINNED_MEM
-    handler.cpu_offload_state_dict = None
-    state = {"model": (torch.empty(4), "model")}  # model tensor: [4]
-    with (
-        patch.object(checkpoint.os, "statvfs", return_value=SimpleNamespace(f_bavail=0, f_frsize=4096)),
-        patch("torch.distributed._state_dict_utils._create_cpu_state_dict") as allocate,
-        pytest.raises(RuntimeError, match="checkpoint.dcp_async_mode_enabled=false"),
-    ):
-        handler._checkpoint_async_with_pinned_memory("iter_000000002", state)
-    allocate.assert_not_called()
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_strict_warm_start_skips_only_the_new_key_and_fails_on_any_other_missing_key(tmp_path: Path) -> None:
+    """Strict load with ``keys_to_skip_loading`` exempts only the matching new key (radar5 warm start)."""
+    from torch.distributed.checkpoint import CheckpointException, load, save
+
+    checkpoint_id = str(tmp_path / "model")
+    save({"net.weight": torch.full((2,), 3.0)}, checkpoint_id=checkpoint_id, no_dist=True)
+
+    # The checkpoint lacks only the skipped per-sensor embedding: the load succeeds and fills every other key.
+    state = {"net.weight": torch.zeros(2), "net.radar_sensor_embed": torch.zeros(5)}
+    planner = dcp_module.CustomLoadPlanner(allow_partial_load=False, keys_to_skip_loading=["radar_sensor_embed"])
+    load(state, checkpoint_id=checkpoint_id, planner=planner, no_dist=True)
+    assert torch.equal(state["net.weight"], torch.full((2,), 3.0))
+    assert torch.equal(state["net.radar_sensor_embed"], torch.zeros(5))
+
+    # A different missing key is not exempted and must raise.
+    state = {
+        "net.weight": torch.zeros(2),
+        "net.radar_sensor_embed": torch.zeros(5),
+        "net.other_new_weight": torch.zeros(2),
+    }
+    planner = dcp_module.CustomLoadPlanner(allow_partial_load=False, keys_to_skip_loading=["radar_sensor_embed"])
+    with pytest.raises(CheckpointException, match="Missing key in checkpoint state_dict: net.other_new_weight"):
+        load(state, checkpoint_id=checkpoint_id, planner=planner, no_dist=True)
 
 
-def _distributed_capacity_worker(rank: int, rendezvous: str, capacity_store_path: str) -> None:
-    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
+@pytest.mark.L0
+def test_optimizer_load_preparation_reaches_inner_optimizer() -> None:
+    inner_optimizer = SimpleNamespace(prepare_state_dict_for_checkpoint_load=mock.Mock())
+    optimizer = SimpleNamespace(optimizers=[inner_optimizer])
+    state_dict = {"state.net.head.step": 0}
+    checkpoint_keys = {"state.net.head.exp_avg"}
+
+    dcp_module._prepare_optimizer_state_dict_for_load(optimizer, state_dict, checkpoint_keys)
+
+    inner_optimizer.prepare_state_dict_for_checkpoint_load.assert_called_once_with(state_dict, checkpoint_keys)
+
+
+def _async_checkpointer(*results: dcp_module.SaveDone) -> dcp_module.DistributedCheckpointer:
+    """An async-mode checkpointer with ``results`` already reported by the background writer.
+
+    Built without ``__init__``, which spawns the background process and needs a live process
+    group. A ``queue.Queue`` stands in for the multiprocessing queue: both raise
+    ``queue.Empty`` for an absent result, which is the only behavior these tests turn on.
+    """
+    checkpointer = object.__new__(dcp_module.DistributedCheckpointer)
+    checkpointer.ssd_snapshot = None
+    checkpointer.mapped_snapshot = None
+    checkpointer.async_mode = dcp_module.AsyncMode.ASYNC_WITH_PINNED_MEM
+    checkpointer.callbacks = mock.MagicMock()
+    checkpointer.mp_queue_recv = queue.Queue()
+    # Set by _checkpoint_async_with_pinned_memory once a state dict has been handed over.
+    checkpointer.checkpoint_in_progress = True
+    checkpointer.deferred_save_failure = None
+    for result in results:
+        checkpointer.mp_queue_recv.put(result)
+    return checkpointer
+
+
+def _resume_checkpointer(save_dirname: str) -> dcp_module.DistributedCheckpointer:
+    """A DistributedCheckpointer with only what same-job resume reads: a local save directory, no object store."""
+    checkpointer = object.__new__(dcp_module.DistributedCheckpointer)
+    checkpointer.ssd_snapshot = None
+    checkpointer.mapped_snapshot = None
+    checkpointer._local_dirname = save_dirname  # save_dirname (a property) resolves to it without an object store
+    checkpointer.save_to_object_store = False
+    checkpointer.save_s3_backend_key = None
+    checkpointer.config_checkpoint = SimpleNamespace(save_to_object_store=SimpleNamespace(bucket=""))
+    checkpointer.load_path = ""
+    checkpointer.keys_not_to_resume = []
+    return checkpointer
+
+
+@pytest.mark.L0
+def test_ssd_worker_repeated_saves_and_failure_do_not_corrupt_latest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkpointer = _resume_checkpointer(str(tmp_path / "checkpoints"))
+    checkpointer.config_checkpoint.dcp_staging_chunk_bytes = 4096
+    checkpointer.async_mode = dcp_module.AsyncMode.ASYNC_WITH_SSD
+    checkpointer.callbacks = None
+    stager = dcp_module.SSDStager(tmp_path / "staging", 0, 4096)
     try:
-        mesh = init_device_mesh("cpu", (2,))
-        local_tensor = torch.empty(1024)  # [1024]
-        tensor = DTensor.from_local(local_tensor, mesh, [Shard(0)])  # global: [2048], local: [1024]
-        state = {"model": tensor}
-        assert checkpoint._staging_shared_memory_bytes(state, 4096) == 4096
+        for iteration in (1, 2, 3):
+            name = f"iter_{iteration:09}"
+            output = Path(checkpointer.save_dirname) / name
+            state = {
+                "model": ({"weight": torch.full((4096,), float(iteration))}, str(output / "model")),  # [4096]
+                "optim": ({"moment": torch.full((4096,), 2.0 * iteration)}, str(output / "optim")),  # [4096]
+                "trainer": ({"iteration": iteration}, str(output / "trainer")),
+            }
+            snapshot = stager.stage(state)
+            checkpointer.ssd_snapshot = snapshot
+            mapped = dcp_module.MappedSnapshot(snapshot)
+            checkpointer.mapped_snapshot = mapped
+            try:
+                if iteration == 3:
 
-        # Both ranks fit together in two pages; one page per rank independently
-        # fits, but the aggregate does not fit in a one-page shared mount.
-        for pages in (2, 1):
-            with patch.object(checkpoint.os, "statvfs", return_value=SimpleNamespace(f_bavail=pages, f_frsize=4096)):
-                if pages == 2:
-                    checkpoint._check_staging_shared_memory(state)
+                    def fail_write(*args: Any, **kwargs: Any) -> None:
+                        raise OSError("injected SSD writer failure")
+
+                    monkeypatch.setattr(dcp_module.SSDStreamingWriter, "_write_data", fail_write)
+                    with pytest.raises(dcp_module.dcp.CheckpointException, match="injected SSD writer failure"):
+                        checkpointer.save_state_dict_worker(mapped.state, name)
+                    assert not (output / dcp_module.COMPLETION_MARKER).exists()
+                    assert (output / dcp_module.SAVING_MARKER).exists()
                 else:
-                    with pytest.raises(RuntimeError, match="Insufficient /dev/shm"):
-                        checkpoint._check_staging_shared_memory(state)
-
-        # With separate mounts, each rank needs only its own page. A shortage
-        # on the other host must still cause every rank to reject the save.
-        with patch.object(checkpoint.socket, "gethostname", return_value=f"host-{rank}"):
-            for remote_shortage in (False, True):
-                pages = 0 if remote_shortage and rank == 1 else 1
-                with patch.object(
-                    checkpoint.os, "statvfs", return_value=SimpleNamespace(f_bavail=pages, f_frsize=4096)
-                ):
-                    if remote_shortage:
-                        with pytest.raises(RuntimeError, match="on host-1"):
-                            checkpoint._check_staging_shared_memory(state)
-                    else:
-                        checkpoint._check_staging_shared_memory(state)
-
-        # A later distillation save releases the previous staging tree on each
-        # rank. Hold rank 1's old page until rank 0 enters the capacity check.
-        # Both new pages fit after release; a pre-barrier snapshot falsely fails.
-        store = dist.FileStore(capacity_store_path, 2)
-        if rank == 1:
-            store.set("old_pages", "1")
-        dist.barrier()
-        barrier = dist.barrier
-
-        def enter_capacity_check() -> None:
-            if rank == 0:
-                store.set("rank0_entered", "1")
-            barrier()
-
-        def available_capacity(path: str) -> SimpleNamespace:
-            free_pages = 2 - int(store.get("old_pages"))
-            if rank == 0:
-                store.set("rank0_entered", "1")
-            return SimpleNamespace(f_bavail=free_pages, f_frsize=4096)
-
-        if rank == 1:
-            store.wait(["rank0_entered"], timedelta(seconds=10))
-            store.set("old_pages", "0")
-        with (
-            patch.object(checkpoint.dist, "barrier", side_effect=enter_capacity_check),
-            patch.object(checkpoint.os, "statvfs", side_effect=available_capacity),
-        ):
-            checkpoint._check_staging_shared_memory(state)
+                    checkpointer.save_state_dict_worker(mapped.state, name)
+                    assert (output / dcp_module.COMPLETION_MARKER).exists()
+                    assert not (output / dcp_module.SAVING_MARKER).exists()
+                    restored = {"weight": torch.zeros(4096)}  # [4096]
+                    dcp_module.dcp.load(restored, checkpoint_id=output / "model")
+                    torch.testing.assert_close(restored["weight"], state["model"][0]["weight"], rtol=0, atol=0)
+            finally:
+                mapped.close()
+                checkpointer.mapped_snapshot = None
+                checkpointer._report_save_result(dcp_module.SaveDone(iteration, 0.0, iteration != 3))
+            assert not snapshot.directory.exists()
+        assert (Path(checkpointer.save_dirname) / "latest_checkpoint.txt").read_text().strip() == "iter_000000002"
     finally:
-        dist.destroy_process_group()
+        stager.close()
 
 
-def test_staging_capacity_aggregates_local_shards_and_fails_on_all_ranks(tmp_path: Path) -> None:
-    torch.multiprocessing.spawn(
-        _distributed_capacity_worker,
-        args=((tmp_path / "rendezvous").as_uri(), str(tmp_path / "capacity")),
-        nprocs=2,
-        join=True,
+def _write_checkpoint(
+    save_dirname,
+    name: str,
+    committed: tuple[str, ...],
+    components: tuple[str, ...] = ("model", "optim", "scheduler", "trainer"),
+    marker: bool = False,
+) -> None:
+    """A checkpoint directory with real DCP ``.metadata`` files (one shard per component) for ``committed``."""
+    from torch.distributed.checkpoint.filesystem import _StorageInfo
+    from torch.distributed.checkpoint.metadata import Metadata, MetadataIndex
+
+    for key in components:
+        part = save_dirname / name / key
+        part.mkdir(parents=True)
+        (part / "__0_0.distcp").write_bytes(b"shard")
+        if key in committed:
+            metadata = Metadata(
+                state_dict_metadata={}, storage_data={MetadataIndex(f"{key}.w"): _StorageInfo("__0_0.distcp", 0, 5)}
+            )
+            (part / ".metadata").write_bytes(pickle.dumps(metadata))
+    if marker:
+        (save_dirname / name / dcp_module.COMPLETION_MARKER).write_text(json.dumps({"components": sorted(components)}))
+
+
+@pytest.mark.L0
+class TestResumeFromCompleteCheckpoint:
+    """Same-job resume loads only a checkpoint that finished saving and still has its files.
+
+    DCP writes a component's ``.metadata`` after all ranks have written their shards, and a save now records its
+    components in ``checkpoint_complete.json`` before ``latest_checkpoint.txt`` moves. A pointer that names an
+    unusable checkpoint falls back to the newest complete one before it rather than failing inside DCP on every
+    restart.
+    """
+
+    ALL = ("model", "optim", "scheduler", "trainer")
+
+    def test_complete_latest_is_used(self, tmp_path) -> None:
+        _write_checkpoint(tmp_path, "iter_000001000", self.ALL)
+        _write_checkpoint(tmp_path, "iter_000002000", self.ALL, marker=True)
+        (tmp_path / "latest_checkpoint.txt").write_text("iter_000002000\n")
+
+        keys, source = _resume_checkpointer(str(tmp_path)).keys_to_resume_during_load()
+
+        assert source.path == str(tmp_path / "iter_000002000")
+        assert not source.warm_start
+        assert set(keys) == set(dcp_module.DistributedCheckpointer.CHECKPOINT_KEYS)
+
+    def test_incomplete_latest_falls_back_to_newest_complete(self, tmp_path) -> None:
+        _write_checkpoint(tmp_path, "iter_000001000", self.ALL)
+        _write_checkpoint(tmp_path, "iter_000002000", self.ALL)
+        _write_checkpoint(tmp_path, "iter_000003000", ("model", "optim", "scheduler"))  # trainer never committed
+        _write_checkpoint(tmp_path, "iter_000004000", ())  # a later save that never finished is never considered
+        (tmp_path / "latest_checkpoint.txt").write_text("iter_000003000\n")
+
+        _, source = _resume_checkpointer(str(tmp_path)).keys_to_resume_during_load()
+
+        assert source.path == str(tmp_path / "iter_000002000")
+
+    def test_marker_lists_components_that_have_not_been_created(self, tmp_path) -> None:
+        _write_checkpoint(tmp_path, "iter_000001000", self.ALL, marker=True)
+        _write_checkpoint(tmp_path, "iter_000002000", ("model",), components=("model",))  # killed before optim
+        (tmp_path / "iter_000002000" / dcp_module.COMPLETION_MARKER).write_text(json.dumps({"components": self.ALL}))
+        (tmp_path / "latest_checkpoint.txt").write_text("iter_000002000\n")
+
+        _, source = _resume_checkpointer(str(tmp_path)).keys_to_resume_during_load()
+
+        assert source.path == str(tmp_path / "iter_000001000")
+
+    def test_distillation_layout_is_accepted(self, tmp_path) -> None:
+        layout = ("model", "trainer", "optim_net", "optim_fake_score", "scheduler_net", "scheduler_fake_score")
+        _write_checkpoint(tmp_path, "iter_000001000", layout, components=layout)  # legacy: no marker
+        _write_checkpoint(tmp_path, "iter_000002000", layout, components=layout, marker=True)
+        (tmp_path / "latest_checkpoint.txt").write_text("iter_000002000\n")
+        checkpointer = _resume_checkpointer(str(tmp_path))
+
+        assert checkpointer.keys_to_resume_during_load()[1].path == str(tmp_path / "iter_000002000")
+        (tmp_path / "latest_checkpoint.txt").write_text("iter_000001000\n")
+        assert checkpointer.keys_to_resume_during_load()[1].path == str(tmp_path / "iter_000001000")
+
+    def test_fallback_skips_deleting_and_shard_less_checkpoints(self, tmp_path) -> None:
+        _write_checkpoint(tmp_path, "iter_000001000", self.ALL)
+        _write_checkpoint(tmp_path, "iter_000002000", self.ALL)
+        (tmp_path / "iter_000002000" / "model" / "__0_0.distcp").unlink()  # .metadata kept, shard deleted
+        _write_checkpoint(tmp_path, "iter_000003000", self.ALL)
+        (tmp_path / "iter_000003000" / dcp_module.DELETING_MARKER).write_text("{}")  # retention deletion interrupted
+        _write_checkpoint(tmp_path, "iter_000004000", ("model",))
+        (tmp_path / "latest_checkpoint.txt").write_text("iter_000004000\n")
+
+        _, source = _resume_checkpointer(str(tmp_path)).keys_to_resume_during_load()
+
+        assert source.path == str(tmp_path / "iter_000001000")
+
+    def test_pointer_target_with_a_lost_shard_falls_back(self, tmp_path) -> None:
+        _write_checkpoint(tmp_path, "iter_000001000", self.ALL, marker=True)
+        _write_checkpoint(tmp_path, "iter_000002000", self.ALL, marker=True)
+        (tmp_path / "iter_000002000" / "optim" / "__0_0.distcp").unlink()  # marker and .metadata kept
+        (tmp_path / "latest_checkpoint.txt").write_text("iter_000002000\n")
+
+        _, source = _resume_checkpointer(str(tmp_path)).keys_to_resume_during_load()
+
+        assert source.path == str(tmp_path / "iter_000001000")
+
+    def test_save_killed_before_later_components_exist_is_rejected(self, tmp_path) -> None:
+        _write_checkpoint(tmp_path, "iter_000001000", self.ALL)
+        _write_checkpoint(tmp_path, "iter_000002000", ("model",), components=("model",))  # optim/ never created
+        (tmp_path / "latest_checkpoint.txt").write_text("iter_000003000\n")  # its directory is gone entirely
+
+        _, source = _resume_checkpointer(str(tmp_path)).keys_to_resume_during_load()
+
+        assert source.path == str(tmp_path / "iter_000001000")
+
+    def test_truncated_shard_is_rejected(self, tmp_path) -> None:
+        _write_checkpoint(tmp_path, "iter_000001000", self.ALL, marker=True)
+        _write_checkpoint(tmp_path, "iter_000002000", self.ALL, marker=True)
+        (tmp_path / "iter_000002000" / "model" / "__0_0.distcp").write_bytes(b"s")  # .metadata places 5 bytes in it
+        (tmp_path / "latest_checkpoint.txt").write_text("iter_000002000\n")
+
+        _, source = _resume_checkpointer(str(tmp_path)).keys_to_resume_during_load()
+
+        assert source.path == str(tmp_path / "iter_000001000")
+
+    def test_unreadable_metadata_skips_the_candidate(self, tmp_path) -> None:
+        _write_checkpoint(tmp_path, "iter_000001000", self.ALL)
+        _write_checkpoint(tmp_path, "iter_000002000", self.ALL)
+        (tmp_path / "iter_000002000" / "trainer" / ".metadata").write_bytes(b"not a pickle")
+        _write_checkpoint(tmp_path, "iter_000003000", ())
+        (tmp_path / "latest_checkpoint.txt").write_text("iter_000003000\n")
+
+        _, source = _resume_checkpointer(str(tmp_path)).keys_to_resume_during_load()
+
+        assert source.path == str(tmp_path / "iter_000001000")
+
+    def test_only_rank_zero_checks_and_the_choice_is_broadcast(self, tmp_path, monkeypatch) -> None:
+        checkpointer = _resume_checkpointer(str(tmp_path))
+        chosen = checkpointer._same_job_load_source(str(tmp_path / "iter_000001000"))
+        calls = []
+        monkeypatch.setattr(dcp_module.dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(dcp_module.dist, "get_world_size", lambda: 4)
+        monkeypatch.setattr(checkpointer, "_select_complete_same_job_source", lambda name: calls.append(name) or chosen)
+
+        def broadcast_from_rank0(objects, src):
+            assert src == 0
+            objects[0] = chosen
+
+        monkeypatch.setattr(dcp_module.dist, "broadcast_object_list", broadcast_from_rank0)
+        monkeypatch.setattr(dcp_module.dist, "get_rank", lambda: 3)
+        assert checkpointer._complete_same_job_source("iter_000002000") == chosen
+        assert calls == []  # rank 3 never touches storage
+        monkeypatch.setattr(dcp_module.dist, "get_rank", lambda: 0)
+        monkeypatch.setattr(dcp_module.dist, "broadcast_object_list", lambda objects, src: None)
+        assert checkpointer._complete_same_job_source("iter_000002000") == chosen
+        assert calls == ["iter_000002000"]
+
+    def test_rank_zero_failure_is_raised_on_every_rank(self, tmp_path, monkeypatch) -> None:
+        checkpointer = _resume_checkpointer(str(tmp_path))
+        monkeypatch.setattr(dcp_module.dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(dcp_module.dist, "get_world_size", lambda: 2)
+        monkeypatch.setattr(dcp_module.dist, "get_rank", lambda: 1)
+
+        def broadcast_error(objects, src):
+            objects[0] = RuntimeError("RuntimeError: nothing complete")
+
+        monkeypatch.setattr(dcp_module.dist, "broadcast_object_list", broadcast_error)
+        with pytest.raises(RuntimeError, match="nothing complete"):
+            checkpointer._complete_same_job_source("iter_000002000")
+
+    def test_completion_waits_for_every_rank(self, tmp_path, monkeypatch) -> None:
+        checkpointer = _resume_checkpointer(str(tmp_path))
+        order = []
+        monkeypatch.setattr(dcp_module.dcp, "save", lambda *a, **k: order.append("dcp.save"))
+        monkeypatch.setattr(checkpointer, "get_storage_writer", lambda path: None)
+        monkeypatch.setattr(checkpointer, "_save_as_pkl", lambda obj, path: order.append("pickle"))
+        monkeypatch.setattr(dcp_module.distributed, "is_rank0", lambda: True)
+        monkeypatch.setattr(dcp_module.dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(dcp_module.dist, "barrier", lambda: order.append("barrier"))
+        monkeypatch.setattr(dcp_module.dist, "get_world_size", lambda: 2)
+        # The wait for the saving marker is the cross-rank agreement on its outcome; no rank fails here.
+        monkeypatch.setattr(dcp_module.dist, "all_reduce", lambda *args, **kwargs: order.append("agree"))
+        monkeypatch.setattr(checkpointer, "_write_latest_checkpoint_file", lambda name: order.append("latest"))
+        monkeypatch.setattr(
+            checkpointer, "_write_checkpoint_marker", lambda name, marker, content: order.append(marker)
+        )
+        monkeypatch.setattr(
+            checkpointer, "_remove_checkpoint_marker", lambda name, marker: order.append(f"rm {marker}")
+        )
+
+        checkpointer.save_state_dict_worker({"model": ({}, "x"), "dataloader": ({}, "y")}, "iter_000000010")
+
+        saving, complete = dcp_module.SAVING_MARKER, dcp_module.COMPLETION_MARKER
+        assert order == [saving, "agree", "dcp.save", "pickle", "barrier", complete, f"rm {saving}", "latest"]
+
+    def test_async_save_marks_before_writing_dataloader_pickles(self, tmp_path, monkeypatch) -> None:
+        checkpointer = _resume_checkpointer(str(tmp_path))
+        checkpointer.async_mode = dcp_module.AsyncMode.ASYNC_WITH_PINNED_MEM
+        checkpointer.callbacks = None
+        order = []
+        stub = SimpleNamespace(state_dict=lambda: {})
+        monkeypatch.setattr(checkpointer, "_wait_for_previous_async_checkpoint", lambda: None)
+        monkeypatch.setattr(dcp_module, "ModelWrapper", lambda model: stub)
+        monkeypatch.setattr(dcp_module, "get_rand_state_dict", lambda: {})
+        monkeypatch.setattr(dcp_module.dist, "get_rank", lambda: 0)
+        monkeypatch.setattr(
+            dcp_module, "_DataloaderWrapper", lambda callbacks: SimpleNamespace(has_state=lambda: True, state_dict=dict)
+        )
+        monkeypatch.setattr(dcp_module.distributed, "is_rank0", lambda: True)
+        monkeypatch.setattr(
+            checkpointer, "_write_checkpoint_marker", lambda name, marker, content: order.append(marker)
+        )
+        monkeypatch.setattr(checkpointer, "_save_as_pkl", lambda obj, path: order.append("pickle"))
+        monkeypatch.setattr(checkpointer, "_checkpoint_async_with_pinned_memory", lambda name, d: order.append("async"))
+
+        checkpointer.save(None, stub, stub, stub, iteration=10)
+
+        assert order == [dcp_module.SAVING_MARKER, "pickle", "async"]
+
+    def test_cut_short_dataloader_pickle_is_rejected(self, tmp_path) -> None:
+        _write_checkpoint(tmp_path, "iter_000001000", self.ALL)
+        _write_checkpoint(tmp_path, "iter_000002000", self.ALL)
+        for name in ("iter_000001000", "iter_000002000"):
+            (tmp_path / name / "dataloader").mkdir()
+            (tmp_path / name / "dataloader" / "rank_0.pkl").write_bytes(pickle.dumps({"epoch": 3}))
+        (tmp_path / "iter_000002000" / "dataloader" / "rank_1.pkl").write_bytes(pickle.dumps({"epoch": 3})[:-4])
+        (tmp_path / "latest_checkpoint.txt").write_text("iter_000002000\n")
+        checkpointer = _resume_checkpointer(str(tmp_path))
+
+        assert checkpointer.keys_to_resume_during_load()[1].path == str(tmp_path / "iter_000001000")
+
+        # A cut that happens to end on a "." inside a string payload is caught too.
+        full = pickle.dumps({"shards": "shard.tar"})
+        (tmp_path / "iter_000002000" / "dataloader" / "rank_1.pkl").write_bytes(full[: full.index(b".tar") + 1])
+        assert checkpointer.keys_to_resume_during_load()[1].path == str(tmp_path / "iter_000001000")
+
+    def test_missing_rank_pickle_is_rejected(self, tmp_path) -> None:
+        state = pickle.dumps({"epoch": 3})
+        _write_checkpoint(tmp_path, "iter_000001000", self.ALL)
+        _write_checkpoint(tmp_path, "iter_000002000", self.ALL, marker=True)
+        _write_checkpoint(tmp_path, "iter_000003000", self.ALL)
+        for name, ranks in (("iter_000001000", (0, 1, 2)), ("iter_000002000", (0,)), ("iter_000003000", (0, 2))):
+            (tmp_path / name / "dataloader").mkdir()
+            for rank in ranks:
+                (tmp_path / name / "dataloader" / f"rank_{rank}.pkl").write_bytes(state)
+        marker = tmp_path / "iter_000002000" / dcp_module.COMPLETION_MARKER
+        marker.write_text(json.dumps({"components": list(self.ALL), "world_size": 2}))  # rank 1 never wrote
+        (tmp_path / "latest_checkpoint.txt").write_text("iter_000003000\n")  # legacy, rank 1 missing in the middle
+
+        _, source = _resume_checkpointer(str(tmp_path)).keys_to_resume_during_load()
+
+        assert source.path == str(tmp_path / "iter_000001000")
+
+    def test_stale_pickles_of_ranks_beyond_the_recorded_save_are_ignored(self, tmp_path) -> None:
+        """A one-rank save over a directory a two-rank run had written (replay after a fallback) leaves the old
+        rank_1.pkl behind, cut short here. Resume never reads it, so the complete one-rank save is used."""
+        _write_checkpoint(tmp_path, "iter_000001000", self.ALL)
+        _write_checkpoint(tmp_path, "iter_000002000", self.ALL, marker=True)
+        for name in ("iter_000001000", "iter_000002000"):
+            (tmp_path / name / "dataloader").mkdir()
+            (tmp_path / name / "dataloader" / "rank_0.pkl").write_bytes(pickle.dumps({"epoch": 3}))
+        (tmp_path / "iter_000002000" / "dataloader" / "rank_1.pkl").write_bytes(pickle.dumps({"epoch": 2})[:-4])
+        marker = tmp_path / "iter_000002000" / dcp_module.COMPLETION_MARKER
+        marker.write_text(json.dumps({"components": list(self.ALL), "world_size": 1}))
+        (tmp_path / "latest_checkpoint.txt").write_text("iter_000002000\n")
+
+        _, source = _resume_checkpointer(str(tmp_path)).keys_to_resume_during_load()
+
+        assert source.path == str(tmp_path / "iter_000002000")
+
+    @pytest.mark.parametrize("distillation", [False, True])
+    def test_a_rank_beyond_the_recorded_save_does_not_load_a_stale_pickle(
+        self, tmp_path, monkeypatch, distillation
+    ) -> None:
+        """Resuming that one-rank save with two ranks: rank 1 did not write it, so the stale rank_1.pkl is not loaded
+        (as the resume check ignores it); rank 1 starts without dataloader state, as with no file. The same holds for
+        the distillation checkpointer's loader."""
+        _write_checkpoint(tmp_path, "iter_000002000", self.ALL, marker=True)
+        (tmp_path / "iter_000002000" / "dataloader").mkdir()
+        (tmp_path / "iter_000002000" / "dataloader" / "rank_0.pkl").write_bytes(pickle.dumps({"epoch": 3}))
+        (tmp_path / "iter_000002000" / "dataloader" / "rank_1.pkl").write_bytes(pickle.dumps({"epoch": 2})[:-4])
+        marker = tmp_path / "iter_000002000" / dcp_module.COMPLETION_MARKER
+        marker.write_text(json.dumps({"components": list(self.ALL), "world_size": 1}))
+        (tmp_path / "latest_checkpoint.txt").write_text("iter_000002000\n")
+        checkpointer = _resume_checkpointer(str(tmp_path))
+        _, source = checkpointer.keys_to_resume_during_load()
+        if distillation:
+            from cosmos_framework.checkpoint.interactive import distill as dcp_distill
+
+            checkpointer.__class__ = dcp_distill.DistributedCheckpointer
+            monkeypatch.setattr(dcp_distill, "_DataloaderWrapper", lambda callbacks: wrapper)
+            monkeypatch.setattr(dcp_distill.dist, "barrier", lambda: None)
+        checkpointer.callbacks = None
+        checkpointer.config_checkpoint = SimpleNamespace(strict_resume=True, keys_to_skip_loading=[])
+        monkeypatch.setattr(checkpointer, "keys_to_resume_during_load", lambda: ({"dataloader"}, source))
+        monkeypatch.setattr(checkpointer, "_check_checkpoint_exists", lambda source: None)
+        monkeypatch.setattr(checkpointer, "get_storage_reader", lambda path, source: None)
+        monkeypatch.setattr(dcp_module.dist, "barrier", lambda: None)
+        loaded: list[dict] = []
+        wrapper = SimpleNamespace(has_state=lambda: True, load_state_dict=loaded.append)
+        monkeypatch.setattr(dcp_module, "_DataloaderWrapper", lambda callbacks: wrapper)
+        model = SimpleNamespace(model_dict=dict)
+        for rank, expected in ((0, [{"epoch": 3}]), (1, [])):
+            loaded.clear()
+            monkeypatch.setattr(dcp_module.dist, "get_rank", lambda rank=rank: rank)
+            checkpointer.load(model=model)
+            assert loaded == expected
+
+    def test_a_rank_beyond_the_recorded_save_takes_a_saved_rank_state_when_the_handler_accepts_one(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """With a handler that accepts another rank's state (``accepts_other_rank_state``), rank 1 of a resume that has more
+        ranks than the one-rank save resumes from the saved rank 0's state, never from the stale rank_1.pkl."""
+        _write_checkpoint(tmp_path, "iter_000002000", self.ALL, marker=True)
+        (tmp_path / "iter_000002000" / "dataloader").mkdir()
+        (tmp_path / "iter_000002000" / "dataloader" / "rank_0.pkl").write_bytes(
+            pickle.dumps({"epoch": 3, "world_size": 1})
+        )
+        (tmp_path / "iter_000002000" / "dataloader" / "rank_1.pkl").write_bytes(pickle.dumps({"epoch": 2})[:-4])
+        marker = tmp_path / "iter_000002000" / dcp_module.COMPLETION_MARKER
+        marker.write_text(json.dumps({"components": list(self.ALL), "world_size": 1}))
+        (tmp_path / "latest_checkpoint.txt").write_text("iter_000002000\n")
+        checkpointer = _resume_checkpointer(str(tmp_path))
+        _, source = checkpointer.keys_to_resume_during_load()
+        checkpointer.callbacks = None
+        checkpointer.config_checkpoint = SimpleNamespace(strict_resume=True, keys_to_skip_loading=[])
+        monkeypatch.setattr(checkpointer, "keys_to_resume_during_load", lambda: ({"dataloader"}, source))
+        monkeypatch.setattr(checkpointer, "_check_checkpoint_exists", lambda source: None)
+        monkeypatch.setattr(checkpointer, "get_storage_reader", lambda path, source: None)
+        monkeypatch.setattr(dcp_module.dist, "barrier", lambda: None)
+        loaded: list[dict] = []
+        wrapper = SimpleNamespace(
+            has_state=lambda: True,
+            load_state_dict=loaded.append,
+            _callback=SimpleNamespace(accepts_other_rank_state=True),
+        )
+        monkeypatch.setattr(dcp_module, "_DataloaderWrapper", lambda callbacks: wrapper)
+        model = SimpleNamespace(model_dict=dict)
+        for rank in (0, 1):
+            loaded.clear()
+            monkeypatch.setattr(dcp_module.dist, "get_rank", lambda rank=rank: rank)
+            checkpointer.load(model=model)
+            assert loaded == [{"epoch": 3, "world_size": 1}]
+
+    def test_missing_trailing_rank_pickle_in_an_older_checkpoint_is_rejected(self, tmp_path) -> None:
+        from torch.distributed.checkpoint.filesystem import _StorageInfo
+        from torch.distributed.checkpoint.metadata import Metadata, MetadataIndex
+
+        state = pickle.dumps({"epoch": 3})
+        for name, ranks in (("iter_000001000", (0, 1)), ("iter_000002000", (0,))):  # no completion markers
+            _write_checkpoint(tmp_path, name, self.ALL)
+            trainer = Metadata(
+                state_dict_metadata={"iteration": None, "rng_state_0.torch": None, "rng_state_1.torch": None},
+                storage_data={MetadataIndex("trainer.w"): _StorageInfo("__0_0.distcp", 0, 5)},
+            )
+            (tmp_path / name / "trainer" / ".metadata").write_bytes(pickle.dumps(trainer))
+            (tmp_path / name / "dataloader").mkdir()
+            for rank in ranks:
+                (tmp_path / name / "dataloader" / f"rank_{rank}.pkl").write_bytes(state)
+        (tmp_path / "latest_checkpoint.txt").write_text("iter_000002000\n")
+
+        _, source = _resume_checkpointer(str(tmp_path)).keys_to_resume_during_load()
+
+        assert source.path == str(tmp_path / "iter_000001000")
+
+    def test_markers_match_the_retention_callback(self) -> None:
+        from cosmos_framework.callbacks import wall_clock_checkpoint
+
+        assert dcp_module.DELETING_MARKER == wall_clock_checkpoint.DELETING_MARKER
+        assert dcp_module.SAVING_MARKER == wall_clock_checkpoint.SAVING_MARKER
+
+    def test_fallback_is_recorded_for_retention(self, tmp_path) -> None:
+        _write_checkpoint(tmp_path, "iter_000001000", self.ALL, marker=True)
+        _write_checkpoint(tmp_path, "iter_000002000", self.ALL, marker=True)
+        (tmp_path / "iter_000002000" / dcp_module.SAVING_MARKER).write_text("{}")
+        (tmp_path / "latest_checkpoint.txt").write_text("iter_000002000\n")
+        checkpointer = _resume_checkpointer(str(tmp_path))
+
+        checkpointer.keys_to_resume_during_load()
+
+        assert checkpointer.resumed_checkpoint_path == str(tmp_path / "iter_000001000")
+
+    def test_no_complete_checkpoint_raises_with_the_reason(self, tmp_path) -> None:
+        _write_checkpoint(tmp_path, "iter_000001000", ("model",))
+        _write_checkpoint(tmp_path, "iter_000002000", ())
+        (tmp_path / "latest_checkpoint.txt").write_text("iter_000002000\n")
+
+        with pytest.raises(RuntimeError, match="none of the 1 earlier iter_"):
+            _resume_checkpointer(str(tmp_path)).keys_to_resume_during_load()
+
+    def test_epoch_checkpoints_fall_back_among_epochs_only(self, tmp_path) -> None:
+        _write_checkpoint(tmp_path, "epoch_1", self.ALL)
+        _write_checkpoint(tmp_path, "iter_000000500", self.ALL)
+        _write_checkpoint(tmp_path, "epoch_2", ("model",))
+        (tmp_path / "latest_checkpoint.txt").write_text("epoch_2\n")
+
+        _, source = _resume_checkpointer(str(tmp_path)).keys_to_resume_during_load()
+
+        assert source.path == str(tmp_path / "epoch_1")
+
+    def test_save_writes_the_completion_marker_before_the_pointer(self, tmp_path, monkeypatch) -> None:
+        checkpointer = _resume_checkpointer(str(tmp_path))
+        order = []
+        monkeypatch.setattr(dcp_module.dcp, "save", lambda *a, **k: order.append("dcp.save"))
+        monkeypatch.setattr(checkpointer, "get_storage_writer", lambda path: None)
+        monkeypatch.setattr(dcp_module.distributed, "is_rank0", lambda: True)
+        monkeypatch.setattr(checkpointer, "_write_latest_checkpoint_file", lambda name: order.append(f"latest {name}"))
+        (tmp_path / "iter_000000010").mkdir()
+
+        checkpointer.save_state_dict_worker(
+            {"model": ({}, str(tmp_path / "iter_000000010" / "model")), "optim": ({}, "x")}, "iter_000000010"
+        )
+
+        marker = json.loads((tmp_path / "iter_000000010" / dcp_module.COMPLETION_MARKER).read_text())
+        assert marker == {"components": ["model", "optim"], "world_size": 1}
+        assert not (tmp_path / "iter_000000010" / dcp_module.SAVING_MARKER).exists()
+        assert order == ["dcp.save", "dcp.save", "latest iter_000000010"]
+
+    def test_save_marks_the_directory_while_writing(self, tmp_path, monkeypatch) -> None:
+        checkpointer = _resume_checkpointer(str(tmp_path))
+        seen = []
+        saving = tmp_path / "iter_000000010" / dcp_module.SAVING_MARKER
+        monkeypatch.setattr(dcp_module.dcp, "save", lambda *a, **k: seen.append(saving.exists()))
+        monkeypatch.setattr(checkpointer, "get_storage_writer", lambda path: None)
+        monkeypatch.setattr(dcp_module.distributed, "is_rank0", lambda: True)
+        monkeypatch.setattr(checkpointer, "_write_latest_checkpoint_file", lambda name: None)
+
+        checkpointer.save_state_dict_worker({"model": ({}, "x"), "optim": ({}, "y")}, "iter_000000010")
+
+        assert seen == [True, True]
+
+    def test_half_replaced_checkpoint_is_rejected(self, tmp_path) -> None:
+        _write_checkpoint(tmp_path, "iter_000001000", self.ALL, marker=True)
+        _write_checkpoint(tmp_path, "iter_000002000", self.ALL, marker=True)  # old marker + .metadata still there
+        (tmp_path / "iter_000002000" / dcp_module.SAVING_MARKER).write_text("{}")  # a re-save was killed
+        (tmp_path / "latest_checkpoint.txt").write_text("iter_000002000\n")
+
+        _, source = _resume_checkpointer(str(tmp_path)).keys_to_resume_during_load()
+
+        assert source.path == str(tmp_path / "iter_000001000")
+
+    @pytest.mark.parametrize(
+        "content",
+        [{"components": []}, {"components": None}, {"components": "model"}, {"components": ["model", 3]}, {}, []],
+        ids=["empty", "null", "string", "non-string-name", "no-components", "not-an-object"],
+    )
+    def test_damaged_completion_marker_makes_the_checkpoint_unusable(self, tmp_path, content) -> None:
+        _write_checkpoint(tmp_path, "iter_000001000", self.ALL, marker=True)
+        _write_checkpoint(tmp_path, "iter_000002000", ("model", "optim", "scheduler"))  # trainer never committed
+        (tmp_path / "iter_000002000" / dcp_module.COMPLETION_MARKER).write_text(json.dumps(content))
+        _write_checkpoint(tmp_path, "iter_000003000", ("model",), marker=True)
+        checkpointer = _resume_checkpointer(str(tmp_path))
+
+        for pointer in ("iter_000002000", "iter_000003000"):  # damaged pointer target, then damaged fallback candidate
+            (tmp_path / "latest_checkpoint.txt").write_text(f"{pointer}\n")
+            assert checkpointer.keys_to_resume_during_load()[1].path == str(tmp_path / "iter_000001000")
+
+    def test_distillation_save_killed_between_schedulers_is_rejected(self, tmp_path) -> None:
+        layout = ("model", "trainer", "optim_net", "optim_fake_score", "scheduler_net", "scheduler_fake_score")
+        _write_checkpoint(tmp_path, "iter_000001000", layout, components=layout)
+        partial = layout[:-1]  # scheduler_fake_score never created
+        _write_checkpoint(tmp_path, "iter_000002000", partial, components=partial)
+        (tmp_path / "latest_checkpoint.txt").write_text("iter_000003000\n")
+
+        _, source = _resume_checkpointer(str(tmp_path)).keys_to_resume_during_load()
+
+        assert source.path == str(tmp_path / "iter_000001000")
+
+
+@pytest.mark.L0
+class TestAsyncSaveConfirmation:
+    """A background save is confirmed when it lands, not when the next save drains it.
+
+    Confirmation is what dispatches ``on_save_checkpoint_success``, which drives OneLogger's
+    productive-iteration count and lets wall-clock retention advance. Deferring it to the
+    next save meant a job killed in between (preemption, cancellation, timeout, node
+    failure) never credited a checkpoint that was already durable on disk.
+    """
+
+    def test_poll_confirms_a_landed_save(self) -> None:
+        checkpointer = _async_checkpointer(dcp_module.SaveDone(58500, 124.5, True))
+
+        checkpointer.poll_async_save()
+
+        checkpointer.callbacks.on_save_checkpoint_success.assert_called_once_with(iteration=58500, elapsed_time=124.5)
+        assert checkpointer.checkpoint_in_progress is False
+
+    def test_poll_leaves_a_save_that_is_still_writing(self) -> None:
+        checkpointer = _async_checkpointer()
+
+        checkpointer.poll_async_save()
+
+        checkpointer.callbacks.on_save_checkpoint_success.assert_not_called()
+        assert checkpointer.checkpoint_in_progress is True
+
+    def test_the_next_wait_does_not_confirm_the_same_save_twice(self) -> None:
+        """The blocking drain at the top of the next save must find nothing left to do."""
+        checkpointer = _async_checkpointer(dcp_module.SaveDone(58500, 124.5, True))
+
+        checkpointer.poll_async_save()
+        checkpointer._wait_for_previous_async_checkpoint()
+
+        checkpointer.callbacks.on_save_checkpoint_success.assert_called_once()
+
+    def test_poll_defers_a_failed_save_instead_of_ending_the_job(self) -> None:
+        """Each rank polls its own writer, so raising here would strand the ranks still writing."""
+        failure = dcp_module.SaveDone(58500, 3.0, False)
+        checkpointer = _async_checkpointer(failure)
+
+        checkpointer.poll_async_save()
+
+        checkpointer.callbacks.on_save_checkpoint_success.assert_not_called()
+        assert checkpointer.deferred_save_failure is failure
+        assert checkpointer.checkpoint_in_progress is True
+
+    def test_a_deferred_failure_ends_the_job_at_the_next_save(self) -> None:
+        """Where every rank adjudicates the same save at the same iteration."""
+        checkpointer = _async_checkpointer(dcp_module.SaveDone(58500, 3.0, False))
+        checkpointer.poll_async_save()
+        checkpointer.mp_queue_recv = mock.MagicMock()
+
+        with pytest.raises(RuntimeError, match="Previous checkpoint save failed"):
+            checkpointer._wait_for_previous_async_checkpoint()
+
+        # The verdict came from the deferred result, not from a second read of the queue.
+        checkpointer.mp_queue_recv.get.assert_not_called()
+        assert checkpointer.deferred_save_failure is None
+
+    def test_a_deferred_failure_stops_the_poll_from_probing_the_queue(self) -> None:
+        checkpointer = _async_checkpointer(dcp_module.SaveDone(58500, 3.0, False))
+        checkpointer.poll_async_save()
+        checkpointer.mp_queue_recv = mock.MagicMock()
+
+        checkpointer.poll_async_save()
+
+        checkpointer.mp_queue_recv.get_nowait.assert_not_called()
+
+    def test_poll_is_inert_when_async_checkpointing_is_off(self) -> None:
+        """Neither the queue nor the in-progress flag exists outside async mode."""
+        checkpointer = object.__new__(dcp_module.DistributedCheckpointer)
+        checkpointer.async_mode = dcp_module.AsyncMode.DISABLED
+
+        checkpointer.poll_async_save()
+
+    def test_an_unreadable_queue_is_left_to_the_blocking_wait(self) -> None:
+        """Only that path has the timeout needed to tell a slow save from a dead writer."""
+        checkpointer = _async_checkpointer()
+        checkpointer.mp_queue_recv = mock.MagicMock()
+        checkpointer.mp_queue_recv.get_nowait.side_effect = OSError("handle is closed")
+
+        checkpointer.poll_async_save()
+
+        assert checkpointer.checkpoint_in_progress is True
+
+    def _finalizing_checkpointer(self, *, outstanding: bool, exitcode: int) -> dcp_module.DistributedCheckpointer:
+        checkpointer = _async_checkpointer()
+        checkpointer.save_thread = None
+        checkpointer.ssd_stager = None
+        checkpointer.background_listen_socket = None
+        checkpointer.checkpoint_in_progress = outstanding
+        checkpointer.mp = SimpleNamespace(is_alive=lambda: False, exitcode=exitcode)
+        return checkpointer
+
+    def test_finalize_fails_when_the_writer_died_with_a_save_outstanding(self) -> None:
+        """A writer that exited (OOM-killed, crashed) after a state dict was handed over never confirms that save.
+        With ``save_every=0`` or a run shortened by a termination signal it is the only resumable checkpoint, so a
+        quiet finalize would report success without one: it fails instead."""
+        checkpointer = self._finalizing_checkpointer(outstanding=True, exitcode=-9)
+
+        with pytest.raises(RuntimeError, match=r"writer exited with a save still outstanding \(exit code -9\)"):
+            checkpointer.finalize()
+
+    def test_finalize_is_quiet_when_the_dead_writer_had_nothing_outstanding(self) -> None:
+        checkpointer = self._finalizing_checkpointer(outstanding=False, exitcode=0)
+
+        checkpointer.finalize()
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("resume", [False, True])
+def test_checkpoint_overlap_restores_data_position_before_loading_weights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resume: bool
+) -> None:
+    checkpointer = _resume_checkpointer(str(tmp_path))
+    checkpointer.callbacks = None
+    checkpointer.config_checkpoint = SimpleNamespace(strict_resume=True, dcp_load_dedup=False, load_ema_to_reg=False)
+    source = SimpleNamespace(path=str(tmp_path), warm_start=False, backend_key=None) if resume else None
+    keys = {"model", "optim", "scheduler", "trainer", "dataloader"} if resume else set()
+    monkeypatch.setattr(checkpointer, "keys_to_resume_during_load", lambda: (keys, source))
+    monkeypatch.setattr(checkpointer, "_check_checkpoint_exists", lambda source: None)
+    monkeypatch.setattr(checkpointer, "_dataloader_pickle_to_load", lambda path, source: "rank_0.pkl")
+    monkeypatch.setattr(dcp_module.dist, "barrier", lambda: None)
+    monkeypatch.setattr(dcp_module.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(dcp_module.easy_io, "exists", lambda *args, **kwargs: True)
+    # The dataloader state is read as bytes and unpickled through the allow-list (_load_pkl).
+    monkeypatch.setattr(dcp_module.easy_io, "get", lambda *args, **kwargs: pickle.dumps({"cursor": 17}))
+    events: list[str] = []
+    monkeypatch.setattr(
+        checkpointer,
+        "get_storage_reader",
+        lambda path, source: SimpleNamespace(
+            key=Path(path).name, read_metadata=lambda: SimpleNamespace(state_dict_metadata={"iteration": None})
+        ),
     )
 
+    def load_state(state: dict[str, Any], *, storage_reader: Any, **kwargs: Any) -> None:
+        events.append(storage_reader.key)
+        if storage_reader.key == "trainer":
+            state["iteration"] = 128
 
-class _CallOnLoad:
-    def __init__(self, func: Any, *args: Any) -> None:
-        self.func = func
-        self.args = args
-
-    def __reduce__(self) -> tuple[Any, tuple[Any, ...]]:
-        return self.func, self.args
-
-
-def _marker_payload(marker: Path) -> _CallOnLoad:
-    return _CallOnLoad(builtins.exec, f"open({str(marker)!r}, 'w').write('loaded')")
-
-
-@pytest.fixture
-def _single_rank_cpu() -> Any:
-    """Resume as rank 0 of a single process, with the CUDA generator stubbed out for CPU-only machines."""
-    with (
-        patch.object(checkpoint.dist, "get_rank", return_value=0),
-        patch.object(checkpoint.dist, "barrier"),
-        patch("torch.cuda.get_rng_state", return_value=torch.zeros(16, dtype=torch.uint8)),
-        patch("torch.cuda.set_rng_state"),
-    ):
-        yield
-
-
-def _resume_handler(checkpointer_type: type, root: Path, keys: list[str], callbacks: Any = None) -> Any:
-    handler = object.__new__(checkpointer_type)
-    handler.callbacks = callbacks
-    handler.config_checkpoint = SimpleNamespace(
-        strict_resume=True, keys_to_skip_loading=[], dcp_load_dedup=False, load_ema_to_reg=False
+    monkeypatch.setattr(dcp_module.dcp, "load", load_state)
+    stub = SimpleNamespace(
+        state_dict=lambda: {}, load_state_dict=lambda state: SimpleNamespace(missing_keys=[], unexpected_keys=[])
     )
-    handler.save_s3_backend_key = None
-    source = SimpleNamespace(path=str(root), warm_start=False, backend_key=None, uses_object_store=False)
-    handler.keys_to_resume_during_load = MagicMock(return_value=(keys, source))
-    handler._check_checkpoint_exists = MagicMock()
-    return handler
-
-
-def _save_trainer(root: Path, rng_state: dict[str, torch.Tensor]) -> None:
-    trainer_state = {"grad_scaler": {"scale": 1024.0, "_growth_tracker": 2}, "iteration": 7, "rng_state_0": rng_state}
-    dcp.save(trainer_state, checkpoint_id=root / "trainer", no_dist=True)
-
-
-def _resume_trainer(checkpointer_type: type, root: Path) -> tuple[int, MagicMock]:
-    grad_scaler = MagicMock()
-    grad_scaler.state_dict.return_value = {"scale": 0.0, "_growth_tracker": 0}
-    handler = _resume_handler(checkpointer_type, root, ["trainer"])
-    return handler.load(MagicMock(), grad_scaler=grad_scaler), grad_scaler
-
-
-def _draws() -> list[tuple[float, float, float]]:
-    return [(torch.randn(1).item(), float(np.random.rand()), random.random()) for _ in range(3)]
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-@pytest.mark.usefixtures("_single_rank_cpu")
-@pytest.mark.parametrize("checkpointer_type", [checkpoint.DistributedCheckpointer, DistillCheckpointer])
-def test_trainer_resume_restores_rng_state(checkpointer_type: type, tmp_path: Path) -> None:
-    _save_trainer(tmp_path, get_rand_state_dict())
-    expected = _draws()
-
-    iteration, grad_scaler = _resume_trainer(checkpointer_type, tmp_path)
-
-    assert iteration == 7
-    grad_scaler.load_state_dict.assert_called_once_with({"scale": 1024.0, "_growth_tracker": 2})
-    assert _draws() == expected
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-@pytest.mark.usefixtures("_single_rank_cpu")
-@pytest.mark.parametrize("checkpointer_type", [checkpoint.DistributedCheckpointer, DistillCheckpointer])
-@pytest.mark.parametrize("prefix", ["numpy", "random"])
-def test_trainer_resume_rejects_rng_payload(checkpointer_type: type, prefix: str, tmp_path: Path) -> None:
-    marker = tmp_path / "marker"
-    payload = pickle.dumps(_marker_payload(marker))
-    rng_state = get_rand_state_dict()
-    rng_state[f"{prefix}_packed_len"] = torch.tensor(len(payload), dtype=torch.long)
-    rng_state[f"{prefix}_packed_bytes"] = torch.frombuffer(pad_packed_bytes(payload), dtype=torch.uint8)
-    _save_trainer(tmp_path, rng_state)
-
-    with pytest.raises(ValueError, match=r"Refusing to load checkpoint state 'rng_state_0' from '.*trainer'"):
-        _resume_trainer(checkpointer_type, tmp_path)
-
-    assert not marker.exists()
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-@pytest.mark.usefixtures("_single_rank_cpu")
-@pytest.mark.parametrize("checkpointer_type", [checkpoint.DistributedCheckpointer, DistillCheckpointer])
-def test_trainer_resume_rejects_value_payload(checkpointer_type: type, tmp_path: Path) -> None:
-    marker = tmp_path / "marker"
-    trainer_state = {"grad_scaler": {"scale": 1024.0, "_growth_tracker": 2}, "iteration": _marker_payload(marker)}
-    dcp.save(trainer_state, checkpoint_id=tmp_path / "trainer", no_dist=True)
-
-    with pytest.raises(CheckpointException) as excinfo:
-        _resume_trainer(checkpointer_type, tmp_path)
-
-    error = next(iter(excinfo.value.failures.values()))[0]
-    assert "Refusing to load checkpoint value 'iteration'" in str(error)
-
-    assert not marker.exists()
-
-
-def _dataloader_callbacks() -> tuple[MagicMock, MagicMock]:
-    state_callback = MagicMock(checkpoint_component="dataloader")
-    state_callback.has_checkpoint_state.return_value = True
-    callbacks = MagicMock()
-    callbacks._callbacks = [state_callback]
-    return callbacks, state_callback
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-@pytest.mark.usefixtures("_single_rank_cpu")
-@pytest.mark.parametrize("checkpointer_type", [checkpoint.DistributedCheckpointer, DistillCheckpointer])
-def test_dataloader_resume_round_trips_saved_state(checkpointer_type: type, tmp_path: Path) -> None:
-    callbacks, state_callback = _dataloader_callbacks()
-    handler = _resume_handler(checkpointer_type, tmp_path, ["dataloader"], callbacks)
-    state = {0: {"epoch": 2, "index": 41}, 3: {"epoch": 1, "index": 0}, "val": {"format": "lance", "workers": {}}}
-    (tmp_path / "dataloader").mkdir()
-    handler._save_as_pkl(state, str(tmp_path / "dataloader"))
-
-    handler.load(MagicMock())
-
-    state_callback.load_state_dict.assert_called_once_with(state)
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-@pytest.mark.usefixtures("_single_rank_cpu")
-@pytest.mark.parametrize("checkpointer_type", [checkpoint.DistributedCheckpointer, DistillCheckpointer])
-def test_dataloader_resume_rejects_payload(checkpointer_type: type, tmp_path: Path) -> None:
-    marker = tmp_path / "marker"
-    callbacks, state_callback = _dataloader_callbacks()
-    handler = _resume_handler(checkpointer_type, tmp_path, ["dataloader"], callbacks)
-    (tmp_path / "dataloader").mkdir()
-    (tmp_path / "dataloader" / "rank_0.pkl").write_bytes(pickle.dumps({0: _marker_payload(marker)}, protocol=2))
-
-    with pytest.raises(ValueError, match=r"Refusing to load checkpoint state 'dataloader' from '.*rank_0.pkl'"):
-        handler.load(MagicMock())
-
-    assert not marker.exists()
-    state_callback.load_state_dict.assert_not_called()
+    monkeypatch.setattr(dcp_module, "ModelWrapper", lambda model: stub)
+    monkeypatch.setattr(dcp_module, "_expand_loaded_kv_heads", lambda *args: None)
+    monkeypatch.setattr(
+        dcp_module,
+        "_DataloaderWrapper",
+        lambda callbacks: SimpleNamespace(
+            has_state=lambda: True, load_state_dict=lambda state: events.append("cursor")
+        ),
+    )
+    iteration = checkpointer.load(
+        stub, stub, stub, stub, on_data_state_loaded=lambda iteration: events.append(f"prefetch:{iteration}")
+    )
+    assert iteration == (128 if resume else 0)
+    assert events == (
+        ["cursor", "trainer", "prefetch:128", "model", "optim", "scheduler"] if resume else ["prefetch:0"]
+    )

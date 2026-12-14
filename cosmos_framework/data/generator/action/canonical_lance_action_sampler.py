@@ -14,10 +14,10 @@ from cosmos_framework.data.generator.action.canonical_lance_dataset import (
     CANONICAL_CAMERA_MASK_NATIVE_ACTION_KEY,
     CANONICAL_CAMERA_MASK_TRANSLATION_SCALE_KEY,
 )
-from cosmos_framework.data.generator.action.utils.action_processing import ActionNormalizer
-from cosmos_framework.data.generator.action.utils.domain_utils import get_domain_id
-from cosmos_framework.data.generator.action.utils.transforms import ActionTransformPipeline
-from cosmos_framework.data.generator.action.utils.unified_action_schema import UNIFIED_ACTION_DIM, UnifiedActionCodec
+from cosmos_framework.datasets.generator.action.utils.action_processing import ActionNormalizer
+from cosmos_framework.datasets.generator.action.utils.domain_utils import get_domain_id
+from cosmos_framework.datasets.generator.action.utils.transforms import ActionTransformPipeline
+from cosmos_framework.datasets.generator.action.utils.unified_action_schema import UNIFIED_ACTION_DIM, UnifiedActionCodec
 
 
 def _project_unified_camera_rows(

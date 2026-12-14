@@ -28,7 +28,7 @@ def dit_to_reasoner_module(name: str, model_type: str) -> str | None:
     ):
         return None
     if model_type == "cosmos3_edge":
-        from cosmos_framework.model.generator.reasoner.cosmos3_edge.modeling_cosmos3_edge import edge_flat_to_native_key
+        from cosmos_framework.model.reasoner.edge.modeling_cosmos3_edge import edge_flat_to_native_key
 
         return edge_flat_to_native_key(name)
     for source, target in (("to_q", "q_proj"), ("to_k", "k_proj"), ("to_v", "v_proj"), ("to_out", "o_proj")):
@@ -48,10 +48,10 @@ def make_empty_reasoner(checkpoint_dir: Path):
             case "cosmos3_omni":
                 return Qwen3VLForConditionalGeneration(Qwen3VLConfig.from_dict(config))
             case "cosmos3_edge":
-                from cosmos_framework.model.generator.reasoner.cosmos3_edge.configuration_cosmos3_edge import (
+                from cosmos_framework.model.reasoner.edge.configuration_cosmos3_edge import (
                     Cosmos3EdgeConfig,
                 )
-                from cosmos_framework.model.generator.reasoner.cosmos3_edge.modeling_cosmos3_edge import (
+                from cosmos_framework.model.reasoner.edge.modeling_cosmos3_edge import (
                     Cosmos3EdgeForConditionalGeneration,
                 )
 

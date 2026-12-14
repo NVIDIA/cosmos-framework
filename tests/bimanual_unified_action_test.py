@@ -140,7 +140,7 @@ class BimanualUnifiedActionTests(unittest.TestCase):
                 self.batch(content_crop_box=crop_box)
 
     def test_native_frame_is_padded_like_vllm_omni_and_cropped_to_aligned_content(self):
-        from cosmos_framework.model.generator.omni_mot_model import OmniMoTModel
+        from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline
 
         # vLLM-Omni pads the uploaded frame bottom/right to the tier canvas with
         # numpy, reflecting unless a pad reaches the content size, then encodes
@@ -157,7 +157,7 @@ class BimanualUnifiedActionTests(unittest.TestCase):
                 self.assertTrue(torch.equal(video[:, 0], torch.from_numpy(canvas).permute(2, 0, 1)))
                 self.assertEqual(batch["image_size"].tolist(), [[480, 832, height, width]])
                 latent = torch.zeros(1, 1, 1, 30, 52)
-                (cropped,) = OmniMoTModel._remove_padding_from_latent(model, [latent], [batch["image_size"]])
+                (cropped,) = MoTPipeline._remove_padding_from_latent(model, [latent], [batch["image_size"]])
                 self.assertEqual(tuple(cropped.shape[-2:]), latent_hw)
 
     def test_export_metadata_matches_the_consumer_contract(self):
@@ -272,7 +272,7 @@ class BimanualUnifiedActionTests(unittest.TestCase):
                     )
 
     def test_full_rollout_preserves_domain_transitions_inside_chunks(self):
-        from cosmos_framework.model.generator.omni_mot_causal_model import OmniMoTCausalModel
+        from cosmos_framework.data.generator.causal.batch_ops import ARActionBatchOps
 
         domain_names = ["agibotworld"] * 300 + ["camera_pose"] * 300 + ["agibotworld"] * 300
         payload = {
@@ -285,10 +285,10 @@ class BimanualUnifiedActionTests(unittest.TestCase):
         self.assertEqual(domains, [15] * 300 + [2] * 300 + [15] * 300)
         domain_tensor = torch.tensor(domains)
         self.assertEqual(
-            OmniMoTCausalModel._slice_action_domain_id(domain_tensor, 296, 304).tolist(), [15] * 4 + [2] * 4
+            ARActionBatchOps._slice_action_domain_id(domain_tensor, 296, 304).tolist(), [15] * 4 + [2] * 4
         )
         self.assertEqual(
-            OmniMoTCausalModel._slice_action_domain_id(domain_tensor, 596, 604).tolist(), [2] * 4 + [15] * 4
+            ARActionBatchOps._slice_action_domain_id(domain_tensor, 596, 604).tolist(), [2] * 4 + [15] * 4
         )
 
     def test_single_domain_can_use_the_record_domain(self):

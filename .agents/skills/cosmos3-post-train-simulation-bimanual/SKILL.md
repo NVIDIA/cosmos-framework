@@ -21,15 +21,15 @@ The worked chain starts from Cosmos3-Nano and runs Stage 0 through Stage 3.
 ## When to use this skill
 
 - Use to train Cosmos3-Nano-Sim-Bimanual from Cosmos3-Nano on a completed local training bundle with Cosmos Framework: validate the bundle, run Stage 0, continue through Stages 1 to 3, resume a stage and export the Stage 3 student.
-- Not for generating video with the released model or an exported student, see [cosmos3-inference-simulation-bimanual](../cosmos3-inference-simulation-bimanual/SKILL.md); not for generator or reasoner supervised fine-tuning, see [cosmos3-post-training](../cosmos3-post-training/SKILL.md); not for converting raw robot data into a training bundle (the Framework loader "does not provide a raw-robot-data-to-bundle conversion command", step 1); for the Auto and Sim-Transfer models, start at the entry skill [cosmos3-post-train-simulation](../cosmos3-post-train-simulation/SKILL.md).
+- Not for generating video with the released model or an exported student, see [cosmos3-inference-simulation-bimanual](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-bimanual/SKILL.md); not for generator or reasoner supervised fine-tuning, see [cosmos3-post-training](../cosmos3-post-training/SKILL.md); not for converting raw robot data into a training bundle (the Framework loader "does not provide a raw-robot-data-to-bundle conversion command", step 1); for the Auto and Sim-Transfer models, start at the entry skill [cosmos3-post-train-simulation](../cosmos3-post-train-simulation/SKILL.md).
 
 ## Choose your starting point
 
-| Goal                                | Start with                                               | Follow                                                         |
-| ----------------------------------- | -------------------------------------------------------- | -------------------------------------------------------------- |
-| Start a new four-stage training run | Cosmos3-Nano and a completed local bundle                | [Stage 0 Quickstart](#quickstart-train-stage-0)                |
-| Continue an existing chain          | Your completed stage checkpoint and saved configuration  | [Continue training](#continue-training)                        |
-| Generate video                      | Released Bimanual model or your exported Stage 3 student | [Inference](../cosmos3-inference-simulation-bimanual/SKILL.md) |
+| Goal                                | Start with                                               | Follow                                                                                                        |
+| ----------------------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| Start a new four-stage training run | Cosmos3-Nano and a completed local bundle                | [Stage 0 Quickstart](#quickstart-train-stage-0)                                                               |
+| Continue an existing chain          | Your completed stage checkpoint and saved configuration  | [Continue training](#continue-training)                                                                       |
+| Generate video                      | Released Bimanual model or your exported Stage 3 student | [Inference](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-bimanual/SKILL.md) |
 
 Use the [data contract](references/data-contract.md) for action meaning,
 normalization, timing and captions, and the [parameter guide](references/parameter-guide.md)
@@ -111,7 +111,7 @@ hf download nvidia/Cosmos3-Nano-Sim-Bimanual --include 'assets/training/agibot/*
 ```
 
 Prepare data using the [local bundle layout](references/data-contract.md#user-owned-local-bundle),
-[action schema](../cosmos3-inference-simulation-bimanual/references/unified-v1-action-schema.md) and
+[action schema](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-bimanual/references/unified-v1-action-schema.md) and
 [caption guide](references/caption-guide.md):
 
 1. Split source episodes before creating windows, keeping all windows from an
@@ -296,14 +296,14 @@ python -m cosmos_framework.scripts.export_model \
 
 This command selects student EMA explicitly. Preserve the selected variant and
 saved four-step schedule, and inspect the export's action metadata and local-path
-sanitization. Follow [inference](../cosmos3-inference-simulation-bimanual/SKILL.md#use-your-own-stage-3-checkpoint)
+sanitization. Follow [inference](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-bimanual/SKILL.md#use-your-own-stage-3-checkpoint)
 with that export. The released schema-5 example also uses four steps; preserve
 each export's exact saved ladder rather than assuming the schedules are identical.
 
 ## Run inference with your checkpoint
 
 With the Stage 3 student exported, follow "Use your own Stage 3 checkpoint" in the
-[Sim-Bimanual inference skill](../cosmos3-inference-simulation-bimanual/SKILL.md#use-your-own-stage-3-checkpoint).
+[Sim-Bimanual inference skill](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-bimanual/SKILL.md#use-your-own-stage-3-checkpoint).
 The same skill runs the released checkpoint.
 
 ## Troubleshooting
@@ -311,13 +311,13 @@ The same skill runs the released checkpoint.
 Start with the [troubleshooting reference](references/troubleshooting.md): its symptom table leads to the procedures
 for staged launch, training progress and checkpoint identity and state, and the failure playbook follows them. Runtime
 and access, input validation, generation and evaluation are in the inference skill's
-[troubleshooting reference](../cosmos3-inference-simulation-bimanual/references/troubleshooting.md). For environment
+[troubleshooting reference](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-bimanual/references/troubleshooting.md). For environment
 problems shared by all models, use [cosmos3-env-troubleshoot](../cosmos3-env-troubleshoot/SKILL.md).
 
 ## Reference files
 
 - [Training data contract and local bundle layout](references/data-contract.md)
-- [Unified action schema](../cosmos3-inference-simulation-bimanual/references/unified-v1-action-schema.md)
+- [Unified action schema](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-bimanual/references/unified-v1-action-schema.md)
 - [Caption preparation](references/caption-guide.md)
 - [Parameter guide](references/parameter-guide.md)
 - [Framework environment and workflow](references/environment.md#cosmos-framework)
@@ -336,11 +336,11 @@ problems shared by all models, use [cosmos3-env-troubleshoot](../cosmos3-env-tro
 
 ## Related skills
 
-| Skill                                                                                      | When to use                                                                                                                                 |
-| ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| [cosmos3-post-train-simulation](../cosmos3-post-train-simulation/SKILL.md)                 | Entry skill of the Simulation post-training row: routes to the Auto, Sim-Bimanual and Sim-Transfer block skills                             |
-| [cosmos3-inference-simulation-bimanual](../cosmos3-inference-simulation-bimanual/SKILL.md) | Inference with the released checkpoint or your exported Stage 3 student, held-out PSNR evaluation, the input contract and the action schema |
-| [cosmos3-inference-simulation](../cosmos3-inference-simulation/SKILL.md)                   | Entry skill of Simulation inference: model chooser, shared prerequisites, validation checklist                                              |
-| [cosmos3-post-training](../cosmos3-post-training/SKILL.md)                                 | Generator and reasoner supervised fine-tuning (SFT)                                                                                         |
-| [cosmos3-setup](../cosmos3-setup/SKILL.md)                                                 | Framework installation, environment setup, checkpoint download                                                                              |
-| [cosmos3-env-troubleshoot](../cosmos3-env-troubleshoot/SKILL.md)                           | Environment, installation and runtime errors                                                                                                |
+| Skill                                                                                                                                     | When to use                                                                                                                                 |
+| ----------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| [cosmos3-post-train-simulation](../cosmos3-post-train-simulation/SKILL.md)                                                                | Entry skill of the Simulation post-training row: routes to the Auto, Sim-Bimanual and Sim-Transfer block skills                             |
+| [cosmos3-inference-simulation-bimanual](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-bimanual/SKILL.md) | Inference with the released checkpoint or your exported Stage 3 student, held-out PSNR evaluation, the input contract and the action schema |
+| [cosmos3-inference-simulation](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation/SKILL.md)                   | Entry skill of Simulation inference: model chooser, shared prerequisites, validation checklist                                              |
+| [cosmos3-post-training](../cosmos3-post-training/SKILL.md)                                                                                | Generator and reasoner supervised fine-tuning (SFT)                                                                                         |
+| [cosmos3-setup](../cosmos3-setup/SKILL.md)                                                                                                | Framework installation, environment setup, checkpoint download                                                                              |
+| [cosmos3-env-troubleshoot](../cosmos3-env-troubleshoot/SKILL.md)                                                                          | Environment, installation and runtime errors                                                                                                |

@@ -3,8 +3,6 @@
 
 """Shipped Transfer specs and requests must build without errors or ignored-setting warnings."""
 
-import importlib.util
-import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,7 +16,6 @@ pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _COOKBOOK_SPECS = _REPO_ROOT / ".agents/skills/cookbooks/cosmos3/generator/transfer/specs"
-_SIM_TRANSFER_SKILL = _REPO_ROOT / ".agents/skills/cosmos3-inference-simulation-transfer"
 
 
 def _nano_model_config() -> SimpleNamespace:
@@ -28,25 +25,6 @@ def _nano_model_config() -> SimpleNamespace:
         resolution="720",
         video_temporal_causal=False,
         fixed_step_sampler_config=None,
-        tokenizer=SimpleNamespace(temporal_compression_factor=4),
-        vlm_config=SimpleNamespace(model_name="Qwen/Qwen3-VL-8B-Instruct"),
-        rectified_flow_inference_config=SimpleNamespace(scheduler_type="unipc"),
-    )
-
-
-def _sim_transfer_model_config() -> SimpleNamespace:
-    return SimpleNamespace(
-        action_gen=False,
-        sound_gen=False,
-        resolution="480",
-        video_temporal_causal=True,
-        causal_training_strategy="none",
-        simulation_mode=None,
-        fixed_step_sampler_config=SimpleNamespace(t_list=[1.0, 0.9375, 0.8333333333333334, 0.625]),
-        teacher_forcing_frames_per_chunk=1,
-        teacher_forcing_replay_policy=SimpleNamespace(
-            control_visibility="causal", controls_read_strict_past_clean_rgb=True, clean_pass_causality="frame"
-        ),
         tokenizer=SimpleNamespace(temporal_compression_factor=4),
         vlm_config=SimpleNamespace(model_name="Qwen/Qwen3-VL-8B-Instruct"),
         rectified_flow_inference_config=SimpleNamespace(scheduler_type="unipc"),
@@ -80,52 +58,6 @@ def test_cookbook_transfer_spec_builds_without_ignored_setting_warnings(
 
     assert not [w for w in warnings if w.startswith("[transfer]")]
     assert {"fps", "num_frames"} <= sample.requested_fields
-
-
-def _sim_transfer_requests(tmp_path: Path) -> list[Path]:
-    """Write the skill's official requests with prepare_hf_sample.py, on empty stand-in media."""
-    module_spec = importlib.util.spec_from_file_location(
-        "prepare_hf_sample", _SIM_TRANSFER_SKILL / "scripts/prepare_hf_sample.py"
-    )
-    assert module_spec is not None and module_spec.loader is not None
-    prepare_hf_sample = importlib.util.module_from_spec(module_spec)
-    module_spec.loader.exec_module(prepare_hf_sample)
-    requests: list[Path] = []
-    for example in ("example1", "example2"):
-        sample_dir = tmp_path / "sample" / example
-        sample_dir.mkdir(parents=True)
-        for suffix in (".mp4", "_depth.mp4", "_segmentation.mp4"):
-            (sample_dir / f"{example}{suffix}").touch()
-        prompt = sample_dir / f"{example}_upsampled_prompt.json"
-        prompt.write_text(json.dumps({"prompt": "a robot"}) if example == "example1" else "a street")
-        prepare_hf_sample.prepare(example, sample_dir, tmp_path / example)
-        requests += sorted((tmp_path / example / "requests").glob("*.json"))
-    return requests
-
-
-def test_sim_transfer_skill_requests_build_without_ignored_setting_warnings(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    requests = _sim_transfer_requests(tmp_path)
-    assert len(requests) == 6
-    # The skill's command: its defaults file plus these CLI flags.
-    cli = OmniSampleOverrides(
-        defaults_file=_SIM_TRANSFER_SKILL / "assets/sample_args.json",
-        autoregressive=True,
-        seed=2025,
-        num_steps=4,
-        guidance=1.0,
-        control_guidance=1.0,
-        prompt_upsampling=False,
-    )
-    warnings = _record_warnings(monkeypatch)
-    for request in requests:
-        for overrides in OmniSampleOverrides.from_files([request], overrides=cli):
-            overrides.output_dir = tmp_path / "out" / request.stem
-            overrides.download(overrides.output_dir / "inputs")
-            overrides.build_sample(model_config=_sim_transfer_model_config())
-
-    assert not [w for w in warnings if w.startswith("[transfer]")]
 
 
 @pytest.mark.parametrize(

@@ -15,13 +15,13 @@ from cosmos_framework.data.generator.action.lance.lance_action_dataset import (
     LanceActionSampleRequest,
 )
 from cosmos_framework.data.generator.action.unified_dataset import prepare_action_sample_for_schema
-from cosmos_framework.data.generator.action.utils.action_processing import (
+from cosmos_framework.datasets.generator.action.utils.action_processing import (
     ActionNormalizer,
     load_action_normalization_stats,
     resolve_action_normalization,
 )
-from cosmos_framework.data.generator.action.utils.transforms import ActionTransformPipeline
-from cosmos_framework.data.generator.action.utils.unified_action_schema import (
+from cosmos_framework.datasets.generator.action.utils.transforms import ActionTransformPipeline
+from cosmos_framework.datasets.generator.action.utils.unified_action_schema import (
     LEFT_OPENNESS,
     RIGHT_OPENNESS,
     UNIFIED_ACTION_DIM,

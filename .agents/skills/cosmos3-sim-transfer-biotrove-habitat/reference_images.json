@@ -1,0 +1,85 @@
+{
+  "dataset": "BGLab/BioTrove",
+  "dataset_url": "https://huggingface.co/datasets/BGLab/BioTrove",
+  "note": "local_id is the filename used in this recipe. photo_id is the BioTrove photograph. The download saves photo_url.",
+  "license_note": "license is the licence iNaturalist shows for the photograph, looked up on 2026-12-08. Check it again before you use a photograph.",
+  "images": [
+    {
+      "local_id": "83735",
+      "photo_id": 304441862,
+      "scientificName": "Pyrausta acrionalis",
+      "common_name": "Mint-loving Pyrausta Moth",
+      "family": "Crambidae",
+      "genus": "Pyrausta",
+      "species": "acrionalis",
+      "photo_url": "https://inaturalist-open-data.s3.amazonaws.com/photos/304441862/medium.jpg",
+      "license": "CC BY-NC"
+    },
+    {
+      "local_id": "85278",
+      "photo_id": 32978509,
+      "scientificName": "Sphingomorpha chlorea",
+      "common_name": "Sundowner moth",
+      "family": "Erebidae",
+      "genus": "Sphingomorpha",
+      "species": "chlorea",
+      "photo_url": "https://inaturalist-open-data.s3.amazonaws.com/photos/32978509/medium.jpg",
+      "license": "CC BY-NC"
+    },
+    {
+      "local_id": "80922",
+      "photo_id": 139958422,
+      "scientificName": "Paectes oculatrix",
+      "common_name": "Eyed Paectes Moth",
+      "family": "Euteliidae",
+      "genus": "Paectes",
+      "species": "oculatrix",
+      "photo_url": "https://inaturalist-open-data.s3.amazonaws.com/photos/139958422/medium.jpg",
+      "license": "CC BY-NC"
+    },
+    {
+      "local_id": "62819",
+      "photo_id": 4431481,
+      "scientificName": "Achaea janata",
+      "common_name": "Castor Semi-looper",
+      "family": "Erebidae",
+      "genus": "Achaea",
+      "species": "janata",
+      "photo_url": "https://inaturalist-open-data.s3.amazonaws.com/photos/4431481/medium.jpeg",
+      "license": "CC0"
+    },
+    {
+      "local_id": "84010",
+      "photo_id": 268357042,
+      "scientificName": "Renia flavipunctalis",
+      "common_name": "Yellow-spotted Renia",
+      "family": "Erebidae",
+      "genus": "Renia",
+      "species": "flavipunctalis",
+      "photo_url": "https://inaturalist-open-data.s3.amazonaws.com/photos/268357042/medium.jpeg",
+      "license": "CC0"
+    },
+    {
+      "local_id": "62652",
+      "photo_id": 20033086,
+      "scientificName": "Abraxas grossulariata",
+      "common_name": "Magpie Moth",
+      "family": "Geometridae",
+      "genus": "Abraxas",
+      "species": "grossulariata",
+      "photo_url": "https://inaturalist-open-data.s3.amazonaws.com/photos/20033086/medium.jpeg",
+      "license": "none shown on the photograph (its observation is CC BY-NC)"
+    },
+    {
+      "local_id": "81606",
+      "photo_id": 149082740,
+      "scientificName": "Parapoynx maculalis",
+      "common_name": "Polymorphic Pondweed Moth",
+      "family": "Crambidae",
+      "genus": "Parapoynx",
+      "species": "maculalis",
+      "photo_url": "https://inaturalist-open-data.s3.amazonaws.com/photos/149082740/medium.jpg",
+      "license": "CC0"
+    }
+  ]
+}

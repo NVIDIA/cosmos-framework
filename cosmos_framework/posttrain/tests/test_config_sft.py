@@ -47,7 +47,7 @@ def test_recipe_preflight_and_manifest(tmp_path: Path, monkeypatch: pytest.Monke
     from cosmos_framework.posttrain.control.recipe import sft_manifest
     from cosmos_framework.posttrain.entrypoints.sft import role_specs, validate_config
     from cosmos_framework.posttrain.utils import object_store
-    from cosmos_framework.utils.config import load_config
+    from cosmos_framework.configs.base.config import load_config
 
     data_root = "s3://test-bucket/sft" if remote else str(tmp_path)
     monkeypatch.setenv("SFT_DATA_ROOT", data_root)
@@ -208,7 +208,7 @@ def test_native_recipe_carries_the_canary_contract(
 ) -> None:
     """configs/sft_qwen3_vl_moe_native.py: sdpa, fusedadam, bf16 storage, and research document section 5's fields."""
     from cosmos_framework.posttrain.entrypoints.sft import validate_config
-    from cosmos_framework.utils.config import load_config
+    from cosmos_framework.configs.base.config import load_config
 
     model_dir = tmp_path / "model"
     model_dir.mkdir()
@@ -236,7 +236,7 @@ def test_validate_config_refuses_adamw_below_fp32_master_on_the_hf_seat(
     """The rounding mechanism is seat-agnostic: the dense HF recipe at a bfloat16 master (set, or unset and falling
     back to the model dtype) with adamw is refused; the recipe's own fp32 master is accepted."""
     from cosmos_framework.posttrain.entrypoints.sft import validate_config
-    from cosmos_framework.utils.config import load_config
+    from cosmos_framework.configs.base.config import load_config
 
     for split in ("train", "validation"):
         (tmp_path / f"{split}.jsonl").write_text("{}\n")
@@ -268,7 +268,7 @@ def _native_recipe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variant: str | None, opts: list[str] | None = None
 ) -> Any:
     """Load the native recipe as the entrypoint does; ``opts`` are passed as ``["--", *opts]`` (``make_setup``)."""
-    from cosmos_framework.utils.config import load_config
+    from cosmos_framework.configs.base.config import load_config
 
     model_dir = tmp_path / "model"
     model_dir.mkdir(exist_ok=True)
@@ -308,7 +308,7 @@ def test_native_recipe_records_the_backbone_decisions(
     assert rl.processor_kwargs["images_kwargs"]["size"]["longest_edge"] == 4194304 == 2048 * 2048
     assert rl.deterministic is False
     # The command line reaches them like any other field (one lever per arm).
-    from cosmos_framework.utils.config import load_config
+    from cosmos_framework.configs.base.config import load_config
 
     overridden = load_config(
         "cosmos_framework/posttrain/configs/sft_qwen3_vl_moe_native.py",
@@ -822,7 +822,7 @@ def test_decay_grouping_references_on_the_real_parameter_names() -> None:
     from transformers.trainer_pt_utils import get_parameter_names
 
     from cosmos_framework.posttrain.config.build import qwen_moe_decays
-    from cosmos_framework.utils.generator.optimizer import _build_params_with_metadata
+    from cosmos_framework.trainer.optimization.optimizer_factory import _build_params_with_metadata
 
     names = _qwen3_vl_moe_parameter_names()
     net = _module_with_parameters(names)
@@ -862,7 +862,7 @@ def test_warmup_cosine_schedule_matches_the_backbone_scheduler_and_reaches_the_o
 
     from cosmos_framework.posttrain.config.build import build_sft_lr_scheduler, warmup_cosine_factor
     from cosmos_framework.posttrain.config.sft import SFTLRScheduleConfig
-    from cosmos_framework.utils.functional.lr_scheduler import LambdaWarmUpCosineScheduler
+    from cosmos_framework.trainer.optimization.lr_scheduler import LambdaWarmUpCosineScheduler
 
     reference = LambdaWarmUpCosineScheduler(
         warm_up_steps=[1000], f_min=[0.1], f_max=[1.0], f_start=[0.01], cycle_lengths=[2847]

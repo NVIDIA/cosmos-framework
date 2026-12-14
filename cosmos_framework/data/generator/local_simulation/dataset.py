@@ -15,7 +15,7 @@ from typing import Any
 from omegaconf import OmegaConf
 from torch.utils.data import Dataset
 
-from cosmos_framework.data.generator.local_simulation.core import (
+from cosmos_framework.datasets.generator.local_simulation.core import (
     FORMAT_VERSION,
     LocalByteRangeBackend,
     decode_config,
@@ -29,7 +29,7 @@ def load_bundle_tokenizer(directory: str) -> Any:
     """Load the production Qwen tokenizer without HF or Cosmos cache access."""
     from transformers import Qwen2Tokenizer
 
-    from cosmos_framework.data.generator.processors import LLMTokenizerProcessor
+    from cosmos_framework.data.reasoner.processors.factory import LLMTokenizerProcessor
 
     return LLMTokenizerProcessor(Qwen2Tokenizer.from_pretrained(directory, local_files_only=True))
 
@@ -74,7 +74,7 @@ def _model_constructors(model: str) -> dict[str, type[Any]]:
         ]
     elif model == "auto":
         from cosmos_framework.data.generator.multiview.rig_sampler import ExplicitRigSampler
-        from cosmos_framework.model.generator.tokenizers.lidar.range_projection import LidarRangeProjectionConfig
+        from cosmos_framework.data.tokenizer.lidar.range_projection import LidarRangeProjectionConfig
 
         classes = [ExplicitRigSampler, LidarRangeProjectionConfig]
     else:
@@ -224,7 +224,7 @@ class LocalSimulationDataset(Dataset[dict[str, Any]]):
         config["tokenizer_config"] = tokenizer_config(self.root)
         pipeline: Any
         if model == "transfer":
-            from cosmos_framework.data.generator.indexed_transfer_webdataset_loader import IndexedTransferWebDataset
+            from cosmos_framework.datasets.generator.indexed_transfer_webdataset_loader import IndexedTransferWebDataset
 
             # The shared pipeline needs only these data policy attributes. Its
             # normal constructor resolves an S3 index, which is export-only.
@@ -252,14 +252,14 @@ class LocalSimulationDataset(Dataset[dict[str, Any]]):
 
     def materialize(self, record: dict[str, Any], draw_seed: int) -> dict[str, Any]:
         """Apply the model's production transforms to one captured local record."""
-        from cosmos_framework.data.generator.lance.sample_rng import isolated_sample_rng
+        from cosmos_framework.datasets.generator.lance.sample_rng import isolated_sample_rng
 
         pipeline = self._pipeline(record["stratum"])
         with isolated_sample_rng(draw_seed):
             if self.manifest["model"] == "transfer":
                 import random
 
-                from cosmos_framework.data.generator.indexed_transfer_webdataset_loader import (
+                from cosmos_framework.datasets.generator.indexed_transfer_webdataset_loader import (
                     _source_draw_seed,
                     transfer_sample_from_payloads,
                 )
@@ -301,9 +301,9 @@ class LocalSimulationDataset(Dataset[dict[str, Any]]):
                 sample["_action_family"] = record["stratum"]
                 sample["action_sampler_family"] = record["stratum"]
             elif self.manifest["model"] == "auto":
-                from cosmos_framework.data.generator.indexed_transfer_webdataset_loader import _IndexedTarSampleURL
-                from cosmos_framework.data.generator.lance.augment_timing import iter_augmented_with_timing
-                from cosmos_framework.data.generator.lance.sample_rng import LANCE_SAMPLE_RNG_SEED_KEY
+                from cosmos_framework.datasets.generator.indexed_transfer_webdataset_loader import _IndexedTarSampleURL
+                from cosmos_framework.datasets.generator.lance.augment_timing import iter_augmented_with_timing
+                from cosmos_framework.datasets.generator.lance.sample_rng import LANCE_SAMPLE_RNG_SEED_KEY
 
                 raw = {
                     key: local_path(self.root, asset["path"]).read_bytes() for key, asset in record["assets"].items()

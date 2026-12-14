@@ -667,7 +667,7 @@ def bundle_lidar_vae(
         from omegaconf import OmegaConf
 
         vae_path = str(OmegaConf.create({"vae_path": vae_path}).vae_path)
-    from cosmos_framework.model.generator.tokenizers.lidar.checkpoint import resolve_artifact_path
+    from cosmos_framework.checkpoint.tokenizer_lidar import resolve_artifact_path
 
     source = resolve_artifact_path(vae_path, lidar_tokenizer.get("bucket_name") or "")
     bundle_dir = output_dir / LIDAR_VAE_BUNDLE_DIR
@@ -696,8 +696,8 @@ def bundle_lidar_vae(
 
 def _default_lidar_vae_loader(lidar_tokenizer: dict[str, Any]) -> Callable[[str], Any]:
     """Load an artifact the way the LiDAR tokenizer does, with object-store credentials when remote."""
-    from cosmos_framework.model.generator.tokenizers.lidar.checkpoint import load_artifact
-    from cosmos_framework.model.generator.tokenizers.lidar.paths import s3_backend_args
+    from cosmos_framework.checkpoint.tokenizer_lidar import load_artifact
+    from cosmos_framework.runtime.io.tokenizer.lidar_paths import s3_backend_args
 
     def load(source: str) -> Any:
         backend_args = (

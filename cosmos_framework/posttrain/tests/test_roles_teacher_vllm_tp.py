@@ -9,7 +9,7 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("vllm")
 
-from cosmos_framework.utils.helper_test import RunIf
+from cosmos_framework.runtime.testing import RunIf
 from cosmos_framework.posttrain.schema import ObsBundle, Status, TeacherSignal, Trajectory, Transition
 
 TP = 2

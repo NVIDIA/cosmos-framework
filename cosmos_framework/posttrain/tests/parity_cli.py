@@ -74,7 +74,7 @@ def _toy_build_fixed_env():
 
 
 def _cosmos3_config(extra_overrides: list[str] | None = None):
-    from cosmos_framework.utils.config import load_config
+    from cosmos_framework.configs.base.config import load_config
     from cosmos_framework.posttrain.utils.dist import world_size_or_1
 
     # FSDP-shard the 8B across the torchrun world (pure data-parallel shard, like the DPO entry's

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from cosmos_framework.tools.flops.qwen3_vl import (
+from cosmos_framework.runtime.profiling.flops.qwen3_vl import (
     compute_attention_flops,
     compute_layernorm_flops,
     compute_mlp_flops,

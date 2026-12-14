@@ -71,7 +71,7 @@ def _build_net_to_diffusers_key_map(bf16_state_dict: dict[str, torch.Tensor]) ->
     framework map against that set keeps FP8 export aligned with framework loading,
     including future changes to the MoT network's internal module names.
     """
-    from cosmos_framework.inference.model import _diffusers_to_net_key
+    from cosmos_framework.checkpoint.formats.diffusers import _diffusers_to_net_key
 
     net_to_diffusers: dict[str, str] = {}
     for diffusers_key in bf16_state_dict:

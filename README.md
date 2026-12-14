@@ -146,7 +146,9 @@ tools) can load task-specific instructions for this repo from the bundled
 AgentSkills. Each skill is a self-contained `SKILL.md` that the agent
 invokes automatically when the user's request matches its description.
 
-Skills live in [`.agents/skills/`](./.agents/skills) (canonical) and are
+Find Generate Media, Reasoning, Transfer, NIM, Action and Simulation inference recipes in [the Cosmos skills directory](https://github.com/NVIDIA/cosmos/tree/main/skills). Framework setup and Simulation post-training recipes live in this repository.
+
+Framework skills live in [`.agents/skills/`](./.agents/skills) (canonical) and are
 mirrored under [`.claude/skills/`](./.claude/skills) for Claude Code:
 
 | Skill                                                                            | When it activates                                                                                                                        |

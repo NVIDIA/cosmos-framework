@@ -23,7 +23,7 @@ from transformers import AutoConfig, AutoTokenizer
 from cosmos_framework.inference.common.config import unstructure_config
 from cosmos_framework.inference.model import Cosmos3OmniModel
 from cosmos_framework.inference2.arch_mapping import read_model_arch
-from cosmos_framework.model.generator.omni_mot_model import OmniMoTModel
+from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline as OmniMoTModel
 from cosmos_framework.utils import log
 
 DEFAULT_SOUND_TOKENIZER_CONFIG = {

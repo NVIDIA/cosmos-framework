@@ -42,15 +42,15 @@ import torch.distributed as dist
 import torch.nn.functional as F
 import tyro
 
-from cosmos_framework.data.generator.action.utils.domain_utils import get_domain_id
-from cosmos_framework.data.generator.action.utils.pose_utils import (
+from cosmos_framework.datasets.generator.action.utils.domain_utils import get_domain_id
+from cosmos_framework.datasets.generator.action.utils.pose_utils import (
     build_abs_pose_from_components,
     convert_rotation,
     pose_abs_to_rel,
     pose_rel_to_abs,
 )
-from cosmos_framework.data.generator.action.utils.transforms import ActionTransformPipeline
-from cosmos_framework.data.generator.joint_dataloader import IterativeJointDataLoader
+from cosmos_framework.datasets.generator.action.utils.transforms import ActionTransformPipeline
+from cosmos_framework.datasets.generator.joint_dataloader import IterativeJointDataLoader
 from cosmos_framework.inference.args import GuidanceInterval, OmniSetupArgs, OmniSetupOverrides
 from cosmos_framework.inference.common.args import ConfigFileType, ConfigOverrides, tyro_cli
 from cosmos_framework.inference.common.config import deserialize_config, deserialize_config_dict, load_config
@@ -287,6 +287,30 @@ class _DummyDataset(torch.utils.data.IterableDataset):
         return iter(())
 
 
+def _place_observation_video(video: torch.Tensor, device: torch.device | str) -> torch.Tensor:
+    """Place a RoboLab observation video on the model device.
+
+    The video is one camera frame plus zero placeholder frames, and the model
+    only encodes frame 0, so the same uint8 tensor can be built on ``device``
+    by copying just frame 0 instead of the whole pageable clip (~40 MB per
+    request). The values are identical: frame 0 is copied as is and the other
+    frames are zeros either way. Returns the input unchanged when it does not
+    match that shape.
+    """
+    if (
+        not isinstance(video, torch.Tensor)
+        or video.ndim != 4
+        or video.dtype != torch.uint8
+        or video.device.type != "cpu"
+        or video.shape[1] < 2
+        or bool(video[:, 1:].any())
+    ):
+        return video
+    out = torch.zeros(video.shape, dtype=video.dtype, device=device)
+    out[:, :1] = video[:, :1].to(device)
+    return out
+
+
 @dataclass(frozen=True)
 class RobolabPolicyConfig:
     checkpoint_path: str
@@ -307,6 +331,8 @@ class RobolabPolicyConfig:
     action_space: ActionSpace = "joint_pos"
     use_state: bool = True
     history_length: int = 1
+    cudnn_deterministic: bool = True
+    cudnn_benchmark: bool = False
 
 
 class RobolabServerArgs(pydantic.BaseModel):
@@ -343,6 +369,8 @@ class RobolabServerArgs(pydantic.BaseModel):
     """Base generation seed used to initialize the request RNG."""
     deterministic_seed: bool = False
     """Use the same seed for every request. If false, advance a NumPy RNG seeded by --seed."""
+    cudnn_deterministic: bool = True
+    """Select deterministic cuDNN convolution kernels and disable cuDNN autotuning across restarts."""
     guidance: float = 3.0
     """Guidance scale for denoising."""
     guidance_interval: GuidanceInterval | None = None
@@ -435,6 +463,7 @@ class RobolabPolicyService:
         self.model.eval()
         assert isinstance(pipe.setup_args, OmniSetupArgs)
         self.setup_args: OmniSetupArgs = pipe.setup_args
+        self._video_device: torch.device | str = self.model.tensor_kwargs["device"]
 
         training_config = _load_training_config(self.setup_args, args.checkpoint_path)
         self._transform, inferred = self._build_transform(training_config, args)
@@ -461,6 +490,8 @@ class RobolabPolicyService:
             action_space=args.action_space,
             use_state=bool(args.use_state),
             history_length=int(args.history_length),
+            cudnn_deterministic=bool(torch.backends.cudnn.deterministic),
+            cudnn_benchmark=bool(torch.backends.cudnn.benchmark),
         )
         if self.cfg.history_length < (1 if self.cfg.use_state else 0):
             raise ValueError("--history-length must be >= 1 when --use-state is true")
@@ -478,7 +509,8 @@ class RobolabPolicyService:
             f"image={self.cfg.image_height}x{self.cfg.image_width} fps={self.cfg.conditioning_fps} "
             f"guidance={self.cfg.guidance} guidance_interval={self.cfg.guidance_interval} "
             f"num_steps={self.cfg.num_steps} shift={self.cfg.shift} "
-            f"seed={self.cfg.seed} deterministic_seed={self.cfg.deterministic_seed}"
+            f"seed={self.cfg.seed} deterministic_seed={self.cfg.deterministic_seed} "
+            f"cudnn_deterministic={self.cfg.cudnn_deterministic} cudnn_benchmark={self.cfg.cudnn_benchmark}"
         )
 
     def _build_setup_args(self, args: RobolabServerArgs, parallelism_overrides: dict[str, int]) -> OmniSetupArgs:
@@ -490,6 +522,7 @@ class RobolabPolicyService:
             "output_dir": args.output_dir or _DEFAULT_ROBOLAB_OUTPUT_DIR,
             "sampler": args.sampler,
             "guardrails": False,
+            "cudnn_deterministic": args.cudnn_deterministic,
             **parallelism_overrides,
         }
         if args.experiment is not None:
@@ -636,6 +669,7 @@ class RobolabPolicyService:
         sample = self._transform(sample, self.cfg.resolution)
         if isinstance(sample.get("ai_caption"), dict):
             sample["ai_caption"] = json.dumps(sample["ai_caption"])
+        sample["video"] = _place_observation_video(sample["video"], self._video_device)
         return sample
 
     def _generate(self, sample: dict[str, Any], seed: int) -> dict[str, Any]:

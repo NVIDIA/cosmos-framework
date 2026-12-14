@@ -13,8 +13,8 @@ from omegaconf.errors import InterpolationResolutionError, MissingMandatoryValue
 
 from cosmos_framework.configs.simulation.common.bimanual_profiles import EXPERIMENT_NAMES, LOCAL_EXPERIMENT_NAMES
 from cosmos_framework.configs.toml_config.sft_config import load_experiment_from_toml
-from cosmos_framework.model.generator.distillation.self_forcing_dmd import SelfForcingDMDModel
-from cosmos_framework.utils.config import load_config
+from cosmos_framework.trainer.pipelines.interactive.self_forcing_dmd import SelfForcingDMDExecutor as SelfForcingDMDModel
+from cosmos_framework.configs.base.config import load_config
 from cosmos_framework.utils.lazy_config import LazyConfig
 
 pytestmark = [pytest.mark.level(0), pytest.mark.gpus(0)]

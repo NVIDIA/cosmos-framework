@@ -1,0 +1,22 @@
+{
+    "num_steps": 35,
+    "guidance": 7.0,
+    "shift": 5.0,
+    "sigma_max": 80.0,
+    "normalize_cfg": false,
+    "autoregressive": false,
+    "negative_prompt": null,
+    "duration_template": null,
+    "resolution_template": null,
+    "negative_metadata_mode": "none",
+    "inverse_duration_template": "",
+    "inverse_resolution_template": "",
+    "negative_prompt_keep_metadata": false,
+    "fps": 16,
+    "num_frames": 81,
+    "video_save_quality": 10,
+    "image_save_quality": 95,
+    "enable_sound": false,
+    "max_pixels": 262144,
+    "padding_constant": 16
+}

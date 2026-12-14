@@ -33,9 +33,9 @@ import socket
 import pytest
 import torch
 
-from cosmos_framework.utils.config import load_config
+from cosmos_framework.configs.base.config import load_config
 from cosmos_framework.utils.lazy_config import instantiate
-from cosmos_framework.utils.helper_test import RunIf
+from cosmos_framework.runtime.testing import RunIf
 from cosmos_framework.posttrain.algorithm.dpo import dpo_objective
 from cosmos_framework.posttrain.model.cosmos3 import Cosmos3FlowPolicy, _require_cosmos3_condition
 
@@ -115,7 +115,7 @@ def _build_batch(
         "conditioning_fps": [torch.tensor([24.0]).to(device).to(torch.bfloat16) for _ in range(B)],
     }
     if cond_frames is not None:
-        from cosmos_framework.data.generator.sequence_packing import SequencePlan
+        from cosmos_framework.data.sequence_packing.common.sequence import SequencePlan
 
         batch["sequence_plan"] = [
             SequencePlan(has_text=True, has_vision=True, condition_frame_indexes_vision=list(cond_frames))

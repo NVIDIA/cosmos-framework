@@ -13,7 +13,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from cosmos_framework.data.generator.sequence_packing import SequencePlan
+from cosmos_framework.data.sequence_packing.common.sequence import SequencePlan
 from cosmos_framework.inference.args import TransferHintKey
 from cosmos_framework.inference.transfer import (
     _align_ar_frames_to_chunk_partition,
@@ -23,9 +23,10 @@ from cosmos_framework.inference.transfer import (
     build_control_cfg_postprocess,
     build_transfer_batch,
 )
-from cosmos_framework.model.generator.mot.diffusion_cache import DiffusionCache, _velocity_pathways
-from cosmos_framework.model.generator.omni_mot_model import OmniMoTModel, VelocityPostprocess
-from cosmos_framework.model.generator.utils.data_and_condition import GenerationDataClean
+from cosmos_framework.inference.optimization.diffusion_cache import DiffusionCache, _velocity_pathways
+from cosmos_framework.inference.sampling.velocity_postprocess import VelocityPostprocess
+from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline as OmniMoTModel
+from cosmos_framework.data.generator.conditioning.data_and_condition import GenerationDataClean
 
 
 @pytest.fixture(autouse=True)

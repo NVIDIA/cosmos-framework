@@ -8,7 +8,7 @@ subsequent stages use your selected EMA checkpoints.
 ## Prepare the converter
 
 Use the clean Framework checkout and environment from
-[setup](../../cosmos3-inference-simulation-transfer/references/setup.md), installed with that checkout's
+[setup](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/references/setup.md), installed with that checkout's
 lockfile. No separate historical checkout is needed. The helper checks the
 converter's SHA-256 and import location, then records the actual Framework
 commit and package versions in the conversion receipt. Keep the checkout
@@ -22,7 +22,7 @@ cd "$FRAMEWORK_DIR"
 source .venv/bin/activate
 ```
 
-Preserve the [native-library environment](../../cosmos3-inference-simulation-transfer/references/environment.md#complete-the-cuda-130-environment).
+Preserve the [native-library environment](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-transfer/references/environment.md#complete-the-cuda-130-environment).
 Before downloading model weights, check the converter and installed runtime:
 
 ```bash

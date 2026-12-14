@@ -1,6 +1,6 @@
 # Environment and model assets
 
-> **Skill note (not in the source):** the environment setup, model snapshots and execution modes sections of this page moved to the [Auto inference skill's environment and model assets](../../cosmos3-inference-simulation-auto/references/framework-runtime.md); the setup guide named below is introduced there. The paragraph below is the training-only close of the environment setup.
+> **Skill note (not in the source):** the environment setup, model snapshots and execution modes sections of this page moved to the [Auto inference skill's environment and model assets](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/framework-runtime.md); the setup guide named below is introduced there. The paragraph below is the training-only close of the environment setup.
 
 Training needs a multi-GPU allocation, working NCCL, and dataset/checkpoint paths
 accessible from every rank. Set `IMAGINAIRE_OUTPUT_ROOT` to your training-output

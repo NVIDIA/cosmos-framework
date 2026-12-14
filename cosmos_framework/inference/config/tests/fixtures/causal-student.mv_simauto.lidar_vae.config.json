@@ -1,0 +1,105 @@
+{
+  "apply_validity_mask": true,
+  "dtype": "float32",
+  "fps": 10.0,
+  "latent_channels": 128,
+  "network_config": {
+    "base_channels": 128,
+    "bottleneck_3d": true,
+    "bottleneck_3d_causal_time": true,
+    "bottleneck_3d_max_t": 32,
+    "bottleneck_3d_rope": true,
+    "circular_padding": true,
+    "decoder_depths": null,
+    "decoder_dilation": null,
+    "decoder_num_heads": null,
+    "decoder_temporal_upsample": null,
+    "depths": [
+      3,
+      3,
+      3,
+      3
+    ],
+    "dilation": [
+      1,
+      1,
+      1,
+      1
+    ],
+    "dropout": 0.0,
+    "formulation": "VAE",
+    "freeze_encoder": false,
+    "gradient_checkpointing": false,
+    "in_channels": 3,
+    "mapping_depth": 2,
+    "mask_as_input": false,
+    "mask_input_eps": 0.02,
+    "mask_input_min_value": -1.0,
+    "mlp_ratio": 3.0,
+    "num_heads": [
+      4,
+      4,
+      8,
+      8
+    ],
+    "out_channels": 3,
+    "out_patch_size": null,
+    "patch_size": [
+      2,
+      2
+    ],
+    "positional_embedding": "learnable_embedding",
+    "predict_validity": false,
+    "resolution": [
+      128,
+      1808
+    ],
+    "temporal_conv_kernel": 3,
+    "temporal_downsample": [
+      false,
+      false,
+      false
+    ],
+    "temporal_expand_wan_style": false,
+    "temporal_first_frame_special": false,
+    "temporal_mixer": "attention",
+    "temporal_upsample": [
+      false,
+      false,
+      false
+    ],
+    "window_size": [
+      5,
+      45
+    ],
+    "z_dim": 128
+  },
+  "range_projection": {
+    "azimuth_end_degrees": -180.0,
+    "azimuth_endpoint": false,
+    "azimuth_start_degrees": 180.0,
+    "coordinate_system": "x_forward_y_left_z_up",
+    "intensity_encoding": "unit",
+    "invalid_range_m": 0.0,
+    "max_range_m": 100.0,
+    "min_range_m": 5.0,
+    "model_width": 1808,
+    "model_width_transform": "circular_pad",
+    "native_height": 128,
+    "native_width": 3600,
+    "return_selection": "nearest",
+    "semantic_height": 128,
+    "semantic_width": 1800,
+    "sensor": "pandar128",
+    "validity_threshold": 0.5
+  },
+  "sample_posterior": false,
+  "spatial_compression": [
+    16,
+    16
+  ],
+  "streaming_chunk_frames": 20,
+  "streaming_context_frames": 21,
+  "temporal_compression_factor": 1,
+  "_fixture": "nvidia/Cosmos3-Nano-Sim-Auto 612c1ce317e lidar_vae/config.json (the bundled V1 LiDAR tokenizer document), verbatim: the admission's range-projection cross-check (loading/lidar.py published_lidar_tokenizer_settings) reads it"
+}

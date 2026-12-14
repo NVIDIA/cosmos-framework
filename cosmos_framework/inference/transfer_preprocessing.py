@@ -14,8 +14,8 @@ import torch
 import torchvision.transforms.functional as TF
 from PIL import Image
 
-from cosmos_framework.data.generator.utils import VIDEO_RES_SIZE_INFO
-from cosmos_framework.utils.generator.host_threads import host_threads_per_local_rank, torch_host_threads
+from cosmos_framework.inference.preprocessing.resolution_presets import VIDEO_RES_SIZE_INFO
+from cosmos_framework.runtime.device import host_threads_per_local_rank, torch_host_threads
 
 TransferPixelModality = Literal["rgb", "depth", "seg", "edge", "blur"]
 _TRAINED_ASPECT_RATIOS: tuple[str, ...] = ("1,1", "4,3", "3,4", "16,9", "9,16")

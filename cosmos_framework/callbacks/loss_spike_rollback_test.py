@@ -212,8 +212,8 @@ def test_native_scheduler_container_reports_backoff_and_recovery(kind):
     model.add_module("net", nn.Sequential(nn.Linear(8, 8), nn.Linear(8, 8)))
     model.cuda()
     if kind == "generator":
-        from cosmos_framework.utils.generator.optimizer import LRSchedulersContainer
-        from cosmos_framework.utils.generator.optimizer import OptimizersContainer as GeneratorOptimizersContainer
+        from cosmos_framework.trainer.optimization.optimizer_factory import LRSchedulersContainer
+        from cosmos_framework.trainer.optimization.optimizer_factory import OptimizersContainer as GeneratorOptimizersContainer
 
         optimizer = GeneratorOptimizersContainer(model, "adamw", fused=True, lr=0.01, lr_multipliers={"bias": 0.25})
         scheduler = LRSchedulersContainer(optimizer, "constant")

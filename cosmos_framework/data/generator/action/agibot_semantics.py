@@ -21,8 +21,8 @@ from cosmos_framework.data.generator.action.embodiment_c_fk import (
     extract_fk_transforms_from_link_poses,
     extract_gripper_states,
 )
-from cosmos_framework.data.generator.action.utils.action_spec import ActionSpec, Gripper, Pos, Rot, build_action_spec
-from cosmos_framework.data.generator.action.utils.pose_utils import PoseConvention, convert_rotation, pose_abs_to_rel
+from cosmos_framework.datasets.generator.action.utils.action_spec import ActionSpec, Gripper, Pos, Rot, build_action_spec
+from cosmos_framework.datasets.generator.action.utils.pose_utils import PoseConvention, convert_rotation, pose_abs_to_rel
 
 AGIBOT_LEFT_HAND_VIEW = "observation.images.hand_left"
 

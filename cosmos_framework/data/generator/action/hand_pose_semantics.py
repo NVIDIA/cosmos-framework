@@ -20,12 +20,12 @@ from cosmos_framework.data.generator.action.hand_pose_dataset_config import (
     ROTATION_FORMAT_DIM,
     WRIST_JOINT_IDX,
 )
-from cosmos_framework.data.generator.action.utils.action_processing import (
+from cosmos_framework.datasets.generator.action.utils.action_processing import (
     ActionNormalizationMethod,
     ActionNormalizer,
     load_action_normalizer,
 )
-from cosmos_framework.data.generator.action.utils.pose_utils import (
+from cosmos_framework.datasets.generator.action.utils.pose_utils import (
     RotationConvention,
     build_abs_pose_from_components,
     pose_abs_to_rel,
