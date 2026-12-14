@@ -179,10 +179,10 @@ def _load_native_pipeline(
     init_script()
     import tempfile
 
-    from cosmos_framework.inference.preprocessing.omni_requests import OmniSetupOverrides
-    from cosmos_framework.inference.preprocessing.requests import sample_output_dir
     from cosmos_framework.inference.common.init import init_output_dir
     from cosmos_framework.inference.model import _diffusers_to_net_key
+    from cosmos_framework.inference.preprocessing.omni_requests import OmniSetupOverrides
+    from cosmos_framework.inference.preprocessing.requests import sample_output_dir
     from cosmos_framework.inference.runner import create_inferencer
 
     checkpoint_path = Path(checkpoint_path)
