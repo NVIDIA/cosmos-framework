@@ -78,11 +78,11 @@ PY
 
 Conversion runs on CPU. Allocate 160 GiB of host memory and disk space for the
 Nano source, auxiliary cache and converted output. The DCP root contains
-`model/.metadata`, model shards and `model/config.json`. The native converter
-also derives the audio checkpoint and configuration under
-`NANO_HF_DIR/sound_tokenizer/` for Stage 0. Use the writable local source
-directory from the command above. A conversion by catalog name leaves the
-shared download cache untouched. Its text tokenizer is available at
+`model/.metadata`, model shards and `model/config.json`. The generic converter
+leaves the input snapshot unchanged. For Stage 0, `prepare_nano_dcp.py`
+creates the native audio checkpoint and configuration in the fresh local
+`NANO_HF_DIR/sound_tokenizer/` directory and records both files in the receipt.
+Keep that local snapshot for training. Its text tokenizer is available at
 `NANO_HF_DIR/text_tokenizer/`.
 
 > **Skill note (not in the source):** measured in four conversions on a host with 1 TB of memory: the command writes a DCP of about 30 GB; it takes 4 min 0 s to 4 min 30 s in the three conversions that time it; peak resident memory is about 37 GiB in the one conversion that records it (`/usr/bin/time -v`). No host with less memory is measured.

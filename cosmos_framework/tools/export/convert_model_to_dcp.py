@@ -23,7 +23,6 @@ from torch.distributed.checkpoint.filesystem import FileSystemWriter
 
 from cosmos_framework.checkpoint.dcp import CustomSavePlanner
 from cosmos_framework.checkpoint.formats.diffusers import DiffusersSnapshot
-from cosmos_framework.checkpoint.tokenizer_avae import materialize_source_avae_if_present
 from cosmos_framework.inference.loading.settings import published_inference_config
 from cosmos_framework.inference.preprocessing.omni_requests import OmniSetupOverrides
 from cosmos_framework.inference.preprocessing.requests import (
@@ -73,7 +72,6 @@ def convert_model_to_dcp(args: Args):
     dcp.save(state_dict=state_dict, storage_writer=storage_writer, planner=CustomSavePlanner())
     source_model.copy_source_checkpoint_json(hf_path, args.output_path)
     source_model.write_source_config(args.output_path / "model", hf_model_dict)  # legacy: hf_config.save_pretrained
-    materialize_source_avae_if_present(hf_path, managed_snapshot=checkpoint_config.checkpoint_hf is not None)
     print(f"Saved checkpoint to {args.output_path}")
 
 

@@ -172,23 +172,28 @@ class ConversionReceiptTest(unittest.TestCase):
     def native_conversion(self, command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
         if command[0] == "git":
             return subprocess.CompletedProcess(command, 0)
-        self.assertEqual(
-            command[1:], ["-m", prep.CONVERTER_MODULE, "--checkpoint-path", str(self.source), "-o", str(self.output)]
-        )
         self.assertEqual(kwargs["cwd"], self.framework)
+        self.assertIs(kwargs["check"], True)
         environment = kwargs["env"]
         assert isinstance(environment, dict)
         for key, value in prep.CONVERTER_ENV.items():
             self.assertEqual(environment[key], value)
+        if command[1] == "-c":
+            self.assertIn("materialize_avae_checkpoint", command[2])
+            self.assertEqual(command[3:], [str(self.source / "sound_tokenizer")])
+            for name in prep.DERIVED_AUDIO:
+                path = self.source / name
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(b"derived-audio-fixture")
+            return subprocess.CompletedProcess(command, 0)
+        self.assertEqual(
+            command[1:], ["-m", prep.CONVERTER_MODULE, "--checkpoint-path", str(self.source), "-o", str(self.output)]
+        )
         model = self.output / "model"
         model.mkdir(parents=True)
         (model / ".metadata").write_bytes(b"DCP metadata fixture")
         (model / "__0_0.distcp").write_bytes(b"converted-weight-fixture")
         (model / "config.json").write_text("{}\n")
-        for name in prep.DERIVED_AUDIO:
-            path = self.source / name
-            path.parent.mkdir(exist_ok=True)
-            path.write_bytes(b"derived-audio-fixture")
         return subprocess.CompletedProcess(command, 0)
 
     def run_fixture_conversion(self) -> None:
@@ -248,13 +253,11 @@ class ConversionReceiptTest(unittest.TestCase):
             receipt_path.write_text(json.dumps(receipt))
             prep.verify(self.output)
 
-    def test_incomplete_audio_after_fallback_writes_no_receipt(self) -> None:
+    def test_incomplete_recipe_audio_writes_no_receipt(self) -> None:
         def partial_conversion(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
-            if "-c" in command:
-                self.assertIn("materialize_avae_checkpoint", command[2])
-                return subprocess.CompletedProcess(command, 0)
             result = self.native_conversion(command, **kwargs)
-            (self.source / next(iter(prep.DERIVED_AUDIO))).unlink()
+            if command[1] == "-c":
+                (self.source / next(iter(prep.DERIVED_AUDIO))).unlink()
             return result
 
         with (
