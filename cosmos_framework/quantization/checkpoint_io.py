@@ -99,8 +99,8 @@ def _materialize_reasoner_visual_encoder(model) -> None:
         ensure_vision_tower()
 
 
-def load_transformer(model_name_or_path: str):
-    """Load the Cosmos3 model through the native ``Inferencer``; returns ``(pipeline, sampler, transformer_dir)``."""
+def _load_executor(model_name_or_path: str):
+    """Load the Cosmos3 model through the native ``Inferencer``; returns ``(executor, transformer_dir)``."""
     from cosmos_framework.inference.preprocessing.omni_requests import OmniSetupOverrides
     from cosmos_framework.inference.runner import create_inferencer
 
@@ -124,7 +124,13 @@ def load_transformer(model_name_or_path: str):
     inferencer.load_published(setup_args)
     executor = inferencer.executor
     _materialize_reasoner_visual_encoder(executor.pipeline)
-    return executor.pipeline, executor.fixed_step_sampler or executor.sampler, transformer_dir
+    return executor, transformer_dir
+
+
+def load_transformer(model_name_or_path: str):
+    """Load the Cosmos3 model; returns ``(pipeline, transformer_dir)``. The samplers live on the executor."""
+    executor, transformer_dir = _load_executor(model_name_or_path)
+    return executor.pipeline, transformer_dir
 
 
 def load_legacy_scheduler(input_dir: str | Path):
