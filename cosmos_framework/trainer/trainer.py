@@ -15,9 +15,11 @@ Process-level setup (distributed init, seed, cudnn, job directory, one_logger) i
 cosmos_framework.runtime.launch.init_runtime(config) before constructing the trainer.
 """
 
+import contextlib
 import datetime
 import functools
 import os
+import random
 import signal
 import time
 from collections import deque
@@ -25,6 +27,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+import numpy as np
 import torch
 import torch.distributed as dist
 import torch.utils.data
@@ -458,6 +461,29 @@ def validate_lr_schedule_horizon(scheduler: Any, remaining_steps: int, strict: b
                         f"{message}. Otherwise the run stops with an error at scheduler step {total + 1}, "
                         "before the end-of-run checkpoint."
                     )
+
+
+@contextlib.contextmanager
+def seeded_validation_rng(seed: int | None) -> Iterator[None]:
+    """Seed the Python, NumPy and torch RNGs (``seed`` + rank) inside the block and restore their state after it.
+
+    ``seed=None`` is a no-op, so validation keeps drawing from the training RNG.
+    """
+    if seed is None:
+        yield
+        return
+    python_state, numpy_state = random.getstate(), np.random.get_state()
+    try:
+        # fork_rng restores the CPU and every visible CUDA device RNG state, including on error.
+        with torch.random.fork_rng(devices=list(range(torch.cuda.device_count()))):
+            rank_seed = seed + distributed.get_rank()
+            random.seed(rank_seed)
+            np.random.seed(rank_seed)
+            torch.manual_seed(rank_seed)
+            yield
+    finally:
+        random.setstate(python_state)
+        np.random.set_state(numpy_state)
 
 
 class Trainer:
@@ -1495,6 +1521,10 @@ class Trainer:
             dataloader_val (torch.utils.data.DataLoader): The validation data loader.
             iteration (int): Current iteration number.
         """
+        with seeded_validation_rng(getattr(self.config.trainer, "validation_seed", None)):
+            self._validate(dataloader_val, iteration)
+
+    def _validate(self, dataloader_val: torch.utils.data.DataLoader, iteration: int) -> None:
         self.callbacks.on_validation_start(self.executor.pipeline, dataloader_val, iteration=iteration)
         self.executor.pipeline.eval()
         max_val_iter = self.config.trainer.max_val_iter

@@ -82,3 +82,18 @@ def test_training_owner_restores_the_process_generators() -> None:
     torch_after, py_after, np_after = _states()
     assert torch.equal(torch_before, torch_after) and py_after == py_before
     assert np.array_equal(np_before[1], np_after[1]) and np_before[2:] == np_after[2:]
+
+
+def test_validation_step_returns_the_training_objective_without_gradients() -> None:
+    executor = object.__new__(MoTPipelineExecutor)
+    calls: list[tuple[Any, int, bool]] = []
+    result = ({"loss": torch.ones(())}, torch.ones(()))
+
+    def _training_step(data_batch: Any, iteration: int) -> Any:
+        calls.append((data_batch, iteration, torch.is_grad_enabled()))
+        return result
+
+    executor.training_step = _training_step  # type: ignore[method-assign]
+    batch = {"x": torch.zeros(1)}
+    assert executor.validation_step(batch, 5) is result
+    assert calls == [(batch, 5, False)]

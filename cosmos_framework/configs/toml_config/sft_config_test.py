@@ -313,6 +313,14 @@ class TestEndToEndLoader:
 
         assert config.custom == {}
 
+    def test_validation_seed_reaches_the_trainer_config(self, tmp_path: Path, _dummy_recipe_env: None) -> None:
+        toml_path = tmp_path / "validation_seed.toml"
+        toml_path.write_text(_BASE_TOML + "\n[trainer]\nvalidation_seed = 2026\n")
+        assert _load_or_skip(toml_path).trainer.validation_seed == 2026
+
+        toml_path.write_text(_BASE_TOML)
+        assert _load_or_skip(toml_path).trainer.validation_seed is None
+
 
 # --------------------------------------------------------------------------- #
 # 4. Every shipped example TOML validates + builds overrides                   #
