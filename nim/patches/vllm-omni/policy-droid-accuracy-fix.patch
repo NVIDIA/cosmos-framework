@@ -1,0 +1,16 @@
+diff --git a/vllm_omni/diffusion/models/cosmos3/pipeline_cosmos3.py b/vllm_omni/diffusion/models/cosmos3/pipeline_cosmos3.py
+index b4c8536..2a20082 100644
+--- a/vllm_omni/diffusion/models/cosmos3/pipeline_cosmos3.py
++++ b/vllm_omni/diffusion/models/cosmos3/pipeline_cosmos3.py
+@@ -1853,7 +1853,10 @@ class Cosmos3OmniDiffusersPipeline(
+             velocity_mask=velocity_mask,
+             image_latent=image_latent,
+             condition_latents=condition_latents,
+-            guidance_interval=None,
++            # DROID policy accuracy fix
++            guidance_interval=(960.0, 1001.0)
++            if (sp.extra_args or {}).get("domain_name", ROBOLAB_DEFAULT_DOMAIN_NAME) == "droid_lerobot"
++            else None,
+             raw_action_dim=raw_action_dim,
+             scheduler=scheduler,
+             session_id=session_id,

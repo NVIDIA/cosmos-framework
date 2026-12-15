@@ -1,0 +1,36 @@
+diff --git a/av/stream.py b/av/stream.py
+index 2d087c8..de2db0a 100644
+--- a/av/stream.py
++++ b/av/stream.py
+@@ -305,6 +305,20 @@ class Stream:
+         media_type = lib.av_get_media_type_string(self.ptr.codecpar.codec_type)
+         return "unknown" if media_type == cython.NULL else media_type
+
++    @property
++    def codec_name(self):
++        """The canonical codec name from the container's codec parameters.
++
++        Unlike ``codec_context.name``, this remains available when FFmpeg was
++        deliberately built without a software decoder for the stream codec.
++        """
++        desc: cython.pointer[cython.const[lib.AVCodecDescriptor]] = (
++            lib.avcodec_descriptor_get(self.ptr.codecpar.codec_id)
++        )
++        if desc == cython.NULL:
++            return None
++        return desc.name
++
+
+ @cython.final
+ @cython.cclass
+diff --git a/av/stream.pyi b/av/stream.pyi
+index 492cf41..7f80a50 100644
+--- a/av/stream.pyi
++++ b/av/stream.pyi
+@@ -60,5 +60,6 @@ class Stream:
+     language: str | None
+     type: Literal["video", "audio", "data", "subtitle", "attachment", "unknown"]
++    codec_name: str | None
+
+     # From context
+     codec_tag: str

@@ -1,0 +1,4 @@
+# Linux CPython 3.12 wheels for x86_64 and aarch64, respectively.
+onnxruntime-gpu==1.32.0 \
+    --hash=sha256:09637f3e38a1addc308dec5ef825a36eeb786e9615f45ec76aa29909df5cdd36 \
+    --hash=sha256:44c135429a1a24a5b7fa417dc0164164c34aadc1c6c03273a5b918a1339530f2

@@ -1,0 +1,3225 @@
+diff --git a/vllm/multimodal/encoder_budget.py b/vllm/multimodal/encoder_budget.py
+index 32db904bfa..bd0551bc89 100644
+--- a/vllm/multimodal/encoder_budget.py
++++ b/vllm/multimodal/encoder_budget.py
+@@ -115,10 +115,10 @@ class MultiModalBudget:
+         }
+ 
+         # Encoder budget is computed from all active modalities (including
+-        # embedding-only ones that need encoder cache space).
+         encoder_compute_budget, encoder_cache_size = compute_mm_encoder_budget(
+             scheduler_config,
+             active_mm_max_toks_per_item,
++            mm_limits,
+         )
+ 
+         self.encoder_compute_budget = encoder_compute_budget
+diff --git a/vllm/v1/core/encoder_cache_manager.py b/vllm/v1/core/encoder_cache_manager.py
+index 24cf609d22..86442eb378 100644
+--- a/vllm/v1/core/encoder_cache_manager.py
++++ b/vllm/v1/core/encoder_cache_manager.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++import os
+ from collections import OrderedDict
+ from collections.abc import Mapping
+ from typing import TYPE_CHECKING
+@@ -293,6 +294,70 @@ class EncoderCacheManager:
+         for input_id in list(self.get_cached_input_ids(request)):
+             self.free_encoder_input(request, input_id)
+ 
++    def evict_unreferenced(self, mm_hash: str) -> bool:
++        """Physically evict an entry whose reference set is empty.
++
++        Entries in `freeable` are by construction unreferenced. Popping one
++        here appends its mm_hash to `freed`, so the next SchedulerOutput
++        (via `get_freed_mm_hashes`) tells the model runner to drop the GPU
++        tensor. Without this, an unreferenced entry stays GPU-resident until
++        `can_allocate` runs out of `num_free_slots` — which, with the
++        streaming-inflated cache size, can exceed physical GPU headroom.
++
++        Returns True if the entry existed and was evicted.
++        """
++        num_embeds = self.freeable.pop(mm_hash, None)
++        if num_embeds is None:
++            return False
++        del self.cached[mm_hash]
++        self.freed.append(mm_hash)
++        self.num_free_slots += num_embeds
++        return True
++
++    def free_and_evict(self, request: Request) -> None:
++        """`free()` plus immediate physical eviction of zero-ref entries.
++
++        Used when a streaming session (persistent encoder cache) finishes or
++        is aborted: its per-frame entries are content-unique and skipped by
++        the per-step free path, so parking them in `freeable` retains
++        ~one vision embedding per pushed frame of GPU memory across sessions
++
++        The ids are snapshotted (as in `free()`): `get_cached_input_ids`
++        returns the live `request_cached_ids` set and `free_encoder_input`
++        discards from it, so iterating it directly raises "Set changed size
++        during iteration". Resolve the identifier before freeing, too --
++        freeing can drop the request's last id and take the entry with it.
++        """
++        for input_id in list(self.get_cached_input_ids(request)):
++            identifier = request.mm_features[input_id].identifier
++            self.free_encoder_input(request, input_id)
++            self.evict_unreferenced(identifier)
++
++    def drop_input_id(self, request_id: str, removed_input_id: int) -> None:
++        """Reindex cached ids after `mm_features[removed_input_id]` is deleted.
++
++        `request_cached_ids` holds absolute indices into `request.mm_features`.
++        Streaming eviction physically removes evicted features from that list,
++        so every surviving id above the removed one must shift down by one --
++        otherwise it dereferences the wrong feature (freeing a live frame's
++        embedding) or runs off the end (IndexError at teardown).
++
++        Only `request_cached_ids` is index-keyed; `cached`/`freeable`/`freed`
++        key on the stable `mm_hash` and need no adjustment.
++        """
++        ids = self.request_cached_ids.get(request_id)
++        if not ids:
++            return
++        shifted = {
++            input_id - 1 if input_id > removed_input_id else input_id
++            for input_id in ids
++            if input_id != removed_input_id
++        }
++        if shifted:
++            self.request_cached_ids[request_id] = shifted
++        else:
++            del self.request_cached_ids[request_id]
++
+     def get_freed_mm_hashes(self) -> list[str]:
+         """Get and clear the list of recently freed encoder cache entries.
+ 
+@@ -316,6 +381,7 @@ class EncoderCacheManager:
+ def compute_mm_encoder_budget(
+     scheduler_config: "SchedulerConfig",
+     mm_max_toks_per_item: Mapping[str, int],
++    mm_max_items_per_prompt: Mapping[str, int] | None = None,
+ ) -> tuple[int, int]:
+     """Compute the encoder cache budget based on the model and scheduler
+     configurations for a multimodal model.
+@@ -324,6 +390,12 @@ def compute_mm_encoder_budget(
+         scheduler_config: Scheduler configuration.
+         mm_max_toks_per_item: The maximum number of tokens per item for each
+             non-text modality.
++        mm_max_items_per_prompt: Optional per-modality concurrent-items cap
++            (from `limit_mm_per_prompt`). When set AND the streaming feature
++            is enabled (COSMOS3_STREAMING__ENABLED), the cache is floored to hold
++            the full image working set at once plus 30% headroom — required
++            by streaming sessions whose persistent encoder cache must keep
++            every retained frame's embeddings across re-prefill events.
+ 
+     Returns:
+         - Compute budget for encoder execution, measured in number of tokens
+@@ -360,6 +432,36 @@ def compute_mm_encoder_budget(
+         scheduler_config.encoder_cache_size, max_tokens_per_mm_item
+     )
+ 
++    # Streaming-aware floor: streaming sessions pin every retained frame's
++    # embeddings in the encoder cache across re-prefill events, so the cache
++    # must hold the full image working set at once (plus 30% headroom).
++    # Gated on the streaming feature actually being enabled: raising the
++    # budget disables the cache's only eviction trigger (capacity pressure),
++    # so on a non-streaming server it turns cross-request embedding reuse
++    # into an unbounded GPU leak. Image modality only: streaming ingests
++    # frames as image items, and an unset video limit falls back to a huge
++    # default that would inflate the floor by orders of magnitude.
++    streaming_enabled = os.environ.get(
++        "COSMOS3_STREAMING__ENABLED", ""
++    ).strip().lower() in ("1", "true", "yes", "on")
++    if streaming_enabled and mm_max_items_per_prompt:
++        streaming_floor = mm_max_items_per_prompt.get(
++            "image", 0
++        ) * mm_max_toks_per_item.get("image", 0)
++        streaming_floor = (streaming_floor * 13) // 10  # 30% headroom
++        if streaming_floor > encoder_cache_size:
++            logger.info(
++                "Raising encoder_cache_size from %d to %d to accommodate "
++                "the streaming image working set (image items=%s, "
++                "toks_per_image=%s). Required by streaming sessions "
++                "with persistent encoder cache.",
++                encoder_cache_size,
++                streaming_floor,
++                mm_max_items_per_prompt.get("image", 0),
++                mm_max_toks_per_item.get("image", 0),
++            )
++            encoder_cache_size = streaming_floor
++
+     return encoder_compute_budget, encoder_cache_size
+ 
+ 
+diff --git a/vllm/v1/core/kv_cache_coordinator.py b/vllm/v1/core/kv_cache_coordinator.py
+index 7d4f2d5a2b..5ecbfad2e2 100644
+--- a/vllm/v1/core/kv_cache_coordinator.py
++++ b/vllm/v1/core/kv_cache_coordinator.py
+@@ -426,6 +426,18 @@ class KVCacheCoordinator(ABC):
+             blocks.extend(manager.pop_blocks_for_free(request_id))
+         return blocks
+ 
++    def evict_blocks_for_request(
++        self, request_id: str, block_ids: list[int]
++    ) -> int:
++        """Free a subset of the request's blocks; request stays alive.
++
++        Used by streaming-video intra-session eviction.
++        """
++        total_freed = 0
++        for manager in self.single_type_managers:
++            total_freed += manager.evict_blocks_for_request(request_id, block_ids)
++        return total_freed
++
+     def remove_skipped_blocks(
+         self,
+         request_id: str,
+diff --git a/vllm/v1/core/kv_cache_manager.py b/vllm/v1/core/kv_cache_manager.py
+index 4f472170a8..5f8b60ad07 100644
+--- a/vllm/v1/core/kv_cache_manager.py
++++ b/vllm/v1/core/kv_cache_manager.py
+@@ -671,6 +671,54 @@ class KVCacheManager:
+         """
+         self.block_pool.evict_blocks(block_ids)
+ 
++    def evict_token_range_for_request(
++        self, request_id: str, token_start: int, token_end: int
++    ) -> tuple[int, int, int]:
++        """Convenience wrapper: evict the block-aligned span overlapping
++        the token range `[token_start, token_end)` on the first kv-cache
++        group, then free those blocks via the coordinator.
++
++        Uses **inward** block alignment: only whole blocks fully within
++        `[token_start, token_end)` are freed. Block-aligned edges are
++        important so the caller can slice `_all_token_ids` (and the
++        worker's `mrope_positions`) by the SAME range that was freed
++        from the block table — otherwise the two go out of sync and the
++        request's prompt grows past the worker's
++        `max_model_len`-sized buffers.
++
++        Returns `(aligned_start, aligned_end, num_blocks_freed)` where
++        `aligned_start` and `aligned_end` describe the token range that
++        was actually evicted (block-aligned, possibly narrower than
++        `[token_start, token_end)`). Callers MUST use this returned
++        range — not the original — when compacting their own per-token
++        arrays in lockstep with the KV cache.
++        """
++        assert len(self.coordinator.single_type_managers) == 1, (
++            "evict_token_range_for_request derives block ids from kv-cache "
++            "group 0 only; fanning them to multiple groups is unsound "
++            "(hybrid models are already rejected at streaming admission)."
++        )
++        if token_end <= token_start:
++            return token_start, token_start, 0
++        first = self.coordinator.single_type_managers[0]
++        block_size = first.block_size
++        block_idx_start = (token_start + block_size - 1) // block_size
++        block_idx_end = token_end // block_size
++        if block_idx_end <= block_idx_start:
++            return token_start, token_start, 0
++        req_blocks = first.req_to_blocks.get(request_id)
++        if not req_blocks:
++            return token_start, token_start, 0
++        aligned_start = block_idx_start * block_size
++        aligned_end = block_idx_end * block_size
++        block_ids = [
++            req_blocks[i].block_id
++            for i in range(block_idx_start, min(block_idx_end, len(req_blocks)))
++            if not req_blocks[i].is_null
++        ]
++        num_freed = self.coordinator.evict_blocks_for_request(request_id, block_ids)
++        return aligned_start, aligned_end, num_freed
++
+     def reset_prefix_cache(self) -> bool:
+         """Reset prefix cache. This function may be used in RLHF
+         flows to invalidate prefix caching after the weights are updated,
+diff --git a/vllm/v1/core/sched/output.py b/vllm/v1/core/sched/output.py
+index 9ad0d4e658..b8d17a8c04 100644
+--- a/vllm/v1/core/sched/output.py
++++ b/vllm/v1/core/sched/output.py
+@@ -55,6 +55,13 @@ class NewRequestData:
+     # DeepSeek-V4.1 only: SWA bounded replay; see Request.replay_start.
+     replay_start: int = 0
+ 
++    # Streaming: token ranges evicted this step; the worker replays them to
++    # slice its mrope_positions in lockstep with the scheduler.
++    evicted_token_ranges: list[tuple[int, int]] | None = None
++    # Streaming: True on a re-prefill reset (worker drops mRoPE state and
++    # recomputes positions from 0).
++    is_reprefill: bool = False
++
+     @classmethod
+     def from_request(
+         cls,
+@@ -63,6 +70,15 @@ class NewRequestData:
+         prefill_token_ids: list[int] | None = None,
+         uses_mrope: bool = False,
+     ) -> "NewRequestData":
++        # Drain the streaming side-channels the scheduler set on the request.
++        evicted_token_ranges: list[tuple[int, int]] | None = None
++        pending = getattr(request, "pending_evicted_token_ranges", None)
++        if pending:
++            evicted_token_ranges = list(pending)
++            pending.clear()
++        is_reprefill = bool(getattr(request, "pending_reprefill", False))
++        if is_reprefill:
++            request.pending_reprefill = False
+         return cls(
+             req_id=request.request_id,
+             prompt_token_ids=request.prompt_token_ids,
+@@ -80,6 +96,8 @@ class NewRequestData:
+             prompt_is_token_ids=request.prompt_is_token_ids,
+             prefill_token_ids=prefill_token_ids,
+             replay_start=request.replay_start,
++            evicted_token_ranges=evicted_token_ranges,
++            is_reprefill=is_reprefill,
+         )
+ 
+     @property
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index cec96d2..ebf4543 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -2,7 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import itertools
+ import time
+-from collections import defaultdict, deque
++from collections import OrderedDict, defaultdict, deque
+ from collections.abc import Iterable
+ from dataclasses import replace
+ from typing import Any
+@@ -74,12 +74,23 @@ from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
+ from vllm.v1.request import Request, RequestStatus, StreamingUpdate
+ from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+ from vllm.v1.spec_decode.metrics import SpecDecodingStats
++from vllm.v1.streaming.eviction import maybe_evict_old_segments
++from vllm.v1.streaming.reprefill import (
++    note_frame_turn,
++    rebuild_transcript_for_reprefill,
++    should_trigger_reprefill,
++)
++from vllm.v1.streaming.retention import HistorySegment, SegmentType
+ from vllm.v1.structured_output import StructuredOutputManager
+ from vllm.v1.structured_output.utils import strip_speculative_padding
+ from vllm.v1.utils import record_function_or_nullcontext
+ 
+ logger = init_logger(__name__)
+ 
++# How many recently-finished streaming (resumable) request ids to remember so
++# a chunk ADD racing behind an abort cannot resurrect its session as a zombie.
++_STREAMING_TOMBSTONE_CAP = 1024
++
+ 
+ class Scheduler(SchedulerInterface):
+     def __init__(
+@@ -143,6 +154,15 @@ class Scheduler(SchedulerInterface):
+             self.scheduler_config.long_prefill_token_threshold_adaptive
+         )
+         self.max_model_len = vllm_config.model_config.max_model_len
++        # Model's trained position range; streaming re-prefill compares
++        # request.max_cached_position against a fraction of this.
++        self._model_max_position = int(
++            getattr(
++                vllm_config.model_config.hf_text_config,
++                "max_position_embeddings",
++                self.max_model_len,
++            )
++        )
+         self.enable_kv_cache_events = (
+             self.kv_events_config is not None
+             and self.kv_events_config.enable_kv_cache_events
+@@ -243,6 +263,11 @@ class Scheduler(SchedulerInterface):
+         # number of unfinished requests
+         self.num_waiting_for_streaming_input: int = 0
+ 
++        # Tombstones of recently-finished streaming (resumable) request ids,
++        # insertion-ordered; add_request drops stale post-abort chunks for
++        # these ids instead of resurrecting the session.
++        self._finished_streaming_req_ids: OrderedDict[str, None] = OrderedDict()
++
+         # KV Connector: requests in process of async KV loading or recving
+         self.finished_recving_kv_req_ids: set[str] = set()
+         self.failed_recving_kv_req_ids: set[str] = set()
+@@ -1275,10 +1300,20 @@ class Scheduler(SchedulerInterface):
+                 if new_blocks is None:
+                     # The request cannot be scheduled.
+ 
+-                    # NOTE: we need to untouch the request from the encode cache
+-                    # manager
+-                    if request.has_encoder_inputs:
++                    # Free the request's encoder-cache entries on a failed
++                    # alloc. Skip persistent-encoder-cache streaming sessions:
++                    # their retained frame embeddings must survive a transient
++                    # allocate-fail to avoid a full vision re-encode at re-prefill.
++                    if (
++                        request.has_encoder_inputs
++                        and not request.uses_persistent_encoder_cache()
++                    ):
+                         self.encoder_cache_manager.free(request)
++
++                    if request.resumable:
++                        request_queue.pop_request()
++                        step_skipped_waiting.prepend_request(request)
++                        continue
+                     break
+ 
+                 # KVTransfer: the connector uses this info to determine
+@@ -1568,6 +1603,14 @@ class Scheduler(SchedulerInterface):
+             return None
+         return new_block_ids_to_zero or None
+ 
++    def _reset_streaming_position_state(self, request: Request) -> None:
++        """Reset the scheduler-side mRoPE / position-watermark state shared
++        by re-prefill and preemption-resume.
++        """
++        request._mrope_positions = []
++        request.max_cached_position = -1
++        request.pending_evicted_token_ranges.clear()
++
+     def _preempt_request(
+         self, request: Request, timestamp: float, drop_stale_output: bool = False
+     ) -> None:
+@@ -1587,7 +1630,11 @@ class Scheduler(SchedulerInterface):
+         if self.aux_output_connector is not None:
+             self.aux_output_connector.request_finished(request)
+         self._free_request_blocks(request)
+-        self.encoder_cache_manager.free(request)
++        # A streaming session's encoder entries must survive preemption so the
++        # next re-prefill can reuse retained frames' embeddings instead of
++        # re-running the encoder over the whole retention window.
++        if not request.uses_persistent_encoder_cache():
++            self.encoder_cache_manager.free(request)
+         self._inflight_prefills.discard(request)
+         request.status = RequestStatus.PREEMPTED
+         request.num_computed_tokens = 0
+@@ -1606,6 +1653,9 @@ class Scheduler(SchedulerInterface):
+         request.num_stale_output_tokens = request.num_in_flight_tokens
+         request.num_output_placeholders = 0
+         request.num_preemptions += 1
++
++        if request.streaming_retention is not None:
++            self._reset_streaming_position_state(request)
+         if self.log_stats:
+             request.record_event(EngineCoreEventType.PREEMPTED, timestamp)
+ 
+@@ -1613,6 +1663,58 @@ class Scheduler(SchedulerInterface):
+         self.waiting.prepend_request(request)
+         self.reset_preempted_req_ids.add(request.request_id)
+ 
++    def _reprefill_streaming_session(
++        self, request: Request, discard_next_sample: bool
++    ) -> None:
++        """Self-preempt for re-prefill: rebuild the surviving tokens into a
++        clean transcript, free the KV cache + reset position state, prepend to
++        waiting, and let the next step re-prefill `_all_token_ids` at fresh
++        dense-from-0 positions.
++
++        `discard_next_sample` must be True only when the re-prefilled prompt
++        ends with already-answered content (idle trigger), so the one forced
++        sample is a phantom. When a queued chunk was just folded, the prompt
++        ends with that unanswered chunk and the first sample is a genuine
++        caption token that must be kept.
++        """
++        rebuild_transcript_for_reprefill(request, self.encoder_cache_manager)
++        prior_max_position = request.max_cached_position  # for the log line
++        prior_num_tokens = request.num_tokens
++
++        # Gather block IDs BEFORE freeing, then evict their prefix-cache
++        # entries
++        reprefill_block_ids: set[int] = set()
++        for per_group_ids in self.kv_cache_manager.get_block_ids(request.request_id):
++            reprefill_block_ids.update(per_group_ids)
++
++        self.kv_cache_manager.free(request)
++        if reprefill_block_ids:
++            self.kv_cache_manager.evict_blocks(reprefill_block_ids)
++
++        request.num_computed_tokens = 0
++        self._reset_streaming_position_state(request)
++        if request.spec_token_ids:
++            request.spec_token_ids = []
++
++        request.status = RequestStatus.WAITING
++
++        self.prev_step_scheduled_req_ids.discard(request.request_id)
++        request.reprefill_count += 1
++
++        request.reprefill_discard_next_sample = discard_next_sample
++
++        request.pending_reprefill = True
++        logger.info(
++            "streaming re-prefill triggered: req=%s "
++            "prior_max_position=%d surviving_tokens=%d count=%d",
++            request.request_id,
++            prior_max_position,
++            prior_num_tokens,
++            request.reprefill_count,
++        )
++
++        self.waiting.prepend_request(request)
++
+     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
+         # Advance the number of computed tokens for the request AFTER
+         # the request is scheduled.
+@@ -1650,23 +1752,25 @@ class Scheduler(SchedulerInterface):
+     def _update_request_as_session(
+         self, session: Request, update: StreamingUpdate
+     ) -> None:
+-        """Updates the waiting session with the next streaming update.
++        """Append the next chunk, preserving accepted turn ends in retained sessions."""
+ 
+-        Discards the last sampled output token from the prior input chunk.
+-        """
+-        # Current streaming input behaviour: Keep only computed output tokens
+-        # (discard final sampled output token).
+         num_computed_tokens = session.num_computed_tokens
++        keep_end = self._fold_keep_end(session)
+         kept_output_tokens = session._all_token_ids[
+-            session.num_prompt_tokens : num_computed_tokens
++            session.num_prompt_tokens : keep_end
+         ]
+-        del session._all_token_ids[num_computed_tokens:]
+-        del session.block_hashes[num_computed_tokens // self.hash_block_size :]
++
++        prior_response_start = session.num_prompt_tokens
++
++        del session._all_token_ids[keep_end:]
+         session._output_token_ids.clear()
+         assert session.prompt_token_ids is not None
++
+         # Extend prompt with kept output tokens.
+         session.prompt_token_ids.extend(kept_output_tokens)
+ 
++        segment_start_idx = prior_response_start + len(kept_output_tokens)
++
+         if update.mm_features:
+             base = session.num_tokens
+             for mm_feature in update.mm_features:
+@@ -1677,6 +1781,17 @@ class Scheduler(SchedulerInterface):
+ 
+         session._all_token_ids.extend(update.prompt_token_ids or ())
+         session.prompt_token_ids.extend(update.prompt_token_ids or ())
++
++        # Drop hashes covering the discarded sampled token (if it completed a
++        # block) so the chain is rebuilt from the new content; a stale hash
++        # would publish the block under the wrong prefix-cache key. Must run
++        # for retention-less sessions too, and at the HASH block granularity
++        # (single_type_managers[0].block_size need not match it on hybrid
++        # models, which non-retention resumable sessions may run on).
++        if session.block_hashes:
++            hash_block_size = self.kv_cache_manager.block_pool.hash_block_size
++            del session.block_hashes[num_computed_tokens // hash_block_size :]
++
+         # Update block hashes for the new tokens.
+         session.update_block_hashes()
+         session.num_prompt_tokens = len(session.prompt_token_ids)
+@@ -1687,9 +1802,164 @@ class Scheduler(SchedulerInterface):
+             self.num_waiting_for_streaming_input -= 1
+         session.status = RequestStatus.WAITING
+ 
++        if (
++            session.structured_output_request is not None
++            and session.structured_output_request.grammar is not None
++        ):
++            session.structured_output_request.grammar.reset()
++
++        if session.streaming_retention is not None:
++            self._record_streaming_segment(
++                session, update, prior_response_start, segment_start_idx
++            )
++            maybe_evict_old_segments(
++                session,
++                session.streaming_retention,
++                self.kv_cache_manager,
++                self.encoder_cache_manager,
++            )
++
++        if session.num_tokens >= self.max_model_len:
++            # Cumulative context-length guard: even after eviction the
++            # session prompt no longer fits the context window. Worker
++            # per-request buffers are max_model_len-sized, so scheduling it
++            # would crash the engine. Finish the session cleanly instead.
++            logger.error(
++                "Streaming session %s reached max_model_len (%d tokens >= "
++                "%d) after chunk append; finishing session.",
++                session.request_id,
++                session.num_tokens,
++                self.max_model_len,
++            )
++            self.finish_requests(
++                session.request_id, RequestStatus.FINISHED_LENGTH_CAPPED
++            )
++            return
++
+         if self.log_stats:
+             session.record_event(EngineCoreEventType.QUEUED)
+ 
++    def _fold_keep_end(self, session: Request) -> int:
++        """Keep accepted turn ends for retained sessions."""
++        keep_end = session.num_computed_tokens
++        session.fold_drop_uncomputed_tail = False
++        return keep_end
++
++    def _fold_kept_output(self, session: Request) -> None:
++        """Fold accepted output into the session prompt."""
++        num_computed_tokens = session.num_computed_tokens
++        keep_end = self._fold_keep_end(session)
++        kept_output_tokens = session._all_token_ids[
++            session.num_prompt_tokens : keep_end
++        ]
++        del session._all_token_ids[keep_end:]
++        session._output_token_ids.clear()
++        assert session.prompt_token_ids is not None
++        session.prompt_token_ids.extend(kept_output_tokens)
++
++        # See _update_request_as_session: trim stale hashes unconditionally,
++        # at the hash block granularity.
++        if session.block_hashes:
++            hash_block_size = self.kv_cache_manager.block_pool.hash_block_size
++            del session.block_hashes[num_computed_tokens // hash_block_size :]
++        session.update_block_hashes()
++        session.num_prompt_tokens = len(session.prompt_token_ids)
++
++    def _record_folded_output_segment(
++        self, session: Request, prior_response_start: int
++    ) -> None:
++        """Record the just-folded last caption as an evictable assistant_text
++        segment.
++        """
++        end = session.num_prompt_tokens
++        if end <= prior_response_start:
++            return  # the folded chunk generated no kept output.
++        session.session_history.append(
++            HistorySegment(
++                segment_type="assistant_text",
++                token_range=(prior_response_start, end),
++                age_chunks=0,
++            )
++        )
++
++    def _record_streaming_segment(
++        self,
++        session: Request,
++        update: StreamingUpdate,
++        prior_response_start: int,
++        segment_start_idx: int,
++    ) -> None:
++        """Append HistorySegment(s) for the just-appended chunk and age
++        all prior segments by one chunk.
++
++        This function creates up to three segments:
++
++          1. **Pinned anchor** — on the very first call only (when
++             `session_history` is empty). Covers `[0, prior_response_start)`,
++             i.e., chunk 1's prompt only. `chunk 1`'s caption is split out
++             as a separate unpinned `assistant_text` segment. The
++             anchor is pinned and represents the attention sink (system
++             prompt + first user turn + first video).
++
++          2. **Assistant_text for prior chunk's response** — if
++             `segment_start_idx > prior_response_start`. Unpinned, evictable
++             by retention phase 2, so captions are retained independently of
++             the video they describe.
++
++          3. **New chunk's content segment** — typed `"video"` if the
++             chunk added `mm_features`, else `"user_text"`. Its
++             corresponding response segment will be created on the NEXT
++             chunk's call.
++
++        Aging order: synthesize the anchor first (so it gets aged like
++        any existing segment), then age all existing segments, then
++        append the two new segments (which start at age 0).
++        """
++        # 1. Synthesize the pinned anchor on the very first call.
++        if not session.session_history and prior_response_start > 0:
++            session.session_history.append(
++                HistorySegment(
++                    segment_type="user_text",
++                    token_range=(0, prior_response_start),
++                    pinned=True,
++                )
++            )
++
++        # Age existing segments by one chunk boundary. Anything we
++        # append below will start at age 0.
++        for seg in session.session_history:
++            seg.age_chunks += 1
++
++        # 2. Assistant_text segment for the prior chunk's response.
++        if segment_start_idx > prior_response_start:
++            session.session_history.append(
++                HistorySegment(
++                    segment_type="assistant_text",
++                    token_range=(prior_response_start, segment_start_idx),
++                )
++            )
++
++        # 3. New chunk's content segment.
++        new_num_tokens = session.num_tokens
++        if new_num_tokens <= segment_start_idx:
++            return  # chunk added no new tokens.
++        segment_type: SegmentType
++        mm_item_id: str | None = None
++        if update.mm_features:
++            segment_type = "video"
++            mm_item_id = update.mm_features[0].identifier
++        else:
++            segment_type = "user_text"
++        session.session_history.append(
++            HistorySegment(
++                segment_type=segment_type,
++                token_range=(segment_start_idx, new_num_tokens),
++                mm_item_id=mm_item_id,
++            )
++        )
++        if segment_type == "video":
++            note_frame_turn(session, (segment_start_idx, new_num_tokens))
++
+     def _make_cached_request_data(
+         self,
+         running_reqs: list[Request],
+@@ -2047,6 +2317,11 @@ class Scheduler(SchedulerInterface):
+             self.processed_step_seq += 1
+             self._drain_deferred_frees()
+ 
++        for req_id, pos in model_runner_output.max_cached_positions.items():
++            req = self.requests.get(req_id)
++            if req is not None and pos > req.max_cached_position:
++                req.max_cached_position = pos
++
+         perf_stats: PerfStats | None = None
+         if self.perf_metrics and self.perf_metrics.is_enabled():
+             perf_stats = self.perf_metrics.get_step_perf_stats_per_gpu(scheduler_output)
+@@ -2162,6 +2437,22 @@ class Scheduler(SchedulerInterface):
+             prefill_stats = None
+             status_before_stop = request.status
+ 
++            if request.reprefill_discard_next_sample and new_token_ids:
++                request.reprefill_discard_next_sample = False
++                finished = self._handle_stopped_request(request)
++                if finished:
++                    # The finish sentinel was popped without check_stop ever
++                    # setting a finished status (the request is still
++                    # RUNNING); set one before _free_request, which asserts
++                    # is_finished().
++                    request.status = RequestStatus.FINISHED_ABORTED
++                    self._free_request(request)
++                if status_before_stop == RequestStatus.RUNNING:
++                    stopped_running_reqs.add(request)
++                else:
++                    stopped_preempted_reqs.add(request)
++                continue
++
+             # Check for stop and update request status.
+             if new_token_ids:
+                 new_token_ids, stopped = self._update_request_with_output(
+@@ -2186,14 +2477,28 @@ class Scheduler(SchedulerInterface):
+             if new_token_ids and not self.structured_output_manager.accept_tokens(
+                 request, new_token_ids
+             ):
+-                logger.error(
+-                    "Unexpected: grammar rejected tokens %s for request %s. "
+-                    "Terminating request.",
+-                    new_token_ids,
+-                    req_id,
+-                )
+-                request.status = RequestStatus.FINISHED_ERROR
+-                request.resumable = False
++                if request.resumable:
++                    # Streaming session soft stop: cut this chunk's response
++                    # short but keep the session alive; its context is still
++                    # valid. `_update_request_as_session` resets the grammar
++                    # FSM when the next chunk arrives.
++                    logger.warning(
++                        "Grammar rejected tokens %s for streaming request "
++                        "%s; cutting chunk short, session continues.",
++                        new_token_ids,
++                        req_id,
++                    )
++                    request.fold_drop_uncomputed_tail = True
++                    request.status = RequestStatus.FINISHED_STOPPED
++                else:
++                    logger.error(
++                        "Unexpected: grammar rejected tokens %s for request %s. "
++                        "Terminating request.",
++                        new_token_ids,
++                        req_id,
++                    )
++                    request.status = RequestStatus.FINISHED_ERROR
++                    request.resumable = False
+                 stopped = True
+ 
+             routed_experts = None
+@@ -2467,6 +2772,15 @@ class Scheduler(SchedulerInterface):
+         if not request.resumable:
+             return True
+ 
++        if (
++            request.streaming_retention is None
++            and request.status == RequestStatus.FINISHED_LENGTH_CAPPED
++        ):
++            # Without retention nothing bounds the session prompt; keeping
++            # the session alive would let the next chunk push num_tokens past
++            # max_model_len and overflow max_model_len-sized worker buffers.
++            return True
++
+         # Drop the finished turn's in-flight work and resume from the
+         # materialized frontier.
+         safe_frontier = request.num_computed_tokens - request.num_output_placeholders
+@@ -2477,16 +2791,46 @@ class Scheduler(SchedulerInterface):
+         request.num_stale_output_tokens = request.num_in_flight_tokens
+         request.num_output_placeholders = 0
+ 
++        output_folded = False
+         if request.streaming_queue:
+             update = request.streaming_queue.popleft()
+             if update is None:
+                 # Streaming request finished.
+                 return True
+             self._update_request_as_session(request, update)
++            if request.is_finished():
++                # The fold hit the cumulative context-length guard and the
++                # session was finished (and freed) inside
++                # _update_request_as_session. Return False so the caller
++                # does not free it a second time.
++                return False
++            output_folded = True
+         else:
+             request.status = RequestStatus.WAITING_FOR_STREAMING_REQ
+             self.num_waiting_for_streaming_input += 1
+ 
++        # Streaming re-prefill: if the session's mRoPE positions have
++        # approached the model's trained range, self-preempt and re-queue
++        # for a fresh full prefill at positions starting from 0.
++        if request.streaming_retention is not None and should_trigger_reprefill(
++            request,
++            request.streaming_retention,
++            self._model_max_position,
++        ):
++            if not output_folded:
++                prior_response_start = request.num_prompt_tokens
++                self._fold_kept_output(request)
++                if request.streaming_retention is not None:
++                    self._record_folded_output_segment(request, prior_response_start)
++
++            if request.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
++                self.num_waiting_for_streaming_input -= 1
++            self._reprefill_streaming_session(
++                request, discard_next_sample=not output_folded
++            )
++            # The helper already prepended to the waiting queue.
++            return False
++
+         self._enqueue_waiting_request(request)
+         return False
+ 
+@@ -2510,6 +2854,8 @@ class Scheduler(SchedulerInterface):
+         return new_token_ids, stopped
+ 
+     def _free_encoder_inputs(self, request: Request) -> None:
++        if request.uses_persistent_encoder_cache():
++            return
+         cached_encoder_input_ids = self.encoder_cache_manager.get_cached_input_ids(
+             request
+         )
+@@ -2628,7 +2974,66 @@ class Scheduler(SchedulerInterface):
+                 # Streaming-input session finished.
+                 self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+         else:
++            if request.request_id in self._finished_streaming_req_ids:
++                # Stale chunk (or finish sentinel) racing behind an abort of
++                # an already-finished streaming session. Admitting it would
++                # resurrect the session as an unreachable
++                # WAITING_FOR_STREAMING_REQ zombie that pins its KV blocks
++                # and persistent encoder-cache entries until server restart.
++                # A brand-new session's first chunk carries a fresh id, so it
++                # is never tombstoned.
++                logger.warning(
++                    "Dropping streaming request %s: its session already "
++                    "finished (stale post-abort chunk).",
++                    request.request_id,
++                )
++                return
++            if request.streaming_retention is not None:
++                if len(self.kv_cache_config.kv_cache_groups) != 1:
++                    raise ValueError(
++                        "Streaming retention (intra-session KV eviction) "
++                        "requires exactly one KV cache group, but this model "
++                        f"has {len(self.kv_cache_config.kv_cache_groups)}. "
++                        "Hybrid / attention-free models are not supported."
++                    )
++                retention = request.streaming_retention
++                if (
++                    retention.max_session_tokens
++                    >= retention.reprefill_threshold * self._model_max_position
++                ):
++                    raise ValueError(
++                        "Streaming retention max_session_tokens "
++                        f"({retention.max_session_tokens}) must stay below "
++                        "reprefill_threshold * model_max_position "
++                        f"({retention.reprefill_threshold} * "
++                        f"{self._model_max_position}); otherwise a re-prefill "
++                        "would re-trigger immediately and loop."
++                    )
++
++                if self.scheduler_config.async_scheduling:
++                    raise ValueError(
++                        "Streaming retention is incompatible with async "
++                        "scheduling. Launch with --no-async-scheduling."
++                    )
++                if self.use_pp:
++                    raise ValueError(
++                        "Streaming retention is incompatible with pipeline "
++                        "parallelism (step overlap). Use pipeline_parallel_"
++                        "size=1."
++                    )
++                if not self.vllm_config.model_config.uses_mrope:
++                    raise ValueError(
++                        "Streaming retention (intra-session KV eviction) is "
++                        "only supported for mRoPE models; this model does not "
++                        "use mRoPE."
++                    )
+             if request.resumable:
++                if self.vllm_config.parallel_config.data_parallel_size > 1:
++                    raise ValueError(
++                        "Streaming input sessions require data_parallel_size "
++                        "== 1 (per-chunk DP routing would split the session "
++                        "across engines)."
++                    )
+                 request.streaming_queue = deque()
+             self._enqueue_waiting_request(request)
+             self.requests[request.request_id] = request
+@@ -2731,11 +3136,20 @@ class Scheduler(SchedulerInterface):
+             ec_delay_free, ec_xfer_params = self.ec_connector.request_finished(request)
+             connector_delay_free_blocks |= ec_delay_free
+ 
+-        self.encoder_cache_manager.free(request)
++        if request.uses_persistent_encoder_cache():
++            self.encoder_cache_manager.free_and_evict(request)
++        else:
++            self.encoder_cache_manager.free(request)
+         request_id = request.request_id
+         self.finished_req_ids.add(request_id)
+         if self.finished_req_ids_dict is not None:
+             self.finished_req_ids_dict[request.client_index].add(request_id)
++        if request.resumable:
++            # Tombstone the session id so a stale post-abort chunk ADD
++            # cannot resurrect it (see add_request).
++            self._finished_streaming_req_ids[request_id] = None
++            while len(self._finished_streaming_req_ids) > _STREAMING_TOMBSTONE_CAP:
++                self._finished_streaming_req_ids.popitem(last=False)
+ 
+         delay_free_blocks |= connector_delay_free_blocks
+         if not delay_free_blocks:
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index 2e4fe55b96..1c1fccb3a4 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -588,6 +588,63 @@ class SingleTypeKVCacheManager(ABC):
+         # Free blocks in reverse order so that the tail blocks are freed first.
+         self.block_pool.free_blocks(reversed(self.pop_blocks_for_free(request_id)))
+ 
++    def evict_blocks_for_request(
++        self, request_id: str, block_ids: list[int]
++    ) -> int:
++        """Free a subset of the request's blocks while the request stays alive.
++
++        Used by streaming-video intra-session eviction.
++
++        `num_cached_block` is decremented by the count of evicted blocks
++        that had a hash (i.e., were prefix-cacheable).
++
++        Args:
++            request_id: The request to evict from.
++            block_ids: Physical block IDs to free. Need not be in any
++                particular order; the function looks them up in
++                `req_to_blocks`. Caller is responsible for selecting a
++                contiguous range that corresponds to a session segment.
++
++        Returns:
++            Number of blocks whose memory was actually reclaimed, i.e.
++            blocks that reached `ref_cnt == 0` and were returned to the
++            free queue. Blocks still shared with another request
++            (`ref_cnt > 0` after the dereference) are dropped from this
++            request's table but NOT counted, since their memory is not
++            reclaimed.
++        """
++        req_blocks = self.req_to_blocks.get(request_id)
++        if not req_blocks or not block_ids:
++            return 0
++        block_id_set = set(block_ids)
++        surviving: list[KVCacheBlock] = []
++        blocks_to_free: list[KVCacheBlock] = []
++        for block in req_blocks:
++            if block.block_id in block_id_set and not block.is_null:
++                blocks_to_free.append(block)
++            else:
++                surviving.append(block)
++        if not blocks_to_free:
++            return 0
++        self.req_to_blocks[request_id] = surviving
++        # Free in reverse order so the tail blocks (most recently allocated)
++        # are evicted first — matches the LRU convention in `free`.
++        self.block_pool.free_blocks(reversed(blocks_to_free))
++        if self.enable_caching:
++            # Count cached blocks BEFORE evict_blocks clears their hashes.
++            cached_freed = sum(
++                1 for b in blocks_to_free if b.block_hash is not None
++            )
++            self.block_pool.evict_blocks(
++                {b.block_id for b in blocks_to_free}
++            )
++            if cached_freed and request_id in self.num_cached_block:
++                self.num_cached_block[request_id] = max(
++                    0, self.num_cached_block[request_id] - cached_freed
++                )
++
++        return sum(1 for b in blocks_to_free if b.ref_cnt == 0)
++
+     @classmethod
+     @abstractmethod
+     def find_longest_cache_hit(
+diff --git a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
+index f2142af2b3..87c9da4c85 100644
+--- a/vllm/v1/engine/async_llm.py
++++ b/vllm/v1/engine/async_llm.py
+@@ -642,6 +642,11 @@ class AsyncLLM(EngineClient):
+                         **inputs,  # type: ignore[arg-type]
+                     )
+                     req.external_req_id = request_id
++                    # Salt the session's prefix-cache hash chain: streaming
++                    # eviction/re-prefill change the KV content without
++                    # changing the content-chain hashes, so the session's
++                    # blocks must never be shareable with other requests.
++                    req.cache_salt = internal_req_id
+                     if req.prompt_embeds is not None:
+                         raise VLLMValidationError(
+                             "prompt_embeds not supported for streaming inputs"
+@@ -663,9 +668,15 @@ class AsyncLLM(EngineClient):
+                 if not cancelled:
+                     if any_added:
+                         # Send empty final request to indicate that inputs have
+-                        # finished. Don't send if cancelled (session was aborted).
++                        # finished. Don't send if cancelled (session was
++                        # aborted).
+                         await self._add_request(final_req, None, None, 0, queue)
+                     elif not errored:
++                        # Zero-chunk stream: no engine-side request was ever
++                        # created, so there is nothing to finish - just
++                        # unblock the generate() consumer. (If an error was
++                        # queued, generate()'s InputStreamError handler takes
++                        # over instead.)
+                         queue.put(STREAM_FINISHED)
+ 
+         # Ensure output handler is running.
+@@ -690,6 +701,21 @@ class AsyncLLM(EngineClient):
+                 "or with stop strings."
+             )
+ 
++    @staticmethod
++    async def _stop_input_stream(q: RequestOutputCollector) -> None:
++        """Cancel AND await the input-stream task (if any).
++
++        Must run before aborting the request: q.close() only cancels without
++        awaiting, leaving a window where an already-started chunk add
++        completes its send AFTER the abort - a post-abort resumable ADD
++        would resurrect the session engine-side as an unabortable request
++        pinning KV blocks and encoder-cache entries.
++        """
++        if (task := q._input_stream_task) is not None:
++            task.cancel()
++            await asyncio.gather(task, return_exceptions=True)
++            q._input_stream_task = None
++
+     # TODO: we should support multiple prompts in one call, as you
+     # can do with LLM.generate. So that for multi-prompt completion
+     # requests we don't need to send multiple messages to core proc,
+@@ -778,6 +804,7 @@ class AsyncLLM(EngineClient):
+         # we abort the request if we end up here.
+         except (asyncio.CancelledError, GeneratorExit):
+             if q is not None:
++                await self._stop_input_stream(q)
+                 await self.abort(q.request_id, internal=True)
+             if self.log_requests:
+                 logger.info("Request %s aborted.", request_id)
+@@ -798,6 +825,7 @@ class AsyncLLM(EngineClient):
+         # Error from input stream generator - propagate directly.
+         except InputStreamError as e:
+             if q is not None:
++                await self._stop_input_stream(q)
+                 await self.abort(q.request_id, internal=True)
+             if self.log_requests:
+                 logger.info("Request %s failed (input error): %s.", request_id, e)
+@@ -806,6 +834,7 @@ class AsyncLLM(EngineClient):
+         # Unexpected error in the generate() task (possibly recoverable).
+         except Exception as e:
+             if q is not None:
++                await self._stop_input_stream(q)
+                 await self.abort(q.request_id, internal=True)
+             if self.log_requests:
+                 try:
+diff --git a/vllm/v1/engine/output_processor.py b/vllm/v1/engine/output_processor.py
+index eb499f6cc7..d512e5a1e2 100644
+--- a/vllm/v1/engine/output_processor.py
++++ b/vllm/v1/engine/output_processor.py
+@@ -61,42 +61,65 @@ class RequestOutputCollector:
+     def __init__(self, output_kind: RequestOutputKind, request_id: str):
+         self.aggregate = output_kind == RequestOutputKind.DELTA
+         self.request_id = request_id
+-        self.output: RequestOutput | PoolingRequestOutput | Exception | None = None
++        # Pending outputs, oldest first. New outputs merge into the newest
++        # entry, EXCEPT into one that is finished or carries a finish_reason:
++        # for streaming-input sessions such outputs are per-chunk boundary
++        # markers and merging would erase them. For non-streaming requests a
++        # finish_reason output is always the last one put, so the gate never
++        # changes their behavior.
++        self.outputs: deque[RequestOutput | PoolingRequestOutput | Exception] = deque()
+         self.ready = asyncio.Event()
+ 
+         self._input_stream_task: asyncio.Task | None = None
+ 
++    @property
++    def output(self) -> RequestOutput | PoolingRequestOutput | Exception | None:
++        """Newest pending output, or None if drained (for introspection)."""
++        return self.outputs[-1] if self.outputs else None
++
+     def put(self, output: RequestOutput | PoolingRequestOutput | Exception) -> None:
+         """Non-blocking put operation."""
+-        if self.output is None or isinstance(output, Exception):
+-            self.output = output
++        if isinstance(output, Exception):
++            # Exceptions preempt any pending outputs.
++            self.outputs.clear()
++            self.outputs.append(output)
+             self.ready.set()
+-        elif isinstance(self.output, RequestOutput) and isinstance(
+-            output, RequestOutput
++            return
++        tail = self.outputs[-1] if self.outputs else None
++        if (
++            isinstance(tail, RequestOutput)
++            and isinstance(output, RequestOutput)
++            and not tail.finished
++            and all(c.finish_reason is None for c in tail.outputs)
+         ):
+             # This ensures that request outputs with different request indexes
+             # (if n > 1) do not override each other.
+-            self.output.add(output, aggregate=self.aggregate)
+-        elif isinstance(self.output, PoolingRequestOutput) and isinstance(
++            tail.add(output, aggregate=self.aggregate)
++        elif isinstance(tail, PoolingRequestOutput) and isinstance(
+             output, PoolingRequestOutput
+         ):
+-            self.output = output
++            self.outputs[-1] = output
++        else:
++            self.outputs.append(output)
++            self.ready.set()
+ 
+     async def get(self) -> RequestOutput | PoolingRequestOutput:
+         """Get operation blocks on put event."""
+-        while (output := self.output) is None:
++        while not self.outputs:
+             await self.ready.wait()
+-        self.output = None
+-        self.ready.clear()
++        output = self.outputs.popleft()
++        if not self.outputs:
++            self.ready.clear()
+         if isinstance(output, Exception):
+             raise output
+         return output
+ 
+     def get_nowait(self) -> RequestOutput | PoolingRequestOutput | None:
+         """Non-blocking get operation."""
+-        output = self.output
+-        if output is not None:
+-            self.output = None
++        if not self.outputs:
++            return None
++        output = self.outputs.popleft()
++        if not self.outputs:
+             self.ready.clear()
+         if isinstance(output, Exception):
+             raise output
+@@ -157,6 +180,7 @@ class RequestState:
+         temperature: float | None = None,
+         stream_input: bool = False,
+         remote_prefill_cached_tokens: int | None = None,
++        bounded_prompt_history: bool = False,
+     ):
+         self.request_id = request_id
+         self.external_req_id = external_req_id
+@@ -200,6 +224,7 @@ class RequestState:
+ 
+         # Streaming input queue
+         self.streaming_input = stream_input
++        self.bounded_prompt_history = bounded_prompt_history
+         self.input_chunk_queue: deque[StreamingUpdate] | None = (
+             deque() if stream_input else None
+         )
+@@ -207,18 +232,24 @@ class RequestState:
+     def apply_streaming_update(self, update: StreamingUpdate) -> None:
+         # Apply the update to the request state.
+         self.streaming_input = not update.final
+-        # TODO also include relevant output tokens in new prompt here
+-        #     (match scheduler behavior).
+-        if update.prompt:
+-            self.prompt = (
+-                (self.prompt + update.prompt) if self.prompt else update.prompt
+-            )
+-        if self.prompt_token_ids:
+-            self.prompt_token_ids.extend(update.prompt_token_ids or ())
+-        else:
++        if self.bounded_prompt_history:
++            # EngineCore owns retained inference history. Frontend prompt fields
++            # describe only the latest chunk; usage remains cumulative.
++            self.prompt = update.prompt
++            self.prompt_len += len(update.prompt_token_ids or ())
+             self.prompt_token_ids = update.prompt_token_ids or []
+-        assert self.prompt_token_ids is not None
+-        self.prompt_len = len(self.prompt_token_ids)
++        else:
++            # TODO also include relevant output tokens in new prompt here
++            #     (match scheduler behavior).
++            if update.prompt:
++                self.prompt = (
++                    (self.prompt + update.prompt) if self.prompt else update.prompt
++                )
++            if self.prompt_token_ids:
++                self.prompt_token_ids.extend(update.prompt_token_ids or ())
++            else:
++                self.prompt_token_ids = update.prompt_token_ids or []
++            self.prompt_len = len(self.prompt_token_ids)
+         if self.stats is not None:
+             self.stats.arrival_time = update.arrival_time
+         self.is_prefilling = True
+@@ -298,6 +329,12 @@ class RequestState:
+             stream_interval=stream_interval,
+             stream_input=request.resumable,
+             remote_prefill_cached_tokens=remote_prefill_cached_tokens,
++            bounded_prompt_history=(
++                request.resumable
++                and sampling_params is not None
++                and (sampling_params.extra_args or {}).get("streaming_retention")
++                is not None
++            ),
+         )
+         if state.stats is not None and sampling_params is not None:
+             state.stats.is_watermarked = bool(sampling_params.watermarking)
+@@ -784,6 +821,14 @@ class OutputProcessor:
+                 # if required.
+                 req_state.logprobs_processor.update_from_output(engine_core_output)
+ 
++            # An engine-initiated ABORT/ERROR of a streaming-input session is
++            # terminal for the session; it must not be masked as a per-chunk
++            # boundary (which would wedge the session driver and desync the
++            # frontend/scheduler chunk queues).
++            streaming_chunk_boundary = req_state.streaming_input and (
++                finish_reason not in (FinishReason.ABORT, FinishReason.ERROR)
++            )
++
+             # 4) Create and handle RequestOutput objects.
+             if request_output := req_state.make_request_output(
+                 new_token_ids,
+@@ -794,7 +839,7 @@ class OutputProcessor:
+                 ec_transfer_params,
+                 error=request_error,
+             ):
+-                if req_state.streaming_input:
++                if streaming_chunk_boundary:
+                     request_output.finished = False
+ 
+                 if req_state.queue is not None:
+@@ -806,7 +851,7 @@ class OutputProcessor:
+ 
+             # Free completed requests.
+             if finish_reason is not None:
+-                if req_state.streaming_input:
++                if streaming_chunk_boundary:
+                     if req_state.input_chunk_queue:
+                         update = req_state.input_chunk_queue.popleft()
+                         req_state.apply_streaming_update(update)
+@@ -814,9 +859,13 @@ class OutputProcessor:
+                         req_state.input_chunk_queue = None
+                 else:
+                     self._finish_request(req_state)
+-                    if not engine_core_output.finished:
++                    if req_state.streaming_input or not engine_core_output.finished:
+                         # If req not finished in EngineCore, but Detokenizer
+                         # detected stop string, abort needed in EngineCore.
++                        # For an aborted/errored streaming session, the
++                        # scheduler-side request may still be live (e.g. a
++                        # per-chunk preprocess error); abort is idempotent,
++                        # so always route one.
+                         reqs_to_abort.append(req_id)
+ 
+                     # Track per-request stats
+@@ -886,9 +935,7 @@ class OutputProcessor:
+         metrics = req_state.stats
+         arrival_time_ns = int(metrics.arrival_time * 1e9)
+         trace_context = extract_trace_context(engine_core_output.trace_headers)
+-        prompt_length = length_from_prompt_token_ids_or_embeds(
+-            req_state.prompt_token_ids, req_state.prompt_embeds
+-        )
++        prompt_length = req_state.prompt_len
+ 
+         # Calculate timing metrics
+         e2e_time = iteration_stats.iteration_timestamp - metrics.arrival_time
+diff --git a/vllm/v1/outputs.py b/vllm/v1/outputs.py
+index 22169b1fda..2aa9e6d12e 100644
+--- a/vllm/v1/outputs.py
++++ b/vllm/v1/outputs.py
+@@ -307,6 +307,10 @@ class ModelRunnerOutput:
+ 
+     aux_output_connector_output: dict[str, AuxRequestOutput] | None = None
+ 
++    # Streaming: worker-assigned `max_cached_position` per request whose mRoPE
++    # state was (re)initialized or extended this step.
++    max_cached_positions: dict[str, int] = field(default_factory=dict)
++
+     # ``None`` when ``return_sampling_mask`` is off.
+     sampling_masks: SamplingMaskLists | None = None
+ 
+diff --git a/vllm/v1/request.py b/vllm/v1/request.py
+index 4b1b9ec..60d61c7 100644
+--- a/vllm/v1/request.py
++++ b/vllm/v1/request.py
+@@ -22,6 +22,7 @@ from vllm.v1.engine import (
+ )
+ from vllm.v1.kv_hints import KvHintsEnvelope
+ from vllm.v1.metrics.stats import PrefillStats, RequestSpecDecodeMetrics
++from vllm.v1.streaming.retention import HistorySegment, StreamingRetentionParams
+ from vllm.v1.structured_output.request import StructuredOutputRequest
+ from vllm.v1.utils import ConstantList
+ 
+@@ -105,6 +106,10 @@ class Request:
+         self.kv_transfer_params: dict[str, Any] | None = None
+         # E/P/D: Connector-specific encoder-cache transfer parameters.
+         self.ec_transfer_params: dict[str, Any] | None = None
++        # Per-session retention config (read from
++        # `sampling_params.extra_args["streaming_retention"]` below);
++        # preserved across chunks by `_update_request_as_session`.
++        self.streaming_retention: StreamingRetentionParams | None = None
+ 
+         if pooling_params is not None:
+             # Pooling models.
+@@ -126,6 +131,12 @@ class Request:
+                 self.kv_cache_report_mode = sampling_params.extra_args.get(
+                     "kv_cache_report_mode", "incremental"
+                 )
++                _retention = sampling_params.extra_args.get("streaming_retention")
++                if isinstance(_retention, StreamingRetentionParams):
++                    self.streaming_retention = _retention  # in-process API
++                elif isinstance(_retention, dict):
++                    # Cross-process IPC: arrives as a plain dict.
++                    self.streaming_retention = StreamingRetentionParams(**_retention)
+             else:
+                 self.kv_cache_report_mode = "incremental"
+         else:
+@@ -158,6 +169,14 @@ class Request:
+                 for t, is_tok in zip(self.prompt_token_ids, self.prompt_is_token_ids)
+             ]
+ 
++        # Per-token mRoPE positions, in lockstep with `_all_token_ids`.
++        # Populated lazily by the model runner on first prefill; extended per
++        # streaming chunk. `max_cached_position` is the highest position number
++        # in the KV cache; eviction never decrements it, so positions may have
++        # gaps after eviction.
++        self._mrope_positions: list[tuple[int, int, int]] = []
++        self.max_cached_position: int = -1
++
+         # Used in async scheduling.
+         self.num_output_placeholders = 0
+         # Tokens of output in flight when the request was preempted: delivered
+@@ -236,6 +255,42 @@ class Request:
+         # None entry in the queue means finished.
+         self.streaming_queue: deque[StreamingUpdate | None] | None = None
+ 
++        # Per-session segment bookkeeping: filled by the scheduler as chunks
++        # arrive, consumed by `streaming.eviction` when over budget.
++        self.session_history: list[HistorySegment] = []
++        self.fold_drop_uncomputed_tail = False
++        # Token ranges evicted scheduler-side since the last worker update,
++        # each in the _all_token_ids index space at eviction time. Drained
++        # into `NewRequestData.evicted_token_ranges` and replayed on the
++        # worker to slice its mrope_positions in lockstep.
++        self.pending_evicted_token_ranges: list[tuple[int, int]] = []
++        # Token ranges (sorted, disjoint) holding what inward block rounding
++        # left of evicted segments. Their cached K/V were computed while the
++        # segments were whole; a re-prefill would re-read them as text, so it
++        # drops them (`reprefill.rebuild_transcript_for_reprefill`).
++        self.streaming_residue_ranges: list[tuple[int, int]] = []
++        # Tokens around the frame in the later frame turns, and whether every
++        # such turn had the same ones (see `reprefill.note_frame_turn`).
++        self.streaming_frame_scaffold: (
++            tuple[tuple[int, ...], tuple[int, ...]] | None
++        ) = None
++        self.streaming_frames_uniform: bool = True
++
++        # Re-prefill bookkeeping. `reprefill_count` is observability only.
++        # `pending_reprefill` is set by `_reprefill_streaming_session` and
++        # drained into `NewRequestData.is_reprefill`, telling the worker to
++        # reset mRoPE to 0 (vs. eviction, which only slices it).
++        self.reprefill_count: int = 0
++        self.pending_reprefill: bool = False
++        # A re-prefill must sample >=1 token to complete. When the trigger
++        # found the session idle between frames, that token is a phantom
++        # caption and this tells `update_from_output` to discard it
++        # (delivering it would shift every later caption off by one frame).
++        # NOT set when the trigger folded a queued chunk first: the
++        # re-prefilled prompt then ends with that unanswered chunk, so the
++        # first sample is a genuine caption token that must be kept.
++        self.reprefill_discard_next_sample: bool = False
++
+         # If True, request should be aborted immediately after being added to
+         # the scheduler so the connector's request_finished hook runs.
+         self.abort_immediately = abort_immediately
+@@ -334,6 +389,20 @@ class Request:
+         assert input_id < len(self.mm_features)
+         return self.mm_features[input_id].mm_position.get_num_embeds()
+ 
++    def uses_persistent_encoder_cache(self) -> bool:
++        """True if encoder cache entries should live until their segment is
++        evicted, rather than be freed after each chunk's forward pass.
++
++        Re-prefill-enabled sessions need the surviving embeddings available at
++        the next re-prefill so the encoder need not re-run on every retained
++        frame. A `reprefill_threshold >= 1.0` (disabled) falls back to
++        per-chunk freeing.
++        """
++        return (
++            self.streaming_retention is not None
++            and self.streaming_retention.reprefill_threshold < 1.0
++        )
++
+     def record_event(
+         self,
+         event_type: EngineCoreEventType,
+diff --git a/vllm/v1/streaming/__init__.py b/vllm/v1/streaming/__init__.py
+new file mode 100644
+index 0000000000..e69de29bb2
+diff --git a/vllm/v1/streaming/encoder_cache.py b/vllm/v1/streaming/encoder_cache.py
+new file mode 100644
+index 0000000000..790d72d558
+--- /dev/null
++++ b/vllm/v1/streaming/encoder_cache.py
+@@ -0,0 +1,24 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Storage ownership for long-lived streaming vision features."""
++
++import torch
++
++
++def compact_encoder_cache_tensor(output: torch.Tensor) -> torch.Tensor:
++    """Keep an item without pinning an oversized encoder batch allocation.
++
++    Qwen3-VL returns per-image splits of a concatenated batch (including
++    DeepStack features). Storing those views in a persistent cache makes the
++    lifetime of the entire batch depend on its last retained image. Give each
++    cached image its own storage, but avoid copying already compact outputs.
++
++    This copies values on the current stream; it neither synchronizes the GPU
++    nor flushes the allocator. Call only for persistent streaming entries, under
++    the model runner's inference mode, and retain the returned tensor instead of
++    the input view. Tensor-level modality metadata, when present in a runtime,
++    must be transferred by the caller.
++    """
++    if output.untyped_storage().nbytes() > output.numel() * output.element_size():
++        return output.clone(memory_format=torch.contiguous_format)
++    return output
+diff --git a/vllm/v1/streaming/eviction.py b/vllm/v1/streaming/eviction.py
+new file mode 100644
+index 0000000..2c5eaad
+--- /dev/null
++++ b/vllm/v1/streaming/eviction.py
+@@ -0,0 +1,479 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++"""Intra-session KV eviction for streaming sessions.
++
++A sliding-window policy drops the oldest video segments from a live
++session once the segment count exceeds the retention budget, keeping
++long-running captioning within its KV budget.
++
++`evict_segment` is the unit step: it frees the segment's KV blocks,
++drops its encoder cache entry, and removes the segment's tokens and
++mRoPE positions from the request's lockstep arrays. Surviving segments'
++`token_range` fields shift down by the evicted length so they stay valid
++against the compacted arrays.
++
++mRoPE position VALUES are NOT shifted: surviving tokens keep their
++original coordinates, so the position space develops gaps. That is what
++keeps cached K/V rotationally consistent — each surviving token's K was
++rotated under its original position, which is still what RoPE pairs with
++the new chunk's queries.
++"""
++
++from __future__ import annotations
++
++import contextlib
++from dataclasses import replace
++from typing import TYPE_CHECKING
++
++from vllm.v1.streaming.retention import HistorySegment, StreamingRetentionParams
++
++if TYPE_CHECKING:
++    from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
++    from vllm.v1.core.kv_cache_manager import KVCacheManager
++    from vllm.v1.request import Request
++
++
++def drop_mm_feature(
++    request: Request, input_id: int, encoder_cache_manager: EncoderCacheManager
++) -> None:
++    """Release the encoder entry of `request.mm_features[input_id]` and remove
++    the feature, in place (the worker shares the list)."""
++    feature = request.mm_features[input_id]
++    encoder_cache_manager.free_encoder_input(request, input_id)
++    encoder_cache_manager.evict_unreferenced(feature.identifier)
++    del request.mm_features[input_id]
++    # The manager caches absolute indices into mm_features, so removing an
++    # entry invalidates every higher id it still holds; shift them down.
++    encoder_cache_manager.drop_input_id(request.request_id, input_id)
++
++
++def _merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
++    merged: list[tuple[int, int]] = []
++    for start, end in sorted(r for r in ranges if r[1] > r[0]):
++        if merged and start <= merged[-1][1]:
++            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
++        else:
++            merged.append((start, end))
++    return merged
++
++
++def _record_residue(
++    request: Request, segment_range: tuple[int, int], start: int, end: int
++) -> None:
++    """Update `streaming_residue_ranges` for the removal of `[start, end)`
++    from the segment at `segment_range`: whatever else that segment held
++    stays in the token array as residue."""
++    removed = end - start
++    ranges = [(segment_range[0], segment_range[1] - removed)]
++    for r_start, r_end in request.streaming_residue_ranges:
++        ranges.append((r_start, min(r_end, start)))
++        ranges.append((max(r_start, end) - removed, r_end - removed))
++    request.streaming_residue_ranges = _merge_ranges(ranges)
++
++
++def evict_segment(
++    request: Request,
++    segment: HistorySegment,
++    kv_cache_manager: KVCacheManager,
++    encoder_cache_manager: EncoderCacheManager,
++) -> None:
++    """Drop one history segment from a live session.
++
++    `segment` may be a single segment OR a packed blob from
++    `_pack_oldest_run_to_free_block`; the logic keys off the token range, so
++    it handles either. All effects run in lockstep, so the caller must have
++    validated the victim already:
++
++      1. Free the segment's KV blocks (back to the free pool).
++      2. Release the encoder entry and drop the `MultiModalFeatureSpec` for
++         every mm item in the range (one per video, several per blob, none
++         for text).
++      3. Delete the segment's slice of `_all_token_ids` / `_mrope_positions`.
++      4. Shift later features' `mm_position.offset` down.
++      5. Shift later segments' `token_range` down.
++      6. Decrement `num_prompt_tokens` and `num_computed_tokens`.
++      7. Remove the segment from `session_history`.
++    """
++    if segment.pinned:
++        raise ValueError(
++            f"refusing to evict pinned segment {segment.segment_type} "
++            f"at {segment.token_range}"
++        )
++    raw_start, raw_end = segment.token_range
++    if raw_end <= raw_start:
++        # Zombie: neighbour-clipping shrank it to nothing; just retire it.
++        with contextlib.suppress(ValueError):
++            request.session_history.remove(segment)
++        return
++
++    # Clamp to the computed frontier before freeing (see Invariants); must
++    # precede `evict_token_range_for_request`, which frees blocks eagerly.
++    raw_end = min(raw_end, request.num_computed_tokens)
++    if raw_end <= raw_start:
++        return  # nothing below the frontier is evictable
++
++    # 1. Free KV blocks; the manager returns the block-aligned range freed.
++    start, end, _ = kv_cache_manager.evict_token_range_for_request(
++        request.request_id, raw_start, raw_end
++    )
++    evicted_len = end - start
++    if evicted_len <= 0:
++        return  # freed no whole block; leave it (the caller pre-filters)
++
++    # Worker replays these ranges to slice mrope_positions, in arrival order.
++    request.pending_evicted_token_ranges.append((start, end))
++    _record_residue(request, segment.token_range, start, end)
++
++    # 2. Free encoder entries + drop mm_features overlapping the freed range
++    # (one per video, several per blob). Reverse + in-place: the worker shares
++    # this list, and front-to-back deletion would shift unvisited indices.
++    for input_id in range(len(request.mm_features) - 1, -1, -1):
++        feature = request.mm_features[input_id]
++        f_offset = feature.mm_position.offset
++        f_end = f_offset + feature.mm_position.length
++        if not (f_offset < end and f_end > start):
++            continue
++        # Engine receiver cache is left alone (streaming forces mm cache off).
++        drop_mm_feature(request, input_id, encoder_cache_manager)
++
++    # 3. Compact the lockstep token arrays by the block-aligned range.
++    del request._all_token_ids[start:end]
++    if len(request._mrope_positions) >= end:
++        del request._mrope_positions[start:end]
++
++    # 4. Shift later mm_features' offsets down by the evicted length.
++    for feature in request.mm_features:
++        if feature.mm_position.offset >= end:
++            feature.mm_position = replace(
++                feature.mm_position,
++                offset=feature.mm_position.offset - evicted_len,
++            )
++
++    # 5. Shift later segments down, trim neighbours the freed range cut into,
++    # and absorb the edge orphans into a neighbour (forward normally, backward
++    # if the victim was the last segment).
++    zombies_to_drop: list[HistorySegment] = []
++    next_after_evicted: HistorySegment | None = None
++    prev_before_evicted: HistorySegment | None = None
++    for other in request.session_history:
++        if other is segment:
++            continue
++        o_start, o_end = other.token_range
++        if o_start >= end and (
++            next_after_evicted is None or o_start < next_after_evicted.token_range[0]
++        ):
++            next_after_evicted = other
++        if (
++            not other.pinned
++            and o_end <= start
++            and (
++                prev_before_evicted is None
++                or o_end > prev_before_evicted.token_range[1]
++            )
++        ):
++            prev_before_evicted = other
++
++    for other in request.session_history:
++        if other is segment:
++            continue
++        o_start, o_end = other.token_range
++        if o_start >= end:
++            new_start = o_start - evicted_len
++            if other is next_after_evicted:
++                new_start = raw_start  # absorb the orphans against the victim
++            other.token_range = (new_start, o_end - evicted_len)
++        elif o_end > start:
++            # Freed range cut into this neighbour; trim it (drop if empty).
++            new_start = min(o_start, start)
++            new_end_calc = o_end - evicted_len
++            if new_end_calc <= new_start:
++                zombies_to_drop.append(other)
++            else:
++                other.token_range = (new_start, new_end_calc)
++
++    # Backward absorption: no following segment, so extend the preceding one
++    # over the residue tail (ends at start + (raw_end - end)).
++    if next_after_evicted is None and prev_before_evicted is not None:
++        residue_end = start + (raw_end - end)
++        p_start, p_end = prev_before_evicted.token_range
++        if residue_end > p_end:
++            prev_before_evicted.token_range = (p_start, residue_end)
++
++    for z in zombies_to_drop:
++        with contextlib.suppress(ValueError):
++            request.session_history.remove(z)
++
++    # 6. Decrement counters.
++    request.num_prompt_tokens = max(0, request.num_prompt_tokens - evicted_len)
++    request.num_computed_tokens = max(0, request.num_computed_tokens - evicted_len)
++    # `all_token_ids` is a view onto `_all_token_ids`, so it tracks already.
++    if request.prompt_token_ids is not None:
++        del request.prompt_token_ids[start : min(end, len(request.prompt_token_ids))]
++
++    # Trim block_hashes to match the compacted block table. NOTE: this only
++    # splices the list; the surviving hash VALUES still chain over the evicted
++    # content. Streaming sessions therefore set cache_salt (async_llm.py) so
++    # these blocks are never shareable with other requests.
++    bs = kv_cache_manager.coordinator.single_type_managers[0].block_size
++    del request.block_hashes[start // bs : end // bs]
++
++    # 7. Remove the segment from history.
++    request.session_history.remove(segment)
++
++
++_TEXT_SEGMENT_TYPES = ("user_text", "assistant_text")
++
++
++def _block_size(kv_cache_manager: KVCacheManager) -> int:
++    """Smallest block size across kv-cache groups. The eviction primitive
++    rounds INWARD to whole blocks, so a segment shorter than this can't
++    free any KV — phase 2 uses this to filter unevictable text segments."""
++    managers = kv_cache_manager.coordinator.single_type_managers
++    return min(m.block_size for m in managers)
++
++
++def _frees_block(token_range: tuple[int, int], block_size: int) -> bool:
++    """True if inward block-rounding of `[start, end)` frees at least one
++    WHOLE block."""
++    start, end = token_range
++    return (end // block_size) > ((start + block_size - 1) // block_size)
++
++
++def _coalesce_adjacent_text(request: Request, block_size: int) -> int:
++    """Merge runs of adjacent, contiguous, same-type, unpinned text
++    segments so a stack of short captions becomes one segment big enough
++    for inward-rounded eviction to free a block. Returns segments removed.
++    """
++
++    hist = request.session_history
++    n = len(hist)
++    new_hist: list[HistorySegment] = []
++    merges = 0
++    i = 0
++    while i < n:
++        seg = hist[i]
++        if seg.pinned or seg.segment_type not in _TEXT_SEGMENT_TYPES:
++            new_hist.append(seg)
++            i += 1
++            continue
++        # Collect a maximal contiguous, same-type, unpinned text run.
++        run = [seg]
++        j = i + 1
++        while j < n:
++            nxt = hist[j]
++            if (
++                nxt.pinned
++                or nxt.segment_type != seg.segment_type
++                or nxt.token_range[0] != run[-1].token_range[1]
++            ):
++                break
++            run.append(nxt)
++            j += 1
++        # Group consecutive members until each group's span frees a block.
++        group_start = 0
++        k = 0
++        while k < len(run):
++            group = run[group_start : k + 1]
++            span = (group[0].token_range[0], group[-1].token_range[1])
++            at_run_end = k == len(run) - 1
++            if _frees_block(span, block_size) or at_run_end:
++                if len(group) == 1:
++                    new_hist.append(group[0])
++                else:
++                    new_hist.append(
++                        HistorySegment(
++                            segment_type=seg.segment_type,
++                            token_range=span,
++                            mm_item_id=None,
++                            pinned=False,
++                            age_chunks=min(g.age_chunks for g in group),
++                        )
++                    )
++                    merges += len(group) - 1
++                group_start = k + 1
++            k += 1
++        i = j
++    if merges:
++        hist[:] = new_hist
++    return merges
++
++
++def _pack_oldest_run_to_free_block(
++    request: Request, block_size: int
++) -> HistorySegment | None:
++    """Last-resort packing: glue the OLDEST run of adjacent unpinned
++    segments — regardless of type — into one block-freeing blob, swap it
++    into `session_history`, and return it for the caller to evict. Returns
++    None if even the maximally-extended oldest run can't free a block.
++    """
++    hist = request.session_history
++    n = len(hist)
++    # Oldest unpinned segment (the run's anchor).
++    i = 0
++    while i < n and hist[i].pinned:
++        i += 1
++    if i >= n:
++        return None
++    # Extend a contiguous, unpinned run from i until its span frees a block.
++    j = i
++    while True:
++        span = (hist[i].token_range[0], hist[j].token_range[1])
++        if _frees_block(span, block_size):
++            break
++        nxt = j + 1
++        if (
++            nxt >= n
++            or hist[nxt].pinned
++            or hist[nxt].token_range[0] != hist[j].token_range[1]
++            # Never pack past the computed frontier: the just-appended
++            # chunk's segments have no KV yet, so `evict_segment` would
++            # clamp to `num_computed_tokens` and no-op AFTER the run was
++            # already destructively merged in `session_history`.
++            or hist[nxt].token_range[1] > request.num_computed_tokens
++        ):
++            # Maximally-extended oldest run still can't free a block.
++            return None
++        j = nxt
++    if j == i:
++        return None  # a single freeable segment; the caller already handles it
++    run = hist[i : j + 1]
++    merged = HistorySegment(
++        segment_type=run[0].segment_type,
++        token_range=(run[0].token_range[0], run[-1].token_range[1]),
++        mm_item_id=None,
++        pinned=False,
++        age_chunks=min(s.age_chunks for s in run),
++    )
++    hist[i : j + 1] = [merged]
++    return merged
++
++
++def maybe_evict_old_segments(
++    request: Request,
++    retention: StreamingRetentionParams,
++    kv_cache_manager: KVCacheManager,
++    encoder_cache_manager: EncoderCacheManager,
++) -> int:
++    """Run the sliding-window retention policy; return segments evicted.
++
++    Called after a chunk is appended, so `session_history` already includes
++    the new chunk's segments. Three sequential phases:
++
++      1. Video budget. Drop oldest unpinned `video` segments until
++         `len(videos) <= max_video_segments`. Vision tokens cost the most,
++         so this fires first.
++      2. Text budget (if `max_text_tokens` set). Drop oldest unpinned text
++         segments until non-pinned text tokens <= `max_text_tokens`.
++      3. Safety net (if `max_session_tokens` set). Drop the oldest unpinned
++         segment while `num_prompt_tokens > max_session_tokens` — the hard
++         guarantee against drift past `max_model_len`.
++    """
++    if retention.eviction_policy != "sliding_window":
++        raise NotImplementedError(
++            f"eviction policy {retention.eviction_policy!r} is not yet supported"
++        )
++
++    evicted = 0
++    block_size = _block_size(kv_cache_manager)
++
++    # Phase 1: video budget (oldest freeable video first).
++    while True:
++        video_segments = [
++            s
++            for s in request.session_history
++            if s.segment_type == "video" and not s.pinned
++        ]
++        if len(video_segments) <= retention.max_video_segments:
++            break
++        # age_chunks > 0 skips the new chunk (its tokens have no KV yet).
++        victim = next(
++            (
++                s
++                for s in video_segments
++                if s.age_chunks > 0 and _frees_block(s.token_range, block_size)
++            ),
++            None,
++        )
++        if victim is None:
++            break
++        evict_segment(
++            request,
++            victim,
++            kv_cache_manager,
++            encoder_cache_manager,
++        )
++        evicted += 1
++
++    # Coalesce captions made adjacent by phase-1 eviction (see helper).
++    _coalesce_adjacent_text(request, block_size)
++
++    # Phase 2: text budget.
++    if retention.max_text_tokens is not None:
++        while True:
++            non_pinned_text = [
++                s
++                for s in request.session_history
++                if s.segment_type in _TEXT_SEGMENT_TYPES and not s.pinned
++            ]
++            text_token_count = sum(
++                s.token_range[1] - s.token_range[0] for s in non_pinned_text
++            )
++            if text_token_count <= retention.max_text_tokens:
++                break
++            # `age_chunks > 0` skips the new chunk's own segment — see Phase 1.
++            evictable = [
++                s
++                for s in non_pinned_text
++                if s.age_chunks > 0 and _frees_block(s.token_range, block_size)
++            ]
++            if not evictable:
++                break
++            oldest = evictable[0]
++            evict_segment(
++                request,
++                oldest,
++                kv_cache_manager,
++                encoder_cache_manager,
++            )
++            evicted += 1
++
++    # Phase 3: total-size backstop.
++    if retention.max_session_tokens is not None:
++        while request.num_prompt_tokens > retention.max_session_tokens:
++            unpinned = [s for s in request.session_history if not s.pinned]
++            if not unpinned:
++                break
++            # `age_chunks > 0` skips the new chunk's own segment — see Phase 1.
++            victim = next(
++                (
++                    s
++                    for s in unpinned
++                    if s.age_chunks > 0 and _frees_block(s.token_range, block_size)
++                ),
++                None,
++            )
++            if victim is None and _coalesce_adjacent_text(request, block_size):
++                victim = next(
++                    (
++                        s
++                        for s in request.session_history
++                        if not s.pinned
++                        and s.age_chunks > 0
++                        and _frees_block(s.token_range, block_size)
++                    ),
++                    None,
++                )
++            if victim is None:
++                victim = _pack_oldest_run_to_free_block(request, block_size)
++            if victim is None:
++                break
++            evict_segment(
++                request,
++                victim,
++                kv_cache_manager,
++                encoder_cache_manager,
++            )
++            evicted += 1
++
++    return evicted
+diff --git a/vllm/v1/streaming/mrope.py b/vllm/v1/streaming/mrope.py
+new file mode 100644
+index 0000000000..755d365b23
+--- /dev/null
++++ b/vllm/v1/streaming/mrope.py
+@@ -0,0 +1,216 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++"""mRoPE position helpers for streaming sessions.
++
++A streaming session is one long-lived request that grows by one chunk per
++frame. For each new chunk we compute mRoPE positions for the new tokens only,
++starting just past the highest position already in the KV cache, and append
++them to the session's position tensor. Positions for cached tokens are never
++recomputed, so RoPE on surviving tokens stays consistent with their cached K/V
++even after eviction leaves gaps in the position space.
++"""
++
++from dataclasses import dataclass, replace
++from typing import TYPE_CHECKING
++
++import torch
++
++from vllm.model_executor.models.interfaces import SupportsMRoPE
++
++if TYPE_CHECKING:
++    from vllm.multimodal.inputs import MultiModalFeatureSpec
++
++
++def compute_chunk_mrope_positions(
++    model: SupportsMRoPE,
++    chunk_tokens: list[int],
++    chunk_mm_features: list["MultiModalFeatureSpec"],
++    base_position: int,
++) -> tuple[torch.Tensor, int]:
++    """Compute mRoPE positions for one chunk's new tokens.
++
++    `chunk_tokens` and `chunk_mm_features` must cover the new chunk only, with
++    feature offsets relative to the chunk start (offset 0 == first chunk token).
++    Positions are shifted to begin at `base_position`; pass
++    `request.max_cached_position + 1` so the chunk's first position is strictly
++    greater than any position already in the KV cache.
++
++    Returns the (3, len(chunk_tokens)) position tensor and the largest position
++    assigned (use it to update `max_cached_position`).
++    """
++    if not chunk_tokens:
++        return torch.empty((3, 0), dtype=torch.long), base_position - 1
++
++    chunk_positions, _ = model.get_mrope_input_positions(
++        chunk_tokens, chunk_mm_features
++    )
++    # The model numbers positions from 0 within the slice it sees; shift them
++    # uniformly so the lowest equals `base_position`.
++    chunk_positions = chunk_positions + base_position
++    new_max_position = int(chunk_positions.max().item())
++    return chunk_positions, new_max_position
++
++
++def make_chunk_relative_mm_features(
++    cumulative_mm_features: list["MultiModalFeatureSpec"],
++    prev_num_tokens: int,
++) -> list["MultiModalFeatureSpec"]:
++    """Extract the latest chunk's mm-features with chunk-relative offsets.
++
++    `cumulative_mm_features` is `req_state.mm_features` after the scheduler has
++    shifted offsets to be session-absolute. Features at offset >=
++    `prev_num_tokens` belong to the new chunk; they are copied with offset
++    reduced by `prev_num_tokens` so the model's mRoPE function sees chunk-local
++    indices.
++    """
++    chunk_features: list[MultiModalFeatureSpec] = []
++    for feature in cumulative_mm_features:
++        if feature.mm_position.offset >= prev_num_tokens:
++            chunk_features.append(
++                replace(
++                    feature,
++                    mm_position=replace(
++                        feature.mm_position,
++                        offset=feature.mm_position.offset - prev_num_tokens,
++                    ),
++                )
++            )
++    return chunk_features
++
++
++def slice_positions_for_evicted_ranges(
++    positions: torch.Tensor,
++    evicted_ranges: list[tuple[int, int]],
++) -> torch.Tensor:
++    """Drop evicted token ranges (applied in order, each in the index space of
++    its own eviction time) from a `[num_dims, n]` position tensor."""
++    for start, end in evicted_ranges:
++        width = positions.shape[1]
++        end_clipped = min(end, width)
++        if start >= end_clipped:
++            continue
++        if start == 0 and end_clipped >= width:
++            positions = positions[:, :0]
++        elif start == 0:
++            positions = positions[:, end_clipped:]
++        elif end_clipped >= width:
++            positions = positions[:, :start]
++        else:
++            positions = torch.cat(
++                [positions[:, :start], positions[:, end_clipped:]], dim=1
++            )
++    return positions
++
++
++def uses_streaming_retention(sampling_params) -> bool:
++    """Worker-side mirror of `Request.uses_persistent_encoder_cache()`."""
++    if sampling_params is None:
++        return False
++    extra_args = getattr(sampling_params, "extra_args", None)
++    if not extra_args:
++        return False
++    retention = extra_args.get("streaming_retention")
++    if retention is None:
++        return False
++    if isinstance(retention, dict):
++        threshold = retention.get("reprefill_threshold", 1.0)
++    else:
++        threshold = getattr(retention, "reprefill_threshold", 1.0)
++    try:
++        return float(threshold) < 1.0
++    except (TypeError, ValueError):
++        return False
++
++
++@dataclass
++class StreamingMRopeState:
++    """Positions `[3, n]` of a session's cached tokens (compacted order), the
++    highest position ever assigned, and the decode continuation delta."""
++
++    positions: torch.Tensor
++    max_cached_position: int
++    delta: int
++
++
++class StreamingMRopeTracker:
++    """Per-session mRoPE position shadow for runners that recompute prefill
++    positions on every (re-)add (the V2 GPU model runner)."""
++
++    def __init__(self) -> None:
++        self._states: dict[str, StreamingMRopeState] = {}
++
++    def is_tracked(self, req_id: str) -> bool:
++        return req_id in self._states
++
++    def drop(self, req_id: str) -> None:
++        self._states.pop(req_id, None)
++
++    def max_cached_positions(self, req_ids: list[str]) -> dict[str, int]:
++        """`req_id -> max_cached_position` for tracked sessions in `req_ids`."""
++        result: dict[str, int] = {}
++        for req_id in req_ids:
++            state = self._states.get(req_id)
++            if state is not None and state.max_cached_position >= 0:
++                result[req_id] = state.max_cached_position
++        return result
++
++    def positions_for_request(
++        self,
++        req_id: str,
++        model: SupportsMRoPE,
++        prefill_token_ids: list[int],
++        mm_features: list["MultiModalFeatureSpec"],
++        *,
++        evicted_token_ranges: list[tuple[int, int]] | None = None,
++        reset: bool = False,
++    ) -> StreamingMRopeState:
++        """Update the shadow for a (re-)add and return the full position state:
++        fresh/`reset` sessions number from 0; otherwise slice
++        `evicted_token_ranges`, then extend the new chunk from the watermark."""
++        features = [f for f in mm_features if f.modality != "prompt_embeds"]
++        state = None if reset else self._states.get(req_id)
++        if state is None:
++            if prefill_token_ids:
++                positions, delta = model.get_mrope_input_positions(
++                    prefill_token_ids, features
++                )
++                positions = positions.to(torch.int64)
++                max_position = int(positions.max().item())
++            else:
++                positions = torch.empty((3, 0), dtype=torch.int64)
++                max_position = -1
++                delta = 0
++            state = StreamingMRopeState(positions, max_position, int(delta))
++            self._states[req_id] = state
++            return state
++
++        if evicted_token_ranges:
++            state.positions = slice_positions_for_evicted_ranges(
++                state.positions, evicted_token_ranges
++            )
++        prev_num_tokens = state.positions.shape[1]
++        new_num_tokens = len(prefill_token_ids)
++        if new_num_tokens < prev_num_tokens:
++            raise ValueError(
++                f"streaming chunk shrank prompt from {prev_num_tokens} to "
++                f"{new_num_tokens} for {req_id}; eviction must arrive as "
++                "evicted_token_ranges, not as a shorter prompt."
++            )
++        if new_num_tokens > prev_num_tokens:
++            chunk_tokens = prefill_token_ids[prev_num_tokens:new_num_tokens]
++            chunk_features = make_chunk_relative_mm_features(
++                features, prev_num_tokens
++            )
++            chunk_positions, new_max_position = compute_chunk_mrope_positions(
++                model,
++                chunk_tokens,
++                chunk_features,
++                base_position=state.max_cached_position + 1,
++            )
++            state.positions = torch.cat(
++                [state.positions, chunk_positions.to(state.positions)], dim=1
++            )
++            state.max_cached_position = new_max_position
++        state.delta = state.max_cached_position + 1 - new_num_tokens
++        return state
+diff --git a/vllm/v1/streaming/reprefill.py b/vllm/v1/streaming/reprefill.py
+new file mode 100644
+index 0000000..d2de461
+--- /dev/null
++++ b/vllm/v1/streaming/reprefill.py
+@@ -0,0 +1,240 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++"""Self-preempting re-prefill at the position-range threshold.
++
++A streaming session's mRoPE positions grow monotonically and eventually
++exceed the model's trained range (`max_position_embeddings`), degrading
++behaviour. To keep sessions effectively unbounded, the session self-preempts
++once positions cross a configurable fraction of that range: the scheduler
++frees the KV cache and re-queues the request for a fresh full prefill of its
++surviving tokens, recomputing all mRoPE positions from 0.
++
++The surviving tokens are first rebuilt into the prompt of a session that
++starts at the oldest retained frame (`rebuild_transcript_for_reprefill`):
++KV eviction frees whole blocks only, so it leaves fragments of evicted turns
++in the token array. Their cached K/V were computed while the turns were whole;
++recomputed, the fragments would be read as text.
++"""
++
++from __future__ import annotations
++
++from dataclasses import replace
++from typing import TYPE_CHECKING
++
++from vllm.logger import init_logger
++from vllm.v1.streaming.eviction import drop_mm_feature
++
++if TYPE_CHECKING:
++    from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
++    from vllm.v1.request import Request
++    from vllm.v1.streaming.retention import HistorySegment, StreamingRetentionParams
++
++logger = init_logger(__name__)
++
++
++def should_trigger_reprefill(
++    request: Request,
++    retention: StreamingRetentionParams,
++    model_max_position: int,
++) -> bool:
++    """Return True once the session's highest cached mRoPE position exceeds
++    ``reprefill_threshold * model_max_position``.
++
++    A threshold >= 1.0 disables re-prefill entirely (the caller warned at
++    admission; see ``StreamingRetentionParams.__post_init__``).
++    """
++    if retention.reprefill_threshold >= 1.0:
++        return False
++    threshold = retention.reprefill_threshold * model_max_position
++    return request.max_cached_position > threshold
++
++
++def _frame_span(
++    request: Request, token_range: tuple[int, int]
++) -> tuple[int, int, frozenset[str]] | None:
++    """`(start, end, modalities)` of the mm items inside `token_range`."""
++    start, end = token_range
++    spans = [
++        (f.mm_position.offset, f.mm_position.offset + f.mm_position.length, f.modality)
++        for f in request.mm_features
++        if start <= f.mm_position.offset
++        and f.mm_position.offset + f.mm_position.length <= end
++    ]
++    if not spans:
++        return None
++    return (
++        min(s[0] for s in spans),
++        max(s[1] for s in spans),
++        frozenset(s[2] for s in spans),
++    )
++
++
++def note_frame_turn(request: Request, token_range: tuple[int, int]) -> None:
++    """Record whether the frame turn just appended at `token_range` has the
++    same tokens around its frame as the earlier ones. Only then does a turn
++    carry nothing of its own besides the frame (no per-frame annotation), so a
++    re-prefill may move a retained frame into the first turn."""
++    span = _frame_span(request, token_range)
++    if span is None:
++        return
++    tokens = request._all_token_ids
++    scaffold = (
++        tuple(tokens[token_range[0] : span[0]]),
++        tuple(tokens[span[1] : token_range[1]]),
++    )
++    if request.streaming_frame_scaffold is None:
++        request.streaming_frame_scaffold = scaffold
++    elif request.streaming_frame_scaffold != scaffold:
++        request.streaming_frames_uniform = False
++
++
++def _first_reply_end(
++    request: Request, anchor_end: int, limit: int, history: list[HistorySegment]
++) -> int:
++    """End of the first turn's reply if eviction never touched it, else
++    `anchor_end`."""
++    if len(history) < 2:
++        return anchor_end
++    reply = history[1]
++    if reply.segment_type != "assistant_text" or reply.token_range[0] != anchor_end:
++        return anchor_end
++    end = min(reply.token_range[1], limit)
++    for r_start, r_end in request.streaming_residue_ranges:
++        if r_end > anchor_end:
++            end = min(end, max(r_start, anchor_end))
++            break
++    return end
++
++
++def rebuild_transcript_for_reprefill(
++    request: Request, encoder_cache_manager: EncoderCacheManager
++) -> bool:
++    """Rewrite the session's tokens into a prompt that reads like a new
++    session starting at the oldest retained frame; return whether they changed.
++
++    The caller must re-prefill right after: no KV is touched and the position
++    state is left stale.
++
++      1. Residue of evicted segments is removed, completing every eviction.
++      2. Everything unpinned before the oldest retained frame turn is removed
++         (replies whose turns are gone).
++      3. That frame replaces the first turn's frame, so the pinned anchor
++         becomes system prompt + oldest retained frame + question, followed by
++         that frame's reply. Skipped when the frame turns differ in more than
++         their frame (`note_frame_turn`) or either side has no mm item; the
++         anchor then stays as it is, with its reply if still whole.
++    """
++    history = request.session_history
++    if not history or not history[0].pinned:
++        return False
++    tokens = request._all_token_ids
++    num_tokens = len(tokens)
++    anchor = history[0]
++    anchor_end = anchor.token_range[1]
++    first_frame = next(
++        (s for s in history if s.segment_type == "video" and not s.pinned), None
++    )
++
++    # Kept old ranges, in their new order: `head` is the pinned part.
++    reanchored = False
++    if first_frame is None:
++        head = [(0, anchor_end)]
++        tail_start = anchor_end
++    else:
++        old = _frame_span(request, anchor.token_range)
++        new = _frame_span(request, first_frame.token_range)
++        reanchored = (
++            old is not None
++            and new is not None
++            and old[2] == new[2]
++            and request.streaming_frames_uniform
++        )
++        if reanchored:
++            assert old is not None and new is not None
++            head = [(0, old[0]), (new[0], new[1]), (old[1], anchor_end)]
++            tail_start = first_frame.token_range[1]
++        else:
++            tail_start = first_frame.token_range[0]
++            head = [(0, _first_reply_end(request, anchor_end, tail_start, history))]
++    tail: list[tuple[int, int]] = []
++    cursor = tail_start
++    for r_start, r_end in request.streaming_residue_ranges:
++        if r_end <= cursor:
++            continue
++        if r_start > cursor:
++            tail.append((cursor, r_start))
++        cursor = r_end
++    if cursor < num_tokens:
++        tail.append((cursor, num_tokens))
++
++    kept = [r for r in head + tail if r[1] > r[0]]
++    if not reanchored and sum(end - start for start, end in kept) == num_tokens:
++        return False
++    head_len = sum(end - start for start, end in head)
++
++    def tail_index(old_index: int) -> int:
++        new_index = head_len
++        for start, end in tail:
++            if old_index <= start:
++                break
++            new_index += min(old_index, end) - start
++        return new_index
++
++    new_starts: list[int] = []
++    position = 0
++    for start, end in kept:
++        new_starts.append(position)
++        position += end - start
++
++    for input_id in range(len(request.mm_features) - 1, -1, -1):
++        feature = request.mm_features[input_id]
++        f_start = feature.mm_position.offset
++        f_end = f_start + feature.mm_position.length
++        for (start, end), new_start in zip(kept, new_starts):
++            if start <= f_start and f_end <= end:
++                feature.mm_position = replace(
++                    feature.mm_position, offset=new_start + f_start - start
++                )
++                break
++        else:
++            drop_mm_feature(request, input_id, encoder_cache_manager)
++
++    new_history = [anchor]
++    for segment in history[1:]:
++        start, end = segment.token_range
++        if reanchored and segment is first_frame:
++            continue
++        if not reanchored and segment is history[1] and head[0][1] > anchor_end:
++            segment.token_range = (anchor_end, head[0][1])
++            new_history.append(segment)
++            continue
++        new_range = (
++            tail_index(max(start, tail_start)),
++            tail_index(max(end, tail_start)),
++        )
++        if new_range[1] > new_range[0]:
++            segment.token_range = new_range
++            new_history.append(segment)
++    if reanchored:
++        anchor.token_range = (0, head_len)
++    history[:] = new_history
++
++    num_prompt_tokens = tail_index(max(request.num_prompt_tokens, tail_start))
++    tokens[:] = [t for start, end in kept for t in tokens[start:end]]
++    if request.prompt_token_ids is not None:
++        request.prompt_token_ids[:] = tokens[:num_prompt_tokens]
++    request.num_prompt_tokens = num_prompt_tokens
++    request.streaming_residue_ranges = []
++    request.block_hashes.clear()
++    request.update_block_hashes()
++
++    logger.info(
++        "streaming re-prefill transcript rebuilt: req=%s tokens %d -> %d, "
++        "first turn %s",
++        request.request_id,
++        num_tokens,
++        len(tokens),
++        "moved to the oldest retained frame" if reanchored else "kept",
++    )
++    return True
+diff --git a/vllm/v1/streaming/retention.py b/vllm/v1/streaming/retention.py
+new file mode 100644
+index 0000000..bdfe37c
+--- /dev/null
++++ b/vllm/v1/streaming/retention.py
+@@ -0,0 +1,151 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++"""Configuration and bookkeeping for streaming-session retention.
++
++A streaming session runs indefinitely; without eviction its KV cache grows
++unbounded. `StreamingRetentionParams` configures how much to keep, and
++`HistorySegment` tracks per-segment token ranges so the eviction code (in
++`eviction.py`) can drop the oldest segments first. This module just holds the
++data structures the scheduler maintains as chunks arrive.
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++from typing import Literal
++
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++# Minimum total-token budget: must hold the pinned attention sink plus
++# headroom for the next chunk's prefill.
++_MIN_SESSION_TOKENS = 1024
++
++
++@dataclass
++class StreamingRetentionParams:
++    """How long to keep streaming-session context in the KV cache."""
++
++    max_video_segments: int = 30
++    """Hard cap on retained video segments; oldest above the cap are evicted
++    at chunk boundaries."""
++
++    max_text_tokens: int | None = None
++    """Soft cap on non-pinned text tokens (`user_text` + `assistant_text`);
++    None disables the text budget. Replies older than the oldest retained
++    frame last until the next re-prefill, which drops them."""
++
++    max_session_tokens: int | None = 7000
++    """Hard cap on total prompt length post-eviction; the safety net that
++    keeps an unbounded session below `max_model_len`. Required (must not be
++    None; see `__post_init__`)."""
++
++    eviction_policy: Literal["sliding_window"] = "sliding_window"
++    """Currently only sliding-window is implemented."""
++
++    reprefill_threshold: float = 0.7
++    """Fraction of the model's trained position range above which the session
++    self-preempts and re-prefills at fresh positions from 0 (see
++    `reprefill.py`), as a session starting over at the oldest retained frame.
++    Keeps mRoPE positions bounded over very long sessions."""
++
++    def __post_init__(self) -> None:
++        """Validate the budget on every construction (in-process and
++        IPC-deserialized) so a bad config fails loudly at admission."""
++        # < 1 would evict every chunk's video before the encoder runs.
++        if self.max_video_segments < 1:
++            raise ValueError(
++                "max_video_segments must be >= 1 "
++                f"(got {self.max_video_segments}); a value < 1 evicts "
++                "every chunk's video before it is computed."
++            )
++
++        # Required: the load-bearing safety net against block-alignment drift.
++        if self.max_session_tokens is None:
++            raise ValueError(
++                "max_session_tokens must be set: it is the hard token "
++                "safety net that keeps an unbounded streaming session "
++                "below max_model_len."
++            )
++        if self.max_session_tokens < _MIN_SESSION_TOKENS:
++            raise ValueError(
++                f"max_session_tokens ({self.max_session_tokens}) must be "
++                f">= {_MIN_SESSION_TOKENS} to hold the pinned sink plus a "
++                "chunk's prefill headroom."
++            )
++
++        # Optional, but if set must be positive and within the session budget.
++        if self.max_text_tokens is not None:
++            if self.max_text_tokens <= 0:
++                raise ValueError(
++                    f"max_text_tokens must be > 0 when set (got "
++                    f"{self.max_text_tokens})."
++                )
++            if self.max_text_tokens > self.max_session_tokens:
++                raise ValueError(
++                    f"max_text_tokens ({self.max_text_tokens}) must not "
++                    f"exceed max_session_tokens ({self.max_session_tokens})."
++                )
++
++        # A non-positive threshold would re-trigger a full re-prefill at
++        # every chunk boundary (unbounded GPU-burn livelock). Written as
++        # `not (0 < x)` so NaN — which fails every comparison and would
++        # silently disable re-prefill, letting positions grow unbounded —
++        # is rejected too.
++        if not (self.reprefill_threshold > 0):
++            raise ValueError(
++                f"reprefill_threshold ({self.reprefill_threshold}) must be "
++                "> 0; a non-positive value re-triggers re-prefill at every "
++                "chunk boundary."
++            )
++
++        # Disabling re-prefill is supported, but nothing else bounds mRoPE
++        # position growth, so a long session eventually exceeds the trained
++        # range (rotary cache out-of-bounds). Warn once.
++        if self.reprefill_threshold >= 1.0:
++            logger.warning_once(
++                "StreamingRetentionParams.reprefill_threshold=%s disables "
++                "re-prefill; mRoPE positions will grow without bound and a "
++                "long-running session will eventually exceed the model's "
++                "trained position range (rotary-cache out-of-bounds). Use a "
++                "value < 1.0 (default 0.7) to keep positions bounded.",
++                self.reprefill_threshold,
++            )
++
++
++SegmentType = Literal[
++    "system_prompt",
++    "video",
++    "user_text",
++    "assistant_text",
++]
++
++
++@dataclass
++class HistorySegment:
++    """One contiguous range of tokens in the streaming session prompt.
++
++    Eviction keys purely off `token_range` (see eviction.py). After an
++    eviction, surviving segments' `token_range` is shifted down to stay
++    consistent with the compacted token arrays, but `_mrope_positions` values
++    are not — so the position space has gaps, preserving cached-K/V rotation.
++    """
++
++    segment_type: SegmentType
++    token_range: tuple[int, int]
++    """`[start, end)` into `_all_token_ids`. Shifts down as other segments are
++    evicted, so always read it fresh from the segment — never cache it."""
++
++    mm_item_id: str | None = None
++    """`MultiModalFeatureSpec` identifier (video segments only), used to free
++    the encoder cache entry."""
++
++    pinned: bool = False
++    """If True, eviction skips this segment. Set on the chunk-1 anchor."""
++
++    age_chunks: int = 0
++    """Chunk boundaries elapsed since this segment was added; 0 means it
++    arrived with the current chunk (its KV may not be computed yet, so
++    eviction skips it)."""
+diff --git a/vllm/v1/worker/gpu/mm/encoder_cache.py b/vllm/v1/worker/gpu/mm/encoder_cache.py
+index b9aba7b31a..4c809daa41 100644
+--- a/vllm/v1/worker/gpu/mm/encoder_cache.py
++++ b/vllm/v1/worker/gpu/mm/encoder_cache.py
+@@ -3,6 +3,10 @@
+ import torch
+ 
+ from vllm.multimodal.inputs import MultiModalFeatureSpec
++from vllm.multimodal.utils import copy_mm_embedding_modality
++from vllm.sampling_params import SamplingParams
++from vllm.v1.streaming.encoder_cache import compact_encoder_cache_tensor
++from vllm.v1.streaming.mrope import uses_streaming_retention
+ 
+ 
+ class EncoderCache:
+@@ -11,17 +15,52 @@ class EncoderCache:
+         self.mm_features: dict[str, list[MultiModalFeatureSpec]] = {}
+         # MM hash -> encoder outputs
+         self.encoder_outputs: dict[str, torch.Tensor] = {}
++        self.persistent_requests: set[str] = set()
+ 
+     def __len__(self) -> int:
+         return len(self.encoder_outputs)
+ 
+     def add_request(
+-        self, req_id: str, mm_features: list[MultiModalFeatureSpec]
++        self,
++        req_id: str,
++        mm_features: list[MultiModalFeatureSpec],
++        sampling_params: SamplingParams | None = None,
+     ) -> None:
+         self.mm_features[req_id] = mm_features
++        self.persistent_requests.discard(req_id)
++        if uses_streaming_retention(sampling_params):
++            self.persistent_requests.add(req_id)
++            # A retained request can reuse a hash first encoded for an ordinary
++            # request. Compact that existing entry without re-encoding it.
++            for feature in mm_features:
++                output = self.encoder_outputs.get(feature.identifier)
++                if output is not None:
++                    self.encoder_outputs[feature.identifier] = self._compact(output)
+ 
+     def remove_request(self, req_id: str) -> None:
+         self.mm_features.pop(req_id, None)
++        self.persistent_requests.discard(req_id)
++
++    @staticmethod
++    def _compact(output: torch.Tensor) -> torch.Tensor:
++        compacted = compact_encoder_cache_tensor(output)
++        if compacted is not output:
++            copy_mm_embedding_modality(output, compacted)
++        return compacted
++
++    def cache_encoder_outputs(
++        self, mm_hashes: list[str], encoder_outputs: list[torch.Tensor]
++    ) -> None:
++        persistent_hashes = {
++            feature.identifier
++            for req_id in self.persistent_requests
++            for feature in self.mm_features[req_id]
++        }
++        for index, (mm_hash, output) in enumerate(zip(mm_hashes, encoder_outputs)):
++            if mm_hash in persistent_hashes:
++                output = self._compact(output)
++                encoder_outputs[index] = output
++            self.encoder_outputs[mm_hash] = output
+ 
+     def reset_mm_cache(self) -> None:
+         """Clear the multi-modal cache that was used during profiling,
+diff --git a/vllm/v1/worker/gpu/mm/rope.py b/vllm/v1/worker/gpu/mm/rope.py
+index 637ad41400..236efa9666 100644
+--- a/vllm/v1/worker/gpu/mm/rope.py
++++ b/vllm/v1/worker/gpu/mm/rope.py
+@@ -72,6 +72,16 @@ class RopeState:
+             pos = prefill_positions[i].tolist()
+             self.prefill_positions.stage_write(self.num_dims * req_idx + i, 0, pos)
+ 
++    def stage_prefill_positions(
++        self, req_idx: int, positions: torch.Tensor, delta: int
++    ) -> None:
++        """Stage precomputed `[num_dims, length]` prefill positions for a slot."""
++        assert positions.shape[0] == self.num_dims, positions.shape
++        self.prefill_delta.np[req_idx] = delta
++        for i in range(self.num_dims):
++            pos = positions[i].tolist()
++            self.prefill_positions.stage_write(self.num_dims * req_idx + i, 0, pos)
++
+     def apply_staged_writes(self) -> None:
+         self.prefill_positions.apply_write()
+         self.prefill_delta.copy_to_uva()
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 57cef586f8..4596fade83 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -1161,6 +1161,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         # Features like batch-sharded sampling derive rank request ownership
+         # from the slot index.
+         for req_id in sorted(finished_req_ids):
++            self.model_state.finish_request(req_id)
+             self._remove_request(req_id)
+ 
+     def free_states(self, scheduler_output: SchedulerOutput) -> None:
+@@ -1211,7 +1212,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                 )
+ 
+             if self.encoder_cache is not None:
+-                self.encoder_cache.add_request(req_id, new_req_data.mm_features)
++                self.encoder_cache.add_request(
++                    req_id, new_req_data.mm_features, new_req_data.sampling_params
++                )
+ 
+             self.model_state.add_request(req_index, new_req_data)
+             self.block_tables.append_block_ids(
+@@ -2175,6 +2178,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             prompt_logprobs_dict=prompt_logprobs_dict,  # type: ignore[arg-type]
+             prompt_token_id_logprobs_dict=prompt_token_id_logprobs_dict,
+             cudagraph_stats=cudagraph_stats,
++            max_cached_positions=self.model_state.streaming_max_cached_positions(
++                input_batch.req_ids
++            ),
+         )
+         pending_aux_output = None
+         if self.aux_output_connector is not None:
+diff --git a/vllm/v1/worker/gpu/model_states/default.py b/vllm/v1/worker/gpu/model_states/default.py
+index 35ca9ccba1..a04d2e4c25 100644
+--- a/vllm/v1/worker/gpu/model_states/default.py
++++ b/vllm/v1/worker/gpu/model_states/default.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ from typing import Any
+ 
++import numpy as np
+ import torch
+ import torch.nn as nn
+ 
+@@ -9,6 +10,10 @@ from vllm.config import VllmConfig
+ from vllm.config.compilation import CUDAGraphMode
+ from vllm.v1.core.sched.output import NewRequestData
+ from vllm.v1.kv_cache_interface import KVCacheConfig
++from vllm.v1.streaming.mrope import (
++    StreamingMRopeTracker,
++    uses_streaming_retention,
++)
+ from vllm.v1.worker.gpu.attn_utils import (
+     build_attn_metadata,
+     compute_mm_prefix_ranges,
+@@ -63,6 +68,22 @@ class DefaultModelState(ModelState):
+         self.mm_pruner = maybe_create_mm_pruner(
+             self.model_config, model, self.rope_state, encoder_cache
+         )
++        self.streaming_mrope: StreamingMRopeTracker | None = (
++            StreamingMRopeTracker() if self.rope_state is not None else None
++        )
++        hf_config = self.model_config.hf_config
++        placeholder_ids = sorted(
++            {
++                t
++                for t in (
++                    getattr(hf_config, "image_token_id", None),
++                    getattr(hf_config, "video_token_id", None),
++                )
++                if t is not None
++            }
++        )
++        self._mm_placeholder_ids_list: list[int] = placeholder_ids
++        self._mm_placeholder_ids: torch.Tensor | None = None
+ 
+     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+         if self.rope_state is not None:
+@@ -72,12 +93,28 @@ class DefaultModelState(ModelState):
+             mm_features = [
+                 f for f in new_req_data.mm_features if f.modality != "prompt_embeds"
+             ]
+-            self.rope_state.init_prefill_positions(
+-                req_index,
+-                self.model,
+-                new_req_data.prefill_token_ids,
+-                mm_features=mm_features,
+-            )
++            if self.streaming_mrope is not None and uses_streaming_retention(
++                new_req_data.sampling_params
++            ):
++                # Streaming re-add: keep cached tokens' positions, extend the rest.
++                state = self.streaming_mrope.positions_for_request(
++                    new_req_data.req_id,
++                    self.model,  # type: ignore[arg-type]
++                    new_req_data.prefill_token_ids,
++                    mm_features,
++                    evicted_token_ranges=new_req_data.evicted_token_ranges,
++                    reset=new_req_data.is_reprefill,
++                )
++                self.rope_state.stage_prefill_positions(
++                    req_index, state.positions, state.delta
++                )
++            else:
++                self.rope_state.init_prefill_positions(
++                    req_index,
++                    self.model,
++                    new_req_data.prefill_token_ids,
++                    mm_features=mm_features,
++                )
+         if self.prompt_embeds_state is not None:
+             self.prompt_embeds_state.add_request(req_index, new_req_data)
+ 
+@@ -85,6 +122,52 @@ class DefaultModelState(ModelState):
+         if self.prompt_embeds_state is not None:
+             self.prompt_embeds_state.remove_request(req_id)
+ 
++    def finish_request(self, req_id: str) -> None:
++        if self.streaming_mrope is not None:
++            self.streaming_mrope.drop(req_id)
++
++    def streaming_max_cached_positions(self, req_ids: list[str]) -> dict[str, int]:
++        if self.streaming_mrope is None:
++            return {}
++        return self.streaming_mrope.max_cached_positions(req_ids)
++
++    def _neutralize_orphan_mm_placeholders(
++        self,
++        input_batch: InputBatch,
++        input_ids: torch.Tensor,
++        is_mm_embed: torch.Tensor,
++        inputs_embeds: torch.Tensor,
++    ) -> None:
++        """Zero embedding rows of placeholder markers that block-aligned
++        streaming eviction left without a backing mm feature."""
++        if self.streaming_mrope is None or not self._mm_placeholder_ids_list:
++            return
++        tracked = [self.streaming_mrope.is_tracked(r) for r in input_batch.req_ids]
++        if not any(tracked):
++            return
++        num_tokens = input_batch.num_tokens
++        counts = input_batch.num_scheduled_tokens[: len(tracked)]
++        if int(counts.sum()) != num_tokens:
++            return
++        eligible = torch.from_numpy(
++            np.repeat(np.asarray(tracked, dtype=bool), counts)
++        ).to(input_ids.device, non_blocking=True)
++        placeholder_ids = self._mm_placeholder_ids
++        if (
++            placeholder_ids is None
++            or placeholder_ids.device != input_ids.device
++            or placeholder_ids.dtype != input_ids.dtype
++        ):
++            placeholder_ids = torch.tensor(
++                self._mm_placeholder_ids_list,
++                dtype=input_ids.dtype,
++                device=input_ids.device,
++            )
++            self._mm_placeholder_ids = placeholder_ids
++        is_mm = is_mm_embed[:num_tokens].to(input_ids.device, non_blocking=True)
++        orphan = torch.isin(input_ids, placeholder_ids) & ~is_mm & eligible
++        inputs_embeds[:num_tokens].masked_fill_(orphan.unsqueeze(-1), 0)
++
+     def apply_staged_writes(self) -> None:
+         if self.rope_state is not None:
+             self.rope_state.apply_staged_writes()
+@@ -120,6 +203,9 @@ class DefaultModelState(ModelState):
+             inputs_embeds = self.encoder_runner.get_inputs_embeds(
+                 input_ids_unpadded, mm_embeds, is_mm_embed
+             )
++            self._neutralize_orphan_mm_placeholders(
++                input_batch, input_ids_unpadded, is_mm_embed, inputs_embeds
++            )
+         else:
+             input_embeddings = self.model.embed_input_ids(input_ids_unpadded)
+             self.inputs_embeds[: input_embeddings.shape[0]] = input_embeddings
+diff --git a/vllm/v1/worker/gpu/model_states/interface.py b/vllm/v1/worker/gpu/model_states/interface.py
+index 3db3fc9e7a..e09cdcbf13 100644
+--- a/vllm/v1/worker/gpu/model_states/interface.py
++++ b/vllm/v1/worker/gpu/model_states/interface.py
+@@ -124,6 +124,13 @@ class ModelState(ABC):
+     def remove_request(self, req_id: str) -> None:
+         return None
+ 
++    def finish_request(self, req_id: str) -> None:
++        """Request finished or preempted (not a streaming input re-add)."""
++        return None
++
++    def streaming_max_cached_positions(self, req_ids: list[str]) -> dict[str, int]:
++        return {}
++
+     def apply_staged_writes(self) -> None:
+         return None
+ 
+@@ -202,7 +209,7 @@ class ModelState(ABC):
+                 scheduled_encoder_inputs.keys()
+             ):
+                 encoder_outputs = self.encoder_runner.execute_mm_encoder(mm_kwargs)
+-            self.encoder_cache.encoder_outputs.update(zip(mm_hashes, encoder_outputs))
++            self.encoder_cache.cache_encoder_outputs(mm_hashes, encoder_outputs)
+ 
+     def gather_mm_embeddings(
+         self, input_batch: InputBatch, draft_lookahead: int = 0
+diff --git a/vllm/v1/worker/gpu_input_batch.py b/vllm/v1/worker/gpu_input_batch.py
+index 73a8c0eb9a..01c238894b 100644
+--- a/vllm/v1/worker/gpu_input_batch.py
++++ b/vllm/v1/worker/gpu_input_batch.py
+@@ -46,6 +46,9 @@ class CachedRequestState:
+     mrope_positions: torch.Tensor | None = None
+     mrope_position_delta: int | None = None
+ 
++    # Highest mRoPE position number currently in this request's KV cache.
++    max_cached_position: int | None = None
++
+     lora_request: LoRARequest | None = None
+     prompt_embeds: torch.Tensor | None = None
+     # To accumulate prompt logprobs tensor chunks across prefill steps.
+diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
+index e19c1b84f4..5c96ee28a1 100644
+--- a/vllm/v1/worker/gpu_model_runner.py
++++ b/vllm/v1/worker/gpu_model_runner.py
+@@ -191,6 +191,10 @@ from vllm.v1.spec_decode.ngram_proposer_gpu import (
+ from vllm.v1.spec_decode.step3p5 import Step3p5MTPProposer
+ from vllm.v1.spec_decode.suffix_decoding import SuffixDecodingProposer
+ from vllm.v1.spec_decode.utils import update_num_computed_tokens_for_batch_change
++from vllm.v1.streaming.mrope import (
++    compute_chunk_mrope_positions,
++    make_chunk_relative_mm_features,
++)
+ from vllm.v1.structured_output.utils import apply_grammar_bitmask
+ from vllm.v1.utils import CpuGpuBuffer, record_function_or_nullcontext
+ from vllm.v1.worker import mamba_utils
+@@ -537,6 +541,24 @@ class GPUModelRunner(
+         self.uses_mrope = model_config.uses_mrope
+         self.mrope_num_dims = model_config.mrope_num_dims
+         self.supports_mm_inputs = model_config.supports_multimodal_inputs
++        # Multimodal placeholder ids (image + video) used to neutralize
++        # orphan markers left by streaming eviction; None if the model
++        # defines neither. Precomputed once (int32 matches input_ids).
++        _mm_placeholder_ids = sorted(
++            {
++                t
++                for t in (
++                    getattr(model_config.hf_config, "image_token_id", None),
++                    getattr(model_config.hf_config, "video_token_id", None),
++                )
++                if t is not None
++            }
++        )
++        self.mm_placeholder_ids_cpu: torch.Tensor | None = (
++            torch.tensor(_mm_placeholder_ids, dtype=torch.int32, device="cpu")
++            if _mm_placeholder_ids
++            else None
++        )
+ 
+         if self.model_config.is_encoder_decoder:
+             # Maximum length of the encoder input, only for encoder-decoder
+@@ -1426,15 +1448,35 @@ class GPUModelRunner(
+                 # The request is resumed from preemption.
+                 # Replace the existing block IDs with the new ones.
+                 req_state.block_ids = new_block_ids
++                # A re-prefill resumes here at num_computed_tokens==0 with its
++                # outputs folded into the prompt; reset the stale mRoPE/prompt
++                # state (else the discard mask uses wrong values). Gated on
++                # num_output_tokens==0 so a mid-decode resume (outputs kept) is
++                # left to the restore path below.
++                if num_computed_tokens == 0 and num_output_tokens == 0:
++                    req_state.output_token_ids.clear()
++                    req_state.num_prompt_tokens = (
++                        length_from_prompt_token_ids_or_embeds(
++                            req_state.prompt_token_ids,
++                            req_state.prompt_embeds,
++                        )
++                    )
++                    if self.uses_mrope:
++                        req_state.mrope_positions = None
++                        req_state.max_cached_position = None
++                        self._init_mrope_positions(req_state)
+ 
+             if req_index is None:
+                 # The request is not in the persistent batch.
+                 # The request was either preempted and resumed later, or was not
+                 # scheduled in the previous step and needs to be added again.
+ 
+-                if self.use_async_scheduling and num_output_tokens > 0:
+-                    # We must recover the output token ids for resumed requests in the
+-                    # async scheduling case, so that correct input_ids are obtained.
++                if num_output_tokens > 0 and (
++                    self.use_async_scheduling or resumed_from_preemption
++                ):
++                    # Rebuild output_token_ids from the scheduler's authoritative
++                    # all_token_ids — the worker's copy is stale under async
++                    # scheduling and untrusted for a preempt-resumed request.
+                     resumed_token_ids = req_data.all_token_ids[req_id]
+                     req_state.output_token_ids = resumed_token_ids[-num_output_tokens:]
+ 
+@@ -1602,6 +1644,12 @@ class GPUModelRunner(
+         self.input_batch.remove_request(req_id)
+         req_state = self.requests[req_id]
+ 
++        # Re-prefill: the scheduler's explicit signal to recompute mRoPE from
++        # 0.
++        if new_req_data.is_reprefill and self.uses_mrope:
++            req_state.mrope_positions = None
++            req_state.max_cached_position = None
++
+         req_state.prompt_token_ids = new_req_data.prompt_token_ids
+         req_state.mm_features = new_req_data.mm_features
+         req_state.prompt_embeds = new_req_data.prompt_embeds
+@@ -1619,10 +1667,49 @@ class GPUModelRunner(
+         req_state.output_token_ids.clear()
+ 
+         if self.uses_mrope:
+-            self._init_mrope_positions(req_state)
++            if new_req_data.evicted_token_ranges:
++                self._slice_mrope_positions_for_evicted_ranges(
++                    req_state, new_req_data.evicted_token_ranges
++                )
++            self._extend_mrope_positions_for_streaming_chunk(req_state)
+ 
+         return req_state
+ 
++    @staticmethod
++    def _slice_mrope_positions_for_evicted_ranges(
++        req_state: CachedRequestState,
++        evicted_ranges: list[tuple[int, int]],
++    ) -> None:
++        """Drop the columns for evicted token ranges from
++        `req_state.mrope_positions`, mirroring the scheduler-side compaction.
++
++        Ranges apply in order, each in the tensor's index space at its own
++        eviction time (later ranges already reflect earlier shrinks); ranges
++        past the current width are clipped. Surviving positions keep their
++        values and `max_cached_position` is untouched, so the position space
++        has gaps but cached K/V rotation stays consistent.
++        """
++        if req_state.mrope_positions is None:
++            return
++        positions = req_state.mrope_positions
++        for start, end in evicted_ranges:
++            width = positions.shape[1]
++            end_clipped = min(end, width)
++            if start >= end_clipped:
++                continue
++            if start == 0 and end_clipped >= width:
++                positions = positions[:, :0]
++            elif start == 0:
++                positions = positions[:, end_clipped:]
++            elif end_clipped >= width:
++                positions = positions[:, :start]
++            else:
++                positions = torch.cat(
++                    [positions[:, :start], positions[:, end_clipped:]],
++                    dim=1,
++                )
++        req_state.mrope_positions = positions
++
+     def _init_mrope_positions(self, req_state: CachedRequestState):
+         model = self.get_model()
+         assert supports_mrope(model), "M-RoPE support is not implemented."
+@@ -1654,6 +1741,58 @@ class GPUModelRunner(
+                 mrope_features,
+             )
+         )
++        # Track the highest mRoPE position number for streaming continuation.
++        # Empty prompts (only possible with prompt_embeds) leave it at -1.
++        if req_state.mrope_positions.numel() > 0:
++            req_state.max_cached_position = int(req_state.mrope_positions.max().item())
++        else:
++            req_state.max_cached_position = -1
++
++    def _extend_mrope_positions_for_streaming_chunk(
++        self, req_state: CachedRequestState
++    ) -> None:
++        """Append mRoPE positions for the new chunk only (tokens past the
++        prior chunk's end), starting at `max_cached_position + 1` so they sit
++        strictly above any cached position — preserving cached K/V's rotation.
++        """
++        assert req_state.prompt_token_ids is not None
++        if req_state.mrope_positions is None or req_state.max_cached_position is None:
++            self._init_mrope_positions(req_state)
++            return
++
++        prev_num_tokens = req_state.mrope_positions.shape[1]
++        new_num_tokens = req_state.num_prompt_tokens
++        if new_num_tokens == prev_num_tokens:
++            return
++        assert new_num_tokens > prev_num_tokens, (
++            f"streaming chunk shrank prompt from {prev_num_tokens} to "
++            f"{new_num_tokens}; eviction must use the slice path, not this one."
++        )
++
++        chunk_tokens = req_state.prompt_token_ids[prev_num_tokens:new_num_tokens]
++        cumulative_features = [
++            f for f in req_state.mm_features if f.modality != "prompt_embeds"
++        ]
++        chunk_features = make_chunk_relative_mm_features(
++            cumulative_features, prev_num_tokens
++        )
++
++        model = self.get_model()
++        mrope_model = cast(SupportsMRoPE, model)
++        chunk_positions, new_max_position = compute_chunk_mrope_positions(
++            mrope_model,
++            chunk_tokens,
++            chunk_features,
++            base_position=req_state.max_cached_position + 1,
++        )
++
++        req_state.mrope_positions = torch.cat(
++            [req_state.mrope_positions, chunk_positions.to(req_state.mrope_positions)],
++            dim=1,
++        )
++        req_state.max_cached_position = new_max_position
++        # Decode-time positions: linear continuation from new max.
++        req_state.mrope_position_delta = new_max_position + 1 - new_num_tokens
+ 
+     def _extract_mm_kwargs(
+         self,
+@@ -2981,8 +3120,19 @@ class GPUModelRunner(
+ 
+             current_item_idx += num_items
+ 
++        # Persistent entries must not pin unrelated frames' encoder-batch storage.
++        # Replace returned list entries as well as the persistent cache entries.
++        from vllm.v1.streaming.encoder_cache import compact_encoder_cache_tensor
++
+         # Cache the encoder outputs by mm_hash
+-        for mm_hash, output in zip(mm_hashes, encoder_outputs):
++        for index, (mm_hash, output) in enumerate(zip(mm_hashes, encoder_outputs)):
++            req_id, _ = mm_lora_refs[index]
++            if self._req_uses_streaming_retention(self.requests[req_id]):
++                compacted = compact_encoder_cache_tensor(output)
++                if compacted is not output:
++                    copy_mm_embedding_modality(output, compacted)
++                output = compacted
++                encoder_outputs[index] = output
+             self._cache_encoder_output(
+                 mm_hash,
+                 output,
+@@ -3109,6 +3259,85 @@ class GPUModelRunner(
+ 
+         return mm_embeds, is_mm_embed
+ 
++    @staticmethod
++    def _req_uses_streaming_retention(req_state: CachedRequestState) -> bool:
++        """Worker-side mirror of `Request.uses_persistent_encoder_cache()`,
++        re-derived from `sampling_params` (which `CachedRequestState` carries,
++        unlike `streaming_retention`). True iff a `streaming_retention` in
++        `extra_args` (dataclass or dict) has `reprefill_threshold < 1.0`.
++        """
++        sampling_params = req_state.sampling_params
++        if sampling_params is None:
++            return False
++        extra_args = sampling_params.extra_args
++        if not extra_args:
++            return False
++        retention = extra_args.get("streaming_retention")
++        if retention is None:
++            return False
++        if isinstance(retention, dict):
++            threshold = retention.get("reprefill_threshold", 1.0)
++        else:
++            threshold = getattr(retention, "reprefill_threshold", 1.0)
++        try:
++            return float(threshold) < 1.0
++        except (TypeError, ValueError):
++            return False
++
++    def _neutralize_orphan_mm_placeholders(
++        self,
++        scheduler_output: "SchedulerOutput",
++        inputs_embeds: torch.Tensor,
++        is_mm_embed: torch.Tensor,
++        num_scheduled_tokens: int,
++    ) -> None:
++        """Zero the embedding rows of orphan image/video placeholder markers
++        (e.g. `<|image_pad|>` / `<|video_pad|>`) left by block-aligned
++        streaming eviction.
++
++        Eviction frees an mm feature at its raw range but compacts tokens at
++        the narrower block-aligned range, so up to `block_size - 1` markers
++        survive with no `mm_feature`; at re-prefill they miss
++        `_gather_mm_embeddings` and would get their raw (OOD) text embedding.
++        Quality-only — touches no KV-feeding state. No-op unless the model has
++        `image_token_id`/`video_token_id` and a streaming request has such an
++        orphan.
++        """
++        placeholder_ids = self.mm_placeholder_ids_cpu
++        if placeholder_ids is None:
++            return
++
++        eligible = torch.zeros(num_scheduled_tokens, dtype=torch.bool, device="cpu")
++        any_streaming = False
++        req_start_idx = 0
++        for req_id in self.input_batch.req_ids:
++            n = scheduler_output.num_scheduled_tokens[req_id]
++            if self._req_uses_streaming_retention(self.requests[req_id]):
++                eligible[req_start_idx : req_start_idx + n] = True
++                any_streaming = True
++            req_start_idx += n
++        if not any_streaming:
++            return
++
++        # Orphan mask (host-side): placeholder id, no backing feature,
++        # streaming.
++        token_ids_cpu = self.input_ids.gpu[:num_scheduled_tokens].to(
++            "cpu", non_blocking=False
++        )
++        orphan_mask = (
++            torch.isin(token_ids_cpu, placeholder_ids) & (~is_mm_embed) & eligible
++        )
++        if not bool(orphan_mask.any()):
++            return
++
++        orphan_idx = (
++            orphan_mask.nonzero(as_tuple=False)
++            .squeeze(1)
++            .to(inputs_embeds.device, non_blocking=True)
++        )
++        # Zero only the orphan rows, removing their OOD text-embedding signal.
++        inputs_embeds[orphan_idx] = 0
++
+     def get_model(self) -> nn.Module:
+         if not hasattr(self, "model"):
+             raise ValueError("Cannot get model before model has been initialized")
+@@ -3344,6 +3573,16 @@ class GPUModelRunner(
+                     multimodal_embeddings=mm_embeds,
+                     is_multimodal=is_mm_embed,
+                 )
++                # Neutralize orphan image/video placeholder markers left by
++                # streaming eviction (see method); no-op for non-mm /
++                # non-streaming.
++                self._neutralize_orphan_mm_placeholders(
++                    scheduler_output,
++                    inputs_embeds_scheduled,
++                    is_mm_embed,
++                    num_scheduled_tokens,
++                )
++
+                 target = self.inputs_embeds.gpu[:num_scheduled_tokens]
+                 self.inputs_embeds.gpu[:num_scheduled_tokens] = torch.where(
+                     is_token_ids.unsqueeze(-1),
+@@ -3357,6 +3596,16 @@ class GPUModelRunner(
+                     is_multimodal=is_mm_embed,
+                 )
+ 
++                # Neutralize orphan image/video placeholder markers left by
++                # streaming eviction (see method); no-op for non-mm /
++                # non-streaming.
++                self._neutralize_orphan_mm_placeholders(
++                    scheduler_output,
++                    inputs_embeds_scheduled,
++                    is_mm_embed,
++                    num_scheduled_tokens,
++                )
++
+                 # TODO(woosuk): Avoid the copy. Optimize.
+                 self.inputs_embeds.gpu[:num_scheduled_tokens].copy_(
+                     inputs_embeds_scheduled
+@@ -4516,6 +4765,19 @@ class GPUModelRunner(
+         self.kv_connector_output = None
+ 
+         with record_function_or_nullcontext("gpu_model_runner: ModelRunnerOutput"):
++            # Streaming: report each req's `max_cached_position` back to the
++            # scheduler so the re-prefill trigger sees the true watermark (else
++            # it stays -1 and never fires). Skip mRoPE-less / unset (-1).
++            max_cached_positions: dict[str, int] = {}
++            if self.uses_mrope:
++                for req_id in self.input_batch.req_ids:
++                    req_state = self.requests.get(req_id)
++                    if req_state is None:
++                        continue
++                    pos = getattr(req_state, "max_cached_position", None)
++                    if pos is not None and pos >= 0:
++                        max_cached_positions[req_id] = pos
++
+             output = ModelRunnerOutput(
+                 req_ids=req_ids_output_copy,
+                 req_id_to_index=req_id_to_index_output_copy,
+@@ -4528,6 +4790,7 @@ class GPUModelRunner(
+                 else None,
+                 num_nans_in_logits=num_nans_in_logits,
+                 cudagraph_stats=cudagraph_stats,
++                max_cached_positions=max_cached_positions,
+             )
+ 
+         if not self.use_async_scheduling:
