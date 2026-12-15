@@ -1,0 +1,1 @@
+video_caption.mp4 -filter -diff -merge -text
