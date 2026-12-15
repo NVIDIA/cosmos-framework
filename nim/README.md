@@ -47,7 +47,7 @@ Before building, run these checks from the Framework checkout root. For a first 
 
 ## GPU compatibility
 
-We tested the Cosmos3 OSS serving container on the following NVIDIA GPU SKUs.
+We tested the Cosmos3 NIM Recipe container on the following NVIDIA GPU SKUs.
 
 | NVIDIA GPU                            | Linux host | Compute capability | GPU count |
 | ------------------------------------- | ---------- | ------------------ | --------- |
