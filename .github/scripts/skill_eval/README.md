@@ -152,10 +152,11 @@ There is no skill list in the config. Every run evaluates, in this order:
    `with-smoke` (the canary, then the skills) or `smoke: true` in the config (every full run). `smoke: false`
    disables it even for `with-smoke` (the log says the config wins); unset (`auto`) means off unless asked for.
    Whether the PR touches `.github/scripts/skill_eval/cosmos3-ci-smoke/` is logged but decides nothing.
-2. **The skills the PR touches** — every `<name>` with a changed file under `.agents/skills/<name>/**` between
-   the PR base and head, kept only when `.agents/skills/<name>/eval/eval.config` exists at the checked-out head,
-   in alphabetical order. Skills deleted or renamed away by the PR and touched skills without an eval config are
-   not run; the comment lists them under **Not evaluated** with the reason.
+2. **The skills the PR touches** — each skill with a changed file between the PR base and head and an
+   `eval/eval.config` at the checked-out head, in alphabetical order. Skills can live directly under
+   `.agents/skills/` or one level deeper in `cosmos3-inference/` or `optimizations/`. Each skill has its own
+   `SKILL.md` and a unique directory name that identifies it in the dashboard and cell filters. The comment lists
+   skipped skills under **Not evaluated** with the reason.
 
 The changed-file list comes from the GitHub compare API (`GET /repos/<repo>/compare/<BASE_SHA>...<HEAD_SHA>`,
 requested with `per_page=100&page=N`; GitHub returns the whole `files` list — at most 300 entries — on the first
@@ -246,8 +247,8 @@ the skill detection entirely — a pipeline check that costs minutes.
   `--image`, `--skill-src <checkout>`, `--output-dir <workdir>/<sha7>/<skill>-<backend>-<case>`,
   `-e COSMOS_EVAL_SRC_HOST=<checkout>`, `-e COSMOS_EVAL_CODEX_MODEL=…` (codex only), `--github-env`, then
   `eval /workspace/skill-source/<skill dir> --backend <b> --case <c>`, where `<skill dir>` is
-  `.agents/skills/<skill>` or `.github/scripts/skill_eval/cosmos3-ci-smoke` for the canary (the whole checkout is
-  mounted at `/workspace/skill-source`). `--env-file` is passed only when `env_file:` exists on the runner; the
+  the skill’s actual directory under `.agents/skills/` or `.github/scripts/skill_eval/cosmos3-ci-smoke` for the canary
+  (the whole checkout is mounted at `/workspace/skill-source`). `--env-file` is passed only when `env_file:` exists on the runner; the
   job's `NVIDIA_API_KEY` (from the secret, see [Secrets](#secrets)) reaches the launcher through its environment and
   is forwarded into the container with `-e`, taking precedence over the file (docker applies `-e` entries after every
   `--env-file` entry, whatever the flag order).

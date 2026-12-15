@@ -704,6 +704,31 @@ def test_skills_in_paths_filters_sorts_and_reserves_the_canary_name(capsys):
     assert rm.skills_in_paths([]) == []
 
 
+def test_grouped_skills_keep_leaf_names_and_resolve_their_own_configs_and_launch_paths(tmp_path: Path):
+    root = tmp_path / rm.SKILLS_DIR
+    groups = {"cosmos3-serving": "cosmos3-inference", "example": "optimizations"}
+    paths = [".agents/skills/optimizations/README.md", ".agents/skills/cosmos3-serving/SKILL.md"]
+    config = rm.Config(
+        backends=BACKENDS, image="img:v1", dashboard=DASH, launcher=Path("/opt/launch"), workdir=tmp_path
+    )
+    for name, group in groups.items():
+        folder = root / group / name
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").touch()
+        (folder / "eval").mkdir()
+        (folder / "eval/eval.config").write_text(json.dumps({"evals": [{"id": "sample"}]}))
+        paths.append(f".agents/skills/{group}/{name}/assets/input.json")
+        assert rm.load_skill_plan(tmp_path, name).cases == ["sample"]
+        cell = rm.Cell(name, "sample", "claude")
+        command = rm.build_launcher_command(config, tmp_path, tmp_path / "out", cell)
+        assert command[command.index("eval") + 1] == f"/workspace/skill-source/.agents/skills/{group}/{name}"
+
+    (root / "cosmos3-inference/SKILL.md").touch()
+    assert rm.skills_in_paths(paths, checkout=tmp_path) == ["cosmos3-serving", "example"]
+    paths.append(".agents/skills/cosmos3-inference/SKILL.md")
+    assert rm.skills_in_paths(paths, checkout=tmp_path) == ["cosmos3-inference", "cosmos3-serving", "example"]
+
+
 def test_compare_changed_paths_reads_the_whole_files_list_and_includes_renamed_from_names():
     github = FakeGitHub()
     github.compare_files = [compare_entry(f"docs/page-{index}.md") for index in range(148)] + [
