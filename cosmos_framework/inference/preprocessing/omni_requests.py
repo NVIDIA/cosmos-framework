@@ -284,6 +284,7 @@ class ModelMode(StrEnum):
     TEXT2VIDEO = "text2video"
     IMAGE2IMAGE = "image2image"
     IMAGE2VIDEO = "image2video"
+    AUDIO_IMAGE2VIDEO = "audio_image2video"
     VIDEO2VIDEO = "video2video"
 
     # Action
@@ -2190,6 +2191,7 @@ class VisionDataOverrides(OverridesBase, _VisionDataBase):
 
 class SoundDataArgs(ArgsBase):
     enable_sound: bool = False
+    sound_path: ResolvedFilePath | None = pydantic.Field(default=None, exclude_if=lambda value: value is None)
 
 
 class SoundDataOverrides(OverridesBase):
@@ -2198,7 +2200,25 @@ class SoundDataOverrides(OverridesBase):
     enable_sound: Training[bool | None] = None
     """Enable joint video+sound generation (t2vs mode). Requires a checkpoint with sound modules."""
 
+    sound_path: ResolvedFilePathOrUrl | None = None
+    """Audio clip to use as a clean condition for audio_image2video."""
+
+    @override
+    def download(self, output_dir: Path):
+        super().download(output_dir)
+        self.sound_path = download_file(self.sound_path, output_dir, "sound")
+
     def _build_sound_data(self, model_config: "InferenceModelSettings", sample_meta: SampleMeta):
+        if sample_meta.model_mode == ModelMode.AUDIO_IMAGE2VIDEO:
+            if self.sound_path is None:
+                raise ValueError("audio_image2video requires a sound_path.")
+            if sample_meta.condition_vision_mode != ConditionVisionMode.IMAGE or self.vision_path is None:
+                raise ValueError("audio_image2video requires an image vision_path.")
+            if self.autoregressive or self.camera_trajectory is not None or self.multiview is not None:
+                raise ValueError("audio_image2video requires a single-view, non-autoregressive request.")
+            self.enable_sound = True
+        elif self.sound_path is not None:
+            raise ValueError("sound_path requires model_mode=audio_image2video.")
         if self.enable_sound is None:
             self.enable_sound = False
         if self.enable_sound and not model_config.sound_gen:

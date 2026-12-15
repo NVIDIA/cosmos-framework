@@ -228,12 +228,16 @@ def test_checkpoints():
 )
 def test_distilled_checkpoint_uses_published_fixed_step_schedule(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     checkpoint_name: str,
     repository: str,
     revision: str,
     expected_resolution: str,
     expected_base_fps: int,
 ) -> None:
+    # The validator also reads the launcher environment, including on CPU workers.
+    monkeypatch.setenv("WORLD_SIZE", "4")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
     args = OmniSetupOverrides(
         checkpoint_path=checkpoint_name,
         output_dir=tmp_path / "outputs",

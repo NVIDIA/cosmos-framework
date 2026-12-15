@@ -185,9 +185,17 @@ def test_export_entry_resolves_vision_source(tier, local_override, source, tmp_p
     import copy
     import importlib
     from types import SimpleNamespace
+    from unittest.mock import patch
 
-    from cosmos_framework.scripts import export_model as exporter
-    from cosmos_framework.utils.checkpoint_db import CheckpointDirHf
+    import torch
+
+    from cosmos_framework.checkpoint.loading import CheckpointDirHf
+
+    # Importing the CLI sets training defaults and disables autograd. Keep those changes local to this test.
+    with patch.dict(os.environ), torch.no_grad():
+        from cosmos_framework.scripts import export_model as entry
+        from cosmos_framework.tools.export import export_model as exporter
+    assert entry.main is exporter.main
 
     if source == "sft":
         module = importlib.import_module(f"cosmos_framework.configs.base.experiment.sft.models.{tier}_model_config")
@@ -199,7 +207,9 @@ def test_export_entry_resolves_vision_source(tier, local_override, source, tmp_p
         config = OmegaConf.to_container(OmegaConf.load(path))["model"]["config"]
     config["action_gen"] = False
     model_dict = {"config": config}
-    checkpoint_args = SimpleNamespace(load_model_config_dict=lambda: model_dict)
+    checkpoint_args = SimpleNamespace(checkpoint_type=exporter.CheckpointType.DCP)
+    monkeypatch.setattr(exporter.CheckpointOverrides, "build_checkpoint", lambda self, **_: checkpoint_args)
+    monkeypatch.setattr(exporter, "_load_export_config", lambda _: SimpleNamespace(model=model_dict))
     snapshot = tmp_path / "vision"
     snapshot.mkdir()
     downloads = []
@@ -216,8 +226,7 @@ def test_export_entry_resolves_vision_source(tier, local_override, source, tmp_p
 
     monkeypatch.setattr(CheckpointDirHf, "download", download)
     monkeypatch.setattr(exporter, "_coerce_to_base_model", stop_before_model_construction)
-    args = SimpleNamespace(
-        checkpoint=SimpleNamespace(build_checkpoint=lambda **_: checkpoint_args),
+    args = exporter.Args(
         output_dir=tmp_path / "exported",
         config_only=False,
         bundle_lidar_vae=False,
@@ -236,13 +245,17 @@ def test_export_entry_resolves_vision_source(tier, local_override, source, tmp_p
         assert downloads[0].repository == expected.repository
         assert downloads[0].revision == expected.revision
         assert downloads[0].include == (helpers.EDGE_VIT_BUNDLE_HF_INCLUDE if tier == "edge" else expected.include)
+        if tier == "edge":
+            from cosmos_framework.checkpoint.loading import CheckpointConfig as RuntimeCheckpoint
+
+            assert RuntimeCheckpoint.from_uri("hf://nvidia/Cosmos3-Edge").hf.include == ()
 
 
 def test_public_preset_backbones_agree_between_training_and_export(monkeypatch, tmp_path):
     import huggingface_hub
 
+    from cosmos_framework.checkpoint.formats.huggingface import download_hf_safetensors_snapshot
     from cosmos_framework.configs.base.defaults import reasoner
-    from cosmos_framework.checkpoint.loading import _download_hf_checkpoint
 
     register_checkpoints()
     calls = []
@@ -259,7 +272,7 @@ def test_public_preset_backbones_agree_between_training_and_export(monkeypatch, 
         if not uri or uri == "???":
             continue
         assert uri.startswith("hf://")
-        assert _download_hf_checkpoint(uri) == str(tmp_path)
+        assert download_hf_safetensors_snapshot(uri) == str(tmp_path)
         exported = helpers.resolve_backbone_download(uri)
         assert exported.repository == calls[-1]["repo_id"]
         assert exported.revision == calls[-1].get("revision", "main")
@@ -1203,3 +1216,16 @@ class TestResolvePerViewCaptionFields:
         assert helpers.resolve_per_view_caption_fields("off", None, must_not_load) == {"per_view_captions": False}
         with pytest.raises(ValueError, match="cannot be combined"):
             helpers.resolve_per_view_caption_fields("off", self._JOINT, must_not_load)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_export_config_store_forwards_to_installed_implementation(monkeypatch):
+    from cosmos_framework.runtime.launch import script_init
+
+    monkeypatch.setattr(script_init, "init_script", lambda **kwargs: None)
+    from cosmos_framework.scripts import export_config_store as legacy
+    from cosmos_framework.tools.export import export_config_store as current
+
+    assert legacy.main is current.main
+    assert legacy.Args.model_fields["config_file"].default == "cosmos_framework/configs/base/config.py"

@@ -163,6 +163,15 @@ def fix_config_dict(config_dict: Any, *, invalid: _InvalidMode = "error", add_de
     )
 
 
+# Only rewrite during construction. The old public aliases still round-trip on disk.
+_INTERACTIVE_TARGETS = {
+    "cosmos_framework.model.generator.omni_mot_causal_model.OmniMoTCausalModel": "cosmos_framework.trainer.pipelines.interactive.pipeline.InteractiveMoTPipeline",
+    "cosmos_framework.model.generator.omni_mot_causal_model.OmniMoTCausalModelConfig": "cosmos_framework.trainer.pipelines.interactive.config.OmniMoTCausalModelConfig",
+    "cosmos_framework.configs.base.defaults.causal_flex_attention.CausalFlexAttentionConfig": "cosmos_framework.configs.base.defaults.interactive_flex_attention.CausalFlexAttentionConfig",
+    "cosmos_framework.configs.base.defaults.causal_flex_attention.CausalFlexAttentionMaskConfig": "cosmos_framework.configs.base.defaults.interactive_flex_attention.CausalFlexAttentionMaskConfig",
+    "cosmos_framework.configs.base.defaults.replay_attention.TeacherForcingReplayPolicyConfig": "cosmos_framework.configs.base.defaults.interactive_replay_attention.TeacherForcingReplayPolicyConfig",
+}
+
 _TYPE_KEY = "_type"
 _TARGET_KEY = "_target_"
 
@@ -194,6 +203,29 @@ def _fix(obj: Any, prefix: tuple[Any, ...], options: _FixOptions) -> Any:
             tp_str = None
         if tp_str is not None:
             obj[_TYPE_KEY] = tp_str
+
+        # Restore saved masks before recursing into window types removed from the schema.
+        if options.add_defaults:
+            if (
+                obj.get(_TARGET_KEY)
+                in (
+                    "cosmos_framework.model.generator.omni_mot_model.OmniMoTModel",
+                    "cosmos_framework.model.generator.omni_mot_causal_model.OmniMoTCausalModel",
+                )
+                and isinstance(obj.get("config"), dict)
+                and ("multiview_attention" in obj["config"] or "flex_attention" in obj["config"])
+            ):
+                from cosmos_framework.configs.base.defaults.interactive_flex_attention import (
+                    upgrade_saved_model_flex_attention,
+                )
+                from cosmos_framework.configs.base.defaults.multiview_attention import (
+                    upgrade_saved_model_multiview_attention,
+                )
+
+                obj = upgrade_saved_model_flex_attention(upgrade_saved_model_multiview_attention(obj))
+            for key in (_TARGET_KEY, _TYPE_KEY):
+                if isinstance(obj.get(key), str) and obj[key] in _INTERACTIVE_TARGETS:
+                    obj[key] = _INTERACTIVE_TARGETS[obj[key]]
 
         # Older snapshots store the processor factory as a fully qualified target.
         if obj.get(_TARGET_KEY) == "cosmos_framework.data.generator.processors.build_processor_lazy":

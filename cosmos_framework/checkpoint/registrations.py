@@ -27,6 +27,12 @@ from cosmos_framework.checkpoint.loading import (
 @functools.cache
 def register_checkpoints():
     """Register checkpoints used in hydra configs (tokenizers, VLM)."""
+    # The public registry populates both the compatibility and pipeline tables in a single cached call.
+    from importlib.util import find_spec
+    if find_spec("cosmos_framework.utils.checkpoint_db") is not None:
+        from cosmos_framework.inference.common.checkpoints import register_checkpoints as register_public_checkpoints
+        return register_public_checkpoints()
+
     for repository, revision in [
         ("Qwen/Qwen3-0.6B", "c1899de289a04d12100db370d81485cdf75e47ca"),
         ("Qwen/Qwen3-VL-2B-Instruct", "89644892e4d85e24eaac8bacfd4f463576704203"),

@@ -979,6 +979,7 @@ class SampleOverrides(OverridesBase):
                         obj.name = path.stem
                 if obj.name in names:
                     raise ValueError(f"Duplicate name: '{obj.name}'")
+                names.add(obj.name)
                 all_objs.append(obj)
         return all_objs
 
@@ -1153,6 +1154,9 @@ class SampleOutputs(ArgsBase):
         default=None, exclude_if=lambda value: value is None
     )
     """Explicit policy rejection, distinct from technical guardrail or generation failures."""
+
+    resume_key: str | None = pydantic.Field(default=None, exclude_if=lambda value: value is None)
+    """Fingerprint of the generation setup used for file-based resume."""
 
     outputs: list[SampleOutput] = pydantic.Field(default_factory=list)
     """List of sample outputs."""

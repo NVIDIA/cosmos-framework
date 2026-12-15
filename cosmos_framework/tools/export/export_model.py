@@ -1323,6 +1323,13 @@ def export_model(args: Args) -> None:
             checkpoint: CheckpointConfig | None = CheckpointConfig.maybe_from_uri(sanitized_uri)
             if checkpoint is None:
                 raise ValueError(f"Invalid checkpoint path: {configured_uri}")
+            # Edge training needs the full repository. Exporting its vision tower only needs the
+            # standalone encoder and processor files. Never narrow the shared registry entry.
+            if is_edge_model and not excludes_reasoner_weights and checkpoint.hf.repository == "nvidia/Cosmos3-Edge":
+                from cosmos_framework.checkpoint.loading import CheckpointDirHf
+
+                include = ("vision_encoder/*", "*.json", "*.jinja", "merges.txt", "vocab.json")
+                return CheckpointDirHf(**(checkpoint.hf.model_dump() | {"include": include})).download()
             return checkpoint.hf.download()
 
         if args.download_reasoner_checkpoint:

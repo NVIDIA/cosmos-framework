@@ -21,7 +21,7 @@ description: >
 All paths below are relative to this file's location (`.agents/skills/cosmos3-codebase-nav/`). The repo is laid out as:
 
 - `cosmos_framework/` — main training package (data, model, trainer, callbacks, checkpoint, utils, …).
-- `cosmos_framework/configs/base/experiment/` — vfm (generator) experiment SKUs referenced by `[train.train_policy].experiment` in the recipe TOMLs.
+- `cosmos_framework/configs/base/experiment/` — vfm (generator) experiment SKUs referenced by `[job].experiment` in the recipe TOMLs.
 - `cosmos_framework/configs/base/reasoner/experiment/` — vlm (reasoner) experiment SKUs.
 - `cosmos_framework/inference/` — inference subpackage (args, model, inference engine, defaults, Ray serving, common helpers).
 - `cosmos_framework/scripts/` — top-level entry-point scripts (train, inference, eval, export_model, convert_model_to_dcp, upsample_prompts, caption_from_video, captions_to_sft_jsonl, action_policy_server, …). Invoked as `python -m cosmos_framework.scripts.<name>`.
@@ -34,14 +34,14 @@ All paths below are relative to this file's location (`.agents/skills/cosmos3-co
 
 | What you're looking for                                   | File                                                                                                                              |
 | --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| Sampling params (num_steps, guidance, shift, fps, etc.)   | `../../../cosmos_framework/inference/args.py` → `SamplingArgs`, `SamplingOverrides`                                               |
-| Per-modality default values                               | `../../../cosmos_framework/inference/defaults/<mode>/sample_args.json`                                                            |
-| Setup params (parallelism, checkpoints, model path)       | `../../../cosmos_framework/inference/args.py` → `OmniSetupArgs`, `OmniSetupOverrides`                                             |
-| Common args base classes                                  | `../../../cosmos_framework/inference/common/args.py` → `ArgsBase`, `OverridesBase`                                                |
+| Sampling params (num_steps, guidance, shift, fps, etc.)   | `../../../cosmos_framework/inference/preprocessing/omni_requests.py` → `SamplingArgs`, `SamplingOverrides`                        |
+| Per-modality default values                               | `../../../cosmos_framework/defaults/<mode>/sample_args.json`                                                                      |
+| Setup params (parallelism, checkpoints, model path)       | `../../../cosmos_framework/inference/preprocessing/omni_requests.py` → `OmniSetupArgs`, `OmniSetupOverrides`                      |
+| Common args base classes                                  | `../../../cosmos_framework/inference/preprocessing/requests.py` → `ArgsBase`, `OverridesBase`                                     |
 | Ray serving parallelism presets                           | `../../../cosmos_framework/inference/ray/configs/latency.yaml`, `../../../cosmos_framework/inference/ray/configs/throughput.yaml` |
 | Feature flags                                             | `../../../cosmos_framework/utils/flags.py`                                                                                        |
-| Prompt upsampler system prompt                            | `../../../cosmos_framework/inference/defaults/prompt_upsampler.txt`                                                               |
-| Video captioner system prompt                             | `../../../cosmos_framework/inference/defaults/video_captioner.txt`                                                                |
+| Prompt upsampler system prompt                            | `../../../cosmos_framework/defaults/prompt_upsampler.txt`                                                                         |
+| Video captioner system prompt                             | `../../../cosmos_framework/defaults/video_captioner.txt`                                                                          |
 | SFT recipe TOMLs (paired with `examples/launch_sft_*.sh`) | `../../../examples/toml/sft_config/<recipe>.toml`                                                                                 |
 | SFT pydantic schema (validates the recipe TOML)           | `../../../cosmos_framework/configs/toml_config/sft_config.py`                                                                     |
 | Training experiment SKUs (vfm)                            | `../../../cosmos_framework/configs/base/experiment/`                                                                              |
@@ -55,9 +55,9 @@ Available modality modes for defaults: `text2image`, `text2video`, `image2video`
 When a user runs inference, default parameter values are resolved in this order:
 
 ```
-cosmos_framework/inference/defaults/<mode>/sample_args.json     # 1. Per-modality JSON defaults (num_steps, guidance, shift, fps, etc.)
+cosmos_framework/defaults/<mode>/sample_args.json     # 1. Per-modality JSON defaults (num_steps, guidance, shift, fps, etc.)
         ↓
-_load_modality_defaults() in cosmos_framework/inference/args.py # 2. Loaded and cached at import time
+_load_modality_defaults() in cosmos_framework/inference/preprocessing/omni_requests.py # 2. Loaded and cached on first use
         ↓
 SamplingArgs / SamplingOverrides                      # 3. Pydantic models with field-level validation
         ↓
@@ -68,26 +68,26 @@ _RESOLUTION_SHIFT_DEFAULTS[model_size, resolution]    # 5. Model+resolution shif
 CLI flags (--guidance, --shift, etc.)                 # 6. User overrides from command line
 ```
 
-The `_RESOLUTION_SHIFT_DEFAULTS` table in `../../../cosmos_framework/inference/args.py` (on `OmniSampleOverrides`) overrides the default `shift` based on model size and resolution, unless the user explicitly specified `--shift`.
+The `_RESOLUTION_SHIFT_DEFAULTS` table in `../../../cosmos_framework/inference/preprocessing/omni_requests.py` (on `OmniSampleOverrides`) overrides the default `shift` based on model size and resolution, unless the user explicitly specified `--shift`.
 
-| Mode          | Default file                                                                | Key defaults                                   |
-| ------------- | --------------------------------------------------------------------------- | ---------------------------------------------- |
-| `text2image`  | `../../../cosmos_framework/inference/defaults/text2image/sample_args.json`  | `num_frames=1`, `guidance=6.0`, `shift=10.0`   |
-| `text2video`  | `../../../cosmos_framework/inference/defaults/text2video/sample_args.json`  | `num_frames=189`, `guidance=6.0`, `shift=10.0` |
-| `image2video` | `../../../cosmos_framework/inference/defaults/image2video/sample_args.json` | `num_frames=189`, `guidance=6.0`, `shift=10.0` |
+| Mode          | Default file                                                      | Key defaults                                   |
+| ------------- | ----------------------------------------------------------------- | ---------------------------------------------- |
+| `text2image`  | `../../../cosmos_framework/defaults/text2image/sample_args.json`  | `num_frames=1`, `guidance=4.0`, `shift=3.0`    |
+| `text2video`  | `../../../cosmos_framework/defaults/text2video/sample_args.json`  | `num_frames=189`, `guidance=6.0`, `shift=10.0` |
+| `image2video` | `../../../cosmos_framework/defaults/image2video/sample_args.json` | `num_frames=189`, `guidance=6.0`, `shift=10.0` |
 
-Action and video2video modes also have defaults under `cosmos_framework/inference/defaults/{image2image,video2video,forward_dynamics,inverse_dynamics,policy}/sample_args.json`.
+Action and video2video modes also have defaults under `cosmos_framework/defaults/{image2image,video2video,forward_dynamics,inverse_dynamics,policy}/sample_args.json`.
 
 Users can also supply a custom defaults file per-request via the `defaults_file` field in sample arguments (see `../../../docs/inference.md`).
 
 ### Where to make changes
 
-| Task                            | Edit                                                                                                                       |
-| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| Change a built-in default value | `../../../cosmos_framework/inference/defaults/<mode>/sample_args.json`                                                     |
-| Add a new CLI parameter         | `SamplingArgs` + `SamplingOverrides` in `../../../cosmos_framework/inference/args.py`, then add to each `sample_args.json` |
-| Change parallelism presets      | `../../../cosmos_framework/inference/ray/configs/latency.yaml` or `throughput.yaml`                                        |
-| Add a new script                | `../../../cosmos_framework/scripts/` — follow `inference.py` as the pattern                                                |
+| Task                            | Edit                                                                                                                                              |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Change a built-in default value | `../../../cosmos_framework/defaults/<mode>/sample_args.json`                                                                                      |
+| Add a new CLI parameter         | `SamplingArgs` + `SamplingOverrides` in `../../../cosmos_framework/inference/preprocessing/omni_requests.py`, then add to each `sample_args.json` |
+| Change parallelism presets      | `../../../cosmos_framework/inference/ray/configs/latency.yaml` or `throughput.yaml`                                                               |
+| Add a new script                | `../../../cosmos_framework/scripts/` — follow `inference.py` as the pattern                                                                       |
 
 ### Key entry points
 

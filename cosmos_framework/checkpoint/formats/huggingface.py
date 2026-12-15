@@ -267,7 +267,7 @@ def download_hf_safetensors_snapshot(checkpoint_path: str) -> str:
     log.info(f"Resolving Hugging Face checkpoint: {repo_id}", rank0_only=False)
     local_path = snapshot_download(
         repo_id=repo_id,
-        revision=revision,
+        **({"revision": revision} if revision is not None else {}),
         token=token,
         cache_dir=cache_dir,
         allow_patterns=["*.safetensors", "*.safetensors.index.json"],
