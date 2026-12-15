@@ -13,12 +13,11 @@
 
 # Cosmos-Framework
 
-**Cosmos-Framework** is an end-to-end framework for training and serving world models, including the **Cosmos3** model family. The core Python package is [`cosmos_framework/`](./cosmos_framework).
-An [**NVIDIA NIM**](#serve-cosmos3-with-nvidia-nim) is a ready-to-run container that serves a model through an API. Cosmos3 NIM includes optimizations for faster inference and lower GPU memory use.
+**Cosmos-Framework** is an end-to-end framework for training and serving world models, including the **Cosmos3** model family. You can run Cosmos3 directly with the core Python package [`cosmos_framework/`](./cosmos_framework) or deploy it as an API with [**NVIDIA NIM**](#serve-cosmos3-with-nvidia-nim), a ready-to-run container optimized for faster inference and lower GPU memory use.
 
 - **Training** — distributed FSDP / TP / CP / PP trainer, native DCP checkpoints with HuggingFace `safetensors` import/export, JSONL / WebDataset / LeRobot dataset adapters. Entry point: `cosmos_framework.scripts.train`. See [`docs/training.md`](./docs/training.md).
 - **Inference** — Diffusers / Transformers / vLLM backends with offline batch generation and online serving (Ray + Gradio). Entry point: `cosmos_framework.scripts.inference`. Ecosystem-facing shim libraries (lightweight standalone wrappers for downstream projects) live under [`packages/`](./packages). For Cosmos3-Nano generation on GPUs with limited VRAM, see the standalone [Diffusers CPU-GPU offloading adapter](./packages/diffusers-cpu-offloading/README.md).
-  - For optimized Cosmos3 inference, [deploy the prebuilt NIM](#serve-cosmos3-with-nvidia-nim) or [build your own container with the Cosmos3 NIM Recipe](./nim/README.md).
+  To serve Cosmos3, [deploy the prebuilt NIM](#serve-cosmos3-with-nvidia-nim) or [build your own container with the Cosmos3 NIM Recipe](./nim/README.md).
 - **Policy serving** — a server-client pipeline for deploying Cosmos3 policies. See [`docs/action_policy_droid_server.md`](./docs/action_policy_droid_server.md).
 - **Post-training and RL** — supervised, preference-based, reinforcement-learning, distillation, diffusion, and embodied-policy optimization under `cosmos_framework.posttrain`. See [`docs/posttrain/`](./docs/posttrain/index.md).
 
