@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from importlib.metadata import version
 from pathlib import Path
 
-from measure import ASSETS, METHODS, endpoint, load_prompts, measure, options
+from measure import ASSETS, METHODS, endpoint, measure, options, positive, workload
 from summarize import report
 
 
@@ -45,6 +45,10 @@ def native(args, method):
         "target": str(args.model),
         "model": "reasoner",
         "precision": "bf16",
+        "compute_dtype": "bfloat16",
+        "kv": "bfloat16",
+        "flashinfer_autotune": False,
+        "max_num_seqs": args.max_num_seqs,
         "hardware": args.hardware,
         "runtime": f"vllm {version('vllm')}",
         "vllm_args": args.vllm_args,
@@ -52,11 +56,24 @@ def native(args, method):
     }
     command = [sys.executable, "-m", "vllm.entrypoints.cli.main", "serve", str(args.model)]
     command.extend(["--served-model-name", identity["model"], "--host", "127.0.0.1", "--port", str(port)])
-    command.extend(["--dtype", "bfloat16", "--no-enable-prefix-caching", *args.vllm_args])
+    command.extend(
+        [
+            "--dtype",
+            "bfloat16",
+            "--kv-cache-dtype",
+            "bfloat16",
+            "--no-enable-flashinfer-autotune",
+            "--no-enable-prefix-caching",
+            "--max-num-seqs",
+            str(args.max_num_seqs),
+            *args.vllm_args,
+        ]
+    )
     if args.trust_remote_code:
         command.append("--trust-remote-code")
     if method == "dflash":
         identity["draft"] = str(args.draft)
+        identity["draft_precision"] = "bf16"
         spec = {"method": "dflash", "model": str(args.draft), "num_speculative_tokens": args.length}
         command.extend(["--speculative-config", json.dumps(spec)])
     elif method == "ngram":
@@ -83,6 +100,54 @@ def native(args, method):
             stop(process)
 
 
+def check_bf16(root, cfg):
+    """Check actual safetensor headers; --dtype alone only controls compute."""
+    from safetensors import safe_open
+
+    for section in (cfg, cfg.get("text_config") or {}):
+        if any(
+            section.get(k) is not None
+            for k in ("quantization_config", "compression_config", "quant_method", "quant_algo")
+        ):
+            raise ValueError(f"{root}: use endpoint mode with accurate precision labels for quantized models")
+        if any(section.get(k) not in (None, "bfloat16", "bf16") for k in ("dtype", "torch_dtype")):
+            raise ValueError(f"{root}: expected BF16 weight metadata, not a compute dtype override")
+    # The stock OSS Edge Reasoner keeps its tensors under transformer/.
+    if (root / "hf_quant_config.json").exists():
+        raise ValueError(f"{root}: unexpected hf_quant_config.json for BF16")
+    index = root / "model.safetensors.index.json"
+    if not index.exists() and (root / "transformer/model.safetensors.index.json").exists():
+        index = root / "transformer/model.safetensors.index.json"
+    mapping = {}
+    if index.exists():
+        mapping = json.loads(index.read_text()).get("weight_map")
+        if not isinstance(mapping, dict) or not mapping:
+            raise ValueError(f"Invalid weight map: {index}")
+        names = sorted(set(mapping.values()))
+    else:
+        names = [
+            str(p.relative_to(root))
+            for pattern in ("*.safetensors", "transformer/*.safetensors")
+            for p in root.glob(pattern)
+        ]
+        if not names:
+            raise ValueError(f"No safetensors in {root}")
+    for name in names:
+        if Path(name).is_absolute() or ".." in Path(name).parts:
+            raise ValueError(f"Invalid shard name: {name}")
+        path = index.parent / name
+        if path.with_name("hf_quant_config.json").exists():
+            raise ValueError(f"{path}: unexpected hf_quant_config.json for BF16")
+        with safe_open(path, framework="np") as tensors:
+            keys = set(tensors.keys())
+            if not keys or any(key not in keys for key, shard in mapping.items() if shard == name):
+                raise ValueError(f"Missing weights in {name}")
+            for key in keys:
+                dtype = tensors.get_slice(key).get_dtype()
+                if dtype != "BF16":
+                    raise ValueError(f"{name}: expected BF16, found {dtype} for {key}")
+
+
 def validate_native(args):
     for path in (args.model, args.draft):
         if not path or not (path / "config.json").is_file():
@@ -92,13 +157,25 @@ def validate_native(args):
         raise ValueError("Target and draft directories must differ")
     target = json.loads((args.model / "config.json").read_text())
     draft = json.loads((args.draft / "config.json").read_text())
-    if target.get("quantization_config") or target.get("text_config", {}).get("quantization_config"):
-        raise ValueError("Use endpoint mode to compare quantized targets with accurate precision labels")
     if "DFlashDraftModel" not in draft.get("architectures", []) or not (args.draft / "model.safetensors").is_file():
         raise ValueError("Use a compact DFlash export, not a training checkpoint")
     if type(draft.get("block_size")) is not int or args.length >= draft["block_size"]:
         raise ValueError("Choose a proposal count below the trained block size (it includes the anchor)")
     text = target.get("text_config") or target
+    ids = (draft.get("dflash_config") or {}).get("target_layer_ids")
+    if not (
+        type(text.get("num_hidden_layers")) is int
+        and isinstance(ids, list)
+        and ids
+        and len(ids) == draft.get("num_hidden_layers")
+        and all(type(i) is int and 0 <= i < text["num_hidden_layers"] for i in ids)
+        and ids == sorted(set(ids))
+    ):
+        raise ValueError(
+            "Expected one strictly increasing, in-range target_layer_id per draft layer; do not edit the export"
+        )
+    check_bf16(args.model, target)
+    check_bf16(args.draft, draft)
     for key in ("hidden_size", "vocab_size"):
         if key in text and draft.get(key) != text[key]:
             raise ValueError(f"Target/draft {key} mismatch")
@@ -117,13 +194,20 @@ def validate_native(args):
         ["nvidia-smi", "-i", args.gpu, "--query-gpu=name,uuid,driver_version", "--format=csv,noheader"],
         text=True,
     ).strip()
-    args.vllm_args = shlex.split(args.vllm_args)
+    scheduler = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    scheduler.add_argument("--max-num-seqs", "--max_num_seqs", type=positive, default=max(4, args.concurrency))
+    limits, args.vllm_args = scheduler.parse_known_args(shlex.split(args.vllm_args))
+    args.max_num_seqs = limits.max_num_seqs
     reserved = {
         "--model",
         "--served-model-name",
         "--host",
         "--port",
         "--dtype",
+        "--kv-cache-dtype",
+        "--enable-flashinfer-autotune",
+        "--no-enable-flashinfer-autotune",
+        "--hf-overrides",
         "--config",
         "-sc",
         "--trust-remote-code",
@@ -141,13 +225,14 @@ def validate_native(args):
     }
     for arg in args.vllm_args:
         key = arg.split("=")[0].replace("_", "-")
-        if key in reserved or key.startswith("--speculative"):
+        if key in reserved or key.startswith(("--speculative", "--kernel-config")):
             raise ValueError(f"Cannot override {key} via --vllm-args")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     options(parser)
+    parser.add_argument("--strict-quality", action="store_true", help="Exit nonzero on failed checks or truncation")
     parser.add_argument("--ngram", action="store_true", help="Add n-gram after DFlash")
     local = parser.add_argument_group("Managed native vLLM (one idle GPU, BF16)")
     local.add_argument("--model", type=Path, help="Local target checkpoint")
@@ -165,6 +250,7 @@ def main():
             help="JSON with model, target, precision, hardware, runtime and (DFlash) draft",
         )
     args = parser.parse_args()
+    prompts = workload(args)
     methods = METHODS if args.ngram else METHODS[:2]
     services = {}
     if args.model:
@@ -180,7 +266,6 @@ def main():
     if len({url for url, _ in services.values()}) != len(services):
         parser.error("Use distinct service URLs, or use measure.py separately after each restart")
 
-    prompts = load_prompts(args.prompts, args.modality)
     args.out.mkdir(parents=True, exist_ok=True)
     if any(args.out.iterdir()):
         parser.error("Use an empty output directory")
@@ -201,8 +286,8 @@ def main():
                     )
         else:
             runs.append(measure(args, prompts, method, *services[method]))
-    if not report(args.out, runs):
-        raise SystemExit("Invalid or noncomparable pair; inspect report.md and request records")
+    if not report(args.out, runs, strict_quality=args.strict_quality):
+        raise SystemExit("Invalid pair or failed strict checks; inspect report.md and request records")
 
 
 def terminate(signum, frame):

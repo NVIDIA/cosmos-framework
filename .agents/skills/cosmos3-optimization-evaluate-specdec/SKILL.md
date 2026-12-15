@@ -61,6 +61,8 @@ done
 "$py" -c 'import torch, transformers, vllm; assert torch.cuda.is_available(); print(torch.__version__, transformers.__version__, vllm.__version__, torch.cuda.get_device_name())'
 ```
 
+Optional: run `"$HOME/cosmos-specdec/serve/bin/python" -B .agents/skills/cosmos3-optimization-evaluate-specdec/eval/test_controls.py` to test [checkpoint, load and reporting guards](eval/test_controls.py) locally without downloading models.
+
 ### Fetch the stock pair
 
 The [Framework downloader](../../../nim/scripts/download_checkpoints.py) prepares both [profile artifacts](../../../nim/cosmos3_serving/model/profile_contract.py) from `nim/nvidia/cosmos3` and prints a workspace path. `--with six` supplies a missing transitive SDK import on clean installations. Reusing the same root reuses completed downloads.
@@ -77,6 +79,8 @@ test -s "$w/models/dl/cosmos3_vdflash-edge-bf16-v1-export-80000/model.safetensor
 
 **Own checkpoints:** skip the download. Set `target` to the exact local Reasoner and `draft` to the matching two-file deployment export in the comparison block. Verify hashes and [target compatibility](../cosmos3-optimization-train-dflash/references/adapt-target.md), not just the directory names. A training checkpoint is not a draft. A block of eight includes the known token: start with **seven proposals**, not eight. Record the draft depth and feature taps. Do not edit the weights to sweep the proposal count.
 
+Check that the training `target_layer_ids` are strictly increasing and match the export. ModelOpt uses the supplied order, but vLLM captures in decoder order; editing IDs after training cannot fix a misaligned projection. The managed runner checks both checkpoints for quantization metadata and non-BF16 tensors, then verifies the pinned engine's INFO log. Keep INFO logging enabled. Use [existing services](#existing-services) for other precisions.
+
 For Nano, use the matching BF16 Reasoner and Nano draft in a runtime supporting its multimodal positions. For a non-Cosmos model, first verify support in the installed [vLLM models](https://github.com/vllm-project/vllm/tree/main/vllm/model_executor/models), auxiliary feature capture, vocabulary, chat template and processor. Start with one text-only target request. Use only supported modalities. If the architecture lacks a compatible speculative path, test prompt lookup or stay target-only; do not force a Cosmos profile. These are adaptation steps, not validated presets.
 
 ## Run a pair
@@ -89,6 +93,10 @@ unset PYTHONPATH
 kind=text
 s=.agents/skills/cosmos3-optimization-evaluate-specdec
 w="$HOME/cosmos-specdec"
+site=$("$w/serve/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+for patch in edge-dflash-support dflash-mm-scheduler-boundary; do
+  git -C "$site" apply --reverse --check "$PWD/nim/patches/vllm/$patch.patch"
+done
 target="$w/models/dl/cosmos3_vreasoner-edge-bf16-final-v2"
 draft="$w/models/dl/cosmos3_vdflash-edge-bf16-v1-export-80000"
 case "$kind" in
@@ -104,11 +112,17 @@ export VLLM_NO_USAGE_STATS=1 VLLM_USE_FLASHINFER_SAMPLER=0
   "${args[@]}"
 ```
 
-Select exactly one allocated GPU. The [runner](scripts/run_pair.py) starts one loopback server at a time, waits for health and `/v1/models`, measures it and tears down only its own process group. It fixes BF16, disables prefix caching and uses greedy sampling with seed 0. The example disables the media processor cache to avoid measuring repeated cache hits. Pass only trusted common server flags. Use `--trust-remote-code` only for an independently reviewed model that requires it.
+Select exactly one allocated GPU. The [runner](scripts/run_pair.py) starts one loopback server at a time, waits for health and `/v1/models`, measures it and tears down only its own process group. It fixes BF16 weights, compute and KV, disables FlashInfer autotuning and prefix caching, and uses greedy sampling with seed 0. The sampler switch alone does **not** disable autotuning. The example also disables the media processor cache. Pass only trusted common server flags. Use `--trust-remote-code` only for an independently reviewed model that requires it.
 
 1. Inspect `none.log` and `dflash.log` for resolved dtype, KV type, target, method, draft and proposal count. For this Edge draft look for capture indices `4, 16, 28, 40, 52` after scaling, **not** twice-scaled values. Confirm actual activity from counters. A running server alone does not prove the draft is being used.
 2. Require no request or warmup errors. Inspect the raw streams' recorded answers, token counts and finish reasons and the [quality checks](#validate-and-tune). For `smoke`, also require successful `result.json` and inspect the caption in `response.txt`. The OSS helper uses the same JPEG (checked byte for byte) but a different question; its request is **outside** the measured interval.
 3. Use `--prompts /absolute/path/held-out.jsonl` for one prompt or your own set. Omit `--modality` for a mixed workload. Per-modality request counts and latency are available in `summary.json`; shared counter deltas and aggregate throughput belong to the entire window. Rerun isolated slices for per-modality AL and speedup.
+
+### Test concurrent requests
+
+`--concurrency` sets a client limit, not a batch size. Each measured pass must contain at least that many requests. `--repeat` runs separate passes. Prefer many distinct representative requests. To exercise concurrency 8 with the single bundled video, set `kind=video`, replace `--concurrency 1` with `--concurrency 8 --requests-per-pass 32`, and raise `--max-num-seqs 4` to `--max-num-seqs 8` in the block above. Use a fresh output path.
+
+This explicitly cycles the selected prompts in order for **synthetic load only**. Repeated media can hit caches and does not increase quality coverage. Check unique prompt IDs, requests per pass, measured peak client requests in flight and the server scheduler limit. A peak of eight is not proof of eight simultaneous GPU sequences or sustained load. The comparison withholds speedup if a measured pass misses the requested concurrency.
 
 ## OSS NIM
 
@@ -128,6 +142,8 @@ UV_NO_CONFIG=1 make -C nim reasoner-smoke-e2e \
 ```
 
 Require a grounded `reasoner_image_caption/response.txt` in the printed directory. This tests a request and cleans up its temporary service. It is **not** a measurement pair. For a production-like comparison use the [persistent launch](../../../nim/README.md#2-start-the-server) with `runtime=reasoner`, variant `edge` and precision `bf16`. Start with `COSMOS3_SPECULATIVE__METHOD=none`; restart with `dflash` and seven proposals. Hold `COSMOS3_ACCELERATION__KV_CACHE_DTYPE=bfloat16` fixed. For your own draft use a read-only mount and `COSMOS3_SPECULATIVE__DFLASH_MODEL_PATH` **inside** the container. For released NIM use `NIM_SPECULATIVE_METHOD` instead. See [runtime mapping](references/runtime-mapping.md) before switching launchers.
+
+For a controlled pair also set `COSMOS3_ACCELERATION__ENABLE_FLASHINFER_AUTOTUNE=false` in **both** OSS launches. Otherwise the baseline can autotune while DFlash disables it. If comparing defaults intentionally, label this a deployment comparison and do not attribute the whole change to speculation.
 
 ### Compare two temporary OSS containers on one GPU
 
@@ -161,6 +177,7 @@ for method in none dflash; do
     -e COSMOS3_MODEL_TYPE=reasoner -e COSMOS3_MODEL__WORKSPACE=/models \
     -e COSMOS3_CORE__MODEL_VARIANT=edge -e COSMOS3_CORE__PRECISION=bf16 \
     -e COSMOS3_SPECULATIVE__METHOD="$method" \
+    -e COSMOS3_ACCELERATION__ENABLE_FLASHINFER_AUTOTUNE=false \
     -e COSMOS3_ACCELERATION__KV_CACHE_DTYPE=bfloat16 \
     -e COSMOS3_BATCHING__MAX_NUM_SEQS=4 -e COSMOS3_BATCHING__ENABLE_PREFIX_CACHING=false \
     -e COSMOS3_MEMORY__GPU_MEMORY_UTILIZATION=0.80 "$digest")
@@ -169,9 +186,11 @@ for method in none dflash; do
 import json, sys
 method, device, image = sys.argv[1:]
 info = dict(model="nvidia/cosmos3-edge-reasoner", target="reasoner-edge-bf16-final-v2",
-            precision="bf16", kv="bfloat16", hardware=device, runtime=image, tp=1)
+            precision="bf16", compute_dtype="bfloat16", kv="bfloat16", flashinfer_autotune=False,
+            hardware=device, runtime=image, tp=1, max_num_seqs=4)
 if method == "dflash":
     info["draft"] = "dflash-edge-bf16-v1-export-80000"
+    info["draft_precision"] = "bf16"
 print(json.dumps(info))
 PY
   )
@@ -179,6 +198,13 @@ PY
     --method "$method" --length 7 --repeat 1 --out "$out"
   curl -fsS "$url/v1/metadata" > "$out/$method.metadata.json"
   cleanup
+  python3 -B - "$s/scripts" "$out/$method.log" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from measure import verify_engine
+verify_engine(Path(sys.argv[2]))
+PY
 done
 python3 "$s/scripts/summarize.py" --input "$out/none.json" "$out/dflash.json" --out "$out"
 ```
@@ -197,10 +223,10 @@ s=.agents/skills/cosmos3-optimization-evaluate-specdec
 method=none
 url=http://127.0.0.1:8000
 curl -fsS "$url/v1/models"
-identity='{"model":"nvidia/cosmos3-edge-reasoner","target":"reasoner-edge-bf16-final-v2","precision":"bf16","kv":"bfloat16","hardware":"1x H100 80GB","runtime":"cosmos3-oss:local@301a624","tp":1}'
+identity='{"model":"nvidia/cosmos3-edge-reasoner","target":"reasoner-edge-bf16-final-v2","precision":"bf16","compute_dtype":"bfloat16","kv":"bfloat16","flashinfer_autotune":false,"max_num_seqs":4,"hardware":"1x H100 80GB","runtime":"cosmos3-oss:local@301a624","tp":1}'
 if [ "$method" = dflash ]; then
   identity=${identity%\}}
-  identity+=',"draft":"dflash-edge-bf16-v1-export-80000"}'
+  identity+=',"draft":"dflash-edge-bf16-v1-export-80000","draft_precision":"bf16"}'
 fi
 python3 "$s/scripts/measure.py" --url "$url" --identity "$identity" \
   --method "$method" --length 7 --modality text --out outputs/service
@@ -233,6 +259,7 @@ r, c = data["runs"], data["comparisons"]
 assert (r[1]["al"], r[1]["ar"], c[0]["speedup"]) == (3, 0.5, 2)
 assert c[1]["speedup"] is None and "precision" in c[1]["reason"]
 assert r[3]["al"] is None and c[2]["regressions"] == ["a"]
+assert c[2]["performance_comparable"] and c[2]["quality_status"] == "regression"
 assert r[4]["ar"] is None and all(row["draft_ms"] is None for row in r)
 runs = json.loads((skill / "eval/fixtures/pair.json").read_text())["runs"]
 assert compare(None, 1, runs, r)["speedup"] is None
@@ -256,6 +283,8 @@ Both dictionaries and appended lists are supported. Check each record's provenan
 
 ## Validate and tune
 
+Check `performance_comparable` (`comparable` is a legacy alias) **and** `quality_status` before quoting a speedup. The first checks measurement controls, not accuracy. Read [quality and numerical divergence](references/metrics-and-decisions.md#distinguish-task-failures-from-speculative-regressions). Use `--strict-quality` on `run_pair.py` or `summarize.py` to exit nonzero after writing the report on failed answer checks or truncation. It cannot grade unlabeled questions.
+
 1. **Correctness first.** Compare final answers and finish reasons to repeated target-only runs. For this smoke check `COSMOS-417`, 65, parseable JSON with `["blue","green","red"]`, and both heating and cooling examples. Inspect the image and several video frames against both captions. Missing objects, hallucinations or reversed actions are failures even when both arms agree. Substring checks are not a quality score. Investigate greedy divergences; with sampling use task metrics across seeds.
 2. **Choose the objective.** Output TPS is measured completion tokens divided by wall time, not the sum of per-request rates. Throughput speedup is candidate TPS / baseline TPS. Latency speedup is baseline / candidate. Compare TTFT, TPOT and p50/p95 end-to-end time against the service budget. Streaming chunks include reasoning and may batch tokens; TTFT and TPOT are client estimates. Use a profiler for draft and verification time, and record peak memory separately.
 3. **Change one thing.** At fixed concurrency compare the trained cap with shorter supported counts (for example 3, 5, 7 for block 8). Use `--ngram` to add prompt lookup after DFlash. Default lookup length is 3 with matching spans 2–5. Check each configuration actually ran. Then increase `--concurrency` to production load with enough distinct prompts and a matching scheduler limit. Test other precisions as separate pairs. Do not compare a quantized candidate to a BF16 baseline.
@@ -263,6 +292,8 @@ Both dictionaries and appended lists are supported. Check each record's provenan
 
 ## Troubleshoot
 
+- **`Model does not support EAGLE3 interface` on Edge:** an unpatched 0.32.0 wheel can serve the baseline but fail when DFlash loads. The native example uses `git apply --reverse --check` to confirm both patches without changing files. Check the selected interpreter and rebuild the disposable environment if necessary. Never reverse a patch or patch a NIM container in place.
+- **DFlash fails at startup with FP8 KV on Ada or RTX Blackwell:** use BF16 KV in both arms. Set `COSMOS3_ACCELERATION__KV_CACHE_DTYPE=bfloat16` (OSS NIM), `NIM_KV_CACHE_DTYPE=bfloat16` (released NIM) or `--kv-cache-dtype bfloat16` (pinned native vLLM). Verify the resolved cache dtype. This does not require changing FP8 target weights. See [runtime guidance](references/runtime-mapping.md).
 - **Readiness or CUDA failure:** check the first failure in the method log, free GPU memory, driver, shared memory and local weight paths. `--start-timeout` defaults to 900 seconds; increase only for an otherwise healthy cold load. For OOM reduce the shared context or scheduler limits in both arms, still allowing expanded visual tokens plus generation.
 - **HTTP error, missing final answer or truncation:** inspect raw errors and server logs. Check support for the template, streaming usage, clip decoder and context budget. Increase `--max-tokens` consistently if reasoning consumes the answer budget. Never drop failed requests to make a pair look faster.
 - **Unavailable or unexpectedly low AL:** check method, draft identity, Edge remap, metrics route, engine labels and isolated traffic. Counter resets, delayed publication or changing workers invalidate a window. Rerun a longer slice after resolving the cause. Do not estimate acceptance from tokens per second.

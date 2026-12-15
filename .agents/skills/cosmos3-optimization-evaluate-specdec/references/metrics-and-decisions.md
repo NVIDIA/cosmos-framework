@@ -11,7 +11,17 @@ Choose the primary outcome before testing: lower latency at a fixed load, or mor
 
 ### Distinguish task failures from speculative regressions
 
+`performance_comparable` (also `comparable` for older readers) means the recorded controls and requests permit a timing comparison. It does **not** mean the answers are correct. If the expected answer is 65 and DFlash returns 64 after a baseline pass, the ratio remains diagnostic but `quality_status` is `regression`: hold deployment. If both answer 64, exact agreement is 100% yet `failed_checks` still blocks a recommendation. `checks_passed` only covers the supplied checks. `partially_scored` and `unscored` require manual or task-specific grading; `truncated` requires revisiting the token cap.
+
 In an Edge smoke test both arms returned the same valid JSON with the colors in the original order. A substring check for `blue` passed even though the task asked for alphabetical order. The [bundled prompts](../assets/prompts.jsonl) now check the parsed array. Compare `failed_checks` in **each** arm with `regressions` (a baseline pass lost by the candidate) and `changed_ids` (any different final answer or finish reason). A shared failure needs a task-quality investigation, not necessarily a new draft. A changed paragraph needs semantic review; exact mismatch alone does not tell you which answer is better. No labels means unscored.
+
+### Why greedy responses can diverge
+
+Speculative verification scores a block instead of one token at a time. Different shapes, kernels or batching can change rounding in reductions. Near a tie, even a small logit change can flip the greedy token and alter the entire continuation. Preserving a sampling distribution also does not imply identical sampled strings for the same seed.
+
+In a single-H100 Edge check with 32 replays of the bundled video at concurrency eight, even the **target-only** arm produced multiple distinct captions at temperature zero. Check `variable_answer_ids` in each run before interpreting `changed_ids` across runs. This observation alone identifies neither the cause nor which caption was correct.
+
+Replay the same request several times without speculation, then with it, first at concurrency one. Check the first differing token and top-logit margin when available. Keep the target, tokenizer, input bytes, precision, stop rules and preprocessing fixed. Review paraphrases against the task; investigate repeated factual errors, invalid structure or missing visual evidence before blaming rounding. Check [runtime settings and patches](runtime-mapping.md#check-build-specific-failures-before-retraining) before retraining.
 
 ## Identify the acceptance denominator
 

@@ -13,6 +13,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPException
 from pathlib import Path
+from threading import Lock
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
@@ -39,6 +40,9 @@ def options(parser):
     parser.add_argument("--warmup", type=positive, default=1, help="Unmeasured full passes")
     parser.add_argument("--repeat", type=positive, default=3, help="Measured full passes")
     parser.add_argument("--concurrency", type=positive, default=1)
+    parser.add_argument(
+        "--requests-per-pass", type=positive, help="Cycle all selected prompts to this many requests per pass"
+    )
     parser.add_argument("--start-timeout", type=positive, default=900, help="Readiness deadline in seconds")
     parser.add_argument("--timeout", type=positive, default=180, help="Request socket timeout in seconds")
 
@@ -55,6 +59,8 @@ def validate_identity(method, identity):
         raise ValueError(f"{method} identity requires nonempty strings: {', '.join(fields)}")
     if method != "dflash" and "draft" in identity:
         raise ValueError(f"Unexpected draft checkpoint for {method}")
+    if "max_num_seqs" in identity and (type(identity["max_num_seqs"]) is not int or identity["max_num_seqs"] < 1):
+        raise ValueError("max_num_seqs must be a positive integer")
 
 
 def endpoint(method, url, identity):
@@ -113,6 +119,18 @@ def load_prompts(path, modality=None):
         )
     if not prompts:
         raise ValueError("Empty prompt set")
+    return prompts
+
+
+def workload(args):
+    prompts = load_prompts(args.prompts, args.modality)
+    count = args.requests_per_pass or len(prompts)
+    if count < len(prompts) or count < args.concurrency:
+        raise ValueError(
+            f"{len(prompts)} prompts, {count} requests per pass, requested concurrency {args.concurrency}. "
+            "Supply more prompts or use --requests-per-pass >= max(prompt count, concurrency) for synthetic replay. "
+            "--repeat runs separate passes."
+        )
     return prompts
 
 
@@ -210,15 +228,42 @@ def stream(request, timeout):
     }
 
 
+def verify_engine(log):
+    """Fail closed for the pinned controlled BF16 recipe, not arbitrary external endpoints."""
+    required = (
+        "dtype=torch.bfloat16",
+        "quantization=None",
+        "quantization_config=None",
+        "kv_cache_dtype=bfloat16",
+        "enable_flashinfer_autotune=False",
+    )
+    found = False
+    with log.open(errors="replace") as stream:
+        for line in stream:
+            if "Running FlashInfer autotune" in line:
+                raise ValueError(f"FlashInfer autotuning ran unexpectedly: {log}")
+            if "Initializing a V1 LLM engine" in line:
+                found = True
+                for field in required:
+                    if f", {field}," not in line:
+                        raise ValueError(f"Missing resolved {field}; inspect {log}")
+    if not found:
+        raise ValueError(f"No vLLM engine configuration found. Check INFO logging and runtime version: {log}")
+
+
 def measure(args, prompts, method, url, identity, process=None):
     model = identity["model"]
     wait_ready(url, model, args.start_timeout, process)
+    if process is not None:
+        verify_engine(args.out / f"{method}.log")
     sampling = {"seed": args.seed, "temperature": 0, "top_p": 1, "max_tokens": args.max_tokens}
     config = {
         **sampling,
         "repeat": args.repeat,
         "warmup": args.warmup,
         "concurrency": args.concurrency,
+        "requests_per_pass": args.requests_per_pass or len(prompts),
+        "unique_prompts": len(prompts),
         "prompts_sha256": hashlib.sha256(json.dumps(prompts, sort_keys=True).encode()).hexdigest(),
     }
     jobs = []
@@ -232,9 +277,18 @@ def measure(args, prompts, method, url, identity, process=None):
         }
         jobs.append(({k: prompt[k] for k in ("id", "modality", "expected", "check")}, json.dumps(body).encode()))
 
+    # Replay references to prepared payloads; do not duplicate large base64 videos.
+    jobs = [jobs[i % len(jobs)] for i in range(config["requests_per_pass"])]
+    lock = Lock()
+    active = peak = 0
+
     def send(job):
+        nonlocal active, peak
         metadata, body = job
         request = Request(url + "/v1/chat/completions", body, {"Content-Type": "application/json"})
+        with lock:
+            active += 1
+            peak = max(peak, active)
         try:
             result = stream(request, args.timeout)
             if result["tokens"] > args.max_tokens:
@@ -242,17 +296,29 @@ def measure(args, prompts, method, url, identity, process=None):
             return {**metadata, **result}
         except RESPONSE_ERRORS as exc:
             return {**metadata, "error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            with lock:
+                active -= 1
 
-    print(f"{method}: ready; {len(jobs)} prompts, {args.warmup} warmup + {args.repeat} measured passes", flush=True)
+    print(
+        f"{method}: ready; {len(prompts)} prompts, {len(jobs)} requests/pass, "
+        f"{args.warmup} warmup + {args.repeat} measured passes",
+        flush=True,
+    )
     with ThreadPoolExecutor(args.concurrency) as pool:
-        warmups = list(pool.map(send, jobs * args.warmup))
+        warmups = []
+        for _ in range(args.warmup):
+            warmups.extend(pool.map(send, jobs))
         before = counters(url, model)
         passes = []
+        peaks = []
         requests = []
         for _ in range(args.repeat):
+            peak = 0
             start = time.perf_counter()
             requests.extend(pool.map(send, jobs))
             passes.append(time.perf_counter() - start)
+            peaks.append(peak)
         after = counters(url, model)
     run = {
         "method": method,
@@ -262,6 +328,7 @@ def measure(args, prompts, method, url, identity, process=None):
         "warmup_requests": warmups,
         "requests": requests,
         "pass_wall_s": passes,
+        "pass_peak_concurrency": peaks,
         "wall_s": sum(passes),
         "before": before,
         "after": after,
@@ -286,9 +353,7 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     if (args.out / f"{args.method}.json").exists():
         parser.error("Use a fresh output directory")
-    run = measure(
-        args, load_prompts(args.prompts, args.modality), args.method, *endpoint(args.method, args.url, args.identity)
-    )
+    run = measure(args, workload(args), args.method, *endpoint(args.method, args.url, args.identity))
     if any("error" in r for r in run["warmup_requests"] + run["requests"]):
         raise SystemExit(f"Request errors: inspect {args.out / (args.method + '.json')}")
 
