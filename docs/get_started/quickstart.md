@@ -85,7 +85,7 @@ outputs/omni_nano/
     └── vision.mp4            # generated video
 ```
 
-Running the command again overwrites matching outputs. Pass a new `-o` directory to keep earlier results.
+Pass a fresh `-o` directory to preserve earlier results when changing inputs or comparing settings. Keep `--seed` fixed across runs.
 
 ## Troubleshooting
 
@@ -98,4 +98,6 @@ Running the command again overwrites matching outputs. Pass a new `-o` directory
 - [Run inference](../inference.md): every mode, multi-GPU launches and sample arguments.
 - [Models](../models/README.md): which checkpoint fits which task.
 - [Post-training](../post_training/choose_path.md): choose between SFT, distillation and RL.
+- [Export a trained checkpoint](../training.md#export-checkpoint-to-hugging-face-safetensors) and run inference with `--checkpoint-path "$RUN_DIR/model"`.
+- [Score generated videos](../evaluation.md#scoring-pre-generated-videos) when matching ground-truth clips are available.
 - [Deploy](../deploy/serving.md): choose a serving path.
