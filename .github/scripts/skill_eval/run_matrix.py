@@ -753,6 +753,11 @@ class CachedResult:
     model: str | None = None  # manifest `backends[].model` for this backend: the agent model that ran the cell
 
 
+def contains_endpoint(data, dashboard: str) -> bool:
+    host = urllib.parse.urlsplit(dashboard).hostname
+    return bool(host and re.search(r"\b" + re.escape(host) + r"\b", json.dumps(data), re.I))
+
+
 def fetch_catalog(
     dashboard: str,
     skill: str,
@@ -782,7 +787,14 @@ def fetch_catalog(
     if not isinstance(payload, list):
         warn(f"dashboard catalog for {skill} is not a list — treating as no cache")
         return []
-    return [run for run in payload if isinstance(run, dict)]
+    # IDs, model names and group names can reach logs well before artifact creation.
+    return [
+        run
+        for run in payload
+        if isinstance(run, dict)
+        and MATRIX_IDENTIFIER.fullmatch(str(run.get("run_id", "")))
+        and not contains_endpoint(run, dashboard)
+    ]
 
 
 UNDATED = datetime.min.replace(tzinfo=timezone.utc)  # sort key of a manifest without a usable `created_at`: oldest
@@ -3578,7 +3590,7 @@ def check_backend_health(api: GitHubApi, info: RunInfo, backend: str, attempt: s
 
 def public_plan(plan: dict) -> None:
     """Keep the catalog endpoint, links and free-form diagnostics on the runner."""
-    host = urllib.parse.urlsplit(plan["info"].pop("dashboard", "")).hostname
+    dashboard = plan["info"].pop("dashboard", "")
     for record in plan["cells"]:
         record.pop("url", None)
         record.pop("reason", None)
@@ -3587,7 +3599,7 @@ def public_plan(plan: dict) -> None:
             matrix_identifier(record["dashboard_run_id"])
         created = parse_created_at(record["created_at"])
         record["created_at"] = created.isoformat() if created else None
-    if host and host in json.dumps(plan).lower():
+    if contains_endpoint(plan, dashboard):
         raise OrchestrationError("private dashboard host in plan data")
 
 
@@ -3602,8 +3614,7 @@ def public_result(info: RunInfo, cell: Cell) -> None:
         and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,199}", cell.run_id or "")
     ):
         expected = f"{info.dashboard}/runs/{cell.run_id}"
-        host = urllib.parse.urlsplit(info.dashboard).hostname
-        if cell.url in (expected, expected + "/") and not (host and host in cell.run_id.lower()):
+        if cell.url in (expected, expected + "/") and not contains_endpoint(cell.run_id, info.dashboard):
             cell.url = cell.reason = None
             return
     cell.status = cell.url = cell.run_id = cell.first_attempt = None

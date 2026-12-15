@@ -64,6 +64,11 @@ def outcome(record):
     return status, mark, run
 
 
+class JobAttempt(NamedTuple):
+    number: int
+    started: int | None
+
+
 def latest_job_attempts(api, info):
     """A report retry can reuse a cell only until that particular GPU job runs again."""
     attempts = {}
@@ -75,11 +80,13 @@ def latest_job_attempts(api, info):
         require(type(attempt) is int and attempt > 0, "Missing GPU job attempt")
         # Partial retries copy unchanged jobs with a new run_attempt and the original timestamps.
         # Such a record was created *after* its work completed. Keep the actual producer instead.
-        if job.get("completed_at") and job.get("created_at", "") > job["completed_at"]:
+        if job.get("completed_at") and (job.get("created_at") or "") > job["completed_at"]:
             continue
         if attempt >= int(info.run_attempt):
             label = name.removeprefix(matrix.JOB_NAME_PREFIX)
-            attempts[label] = max(attempt, attempts.get(label, 0))
+            if label not in attempts or attempt > attempts[label].number:
+                started = matrix.parse_created_at(job.get("started_at") or job.get("created_at"))
+                attempts[label] = JobAttempt(attempt, int(started.timestamp()) if started else None)
     return attempts
 
 
@@ -102,8 +109,8 @@ def result(info, cell, directory, attempts=None):
     )
     r = json.loads(path.read_bytes())
     # A failed preflight cannot overwrite an earlier artifact. Never credit that older verdict.
-    expected = int(info.run_attempt) if attempts is None else attempts.get("/".join(key))
-    if expected is None or r.get("job_attempt") != str(expected):
+    expected = JobAttempt(int(info.run_attempt), None) if attempts is None else attempts.get("/".join(key))
+    if expected is None or r.get("job_attempt") != str(expected.number):
         return "missing", "⚠️", None
     require(
         r["schema"] == matrix.RESULT_SCHEMA
@@ -131,6 +138,7 @@ class Row(NamedTuple):
     status: str
     mark: str
     report: str | None
+    group: str
 
 
 def newer(new, old):
@@ -145,6 +153,9 @@ def newer(new, old):
             old.attempt,
             old.status != "queued",
         )
+    # A retry without a trustworthy start date cannot safely be displaced by a cache snapshot.
+    if (new.producer and not new.started) or (old.producer and not old.started):
+        return bool(new.producer)
     if new.report and new.report == old.report:
         return bool(new.producer)
     return (new.started, new.producer) > (old.started, old.producer)
@@ -189,33 +200,32 @@ def render(info, plan, directory, previous, attempts=None, *, prior=None, owner=
         missing += status == "missing"
         selected = cell["state"] == "queued"
         date = matrix.parse_created_at(plan["started_at"] if selected else cell.get("created_at"))
-        row = Row(
-            int(date.timestamp()) if date else 0,
-            int(info.run_id) if selected else 0,
-            (
-                attempts.get(label, int(os.environ["GITHUB_RUN_ATTEMPT"]))
-                if attempts is not None
-                else int(info.run_attempt)
-            )
-            if selected
-            else 0,
-            status,
-            mark,
-            run,
-        )
+        started = int(date.timestamp()) if date else 0
+        attempt = int(info.run_attempt)
+        if selected and attempts is not None:
+            job = attempts.get(label)
+            if job is None or job.number > attempt:
+                # A preflight failure can leave an older PASS in both the artifact store and
+                # a concurrent plan's cache. Order the retry by its own job, not the plan.
+                started = (job.started or 0) if job else 0
+                attempt = job.number if job else int(os.environ["GITHUB_RUN_ATTEMPT"])
+        group = identifier(info.group_for(name[0]))
+        row = Row(started, int(info.run_id) if selected else 0, attempt if selected else 0, status, mark, run, group)
         old = (prior or {}).get(label)
-        rows[label] = row if newer(row, old) else old
+        rows[label] = row if newer(row, old) else old._replace(group=group)
     if owner:
         # The newest run keeps its heading and selection. Late completions can fill its rows.
-        rows = {key: rows.get(key, value) for key, value in prior.items()}
+        rows = {key: rows.get(key, value)._replace(group=value.group) for key, value in prior.items()}
         info = replace(info, run_id=owner[0], run_attempt=owner[2])
     groups = {}
+    group_ids = {}
     counts = Counter()
     for label, row in rows.items():
         skill, backend, case = (identifier(part) for part in label.split("/"))
         require(backend in plan["backends"], "Unknown backend")
         require(row.status in (*matrix.KNOWN_STATUSES, "skipped", "queued", "missing", "error"), "Invalid status")
         require(row.mark in ("—", "⏳", "⚠️", "💥", "🟢", "🟡", "✅", "🔴", "🟠"), "Invalid marker")
+        group_ids[skill] = identifier(row.group)
         counts[row.status] += 1
         text = row.mark + (f" `{identifier(row.report)}`" if row.report else "")
         groups.setdefault(skill, {}).setdefault(case, {})[backend] = text
@@ -246,7 +256,7 @@ def render(info, plan, directory, previous, attempts=None, *, prior=None, owner=
     overview = []
     tables = []
     for skill, cases in groups.items():
-        heading = f"`{skill}` · group `{identifier(info.group_for(skill))}`"
+        heading = f"`{skill}` · group `{group_ids[skill]}`"
         overview.append("- " + heading)
         tables.extend(
             [

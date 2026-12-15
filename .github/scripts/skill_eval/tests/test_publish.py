@@ -367,7 +367,7 @@ def test_overlap_reconciles_each_cell_in_either_order(bundle, first_finisher, an
 
     def run(who, final):
         older = who == "older"
-        info = replace(base, run_id="21" if older else "22")
+        info = replace(base, run_id="21" if older else "22", group_override=who)
         monkeypatch.setenv("GITHUB_RUN_ID", info.run_id)
         hello, python = [m.Cell("example", case, "cursor") for case in ("hello", "python")]
         chosen, cached = (hello, python) if older else (python, hello)
@@ -391,6 +391,7 @@ def test_overlap_reconciles_each_cell_in_either_order(bundle, first_finisher, an
     body = comments[0]["body"]
     assert len(comments) == 1 and m.parse_owner(body)[0] == "22"
     assert "1 FAIL" in body and "1 PASS" in body and "old-pass" not in body
+    assert "group `newer`" in body and "group `older`" not in body
     assert "🔴 `new-hello`" in body and "✅ `new-python`" in body
 
 
@@ -503,3 +504,45 @@ def test_gpu_pagination_reads_every_attempt():
     api = m.GitHubApi("https://github.com", "owner/project", "unused", transport=transport)
     jobs = api.list_run_jobs("22", all_attempts=True)
     assert len(jobs) == 101 and jobs[-1]["run_attempt"] == 2
+
+
+@pytest.mark.parametrize("retry_first", [False, True])
+@pytest.mark.parametrize("job_start", [None, "2026-01-01T01:10:00Z"])
+def test_retry_preflight_failure_also_invalidates_overlapping_cache(bundle, monkeypatch, retry_first, job_start):
+    api, path, _ = bundle
+    info, plan = publish.read_plan(path, os.environ)
+    plan["started_at"] = "2026-01-01T01:00:00Z"
+    first = api.list_run_jobs.return_value[0]
+    api.list_run_jobs.return_value.append(dict(first, run_attempt=2, started_at=job_start, conclusion="failure"))
+    attempts = publish.latest_job_attempts(api, info)
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    cached = dict(
+        plan["cells"][0], state="cached", status="PASS", dashboard_run_id="demo-run", created_at="2026-01-01T01:05:00Z"
+    )
+    prior = {}
+    for retry in (retry_first, not retry_first):
+        if retry:
+            body, missing = publish.render(info, plan, path.parent, [], attempts, prior=prior)
+            assert missing == 1
+        else:
+            body, _ = publish.render(
+                m.replace(info, run_id="23"), dict(plan, cells=[cached]), path.parent, [], prior=prior
+            )
+        prior = publish.read_rows(body, info)
+    assert "1 missing" in body and "1 PASS" not in body and "demo-run" not in body
+
+
+@pytest.mark.parametrize("field", ["run_id", "group_id", "model"])
+def test_drop_catalog_entry_containing_dashboard_host_before_logging(field, capsys):
+    import test_run_matrix as fixture
+
+    host = "private-reports.invalid"
+    valid = fixture.catalog_run("good-id", fixture.SHA, "hello", "codex", "PASS", "2026-01-01T01:00:00Z")
+    other = dict(valid, run_id="other-id")
+    if field == "model":
+        other["backends"] = [{"backend": "codex", "model": f"https://{host}/model"}]
+    else:
+        other[field] = host
+    dashboard = fixture.FakeDashboard({"example": [valid, other]})
+    assert m.fetch_catalog("https://" + host, "example", dashboard) == [valid]
+    assert host not in "".join(capsys.readouterr())
