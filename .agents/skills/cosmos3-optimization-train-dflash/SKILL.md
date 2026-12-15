@@ -78,7 +78,7 @@ py="$w/env-$v/bin/python"
 "$py" -m pip check
 ```
 
-Run this readiness block **before downloading weights** with the same `v` choice. Require import success, correct version and live native BF16. If it fails, fix that variant's environment or GPU allocation first. Keep serving dependencies separate.
+Run this readiness block **before downloading weights** with the same `v` choice. Require import success, correct version and live native BF16. If it fails, fix that variant's environment or GPU allocation first. Keep serving dependencies separate. The optional [CPU preflight tests](eval/test_preflight.py) exercise capture ordering and BF16 checks with tiny tensors; run them with the selected interpreter.
 
 ```bash
 set -euo pipefail
@@ -197,6 +197,8 @@ esac
 
 Reference: [depth and fusion](references/adapt-target.md). This is a **new** four-layer run, not a continuation of the five-layer model. Keep `--steps 3` on both invocations. `--stop-after 1` means absolute update one; the callback requests a save there and returns Trainer's stop signal **after** saving. It does not kill the process or shorten the LR schedule.
 
+Supply one zero-based target layer per draft layer in **strictly increasing order**. ModelOpt preserves your sequence; vLLM captures in decoder order. Reject unsorted IDs before training, resume or export. Never sort the metadata of a trained draft to make it load.
+
 ```bash
 set -euo pipefail
 w="$HOME/cosmos-dflash"
@@ -301,6 +303,7 @@ Require a nonempty caption and successful `result.json` in the printed attempt d
 
 ## Troubleshoot before retrying
 
+- **Quantization metadata or non-BF16 tensors:** these presets require unquantized BF16 weights. Inspect the root and `text_config`, `hf_quant_config.json` and the actual safetensor headers, not only the embedding or compute dtype. Use the matching BF16 source; do not delete metadata or relabel FP8 weights.
 - **Unknown architecture or bad head sizes:** inspect the target's root and nested text config and run the selected interpreter's `-m pip show transformers`. Restore the Edge pin or convert Nano; require preflight success before relaunch.
 - **Edge missing or unexpected keys on resume:** ModelOpt first reconstructs a consolidated HF model with `from_pretrained`. A second raw Trainer load can then report original names such as `to_q` versus `q_proj`. The restored step alone is not proof. Require `Matched … draft tensors` before the first resumed update and again on export. Stop on missing tensors during the initial model load, a changed frozen target or any failed check.
 - **All labels masked, zero loss or near-zero accuracy:** run standalone preflight with `--probe-rows 0`. Check actual assistant boundaries, consecutive eligible tokens, truncation and target identity. Fix the examples or template and start fresh; do not switch off answer-only masking to hide the symptom.

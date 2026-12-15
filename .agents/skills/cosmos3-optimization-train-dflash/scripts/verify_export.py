@@ -8,7 +8,7 @@ import argparse
 import json
 from pathlib import Path
 
-from preflight import TARGETS, layers, nonempty, read_json, require, sha256, target, target_hash
+from preflight import TARGETS, check_precision, layers, nonempty, read_json, require, sha256, target, target_hash
 from safetensors import safe_open
 
 
@@ -40,6 +40,7 @@ def inspect_export(root, variant, model):
     require(sorted(p.name for p in root.iterdir()) == files, "Expected exactly config.json and model.safetensors")
     require(all(not (root / name).is_symlink() for name in files), "Use a self-contained export")
     cfg = read_json(root / files[0])
+    check_precision(root, cfg)
     expected = dict(
         text,
         architectures=["DFlashDraftModel"],

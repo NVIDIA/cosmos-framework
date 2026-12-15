@@ -79,7 +79,10 @@ def checkpoint(path, variant, run=None, resume=False):
     match = re.fullmatch(r"checkpoint-([1-9][0-9]*)", path.name)
     require(match and path.is_dir() and not path.is_symlink(), "Select a real checkpoint-N, not the run or export")
     step = int(match[1])
-    pf.target(path, variant, checkpoint=True)
+    text = pf.target(path, variant, checkpoint=True)
+    if run:
+        require(run.get("target_layer_ids") is not None, "Missing training capture order")
+        pf.layers(text["num_hidden_layers"], run["depth"], run["target_layer_ids"])
     pf.nonempty(path / "modelopt_state.pth")
     pf.weight_files(path, variant, run["depth"] if run else None)
     state = read_json(path / "trainer_state.json")

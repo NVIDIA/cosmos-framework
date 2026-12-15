@@ -80,6 +80,20 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def check_precision(root, cfg):
+    # Legacy ModelOpt exports can declare quantization outside config.json.
+    for section in (cfg, cfg.get("text_config") or {}):
+        require(
+            all(
+                section.get(k) is None
+                for k in ("quantization_config", "compression_config", "quant_method", "quant_algo")
+            )
+            and all(section.get(k) in (None, "bfloat16", "bf16") for k in ("dtype", "torch_dtype")),
+            f"{root}: use an unquantized BF16 checkpoint",
+        )
+    require(not (root / "hf_quant_config.json").exists(), f"{root}: unexpected hf_quant_config.json for BF16")
+
+
 def weight_files(root, variant=None, depth=None):
     from safetensors import safe_open
 
@@ -100,19 +114,22 @@ def weight_files(root, variant=None, depth=None):
             required["dflash_module.fc.weight"] = [h, depth * h]
     for name in names:
         require(not Path(name).is_absolute() and ".." not in Path(name).parts, f"Unsafe shard path: {name}")
+        require(
+            not (root / name).with_name("hf_quant_config.json").exists(), f"{name}: unexpected hf_quant_config.json"
+        )
         with safe_open(str(nonempty(root / name)), framework="np") as tensors:
             keys = set(tensors.keys())
             require(keys, f"No tensors: {name}")
             require(all(key in keys for key, shard in mapping.items() if shard == name), f"Bad shard index: {name}")
+            for key in keys:
+                dtype = tensors.get_slice(key).get_dtype()
+                require(dtype == "BF16", f"{name}: expected BF16, found {dtype} for {key}")
             for suffix in list(required):
                 key = next((k for k in keys if k == suffix or k.endswith("." + suffix)), None)
                 if key is not None:
                     tensor = tensors.get_slice(key)
                     shape = required.pop(suffix)
-                    require(
-                        tensor.get_dtype() == "BF16" and tensor.get_shape() == shape,
-                        f"{name}: expected {key} BF16 {shape}",
-                    )
+                    require(tensor.get_shape() == shape, f"{name}: expected {key} BF16 {shape}")
     require(not required, f"Missing target/checkpoint tensors: {sorted(required)}")
     return names
 
@@ -125,7 +142,7 @@ def target(root, variant, checkpoint=False):
         cfg.get("model_type") == kind and any(a in cfg.get("architectures", []) for a in allowed),
         f"Need {variant} {arch} ({kind}); convert Nano Omni to a Reasoner first",
     )
-    require(not cfg.get("quantization_config"), "Use the BF16 target, not a quantized checkpoint")
+    check_precision(root, cfg)
     text = cfg["text_config"].copy()
     for key in ("rope_parameters", "rope_scaling"):
         rope = text.get(key) or {}
@@ -162,6 +179,11 @@ def layers(total, depth, ids):
         and all(type(i) is int and 0 <= i < total for i in ids)
         and len(set(ids)) == depth,
         "Need one distinct, in-range zero-based target layer per draft layer",
+    )
+    require(
+        ids == sorted(ids),
+        "target_layer_ids must be strictly increasing: ModelOpt concatenates in input order, "
+        "vLLM captures in decoder order. Do not reorder an existing draft's config.",
     )
     return ids
 
