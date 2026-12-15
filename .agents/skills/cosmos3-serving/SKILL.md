@@ -4,6 +4,8 @@ description: >-
   Use when someone asks what NVIDIA NIM is in Cosmos3, where to start with the Cosmos3 NIM Recipe in nim/,
   which runtime to use, or how to go from a checkout to a first response. Also use it to build the
   shared image, call a running Generator or Reasoner, or configure and troubleshoot a Cosmos3 NIM Recipe deployment.
+  Also use it when someone wants to build their own optimized inference server for a custom model,
+  a changed API or specific deployment requirements, starting from this recipe.
 license: OpenMDW-1.1
 ---
 

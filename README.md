@@ -17,7 +17,7 @@
 
 - **Training** — distributed FSDP / TP / CP / PP trainer, native DCP checkpoints with HuggingFace `safetensors` import/export, JSONL / WebDataset / LeRobot dataset adapters. Entry point: `cosmos_framework.scripts.train`. See [`docs/training.md`](./docs/training.md).
 - **Inference** — Diffusers / Transformers / vLLM backends with offline batch generation and online serving (Ray + Gradio). Entry point: `cosmos_framework.scripts.inference`. Ecosystem-facing shim libraries (lightweight standalone wrappers for downstream projects) live under [`packages/`](./packages). For Cosmos3-Nano generation on GPUs with limited VRAM, see the standalone [Diffusers CPU-GPU offloading adapter](./packages/diffusers-cpu-offloading/README.md).
-- **Serving** — Cosmos3 NIM, a prebuilt container for optimized serving, or build your own from the open-source Cosmos3 NIM Recipe. See [Serving](#serving).
+- **Serving** — Cosmos3 NIM, a prebuilt container for optimized serving, or the open-source Cosmos3 NIM Recipe to build your own server with the same optimizations. See [Serving](#serving).
 - **Policy serving** — a server-client pipeline for deploying Cosmos3 policies. See [`docs/action_policy_droid_server.md`](./docs/action_policy_droid_server.md).
 - **Post-training and RL** — supervised, preference-based, reinforcement-learning, distillation, diffusion, and embodied-policy optimization under `cosmos_framework.posttrain`. See [`docs/posttrain/`](./docs/posttrain/index.md).
 
@@ -108,8 +108,8 @@ python -m cosmos_framework.scripts.inference \
 
 Deploy Cosmos3 as an optimized inference server with NVIDIA NIM.
 
-- **[Cosmos3 NIM](./.agents/skills/cookbooks/cosmos3/nim/README.md)**: prebuilt container from NGC. Pull and run.
-- **[Cosmos3 NIM Recipe](./nim/README.md)**: the open-source code behind it. Build your own image and customize it, for example to serve your fine-tuned checkpoint or a similar model.
+- **[Cosmos3 NIM](./.agents/skills/cookbooks/cosmos3/nim/README.md)**: our optimized, prebuilt container on NGC. Pull and run.
+- **[Cosmos3 NIM Recipe](./nim/README.md)**: the open-source code behind it, for model builders. Give it to a coding agent to build an inference server for your own model, API or deployment, with the same optimizations.
 
 ## Policy Server
 
