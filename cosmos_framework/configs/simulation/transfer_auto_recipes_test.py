@@ -383,7 +383,19 @@ def test_stage_initial_lr_preserves_adam_and_same_stage_resume() -> None:
     assert optimizer.param_groups[0]["lr"] == pytest.approx(3e-5)
 
 
-def test_retained_counter_can_restart_data_then_resume_its_new_cursor(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("origin", "estimated", "stream_counts", "token_limit"),
+    [
+        pytest.param(2, 3, [1, 0], None, id="stage-handoff"),
+        # At CP=4, restarting at step 2 and again at 3 consumes two batches, not one.
+        pytest.param(0, 1, [1, 1], None, id="transfer-auto-repeat"),
+        # Sim-Auto stage 3 restarts at steps 6 and 12. Replay the four consumed batches.
+        pytest.param(0, 3, [3, 1], 100000, id="sim-auto-repeat"),
+    ],
+)
+def test_retained_counter_can_restart_data_then_resume_its_new_cursor(
+    tmp_path: Path, origin: int, estimated: int, stream_counts: list[int], token_limit: int | None
+) -> None:
     consume_local_resume_state()
     (tmp_path / "manifest.json").write_text(
         json.dumps({"format_version": 1, "complete": True, "model": "transfer", "sample_count": 1, "transforms": {}})
@@ -403,31 +415,34 @@ def test_retained_counter_can_restart_data_then_resume_its_new_cursor(tmp_path: 
             tokenizer_spatial_compression_factor=16,
             tokenizer_temporal_compression_factor=4,
             patch_spatial=2,
-            max_sequence_length=None,
+            max_sequence_length=token_limit,
             max_samples_per_batch=1,
             default_lookahead_limit=1,
             prewarm=False,
         )
 
     first = make_loader()
-    first.set_start_iteration(2)
-    assert first._fetch_count == 2 and first._fetch_origin == 2
+    first.set_start_iteration(origin)
+    assert first._fetch_count == origin and first._fetch_origin == origin
     assert first._stream_fetch_counts == [0, 0]
+    consumed = sum(stream_counts)
     callback = LocalSimulationResumeCallback()
     callback.load_state_dict(
         {
             LOCAL_SIMULATION_RESUME_KEY: {
                 "format_version": 1,
-                "fetch_count": 3,
-                "fetch_origin": 2,
-                "stream_fetch_counts": [1, 0],
+                "fetch_count": origin + consumed,
+                "fetch_origin": origin,
+                "stream_fetch_counts": stream_counts,
                 "identity": first._resume_identity,
             }
         }
     )
     resumed = make_loader()
-    resumed.set_start_iteration(3)
-    assert resumed._fetch_origin == 2
-    assert resumed._fetch_count == 3
-    assert resumed._stream_fetch_counts == [1, 0]
+    resumed.set_start_iteration(estimated)
+    assert resumed._fetch_origin == origin
+    assert resumed._fetch_count == origin + consumed
+    assert resumed._stream_fetch_counts == stream_counts
+    assert resumed.global_id == consumed
+    assert resumed._resume_replay_batches == (consumed if token_limit is not None else 0)
     consume_local_resume_state()

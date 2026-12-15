@@ -287,23 +287,30 @@ class LocalSimulationJointDataLoader(IterativeJointDataLoader):
         if state is not None:
             if state.get("format_version") != 1 or state.get("identity") != self._resume_identity:
                 raise ValueError("Local checkpoint stream identity does not match this run.")
-            counts = state["stream_fetch_counts"]
-            self._fetch_origin = state.get("fetch_origin", 0)
+            # Discarding the unused slots of a partial CP window at each
+            # restart can consume more raw batches than rounding total steps
+            # once. The trainer supplies a lower bound, not the next cursor.
+            saved = state.get("fetch_count")
+            origin = state.get("fetch_origin", 0)
+            counts = state.get("stream_fetch_counts")
             if (
-                state["fetch_count"] != iteration
-                or not isinstance(self._fetch_origin, int)
-                or isinstance(self._fetch_origin, bool)
-                or not 0 <= self._fetch_origin <= iteration
+                type(saved) is not int
+                or saved < iteration
+                or type(origin) is not int
+                or not 0 <= origin <= iteration
+                or not isinstance(counts, list)
                 or len(counts) != len(self.dataloader_list)
-                or any(not isinstance(count, int) or count < 0 for count in counts)
-                or sum(counts) != iteration - self._fetch_origin
+                or any(type(count) is not int or count < 0 for count in counts)
+                or sum(counts) != saved - origin
             ):
                 raise ValueError("Local checkpoint counts do not match the trainer's restored fetch count.")
+            iteration = saved
+            self._fetch_origin = origin
         elif iteration and self.restart_data_iterator_on_handoff:
             # A new stage can retain the trainer/scheduler counter while the
             # explicitly excluded dataloader component starts afresh. Keep a
             # separate raw-fetch origin so its later full resumes still compare
-            # against the trainer's absolute fetch counter.
+            # against the absolute fetch count saved by the loader.
             self._fetch_origin = iteration
         elif iteration and fixed_consumption:
             if len(counts) == 1:
