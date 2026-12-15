@@ -51,6 +51,26 @@ def test_library_runs_write_no_log_files(tmp_path: Path, pipeline: RecordingPipe
     assert not (tmp_path / "out" / "sample" / "profile.json.gz").exists()
 
 
+def test_cli_rerun_preserves_previous_logs(tmp_path: Path) -> None:
+    from cosmos_framework.runtime.logging import log
+
+    (tmp_path / "setup_args.json").write_text("{}")
+    paths = [tmp_path / name for name in ("console.log", "debug.log")]
+    for path in paths:
+        path.write_text("previous run\n")
+    try:
+        runner.init_cli_logging(tmp_path)
+        log.info("rerun marker")
+        log.logger.complete()
+        for path in paths:
+            text = path.read_text()
+            assert text.startswith("previous run\n")
+            assert "rerun marker" in text
+    finally:
+        log.logger.remove()
+        log.logger.add(sys.stderr)
+
+
 def test_cli_logging_attaches_the_original_sinks(tmp_path: Path) -> None:
     from cosmos_framework.runtime.logging import log
 
