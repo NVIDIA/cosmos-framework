@@ -14,9 +14,11 @@
 # Cosmos-Framework
 
 **Cosmos-Framework** is an end-to-end framework for training and serving world models, including the **Cosmos3** model family. The core Python package is [`cosmos_framework/`](./cosmos_framework).
+An [**NVIDIA NIM**](#serve-cosmos3-with-nvidia-nim) is a ready-to-run container that serves a model through an API. Cosmos3 NIM includes optimizations for faster inference and lower GPU memory use.
 
 - **Training** — distributed FSDP / TP / CP / PP trainer, native DCP checkpoints with HuggingFace `safetensors` import/export, JSONL / WebDataset / LeRobot dataset adapters. Entry point: `cosmos_framework.scripts.train`. See [`docs/training.md`](./docs/training.md).
 - **Inference** — Diffusers / Transformers / vLLM backends with offline batch generation and online serving (Ray + Gradio). Entry point: `cosmos_framework.scripts.inference`. Ecosystem-facing shim libraries (lightweight standalone wrappers for downstream projects) live under [`packages/`](./packages). For Cosmos3-Nano generation on GPUs with limited VRAM, see the standalone [Diffusers CPU-GPU offloading adapter](./packages/diffusers-cpu-offloading/README.md).
+  - For optimized Cosmos3 inference, [deploy the prebuilt NIM](#serve-cosmos3-with-nvidia-nim) or [build your own container with the Cosmos3 NIM Recipe](./nim/README.md).
 - **Policy serving** — a server-client pipeline for deploying Cosmos3 policies. See [`docs/action_policy_droid_server.md`](./docs/action_policy_droid_server.md).
 - **Post-training and RL** — supervised, preference-based, reinforcement-learning, distillation, diffusion, and embodied-policy optimization under `cosmos_framework.posttrain`. See [`docs/posttrain/`](./docs/posttrain/index.md).
 
@@ -31,7 +33,8 @@
 - [Training (Supervised Fine-Tuning)](./docs/training.md)
   - [JSONL Dataset](./docs/dataset_jsonl.md)
 - [Inference](./docs/inference.md)
-  - [Inference optimization with NVIDIA NIM](./nim/)
+  - [Optimized inference with Cosmos3 NIM](#serve-cosmos3-with-nvidia-nim)
+  - [Build your own container with the Cosmos3 NIM Recipe](./nim/README.md)
   - [Evaluation](./docs/evaluation.md)
 - [Policy Server](./docs/action_policy_droid_server.md)
 - [Post-training and RL](./docs/posttrain/index.md)
@@ -88,9 +91,11 @@ We recommend completing adaptation before distillation, rather than applying ord
 
 ## Inference
 
+### Run inference in Python with Cosmos-Framework
+
 See [Inference](./docs/inference.md) for the full guide — launch commands, supported modes, parallelism presets, and troubleshooting.
 
-Quick single-GPU launch:
+Run the following Python command to load Cosmos3-Nano on one GPU, generate a video from the [sample prompt](./inputs/omni/t2v.json), and save it under `outputs/omni_nano/`.
 
 ```shell
 python -m cosmos_framework.scripts.inference \
@@ -101,11 +106,17 @@ python -m cosmos_framework.scripts.inference \
     --seed=0
 ```
 
-### Inference optimization with NVIDIA NIM
+### Serve Cosmos3 with NVIDIA NIM
 
-Simplify optimization and deployment of Cosmos 3 models with NVIDIA NIM. One container for reasoning, generation, and action prediction.
+An **NVIDIA NIM** is a ready-to-run container with inference optimizations preconfigured for your model and NVIDIA GPU. [Cosmos3 NIM](https://docs.nvidia.com/nim/cosmos/latest/overview.html) is **free to use** and gives your application access to generation and reasoning through an HTTP API. With FP8 precision, diffusion caching, speculative decoding, video token pruning, and CPU offloading, among other optimizations, Cosmos3 NIM can deliver **up to 3× faster generation** or require **47% less GPU memory**, depending on the workload.
 
-[Build the Docker image](./nim/README.md) · [Run a smoke test](./nim/README.md#run-a-smoke-test)
+[**Deploy Cosmos3 NIM**](https://docs.nvidia.com/nim/cosmos/latest/deployment.html) or [bring your own checkpoint (BYOC)](https://docs.nvidia.com/nim/cosmos/latest/bring-your-own-checkpoint.html).
+
+### Build your own container with the Cosmos3 NIM Recipe
+
+The open-source [**Cosmos3 NIM Recipe**](./nim/README.md) gives you **full control over how you build and run your container**. Inspect and modify the serving code, Dockerfile, and runtime settings to tailor inference to your workload.
+
+[Build the Docker image](./nim/README.md#1-build-the-image)
 
 ## Policy Server
 
