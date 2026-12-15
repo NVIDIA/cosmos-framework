@@ -272,6 +272,105 @@ def test_derive_match_key_and_group_rejects_path_outside_predictions_dir(tmp_pat
 # ---------------------------------------------------------------------------
 
 
+def _vision_args(tmp_path: Path, pattern: str = "**/vision.mp4") -> EvalArgs:
+    from cosmos_framework.inference.preprocessing.omni_requests import OmniSetupOverrides
+
+    for name in ("preds", "gt", "out"):
+        (tmp_path / name).mkdir(exist_ok=True)
+    return EvalArgs(
+        setup=OmniSetupOverrides(output_dir=tmp_path / "out", checkpoint_path=""),
+        dataset=DatasetArgs(model_mode="vision"),
+        predictions_dir=tmp_path / "preds",
+        predictions_glob=pattern,
+        gt_dir=tmp_path / "gt",
+    )
+
+
+def test_reused_sample_requires_one_layout_before_scoring(tmp_path):
+    args = _vision_args(tmp_path)
+    sample = tmp_path / "preds/group/sample"
+    (sample / "0").mkdir(parents=True)
+    (sample / "vision.mp4").touch()
+    (sample / "0/vision.mp4").touch()
+    with pytest.raises(ValueError, match=r"group/sample.*--predictions-glob"):
+        eval_vision(args)
+    assert not list((tmp_path / "out").rglob("metrics.json"))
+
+
+def test_select_layout_and_exclude_stale_metrics_on_rerun(tmp_path):
+    from PIL import Image
+
+    args = _vision_args(tmp_path, "group/sample/vision.png")
+    sample = tmp_path / "preds/group/sample"
+    (sample / "0").mkdir(parents=True)
+    (sample / "1").mkdir()
+    args.gt_extension = ".png"
+    for path, color in (
+        (tmp_path / "gt/sample.png", 0),
+        (sample / "vision.png", 10),
+        (sample / "0/vision.png", 30),
+        (sample / "1/vision.png", 90),
+    ):
+        Image.new("RGB", (32, 32), (color,) * 3).save(path)
+    aggregate = tmp_path / "out/metrics_aggregate.json"
+    eval_vision(args)
+    first = json.loads(aggregate.read_text())["group"]["psnr"]
+    assert first["count"] == 1
+    assert first["mean"] == pytest.approx(20 * math.log10(255 / 10))
+
+    args.predictions_glob = "group/sample/*/vision.png"
+    eval_vision(args)
+    second = json.loads(aggregate.read_text())["group"]["psnr"]
+    assert second["count"] == 2
+    assert second["mean"] == pytest.approx(10 * math.log10(255**2 / (30 * 90)))
+
+
+@pytest.mark.parametrize("status", ["skip", "error"])
+@pytest.mark.parametrize("index", ["", "0"])
+def test_failed_sample_excludes_leftover_predictions_and_metrics(tmp_path, status, index):
+    args = _vision_args(tmp_path)
+    sample = tmp_path / "preds/group/sample"
+    output = sample / index
+    output.mkdir(parents=True)
+    (output / "vision.mp4").touch()
+    (sample / "sample_outputs.json").write_text(json.dumps({"status": status}))
+    _write_metrics(tmp_path / "out", "sample", "group", {"psnr": 27.0})
+    (tmp_path / "gt/sample.mp4").touch()
+    with patch("cosmos_framework.scripts.eval.read_media_frames", side_effect=AssertionError("stale video")):
+        eval_vision(args)
+    assert json.loads((tmp_path / "out/metrics_aggregate.json").read_text()) == {}
+
+
+@pytest.mark.parametrize("receipt", ["null", "[]", "not JSON"])
+def test_invalid_output_receipt_identifies_the_file(tmp_path, receipt):
+    args = _vision_args(tmp_path)
+    sample = tmp_path / "preds/group/sample"
+    sample.mkdir(parents=True)
+    (sample / "vision.mp4").touch()
+    (sample / "sample_outputs.json").write_text(receipt)
+    with pytest.raises(ValueError, match="sample_outputs.json"):
+        eval_vision(args)
+
+
+def test_failed_index_leaves_siblings_and_same_key_in_other_groups(tmp_path):
+    from PIL import Image
+
+    args = _vision_args(tmp_path, "**/vision.png")
+    args.gt_extension = ".png"
+    image = Image.new("RGB", (32, 32), "white")
+    Image.new("RGB", (32, 32), "black").save(tmp_path / "gt/sample.png")
+    for part, status in (("a/sample/0", "error"), ("a/sample/1", "success"), ("b/sample", None)):
+        folder = tmp_path / "preds" / part
+        folder.mkdir(parents=True)
+        image.save(folder / "vision.png")
+        if status:
+            (folder / "sample_outputs.json").write_text(json.dumps({"status": status}))
+    eval_vision(args)
+    agg = json.loads((tmp_path / "out/metrics_aggregate.json").read_text())
+    assert {k: v["psnr"]["count"] for k, v in agg.items()} == {"a": 1, "b": 1}
+    assert not (tmp_path / "out/a/sample/0/metrics.json").exists()
+
+
 def test_score_only_end_to_end(tmp_path, monkeypatch, requires_torchcodec):
     """Build a synthetic GT dir + predictions tree, run score_only, assert sidecars + aggregate."""
     from cosmos_framework.inference.preprocessing.omni_requests import OmniSetupOverrides

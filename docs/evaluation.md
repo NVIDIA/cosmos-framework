@@ -84,7 +84,13 @@ Leave the inference directory intact, including `sample_args.json`. The evaluato
 file to distinguish numeric sample names from output indices.
 
 - `--predictions-glob` (default `**/vision.mp4`) selects the prediction files under
-  `--predictions-dir`.
+  `--predictions-dir`. If a rerun leaves both single and numbered videos for the same
+  sample, select one layout explicitly. For example, use
+  `--predictions-glob 'selected/sample/vision.mp4'` for the single output or
+  `--predictions-glob 'selected/sample/*/vision.mp4'` for the numbered outputs.
+- The scorer excludes videos marked `skip` or `error` in `sample_outputs.json`.
+  A failed sample also excludes any numbered videos left from earlier runs.
+  Standalone videos without receipts remain eligible.
 - Both `<group>/<key>/vision.mp4` and `<group>/<key>/<output_index>/vision.mp4` use
   `<gt-dir>/<key><gt-extension>` (default extension `.mp4`). Each numbered output gets its own
   score against the same target. For other file names, the key is the file stem. Predictions
@@ -94,4 +100,5 @@ file to distinguish numeric sample names from output indices.
   width skips that clip.
 - Metrics are grouped by the path between `--predictions-dir` and the sample directory.
   Predictions at the top level are grouped under `default`. Each `metrics.json` is written to the
-  same relative location under `-o`, and `metrics_aggregate.json` lists one entry per group.
+  same relative location under `-o`. The vision summary in `metrics_aggregate.json` uses only
+  scores written by this run. Older per-sample files can still be present in a reused directory.

@@ -125,12 +125,52 @@ def eval_action(args: EvalArgs) -> list[SampleOutputs]:
     return all_outputs
 
 
+def _failed_output(directory: Path) -> bool:
+    receipt = directory / "sample_outputs.json"
+    try:
+        result = json.loads(receipt.read_text())
+    except FileNotFoundError:
+        return False  # Older outputs and standalone media may have no receipt.
+    except ValueError as exc:
+        raise ValueError(f"Invalid inference receipt: {receipt}") from exc
+    if not isinstance(result, dict):
+        raise ValueError(f"Expected a JSON object in {receipt}")
+    status = result.get("status")
+    if status in ("skip", "error"):
+        log.warning(f"Skipping output marked {status!r} in {receipt}")
+        return True
+    return False
+
+
+def _select_vision_predictions(paths: list[Path], predictions_dir: Path) -> list[tuple[Path, str, str]]:
+    """Validate the full selection before decoding videos or writing any metrics."""
+    root = predictions_dir.resolve()
+    layouts: dict[Path, bool] = {}
+    selected = []
+    for path in paths:
+        key, group = derive_match_key_and_group(path, root)
+        if path.name.startswith("vision."):
+            sample = root / group / key
+            output = path.resolve().parent
+            indexed = output != sample
+            # Admission failures are recorded at the sample root before output expansion.
+            if _failed_output(sample) or (indexed and _failed_output(output)):
+                continue
+            if layouts.setdefault(sample, indexed) != indexed:
+                raise ValueError(
+                    f"Both single and numbered outputs matched for {sample.relative_to(root)}. "
+                    "Use --predictions-glob to select one layout or use a fresh inference directory."
+                )
+        selected.append((path, key, group))
+    return selected
+
+
 def eval_vision(args: EvalArgs) -> None:
     """Score pre-generated videos against a ground-truth directory. CPU-only.
 
     Predictions must already exist on disk (generate them with
     ``cosmos_framework.scripts.inference``; see docs/evaluation.md). This function only pairs
-    each prediction with a GT video and computes per-clip PSNR / SSIM.
+    each prediction with a GT video and computes per-clip PSNR.
     """
     if args.dataset.model_mode != "vision":
         raise ValueError(f"eval_vision requires dataset.model_mode='vision'; got {args.dataset.model_mode!r}")
@@ -159,17 +199,15 @@ def eval_vision(args: EvalArgs) -> None:
     log.info(f"Found {len(pred_paths)} prediction file(s) under {args.predictions_dir} / {args.predictions_glob!r}")
     if not pred_paths:
         raise ValueError(f"no prediction files matched {args.predictions_glob!r} under {args.predictions_dir}")
-    scored = 0
+    selected = _select_vision_predictions(pred_paths, args.predictions_dir)
+    metric_files: list[Path] = []
     skipped_missing_gt = 0
-    for i, pred_path in enumerate(pred_paths):
-        match_key, group = derive_match_key_and_group(pred_path, args.predictions_dir)
+    for i, (pred_path, match_key, group) in enumerate(selected):
         bucket = group or "default"
         gt_path = args.gt_dir / f"{match_key}{args.gt_extension}"
         if not gt_path.exists():
             relative_pred_path = pred_path.resolve().relative_to(args.predictions_dir.resolve())
-            log.warning(
-                f"[{i + 1}/{len(pred_paths)}] prediction path {relative_pred_path} has no matching GT; skipping"
-            )
+            log.warning(f"[{i + 1}/{len(selected)}] prediction path {relative_pred_path} has no matching GT; skipping")
             skipped_missing_gt += 1
             continue
 
@@ -179,7 +217,7 @@ def eval_vision(args: EvalArgs) -> None:
         try:
             video_metrics = compute_video_metrics(gt_video, pred_path, mode="vision")
         except ValueError as e:
-            log.warning(f"[{i + 1}/{len(pred_paths)}] skip {pred_path} (shape mismatch): {e}")
+            log.warning(f"[{i + 1}/{len(selected)}] skip {pred_path} (shape mismatch): {e}")
             continue
 
         if pred_path.name.startswith("vision."):
@@ -188,15 +226,18 @@ def eval_vision(args: EvalArgs) -> None:
             sample_dir = output_dir / bucket / match_key
         sample_dir.mkdir(parents=True, exist_ok=True)
         metrics = {"mode": bucket, "name": match_key, **video_metrics}
-        (sample_dir / "metrics.json").write_text(json.dumps(metrics, indent=2, sort_keys=True))
-        log.info(f"[{i + 1}/{len(pred_paths)}] {bucket}/{match_key}: {video_metrics}")
+        metric_file = sample_dir / "metrics.json"
+        metric_file.write_text(json.dumps(metrics, indent=2, sort_keys=True))
+        metric_files.append(metric_file)
+        log.info(f"[{i + 1}/{len(selected)}] {bucket}/{match_key}: {video_metrics}")
 
-        scored += 1
-
-    log.info(f"scored {scored} / {len(pred_paths)} samples; skipped {skipped_missing_gt} for missing GT")
+    log.info(
+        f"scored {len(metric_files)} / {len(pred_paths)} samples; "
+        f"skipped {len(pred_paths) - len(selected)} by status and {skipped_missing_gt} for missing GT"
+    )
 
     if is_rank0():
-        aggregate = aggregate_metrics(output_dir)
+        aggregate = aggregate_metrics(output_dir, metric_files=metric_files)
         aggregate_file = output_dir / "metrics_aggregate.json"
         aggregate_file.write_text(json.dumps(aggregate, indent=2, sort_keys=True))
         log.success(f"Saved aggregated metrics to '{aggregate_file}'")

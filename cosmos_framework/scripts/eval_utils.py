@@ -5,6 +5,7 @@
 
 import json
 from collections import defaultdict
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -150,13 +151,15 @@ def compute_sample_metrics(
     return out
 
 
-def aggregate_metrics(output_dir: Path) -> dict[str, Any]:
-    """Walk `output_dir` for per-sample `metrics.json` files; emit per-mode/metric summary.
+def aggregate_metrics(output_dir: Path, *, metric_files: Iterable[Path] | None = None) -> dict[str, Any]:
+    """Summarize the supplied metrics, or all metrics under output_dir for dataset evaluation.
 
-    Each scalar metric is summarised as ``{mean, count}``.
+    An empty selection produces an empty summary even if earlier runs left files behind.
     """
+    if metric_files is None:
+        metric_files = output_dir.rglob("metrics.json")
     totals: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
-    for f in output_dir.rglob("metrics.json"):
+    for f in metric_files:
         m = json.loads(f.read_text())
         mode = m.pop("mode", None)
         m.pop("name", None)
