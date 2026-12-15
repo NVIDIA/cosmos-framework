@@ -1,13 +1,21 @@
 ---
-name: cosmos3-serving
+name: nim-serving
 description: >-
-  Use when someone asks what NVIDIA NIM is in Cosmos3, where to start with the OSS container in nim/,
-  which runtime to use, or how to go from a checkout to a first response. Also use it to build the
-  shared image, call a running Generator or Reasoner, or configure and troubleshoot an OSS deployment.
+  Use when building an open-source NVIDIA NIM serving image from a checkout,
+  choosing a runtime, previewing a Docker build, sending a first request or
+  troubleshooting an inference endpoint. The worked example uses the Cosmos
+  Framework nim/ directory and its Generator and Reasoner clients.
 license: OpenMDW-1.1
 ---
 
-# Get started with the Cosmos3 OSS serving container
+# Build and test a NIM serving container
+
+## When to use this skill
+
+- Build the serving image from source or preview the build on a CPU host.
+- Check readiness and send a first request to a local or existing endpoint.
+
+First identify the model, image and API the operator uses. The commands below run from the Cosmos Framework repository root and target its Cosmos3 image. For another NIM, check its build instructions, supported profiles, readiness route and request schema before adapting the workflow.
 
 Start with the [main container README](../../../../nim/README.md). It is the operator’s guide to the container under `nim/`. For a question about how the container fits into the wider training and inference repository, also point to the [Cosmos Framework README](../../../../README.md).
 

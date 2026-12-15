@@ -1,33 +1,33 @@
 ---
-name: cosmos3-streaming
+name: video-streaming
 description: >-
-  Use when a model builder wants a Cosmos3 NIM Reasoner to answer successive
-  camera frames over REST or WebSocket, write a streaming prompt, fix stale
-  captions or missed changes, tune history and response time, size GPU
-  memory for concurrent cameras, investigate resets (re-prefill), or port
-  session memory to another model.
-  For token-by-token chat output or video generation, use the corresponding
-  inference workflow.
+  Use when a vision-language model should answer successive camera frames,
+  retain history in a video session, correct stale captions, tune latency and
+  memory, or recover from a cache reset. Includes a REST replay and WebSocket
+  guidance for Cosmos3 Reasoner. For token-by-token chat output or video
+  generation, use the corresponding inference workflow.
 license: OpenMDW-1.1
 ---
 
 <!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 SPDX-License-Identifier: OpenMDW-1.1 -->
 
-# Stream video frames to Cosmos3 Reasoner
+# Stream video frames to a vision-language model
 
 Open one conversation (a **session**) per camera. Send a picture and wait for the answer. That exchange is one **turn**. Repeat for each new picture. In the [robot video](assets/video_caption.mp4), you can ask for a live caption or track when the green ring on the robot’s wrist disappears.
 
 ## When to use this skill
 
-Use a session when each new picture needs an answer and earlier pictures help. The NIM inference service keeps recent images and replies on the same worker. It reuses image features and the model’s saved attention calculations (the **KV cache**), so you avoid resending and processing overlapping history. This costs GPU memory per camera. Long replies can still dominate latency.
+Use a session when each new picture needs an answer and earlier pictures help. The Cosmos3 Reasoner example keeps recent images and replies on the same worker. It reuses image features and the model’s saved attention calculations (the **KV cache**), so you avoid resending and processing overlapping history. This costs GPU memory per camera. Long replies can still dominate latency.
 
 Use independent requests for unrelated images, a video request for one answer about a clip, or [streaming chat output](../../../../nim/examples/reasoner_stream.py) to display a single answer as it arrives.
+
+For another model, [check session support](references/engine.md#adapt-another-model) before using the example client. If the service only supports independent requests, include a bounded history with each new frame.
 
 ## Read this first
 
 1. **Choose the task.** Decide whether the answer should describe the latest image, a change or a past observation. This determines both the prompt and how much history to keep.
-2. **Set the working directory.** Run each Bash block from the root of the [Cosmos Framework checkout](../../../../nim/README.md). If the skill is installed separately, substitute its absolute path for `.agents/skills/optimizations/cosmos3-streaming`. Use a fresh `--out` path per run.
+2. **Set the working directory.** Run each Bash block from the root of the [Cosmos Framework checkout](../../../../nim/README.md). If the skill is installed separately, substitute its absolute path for `.agents/skills/optimizations/video-streaming`. Use a fresh `--out` path per run.
 3. **Choose the runtime.** For the client, install [uv](https://docs.astral.sh/uv/getting-started/installation/). The [replay script](scripts/replay.py) pins Python 3.12 and its packages. The first run needs download access or a populated cache. For local serving see [GPU setup and Make preview](references/benchmark.md#test-a-local-server). With only Python and this folder, [practice scoring](references/benchmark.md#score-a-recording).
 
 ## Write the prompt for the stream
@@ -55,7 +55,7 @@ The [replay](scripts/replay.py) uses the open-source NIM [JPEG sampler](../../..
 **Check the client on CPU.** The fixture simulates server replies. It tests sampling, ordering and cleanup without a model.
 
 ```bash
-uv run --no-config --python 3.12 --script .agents/skills/optimizations/cosmos3-streaming/scripts/replay.py \
+uv run --no-config --python 3.12 --script .agents/skills/optimizations/video-streaming/scripts/replay.py \
     --fixture \
     --out outputs/fixture.json
 ```
@@ -65,7 +65,7 @@ Expect `fixture OK`. In `outputs/fixture.json` check `ok: true`, one session ID,
 **Get real captions.** Replace the address below with a running streaming Reasoner’s base URL without `/v1`. Replay requires HTTP 200 from `/health` and `/v1/streaming/config` before it opens the session.
 
 ```bash
-uv run --no-config --python 3.12 --script .agents/skills/optimizations/cosmos3-streaming/scripts/replay.py \
+uv run --no-config --python 3.12 --script .agents/skills/optimizations/video-streaming/scripts/replay.py \
     --url http://127.0.0.1:8000 \
     --out outputs/live.json
 ```
@@ -109,4 +109,4 @@ The sampling rate selects pictures from the source video. Replay sends each one 
 
 ## Related skills
 
-[OSS serving and host setup](../../cosmos3-inference/cosmos3-serving/SKILL.md) · [Packaged NIM deployment](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-nim/SKILL.md)
+[OSS serving and host setup](../../inference/nim-serving/SKILL.md) · [Packaged NIM deployment](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-nim/SKILL.md)

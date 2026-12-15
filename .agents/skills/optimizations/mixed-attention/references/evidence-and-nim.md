@@ -17,7 +17,7 @@ The video qualified under both policies. Measure shorter requests separately bef
 
 ## Check the deployed profile
 
-For the Framework image, follow the [Generator launch instructions](../../../../../nim/README.md#2-start-the-server) with the [attention settings](../SKILL.md#run-in-vllm-omni-or-cosmos-nim). Test the endpoint with the [Generator client](../../../cosmos3-inference/cosmos3-serving/SKILL.md#call-an-existing-endpoint).
+For the Framework image, follow the [Generator launch instructions](../../../../../nim/README.md#2-start-the-server) with the [attention settings](../SKILL.md#run-in-vllm-omni-or-cosmos-nim). Test the endpoint with the [Generator client](../../../inference/nim-serving/SKILL.md#call-an-existing-endpoint).
 
 For the packaged NIM, check the selected profile before sending a request.
 

@@ -1,20 +1,11 @@
 ---
-name: cosmos3-optimization-session-affinity
-description: >
-  Apply session-affinity routing to a multi-replica vision-language model
-  deployment so repeated questions about the same video or image reuse one
-  replica's multimodal processor cache and prefix (KV) cache. Explains how the
-  optimization works, when it pays off and when it does not, how to choose the
-  session key and prompt order, and how to verify it from worker metrics; the
-  runnable example is the packaged Cosmos3 Reasoner NIM behind a Dynamo frontend
-  (two workers on one GPU with Docker, or the cookbook's Kubernetes manifest).
-  Use when the user asks to "add session affinity", "make the router sticky",
-  "route all questions about one video to the same worker", "why does round
-  robin re-process my video on every replica", "set X-Dynamo-Session-ID",
-  "--router-session-affinity-ttl-secs", or "speed up repeated video questions
-  across replicas". Do not use it to deploy a single NIM without a router
-  (cosmos3-inference-nim), to prune video tokens, or to set up disaggregated
-  prefill/decode serving.
+name: session-affinity
+description: >-
+  Use when repeated questions about one video, image or document reach different
+  replicas. Route related requests to one worker, choose a session key and TTL,
+  put shared media first and verify prefix cache hits. Covers sticky routing with
+  NVIDIA Dynamo, X-Dynamo-Session-ID and --router-session-affinity-ttl-secs.
+  The two-worker example uses the packaged Cosmos3 Reasoner NIM.
 license: OpenMDW-1.1
 ---
 

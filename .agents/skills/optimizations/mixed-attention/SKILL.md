@@ -1,15 +1,14 @@
 ---
-name: cosmos3-mixed-attention
-description: >
-  Inspect and tune Cosmos3 Nano mixed attention in vLLM-Omni. Use when
-  choosing between dense FlashAttention, SageAttention and FA4 SubBlock,
-  checking why a request stays dense, changing a sparsity target, comparing
-  Cosmos NIM routing, or qualifying layer and denoising schedules on a new model.
-  For weight quantization or general inference setup, see the related skills.
+name: mixed-attention
+description: >-
+  Use when choosing dense or sparse attention for a diffusion model, diagnosing
+  why a request stays dense, comparing FlashAttention, SageAttention and FA4
+  SubBlock, or tuning sparsity by layer and denoising step. Includes CPU routing
+  checks and a Cosmos3 Nano example for vLLM-Omni and NIM.
 license: OpenMDW-1.1
 ---
 
-# Cosmos3 Nano mixed attention
+# Tune mixed attention for diffusion models
 
 Long videos make dense attention expensive because doubling the sequence length roughly quadruples
 the number of token pairs. On eligible Nano calls, FA4 SubBlock skips lower-ranked blocks.
@@ -17,7 +16,7 @@ The selector adds overhead, so both recipes keep short requests dense.
 
 ## When to use this skill
 
-Use this guide to configure a Nano deployment, diagnose routing or tune a new checkpoint.
+Use this guide to choose a dense baseline, inspect when sparse attention activates and test quality on a new checkpoint. The bundled recipes target Cosmos3 Nano. For another model, [map its attention operations](references/implementation-and-porting.md) and [calibrate the schedule](references/calibration-and-ablation.md) before reusing any layer numbers or token cutoffs.
 For a quick routing check, go directly to [CPU verification](#verify-routing-on-cpu).
 
 ## Choose a recipe
@@ -45,7 +44,7 @@ A ten-step request never switches. See [recipe design](references/recipe-design.
 ## Run in vLLM-Omni or Cosmos NIM
 
 Use the **same JSON file** to compare deployments. From the Cosmos Framework root, set
-`recipe="$PWD/.agents/skills/optimizations/cosmos3-mixed-attention/assets/flash.json"` or select `sage.json` in that directory.
+`recipe="$PWD/.agents/skills/optimizations/mixed-attention/assets/flash.json"` or select `sage.json` in that directory.
 Both files include the 6,144-token cutoff and dense transfer schedule.
 
 | Runtime             | Add to the launch command                                                                                                                                                                                                                    |
@@ -64,7 +63,7 @@ mixed60 (1.25×) on one GB300. It used a long video and does not establish the b
 
 ## Verify routing on CPU
 
-Run the relevant block from the writable skill directory (`.agents/skills/optimizations/cosmos3-mixed-attention` in
+Run the relevant block from the writable skill directory (`.agents/skills/optimizations/mixed-attention` in
 Cosmos Framework) with Python 3.10+. No GPU or downloads are needed. The [inspector](scripts/inspect_recipe.py)
 and [verifier](scripts/verify_recipe.py) cover the bundled recipes and target-only edits.
 The inspector lists dense and sparse layer indices using the resolved preset's `name: block_sparse`.

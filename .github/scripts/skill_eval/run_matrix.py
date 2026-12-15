@@ -72,7 +72,7 @@ DOCKER_FAILURE_RE = re.compile(
 )
 
 SKILLS_DIR = PurePosixPath(".agents/skills")  # shipped skills, relative to the checkout root
-SKILL_GROUPS = ("cosmos3-inference", "optimizations")
+SKILL_GROUPS = ("inference", "optimizations")
 CANARY_SKILL = "cosmos3-ci-smoke"
 CANARY_DIR = PurePosixPath(".github/scripts/skill_eval") / CANARY_SKILL  # CI-only smoke skill, never shipped
 # Where the cell jobs run (.github/skill-eval.yml; the plan writes the labels into every matrix entry's `runs_on`):
@@ -1306,7 +1306,7 @@ class GitHubApi:
 # ---------------------------------------------------------------------------
 
 
-def skills_in_paths(paths: Iterable[str], *, checkout: Path | None = None) -> list[str]:
+def skills_in_paths(paths: Iterable[str]) -> list[str]:
     """Sorted skill names owning the given repo-relative paths, including grouped skills.
 
     The canary's name is reserved: a leftover copy under .agents/skills is never a shipped skill.
@@ -1317,11 +1317,10 @@ def skills_in_paths(paths: Iterable[str], *, checkout: Path | None = None) -> li
         parts = PurePosixPath(path).parts
         if len(parts) > depth + 1 and parts[:depth] == SKILLS_DIR.parts:  # a file *inside* the skill directory
             name = parts[depth]
-            if checkout is not None and name in SKILL_GROUPS:
-                if len(parts) > depth + 2 and (checkout / SKILLS_DIR / name / parts[depth + 1] / "SKILL.md").is_file():
-                    name = parts[depth + 1]
-                elif not (checkout / SKILLS_DIR / name / "SKILL.md").is_file():
-                    continue  # A group index such as optimizations/README.md.
+            if name in SKILL_GROUPS:
+                if len(parts) <= depth + 2:
+                    continue  # Group indexes such as optimizations/README.md do not own an eval.
+                name = parts[depth + 1]
             names.add(name)
     if CANARY_SKILL in names:
         names.discard(CANARY_SKILL)
@@ -1419,7 +1418,7 @@ def changed_paths(info: RunInfo, checkout: Path, api: GitHubApi | None) -> list[
 
 def detect_changed_skills(info: RunInfo, checkout: Path, api: GitHubApi | None) -> list[str]:
     """Shipped skills touched by the PR in the base...head diff, alphabetical."""
-    skills = skills_in_paths(changed_paths(info, checkout, api), checkout=checkout)
+    skills = skills_in_paths(changed_paths(info, checkout, api))
     log(f"skills touched: {', '.join(skills) or 'none'}")
     return skills
 
@@ -1435,7 +1434,7 @@ def select_plan(
     """
     if config.skills is None:
         paths = changed_paths(info, checkout, api)
-        skills = skills_in_paths(paths, checkout=checkout)
+        skills = skills_in_paths(paths)
         touched = "yes" if canary_touched(paths) else "no"
         log(f"skills touched: {', '.join(skills) or 'none'}; canary touched: {touched} (informational)")
     else:

@@ -21,7 +21,7 @@ The [NIM message builder](../../../../../nim/cosmos3_serving/streaming/chunking.
 - **Compare movement.** For example, “Each turn adds one image in time order. Has the gripper moved closer to the red block or farther away since the previous image? Reply closer, farther, unchanged or unknown. Use unknown on the first turn or if either position is unclear.” If you restrict the model to a list of valid answers with `sampling.guided_choice`, include all four replies.
 - **Remember a specific earlier image.** Adapt [ring_lag3.json](../assets/ring_lag3.json). Count observations actually sent. Define the answer before enough history exists and exclude those early replies from scoring. Remove any conflicting instruction to answer only about the newest picture.
 
-To switch tasks in the [live example](../SKILL.md#try-the-video-client), add `--config .agents/skills/optimizations/cosmos3-streaming/assets/ring.json --frames 26` and change `--out`. For the delayed question use `ring_lag3.json` instead. Both files request all four pictures per second.
+To switch tasks in the [live example](../SKILL.md#try-the-video-client), add `--config .agents/skills/optimizations/video-streaming/assets/ring.json --frames 26` and change `--out`. For the delayed question use `ring_lag3.json` instead. Both files request all four pictures per second.
 
 ## Fix a repeated answer
 

@@ -706,8 +706,8 @@ def test_skills_in_paths_filters_sorts_and_reserves_the_canary_name(capsys):
 
 def test_grouped_skills_keep_leaf_names_and_resolve_their_own_configs_and_launch_paths(tmp_path: Path):
     root = tmp_path / rm.SKILLS_DIR
-    groups = {"cosmos3-serving": "cosmos3-inference", "example": "optimizations"}
-    paths = [".agents/skills/optimizations/README.md", ".agents/skills/cosmos3-serving/SKILL.md"]
+    groups = {"nim-serving": "inference", "mixed-attention": "optimizations"}
+    paths = [".agents/skills/optimizations/README.md", ".agents/skills/inference/README.md"]
     config = rm.Config(
         backends=BACKENDS, image="img:v1", dashboard=DASH, launcher=Path("/opt/launch"), workdir=tmp_path
     )
@@ -723,10 +723,9 @@ def test_grouped_skills_keep_leaf_names_and_resolve_their_own_configs_and_launch
         command = rm.build_launcher_command(config, tmp_path, tmp_path / "out", cell)
         assert command[command.index("eval") + 1] == f"/workspace/skill-source/.agents/skills/{group}/{name}"
 
-    (root / "cosmos3-inference/SKILL.md").touch()
-    assert rm.skills_in_paths(paths, checkout=tmp_path) == ["cosmos3-serving", "example"]
+    assert rm.skills_in_paths(paths) == ["mixed-attention", "nim-serving"]
     paths.append(".agents/skills/cosmos3-inference/SKILL.md")
-    assert rm.skills_in_paths(paths, checkout=tmp_path) == ["cosmos3-inference", "cosmos3-serving", "example"]
+    assert rm.skills_in_paths(paths) == ["cosmos3-inference", "mixed-attention", "nim-serving"]
 
 
 def test_compare_changed_paths_reads_the_whole_files_list_and_includes_renamed_from_names():

@@ -10,6 +10,13 @@ Video token pruning removes some of the encoded visual features that would other
 
 Start with a clip the unpruned model can answer. For example, use a fixed camera watching a carton move along a belt. “Which way did it move?” and “What digit was on its label when it stopped?” depend on different evidence within the same clip. For a supported checkpoint, deliver a measured choice of method and setting. For a new architecture, trace the visual features into the decoder and test a port against the unpruned path.
 
+## When to use this skill
+
+- Choose a pruning method or removal rate for a video question.
+- Measure retained tokens and latency, or adapt a selector to another architecture.
+
+The Cosmos3 Reasoner examples use this Framework checkout. Run commands beginning with `.agents/skills/` from the repository root. For another model, [check the adapter and processor](references/port-to-another-model.md) before applying a rate.
+
 ## Choose between EVS and VidCom²
 
 | What carries the evidence?                                                                                 | Which method to try first and why                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |

@@ -9,7 +9,7 @@ With only Python 3 and the skill folder, use the [synthetic example](../assets/p
 ```bash
 (
     set -eu
-    skill=.agents/skills/optimizations/cosmos3-streaming
+    skill=.agents/skills/optimizations/video-streaming
     [[ -f "$skill/scripts/compare.py" ]] || skill=.
     python3 "$skill/scripts/compare.py" \
         "$skill/assets/paired.csv" \
@@ -82,7 +82,7 @@ Choose one task. Both use [labels](../assets/ring.csv) for the same 26 pictures.
 Run a **control** first. This repeats the four-image window to measure ordinary variation. Replace `lag3` with `current` in both commands for the current view.
 
 ```bash
-bash .agents/skills/optimizations/cosmos3-streaming/scripts/run_pair.sh --control --task lag3
+bash .agents/skills/optimizations/video-streaming/scripts/run_pair.sh --control --task lag3
 ```
 
 Read `repeatability` in `analysis/report.json`. If an apparent speedup is no larger than normal variation, repeat in reversed order using your own traces. A control makes no recommendation.
@@ -90,7 +90,7 @@ Read `repeatability` in `analysis/report.json`. If an apparent speedup is no lar
 Then compare a window of four pictures with a window of two. Replace the illustrative 90% accuracy floor and 250 ms deadline with application requirements. The deadline applies to the first complete reply after each reset. If either limit is unknown, omit it. The scorer will report measurements without selecting a winner.
 
 ```bash
-bash .agents/skills/optimizations/cosmos3-streaming/scripts/run_pair.sh \
+bash .agents/skills/optimizations/video-streaming/scripts/run_pair.sh \
     --task lag3 --min-accuracy 0.90 --max-first-ms 250
 ```
 
@@ -100,12 +100,12 @@ Advance to unseen clips only if the smaller window meets the limits, adds no mis
 
 ## Use your own video
 
-1. Adapt the [current](../assets/ring.json) or [delayed](../assets/ring_lag3.json) Yes/No request. Run `bash .agents/skills/optimizations/cosmos3-streaming/scripts/run_pair.sh --build-only`. Use the printed image ID in the [standalone Reasoner launch](../../../../../nim/README.md#2-start-the-server), enable `COSMOS3_STREAMING__ENABLED=true` and leave `COSMOS_SKILL_IDLE_RESET_AFTER` unset to observe natural resets.
+1. Adapt the [current](../assets/ring.json) or [delayed](../assets/ring_lag3.json) Yes/No request. Run `bash .agents/skills/optimizations/video-streaming/scripts/run_pair.sh --build-only`. Use the printed image ID in the [standalone Reasoner launch](../../../../../nim/README.md#2-start-the-server), enable `COSMOS3_STREAMING__ENABLED=true` and leave `COSMOS_SKILL_IDLE_RESET_AFTER` unset to observe natural resets.
 2. [Replay](../SKILL.md#try-the-video-client) twice in fresh sessions. Keep `--video`, `--config`, `--frames` and `--task current` or `--task lag3` identical. Keep `--window` identical for a control. To test a smaller window, change only that setting. Save the traces and the server log through both closes. Stop your test container when finished. Label the actual sampled pictures using [these columns](../assets/ring.csv). The scorer applies the delay.
 3. Replace the paths below with your files and a fresh output directory. Add the same two acceptance limits to request a decision, or `--control` for equal windows.
 
 ```bash
-python3 .agents/skills/optimizations/cosmos3-streaming/scripts/benchmark.py \
+python3 .agents/skills/optimizations/video-streaming/scripts/benchmark.py \
     --baseline outputs/baseline.json \
     --candidate outputs/candidate.json \
     --labels outputs/labels.csv \
@@ -118,7 +118,7 @@ The [scorer](../scripts/benchmark.py) matches logs by session. If the reset happ
 ## Check the tools on CPU
 
 ```bash
-uv run --no-config --python 3.12 --script .agents/skills/optimizations/cosmos3-streaming/eval/test_measurement.py -v
+uv run --no-config --python 3.12 --script .agents/skills/optimizations/video-streaming/eval/test_measurement.py -v
 ```
 
 **Verified on Linux x86-64, 2026-12-14.** The 16 CPU tests with simulated answers, the fixture, scoring example and Make preview passed in the source workflow with Python 3.12 and uv 0.11.25. **Unverified.** The live GPU benchmark and full Cosmos evaluation matrix have yet to run.

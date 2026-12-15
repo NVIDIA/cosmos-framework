@@ -14,7 +14,7 @@ For the published NGC image, run the three-arm benchmark with its own launch con
 
 ## Run the video-caption comparison
 
-From the Framework root, follow the [serving skill](../../../cosmos3-inference/cosmos3-serving/SKILL.md) to check Docker, GPU access, disk space and the sample assets. Build the image once. This example uses `cosmos3-oss:local`, Nano BF16, an idle GPU 0 and the [bundled video request](../../../../../nim/examples/reasoner.py).
+From the Framework root, follow the [serving skill](../../../inference/nim-serving/SKILL.md) to check Docker, GPU access, disk space and the sample assets. Build the image once. This example uses `cosmos3-oss:local`, Nano BF16, an idle GPU 0 and the [bundled video request](../../../../../nim/examples/reasoner.py).
 
 Run the following as one Bash block. Use the same image and model directory for all three runs. The example requests 4 FPS and a caption. The Make target starts each server with frame-session support enabled, waits for HTTP 200 on its health route, sends an ordinary video request, and removes its own container afterward.
 

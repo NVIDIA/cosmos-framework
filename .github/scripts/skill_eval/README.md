@@ -154,7 +154,7 @@ There is no skill list in the config. Every run evaluates, in this order:
    Whether the PR touches `.github/scripts/skill_eval/cosmos3-ci-smoke/` is logged but decides nothing.
 2. **The skills the PR touches** — each skill with a changed file between the PR base and head and an
    `eval/eval.config` at the checked-out head, in alphabetical order. Skills can live directly under
-   `.agents/skills/` or one level deeper in `cosmos3-inference/` or `optimizations/`. Each skill has its own
+   `.agents/skills/` or one level deeper in `inference/` or `optimizations/`. Each skill has its own
    `SKILL.md` and a unique directory name that identifies it in the dashboard and cell filters. The comment lists
    skipped skills under **Not evaluated** with the reason.
 
