@@ -42,8 +42,8 @@ What we USE from cosmos_framework:
 
 What we DO NOT use:
     cosmos_framework.scripts.train, cosmos_framework.trainer.*           → CLI + Trainer class
-    cosmos_framework.data.generator.joint_dataloader.*               → iterative joint dataloader
-    cosmos_framework.data.generator.augmentor_provider.*             → text/video augmentor pipeline
+    cosmos_framework.datasets.generator.joint_dataloader.*           → iterative joint dataloader
+    cosmos_framework.datasets.generator.augmentor_provider.*         → text/video augmentor pipeline
     cosmos_framework.inference.inference.OmniInference          → inference pipeline
 
 ================================================================================
@@ -97,7 +97,7 @@ AdamW (param + grad + Adam moments ≈ 96 GB). For a single-GPU demo we use SGD
 ≥ 8 GPUs and/or LoRA — see `cosmos_framework.scripts.train` and `examples/toml/*.toml`.
 
 To make full-fine-tuning fit on real hardware, you would either:
-    - shard with FSDP (`cosmos_framework.utils.generator.parallelism.ParallelDims` + FSDP wrap),
+    - shard with FSDP (`cosmos_framework.parallelism.mesh.ParallelDims` + FSDP wrap),
     - inject LoRA (`model.add_lora(...)`), or
     - swap the optimizer for one with lower state (Adafactor, 8-bit AdamW).
 
@@ -177,7 +177,7 @@ def _tokenize(model, caption: str, device) -> torch.Tensor:
         is_video=False,
         use_system_prompt=model.vlm_config.use_system_prompt,
     )
-    # Shape [1, N_tok]. The collate format in cosmos_framework.data.generator.joint_dataloader
+    # Shape [1, N_tok]. The collate format in cosmos_framework.datasets.generator.joint_dataloader
     # keeps text_token_ids as a list of [1, N] tensors (one per sample) because
     # token counts vary across the batch.
     return torch.tensor(ids, dtype=torch.long, device=device).unsqueeze(0)
@@ -267,7 +267,7 @@ def make_action_fdm_batch(model, *, caption: str, num_video_frames: int = 5,
     See `cosmos_framework/inference/action.py: build_action_batch` for the canonical impl.
 
     `domain_name` selects the cross-embodiment routing; see
-    `cosmos_framework/data/generator/action/domain_utils.py` for the full list of supported
+    `cosmos_framework/datasets/generator/action/utils/domain_utils.py` for the full list of supported
     embodiments.
     """
     # First frame is the conditioning anchor; remaining frames are predicted.
@@ -372,7 +372,7 @@ def main():
         print(f"iter {it:>3d}  [{kind}]  loss={loss.item():.4f}")
 
     # 5) Save weights — plain torch.save ----------------------------------
-    # NOTE: production cosmos_framework writes sharded DCP via cosmos_framework.utils.checkpoint
+    # NOTE: production cosmos_framework writes sharded DCP via cosmos_framework.checkpoint
     # (FSDP-aware, resumable). torch.save is fine for this single-GPU demo
     # but won't capture FSDP shards or optimizer state.
     save_path = output_dir / "model.pt"

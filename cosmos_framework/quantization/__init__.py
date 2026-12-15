@@ -21,6 +21,7 @@ import torch
 from . import calibration as _calib
 from . import export as _export
 from .checkpoint_io import (
+    _load_executor,
     load_legacy_scheduler,
     load_sharded_safetensors,
     load_transformer,
@@ -262,7 +263,8 @@ def _quantize_checkpoint(
     i2v = profile == "i2v"
     legacy_behavior = calibration_behavior == "legacy"
 
-    model, transformer_dir = load_transformer(model_name_or_path)
+    executor, transformer_dir = _load_executor(model_name_or_path)
+    model = executor.pipeline
     if legacy_behavior:
         print("[init] calibration_behavior=legacy (historical compatibility)")
         _calib.apply_legacy_timestep_embedding(model)
@@ -271,7 +273,7 @@ def _quantize_checkpoint(
         _calib.apply_legacy_attention(model)
         scheduler = load_legacy_scheduler(input_dir)
     else:
-        scheduler = model.fixed_step_sampler or model.sampler
+        scheduler = executor.fixed_step_sampler or executor.sampler
     vae = model.tokenizer_vision_gen if i2v else _StubVAE()
 
     num_gen_layers = recipe.layer_count(model, mixed_precision_steps)

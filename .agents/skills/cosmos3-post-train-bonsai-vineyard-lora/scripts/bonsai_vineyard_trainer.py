@@ -10,8 +10,20 @@ from contextlib import contextmanager
 import numpy as np
 import torch
 
-from cosmos_framework.trainer import ImaginaireTrainer
-from cosmos_framework.utils import distributed, ema, misc
+try:
+    from cosmos_framework.parallelism import context as distributed
+    from cosmos_framework.runtime import device as misc
+    from cosmos_framework.trainer.optimization import ema
+    from cosmos_framework.trainer.trainer import Trainer as ImaginaireTrainer
+except ModuleNotFoundError as error:
+    if error.name != "cosmos_framework.parallelism":
+        raise
+    from cosmos_framework.trainer import ImaginaireTrainer
+    from cosmos_framework.utils import distributed, ema, misc
+
+    _EXECUTOR_TRAINER = False
+else:
+    _EXECUTOR_TRAINER = True
 
 
 @contextmanager
@@ -36,8 +48,22 @@ def _validation_rng(seed):
 
 
 class VineyardTrainer(ImaginaireTrainer):
+    if _EXECUTOR_TRAINER:
+
+        def validate(self, dataloader_val, iteration: int = 0) -> None:
+            # The MoT executor owns the training objective. Its validation_step
+            # does not calculate the vineyard loss.
+            self._validate_loss(self.executor.pipeline, self.executor.training_step, dataloader_val, iteration)
+            self.last_validation_iteration = iteration
+
+    else:
+
+        def validate(self, model, dataloader_val, iteration: int = 0) -> None:
+            # The pinned Framework passes the model explicitly.
+            self._validate_loss(model, model.training_step, dataloader_val, iteration)
+
     @torch.no_grad()
-    def validate(self, model, dataloader_val, iteration: int = 0) -> None:
+    def _validate_loss(self, model, training_step, dataloader_val, iteration: int) -> None:
         """Run the stock objective and report validation losses through the Framework callbacks."""
         configured_seed = os.environ.get("BONSAI_VALIDATION_SEED", "2026")
         seed = None if configured_seed == "null" else int(configured_seed)
@@ -69,7 +95,7 @@ class VineyardTrainer(ImaginaireTrainer):
                         break
                     batch = misc.to(batch, device="cuda")
                     self.callbacks.on_validation_step_start(model, batch, iteration=iteration)
-                    outputs, loss = model.training_step(batch, iteration)
+                    outputs, loss = training_step(batch, iteration)
                     self.callbacks.on_validation_step_end(model, batch, outputs, loss, iteration=iteration)
                     completed += 1
             self.callbacks.on_validation_end(model, iteration=iteration)

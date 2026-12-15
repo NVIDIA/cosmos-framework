@@ -1,0 +1,567 @@
+diff --git a/vllm/entrypoints/openai/chat_completion/protocol.py b/vllm/entrypoints/openai/chat_completion/protocol.py
+index 79dd9605e6..34fdc1625a 100644
+--- a/vllm/entrypoints/openai/chat_completion/protocol.py
++++ b/vllm/entrypoints/openai/chat_completion/protocol.py
+@@ -381,6 +381,13 @@ class ChatCompletionRequest(OpenAIBaseModel):
+         default=None,
+         description=("Additional kwargs to pass to the HF processor."),
+     )
++    skip_early_mm_lookup: bool = Field(
++        default=False,
++        description=(
++            "Skip early image and video UUID cache lookups for this request. "
++            "Only applies when VLLM_EARLY_UUID_LOOKUPS=1."
++        ),
++    )
+     structured_outputs: StructuredOutputsParams | None = Field(
+         default=None,
+         description="Additional kwargs for structured outputs",
+@@ -646,6 +653,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
+                 extra_kwargs,
+             ),
+             media_io_kwargs=self.media_io_kwargs,
++            skip_early_mm_lookup=self.skip_early_mm_lookup,
+             # No-tools requests default to tool_choice="none" at the API
+             # layer. Collapse that default before rendering, so K3 emits a
+             # model-visible tool-choice instruction only for requests with a
+@@ -1164,6 +1172,7 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
+     chat_template_kwargs: dict[str, Any] | None = None
+     media_io_kwargs: dict[str, dict[str, Any]] | None = None
+     mm_processor_kwargs: dict[str, Any] | None = None
++    skip_early_mm_lookup: bool = False
+     priority: int = Field(default=0, ge=_INT64_MIN, le=_INT64_MAX)
+     cache_salt: str | None = None
+     include_stop_str_in_output: bool = False
+diff --git a/vllm/entrypoints/openai/responses/protocol.py b/vllm/entrypoints/openai/responses/protocol.py
+index 2874fa2830..c9cf5a6c8f 100644
+--- a/vllm/entrypoints/openai/responses/protocol.py
++++ b/vllm/entrypoints/openai/responses/protocol.py
+@@ -324,6 +324,13 @@ class ResponsesRequest(OpenAIBaseModel):
+         default=None,
+         description=("Additional kwargs to pass to the HF processor."),
+     )
++    skip_early_mm_lookup: bool = Field(
++        default=False,
++        description=(
++            "Skip early image and video UUID cache lookups for this request. "
++            "Only applies when VLLM_EARLY_UUID_LOOKUPS=1."
++        ),
++    )
+     priority: int = Field(
+         default=0,
+         ge=_INT64_MIN,
+@@ -454,6 +461,7 @@ class ResponsesRequest(OpenAIBaseModel):
+                 extra_kwargs,
+             ),
+             media_io_kwargs=self.media_io_kwargs,
++            skip_early_mm_lookup=self.skip_early_mm_lookup,
+             tool_choice=self.tool_choice if self.tools else None,
+         )
+ 
+diff --git a/vllm/envs.py b/vllm/envs.py
+index a2b4603077..cb5925b62d 100755
+--- a/vllm/envs.py
++++ b/vllm/envs.py
+@@ -76,6 +76,7 @@ if TYPE_CHECKING:
+     VLLM_MEDIA_CACHE: str = ""
+     VLLM_MEDIA_CACHE_MAX_SIZE_MB: int = 5120
+     VLLM_MEDIA_CACHE_TTL_HOURS: float = 24
++    VLLM_EARLY_UUID_LOOKUPS: bool = False
+     VLLM_MEDIA_FETCH_MAX_RETRIES: int = 3
+     VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB: int = 256
+     VLLM_MEDIA_URL_ALLOW_REDIRECTS: bool = True
+@@ -994,6 +995,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "VLLM_MEDIA_CACHE_TTL_HOURS": lambda: float(
+         os.getenv("VLLM_MEDIA_CACHE_TTL_HOURS", "24")
+     ),
++    # Whether to probe the multi-modal processor cache before loading image or
++    # video URLs with UUIDs. Cache hits skip URL loading and decoding. Disabled
++    # by default.
++    "VLLM_EARLY_UUID_LOOKUPS": lambda: bool(
++        int(os.getenv("VLLM_EARLY_UUID_LOOKUPS", "0"))
++    ),
+     # Maximum number of retries for fetching media (images, audio, video)
+     # from URLs. Each retry quadruples the timeout. Default is 3.
+     "VLLM_MEDIA_FETCH_MAX_RETRIES": lambda: int(
+@@ -2410,6 +2417,7 @@ def compile_factors() -> dict[str, object]:
+         "VLLM_MEDIA_CACHE",
+         "VLLM_MEDIA_CACHE_MAX_SIZE_MB",
+         "VLLM_MEDIA_CACHE_TTL_HOURS",
++        "VLLM_EARLY_UUID_LOOKUPS",
+         "VLLM_MEDIA_FETCH_MAX_RETRIES",
+         "VLLM_MEDIA_URL_ALLOW_REDIRECTS",
+         "VLLM_MEDIA_LOADING_THREAD_COUNT",
+diff --git a/vllm/multimodal/processing/inputs.py b/vllm/multimodal/processing/inputs.py
+index 6e547c0004..c2bfec7cad 100644
+--- a/vllm/multimodal/processing/inputs.py
++++ b/vllm/multimodal/processing/inputs.py
+@@ -31,6 +31,59 @@ class ProcessorInputs:
+ 
+     cache: BaseMultiModalProcessorCache | None = None
+ 
++    @staticmethod
++    def get_mm_item_hash(
++        modality: str,
++        item: object,
++        uuid_item: str | None,
++        model_id: str,
++        hash_algorithm: MMHasherAlgorithm,
++        hf_processor_mm_kwargs: Mapping[str, object],
++        media_io_kwargs: Mapping[str, Mapping[str, object]],
++    ) -> str:
++        # Each cache entry represents one item from one modality. Keep
++        # modality-scoped options out of unrelated entries, while retaining
++        # flat processor kwargs because they are shared by HF.
++        if modality in _HF_MODALITY_PROCESSOR_KWARGS:
++            modality_media_io_kwargs = media_io_kwargs.get(modality, {})
++            scoped_media_io_kwargs = (
++                {modality: modality_media_io_kwargs}
++                if modality_media_io_kwargs
++                else {}
++            )
++            scoped_key = _HF_MODALITY_PROCESSOR_KWARGS[modality]
++            mm_processor_kwargs = {
++                key: value
++                for key, value in hf_processor_mm_kwargs.items()
++                if key not in _HF_MODALITY_PROCESSOR_KWARGS.values()
++                or key == scoped_key
++            }
++        else:
++            # Unified modalities such as ``vision_chunk`` can contain items
++            # originating from multiple media modalities. There is no per-item
++            # origin metadata here, so preserve all factors.
++            scoped_media_io_kwargs = dict(media_io_kwargs)
++            mm_processor_kwargs = dict(hf_processor_mm_kwargs)
++
++        hash_factors = {
++            "media_io_kwargs": scoped_media_io_kwargs,
++            "mm_processor_kwargs": mm_processor_kwargs,
++        }
++        hash_factors = {key: value for key, value in hash_factors.items() if value}
++
++        # Even if a UUID is provided, model output depends on the current
++        # modality's hash factors, so they are taken into account.
++        if uuid_item is None or hash_factors:
++            item = uuid_item if uuid_item is not None else item
++            return MultiModalHasher.hash_kwargs(
++                hash_algorithm,
++                model_id=model_id,
++                **{modality: item},
++                **hash_factors,
++            )
++
++        return uuid_item
++
+     def get_mm_hashes(
+         self,
+         model_id: str,
+@@ -40,40 +93,7 @@ class ProcessorInputs:
+         mm_uuid_items = self.mm_uuid_items or {}
+ 
+         mm_hashes = dict[str, list[str]]()
+-        hasher = MultiModalHasher
+-
+         for modality, data_items in mm_data_items.items():
+-            # Each cache entry represents one item from one modality. Keep
+-            # modality-scoped options out of unrelated entries, while
+-            # retaining flat processor kwargs because they are shared by HF.
+-            if modality in _HF_MODALITY_PROCESSOR_KWARGS:
+-                modality_media_io_kwargs = self.media_io_kwargs.get(modality, {})
+-                media_io_kwargs = (
+-                    {modality: modality_media_io_kwargs}
+-                    if modality_media_io_kwargs
+-                    else {}
+-                )
+-                scoped_key = _HF_MODALITY_PROCESSOR_KWARGS[modality]
+-                mm_processor_kwargs = {
+-                    key: value
+-                    for key, value in self.hf_processor_mm_kwargs.items()
+-                    if key not in _HF_MODALITY_PROCESSOR_KWARGS.values()
+-                    or key == scoped_key
+-                }
+-            else:
+-                # Unified modalities such as ``vision_chunk`` can contain
+-                # items originating from multiple media modalities. There is
+-                # no per-item origin metadata here, so preserve all factors.
+-                media_io_kwargs = dict(self.media_io_kwargs)
+-                mm_processor_kwargs = dict(self.hf_processor_mm_kwargs)
+-
+-            hash_factors = {
+-                "media_io_kwargs": media_io_kwargs,
+-                "mm_processor_kwargs": mm_processor_kwargs,
+-            }
+-            hash_factors = {key: value for key, value in hash_factors.items() if value}
+-            has_hash_factors = bool(hash_factors)
+-
+             uuid_items = (
+                 mm_uuid_items[modality]
+                 if modality in mm_uuid_items
+@@ -83,26 +103,17 @@ class ProcessorInputs:
+             # For None entries, compute a hash; otherwise, use provided ID.
+             hashes: list[str] = []
+             for i, item in enumerate(data_items.get_all_items_for_hash()):
+-                uuid_item = uuid_items[i]
+-
+-                # NOTE: Even if a uuid_item is provided, model output depends
+-                # on the current modality's hash factors, so they are taken
+-                # into account.
+-                if uuid_item is None or has_hash_factors:
+-                    # NOTE: use provided hash string to hash with kwargs
+-                    # if available for better performance.
+-                    item = uuid_item if uuid_item is not None else item
+-                    hashes.append(
+-                        hasher.hash_kwargs(
+-                            hash_algorithm,
+-                            model_id=model_id,
+-                            **{modality: item},
+-                            **hash_factors,
+-                        )
++                hashes.append(
++                    self.get_mm_item_hash(
++                        modality,
++                        item,
++                        uuid_items[i],
++                        model_id,
++                        hash_algorithm,
++                        self.hf_processor_mm_kwargs,
++                        self.media_io_kwargs,
+                     )
+-                else:
+-                    # If there are no extra kwargs, use the client-provided UUID.
+-                    hashes.append(uuid_item)
++                )
+ 
+             mm_hashes[modality] = hashes
+ 
+diff --git a/vllm/renderers/base.py b/vllm/renderers/base.py
+index e04bfa64eb..abea75245e 100644
+--- a/vllm/renderers/base.py
++++ b/vllm/renderers/base.py
+@@ -562,6 +562,25 @@ class BaseRenderer(ABC, Generic[_T]):
+     ) -> tuple[list["ConversationMessage"], DictPrompt]:
+         return self.render_messages(messages, params)
+ 
++    # Helpers to enable passing skip_mm_cache to the renderer in some subclasses (e.g. HfRenderer).
++    def _render_messages_for_chat(
++        self,
++        messages: list["ChatCompletionMessageParam"],
++        params: ChatParams,
++        *,
++        skip_mm_cache: bool,
++    ) -> tuple[list["ConversationMessage"], DictPrompt]:
++        return self.render_messages(messages, params)
++
++    async def _render_messages_for_chat_async(
++        self,
++        messages: list["ChatCompletionMessageParam"],
++        params: ChatParams,
++        *,
++        skip_mm_cache: bool,
++    ) -> tuple[list["ConversationMessage"], DictPrompt]:
++        return await self.render_messages_async(messages, params)
++
+     # Step 2: Tokenize prompts if necessary
+     def _can_produce_offsets(self) -> bool:
+         """Whether this renderer's tokenizer can emit char-level offsets.
+@@ -1299,7 +1318,11 @@ class BaseRenderer(ABC, Generic[_T]):
+             tok_params = self.default_chat_tok_params
+ 
+         rendered = [
+-            self.render_messages(conversation, chat_params)
++            self._render_messages_for_chat(
++                conversation,
++                chat_params,
++                skip_mm_cache=skip_mm_cache,
++            )
+             for conversation in conversations
+         ]
+ 
+@@ -1339,7 +1362,11 @@ class BaseRenderer(ABC, Generic[_T]):
+             tok_params = self.default_chat_tok_params
+ 
+         rendered = [
+-            self.render_messages_async(conversation, chat_params)
++            self._render_messages_for_chat_async(
++                conversation,
++                chat_params,
++                skip_mm_cache=skip_mm_cache,
++            )
+             for conversation in conversations
+         ]
+ 
+diff --git a/vllm/renderers/chat_utils.py b/vllm/renderers/chat_utils.py
+index f18407e535..77633873a0 100644
+--- a/vllm/renderers/chat_utils.py
++++ b/vllm/renderers/chat_utils.py
+@@ -6,7 +6,7 @@ import json
+ import types
+ from abc import ABC, abstractmethod
+ from collections import Counter, defaultdict
+-from collections.abc import Awaitable, Callable, Iterable
++from collections.abc import Awaitable, Callable, Iterable, Mapping
+ from dataclasses import dataclass
+ from functools import cached_property, lru_cache, partial
+ from itertools import accumulate
+@@ -58,6 +58,7 @@ from vllm.inputs import MultiModalDataDict, MultiModalUUIDDict
+ from vllm.logger import init_logger
+ from vllm.model_executor.models import SupportsMultiModal
+ from vllm.multimodal import MULTIMODAL_REGISTRY
++from vllm.multimodal.cache import BaseMultiModalProcessorCache
+ from vllm.multimodal.inputs import (
+     MultiModalBatchedField,
+     MultiModalFlatField,
+@@ -67,7 +68,7 @@ from vllm.multimodal.inputs import (
+     VisionChunkVideo,
+ )
+ from vllm.multimodal.media import MEDIA_CONNECTOR_REGISTRY, MediaConnector
+-from vllm.multimodal.processing import BaseMultiModalProcessor
++from vllm.multimodal.processing import BaseMultiModalProcessor, ProcessorInputs
+ from vllm.renderers.embed_utils import (
+     safe_load_prompt_embeds,
+     safe_load_prompt_embeds_async,
+@@ -600,11 +601,15 @@ class BaseMultiModalItemTracker(ABC, Generic[_T]):
+         self,
+         model_config: ModelConfig,
+         media_io_kwargs: dict[str, dict[str, Any]] | None = None,
++        mm_processor_cache: BaseMultiModalProcessorCache | None = None,
++        skip_early_mm_lookup: bool = False,
+     ):
+         super().__init__()
+ 
+         self._model_config = model_config
+         self._media_io_kwargs = media_io_kwargs
++        self._mm_processor_cache = mm_processor_cache
++        self._skip_early_mm_lookup = skip_early_mm_lookup
+ 
+         self._items_by_modality = defaultdict[str, list[_T]](list)
+         # Track original modality for each vision_chunk item (image or video)
+@@ -650,6 +655,34 @@ class BaseMultiModalItemTracker(ABC, Generic[_T]):
+     def mm_processor(self):
+         return self.mm_registry.create_processor(self.model_config)
+ 
++    def is_mm_item_cached(
++        self,
++        modality: str,
++        uuid: str | None,
++        mm_processor_kwargs: Mapping[str, object] | None,
++    ) -> bool:
++        cache = self._mm_processor_cache
++        if not (
++            envs.VLLM_EARLY_UUID_LOOKUPS
++            and not self._skip_early_mm_lookup
++            and not self.use_unified_vision_chunk_modality
++            and uuid is not None
++            and cache is not None
++        ):
++            return False
++
++        mm_config = self.model_config.get_multimodal_config()
++        mm_hash = ProcessorInputs.get_mm_item_hash(
++            modality,
++            None,
++            uuid,
++            self.model_config.model,
++            mm_config.mm_hasher_algorithm,
++            mm_processor_kwargs or {},
++            self.media_io_kwargs or {},
++        )
++        return cache.is_cached_item(mm_hash)
++
+     @property
+     def video_processor_name(self) -> str | None:
+         return get_video_processor_cls_name(self.model_config)
+@@ -1076,6 +1109,10 @@ class MultiModalContentParser(BaseMultiModalContentParser):
+         self._add_placeholder("prompt_embeds", PROMPT_EMBEDS_PLACEHOLDER_TOKEN)
+ 
+     def parse_image(self, image_url: str | None, uuid: str | None = None) -> None:
++        if self._tracker.is_mm_item_cached(
++            "image", uuid, self._mm_processor_kwargs
++        ):
++            image_url = None
+         image = self._connector.fetch_image(image_url) if image_url else None
+ 
+         placeholder = self._tracker.add("image", (image, uuid))
+@@ -1164,12 +1201,19 @@ class MultiModalContentParser(BaseMultiModalContentParser):
+         return self.parse_audio(audio_url, uuid)
+ 
+     def parse_video(self, video_url: str | None, uuid: str | None = None) -> None:
++        video_url_to_fetch = (
++            None
++            if self._tracker.is_mm_item_cached(
++                "video", uuid, self._mm_processor_kwargs
++            )
++            else video_url
++        )
+         video = (
+             self._connector.fetch_video(
+-                video_url=video_url,
++                video_url=video_url_to_fetch,
+                 video_processor=self._tracker.video_processor_name,
+             )
+-            if video_url
++            if video_url_to_fetch
+             else None
+         )
+ 
+@@ -1275,6 +1319,10 @@ class AsyncMultiModalContentParser(BaseMultiModalContentParser):
+         return image, uuid
+ 
+     def parse_image(self, image_url: str | None, uuid: str | None = None) -> None:
++        if self._tracker.is_mm_item_cached(
++            "image", uuid, self._mm_processor_kwargs
++        ):
++            image_url = None
+         placeholder = self._tracker.add(
+             "image", partial(self._image_with_uuid_async, image_url, uuid)
+         )
+@@ -1396,8 +1444,15 @@ class AsyncMultiModalContentParser(BaseMultiModalContentParser):
+         return video, uuid
+ 
+     def parse_video(self, video_url: str | None, uuid: str | None = None) -> None:
++        video_url_to_fetch = (
++            None
++            if self._tracker.is_mm_item_cached(
++                "video", uuid, self._mm_processor_kwargs
++            )
++            else video_url
++        )
+         placeholder = self._tracker.add(
+-            "video", partial(self._video_with_uuid_async, video_url, uuid)
++            "video", partial(self._video_with_uuid_async, video_url_to_fetch, uuid)
+         )
+         self._add_placeholder("video", placeholder)
+ 
+@@ -2233,6 +2288,8 @@ def parse_chat_messages(
+     content_format: ChatTemplateContentFormat,
+     media_io_kwargs: dict[str, dict[str, Any]] | None = None,
+     mm_processor_kwargs: dict[str, Any] | None = None,
++    mm_processor_cache: BaseMultiModalProcessorCache | None = None,
++    skip_early_mm_lookup: bool = False,
+ ) -> tuple[
+     list[ConversationMessage],
+     MultiModalDataDict | None,
+@@ -2242,6 +2299,8 @@ def parse_chat_messages(
+     mm_tracker = MultiModalItemTracker(
+         model_config,
+         media_io_kwargs=media_io_kwargs,
++        mm_processor_cache=mm_processor_cache,
++        skip_early_mm_lookup=skip_early_mm_lookup,
+     )
+ 
+     for msg in messages:
+@@ -2272,6 +2331,8 @@ async def parse_chat_messages_async(
+     content_format: ChatTemplateContentFormat,
+     media_io_kwargs: dict[str, dict[str, Any]] | None = None,
+     mm_processor_kwargs: dict[str, Any] | None = None,
++    mm_processor_cache: BaseMultiModalProcessorCache | None = None,
++    skip_early_mm_lookup: bool = False,
+ ) -> tuple[
+     list[ConversationMessage],
+     MultiModalDataDict | None,
+@@ -2281,6 +2342,8 @@ async def parse_chat_messages_async(
+     mm_tracker = AsyncMultiModalItemTracker(
+         model_config,
+         media_io_kwargs=media_io_kwargs,
++        mm_processor_cache=mm_processor_cache,
++        skip_early_mm_lookup=skip_early_mm_lookup,
+     )
+ 
+     for msg in messages:
+diff --git a/vllm/renderers/hf.py b/vllm/renderers/hf.py
+index ec5b2d96ff..a79e35295b 100644
+--- a/vllm/renderers/hf.py
++++ b/vllm/renderers/hf.py
+@@ -1013,10 +1013,26 @@ class HfRenderer(BaseRenderer[HfTokenizer]):
+         # Only fast tokenizers expose offset_mapping.
+         return self.tokenizer is not None and self.tokenizer.is_fast
+ 
++    @override
++    def _render_messages_for_chat(
++        self,
++        messages: list[ChatCompletionMessageParam],
++        params: ChatParams,
++        *,
++        skip_mm_cache: bool,
++    ) -> tuple[list[ConversationMessage], DictPrompt]:
++        return self.render_messages(
++            messages,
++            params,
++            skip_mm_cache=skip_mm_cache,
++        )
++
+     def render_messages(
+         self,
+         messages: list[ChatCompletionMessageParam],
+         params: ChatParams,
++        *,
++        skip_mm_cache: bool = False,
+     ) -> tuple[list[ConversationMessage], DictPrompt]:
+         model_config = self.model_config
+         tokenizer = self.get_tokenizer()
+@@ -1039,6 +1055,8 @@ class HfRenderer(BaseRenderer[HfTokenizer]):
+             ),
+             media_io_kwargs=params.media_io_kwargs,
+             mm_processor_kwargs=params.mm_processor_kwargs,
++            mm_processor_cache=self.mm_processor_cache,
++            skip_early_mm_lookup=(params.skip_early_mm_lookup or skip_mm_cache),
+         )
+ 
+         # prompt_embeds tensors are carried by the tracker through mm_data,
+@@ -1120,10 +1138,26 @@ class HfRenderer(BaseRenderer[HfTokenizer]):
+ 
+         return conversation, prompt
+ 
++    @override
++    async def _render_messages_for_chat_async(
++        self,
++        messages: list[ChatCompletionMessageParam],
++        params: ChatParams,
++        *,
++        skip_mm_cache: bool,
++    ) -> tuple[list[ConversationMessage], DictPrompt]:
++        return await self.render_messages_async(
++            messages,
++            params,
++            skip_mm_cache=skip_mm_cache,
++        )
++
+     async def render_messages_async(
+         self,
+         messages: list[ChatCompletionMessageParam],
+         params: ChatParams,
++        *,
++        skip_mm_cache: bool = False,
+     ) -> tuple[list[ConversationMessage], DictPrompt]:
+         model_config = self.model_config
+         tokenizer = self.get_tokenizer()
+@@ -1146,6 +1180,8 @@ class HfRenderer(BaseRenderer[HfTokenizer]):
+             ),
+             media_io_kwargs=params.media_io_kwargs,
+             mm_processor_kwargs=params.mm_processor_kwargs,
++            mm_processor_cache=self.mm_processor_cache,
++            skip_early_mm_lookup=(params.skip_early_mm_lookup or skip_mm_cache),
+         )
+ 
+         prompt_embeds_tensors: list[torch.Tensor] | None = None
+diff --git a/vllm/renderers/params.py b/vllm/renderers/params.py
+index 5e4cc58d3d..d6ad9babf3 100644
+--- a/vllm/renderers/params.py
++++ b/vllm/renderers/params.py
+@@ -95,6 +95,9 @@ class ChatParams:
+     mm_processor_kwargs: dict[str, Any] | None = None
+     """The kwargs to pass to the multi-modal processor."""
+ 
++    skip_early_mm_lookup: bool = False
++    """Skip early UUID-based multi-modal cache lookups."""
++
+     tool_choice: Any | None = None
+     """Request-level tool choice for renderers that need API metadata."""
+ 
+@@ -129,6 +132,7 @@ class ChatParams:
+                 default_mm_processor_kwargs,
+                 self.mm_processor_kwargs,
+             ),
++            skip_early_mm_lookup=self.skip_early_mm_lookup,
+             tool_choice=self.tool_choice,
+             response_format=self.response_format,
+         )

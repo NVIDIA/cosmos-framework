@@ -1,0 +1,16 @@
+{
+  "external_cosmos_skills": [
+    [
+      "external:cosmos3-inference-simulation-bimanual/references/unified-v1-action-schema-receipt.json",
+      "missing-doc-file-path",
+      "cosmos_framework/data/generator/action/normalizers/global_asinh_v1_backward_anchored_gripper_metric.json",
+      "89d62c2d9d186c5625f77b520984ec158cb8cdb88a426e8b10f9142db23ac6df"
+    ],
+    [
+      "external:cosmos3-inference-simulation-bimanual/references/unified-v1-action-schema.md",
+      "missing-doc-file-path",
+      "cosmos_framework/data/generator/action/normalizers/global_asinh_v1_backward_anchored_gripper_metric.json",
+      "018c73547d65111d6ebd582cc7aaa9568dc47cfbad09dc3ba02b39ccd3fdedfd"
+    ]
+  ]
+}

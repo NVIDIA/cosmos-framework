@@ -13,7 +13,7 @@
 
 # Cosmos-Framework
 
-**Cosmos-Framework** is an end-to-end framework for training and serving world models, including the **Cosmos3** model family. Everything lives in a single top-level [`cosmos_framework/`](./cosmos_framework) Python package:
+**Cosmos-Framework** is an end-to-end framework for training and serving world models, including the **Cosmos3** model family. The core Python package is [`cosmos_framework/`](./cosmos_framework).
 
 - **Training** — distributed FSDP / TP / CP / PP trainer, native DCP checkpoints with HuggingFace `safetensors` import/export, JSONL / WebDataset / LeRobot dataset adapters. Entry point: `cosmos_framework.scripts.train`. See [`docs/training.md`](./docs/training.md).
 - **Inference** — Diffusers / Transformers / vLLM backends with offline batch generation and online serving (Ray + Gradio). Entry point: `cosmos_framework.scripts.inference`. Ecosystem-facing shim libraries (lightweight standalone wrappers for downstream projects) live under [`packages/`](./packages). For Cosmos3-Nano generation on GPUs with limited VRAM, see the standalone [Diffusers CPU-GPU offloading adapter](./packages/diffusers-cpu-offloading/README.md).
@@ -31,6 +31,7 @@
 - [Training (Supervised Fine-Tuning)](./docs/training.md)
   - [JSONL Dataset](./docs/dataset_jsonl.md)
 - [Inference](./docs/inference.md)
+  - [Inference optimization with NVIDIA NIM](./nim/)
   - [Evaluation](./docs/evaluation.md)
 - [Policy Server](./docs/action_policy_droid_server.md)
 - [Post-training and RL](./docs/posttrain/index.md)
@@ -99,6 +100,12 @@ python -m cosmos_framework.scripts.inference \
     --checkpoint-path Cosmos3-Nano \
     --seed=0
 ```
+
+### Inference optimization with NVIDIA NIM
+
+Simplify optimization and deployment of Cosmos 3 models with NVIDIA NIM. One container for reasoning, generation, and action prediction.
+
+[Build the Docker image](./nim/README.md) · [Run a smoke test](./nim/README.md#run-a-smoke-test)
 
 ## Policy Server
 

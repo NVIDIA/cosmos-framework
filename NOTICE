@@ -146,3 +146,5 @@ Source: https://github.com/richzhang/PerceptualSimilarity
 License: BSD-2-Clause
 File:
   cosmos_framework/trainer/pipelines/tokenizer/visual/losses/perceptuals/lpips.py
+
+Cosmos3 serving code and tests adapted from vLLM: see nim/THIRD_PARTY_NOTICES.md.

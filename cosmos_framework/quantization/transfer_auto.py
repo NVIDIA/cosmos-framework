@@ -4,7 +4,7 @@
 
 ``quantize_fp8_checkpoint`` drives its own single-view denoise loop. Transfer-Auto needs multiview
 inputs, WSM control videos and LiDAR, so this recipe calibrates through the native
-:meth:`OmniInference.generate` on request JSONL files instead. The recipe has three steps. Each step
+``Inferencer`` (the path of the inference CLI) on request JSONL files instead. The recipe has three steps. Each step
 runs alone:
 
 1. :func:`calibrate_transfer_auto` records the per-projection activation amax (ModelOpt ``max``
@@ -167,7 +167,7 @@ def load_activation_amax(paths: Sequence[str | Path]) -> dict[str, float]:
 def _load_native_pipeline(
     checkpoint_path: str | Path, input_files: Sequence[str | Path], output_dir: str | Path | None
 ):
-    """Load ``OmniInference`` on the eager, uncached runtime and build the samples of the request files.
+    """Load the native ``Inferencer`` on the eager, uncached runtime and build the samples of the request files.
 
     Returns ``(pipe, samples, native)``. ``native`` maps each projection weight key to its native module
     name. The runtime is eager and uncached: the diffusion cache skips denoiser calls, and compilation or
@@ -179,10 +179,11 @@ def _load_native_pipeline(
     init_script()
     import tempfile
 
-    from cosmos_framework.inference.args import OmniSetupOverrides
-    from cosmos_framework.inference.common.args import sample_output_dir
     from cosmos_framework.inference.common.init import init_output_dir
     from cosmos_framework.inference.model import _diffusers_to_net_key
+    from cosmos_framework.inference.preprocessing.omni_requests import OmniSetupOverrides
+    from cosmos_framework.inference.preprocessing.requests import sample_output_dir
+    from cosmos_framework.inference.runner import create_inferencer
 
     checkpoint_path = Path(checkpoint_path)
     config = json.loads((checkpoint_path / "transformer/config.json").read_text())
@@ -208,8 +209,9 @@ def _load_native_pipeline(
     for overrides in overrides_list:
         overrides.output_dir = sample_output_dir(setup_args.output_dir, overrides.name)
         overrides.download(overrides.output_dir / "inputs")
-    pipe = setup_args.get_inference_cls().create(setup_args)
-    samples = [overrides.build_sample(model_config=pipe.model_config) for overrides in overrides_list]
+    pipe = create_inferencer(setup_args)
+    pipe.load_published(setup_args)
+    samples = [overrides.build_sample(model_config=pipe.settings) for overrides in overrides_list]
     return pipe, samples, native
 
 
@@ -220,7 +222,7 @@ def calibrate_transfer_auto(
     *,
     output_dir: str | Path | None = None,
 ) -> dict[str, float]:
-    """ModelOpt ``max`` calibration of the 504 projections through native ``OmniInference.generate``.
+    """ModelOpt ``max`` calibration of the 504 projections through native ``Inferencer`` generation.
 
     ``input_files`` are request JSONL files for the native inference CLI (7 cameras, all denoising
     steps). The model loads once and every request runs as a normal generation. Quantizers sit on the
@@ -234,7 +236,8 @@ def calibrate_transfer_auto(
     pipe, samples, native = _load_native_pipeline(checkpoint_path, input_files, output_dir)
     import modelopt.torch.quantization as mtq
 
-    modules = dict(pipe.model.net.named_modules())
+    net = pipe.executor.pipeline.net
+    modules = dict(net.named_modules())
     for key, name in native.items():
         if name not in modules or not isinstance(modules[name], torch.nn.Linear):
             raise ValueError(f"Missing native projection {key} -> {name}")
@@ -256,18 +259,18 @@ def calibrate_transfer_auto(
     }
 
     def forward_loop(_net) -> None:
-        results = pipe.generate(samples)
+        results = [item for sample in samples for item in pipe.generate_prepared_batch([sample])]
         if not results or any(str(item.status) != "success" for item in results):
             raise RuntimeError(f"Calibration generation failed: {[str(item.status) for item in results]}")
 
     print(f"[calib] calibrating {len(native)} linears on {len(samples)} native requests", flush=True)
-    mtq.quantize(pipe.model.net, quant_cfg, forward_loop)
-    modules = dict(pipe.model.net.named_modules())
+    mtq.quantize(net, quant_cfg, forward_loop)
+    modules = dict(net.named_modules())
     amax = {key: float(modules[name].input_quantizer.amax.item()) for key, name in native.items()}
 
     record = {
         "activation_amax": amax,
-        "algorithm": "ModelOpt max on native OmniInference.generate",
+        "algorithm": "ModelOpt max on native Inferencer generation",
         "checkpoint": str(checkpoint_path),
         "requests": [str(p) for p in input_files],
         "samples": [sample.name for sample in samples],
@@ -306,7 +309,7 @@ def capture_projection_inputs(
 ) -> dict[str, torch.Tensor]:
     """Save real-token inputs of the 504 projections for :func:`search_weight_scales`.
 
-    Runs native ``OmniInference.generate`` on the BF16 checkpoint, one request at a time, on the
+    Runs native ``Inferencer`` generation on the BF16 checkpoint, one request at a time, on the
     same eager, uncached runtime as :func:`calibrate_transfer_auto`. At the first, middle and last
     denoising step, for each CFG branch, it keeps ``max_rows`` evenly spaced rows of each projection
     input. Rows come from real tokens only (padding is removed). With ``include_extreme_row`` the row
@@ -320,7 +323,7 @@ def capture_projection_inputs(
     pipe, samples, native = _load_native_pipeline(checkpoint_path, input_files, output_dir)
     from cosmos_framework.model.mot.sequence_pack import get_num_real_tokens
 
-    net = pipe.model.net
+    net = pipe.executor.pipeline.net
     modules = dict(net.named_modules())
     for key, name in native.items():
         if name not in modules or not isinstance(modules[name], torch.nn.Linear):
@@ -380,7 +383,7 @@ def capture_projection_inputs(
             )
             offsets.clear()
             print(f"[capture] {sample.name}: calls {sorted(context['wanted'])}", flush=True)
-            results = pipe.generate([sample])
+            results = pipe.generate_prepared_batch([sample])
             if not results or any(str(item.status) != "success" for item in results):
                 raise RuntimeError(f"Capture generation failed: {[str(item.status) for item in results]}")
             if context["call"] + 1 != steps * cfg_branches:
@@ -513,7 +516,8 @@ def search_weight_scales(
 def _link_or_copy(src: Path, dst: Path) -> None:
     """Hard-link a file (copy on failure), so the output survives removal of the source."""
     try:
-        os.link(src, dst)
+        # Link the target: an HF cache snapshot holds relative symlinks that dangle anywhere else.
+        os.link(os.path.realpath(src), dst)
     except OSError:
         shutil.copy2(src, dst)
 

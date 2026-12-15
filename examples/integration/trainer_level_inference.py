@@ -33,7 +33,7 @@ What we USE from cosmos_framework:
     cosmos_framework.inference.common.init.init_script         → 1-line torch.distributed init
     cosmos_framework.inference.{args,inference}                → OmniSampleOverrides +
                                                        get_sample_data (T2I/T2V only)
-    cosmos_framework.data.generator.{action,sequence_packing}        → SequencePlan helpers (action/sound)
+    cosmos_framework.datasets.generator.action.utils + sequence_packing → SequencePlan helpers (action/sound)
     cosmos_framework.data.reasoner.processors.qwen3_vl.tokenize_caption
     executor.generate_samples_from_batch(batch, seed)   → THE inference call (CFG + sampler)
     model.decode(latent)                             → VAE decode
