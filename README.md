@@ -13,11 +13,11 @@
 
 # Cosmos-Framework
 
-**Cosmos-Framework** is an end-to-end framework for training and serving world models, including the **Cosmos3** model family. You can run Cosmos3 directly with the core Python package [`cosmos_framework/`](./cosmos_framework) or deploy it as an API with [**NVIDIA NIM**](#serve-cosmos3-with-nvidia-nim), a ready-to-run container optimized for faster inference and lower GPU memory use.
+**Cosmos-Framework** is an end-to-end framework for training and serving world models, including the **Cosmos3** model family. You can run Cosmos3 directly with the core Python package [`cosmos_framework/`](./cosmos_framework) or deploy it as an API with [**NVIDIA NIM**](#optimized-inference-with-nvidia-nim), a ready-to-run container optimized for faster inference and lower GPU memory use.
 
 - **Training** — distributed FSDP / TP / CP / PP trainer, native DCP checkpoints with HuggingFace `safetensors` import/export, JSONL / WebDataset / LeRobot dataset adapters. Entry point: `cosmos_framework.scripts.train`. See [`docs/training.md`](./docs/training.md).
 - **Inference** — Diffusers / Transformers / vLLM backends with offline batch generation and online serving (Ray + Gradio). Entry point: `cosmos_framework.scripts.inference`. Ecosystem-facing shim libraries (lightweight standalone wrappers for downstream projects) live under [`packages/`](./packages). For Cosmos3-Nano generation on GPUs with limited VRAM, see the standalone [Diffusers CPU-GPU offloading adapter](./packages/diffusers-cpu-offloading/README.md).
-  To serve Cosmos3, [deploy the prebuilt NIM](#serve-cosmos3-with-nvidia-nim) or [build your own container with the Cosmos3 NIM Recipe](./nim/README.md).
+  For preconfigured GPU optimizations, [use the prebuilt Cosmos3 NIM container](#optimized-inference-with-nvidia-nim) or [build your own container with the Cosmos3 NIM Recipe](./nim/README.md).
 - **Policy serving** — a server-client pipeline for deploying Cosmos3 policies. See [`docs/action_policy_droid_server.md`](./docs/action_policy_droid_server.md).
 - **Post-training and RL** — supervised, preference-based, reinforcement-learning, distillation, diffusion, and embodied-policy optimization under `cosmos_framework.posttrain`. See [`docs/posttrain/`](./docs/posttrain/index.md).
 
@@ -32,7 +32,7 @@
 - [Training (Supervised Fine-Tuning)](./docs/training.md)
   - [JSONL Dataset](./docs/dataset_jsonl.md)
 - [Inference](./docs/inference.md)
-  - [Optimized inference with Cosmos3 NIM](#serve-cosmos3-with-nvidia-nim)
+  - [Optimized inference with NVIDIA NIM](#optimized-inference-with-nvidia-nim)
   - [Build your own container with the Cosmos3 NIM Recipe](./nim/README.md)
   - [Evaluation](./docs/evaluation.md)
 - [Policy Server](./docs/action_policy_droid_server.md)
@@ -105,7 +105,7 @@ python -m cosmos_framework.scripts.inference \
     --seed=0
 ```
 
-### Serve Cosmos3 with NVIDIA NIM
+### Optimized inference with NVIDIA NIM
 
 An **NVIDIA NIM** is a ready-to-run container with inference optimizations preconfigured for your model and NVIDIA GPU. [Cosmos3 NIM](https://docs.nvidia.com/nim/cosmos/latest/overview.html) is **free to use** and gives your application access to generation and reasoning through an HTTP API. With FP8 precision, diffusion caching, speculative decoding, video token pruning, and CPU offloading, among other optimizations, Cosmos3 NIM can deliver **up to 3× faster generation** or require **47% less GPU memory**, depending on the workload.
 
