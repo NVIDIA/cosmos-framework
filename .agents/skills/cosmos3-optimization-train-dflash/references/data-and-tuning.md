@@ -70,8 +70,47 @@ For large multimodal synthesis, follow Step 2 of the [matching notebook](recipe-
 
 1. Use the notebook's CPU setup cells to download `shi-labs/physical-ai-bench-understanding`, VQA v2 train questions/annotations and COCO train2014, and `default.jsonl` from `nvidia/Speculative-Decoding-Multilingual-Prompt-v2`. Pin revisions and seeds. Run [prepare_multimodal_synthetic_shards.py](https://github.com/NVIDIA/Model-Optimizer/blob/a50f34a9678905f4a6ac3efac1f8be72d6b1bf77/examples/speculative_decoding/recipes/prepare_multimodal_synthetic_shards.py) as shown for each source. Keep native media. Check shard counts, nonempty prompts and media visibility on every node. Distribute PAI shards evenly across nodes.
 2. Run the matching generation cells using [the generation launcher](https://github.com/NVIDIA/Model-Optimizer/blob/a50f34a9678905f4a6ac3efac1f8be72d6b1bf77/examples/speculative_decoding/recipes/run_multimodal_synthetic_generation.sh) with prepared shards, separate output roots and `PREPARE_SHARDS=0`. For Edge use the recipe's vLLM build with remap `146c8c5`, OpenAI mode for multimodal and the specified thinking prefix. Nano uses native SGLang for PAI/VQA and `vllm/vllm-openai:v0.24.0` for multilingual text. `NUM_TEMPERATURES` counts variants; setting it to 1 does **not** select 0.6. For a single-temperature comparison, select only completed 0.6 outputs from each shard or explicitly request 0.6 on the generation endpoint.
-3. **Nano PAI only, conditional:** the pinned SGLang image is `lmsysorg/sglang:v0.5.3-cu129`. If native video fails because `import cv2` fails **inside that container**, set `export INSTALL_OPENCV_HEADLESS=1` in the compute cell before the launcher. On affected B200/Blackwell hosts with a failing multimodal attention backend, append `export SGLANG_EXTRA_ARGS="${SGLANG_EXTRA_ARGS:-} --mm-attention-backend triton_attn"` there. Neither is a training flag or default. Test one native-video shard again and inspect nonempty completions before expanding. See [ModelOpt PR #2205](https://github.com/NVIDIA/Model-Optimizer/pull/2205).
+3. **Before scaling video generation**, run the [video check](#check-that-the-target-sees-the-video) below. Quarantine outputs that fail it, even if the worker reports success. Use a new output root after changing the backend, client or template.
 4. Set `PLAIN_TEXT_INPUT` to reviewed completed conversations or licensed curated Nemotron Chat as described by the notebook. Use [merge_dflash_datasets.py](https://github.com/NVIDIA/Model-Optimizer/blob/a50f34a9678905f4a6ac3efac1f8be72d6b1bf77/examples/speculative_decoding/recipes/merge_dflash_datasets.py) with all four named sources and media roots. The notebook uses 0.90 word overlap and 25,000 cached contexts per partition. Worker-local deduplication is not a global leakage check. Inspect retained and dropped counts, then preflight the merged JSONL under the actual training mounts.
+
+### Check that the target sees the video
+
+Use two short clips, one solid red then blue and one blue then red. At temperature 0 ask the **same** question: “Which color fills the screen at the start and at the end, in order?” Require both orders to be correct, then inspect a real clip against its answer. Keep probes out of the training set. HTTP 200, nonempty answers and a `finished` marker do not prove that frames reached the model.
+
+On one B200 with the stock Nano Reasoner and the [ModelOpt worker](https://github.com/NVIDIA/Model-Optimizer/blob/a50f34a9678905f4a6ac3efac1f8be72d6b1bf77/examples/speculative_decoding/distributed_generate/worker_multimodal.sh) we found three distinct issues:
+
+- **Decode dependency:** `lmsysorg/sglang:v0.5.3-cu129` lacked `cv2`. If the import fails inside the image, set `export INSTALL_OPENCV_HEADLESS=1` before the generation launcher, or supply the dependency in the image for offline jobs.
+- **Vision startup:** for `The 'fa3' backend is not supported on Blackwell GPUs`, set `export SGLANG_EXTRA_ARGS="${SGLANG_EXTRA_ARGS:-} --mm-attention-backend triton_attn"` in that compute cell. This fixed startup. Neither switch is a training flag. See [ModelOpt PR #2205](https://github.com/NVIDIA/Model-Optimizer/pull/2205).
+- **Video binding:** after those fixes the native client still logged `More image data items provided than corresponding tokens` and answered “blue, red” for both clips. Stop and check the processor, chat template and media placeholders. Switching only to `API_MODE=openai` on that same image gave HTTP 500 in `video_grid_thw`.
+
+**Tested alternative for a small Nano pilot:** keep the same target and use the [evaluation skill's vLLM 0.32.0 environment](../../cosmos3-optimization-evaluate-specdec/SKILL.md#install-once) on one B200, without a draft. Start the server in one terminal on an idle GPU with port 8000 free:
+
+```bash
+set -euo pipefail
+unset PYTHONPATH
+export VLLM_NO_USAGE_STATS=1 VLLM_USE_FLASHINFER_SAMPLER=0
+"$HOME/cosmos-specdec/serve/bin/python" -m vllm.entrypoints.cli.main serve "$HOME/cosmos-dflash/nano" \
+  --host 127.0.0.1 --port 8000 --served-model-name model --dtype bfloat16 --kv-cache-dtype bfloat16 \
+  --enforce-eager --max-model-len 16384 --max-num-seqs 4 --gpu-memory-utilization 0.60 \
+  --no-enable-prefix-caching --mm-processor-cache-gb 0 --no-enable-flashinfer-autotune \
+  --media-io-kwargs '{"video":{"num_frames":16}}' --attention-backend FLASH_ATTN
+```
+
+In a second terminal on that host, set `SHARD` to a small prepared video JSONL and `MEDIA_ROOT` to its media directory. The [ModelOpt client](https://github.com/NVIDIA/Model-Optimizer/blob/a50f34a9678905f4a6ac3efac1f8be72d6b1bf77/examples/speculative_decoding/distributed_generate/server_generate_vlm_sglang.py) sends the clips directly to the local server. Use inline media only for small inputs.
+
+```bash
+set -euo pipefail
+unset PYTHONPATH
+curl -fsS http://127.0.0.1:8000/health
+test ! -e pilot.jsonl
+"$HOME/cosmos-specdec/serve/bin/python" \
+  "$HOME/cosmos-dflash/Model-Optimizer/examples/speculative_decoding/distributed_generate/server_generate_vlm_sglang.py" \
+  --api_mode openai --url http://127.0.0.1:8000 --model_name model --media_inline \
+  --media_root "${MEDIA_ROOT:?Set MEDIA_ROOT}" --data_path "${SHARD:?Set SHARD}" \
+  --output_path "$PWD/pilot.jsonl" --temperature 0 --max_tokens 1024 --num_threads 1 --log_empty_conversations
+```
+
+This path distinguished both color orders and returned a caption for the OSS video. Require one complete answer per input, no `generation_error` and the expected reasoning format. Verify frame sampling and answer quality on representative clips before scaling. This is a generation check, not a full PAI run or proof of parity with the original recipe. Stop the pilot server before training.
 
 ## Check the contract
 

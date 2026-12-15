@@ -34,7 +34,7 @@ Run each Bash block as a unit from a Framework checkout. The worked examples use
 
 This path uses the **native vLLM wheel with two Framework patches**, not the complete NIM engine. It exercises the public Edge BF16 pair, a single idle H100 80 GB, eager execution and one request at a time. Use a CUDA 13 compatible driver, Linux x86-64, Bash, Python 3.12, Git, uv, `nvidia-smi`, a writable local disk and network access to PyPI and public NGC. Check the GPU allocation, disk quota, shared memory and model license before downloading. Allow room for Python wheels, cache and both checkpoints. No training environment or NGC key is needed.
 
-**Validation scope:** on one H100 this setup served the public Edge pair for all three input types, ran the OSS image-caption client and exercised the optional GPU n-gram arm on the mixed workload. Separate text requests exercised loading freshly exported two-update Edge and Nano drafts. These checks establish execution, not a speed guarantee. Released NIM, other hardware and other model families require separate tests.
+**Validation scope:** the public Edge pair served all three input types on one H100 and separately on one B200. The H100 checks also exercised the OSS image-caption client, GPU n-gram and separate text requests with two-update Edge and Nano drafts. These checks establish execution, not a speed guarantee. Released NIM, other hardware and other model families require separate tests.
 
 ### Install once
 
@@ -84,6 +84,8 @@ Check that the training `target_layer_ids` are strictly increasing and match the
 For Nano, use the matching BF16 Reasoner and Nano draft in a runtime supporting its multimodal positions. For a non-Cosmos model, first verify support in the installed [vLLM models](https://github.com/vllm-project/vllm/tree/main/vllm/model_executor/models), auxiliary feature capture, vocabulary, chat template and processor. Start with one text-only target request. Use only supported modalities. If the architecture lacks a compatible speculative path, test prompt lookup or stay target-only; do not force a Cosmos profile. These are adaptation steps, not validated presets.
 
 ## Run a pair
+
+On a B200 with the wheel-only install, append `--attention-backend FLASH_ATTN` inside the quoted `--vllm-args` below for both arms. With that setting, three passes over the six mixed prompts completed without request errors or truncation. Both arms failed the JSON ordering check and the thermostat wording differed. This is a useful example of comparable timing with a failed quality check, not a deployment recommendation.
 
 Choose `kind=text`, `image` or `video` for the requested [bundled slice](assets/README.md). Each produces `outputs/<kind>/{none,dflash}.json`, server logs, `summary.json` and `report.md`. For the **OSS first-request smoke** set `kind=smoke`: it uses the image slice and additionally runs the [real OSS NIM client](../../../nim/examples/first_request.sh) after timing on the DFlash server. It needs `curl` and the matching Framework checkout. It writes `outputs/reasoner_image_caption/{request.json,response.json,response.txt,result.json}`. The helper requires a fresh `outputs` directory in this mode. The server is still native vLLM.
 
@@ -292,6 +294,7 @@ Check `performance_comparable` (`comparable` is a legacy alias) **and** `quality
 
 ## Troubleshoot
 
+- **FlashInfer warmup fails before the first request:** on a B200 the baseline tried to compile kernels even with autotuning off. Missing `nvcc` or `ninja`, incompatible CUDA headers and `cannot find -lcudart` are build errors, not evidence of a bad draft. For a native smoke test add `--attention-backend FLASH_ATTN` inside `--vllm-args` for **both** arms. If production requires FlashInfer, provision matching build tools, headers and runtime libraries and rerun the pair on that backend.
 - **`Model does not support EAGLE3 interface` on Edge:** an unpatched 0.32.0 wheel can serve the baseline but fail when DFlash loads. The native example uses `git apply --reverse --check` to confirm both patches without changing files. Check the selected interpreter and rebuild the disposable environment if necessary. Never reverse a patch or patch a NIM container in place.
 - **DFlash fails at startup with FP8 KV on Ada or RTX Blackwell:** use BF16 KV in both arms. Set `COSMOS3_ACCELERATION__KV_CACHE_DTYPE=bfloat16` (OSS NIM), `NIM_KV_CACHE_DTYPE=bfloat16` (released NIM) or `--kv-cache-dtype bfloat16` (pinned native vLLM). Verify the resolved cache dtype. This does not require changing FP8 target weights. See [runtime guidance](references/runtime-mapping.md).
 - **Readiness or CUDA failure:** check the first failure in the method log, free GPU memory, driver, shared memory and local weight paths. `--start-timeout` defaults to 900 seconds; increase only for an otherwise healthy cold load. For OOM reduce the shared context or scheduler limits in both arms, still allowing expanded visual tokens plus generation.
