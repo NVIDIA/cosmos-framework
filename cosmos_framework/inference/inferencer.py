@@ -741,6 +741,71 @@ def _build_samples(
     return _finalize_sample_args_list(samples), skipped
 
 
+def _input_files(value: Any, field: str = "") -> Iterator[Path]:
+    """Walk resolved sample inputs, including nested camera and Transfer controls."""
+    if isinstance(value, Mapping):
+        for name, child in value.items():
+            yield from _input_files(child, name)
+    elif isinstance(value, (tuple, list)):
+        for child in value:
+            yield from _input_files(child, field)
+    elif isinstance(value, Path) or (
+        isinstance(value, str) and value and field.endswith(("_path", "_file")) and "://" not in value
+    ):
+        path = Path(value)
+        if path.is_dir():
+            yield from sorted(item for item in path.rglob("*") if item.is_file())
+        elif path.is_file():
+            yield path
+
+
+def _input_digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _checkpoint_files(snapshot: DiffusersSnapshot | None, checkpoint: str | Path) -> Iterator[tuple]:
+    """Identify local shards without rereading hundreds of GB per rank on each invocation."""
+    root = Path(getattr(snapshot, "path", None) or checkpoint).expanduser()
+    if not root.exists():
+        return
+    paths = {root} if root.is_file() else set()
+    if root.is_dir():
+        # A resolved index can reference components absent from a partial snapshot.
+        # Record only local files. Adding or removing a shard changes this set.
+        shards = set((getattr(snapshot, "weight_map", None) or {}).values())
+        paths.update(root / shard for shard in shards if (root / shard).is_file())
+        for path in root.iterdir():
+            if (
+                path.name
+                in {
+                    "transformer",
+                    "vision_encoder",
+                    "vae",
+                    "sound_tokenizer",
+                    "radar_vae",
+                    "text_tokenizer",
+                    "scheduler",
+                    "image_processor",
+                    "tokenizer",
+                }
+                and path.is_dir()
+            ):
+                paths.update(item for item in path.rglob("*") if item.is_file())
+            elif path.is_file() and (
+                path.suffix in {".safetensors", ".ckpt", ".bin", ".pt", ".pth", ".distcp", ".model"}
+                or path.name.endswith(("config.json", ".index.json"))
+                or path.name.startswith(("tokenizer", "model_index", "special_tokens_map", "chat_template"))
+            ):
+                paths.add(path)
+    for path in sorted(paths):
+        stat = path.stat()
+        yield str(path), str(path.resolve()), stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
 def _completed_sample(sample: OmniSampleArgs, resume_key: str) -> SampleOutputs | None:
     """Reuse only a matching, successful receipt with all its artifacts still present."""
     directory = sample.output_dir
@@ -2302,7 +2367,7 @@ class Inferencer:
             dist.barrier()
         settings = request_settings(view, metadata=snapshot_config)
         prompt_port = SimpleNamespace(input_caption_key=settings.input_caption_key)
-        resume_key = None
+        resume_keys: dict[Path, str] = {}
         resumed: list[SampleOutputs] = []
         output_order: dict[Path, int] = {}
         complete: set[Path] = set()
@@ -2333,6 +2398,7 @@ class Inferencer:
                         self.revision,
                         getattr(snapshot, "path", None),
                         getattr(snapshot, "revision", None),
+                        list(_checkpoint_files(snapshot, self.checkpoint_path)),
                         self.sampler,
                         guardrails,
                         setup_args.model_dump(
@@ -2354,9 +2420,17 @@ class Inferencer:
                         use_taehv_super_decoder,
                         cache_options,
                     )
-                    resume_key = hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()
+                    model_key = hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode())
+                    # Cache only for this invocation. Multiple outputs often share the same media.
+                    digest = functools.cache(_input_digest)
                     for index, sample in enumerate(samples):
-                        cached = _completed_sample(sample, resume_key)
+                        assert sample.output_dir is not None
+                        key = model_key.copy()
+                        inputs = sample.model_dump(mode="python", exclude={"output_dir"})
+                        for path in sorted(set(_input_files(inputs))):
+                            key.update(json.dumps((str(path), digest(path.resolve()))).encode())
+                        resume_keys[sample.output_dir] = key.hexdigest()
+                        cached = _completed_sample(sample, resume_keys[sample.output_dir])
                         if cached is not None:
                             complete.add(sample.output_dir)
                             if index % num_replicas == replica_id:
@@ -2385,7 +2459,7 @@ class Inferencer:
                     )
                 ):
                     raise ValueError(ar_requests.AR_SINGLE_SAMPLE_BATCHES)
-        if samples and resume_key is not None:
+        if resume_keys:
             _check_resume_mask([sample.output_dir in complete for sample in samples], device)
             if len(complete) == len(samples):
                 return [*skipped, *resumed] if writer else []
@@ -2502,7 +2576,7 @@ class Inferencer:
                             result = lidar_transfer.save_lidar_sample(
                                 sample, output, getattr(executor, "pipeline", executor)
                             )
-                            _write_result(sample.output_dir, result, resume_key)
+                            _write_result(sample.output_dir, result, resume_keys.get(sample.output_dir))
                             results.append(result)
                         return results
                     with prepare_timer, sync_distributed_errors(device):
@@ -2721,7 +2795,7 @@ class Inferencer:
                                 )
                                 results.append(ar_result)
                                 if saving:
-                                    _write_result(batch[0].output_dir, ar_result, resume_key)
+                                    _write_result(batch[0].output_dir, ar_result, resume_keys.get(batch[0].output_dir))
                                 return results
                             if any(job is not None for job in joint_sensor_jobs):
                                 # row 14: legacy inference.py:3999-4024 -- the joint camera + range-sensor sample is a batch of its own,
@@ -2748,7 +2822,9 @@ class Inferencer:
                                 if joint_result is not None:
                                     results.append(joint_result)
                                     if saving:
-                                        _write_result(batch[0].output_dir, joint_result, resume_key)
+                                        _write_result(
+                                            batch[0].output_dir, joint_result, resume_keys.get(batch[0].output_dir)
+                                        )
                                 return results
                             transfer_job = transfer_jobs[0] if len(transfer_jobs) == 1 else None
                             transfer_result: transfer_chunking.TransferChunkOutput | None = None
@@ -3075,7 +3151,7 @@ class Inferencer:
                         if saving:
                             assert len(results) == len(batch)
                             for sample, result in zip(batch, results):
-                                _write_result(sample.output_dir, result, resume_key)
+                                _write_result(sample.output_dir, result, resume_keys.get(sample.output_dir))
                 return results
 
             try:
@@ -3144,7 +3220,7 @@ class Inferencer:
                 with sync_distributed_errors(device):
                     if writer:
                         for sample, result in zip(batch, results):
-                            _write_result(sample.output_dir, result, resume_key)
+                            _write_result(sample.output_dir, result, resume_keys.get(sample.output_dir))
                 if not keep_going:
                     # legacy: packages/cosmos3/cosmos3/common/inference.py:Inference._handle_sample_exception
                     message = results[0].message if results else f"Error generating the padding batch: {failure}"

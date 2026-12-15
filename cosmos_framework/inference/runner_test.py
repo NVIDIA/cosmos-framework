@@ -4103,6 +4103,53 @@ def test_resume_verified_samples_without_rewriting_results(tmp_path: Path, pipel
     assert receipt.read_bytes() == old and len(pipeline.calls) == 1
 
 
+def test_resume_rejects_changed_image_at_same_path(tmp_path: Path, multimodal: RecordingPipeline) -> None:
+    image = tmp_path / "cube.png"
+    Image.new("RGB", (8, 6), "red").save(image, compress_level=0)
+    request = _request(tmp_path, model_mode="reasoner", prompt="Describe.", vision_path=image.name)
+    out = tmp_path / "out"
+    first = runner.run_inference([request], out, pipeline=multimodal)
+    assert first[0].status == "success"
+    before = (out / "sample/sample_outputs.json").read_bytes()
+    assert runner.run_inference([request], out, pipeline=multimodal) == first
+    original = image.stat()
+    Image.new("RGB", (8, 6), "blue").save(image, compress_level=0)
+    os.utime(image, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert image.stat().st_size == original.st_size
+    with pytest.raises(ValueError, match="different request"):
+        runner.run_inference([request], out, pipeline=multimodal)
+    assert len(multimodal.net.calls) == 1
+    assert (out / "sample/sample_outputs.json").read_bytes() == before
+
+
+def test_resume_tracks_nested_inputs_and_audio(tmp_path: Path) -> None:
+    audio = tmp_path / "sound.wav"
+    control = tmp_path / "control.mp4"
+    audio.write_bytes(b"tone")
+    control.write_bytes(b"clip")
+    inputs = {"sound_path": audio, "controls": [{"control_path": str(control)}], "prompt": str(tmp_path)}
+    assert set(inferencer._input_files(inputs)) == {audio, control}
+    first = inferencer._input_digest(audio)
+    audio.write_bytes(b"beat")
+    assert inferencer._input_digest(audio) != first
+
+
+def test_resume_rejects_replaced_local_shard(tmp_path: Path, pipeline: RecordingPipeline) -> None:
+    shard = pipeline.snapshot.path / "transformer" / "model.safetensors"
+    shard.parent.mkdir()
+    shard.write_bytes(b"first")
+    out = tmp_path / "out"
+    request = _request(tmp_path, seed=5)
+    first = runner.run_inference([request], out, pipeline=pipeline)
+    assert runner.run_inference([request], out, pipeline=pipeline) == first
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"other")
+    replacement.replace(shard)
+    with pytest.raises(ValueError, match="different request"):
+        runner.run_inference([request], out, pipeline=pipeline)
+    assert len(pipeline.calls) == 1
+
+
 def test_resume_missing_artifacts_and_retry_errors(tmp_path: Path, pipeline: RecordingPipeline) -> None:
     out = tmp_path / "out"
     request = _request(tmp_path, seed=9, num_outputs=2)
