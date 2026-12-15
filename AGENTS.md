@@ -67,11 +67,12 @@ For a per-subpackage tour with descriptions, see [`docs/code_structure.md`](./do
 
 ### Serving
 
-| What                                | Where                                            |
-| ----------------------------------- | ------------------------------------------------ |
-| Cosmos3 NIM (prebuilt container)    | `.agents/skills/cookbooks/cosmos3/nim/README.md` |
-| Cosmos3 NIM Recipe (build your own) | `nim/README.md`                                  |
-| Serving skill                       | `.agents/skills/cosmos3-serving/`                |
+| What                                     | Where                                                            |
+| ---------------------------------------- | ---------------------------------------------------------------- |
+| Cosmos3 NIM (prebuilt container)         | `.agents/skills/cookbooks/cosmos3/nim/README.md`                 |
+| Cosmos3 NIM Recipe (build your own)      | `nim/README.md`                                                  |
+| Serving skill                            | `.agents/skills/cosmos3-serving/`                                |
+| Adapt the recipe to another model or API | `nim/docs/code-structure.md`, then `nim/docs/*-optimizations.md` |
 
 ## Documentation
 
