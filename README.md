@@ -106,10 +106,10 @@ python -m cosmos_framework.scripts.inference \
 
 ## Serving
 
-Simplify optimization and deployment of Cosmos 3 models with NVIDIA NIM. One container for reasoning, generation, and action prediction.
+Deploy Cosmos3 as an optimized inference server with NVIDIA NIM.
 
 - **[Cosmos3 NIM](./.agents/skills/cookbooks/cosmos3/nim/README.md)**: prebuilt container from NGC. Pull and run.
-- **[Cosmos3 NIM Recipe](./nim/README.md)**: the open-source code behind it. Build your own image and customize it.
+- **[Cosmos3 NIM Recipe](./nim/README.md)**: the open-source code behind it. Build your own image and customize it, for example to serve your fine-tuned checkpoint or a similar model.
 
 ## Policy Server
 
