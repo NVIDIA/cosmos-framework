@@ -80,11 +80,6 @@
       "fcff896e49178a234284b35d9a284f9a3ee0959c333fa7ba7bfec1041317243b"
     ],
     [
-      ".claude/skills/cosmos3-post-training/SKILL.md",
-      "legacy-internal-name",
-      "d859a7baaf6d6fa6cc1d612532ffc0ee05cd7dc2609d118328968ec6bc125ae2"
-    ],
-    [
       ".github/workflows/gpu-tests.yml",
       "internal-resource",
       "7cc276f7358991568c71f8a3bbdf48641cb3292cbea60567909c8969d7541995"
