@@ -443,9 +443,10 @@ def test_requests_differing_in_a_per_batch_attribute_are_rejected_before_loading
     )
     with pytest.raises(ValueError) as rejected:
         runner.run_inference([path], tmp_path / "out", pipeline=pipeline, max_num_seqs=2)
-    # The original's attribute wording, raised in the build vote: no generation, no sample document, no receipt.
+    # Reject the batch before publishing setup, samples or receipts.
     assert str(rejected.value) == message
-    assert pipeline.calls == [] and _written(tmp_path / "out") == ["setup_args.json"]
+    assert pipeline.calls == []
+    assert _written(tmp_path / "out") == []
     if "prompt_upsampling" not in first:
         # One sample per batch (the default budget) generates both requests.
         results = runner.run_inference([path], tmp_path / "ok", pipeline=pipeline)
@@ -543,7 +544,8 @@ def test_two_replicas_reject_native_prompt_upsampling_before_loading_and_shard_t
         with pytest.raises(ValueError) as rejected:
             runner.run_inference([path], tmp_path / "out", pipeline=supplied, device="cpu")
         assert str(rejected.value) == _ONE_REPLICA.format(replicas=2, names=["a"])
-        assert pipeline.calls == [] and _written(tmp_path / "out") == ["setup_args.json"]
+        assert pipeline.calls == []
+        assert _written(tmp_path / "out") == []
 
         results = runner.run_inference(
             [_request(tmp_path, seed=4, num_outputs=3)], tmp_path / "ok", pipeline=supplied, device="cpu"
