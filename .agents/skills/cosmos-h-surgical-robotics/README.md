@@ -258,6 +258,7 @@ mkdir -p outputs
 bash scripts/download_suturebot.sh 1 2 3 4 5 6 7 8 9 10
 python scripts/convert_suturebot_to_lerobot.py --raw-root $SUTUREBOT_RAW_ROOT \
     --out-root $OPENH_DATA_ROOT/suturebot --workers 10 > outputs/convert.log 2>&1   # one tissue per worker; ~9 cores each
+# (--raw-root and --out-root must be separate, non-nested directories; the converter refuses overlapping ones)
 grep '"tissue"' outputs/convert.log            # one JSON line per tissue: episodes, frames, skipped
 
 # Optional sanity check: action statistics of the converted training tissues with the package's tool
@@ -387,6 +388,13 @@ average over sampling noise, set `SEEDS="20260908 1 2"`. Per-sample results land
 `metrics.json`). `summarize_results.py` matches samples by split, seed and window and reports PSNR
 mean, standard deviation and standard error per split and per task, plus the paired difference to
 the control. `FULL_METRICS=1` adds SSIM and LPIPS (LPIPS needs `pip install lpips`).
+
+`evaluate.sh` writes a `run_manifest.txt` next to each split's results: the checkpoint (path, plus a fingerprint
+of its DCP metadata and shard sizes and times), data root, tissues, normalizer, split, stride, seed, sample count and metric
+settings, plus `complete=1` once the split finished. Running the same command again skips completed
+splits and redoes interrupted ones. Existing results with other settings, or without a manifest, stop
+the script: evaluate into a fresh output directory. `summarize_results.py` stops with an error if the
+runs share no clips.
 
 ## Results / expected output
 
@@ -576,13 +584,14 @@ Failure modes:
 | `torch.OutOfMemoryError` inside `build_net` / `to_empty` before iteration 1, or in the first training step                                                                             | Too little GPU memory for full SFT. Use more GPUs (FSDP shards the weights): at least 4× 80 GB.                                                                                                                                                                                                                                                                   |
 | No output after `experiment suturebot_fd on 8 GPU(s)`; after about 30 min a rendezvous timeout                                                                                         | An older launcher passed an inherited `WORLD_SIZE` (exported by the SLURM/pyxis hook of NGC PyTorch containers, among others) to `export_config`, which then waited in `init_process_group` for ranks that never start. The current launcher runs `export_config` without `WORLD_SIZE`/`RANK`/`LOCAL_RANK`; with an older copy, run `unset WORLD_SIZE` before it. |
 | `Could not load libtorchcodec` / `libavutil.so.*: cannot open shared object file`                                                                                                      | FFmpeg's shared libraries are missing; install `ffmpeg` (for example `apt-get install ffmpeg`) or run in a container that has it.                                                                                                                                                                                                                                 |
-| `ValueError: Imaginaire4 config module (suturebot_fd.config) not found`                                                                                                                | The command ran outside this directory or without it on `PYTHONPATH`. The launcher and `evaluate.sh` set both; for manual commands, `cd` here and `export PYTHONPATH=$PWD`.                                                                                                                                                                                       |
+| `ValueError: ... config module (suturebot_fd.config) not found`                                                                                                                        | The command ran outside this directory or without it on `PYTHONPATH`. The launcher and `evaluate.sh` set both; for manual commands, `cd` here and `export PYTHONPATH=$PWD`.                                                                                                                                                                                       |
 | `ModuleNotFoundError: cosmos3_h_embodied`                                                                                                                                              | The Cosmos3-H-Embodied-Nano checkout is not installed in the cosmos-framework environment (see [Prerequisites](#prerequisites)).                                                                                                                                                                                                                                  |
 | `FileNotFoundError: .../meta/modality.json` or the launcher's "is not a converted root"                                                                                                | A tissue listed in `SUTUREBOT_TRAIN_TISSUES` / `SUTUREBOT_TEST_TISSUES` was not converted.                                                                                                                                                                                                                                                                        |
 | Hub errors (`LocalEntryNotFoundError`, offline mode) on the first run                                                                                                                  | Set `HF_HUB_OFFLINE=0` once so the VAE and tokenizer can download.                                                                                                                                                                                                                                                                                                |
 | `RuntimeError: Missing key in checkpoint state_dict: net_ema...layers.<k>` in evaluation                                                                                               | The checkpoint comes from the 2-layer smoke model (`SMOKE=1`); inference builds the full model. Evaluate only full-run checkpoints.                                                                                                                                                                                                                               |
 | `ERROR: tissue_<N>: extracted ... of ... files` from the download, or `RuntimeError: tissue_<N>: converted ... expected ...` from the converter, or a tissue line with `"skipped" > 0` | Incomplete download or unzip of that tissue (interrupted job, full disk). Run `scripts/download_suturebot.sh <N>` again (it redoes unverified tissues), then convert again; `meta/suturebot_episodes.json` lists skipped episodes and their errors.                                                                                                               |
 | Control split means more than about 0.05 dB from 27.02 dB (val) or 28.13 dB (test)                                                                                                     | Wrong normalizer: `SUTUREBOT_NORMALIZER` must be unset (or the shipped SutureBot file) for the control.                                                                                                                                                                                                                                                           |
+| `ERROR: ... was evaluated with other settings` or `... holds results without run_manifest.txt` from `evaluate.sh`                                                                      | The output directory holds results of another checkpoint, sample count, stride, seed or metric setting (or of an older script). Evaluate into a fresh output directory; the script never reuses or overwrites such results.                                                                                                                                       |
 
 ## Known limitations
 
@@ -629,6 +638,10 @@ cosmos-h-surgical-robotics/
 │   ├── evaluate.sh
 │   ├── summarize_results.py
 │   └── make_comparison.py
+├── tests/
+│   └── scripts_test.py              # CPU regression tests of the scripts: python -m pytest tests/
+├── eval/
+│   └── eval.config                  # skill-eval cases (one-tissue smoke, control, 4-GPU training)
 └── results/
     ├── metadata.json                # revisions, splits, hardware, seeds and evaluation settings
     └── metrics.json                 # written by summarize_results.py (all evaluated checkpoints)

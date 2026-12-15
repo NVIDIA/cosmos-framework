@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sys
 from collections import defaultdict
 from pathlib import Path
 
@@ -71,6 +72,12 @@ def main() -> None:
         runs[label] = load_run(Path(path))
     # Paired comparison: keep the samples every run has.
     common = set.intersection(*(set(r) for r in runs.values()))
+    if not common:
+        counts = ", ".join(f"{label}: {len(run)} samples" for label, run in runs.items())
+        sys.exit(
+            f"ERROR: the runs share no (split, seed, sample) keys ({counts}); nothing to compare. "
+            "Evaluate all checkpoints with the same scripts/evaluate.sh settings."
+        )
     dropped = {label: len(r) - len(common) for label, r in runs.items() if len(r) != len(common)}
 
     result: dict = {"runs": {}, "paired_samples": len(common), "unpaired_samples_dropped": dropped}

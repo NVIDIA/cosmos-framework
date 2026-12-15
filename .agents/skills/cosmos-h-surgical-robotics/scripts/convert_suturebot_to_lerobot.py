@@ -19,7 +19,10 @@ Input layout (after unzipping)::
     <raw>/tissue_<N>/<k>_<subtask>[_recovery]/<episode>/{left_img_dir, right_img_dir, endo_psm1, endo_psm2, ee_csv.csv}
 
 Output: ``<out>/tissue_<N>/`` (a LeRobot v3.0 root each). Episodes are ordered by subtask folder,
-then episode folder name, so episode indices are deterministic.
+then episode folder name, so episode indices are deterministic. ``--out-root`` must not be, contain or
+lie inside ``--raw-root`` (checked after resolving symlinks, before anything is written). Each tissue is
+converted into ``<out>/.tmp_tissue_<N>/`` and replaces an existing ``<out>/tissue_<N>/`` only after it
+passed the checks; a failed tissue leaves the existing output untouched.
 
 Run in the cosmos-framework environment (it pins the lerobot version the loaders use)::
 
@@ -122,6 +125,19 @@ def read_episode(ep: Path, views: list[str]) -> tuple[np.ndarray, np.ndarray, di
     return state, action, {v: p[:n] for v, p in frames.items()}
 
 
+def check_disjoint_roots(raw_root: Path, out_root: Path) -> None:
+    """Refuse output roots that are, contain or lie inside the raw root (after resolving symlinks).
+
+    The converter deletes and rewrites output directories; overlapping roots could delete raw recordings.
+    """
+    raw, out = raw_root.resolve(), out_root.resolve()
+    if raw == out or raw in out.parents or out in raw.parents:
+        raise ValueError(
+            f"--raw-root {raw_root} (resolved {raw}) and --out-root {out_root} (resolved {out}) overlap; "
+            "use separate, non-nested directories for the raw download and the converted data."
+        )
+
+
 def convert_tissue(
     raw_root: Path, out_root: Path, tissue: int, views: list[str], crf: int, threads: int, count_check: bool = True
 ) -> dict:
@@ -133,16 +149,19 @@ def convert_tissue(
     video_utils.encode_video_frames = encode
     lerobot_dataset.encode_video_frames = encode
 
+    check_disjoint_roots(raw_root, out_root)
     src = raw_root / f"tissue_{tissue}"
     dst = out_root / f"tissue_{tissue}"
+    # Convert into a temporary root; it replaces dst only after the checks below pass.
+    tmp = out_root / f".tmp_tissue_{tissue}"
     if not src.is_dir():
         raise FileNotFoundError(f"{src} not found (download and unzip tissue_{tissue}.zip first)")
-    if dst.exists():
-        shutil.rmtree(dst)
+    if tmp.exists():
+        shutil.rmtree(tmp)
     episodes = discover_episodes(src)
     ds = LeRobotDataset.create(
         repo_id=f"suturebot/tissue_{tissue}",
-        root=dst,
+        root=tmp,
         fps=FPS,
         robot_type="dvrk",
         features=features(views),
@@ -176,16 +195,20 @@ def convert_tissue(
     ds.finalize()
     if not manifest:
         raise RuntimeError(f"tissue_{tissue}: no episode converted ({len(skipped)} failed)")
-    meta = dst / "meta"
+    meta = tmp / "meta"
     (meta / "modality.json").write_text(json.dumps(modality(views), indent=2) + "\n")
     (meta / "suturebot_episodes.json").write_text(json.dumps({"episodes": manifest, "skipped": skipped}, indent=2) + "\n")
     if count_check and tissue in EXPECTED_COUNTS and (len(manifest), frames) != EXPECTED_COUNTS[tissue]:
         want_episodes, want_frames = EXPECTED_COUNTS[tissue]
         raise RuntimeError(
             f"tissue_{tissue}: converted {len(manifest)} episodes / {frames} frames, expected {want_episodes} / "
-            f"{want_frames} at the pinned dataset revision ({len(skipped)} skipped, see {meta / 'suturebot_episodes.json'}). "
-            f"The raw tissue is incomplete: rerun scripts/download_suturebot.sh {tissue}, then convert again."
+            f"{want_frames} at the pinned dataset revision ({len(skipped)} skipped, see {meta / 'suturebot_episodes.json'}; "
+            f"{dst} was not changed). The raw tissue is incomplete: rerun scripts/download_suturebot.sh {tissue}, "
+            "then convert again."
         )
+    if dst.exists():
+        shutil.rmtree(dst)
+    tmp.rename(dst)
     return {"tissue": tissue, "episodes": len(manifest), "frames": frames, "skipped": len(skipped), "seconds": round(time.time() - t0)}
 
 
@@ -206,6 +229,10 @@ def main() -> None:
     args = parser.parse_args()
 
     views = list(VIEWS) if args.all_views else ["left_img_dir"]
+    try:
+        check_disjoint_roots(args.raw_root, args.out_root)
+    except ValueError as err:
+        sys.exit(f"ERROR: {err}")
     args.out_root.mkdir(parents=True, exist_ok=True)
     failed = False
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
