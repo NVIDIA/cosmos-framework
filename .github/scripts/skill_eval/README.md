@@ -107,12 +107,22 @@ The two hosted writers share a per-PR concurrency group. They use a trusted chec
 The planner and execution jobs have read-only GitHub permissions. The gate may react to comments
 and the label job may remove trigger labels.
 
-The publisher checks the plan digest, GitHub repository and server, PR, head, run, plan attempt
-and configured dashboard. It checks each downloaded result against the planned cell and run identity.
-It renders validated identifiers, status marks and links to the configured dashboard. A fresh check of the
-open PR guards the write. The publisher looks for a `github-actions[bot]` marker for this PR and head,
-rejects duplicate bot comments and leaves a newer run's results alone. If the full table exceeds
-60,000 bytes, the comment links to the skill groups. Earlier run links preserve up to ten entries.
+The publisher verifies the plan digest, GitHub server, repository, PR, head, run and plan
+attempt. It checks each artifact against the exact cell and the attempt of the job that produced
+it. On a retry it inspects the paginated job history. A report-only retry can reuse existing
+artifacts. A rerun that fails before writing a new result leaves a missing result and fails
+the report job. Each GPU job starts with a fresh results directory.
+
+The publisher rechecks the open PR and updates only the matching `github-actions[bot]`
+comment for this head. It rejects duplicate bot comments. The only links are to GitHub commits
+and Actions runs. The group ID identifies a skill version and the report ID beside a verdict
+identifies an individual evaluation. Large matrices fall back to group IDs and the workflow
+artifacts. The publisher checks the rendered text immediately before each write. Both hosted
+writers work without a dashboard endpoint. Only the planner and GPU steps receive the masked
+endpoint, and they omit it from cache logs, outputs and uploaded artifacts.
+
+A malformed evaluation definition stops planning. A removed skill or absent definition appears
+under **Not evaluated**.
 
 ### Secrets
 
@@ -146,7 +156,7 @@ access to evaluator services. Review the candidate and its required capabilities
 In the hosted workflow, `ERROR` and `NO-REPORT` fail a cell job even if the evaluator published a
 report. A scored `FAIL` or `PARTIAL` can still have a successful Actions job. A failed canary
 job blocks the skill matrix. The first-attempt mark reflects the evaluator's rubric, which can
-allow agent setup corrections. Read the linked report for the verdict and supporting evidence.
+allow agent setup corrections. Use the report ID to look up the verdict and supporting evidence.
 
 Before each launch the driver checks the latest two completed jobs for that backend in the current
 run attempt, counting successes, failures and timeouts. If both failed or timed out it blocks the
@@ -230,7 +240,7 @@ A matching skill directory alone cannot establish compatibility. `compatible_cas
 individual cases whose dependencies stayed unchanged. This allows reuse for unaffected cases even
 when other cases need to run again.
 
-Each skill heading links to `<dashboard>/skills/<skill>/groups/<group_id>/`. A `group=` override
+Each skill heading includes its group ID. A `group=` override
 takes precedence. Otherwise the planner selects the most recent fully compatible group for this
 PR. An incompatible image, model or version in a group disqualifies that group. The default
 Framework group is `ci-pr<N>-<sha7>`. When that name is already occupied by an incompatible
@@ -251,8 +261,12 @@ image or model was used. Inspect those reports before using them as a baseline.
   result and stops automatic retries. Inspect the failure before using an explicit `cells=`
   selection or `force` to retry.
 - For cells outside a selector the plan can display a compatible earlier result. A dash indicates
-  that no result was carried forward. The hosted report uses this plan snapshot plus the current
-  run's artifacts. A dashboard outage can cause cache misses and extra jobs.
+  that no result was carried forward. A dashboard outage can cause cache misses and extra jobs.
+- Overlapping runs reconcile each cell before publication. The bot comment stores a compact
+  record of job ownership, freshness, verdicts and IDs for the same head, image and models.
+  A new selection replaces the old verdict while it runs. An older workflow can still fill its
+  own rows when it finishes late. A newer selection of the same cell wins. An older cache
+  snapshot cannot turn a newer failure into a pass. The latest workflow keeps the heading.
 
 ## Config
 
@@ -261,8 +275,8 @@ Keep [the configuration](../../skill-eval.yml) flat. It accepts scalar values, i
 The Codex route is `openai/openai/gpt-6-astra`. Cursor uses `cursor/cursor-grok-4.6-high`.
 The driver passes `COSMOS_EVAL_CODEX_MODEL` or `COSMOS_EVAL_CURSOR_MODEL` to that backend.
 
-Configure the repository variables `COSMOS_SKILL_EVAL_IMAGE` and `COSMOS_SKILL_EVAL_DASHBOARD`
-in Actions. They override the committed placeholders. Export the same variables for local use.
+Configure the Actions variable `COSMOS_SKILL_EVAL_IMAGE` and the repository secret
+`COSMOS_SKILL_EVAL_DASHBOARD`. They override the committed placeholders. Export the same variables for local use.
 Confirm the image and model routes deployed on each runner. The evaluator needs per-case GPU
 support (0.3.5 or later) and a launcher that forwards the inference key from its environment.
 

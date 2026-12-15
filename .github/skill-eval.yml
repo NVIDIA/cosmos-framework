@@ -39,9 +39,9 @@ multi_gpu_runner_label: cursor-serial
 # first_attempt, honest post-report reasons); >= v20261028: status taxonomy v2 (NO-REPORT / ERROR statuses, status_reason, first_attempt),
 # arm auto-retry on model-gateway errors, instruction handed over via file; >= v20261027: read-only docker
 # socket mounts. The orchestrator's statuses, cache rule and group anchoring assume >= v20261028.
-# `image:` and `dashboard:` are placeholders: CI takes the real values from the repository variables
-# COSMOS_SKILL_EVAL_IMAGE and COSMOS_SKILL_EVAL_DASHBOARD (exported by the workflow; a local run of run_matrix.py
-# exports them too, or edits the two keys).
+# CI replaces these placeholders with the Actions variable COSMOS_SKILL_EVAL_IMAGE
+# and the masked secret COSMOS_SKILL_EVAL_DASHBOARD on self-hosted steps only.
+# Export the same names in your shell for a local run.
 image: cosmos-skill-eval:set-COSMOS_SKILL_EVAL_IMAGE
 dashboard: https://set-COSMOS_SKILL_EVAL_DASHBOARD.invalid
 launcher: ~/cosmos-skill-eval-src/scripts/cosmos-skill-eval

@@ -3,8 +3,8 @@
 The worked example in § 4 comes from `cosmos3-inference-generate-media`
 (PRs #324 and #327, October 2026). The evaluator is `cosmos-skill-eval`.
 The image and dashboard entries in `.github/skill-eval.yml` are placeholders.
-CI takes `COSMOS_SKILL_EVAL_IMAGE` and `COSMOS_SKILL_EVAL_DASHBOARD` from
-repository variables.
+CI uses the Actions variable `COSMOS_SKILL_EVAL_IMAGE` and the masked
+repository secret `COSMOS_SKILL_EVAL_DASHBOARD`.
 
 ## 1. The GitHub CI runner
 
@@ -87,8 +87,9 @@ and [workflow](../../../../.github/workflows/skill-eval.yml).
   can continue even if the initial comment fails.
 - **Reading the matrix** — 🟢 first-attempt pass, 🟡 passed after correction,
   ✅ passed without attempt data, 🔴 failed, 🟠 partial, ⚠️ no report, 💥 error,
-  ⏳ queued and `—` outside the selection. Follow linked verdicts to reports.
-  Larger matrices link to the skill groups for the full tables.
+  ⏳ queued and `—` outside the selection. The ID beside a verdict is its
+  dashboard report ID. Large matrices show group IDs and keep individual
+  report IDs in the workflow artifacts.
 - **Dashboard groups** default to `ci-pr<N>-<sha7>` for a skill version.
   Check the group for results across runs. Shared input changes can affect
   version matching. A recorded change in evaluator image or configured agent
@@ -156,6 +157,14 @@ The example publishes results by default. Use `--no-publish` for a private run.
 
 ## 3. Reading the results
 
+Use the GitHub Actions link to follow jobs. The Actions run number and dashboard
+report ID are different. For detailed results, authorized reviewers can use
+their organization's evaluation dashboard over the required network or VPN.
+Obtain its address privately from a maintainer. Append `/runs/<run_id>/` for
+the report ID beside a verdict or `/skills/<skill>/groups/<group>/` for the
+group ID in the heading. Keep the address, report URLs and private transcripts
+out of public PRs, logs and attachments. Share IDs and a public-safe summary.
+
 - **Run page** `/runs/<run_id>/`: one tab per case × backend with the agent's `eval_report.md` (verdict,
   "First attempt: SUCCEEDED | FAILED", self-corrections), the transcript, the judge's assertion audit and
   correction ownership, the LV1/LV2 fix suggestions (file:line edits proposed into the skill), media and the
@@ -207,8 +216,8 @@ budget — and runs after their confirmation; nothing is pushed to the skill PR 
    budget — a decision for the owner; the alternative they may choose is the compare view's newest result per cell
    (`compare?a=branch:<skill PR branch>&b=branch:<fixes PR branch>`, § 3).
 6. **Describe**: the fix table (ID, problem, fix, where as `file:lines` permalinks at the head, evidence = the
-   affected cells' reports before the fix, result = the cells in the proof run) and the compare link in the fixes PR
-   body, plus the sentence that `eval/eval.config` is unchanged.
+   affected cells' report IDs before the fix, result = report IDs in the proof run). Include both group IDs
+   and state whether `eval/eval.config` changed.
 
 Worked example (PRs #324 → #327, October 2026): baseline group `ci-pr324-b50b766` 42/44 PASS, 14/44 first-attempt;
 the fixes were developed in five iterations of per-cell reruns (a failing cell is re-run alone after each fix, the

@@ -313,8 +313,8 @@ def load_config(path: Path, environ: Mapping[str, str] | None = None) -> Config:
     env_file = data.get("env_file")
     codex_model = data.get("codex_model")
     cursor_model = data.get("cursor_model")
-    # The evaluator image and the dashboard URL are deployment values: the repository variables
-    # COSMOS_SKILL_EVAL_IMAGE / COSMOS_SKILL_EVAL_DASHBOARD (exported by the workflow) override the config file, whose
+    # The evaluator image and the dashboard URL are deployment values. The variable
+    # COSMOS_SKILL_EVAL_IMAGE and masked secret COSMOS_SKILL_EVAL_DASHBOARD override the config file, whose
     # own values are placeholders in the public mirror of this tree.
     env = os.environ if environ is None else environ
     image = (env.get("COSMOS_SKILL_EVAL_IMAGE") or "").strip() or required_scalar("image")
@@ -673,11 +673,11 @@ def load_skill_plan(checkout: Path, skill: str, *, canary: bool = False) -> Skil
         return SkillPlan(skill, canary=canary, skipped_reason=f"eval.config not found at `{relative}`")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        return SkillPlan(skill, canary=canary, skipped_reason=f"`{relative}` is not valid JSON: {exc}")
+    except (OSError, ValueError):
+        raise OrchestrationError(f"{relative}: unreadable or invalid JSON") from None
     evals = data.get("evals") if isinstance(data, dict) else None
     if not isinstance(evals, list):
-        return SkillPlan(skill, canary=canary, skipped_reason=f"`{relative}` has no `evals` list")
+        raise OrchestrationError(f"{relative}: missing evals list")
     cases = [matrix_identifier(entry.get("id") if isinstance(entry, dict) else None) for entry in evals]
     if not cases or len(cases) != len(set(cases)):
         raise OrchestrationError(f"{relative}: expected a nonempty list of unique case IDs")
@@ -774,10 +774,10 @@ def fetch_catalog(
             break
         except Exception as exc:  # any failure at all: network, HTTP status, bad JSON
             if attempt >= attempts:
-                warn(f"dashboard catalog unavailable for {skill} ({type(exc).__name__}: {exc}) — treating as no cache")
+                warn(f"dashboard catalog unavailable for {skill} ({type(exc).__name__}) — treating as no cache")
                 return []
             delay = 2.0 ** (attempt - 1)
-            warn(f"dashboard catalog GET for {skill} failed ({type(exc).__name__}: {exc}); retry in {delay:.0f}s")
+            warn(f"dashboard catalog GET for {skill} failed ({type(exc).__name__}); retry in {delay:.0f}s")
             sleep(delay)
     if not isinstance(payload, list):
         warn(f"dashboard catalog for {skill} is not a list — treating as no cache")
@@ -1052,7 +1052,7 @@ def apply_cache(
             continue
         if reusable(newest, options.cacheable):
             cell.adopt(newest, CellState.CACHED)
-            log(f"reused {cell.label}: {newest.status} {newest.url}")
+            log(f"reused {cell.label}: {newest.status} (report {newest.run_id})")
         elif newest is not None:
             streak = reportless_streak(
                 catalogs[cell.skill], version, cell.case, cell.backend, info.dashboard, config or info
@@ -1131,7 +1131,7 @@ def refresh_from_catalog(
             cell.adopt(newest, CellState.CACHED)
             changed += 1
             since = "" if at_plan else ", published since the plan"
-            log(f"reused {cell.label} (outside cells={since}): {newest.status} {newest.url}")
+            log(f"reused {cell.label} (outside cells={since}): {newest.status} (report {newest.run_id})")
             continue
         own_run_id = cell.run_id or run_id_from_url(cell.url)
         if own_run_id is None or newest.run_id == own_run_id:
@@ -1402,12 +1402,15 @@ class GitHubApi:
         result = self.request("GET", f"/repos/{self.repo}/issues/comments/{comment_id}")
         return result if isinstance(result, dict) else {}
 
-    def list_run_jobs(self, run_id: str) -> list[dict]:
-        """All jobs of the latest attempt of a workflow run (paginated, 100 per page)."""
+    def list_run_jobs(self, run_id: str, *, all_attempts: bool = False) -> list[dict]:
+        """Paginate the latest execution or the full job history for partial retries."""
         jobs: list[dict] = []
         page = 1
+        history = "&filter=all" if all_attempts else ""
         while True:
-            result = self.request("GET", f"/repos/{self.repo}/actions/runs/{run_id}/jobs?per_page=100&page={page}")
+            result = self.request(
+                "GET", f"/repos/{self.repo}/actions/runs/{run_id}/jobs?per_page=100&page={page}{history}"
+            )
             batch = result.get("jobs") if isinstance(result, dict) else None
             batch = [item for item in batch if isinstance(item, dict)] if isinstance(batch, list) else []
             jobs.extend(batch)
@@ -2278,6 +2281,7 @@ def build_launcher_env(base: Mapping[str, str], info: RunInfo, pull_request: dic
     for key in (
         "GH_TOKEN",
         "GITHUB_TOKEN",
+        "COSMOS_SKILL_EVAL_DASHBOARD",
         "ACTIONS_RUNTIME_TOKEN",
         "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
         "GITHUB_ENV",
@@ -2397,7 +2401,7 @@ def evaluate_outcome(cell: Cell, output_dir: Path, log_path: Path, returncode: i
 
 
 def clear_stale_outputs(output_dir: Path, skill: str, log_path: Path) -> None:
-    """Move a previous attempt's published.json and log aside so the outcome reflects this attempt only.
+    """Move a previous attempt's publication, report and log aside so the outcome reflects this attempt only.
 
     A cell is rerun only when the dashboard did not list it (launcher error, or the dashboard was
     unreachable) or when the same cell runs again for the same head on the same host (`force`,
@@ -2409,16 +2413,19 @@ def clear_stale_outputs(output_dir: Path, skill: str, log_path: Path) -> None:
     the same head). Renaming the directory itself only needs the user-owned `output_dir`, so on a
     PermissionError the whole previous `<skill>/` output is set aside instead (`<skill>.prev`, `.prev2`, …).
     """
-    published = output_dir / skill / "published.json"
-    if published.exists():
+    for name in ("published.json", "report.json"):
+        artifact = output_dir / skill / name
+        if not artifact.exists():
+            continue
         try:
-            published.replace(published.with_name(published.name + ".prev"))
+            artifact.replace(artifact.with_name(name + ".prev"))
         except PermissionError:
             stale = output_dir / skill
             n = 1
             while (target := stale.with_name(f"{skill}.prev{'' if n == 1 else n}")).exists():
                 n += 1
             stale.replace(target)
+            break
     if log_path.exists():
         log_path.replace(log_path.with_name(log_path.name + ".prev"))
 
@@ -2723,7 +2730,7 @@ def _attempt_cell(
     output_dir.mkdir(parents=True, exist_ok=True)
     clear_stale_outputs(output_dir, cell.skill, log_path)
     cell.state, cell.status, cell.url, cell.reason = CellState.RUNNING, None, None, None
-    cell.run_id = cell.created_at = None
+    cell.run_id = cell.created_at = cell.first_attempt = None
     log(f"start {cell.label} -> {output_dir}")
     on_update()
     if deps.before_launch:
@@ -2835,7 +2842,7 @@ def plan_from_dict(
             head_ref=str(raw.get("head_ref") or ""),
             run_id=str(raw["run_id"]),
             run_attempt=str(raw.get("run_attempt") or "1"),
-            dashboard=str(raw["dashboard"]).rstrip("/"),
+            dashboard=str(raw.get("dashboard") or "").rstrip("/"),
             base_sha=str(raw.get("base_sha") or ""),
             versions={
                 str(name): SkillVersion.from_dict(block)
@@ -3160,7 +3167,7 @@ def read_previous_comment(api: GitHubApi, info: RunInfo) -> tuple[int | None, st
         return None, ""
 
 
-def write_cell_result(results_dir: Path, info: RunInfo, cell: Cell) -> Path:
+def write_cell_result(results_dir: Path, info: RunInfo, cell: Cell, *, job_attempt: str | None = None) -> Path:
     """Persist this cell's outcome as `<results_dir>/<cell name>.json`; the workflow uploads it as an artifact."""
     results_dir.mkdir(parents=True, exist_ok=True)
     path = results_dir / f"{cell.name}.json"
@@ -3182,7 +3189,8 @@ def write_cell_result(results_dir: Path, info: RunInfo, cell: Cell) -> Path:
         "created_at": cell.created_at,
         "head_sha": info.head_sha,
         "run_id": info.run_id,
-        "run_attempt": info.run_attempt,
+        "run_attempt": info.run_attempt,  # attempt that created the plan
+        "job_attempt": job_attempt or info.run_attempt,  # attempt that actually ran this cell
         "written_at": utc_now().isoformat(),
     }
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -3444,6 +3452,8 @@ def mode_plan(args: argparse.Namespace, deps: Deps) -> int:
                 "split the PR or set `skills:` in .github/skill-eval.yml"
             )
     plan = plan_to_dict(info, plans, cells, config.backends, started_at, options)
+    if args.defer_publish:
+        public_plan(plan)
     plan_json = json.dumps(plan, separators=(",", ":"))
     if args.plan_out:
         args.plan_out.expanduser().parent.mkdir(parents=True, exist_ok=True)
@@ -3566,6 +3576,21 @@ def check_backend_health(api: GitHubApi, info: RunInfo, backend: str, attempt: s
         )
 
 
+def public_plan(plan: dict) -> None:
+    """Keep the catalog endpoint, links and free-form diagnostics on the runner."""
+    host = urllib.parse.urlsplit(plan["info"].pop("dashboard", "")).hostname
+    for record in plan["cells"]:
+        record.pop("url", None)
+        record.pop("reason", None)
+        record.pop("env_changed", None)
+        if record["dashboard_run_id"]:
+            matrix_identifier(record["dashboard_run_id"])
+        created = parse_created_at(record["created_at"])
+        record["created_at"] = created.isoformat() if created else None
+    if host and host in json.dumps(plan).lower():
+        raise OrchestrationError("private dashboard host in plan data")
+
+
 def public_result(info: RunInfo, cell: Cell) -> None:
     """Keep untrusted log lines, provenance, timestamps and arbitrary URLs out of public artifacts."""
     cell.created_at = None
@@ -3577,8 +3602,9 @@ def public_result(info: RunInfo, cell: Cell) -> None:
         and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,199}", cell.run_id or "")
     ):
         expected = f"{info.dashboard}/runs/{cell.run_id}"
-        if cell.url in (expected, expected + "/"):
-            cell.reason = None
+        host = urllib.parse.urlsplit(info.dashboard).hostname
+        if cell.url in (expected, expected + "/") and not (host and host in cell.run_id.lower()):
+            cell.url = cell.reason = None
             return
     cell.status = cell.url = cell.run_id = cell.first_attempt = None
     cell.state, cell.reason = CellState.ERROR, "launcher error or invalid report; inspect the runner log"
@@ -3610,6 +3636,8 @@ def mode_cell(args: argparse.Namespace, deps: Deps) -> int:
     check_checkout_head(checkout, info.head_sha)
     api = _open_github(args, deps, info)
     if args.defer_publish:
+        # Reconstitute the private endpoint only on the trusted worker.
+        info = replace(info, dashboard=config.dashboard)
         pull_request = check_current_pull(api, info, deps.environ, checkout)
 
         validate_skill_sources(checkout)
@@ -3687,7 +3715,7 @@ def mode_cell(args: argparse.Namespace, deps: Deps) -> int:
             public_result(info, cell)
         warn(f"{cell.label}: {cell.reason}")
         if args.results_dir is not None:
-            write_cell_result(args.results_dir, info, cell)
+            write_cell_result(args.results_dir, info, cell, job_attempt=deps.environ.get("GITHUB_RUN_ATTEMPT"))
         refresh()
         return 1
     try:
@@ -3720,7 +3748,8 @@ def mode_cell(args: argparse.Namespace, deps: Deps) -> int:
         warn(f"{cell.label}: {cell.reason}")
     if args.results_dir is not None:
         try:
-            log(f"cell result written to {write_cell_result(args.results_dir, info, cell)}")
+            result = write_cell_result(args.results_dir, info, cell, job_attempt=deps.environ.get("GITHUB_RUN_ATTEMPT"))
+            log(f"cell result written to {result}")
         except OSError as exc:
             warn(
                 f"cannot write the cell result file ({exc}); the report will fall back to the dashboard and the job state"
@@ -3874,7 +3903,7 @@ def print_plan(plans: list[SkillPlan], cells: list[Cell], info: RunInfo) -> None
         )
     for cell in cells:
         if cell.state is CellState.CACHED:
-            print(f"  {cell.label}: reused {cell.status} {cell.url}")
+            print(f"  {cell.label}: reused {cell.status} (report {cell.run_id})")
         elif cell.state is CellState.SKIPPED:
             print(f"  {cell.label}: not selected")
         elif cell.state is CellState.EXHAUSTED:

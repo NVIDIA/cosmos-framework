@@ -340,8 +340,15 @@ For same-repository PRs, the default run covers affected skills with an
 Use `force cells=<backend>/<case>` to re-measure one cell.
 
 The bot posts the initial plan and final results in one PR comment per head
-commit. Follow **GitHub Actions** for live progress. The comment links to the
-skill version's dashboard group (`ci-pr<N>-<sha7>` by default). Single-GPU
+commit. Follow **GitHub Actions** for live progress. Public comments show
+verdicts, group IDs and individual report IDs. Keep dashboard addresses and
+private report links out of GitHub. With authorized access, connect to the
+required network or VPN and open the evaluation dashboard using the address
+provided privately by your maintainer. Use the group ID (`ci-pr<N>-<sha7>` by
+default) or the [report ID](references/running-the-eval.md#3-reading-the-results)
+to find the evidence. Ask a maintainer for a public summary if you lack access.
+
+Single-GPU
 cells can land on any runner class. Multi-GPU cells use the designated node.
 The worked 11 × 4 matrix took about two hours and $100–130 of inference-hub
 budget. For `ERROR` cells with `model_api` reasons, check the gateway and budget.
@@ -417,9 +424,9 @@ measured skill and its fixes stay reviewable apart (full detail:
    the gateway, a budget cap, a runner or an agent service is a rerun, not a fix.
 4. **Proof.** A forced full run on the fixes PR head, or, when the owner decides
    against spending it, the compare view's newest result per cell.
-5. **Describe.** The fix table (ID, problem, fix, where, evidence, result) and
-   the compare link in the fixes PR; the sentence that `eval/eval.config` is
-   unchanged.
+5. **Describe.** Include the fix table (ID, problem, fix, where, evidence,
+   result) with the before and after group IDs in the fixes PR. Confirm that
+   `eval/eval.config` is unchanged when that is true.
 
 Owner gates: each iteration — which cells to treat, which fix, which rerun, and
 any full run — is proposed to the skill owner and runs only after they confirm.
@@ -456,8 +463,8 @@ carries both to `main`.
   case covers, where the smoke data comes from, and the GPU footprint. For a
   fix PR: one table — ID, problem, fix applied, where (`file:lines` permalinks),
   evidence (the report of each affected cell before the fix, fatal vs
-  self-correction), result in the final run — plus the compare-view link and the
-  sentence that `eval/eval.config` is unchanged.
+  self-correction), result in the final run — plus the group and report IDs.
+  State whether `eval/eval.config` changed.
 - With authorization, run the eval above or ask a maintainer to trigger it.
   Review all failures and self-corrections. When ready for review, request
   `christinayyw` and `yaoxu-crypto` as reviewers if authorized, or ask a

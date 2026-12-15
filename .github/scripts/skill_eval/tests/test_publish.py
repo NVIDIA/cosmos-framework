@@ -18,10 +18,11 @@ def bundle(tmp_path, monkeypatch):
     info = m.RunInfo(
         "owner/example", "https://github.com", 7, "f" * 40, "add-skill", "22", "1", "https://results.example.org"
     )
-    case = m.Cell("example", "cursor", "demo")
+    case = m.Cell("example", "demo", "cursor")
     plan = m.plan_to_dict(
         info, [m.SkillPlan(case.skill, [case.case])], [case], [case.backend], m.utc_now(), m.TriggerOptions()
     )
+    m.public_plan(plan)
     path = tmp_path / "plan.json"
     path.write_text(json.dumps(plan))
     for k, v in dict(
@@ -39,8 +40,10 @@ def bundle(tmp_path, monkeypatch):
     api = Mock()
     api.get_pull.return_value = {"state": "open", "head": {"repo": {"full_name": info.repo}, "sha": info.head_sha}}
     api.list_issue_comments.return_value = []
+    api.list_run_jobs.return_value = [{"name": m.cell_job_name(case), "run_attempt": 1}]
     case.status, case.first_attempt, case.state, case.run_id = "PASS", "FAIL", m.CellState.DONE, "demo-run"
     case.url = info.dashboard + "/runs/demo-run/"
+    m.public_result(info, case)
     result = m.write_cell_result(tmp_path / ("cell-" + case.name), info, case)
     return api, path, result
 
@@ -61,11 +64,58 @@ def test_retry_and_bot_ownership(bundle, monkeypatch):
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
     post(bundle)
     cid, final = api.update_issue_comment.call_args.args
-    assert cid == 7 and "[🟡](https://results.example.org/runs/demo-run/)" in final
+    assert cid == 7 and "🟡 `demo-run`" in final
     bot["body"] = final
     post(bundle)
     post(bundle, False)
     assert api.create_issue_comment.call_count == api.update_issue_comment.call_count == 1
+
+
+def test_failed_gpu_retry_supersedes_previous_pass(bundle, monkeypatch):
+    api, _, artifact = bundle
+    post(bundle)
+    original = api.create_issue_comment.call_args.args[1]
+    assert "1 PASS" in original
+    bot = {"user": {"login": "github-actions[bot]", "type": "Bot"}, "body": original, "id": 12}
+    api.list_issue_comments.return_value = [bot]
+    # Preflight failed before the GPU runner could replace the original artifact.
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    first = api.list_run_jobs.return_value[0]
+    api.list_run_jobs.return_value.insert(0, dict(first, run_attempt=2, conclusion="failure"))
+    with pytest.raises(ValueError, match="without result"):
+        post(bundle)
+    api.list_run_jobs.assert_called_once_with("22", all_attempts=True)
+    assert json.loads(artifact.read_text())["job_attempt"] == "1"
+    _, body = api.update_issue_comment.call_args.args
+    assert "1 missing" in body and "1 PASS" not in body and "demo-run" not in body
+
+
+def test_report_only_retry_after_gpu_retry(bundle, monkeypatch):
+    api, _, artifact = bundle
+    data = json.loads(artifact.read_text())
+    data["job_attempt"] = "2"
+    artifact.write_text(json.dumps(data))
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "3")
+    # GitHub duplicates unchanged jobs under the new attempt, retaining their original execution times.
+    fresh = dict(
+        api.list_run_jobs.return_value[0],
+        run_attempt=2,
+        created_at="2026-01-01T01:00:00Z",
+        completed_at="2026-01-01T01:05:00Z",
+    )
+    copy = dict(fresh, run_attempt=3, created_at="2026-01-01T01:06:00Z")
+    api.list_run_jobs.return_value.extend([copy, fresh, dict(fresh, name="cell: example/codex/demo", run_attempt=3)])
+    post(bundle)
+    assert "1 PASS" in api.create_issue_comment.call_args.args[1]
+
+
+def test_unknown_gpu_attempt_is_missing(bundle, monkeypatch):
+    api, _, _ = bundle
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    api.list_run_jobs.return_value = []
+    with pytest.raises(ValueError, match="without result"):
+        post(bundle)
+    assert "1 missing" in api.create_issue_comment.call_args.args[1]
 
 
 def test_denied_then_retry(bundle):
@@ -102,7 +152,6 @@ def test_newer_run_and_forged_marker(bundle):
         "PLAN_ATTEMPT",
         "GITHUB_REPOSITORY",
         "GITHUB_SERVER_URL",
-        "COSMOS_SKILL_EVAL_DASHBOARD",
         "PLAN_SHA256",
     ],
 )
@@ -215,7 +264,7 @@ def test_read_only_matrix_emits_artifacts_without_comment(tmp_path, monkeypatch,
     github = fixture.FakeGitHub()
     github.pr["head"]["repo"] = {"full_name": fixture.REPO}
     github.pr["state"] = "open"
-    env = fixture.plan_env(tmp_path, GITHUB_SERVER_URL="https://github.com")
+    env = fixture.plan_env(tmp_path, GITHUB_SERVER_URL="https://github.com", GITHUB_RUN_ATTEMPT="1")
     deps = fixture.make_deps(env, github, fixture.FakeDashboard({}))
     plan = tmp_path / "plan.json"
     common = ["--checkout", str(checkout), "--config", str(config), "--defer-publish"]
@@ -239,9 +288,12 @@ def test_read_only_matrix_emits_artifacts_without_comment(tmp_path, monkeypatch,
         "--results-dir",
         str(results),
     ]
+    env["GITHUB_RUN_ATTEMPT"] = "2"
     assert m.main(args, deps) == 0
     (result,) = results.glob("*.json")
-    assert json.loads(result.read_bytes())["head_sha"] == fixture.SHA
+    payload = json.loads(result.read_bytes())
+    assert payload["head_sha"] == fixture.SHA
+    assert payload["run_attempt"] == "1" and payload["job_attempt"] == "2"
     assert all(method == "GET" for method, _, _ in github.calls)
 
     # A launcher failure is useful on the runner, but private text in its output cannot reach an artifact.
@@ -296,3 +348,158 @@ def test_model_probe_is_host_owned_and_receives_no_tokens(monkeypatch):
     run.side_effect = m.subprocess.TimeoutExpired("probe", 45)
     with pytest.raises(m.OrchestrationError, match="route unavailable"):
         m.probe_route(config, "cursor", {key: probe})
+
+
+@pytest.mark.parametrize("first_finisher", ["older", "newer"])
+@pytest.mark.parametrize("announce", [True, False])
+def test_overlap_reconciles_each_cell_in_either_order(bundle, first_finisher, announce, monkeypatch):
+    from dataclasses import replace
+
+    api, path, _ = bundle
+    base, _ = publish.read_plan(path, os.environ)
+    comments = api.list_issue_comments.return_value
+
+    def create(_number, body, **_):
+        comments.append({"user": {"login": "github-actions[bot]", "type": "Bot"}, "body": body, "id": 1})
+
+    api.create_issue_comment.side_effect = create
+    api.update_issue_comment.side_effect = lambda _id, body: comments[0].update(body=body)
+
+    def run(who, final):
+        older = who == "older"
+        info = replace(base, run_id="21" if older else "22")
+        monkeypatch.setenv("GITHUB_RUN_ID", info.run_id)
+        hello, python = [m.Cell("example", case, "cursor") for case in ("hello", "python")]
+        chosen, cached = (hello, python) if older else (python, hello)
+        cached.state, cached.status = m.CellState.CACHED, "PASS"
+        cached.run_id, cached.created_at = "old-pass", "2026-01-01T00:00:00Z"
+        plan = m.plan_to_dict(info, [], [hello, python], ["cursor"], m.utc_now(), m.TriggerOptions())
+        m.public_plan(plan)
+        if final:
+            chosen.state, chosen.status = m.CellState.DONE, "FAIL" if older else "PASS"
+            chosen.run_id = "new-hello" if older else "new-python"
+            m.write_cell_result(path.parent / ("cell-" + chosen.name), info, chosen)
+        publish.publish(api, info, plan, path.parent if final else None)
+
+    if announce:
+        run("older", False)
+    run("newer", False)
+    if announce:
+        assert "2 queued" in comments[0]["body"]
+    run(first_finisher, True)
+    run("older" if first_finisher == "newer" else "newer", True)
+    body = comments[0]["body"]
+    assert len(comments) == 1 and m.parse_owner(body)[0] == "22"
+    assert "1 FAIL" in body and "1 PASS" in body and "old-pass" not in body
+    assert "🔴 `new-hello`" in body and "✅ `new-python`" in body
+
+
+def test_changed_configuration_or_newer_selection_wins(bundle):
+    from dataclasses import replace
+
+    _, path, _ = bundle
+    info, plan = publish.read_plan(path, os.environ)
+    body, _ = publish.render(info, plan, path.parent, [])
+    assert not publish.read_rows(body, replace(info, cursor_model="different"))
+    assert not publish.read_rows(body, replace(info, image="new-image"))
+    assert not publish.read_rows(body, replace(info, head_sha="0" * 40))
+    prior = publish.read_rows(body, info)
+    old = prior["example/cursor/demo"]
+    assert not publish.newer(old._replace(producer=15, status="FAIL"), old)
+    assert publish.newer(old._replace(producer=25, status="queued"), old)
+    assert publish.newer(old._replace(producer=0, report="newer", started=old.started + 1), old)
+
+
+@pytest.mark.parametrize("override", [None, "https://private-reports.invalid"])
+def test_dashboard_stays_off_public_surfaces(bundle, monkeypatch, capsys, override):
+    import test_run_matrix as fixture
+
+    api, path, artifact = bundle
+    if override:
+        monkeypatch.setenv("COSMOS_SKILL_EVAL_PUBLIC_DASHBOARD", override)
+    info, _ = publish.read_plan(path, os.environ)
+    info = m.replace(info, dashboard="https://private-reports.invalid")
+    cached = m.Cell("example", "demo", "cursor")
+    catalog = fixture.catalog_run("cached-result", info.head_sha, "demo", "cursor", "PASS", "2026-01-01T00:00:00Z")
+    plans = [m.SkillPlan("example", ["demo"])]
+    for options in (m.TriggerOptions(), m.TriggerOptions(cells=["cursor/other"])):
+        m.apply_cache([cached], info, None, options=options, catalogs={"example": [catalog]})
+        m.print_plan(plans, [cached], info)
+        plan = m.plan_to_dict(info, plans, [cached], ["cursor"], m.utc_now(), options)
+        m.public_plan(plan)
+        assert cached.run_id == "cached-result"
+        assert "private-reports.invalid" not in json.dumps(plan)
+    post(bundle, False)
+    post(bundle)
+    for call in api.create_issue_comment.call_args_list:
+        body = call.args[1]
+        assert "group `ci-pr7-fffffff`" in body and "/actions/runs/22" in body
+        assert "results.example.org" not in body and "private-reports.invalid" not in body
+        assert "private-reports.invalid" not in str(publish.read_rows(body, info))
+    assert "results.example.org" not in path.read_text() + artifact.read_text()
+    assert "private-reports.invalid" not in "".join(capsys.readouterr())
+
+
+@pytest.mark.parametrize("update", [True, False])
+def test_prepublication_check_covers_both_writes(bundle, monkeypatch, update):
+    api, _, _ = bundle
+    if update:
+        post(bundle, False)
+        body = api.create_issue_comment.call_args.args[1]
+        api.list_issue_comments.return_value = [
+            {"user": {"login": "github-actions[bot]", "type": "Bot"}, "body": body, "id": 7}
+        ]
+    render = publish.render
+
+    def unsafe(*args, **kwargs):
+        text, missing = render(*args, **kwargs)
+        return text + "\n[report](https://private-reports.invalid/runs/demo-run/)", missing
+
+    monkeypatch.setattr(publish, "render", unsafe)
+    post(bundle)
+    body = (api.update_issue_comment if update else api.create_issue_comment).call_args.args[1]
+    assert "private-reports.invalid" not in body and "/actions/runs/22" in body
+
+
+def test_full_sized_matrix_keeps_last_row_and_bot_state(bundle):
+    _, path, _ = bundle
+    info, plan = publish.read_plan(path, os.environ)
+    plan["backends"] = ["cursor", "codex", "opencode", "claude"]
+    plan["cells"] = [
+        dict(
+            plan["cells"][0],
+            case=f"example-{n}",
+            backend=backend,
+            state="cached",
+            status="PASS",
+            dashboard_run_id=hashlib.sha256(f"{n}/{backend}".encode()).hexdigest(),
+        )
+        for n in range(64)
+        for backend in plan["backends"]
+    ]
+    body, missing = publish.render(info, plan, None, [])
+    assert not missing and len(body.encode()) <= m.MAX_BODY_CHARS
+    assert "256 PASS" in body and "example-63" in body
+    assert len(publish.read_rows(body, info)) == 256
+
+
+def test_mixed_valid_and_invalid_definitions_do_not_silently_drop_a_skill(tmp_path):
+    import test_run_matrix as fixture
+
+    fixture.write_eval_config(tmp_path, "good", ["hello"])
+    fixture.write_eval_config(tmp_path, "broken", ["world"])
+    m.eval_config_path(tmp_path, "broken").write_text('{"evals": [')
+    with pytest.raises(m.OrchestrationError, match="broken/.*invalid JSON"):
+        m.load_skill_plans(tmp_path, ["good", "broken"], smoke=False)
+
+
+def test_gpu_pagination_reads_every_attempt():
+    def transport(method, url, headers, data, timeout):
+        assert "filter=all" in url
+        page = 2 if "page=2&" in url else 1
+        payload = {"total_count": 101, "jobs": [{"run_attempt": page}] * (100 if page == 1 else 1)}
+        return 200, {}, json.dumps(payload).encode()
+
+    api = m.GitHubApi("https://github.com", "owner/project", "unused", transport=transport)
+    jobs = api.list_run_jobs("22", all_attempts=True)
+    assert len(jobs) == 101 and jobs[-1]["run_attempt"] == 2
