@@ -213,8 +213,10 @@ def load_bimanual_frustum_geometry(path: Path, action_path: Path | None) -> dict
         return geometry
     if "c2w" in geometry:
         raise ValueError("Specify explicit c2w or pose_source, not both")
-    if geometry["pose_source"] != "bimanual_unified_v1_chunk16":
-        raise ValueError("Unsupported frustum pose_source; expected bimanual_unified_v1_chunk16")
+    if geometry["pose_source"] not in ("bimanual_unified_v1_chunk16", "agibot_unified_v1_chunk16"):
+        raise ValueError(
+            "Unsupported frustum pose_source; expected bimanual_unified_v1_chunk16 or agibot_unified_v1_chunk16"
+        )
     if action_path is None:
         raise ValueError("Action-derived frustum poses require action_path")
     geometry["c2w"] = recover_bimanual_camera_poses(Path(action_path))

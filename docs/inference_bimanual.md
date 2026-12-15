@@ -58,9 +58,11 @@ hf download nvidia/Cosmos3-Nano-Sim-Bimanual \
 python tools/check_bimanual_mixed_inputs.py --checkpoint-path "$CHECKPOINT_DIR"
 ```
 
-The check reads the export's current manifests and downloaded assets without
-loading model weights or requiring a GPU. Preserve the downloaded `config.json`,
-transformer config, action metadata, and weights together.
+The default check reads the published manifests and downloaded assets without
+loading model weights or requiring a GPU. The launch example below passes
+`--input` to validate the exact manifest used for inference, including custom rows.
+Preserve the downloaded `config.json`, transformer config, action metadata, and
+weights together.
 
 ## Input contract
 
@@ -125,6 +127,7 @@ PY
 INPUT_MANIFEST="${INPUT_MANIFEST:-$CHECKPOINT_DIR/agibot_example.jsonl}"
 OUTPUT_DIR="${OUTPUT_DIR:-$PWD/outputs/bimanual_hf_examples}"
 export COSMOS_TRAINING=0
+python tools/check_bimanual_mixed_inputs.py --checkpoint-path "$CHECKPOINT_DIR" --input "$INPUT_MANIFEST" || exit 1
 torchrun --standalone --nproc-per-node=1 \
   -m cosmos_framework.scripts.inference \
   -i "$INPUT_MANIFEST" \
@@ -187,7 +190,7 @@ explicit OpenCV `c2w` matrices or derive them from the sidecar:
 
 ```json
 {
-  "pose_source": "bimanual_unified_v1_chunk16",
+  "pose_source": "agibot_unified_v1_chunk16",
   "image_size": [832, 480],
   "fps": 30,
   "horizontal_fov_degrees": 90.0,
@@ -199,6 +202,7 @@ explicit OpenCV `c2w` matrices or derive them from the sidecar:
 }
 ```
 
+The CLI also accepts `bimanual_unified_v1_chunk16` from the published frustum file.
 `image_size` is `[width, height]`. Supply either `intrinsics` or
 `horizontal_fov_degrees`, not both; measured calibration is preferred. The
 action-derived pose source accepts AgiBot/camera-domain unified-v1 sidecars and

@@ -261,16 +261,13 @@ class BimanualUnifiedActionTests(unittest.TestCase):
                 assert contract is not None
                 self.assertEqual(contract.domain_ids, domain_ids)
                 for domain_name, domain_id in domain_ids.items():
-                    _, resolved = contract.validate(
-                        {
-                            "action_space": "normalized_unified_v1",
-                            "action": [self.valid_row(domain_name)] * 4,
-                            "domain_names": [domain_name],
-                        },
-                        action_count=4,
-                        domain_name=domain_name,
-                    )
-                    self.assertEqual(resolved, [domain_id] * 4)
+                    rows = [self.valid_row(domain_name) for _ in range(4)]
+                    for names in (domain_name, [domain_name], [domain_name] * 4):
+                        with self.subTest(domain_names=names):
+                            payload = {"action_space": "normalized_unified_v1", "action": rows, "domain_names": names}
+                            _, resolved = contract.validate(payload, action_count=4, domain_name=domain_name)
+                            self.assertEqual(resolved, [domain_id] * 4)
+                            self.assertEqual(self.cli_domains(payload), resolved)
 
     def test_full_rollout_preserves_domain_transitions_inside_chunks(self):
         from cosmos_framework.data.generator.causal.batch_ops import ARActionBatchOps
@@ -294,22 +291,22 @@ class BimanualUnifiedActionTests(unittest.TestCase):
         _, domains = self.contract.validate(self.payload, action_count=8, domain_name="camera_pose")
         self.assertEqual(domains, [2] * 8)
 
-    def test_preflight_and_cli_agree_on_explicit_domain_routing(self):
+    def cli_domains(self, payload: dict) -> list[int]:
         from cosmos_framework.inference.preprocessing.action import _load_actions
         from cosmos_framework.inference.preprocessing.omni_requests import ModelMode as CliModelMode
 
-        def cli_domains() -> list[int]:
-            self.action_path.write_text(json.dumps(self.payload))
-            condition = _load_actions(
-                self.action_path,
-                CliModelMode.FORWARD_DYNAMICS,
-                action_chunk_size=4,
-                max_action_dim=64,
-                raw_action_dim=59,
-                domain_name="agibotworld",
-            )
-            return condition.domain_id.expand(4).tolist()
+        self.action_path.write_text(json.dumps(payload))
+        condition = _load_actions(
+            self.action_path,
+            CliModelMode.FORWARD_DYNAMICS,
+            action_chunk_size=len(payload["action"]),
+            max_action_dim=64,
+            raw_action_dim=59,
+            domain_name="agibotworld",
+        )
+        return condition.domain_id.expand(len(payload["action"])).tolist()
 
+    def test_preflight_and_cli_agree_on_explicit_domain_routing(self):
         self.payload["action"] = [[0.0] * 59 for _ in range(4)]
         mixed = ["agibotworld", "camera_pose", "camera_pose", "agibotworld"]
         for names, expected in (
@@ -322,11 +319,11 @@ class BimanualUnifiedActionTests(unittest.TestCase):
                 self.payload["domain_names"] = names
                 _, domains = self.contract.validate(self.payload, action_count=4, domain_name="agibotworld")
                 self.assertEqual(domains, expected)
-                self.assertEqual(cli_domains(), expected)
+                self.assertEqual(self.cli_domains(self.payload), expected)
         for names in ([], ["agibotworld", "camera_pose"]):
             with self.subTest(domain_names=names), self.assertRaisesRegex(ValueError, "domain_names"):
                 self.payload["domain_names"] = names
-                cli_domains()
+                self.cli_domains(self.payload)
 
     def test_every_supported_domain_enforces_its_unified_validity_mask(self):
         for domain_name in sorted(self.contract.domain_ids):
