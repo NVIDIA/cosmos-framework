@@ -72,6 +72,11 @@ DOCKER_FAILURE_RE = re.compile(
 )
 
 SKILLS_DIR = PurePosixPath(".agents/skills")  # shipped skills, relative to the checkout root
+# Trusted adapters can declare shared files/directories relative to SKILLS_DIR.
+# The same rules drive diff expansion and the proof required to reuse a published case.
+SKILL_DEPENDENCIES: dict[str, dict[str, tuple[str, ...]]] = {}  # path -> consumer skill -> case globs
+MAX_DEFINITION_BYTES = 4 * 1024**2  # same limit as runner_preflight.py
+MATRIX_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,199}")
 CANARY_SKILL = "cosmos3-ci-smoke"
 CANARY_DIR = PurePosixPath(".github/scripts/skill_eval") / CANARY_SKILL  # CI-only smoke skill, never shipped
 # Where the cell jobs run (.github/skill-eval.yml; the plan writes the labels into every matrix entry's `runs_on`):
@@ -355,18 +360,30 @@ class SkillVersion:
     tree_sha: str | None = None
     equivalent_commits: list[str] = field(default_factory=list)
     group_id: str = ""
+    # The evaluator's content hash covers the skill (including eval.config), but not its external inputs.
+    # A commit with only some inputs identical can still supply the cases that do not use the changed paths.
+    dependency_shas: dict[str, str | None] = field(default_factory=dict)
+    compatible_cases: dict[str, list[str]] = field(default_factory=dict)
 
     @classmethod
     def of_commit(cls, sha: str) -> SkillVersion:
         """A version known only by its commit (a plan without a block for the skill): matches that sha alone."""
         return cls(content_sha256="", equivalent_commits=[sha])
 
-    def matches(self, run: Mapping) -> bool:
-        """Is this catalog run an evaluation of this skill version? (content sha, else an equivalent commit)"""
+    def matches(self, run: Mapping, case: str | None = None) -> bool:
+        """A group needs full equivalence. Individual cells may have fewer dependencies."""
         skill_block = run.get("skill") if isinstance(run.get("skill"), dict) else {}
+        sha = skill_block.get("commit_sha")
+        if self.dependency_shas:
+            # A content match alone cannot prove that any shared file was the same.
+            if skill_block.get("content_sha256") and skill_block["content_sha256"] != self.content_sha256:
+                return False
+            return isinstance(sha, str) and (
+                sha in self.equivalent_commits or case in self.compatible_cases.get(sha, [])
+            )
         if self.content_sha256 and skill_block.get("content_sha256") == self.content_sha256:
             return True
-        return skill_block.get("commit_sha") in self.equivalent_commits
+        return sha in self.equivalent_commits
 
     def to_dict(self) -> dict:
         return {
@@ -374,6 +391,8 @@ class SkillVersion:
             "tree_sha": self.tree_sha,
             "equivalent_commits": list(self.equivalent_commits),
             "group_id": self.group_id,
+            "dependency_shas": self.dependency_shas,
+            "compatible_cases": self.compatible_cases,
         }
 
     @classmethod
@@ -383,6 +402,8 @@ class SkillVersion:
             tree_sha=str(data["tree_sha"]) if data.get("tree_sha") else None,
             equivalent_commits=[str(sha) for sha in data.get("equivalent_commits") or []],
             group_id=str(data.get("group_id") or ""),
+            dependency_shas=dict(data.get("dependency_shas") or {}),
+            compatible_cases=dict(data.get("compatible_cases") or {}),
         )
 
 
@@ -400,6 +421,10 @@ class RunInfo:
     # per skill (filled by the plan, carried by the plan JSON): content/tree sha, equivalent commits, group id
     versions: dict[str, SkillVersion] = field(default_factory=dict)
     group_override: str | None = None  # `--group` / `group=<id>`: one dashboard group for every skill of this run
+    # Keep the plan's environment for subsequent dashboard refreshes, including the report-only checkout.
+    image: str | None = None
+    codex_model: str | None = None
+    cursor_model: str | None = None
 
     @property
     def sha7(self) -> str:
@@ -443,7 +468,7 @@ class RunInfo:
     def is_pr_marker(self, body: object) -> bool:
         """Does `body` start with a skill-eval marker of this PR (this or another head sha, or the legacy form)?"""
         first = str(body or "").split("\n", 1)[0]
-        return first.startswith(self.pr_marker_prefix) and first[len(self.pr_marker_prefix):].startswith((":", " -->"))
+        return first.startswith(self.pr_marker_prefix) and first[len(self.pr_marker_prefix) :].startswith((":", " -->"))
 
     @property
     def owner_line(self) -> str:
@@ -542,6 +567,7 @@ class Cell:
     # later refresh_from_catalog may show another run's newer result in an own cell (CACHED); the header's
     # `(n selected, m reused)`, the progress line's `reused` and the plan print count the decision, so they do not drift
     job: bool | None = None
+    first_attempt: str | None = None
 
     @property
     def is_job(self) -> bool:
@@ -554,6 +580,7 @@ class Cell:
         """Show this published result (status, link, run id, time) in the given state; the reason is cleared."""
         self.state, self.status, self.url, self.reason = state, result.status, result.url, None
         self.run_id, self.created_at = result.run_id, result.created_at or None
+        self.first_attempt = result.first_attempt
 
     @property
     def finished(self) -> bool:
@@ -591,9 +618,44 @@ class SkillPlan:
         return self.case_gpus.get(case, self.gpus)
 
 
+def matrix_identifier(value: object) -> str:
+    """Validate before using candidate text in paths, logs, requests or matrix outputs."""
+    if not isinstance(value, str) or not MATRIX_IDENTIFIER.fullmatch(value):
+        raise OrchestrationError("unsafe or missing matrix identifier")
+    return value
+
+
+def validate_definition(path: Path) -> None:
+    """No links in a definition's directory chain, including broken links and links to another skill."""
+    if path.resolve() != path.absolute() or (
+        path.exists() and (not path.is_file() or path.stat().st_size > MAX_DEFINITION_BYTES)
+    ):
+        raise OrchestrationError("expected a regular skill definition of at most 4 MiB without symlinks")
+
+
+def validate_skill_sources(checkout: Path) -> None:
+    """Check the shipped roots before reading definitions or hashing candidate scripts and shared assets."""
+    root = checkout.resolve()
+    for relative in (SKILLS_DIR, CANARY_DIR):
+        directory = root / relative
+        if directory.resolve() != directory:
+            raise OrchestrationError("symlink in skill root")
+        if not directory.exists():
+            continue
+
+        def unreadable(_error: OSError) -> None:
+            raise OrchestrationError("cannot inspect candidate skill inputs")
+
+        for parent, dirs, files in os.walk(directory, onerror=unreadable):
+            if any((Path(parent) / name).is_symlink() for name in dirs + files):
+                raise OrchestrationError("symlink in candidate skill inputs")
+            for name in {"SKILL.md", "eval.config"}.intersection(dirs + files):
+                validate_definition(Path(parent) / name)
+
+
 def skill_dir(skill: str, *, canary: bool = False) -> PurePosixPath:
     """Skill directory relative to the checkout root (= its path under /workspace/skill-source in the container)."""
-    return CANARY_DIR if canary else SKILLS_DIR / skill
+    return CANARY_DIR if canary else SKILLS_DIR / matrix_identifier(skill)
 
 
 def eval_config_path(checkout: Path, skill: str, *, canary: bool = False) -> Path:
@@ -602,6 +664,7 @@ def eval_config_path(checkout: Path, skill: str, *, canary: bool = False) -> Pat
 
 def load_skill_plan(checkout: Path, skill: str, *, canary: bool = False) -> SkillPlan:
     path = eval_config_path(checkout, skill, canary=canary)
+    validate_definition(path)
     relative = path.relative_to(checkout)
     if not path.parent.parent.is_dir():
         reason = f"`{relative.parent.parent}` does not exist at this head (deleted or renamed)"
@@ -615,7 +678,9 @@ def load_skill_plan(checkout: Path, skill: str, *, canary: bool = False) -> Skil
     evals = data.get("evals") if isinstance(data, dict) else None
     if not isinstance(evals, list):
         return SkillPlan(skill, canary=canary, skipped_reason=f"`{relative}` has no `evals` list")
-    cases = [str(entry["id"]) for entry in evals if isinstance(entry, dict) and entry.get("id")]
+    cases = [matrix_identifier(entry.get("id") if isinstance(entry, dict) else None) for entry in evals]
+    if not cases or len(cases) != len(set(cases)):
+        raise OrchestrationError(f"{relative}: expected a nonempty list of unique case IDs")
 
     def whole(value: object) -> int | None:
         return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
@@ -629,10 +694,25 @@ def load_skill_plan(checkout: Path, skill: str, *, canary: bool = False) -> Skil
     return SkillPlan(skill, cases=cases, canary=canary, gpus=gpus, case_gpus=case_gpus)
 
 
-def load_skill_plans(checkout: Path, skills: list[str], *, smoke: bool = True) -> list[SkillPlan]:
+def scoped_plan(plan: SkillPlan, patterns: set[str]) -> SkillPlan:
+    """Restrict a dependency-only change to the affected cases, preserving eval.config order and GPU counts."""
+    if plan.skipped_reason or "*" in patterns:
+        return plan
+    cases = [case for case in plan.cases if any(fnmatch.fnmatchcase(case, p) for p in patterns)]
+    if not cases:
+        raise OrchestrationError(f"{plan.name}: no cases match shared input rules {sorted(patterns)}")
+    log(f"{plan.name}: dependent cases: {', '.join(cases)}")
+    return replace(plan, cases=cases)
+
+
+def load_skill_plans(
+    checkout: Path, skills: list[str] | Mapping[str, set[str]], *, smoke: bool = True
+) -> list[SkillPlan]:
     """Plans for the canary (first, when it runs) followed by the given shipped skills, in order."""
     plans = [load_skill_plan(checkout, CANARY_SKILL, canary=True)] if smoke else []
-    plans.extend(load_skill_plan(checkout, skill) for skill in skills)
+    for skill in skills:
+        plan = load_skill_plan(checkout, skill)
+        plans.append(scoped_plan(plan, skills[skill]) if isinstance(skills, Mapping) else plan)
     for plan in plans:
         label = f"canary {plan.name}" if plan.canary else f"skill {plan.name}"
         if plan.skipped_reason:
@@ -669,6 +749,7 @@ class CachedResult:
     group_id: str | None = None
     source_run_id: str | None = None  # source.github.run_id: the Actions run that published it
     image: str | None = None  # manifest `env.image`: the evaluator image that produced the result (0.3.3+ manifests)
+    first_attempt: str | None = None
     model: str | None = None  # manifest `backends[].model` for this backend: the agent model that ran the cell
 
 
@@ -736,6 +817,20 @@ def _backend_result(run: dict, case: str, backend: str) -> tuple[str, str | None
     return None
 
 
+def first_attempt(report: dict, case: str, backend: str) -> str | None:
+    """Select only the matching backend. A legacy PASS has no known first-attempt mark."""
+    for item in report.get("cases") or []:
+        if not isinstance(item, dict) or item.get("case_id") != case:
+            continue
+        for arm in item.get("backends") or []:
+            if not isinstance(arm, dict) or arm.get("backend") != backend:
+                continue
+            execution = arm.get("execution")
+            value = (execution if isinstance(execution, dict) else arm).get("first_attempt")
+            return value if value in ("PASS", "FAIL") else None
+    return None
+
+
 def _run_result(run: dict, case: str, backend: str, dashboard: str) -> CachedResult | None:
     """The cell's result inside one catalog run, or None when the run does not contain the cell."""
     if not run.get("run_id"):
@@ -765,6 +860,7 @@ def _run_result(run: dict, case: str, backend: str, dashboard: str) -> CachedRes
         source_run_id=str(github["run_id"]) if github.get("run_id") else None,
         image=str(env["image"]) if env.get("image") else None,
         model=model,
+        first_attempt=first_attempt(run, case, backend),
     )
 
 
@@ -778,7 +874,7 @@ def newest_result(
     """Newest run of this skill version (content sha or an equivalent commit) that contains the cell, any status."""
     best: CachedResult | None = None
     for run in runs:
-        if not version.matches(run):
+        if not version.matches(run, case):
             continue
         candidate = _run_result(run, case, backend, dashboard)
         if candidate is not None and _newer(candidate, best):
@@ -786,10 +882,23 @@ def newest_result(
     return best
 
 
-def reportless_streak(runs: list[dict], version: SkillVersion, case: str, backend: str, dashboard: str) -> int:
+def reportless_streak(
+    runs: list[dict],
+    version: SkillVersion,
+    case: str,
+    backend: str,
+    dashboard: str,
+    config: Config | RunInfo | None = None,
+) -> int:
     """How many of the cell's newest version-matching results in a row ended without a report (NO-REPORT / ERROR,
     or a pre-v2 FAIL whose verdict says NO-REPORT). Stops at the first PASS / FAIL / PARTIAL."""
-    results = [r for r in (_run_result(run, case, backend, dashboard) for run in runs if version.matches(run)) if r]
+    results = [
+        r
+        for run in runs
+        if version.matches(run, case)
+        and (r := _run_result(run, case, backend, dashboard))
+        and not environment_mismatch(r, backend, config)
+    ]
     results.sort(key=lambda r: _created_at_key(r.created_at), reverse=True)
     streak = 0
     for result in results:
@@ -837,19 +946,25 @@ def reusable(result: CachedResult | None, cacheable: frozenset[str]) -> bool:
     return result is not None and result.status in cacheable and result.verdict not in (NO_REPORT, ERROR_STATUS)
 
 
-def environment_mismatch(result: CachedResult, backend: str, config: Config | None) -> str | None:
+def environment_mismatch(result: CachedResult, backend: str, config: Config | RunInfo | None) -> str | None:
     """Why a published result may not stand in for a run in the current environment: the evaluator image or the
     agent model configured for the backend differs from what produced it (`.github/skill-eval.yml`, the repository
     variables). None when both agree, when no config is at hand, or when the manifest predates the fields (no
     `env.image` before evaluator 0.3.3; a backend without a configured model is matched on skill content only)."""
+    return _environment_change(result.image, result.model, backend, config)
+
+
+def _environment_change(
+    image: str | None, model: str | None, backend: str, config: Config | RunInfo | None
+) -> str | None:
     if config is None:
         return None
     reasons = []
-    if result.image and config.image and result.image != config.image:
-        reasons.append(f"image {result.image.rsplit(':', 1)[-1]} → {config.image.rsplit(':', 1)[-1]}")
+    if image and config.image and image != config.image:
+        reasons.append(f"image {image.rsplit(':', 1)[-1]} → {config.image.rsplit(':', 1)[-1]}")
     configured = {"codex": config.codex_model, "cursor": config.cursor_model}.get(backend)
-    if configured and result.model and result.model != configured:
-        reasons.append(f"{backend} model {result.model} → {configured}")
+    if configured and model and model != configured:
+        reasons.append(f"{backend} model {model} → {configured}")
     return ", ".join(reasons) or None
 
 
@@ -886,10 +1001,14 @@ def find_run_result(
         started_at = started_at.replace(tzinfo=timezone.utc)
     for run in runs:
         skill_block = run.get("skill") if isinstance(run.get("skill"), dict) else {}
-        if not info.version_for(str(skill_block.get("name") or "")).matches(run):
+        if not info.version_for(str(skill_block.get("name") or "")).matches(run, case):
             continue
         candidate = _run_result(run, case, backend, info.dashboard)
-        if candidate is None or _created_at_key(candidate.created_at) < started_at:
+        if (
+            candidate is None
+            or _created_at_key(candidate.created_at) < started_at
+            or environment_mismatch(candidate, backend, info)
+        ):
             continue
         if _newer(candidate, best):
             best = candidate
@@ -922,7 +1041,7 @@ def apply_cache(
             continue
         version = info.version_for(cell.skill)
         newest = newest_result(catalogs[cell.skill], version, cell.case, cell.backend, info.dashboard)
-        mismatch = environment_mismatch(newest, cell.backend, config) if newest is not None else None
+        mismatch = environment_mismatch(newest, cell.backend, config or info) if newest is not None else None
         if mismatch:
             # the same skill content, evaluated by another image or model: not evidence for this environment
             cell.env_changed = mismatch
@@ -935,7 +1054,9 @@ def apply_cache(
             cell.adopt(newest, CellState.CACHED)
             log(f"reused {cell.label}: {newest.status} {newest.url}")
         elif newest is not None:
-            streak = reportless_streak(catalogs[cell.skill], version, cell.case, cell.backend, info.dashboard)
+            streak = reportless_streak(
+                catalogs[cell.skill], version, cell.case, cell.backend, info.dashboard, config or info
+            )
             if streak >= MAX_REPORTLESS_ATTEMPTS and not options.force and not options.cells:
                 # Three report-less results in a row for the same skill content: another automatic re-run would most
                 # likely produce a fourth. The cell keeps its latest status in the matrix and the counts; an explicit
@@ -952,7 +1073,7 @@ def apply_cache(
             )
     # the not-selected cells take the version's newest result (same catalogs: no further GET) — the first comment of a
     # partial run is complete for everything published so far, including a concurrent run's cells
-    refresh_from_catalog(cells, info, catalogs, at_plan=True)
+    refresh_from_catalog(cells, info, catalogs, at_plan=True, config=config)
     for cell in cells:  # the decision, recorded: a later refresh may show another run's result in a cell that ran
         cell.job = cell.state is CellState.QUEUED
     return sum(1 for cell in cells if cell.state is CellState.CACHED)
@@ -973,7 +1094,12 @@ def _catalog_created_at(runs: list[dict], run_id: str) -> str | None:
 
 
 def refresh_from_catalog(
-    cells: list[Cell], info: RunInfo, catalogs: Mapping[str, list[dict]], *, at_plan: bool = False
+    cells: list[Cell],
+    info: RunInfo,
+    catalogs: Mapping[str, list[dict]],
+    *,
+    at_plan: bool = False,
+    config: Config | None = None,
 ) -> int:
     """Newest result per cell, like the dashboard group: every cell this run is not about to run shows the skill
     version's newest published result for it, whichever run produced it — at every update, not only at plan time.
@@ -999,7 +1125,7 @@ def refresh_from_catalog(
         if runs is None:
             continue
         newest = newest_result(runs, info.version_for(cell.skill), cell.case, cell.backend, info.dashboard)
-        if newest is None:
+        if newest is None or environment_mismatch(newest, cell.backend, config or info):
             continue
         if cell.state is CellState.SKIPPED:
             cell.adopt(newest, CellState.CACHED)
@@ -1296,21 +1422,38 @@ class GitHubApi:
 # ---------------------------------------------------------------------------
 
 
-def skills_in_paths(paths: Iterable[str]) -> list[str]:
-    """Sorted skill names owning the given repo-relative paths (`.agents/skills/<name>/...`).
-
-    The canary's name is reserved: a leftover copy under .agents/skills is never a shipped skill.
-    """
-    depth = len(SKILLS_DIR.parts)
-    names: set[str] = set()
+def targets_in_paths(paths: Iterable[str]) -> dict[str, set[str]]:
+    """Union the cases affected by the changed paths. An ordinary in-skill edit covers the whole skill."""
+    targets: dict[str, set[str]] = {}
+    shared = set()
     for path in paths:
-        parts = PurePosixPath(path).parts
-        if len(parts) > depth + 1 and parts[:depth] == SKILLS_DIR.parts:  # a file *inside* the skill directory
-            names.add(parts[depth])
-    if CANARY_SKILL in names:
-        names.discard(CANARY_SKILL)
+        file = PurePosixPath(path)
+        if not file.is_relative_to(SKILLS_DIR):
+            continue
+        relative = file.relative_to(SKILLS_DIR)
+        owner = matrix_identifier(relative.parts[0]) if len(relative.parts) > 1 else None
+        for source in (relative, *relative.parents):
+            consumers = SKILL_DEPENDENCIES.get(str(source))
+            if consumers:
+                shared.add(str(source))
+                if owner in consumers:  # the rule also specifies which of the owner's cases use this helper
+                    owner = None
+        if owner:
+            targets.setdefault(owner, set()).add("*")
+    for source in sorted(shared):
+        consumers = SKILL_DEPENDENCIES[source]
+        log(f"shared input {SKILLS_DIR / source} affects {', '.join(consumers)}")
+        for name, globs in consumers.items():
+            targets.setdefault(name, set()).update(globs)
+    if CANARY_SKILL in targets:
+        del targets[CANARY_SKILL]
         warn(f"ignoring {SKILLS_DIR / CANARY_SKILL}: the canary lives in {CANARY_DIR} and is never a shipped skill")
-    return sorted(names)
+    return dict(sorted(targets.items()))
+
+
+def skills_in_paths(paths: Iterable[str]) -> list[str]:
+    """Sorted names of the changed skills and consumers of changed shared inputs."""
+    return list(targets_in_paths(paths))
 
 
 def compare_changed_paths(api: GitHubApi, base_sha: str, head_sha: str) -> list[str] | None:
@@ -1408,10 +1551,10 @@ def detect_changed_skills(info: RunInfo, checkout: Path, api: GitHubApi | None) 
     return skills
 
 
-def select_plan(
+def select_targets(
     config: Config, info: RunInfo, checkout: Path, api: GitHubApi | None, *, with_smoke: bool = False
-) -> tuple[list[str], bool]:
-    """(shipped skills to evaluate, run the canary?).
+) -> tuple[dict[str, set[str]], bool]:
+    """(shipped skills and case patterns to evaluate, run the canary?).
 
     Skills: the config's explicit `skills:` list, otherwise detection from the PR diff. Canary: off unless the
     trigger said `with-smoke`; `smoke: true|false` in the config beats both (always / never). Whether the PR
@@ -1419,9 +1562,9 @@ def select_plan(
     """
     if config.skills is None:
         paths = changed_paths(info, checkout, api)
-        skills = skills_in_paths(paths)
+        targets = targets_in_paths(paths)
         touched = "yes" if canary_touched(paths) else "no"
-        log(f"skills touched: {', '.join(skills) or 'none'}; canary touched: {touched} (informational)")
+        log(f"skills touched: {', '.join(targets) or 'none'}; canary touched: {touched} (informational)")
     else:
         skills = list(dict.fromkeys(config.skills))
         if CANARY_SKILL in skills:
@@ -1430,6 +1573,7 @@ def select_plan(
                 f"`skills:` lists {CANARY_SKILL}: the canary is controlled by the trigger (`with-smoke` / `smoke-only`)"
                 " and `smoke:`, not by `skills:` — ignored there"
             )
+        targets = {name: {"*"} for name in skills}
         log(
             f"skills from the config's explicit `skills:` list (PR diff detection skipped): {', '.join(skills) or 'none'}"
         )
@@ -1442,7 +1586,14 @@ def select_plan(
         if with_smoke and not config.smoke:
             why += " wins over the trigger argument `with-smoke`"
     log(f"canary {CANARY_SKILL}: {'on' if run_canary else 'off'} ({why})")
-    return skills, run_canary
+    return targets, run_canary
+
+
+def select_plan(
+    config: Config, info: RunInfo, checkout: Path, api: GitHubApi | None, *, with_smoke: bool = False
+) -> tuple[list[str], bool]:
+    targets, canary = select_targets(config, info, checkout, api, with_smoke=with_smoke)
+    return list(targets), canary
 
 
 def select_skills(config: Config, info: RunInfo, checkout: Path, api: GitHubApi | None) -> list[str]:
@@ -1504,13 +1655,28 @@ def anchored_group(runs: list[dict], version: SkillVersion, info: RunInfo) -> st
     material, not this PR's history.
     """
     prefix = f"{PR_GROUP_PREFIX}{info.pr_number}-"
-    best: dict | None = None
+    # One run per cell is typical. A compatible backend in a group must not mask a changed backend in it.
+    incompatible: set[str] = set()
+    candidates = []
     for run in runs:
         group_id = run.get("group_id")
-        if not isinstance(group_id, str) or not group_id.startswith(prefix) or not version.matches(run):
+        if not isinstance(group_id, str) or not group_id.startswith(prefix):
             continue
-        if best is None or _created_at_key(run.get("created_at")) > _created_at_key(best.get("created_at")):
-            best = run
+        env = run.get("env") if isinstance(run.get("env"), dict) else {}
+        image = str(env.get("image") or "")
+        backends = [entry for entry in run.get("backends") or [] if isinstance(entry, dict)]
+        if not version.matches(run) or any(
+            _environment_change(image, entry.get("model"), str(entry.get("backend")), info)
+            for entry in backends or [{}]
+        ):
+            incompatible.add(group_id)
+        else:
+            candidates.append(run)
+    best = max(
+        (r for r in candidates if r["group_id"] not in incompatible),
+        key=lambda r: _created_at_key(r.get("created_at")),
+        default=None,
+    )
     return str(best["group_id"]) if best is not None else None
 
 
@@ -1524,22 +1690,45 @@ def resolve_skill_version(checkout: Path, info: RunInfo, plan: SkillPlan, runs: 
     content = skill_content_sha256(checkout / path)
     tree = skill_tree_sha(checkout, info.head_sha, path)
     equivalent = [info.head_sha]
+    consumers = {
+        str(SKILLS_DIR / source): {c for c in plan.cases if any(fnmatch.fnmatchcase(c, g) for g in rules[plan.name])}
+        for source, rules in SKILL_DEPENDENCIES.items()
+        if plan.name in rules and not (SKILLS_DIR / source).is_relative_to(path)
+    }
+    dependencies = {source: skill_tree_sha(checkout, info.head_sha, source) for source in consumers}
+    partial: dict[str, list[str]] = {}
     if tree is not None:
         seen = {info.head_sha}
         for run in runs:
             skill_block = run.get("skill") if isinstance(run.get("skill"), dict) else {}
             sha = skill_block.get("commit_sha")
-            if not isinstance(sha, str) or not sha or sha in seen:
+            if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40,64}", sha) or sha in seen:
                 continue
             seen.add(sha)
-            if skill_tree_sha(checkout, sha, path) == tree:
+            if skill_tree_sha(checkout, sha, path) != tree:
+                continue
+            changed = [
+                source
+                for source, oid in dependencies.items()
+                if not oid or skill_tree_sha(checkout, sha, source) != oid
+            ]
+            if not changed:
                 equivalent.append(sha)
-    version = SkillVersion(content, tree, equivalent)
+            else:
+                affected = set().union(*(consumers[source] for source in changed))
+                partial[sha] = [case for case in plan.cases if case not in affected]
+                log(
+                    f"{plan.name}: inputs differ from {sha[:7]}: {', '.join(changed)}; affected: {', '.join(sorted(affected)) or 'none of the planned cases'}"
+                )
+    version = SkillVersion(content, tree, equivalent, dependency_shas=dependencies, compatible_cases=partial)
     if info.group_override:
         version.group_id, origin = info.group_override, "set by group="
     else:
         anchored = anchored_group(runs, version, info)
         version.group_id = anchored or info.default_group
+        if not anchored and any(r.get("group_id") == info.default_group for r in runs):
+            # A new image/model on the same head must not overwrite the old group's marks.
+            version.group_id += f"-{info.run_id}-{info.run_attempt}"
         origin = "the PR's existing group for this skill version" if anchored else "new"
     log(
         f"{'canary' if plan.canary else 'skill'} {plan.name}: content {content[:7]} · tree {(tree or '-')[:7]}"
@@ -2086,7 +2275,18 @@ def build_launcher_env(base: Mapping[str, str], info: RunInfo, pull_request: dic
             "COSMOS_EVAL_GROUP_ID": info.group_override or info.default_group,  # per skill: launcher_env_for_cell
         }
     )
-    env.pop("GH_TOKEN", None)
+    for key in (
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "ACTIONS_RUNTIME_TOKEN",
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+        "GITHUB_ENV",
+        "GITHUB_PATH",
+        "GITHUB_OUTPUT",
+        "GITHUB_STEP_SUMMARY",
+        "GITHUB_STATE",
+    ):
+        env.pop(key, None)
     return env
 
 
@@ -2187,6 +2387,9 @@ def evaluate_outcome(cell: Cell, output_dir: Path, log_path: Path, returncode: i
         return
     url = published.get("url") or (f"{dashboard}/runs/{published['run_id']}/" if published.get("run_id") else None)
     cell.state, cell.status, cell.url = CellState.DONE, status, url
+    report = output_dir / cell.skill / "report.json"
+    if report.is_file() and not report.is_symlink() and report.stat().st_size <= 8 * 1024**2:
+        cell.first_attempt = first_attempt(read_published(report) or {}, cell.case, cell.backend)
     # the result's dashboard run id, to recognise it in the catalog later; its date is the catalog's to tell (today's
     # published.json carries no `created_at`, so the field stays None until the publisher provides one)
     cell.run_id = str(published["run_id"]) if published.get("run_id") else run_id_from_url(url)
@@ -2297,6 +2500,7 @@ class Deps:
     now: Callable[[], datetime] = utc_now
     comment_interval_s: float = COMMENT_MIN_INTERVAL_S
     cell_timeout_s: float = CELL_TIMEOUT_S
+    before_launch: Callable[[], None] | None = None
 
 
 class RunnerUnavailable(Exception):
@@ -2472,6 +2676,7 @@ def execute_cell(
     Returns the number of retries (0 or 1). Raises RunnerUnavailable when the docker check fails before the retry.
     """
     workdir = config.workdir / info.sha7
+    deadline = deps.clock() + deps.cell_timeout_s
     _attempt_cell(cell, index, workdir, config, checkout, info, deps, launcher_env, fake_launcher, on_update)
     if cell.state is not CellState.ERROR:
         return 0
@@ -2481,7 +2686,21 @@ def execute_cell(
     warn(f"{cell.label}: docker failure on the first attempt — checking the runner and retrying once")
     if not preflight.ensure():
         raise RunnerUnavailable(preflight.last_error)
-    _attempt_cell(cell, index, workdir, config, checkout, info, deps, launcher_env, fake_launcher, on_update)
+    remaining = deadline - deps.clock()
+    if remaining <= 0:
+        return 0
+    _attempt_cell(
+        cell,
+        index,
+        workdir,
+        config,
+        checkout,
+        info,
+        replace(deps, cell_timeout_s=remaining),
+        launcher_env,
+        fake_launcher,
+        on_update,
+    )
     if cell.state is CellState.ERROR:
         cell.reason = f"{cell.reason} (after 1 retry)"
     return 1
@@ -2507,6 +2726,8 @@ def _attempt_cell(
     cell.run_id = cell.created_at = None
     log(f"start {cell.label} -> {output_dir}")
     on_update()
+    if deps.before_launch:
+        deps.before_launch()
     started = deps.clock()
     if fake_launcher:
         returncode: int | None = fake_launch(cell, output_dir, log_path, info.dashboard, index, deps.sleep)
@@ -2519,6 +2740,10 @@ def _attempt_cell(
         )
     cell.duration_s = deps.clock() - started
     evaluate_outcome(cell, output_dir, log_path, returncode, info.dashboard)
+    if deps.before_launch:
+        log(f"end {cell.label}: {cell.status or 'launcher error'} in {cell.duration_s:.0f}s")
+        on_update()
+        return
     provenance = key_provenance(read_log_head(log_path))
     if provenance:
         log(f"{cell.label}: {provenance}")
@@ -2563,6 +2788,9 @@ def plan_to_dict(
             "dashboard": info.dashboard,
             "base_sha": info.base_sha,
             "group_override": info.group_override,
+            "image": info.image,
+            "codex_model": info.codex_model,
+            "cursor_model": info.cursor_model,
         },
         "skills": {name: version.to_dict() for name, version in info.versions.items()},
         "backends": list(backends),
@@ -2580,6 +2808,7 @@ def plan_to_dict(
                 "status": cell.status,
                 "url": cell.url,
                 "reason": cell.reason,
+                **({"first_attempt": cell.first_attempt} if cell.first_attempt else {}),
                 "dashboard_run_id": cell.run_id,  # of the result shown — not the Actions run
                 "created_at": cell.created_at,
                 "job": cell.job,  # the plan's decision: True = this run executes the cell
@@ -2614,6 +2843,9 @@ def plan_from_dict(
                 if isinstance(block, dict)
             },
             group_override=str(raw["group_override"]) if raw.get("group_override") else None,
+            image=raw.get("image"),
+            codex_model=raw.get("codex_model"),
+            cursor_model=raw.get("cursor_model"),
         )
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise OrchestrationError(f"plan: bad `info`/`skills` block ({exc})") from exc
@@ -2934,6 +3166,9 @@ def write_cell_result(results_dir: Path, info: RunInfo, cell: Cell) -> Path:
     path = results_dir / f"{cell.name}.json"
     payload = {
         "schema": RESULT_SCHEMA,
+        "repo": info.repo,
+        "pr_number": info.pr_number,
+        "first_attempt": cell.first_attempt,
         "label": cell.label,
         "skill": cell.skill,
         "backend": cell.backend,
@@ -3128,19 +3363,29 @@ def prepare_matrix(
     """
     if options.invalid_selection:
         raise OrchestrationError(invalid_selection_message(options))
+    validate_skill_sources(checkout)
     if options.scope == "smoke":
         log(f"scope smoke (smoke-only): only the canary {CANARY_SKILL} runs, skill detection skipped")
-        skills, run_canary = [], True
+        targets, run_canary = {}, True
     else:
-        skills, run_canary = select_plan(config, info, checkout, api, with_smoke=options.with_smoke)
-    plans = load_skill_plans(checkout, skills, smoke=run_canary)
+        targets, run_canary = select_targets(config, info, checkout, api, with_smoke=options.with_smoke)
+    plans = load_skill_plans(checkout, targets, smoke=run_canary)
+    cells = build_cells(plans, config.backends)
+    for backend in config.backends:
+        matrix_identifier(backend)
+    if len({c.name for c in cells}) != len(cells) or any(len(c.name) > 240 for c in cells):
+        raise OrchestrationError("duplicate or overlong matrix artifact name")
+    for pattern in options.cells:
+        selector = TriggerOptions(cells=[pattern])
+        if not any(selector.selects(cell) for cell in cells):
+            raise OrchestrationError(f"cells={pattern} matches no planned skill/backend/case")
     catalogs = {
         plan.name: fetch_catalog(info.dashboard, plan.name, deps.urlopen, sleep=deps.sleep)
         for plan in plans
         if not plan.skipped_reason
     }
+    info = replace(info, image=config.image, codex_model=config.codex_model, cursor_model=config.cursor_model)
     info = replace(info, versions=resolve_skill_versions(checkout, info, plans, catalogs))
-    cells = build_cells(plans, config.backends)
     hits = apply_cache(cells, info, deps.urlopen, sleep=deps.sleep, catalogs=catalogs, options=options, config=config)
     return info, plans, cells, hits
 
@@ -3157,8 +3402,10 @@ def mode_plan(args: argparse.Namespace, deps: Deps) -> int:
     )
     api = _open_github(args, deps, info)
     log(f"plan: PR #{info.pr_number} · sha {info.sha7} · run {info.run_id} · {describe_trigger(options)}")
+    if args.defer_publish:
+        check_current_pull(api, info, deps.environ, checkout)
     if options.invalid_selection:  # a typo in `cells=` must not launch the whole matrix: say so on the PR, then stop
-        if api is not None:
+        if api is not None and not args.defer_publish:
             api.create_issue_comment(int(info.pr_number), invalid_selection_message(options))
         raise OrchestrationError(invalid_selection_message(options))
     info, plans, cells, hits = prepare_matrix(config, info, checkout, api, deps, options)
@@ -3216,6 +3463,8 @@ def mode_plan(args: argparse.Namespace, deps: Deps) -> int:
     if output_path:
         append_outputs(Path(output_path), outputs)
     print_plan(plans, cells, info)
+    if args.defer_publish:
+        return 0
     if api is None:
         body = render_comment(
             info,
@@ -3245,6 +3494,96 @@ def _load_plan_for(
     return plan_from_dict(load_plan(args.plan))
 
 
+def check_current_pull(
+    api: GitHubApi | None, info: RunInfo, env: Mapping[str, str], checkout: Path | None = None
+) -> dict:
+    """Check the gate identity again before planning or consuming a runner."""
+    if (
+        api is None
+        or info.repo != env.get("GITHUB_REPOSITORY")
+        or info.server_url != env.get("GITHUB_SERVER_URL")
+        or str(info.pr_number) != env.get("PR_NUMBER")
+        or info.head_sha != env.get("HEAD_SHA")
+        or info.run_id != env.get("GITHUB_RUN_ID")
+    ):
+        raise OrchestrationError("workflow and PR identities differ")
+    if checkout is not None and git_head(checkout) != info.head_sha:
+        raise OrchestrationError("checkout differs from the authorized PR head")
+    pr = api.get_pull(info.pr_number)
+    if pr.get("state") != "open" or pr["head"]["repo"]["full_name"] != info.repo or pr["head"]["sha"] != info.head_sha:
+        raise OrchestrationError("PR closed, forked or updated since the gate")
+    return pr
+
+
+def probe_route(config: Config, backend: str, env: Mapping[str, str]) -> None:
+    """Optional operator-installed generation and judging check, never a command supplied by the PR."""
+    configured = env.get("COSMOS_SKILL_EVAL_ROUTE_PROBE")
+    if not configured:
+        return
+    probe = Path(configured)
+    try:
+        if not probe.is_absolute() or not probe.is_file() or probe.resolve() != probe:
+            raise OrchestrationError("invalid route probe path")
+        for path in (probe, *probe.parents):
+            st = path.stat()
+            if st.st_uid or st.st_mode & 0o022:
+                raise OrchestrationError("route probe and parents must be protected and root-owned")
+        model = {"codex": config.codex_model, "cursor": config.cursor_model}.get(backend)
+        subprocess.run(
+            [str(probe), backend, model or "", config.image],
+            env={"PATH": "/usr/bin:/bin"},
+            cwd="/",
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=45,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise OrchestrationError("generation or judge route unavailable, check the runner probe") from None
+
+
+def check_backend_health(api: GitHubApi, info: RunInfo, backend: str, attempt: str) -> None:
+    """Stop spending GPU time after two operational failures on this route. Scored FAILs exit successfully."""
+    try:
+        jobs = api.list_run_jobs(info.run_id)
+    except (GitHubApiError, ValueError):
+        warn("job history unavailable, relying on runner preflight")
+        return
+    outcomes = []
+    for job in jobs:
+        name = str(job.get("name", ""))
+        if not name.startswith(JOB_NAME_PREFIX) or not job.get("completed_at"):
+            continue
+        parts = name[len(JOB_NAME_PREFIX) :].split("/")
+        if len(parts) != 3 or parts[1] != backend or str(job.get("run_attempt")) != attempt:
+            continue
+        if job.get("conclusion") in ("success", "failure", "timed_out"):
+            outcomes.append((job["completed_at"], job["conclusion"]))
+    if len(outcomes) >= 2 and all(c != "success" for _, c in sorted(outcomes)[-2:]):
+        raise OrchestrationError(
+            "two recent infrastructure failures on this backend; inspect logs, then retry a canary"
+        )
+
+
+def public_result(info: RunInfo, cell: Cell) -> None:
+    """Keep untrusted log lines, provenance, timestamps and arbitrary URLs out of public artifacts."""
+    cell.created_at = None
+    if cell.first_attempt not in (PASS, FAIL):
+        cell.first_attempt = None
+    if (
+        cell.state is CellState.DONE
+        and cell.status in KNOWN_STATUSES
+        and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,199}", cell.run_id or "")
+    ):
+        expected = f"{info.dashboard}/runs/{cell.run_id}"
+        if cell.url in (expected, expected + "/"):
+            cell.reason = None
+            return
+    cell.status = cell.url = cell.run_id = cell.first_attempt = None
+    cell.state, cell.reason = CellState.ERROR, "launcher error or invalid report; inspect the runner log"
+
+
 def mode_cell(args: argparse.Namespace, deps: Deps) -> int:
     """Run exactly one cell of the plan on this runner and refresh the comment from the shared state."""
     config = load_config(args.config, deps.environ)
@@ -3270,7 +3609,18 @@ def mode_cell(args: argparse.Namespace, deps: Deps) -> int:
         raise OrchestrationError(f"launcher not found: {config.launcher}")
     check_checkout_head(checkout, info.head_sha)
     api = _open_github(args, deps, info)
-    if api is None:
+    if args.defer_publish:
+        pull_request = check_current_pull(api, info, deps.environ, checkout)
+
+        validate_skill_sources(checkout)
+
+        def authorize_launch() -> None:
+            check_backend_health(api, info, cell.backend, deps.environ["GITHUB_RUN_ATTEMPT"])
+            probe_route(config, cell.backend, deps.environ)
+            check_current_pull(api, info, deps.environ, checkout)
+
+        deps = replace(deps, before_launch=authorize_launch)
+    elif api is None:
         pull_request = synthetic_pull_request(info, deps.environ)
     else:
         try:
@@ -3283,6 +3633,8 @@ def mode_cell(args: argparse.Namespace, deps: Deps) -> int:
     preflight = Preflight(None, None) if args.fake_launcher else Preflight(config.docker_check, config.docker_repair)
 
     def refresh() -> None:
+        if args.defer_publish:
+            return
         try:
             if api is None:
                 body = render_comment(
@@ -3331,6 +3683,8 @@ def mode_cell(args: argparse.Namespace, deps: Deps) -> int:
         # Failing fast would let a runner with a dead docker eat the queue one cell per minute; the cell was held
         # for docker_wait_minutes instead, so the other runners kept draining the queue meanwhile.
         cell.state, cell.reason = CellState.ERROR, f"runner cannot reach docker — {preflight.last_error}"
+        if args.defer_publish:
+            public_result(info, cell)
         warn(f"{cell.label}: {cell.reason}")
         if args.results_dir is not None:
             write_cell_result(args.results_dir, info, cell)
@@ -3349,14 +3703,21 @@ def mode_cell(args: argparse.Namespace, deps: Deps) -> int:
             preflight=preflight,
             on_update=lambda: None,
         )
+    except OrchestrationError:
+        if args.defer_publish:
+            raise
+        cell.state, cell.reason = CellState.ERROR, "orchestration error"
+        retries = 0
     except RunnerUnavailable as exc:
         cell.state, cell.reason = CellState.ERROR, f"runner cannot reach docker — {exc}"
-        warn(f"{cell.label}: {cell.reason}")
         retries = 0
     except Exception as exc:  # disk full, unreadable log, ...: report it in the comment instead of a bare traceback
         cell.state, cell.reason = CellState.ERROR, f"orchestrator error: {type(exc).__name__}: {exc}"[:200]
-        warn(f"{cell.label}: {cell.reason}")
         retries = 0
+    if args.defer_publish:
+        public_result(info, cell)
+    if cell.state is CellState.ERROR:
+        warn(f"{cell.label}: {cell.reason}")
     if args.results_dir is not None:
         try:
             log(f"cell result written to {write_cell_result(args.results_dir, info, cell)}")
@@ -3368,6 +3729,8 @@ def mode_cell(args: argparse.Namespace, deps: Deps) -> int:
     # result of another run for this cell (refresh_from_catalog); the job log and exit code say what THIS cell did
     outcome = cell.status if cell.state is CellState.DONE else f"error: {cell.reason}"
     exit_code = 0 if cell.state is CellState.DONE else 1
+    if args.defer_publish and cell.status in (ERROR_STATUS, NO_REPORT):
+        exit_code = 1
     refresh()
     log(f"cell {cell.label}: {outcome}" + (" (retried once)" if retries else ""))
     return exit_code
@@ -3563,6 +3926,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--config", required=True, type=Path, help="path to .github/skill-eval.yml")
     parser.add_argument("--checkout", required=True, type=Path, help="repo root of the PR head checkout")
     parser.add_argument("--fake-launcher", action="store_true", help="use an internal stub instead of the launcher")
+    parser.add_argument(
+        "--defer-publish", action="store_true", help="plan/cell: read the PR, leave comments to the hosted publisher"
+    )
     parser.add_argument("--no-github", action="store_true", help="print comment bodies instead of calling GitHub")
     parser.add_argument("--dry-run", action="store_true", help="print the plan (cells, cache hits) and exit")
     return parser.parse_args(argv)
