@@ -346,7 +346,7 @@ The README's own "Run" command, quoted as text (retired `.ipynb`, no target here
 ## Variant 4 — Nano Transfer-Auto (multiview)
 
 Reference: [`references/quantize-transfer-auto.md`](references/quantize-transfer-auto.md). This variant is not a
-notebook. `cosmos_framework/quantization/transfer_auto.py` calibrates through the native `OmniInference.generate` on
+notebook. `cosmos_framework/quantization/transfer_auto.py` calibrates through the native `Inferencer` (the inference CLI path) on
 request JSONL files (7 cameras, all 35 steps), optionally searches the weight scales, and exports 504 linears to
 static E4M3 from the BF16 source. Three commands: `calibrate`, `search`, `export`
 (`python -m cosmos_framework.quantization.transfer_auto <command>`). Read the reference before the first command.

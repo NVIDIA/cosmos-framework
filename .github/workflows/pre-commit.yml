@@ -47,6 +47,11 @@ jobs:
           python ci/check_license_artifacts.py packages/transformers-cosmos3 "$RUNNER_TEMP/license-dist/transformers-cosmos3"
           uv build --no-sources --out-dir "$RUNNER_TEMP/license-dist/vllm-cosmos3" packages/vllm-cosmos3
           python ci/check_license_artifacts.py packages/vllm-cosmos3 "$RUNNER_TEMP/license-dist/vllm-cosmos3"
+      - name: Check NVIDIA/cosmos main skills against the framework checkout
+        run: |
+          GIT_LFS_SKIP_SMUDGE=1 git clone --branch main --filter=blob:none --depth 1 https://github.com/NVIDIA/cosmos.git "$RUNNER_TEMP/nvidia-cosmos"
+          git -C "$RUNNER_TEMP/nvidia-cosmos" rev-parse HEAD
+          python ci/check_docs_and_imports.py --external-skills-dir "$RUNNER_TEMP/nvidia-cosmos/skills"
       - name: Verify Ludus is excluded from the Docker build context
         run: |
           image_root="$RUNNER_TEMP/license-image-context"

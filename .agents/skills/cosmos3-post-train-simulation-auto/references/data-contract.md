@@ -59,7 +59,7 @@ window or opening paragraph. Include front-wide caption metadata for LiDAR-only
 training even when that camera is not in the selected RGB subset.
 
 Range `.tar` files use the sparse format consumed by
-`cosmos_framework.model.generator.tokenizers.lidar.preprocessing.load_prepared_lidar_video_3ch`.
+`cosmos_framework.data.tokenizer.lidar.preprocessing.load_prepared_lidar_video_3ch`.
 For each sweep, include these archive members:
 
 ```text
@@ -80,7 +80,7 @@ as if they were present. Use the projection described below, not arbitrary image
 indices. The [reference scene](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/reference-scene.md) shows the concrete
 filenames and native index, with an HF download and checksum instructions.
 
-Run `cosmos_framework.data.generator.local_simulation.auto_bundle` as shown in
+Run `cosmos_framework.datasets.generator.local_simulation.auto_bundle` as shown in
 the [post-training skill](../SKILL.md#prepare-a-local-training-bundle). It writes
 `manifest.json`, `samples.json`, `assets/` and `resources/tokenizer/` into a
 new directory. Inspect synchronized RGB/WSM overlays and a decoded training batch
