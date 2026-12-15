@@ -257,6 +257,24 @@ def test_cli_rejects_invalid_options_before_creating_any_file(
     assert not out.exists()
 
 
+def test_benchmark_validates_prior_receipt_but_never_skips_measured_passes(
+    tmp_path: Path, pipeline: RecordingPipeline
+) -> None:
+    request, out = _request(tmp_path), tmp_path / "out"
+    plain = runner.run_inference([request], out, pipeline=pipeline)[0]
+    assert plain.resume_key and len(pipeline.calls) == 1
+    measured = runner.run_inference([request], out, pipeline=pipeline, benchmark=True, warmup=1, num_iterations=2)[0]
+    assert measured.resume_key == plain.resume_key and len(pipeline.calls) == 4
+    assert runner.run_inference([request], out, pipeline=pipeline)[0] == plain
+    before = {path: path.read_bytes() for path in out.rglob("*") if path.is_file()}
+    with pytest.raises(ValueError, match="different request"):
+        runner.run_inference(
+            [request], out, pipeline=pipeline, benchmark=True, quantization_fp8_granularity="per_tensor"
+        )
+    assert len(pipeline.calls) == 4
+    assert before == {path: path.read_bytes() for path in out.rglob("*") if path.is_file()}
+
+
 def test_benchmark_passes_write_the_same_bytes_as_a_plain_run(tmp_path: Path, pipeline: RecordingPipeline) -> None:
     # REVIEW-15168 F8: the warmup / measured pass schedule changes when the outputs are written, never what.
     plain = runner.run_inference([_request(tmp_path)], tmp_path / "plain", pipeline=pipeline)[0]

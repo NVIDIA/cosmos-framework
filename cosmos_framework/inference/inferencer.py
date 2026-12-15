@@ -2465,7 +2465,9 @@ class Inferencer:
                     for index, sample in enumerate(samples):
                         assert sample.output_dir is not None
                         output_order[sample.output_dir] = index
-                    if requests is None and not (benchmark or profile or debug or warmup or num_iterations > 1):
+                    # Timing runs need the same receipt as ordinary runs, but must execute every scheduled pass.
+                    if requests is None:
+                        reuse_outputs = not (benchmark or profile or debug or warmup or num_iterations > 1)
                         identity = (
                             str(self.checkpoint_path),
                             self.revision,
@@ -2505,7 +2507,7 @@ class Inferencer:
                                 key.update(json.dumps((str(published), digest(path.resolve()))).encode())
                             resume_keys[sample.output_dir] = key.hexdigest()
                             cached = _completed_sample(sample, resume_keys[sample.output_dir])
-                            if cached is not None:
+                            if reuse_outputs and cached is not None:
                                 complete.add(sample.output_dir)
                                 if index % num_replicas == replica_id:
                                     resumed.append(cached)
