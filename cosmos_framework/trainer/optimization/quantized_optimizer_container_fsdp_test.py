@@ -51,7 +51,7 @@ def _model(mesh_shape=(2,), names=("dp_shard",)):
     from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
-    from cosmos_framework.utils.generator.quantized_optimizer_container_test import _Model
+    from cosmos_framework.trainer.optimization.quantized_optimizer_container_test import _Model
 
     model = _Model("cuda")
     mesh = init_device_mesh("cuda", mesh_shape, mesh_dim_names=names)

@@ -516,7 +516,7 @@ def test_policy_servers_report_effective_post_load_cudnn_flags(tmp_path: Path) -
                     config=SimpleNamespace(max_action_dim=64),
                     tensor_kwargs={"device": torch.device("cpu")},
                 )
-                return SimpleNamespace(model=model, setup_args=setup_args)
+                return SimpleNamespace(model=model, executor=SimpleNamespace(pipeline=model), setup_args=setup_args)
 
             with (
                 patch.object(robolab_server.torch.cuda, "is_available", return_value=True),
@@ -532,6 +532,7 @@ def test_policy_servers_report_effective_post_load_cudnn_flags(tmp_path: Path) -
                         cudnn_deterministic=cudnn_det,
                     )
                 )
+            assert svc.executor.pipeline is svc.model
             assert svc.cfg.cudnn_deterministic is cudnn_det
             assert svc.cfg.cudnn_benchmark is (not cudnn_det)
 
@@ -711,10 +712,10 @@ def test_module_dcp_hydra_composition_precedence_and_bracketed_overrides(
     pytest.importorskip("matplotlib", reason="Real Hydra training recipe composition requires training extras")
     pytest.importorskip("lerobot", reason="Real Hydra training recipe composition requires training extras")
 
+    from cosmos_framework.configs.base.config import Config
     from cosmos_framework.inference.args import OmniSetupOverrides
     from cosmos_framework.inference.common.config import deserialize_config_dict
     from cosmos_framework.inference.inference import OmniInference
-    from cosmos_framework.configs.base.config import Config
 
     monkeypatch.setenv("DROID_ROOT", str(tmp_path))
 
@@ -747,11 +748,12 @@ def test_module_dcp_hydra_composition_precedence_and_bracketed_overrides(
         set_up_scheduler_and_sampler=lambda: None,
     )
     fake_model.cuda = lambda: fake_model
+    fake_executor = SimpleNamespace(pipeline=fake_model, on_train_start=lambda: None)
 
     def capture_and_return_fake_model(model_cfg: Any, *, executor_config: Any = None, pipeline: Any = None) -> Any:
         if pipeline is not None:
             assert pipeline is fake_model
-            return fake_model
+            return fake_executor
         assert executor_config is not None
         seen_at_instantiate.append((bool(torch.backends.cudnn.deterministic), bool(torch.backends.cudnn.benchmark)))
         fake_model.config.max_action_dim = int(model_cfg.config.max_action_dim)
@@ -770,14 +772,18 @@ def test_module_dcp_hydra_composition_precedence_and_bracketed_overrides(
                 side_effect=capture_and_return_fake_model,
             ),
             patch("cosmos_framework.runtime.manifests.mot_checkpoint._load_model"),
-            patch("cosmos_framework.runtime.manifests.mot_checkpoint._reload_pretrained_reasoner_after_checkpoint_load"),
+            patch(
+                "cosmos_framework.runtime.manifests.mot_checkpoint._reload_pretrained_reasoner_after_checkpoint_load"
+            ),
             patch("cosmos_framework.inference.inference.Cosmos3OmniModel.before_load_model"),
             patch("cosmos_framework.inference.inference.Cosmos3OmniModel.after_load_model"),
             patch("cosmos_framework.inference.inference._configure_vae_compile"),
-            patch.object(OmniInference, "__init__", return_value=None),
+            patch.object(OmniInference, "__init__", return_value=None) as initialize,
         ):
             OmniInference._create(setup_args)
 
+        assert initialize.call_args.kwargs["model"] is fake_model
+        assert initialize.call_args.kwargs["executor"] is fake_executor
         assert seen_at_instantiate == [(expected_det, expected_bench)]
         assert bool(torch.backends.cudnn.deterministic) is expected_det
         assert bool(torch.backends.cudnn.benchmark) is expected_bench
@@ -844,3 +850,19 @@ def test_place_observation_video_nonzero_tail_returned_unchanged() -> None:
     video[:, 3] = 7
     out = robolab_server._place_observation_video(video, torch.device("cpu"))
     assert out is video
+
+
+def test_robolab_sampling_uses_executor_not_parameter_owner(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    service = robolab_server.RobolabPolicyService.__new__(robolab_server.RobolabPolicyService)
+    service.model = SimpleNamespace()  # The pipeline intentionally has no sampling method.
+    service.executor = SimpleNamespace(generate_samples_from_batch=Mock(return_value={"action": "sample"}))
+    service.cfg = SimpleNamespace(guidance=1.5, guidance_interval=None, num_steps=3, shift=1.0)
+    batch = {"ai_caption": ["move the block"]}
+    monkeypatch.setattr(robolab_server, "_build_data_batch_from_sample", lambda sample: batch)
+
+    assert service._generate({"video": "unchanged input"}, 17) == {"action": "sample"}
+    service.executor.generate_samples_from_batch.assert_called_once_with(
+        batch, guidance=1.5, guidance_interval=None, seed=[17], num_steps=3, shift=1.0
+    )

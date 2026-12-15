@@ -635,15 +635,19 @@ def test_external_pending_copy_promotes_atomically_and_is_reusable(
 
 @pytest.mark.L0
 @pytest.mark.CPU
+@pytest.mark.parametrize("promotion_errno", [errno.EIO, errno.ENOTSUP])
 def test_external_pending_copy_write_or_promotion_failure_never_changes_target(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    promotion_errno: int,
 ) -> None:
     from cosmos_framework.posttrain.checkpoint import external_copy
+    from cosmos_framework.posttrain.checkpoint.provenance import checkpoint_provenance
 
     source = tmp_path / "old" / "checkpoints" / "iter_000001"
     target = tmp_path / "new" / "checkpoints" / "iter_000001"
     _save_complete_training_checkpoint(source, value=1)
+    original_provenance = checkpoint_provenance(str(source))
     plan = prepare_external_checkpoint_copy(str(source), str(target))
     assert plan.staging_dir is not None
 
@@ -660,14 +664,18 @@ def test_external_pending_copy_write_or_promotion_failure_never_changes_target(
     (target.parent / "latest_checkpoint.txt").unlink()
 
     def _fail_rename(_source: str, _target: str) -> None:
-        raise OSError(5, "injected I/O failure")
+        # Lustre qualification returned ENOTSUP for RENAME_NOREPLACE. It must
+        # retain staging and fail closed, never retry with an overwriting rename.
+        raise OSError(promotion_errno, "injected atomic promotion failure")
 
     monkeypatch.setattr(external_copy, "_rename_directory_noreplace", _fail_rename)
-    with pytest.raises(OSError, match="injected I/O failure"):
+    with pytest.raises(OSError, match="injected atomic promotion failure") as error:
         promote_external_checkpoint_copy(plan)
+    assert error.value.errno == promotion_errno
     assert not target.exists()
     assert partial.is_dir()
     assert not (target.parent / "latest_checkpoint.txt").exists()
+    assert checkpoint_provenance(str(source)) == original_provenance
 
 
 @pytest.mark.L0

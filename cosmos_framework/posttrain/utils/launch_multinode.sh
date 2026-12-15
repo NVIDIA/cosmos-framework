@@ -59,14 +59,16 @@ run() {  # run <node> <cmd...> in the persistent per-node container (venv source
   # ~/.cache/vllm), so it needs its own default: engines on 256 nodes compiling there at once
   # left an entry without its graph -> FXGraphCacheMiss (2026-09-30).
   # Node-local is always coherent.
-  srun --overlap --nodes=1 --ntasks=1 -w "$1" --container-name "$CONTAINER_NAME" \
+  srun --overlap --nodes=1 --ntasks=1 --gpus-per-task="$GPUS_PER_NODE" -w "$1" --container-name "$CONTAINER_NAME" \
     bash -c "${VENV_ACTIVATE:+source '$VENV_ACTIVATE' && }cd '$CONTAINER_WORKDIR' && export PYTHONPATH='$CONTAINER_WORKDIR' HF_HOME=\"\${HF_HOME:-\$HOME/.cache}\" TORCHINDUCTOR_CACHE_DIR=\"\${TORCHINDUCTOR_CACHE_DIR:-/tmp/torchinductor_\$USER}\" TRITON_CACHE_DIR=\"\${TRITON_CACHE_DIR:-/tmp/triton_\$USER}\" VLLM_CACHE_ROOT=\"\${VLLM_CACHE_ROOT:-/tmp/vllm_\$USER}\"; ${RAY_RUNTIME_ENV:+$RAY_RUNTIME_ENV; }${POSTTRAIN_RUNTIME_ENV:+$POSTTRAIN_RUNTIME_ENV; }${*:2}"
 }
 
+# Each Ray supervisor owns every requested GPU on its node. Make the step request
+# explicit here too: timeout executes the srun binary, not any exported shell wrapper.
 run_timed() {  # run_timed <node> <seconds> <cmd...>; bounds srun/container attach too
   local node="$1" seconds="$2"
   shift 2
-  timeout "$seconds" srun --overlap --nodes=1 --ntasks=1 -w "$node" --container-name "$CONTAINER_NAME" \
+  timeout "$seconds" srun --overlap --nodes=1 --ntasks=1 --gpus-per-task="$GPUS_PER_NODE" -w "$node" --container-name "$CONTAINER_NAME" \
     bash -c "${VENV_ACTIVATE:+source '$VENV_ACTIVATE' && }cd '$CONTAINER_WORKDIR' && export PYTHONPATH='$CONTAINER_WORKDIR' HF_HOME=\"\${HF_HOME:-\$HOME/.cache}\" TORCHINDUCTOR_CACHE_DIR=\"\${TORCHINDUCTOR_CACHE_DIR:-/tmp/torchinductor_\$USER}\" TRITON_CACHE_DIR=\"\${TRITON_CACHE_DIR:-/tmp/triton_\$USER}\" VLLM_CACHE_ROOT=\"\${VLLM_CACHE_ROOT:-/tmp/vllm_\$USER}\"; ${RAY_RUNTIME_ENV:+$RAY_RUNTIME_ENV; }${POSTTRAIN_RUNTIME_ENV:+$POSTTRAIN_RUNTIME_ENV; }$*"
 }
 

@@ -198,10 +198,12 @@ def build_sbatch_script(
     qos: str = "",
     cpus_per_task: int | None = None,
 ) -> str:
-    """Return the sbatch script text. The container bring-up is identical for both modes; only the
+    """Return the sbatch script text. The legacy container bring-up is identical for ray/torchrun; only the
     in-allocation launcher differs — launch_multinode.sh (Ray cluster) or launch_multinode_torchrun.sh
     (one torchrun per node, c10d rendezvous). RUN_CMD is passed through to it. Pure function (the
-    unit-test seam)."""
+    unit-test seam). ray-single-step keeps Ray and the driver in one GPU-owning step per node."""
+    if mode not in ("ray", "torchrun", "ray-single-step"):
+        raise ValueError(f"unsupported launch mode: {mode!r}")
     if type(signal_seconds) is not int or signal_seconds <= 0:
         raise ValueError("signal_seconds must be a positive integer")
     if container_workdir is not None and not Path(container_workdir).is_absolute():
@@ -263,7 +265,7 @@ def build_sbatch_script(
     # Cluster priority tag (e.g. wckey=p0): without it, batch-partition jobs may be preempted
     # (and requeued) repeatedly while higher-priority work sweeps the nodes.
     wckey_line = f"#SBATCH --wckey={wckey}\n" if wckey else ""
-    return f"""#!/usr/bin/env bash
+    header = f"""#!/usr/bin/env bash
 #SBATCH -N {nodes}
 #SBATCH --gpus-per-node={gpus_per_node}
 #SBATCH -A {account}
@@ -286,7 +288,35 @@ export POSTTRAIN_RUNTIME_ENV={shlex.quote(env_exports)}
 export SLURM_LOG_DIR="{sig_dir}/sig_${{SLURM_JOB_ID}}"
 mkdir -p "$SLURM_LOG_DIR"
 trap 'touch "$SLURM_LOG_DIR/SIGUSR1_RECEIVED"' USR1
-# Two-step container bring-up per node. Both steps are needed and the ORDER matters — this exact
+"""
+    if mode == "ray-single-step":
+        node_launcher = shlex.quote(f"{repo_root}/cosmos_framework/posttrain/utils/launch_multinode_node.sh")
+        return (
+            header
+            + f"""# One supervisor owns all allocated GPUs on each node for its entire lifetime.
+# No overlapping GPU steps or attach-only container namespaces are involved.
+export CONTAINER_WORKDIR={workdir} GPUS_PER_NODE={gpus_per_node} RAY_PORT={ray_port}{venv_export}{runtime_export}
+export RUN_CMD={shlex.quote(run)} POSTTRAIN_INSTALL_RUNTIME={int(pip_install)}
+export POSTTRAIN_MOUNT_PROBE={shlex.quote(mount_probe)}
+export NNODES={nodes} NODE_RUN_DIR
+NODE_RUN_DIR=$(mktemp -d "$SLURM_LOG_DIR/node-supervisors.XXXXXX") || exit 1
+_head=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -1)
+export RAY_HEAD_IP
+RAY_HEAD_IP=$(getent ahostsv4 "$_head" | awk 'NR==1{{print $1}}')
+[ -n "$RAY_HEAD_IP" ] || {{ echo "ERROR: Ray head DNS lookup failed" >&2; exit 1; }}
+srun --nodes={nodes} --ntasks={nodes} --ntasks-per-node=1 --gpus-per-task={gpus_per_node} \\
+  --kill-on-bad-exit=1 --container-image {img} --container-mounts {mounts}{root_flag} \\
+  --container-name {cn} --container-workdir {workdir} bash {node_launcher} &
+_lp=$!
+# Keep the native host signal/sentinel behavior: a signal interrupts wait,
+# while the supervisor stays alive for the training loop's emergency save.
+wait $_lp
+wait $_lp
+"""
+        )
+    return (
+        header
+        + f"""# Two-step container bring-up per node. Both steps are needed and the ORDER matters — this exact
 # shape was arrived at empirically (see the two failure modes below).
 #
 # (1) Import the image ONCE per node, BLOCKING, with NO concurrent srun. Backgrounding the image
@@ -310,8 +340,29 @@ done
 #     (probe, pip, the Ray launcher's run_in_container) inherits /lustre. A mount-less keep-alive here
 #     instead drops the mounts the moment step 1 exits, so attaches then fail with `cd: .../repository:
 #     No such file or directory`.
-srun --overlap --ntasks-per-node=1 --container-image {img} --container-mounts {mounts}{root_flag} \\
-  --container-name {cn} --container-workdir {workdir} sleep infinity &
+_keeper_ready="$SLURM_LOG_DIR/container-keeper-ready.log"
+srun --overlap --ntasks-per-node=1 --kill-on-bad-exit=1 --container-image {img} --container-mounts {mounts}{root_flag} \\
+  --container-name {cn} --container-workdir {workdir} \\
+  bash -c 'printf "POSTTRAIN_CONTAINER_READY %s\\n" "${{SLURM_NODEID:?}}"; exec sleep infinity' > "$_keeper_ready" 2>&1 &
+_keeper_pid=$!
+# An attach-only probe can still START a second namespace before the keeper has
+# acquired the rootfs lock. Wait for a signal from INSIDE every keeper before
+# attaching. The mount-table check below remains necessary after this barrier.
+_keeper_started=0
+for i in $(seq 1 60); do
+  if ! kill -0 "$_keeper_pid" 2>/dev/null; then
+    cat "$_keeper_ready" >&2
+    echo "ERROR: container keeper exited before readiness" >&2
+    exit 1
+  fi
+  _all_started=1
+  for node in $(seq 0 {nodes - 1}); do
+    grep -Fxq "POSTTRAIN_CONTAINER_READY $node" "$_keeper_ready" || _all_started=0
+  done
+  if [ "$_all_started" = 1 ]; then _keeper_started=1; break; fi
+  sleep 5
+done
+[ "$_keeper_started" = 1 ] || {{ cat "$_keeper_ready" >&2; echo "ERROR: container keepers did not start on all nodes" >&2; exit 1; }}
 # WAIT until the container is attachable WITH its mounts on all nodes before the launcher's
 # `--overlap` steps run. The probe is attach-only (no --container-image) so it never starts a
 # competing import. An attach that lands before a node's keep-alive is up still succeeds, in a
@@ -334,6 +385,7 @@ _lp=$!
 wait $_lp
 wait $_lp
 """
+    )
 
 
 def parse_sacct(sacct_stdout: str) -> tuple[str, int]:
@@ -549,10 +601,11 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--no-pip", action="store_true", help="skip pip-installing deps in the job")
     p.add_argument(
         "--mode",
-        choices=["ray", "torchrun"],
+        choices=["ray", "torchrun", "ray-single-step"],
         default="ray",
         help="ray: Ray cluster, driver joins via RAY_ADDRESS. torchrun: one torchrun per node, "
-        "c10d rendezvous at the head (--run is the torchrun payload, e.g. '-m ...entrypoints.dpo -- ...').",
+        "c10d rendezvous at the head (--run is the torchrun payload, e.g. '-m ...entrypoints.dpo -- ...'). "
+        "ray-single-step: Ray daemons and driver stay in one nonoverlapping GPU-owning Slurm step per node.",
     )
     p.add_argument(
         "--venv",

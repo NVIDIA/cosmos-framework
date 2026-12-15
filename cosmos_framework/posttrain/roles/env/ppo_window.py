@@ -76,6 +76,14 @@ class PPOWindowCollector:
         self._evaluation_version: int | None = None
         self._evaluation_before: dict | None = None
         self._closed = False
+        self._loaded_checkpoint_provenance: dict[str, int | str] | None = None
+
+    def set_loaded_checkpoint_provenance(self, provenance: dict[str, int | str]) -> None:
+        """Bind the generation verified around the cursor read, separate from durable progress."""
+        self._loaded_checkpoint_provenance = dict(provenance)
+
+    def loaded_checkpoint_provenance(self) -> dict[str, int | str] | None:
+        return None if self._loaded_checkpoint_provenance is None else dict(self._loaded_checkpoint_provenance)
 
     def bind_rollout(self, rollout: DecisionSamplingPolicy) -> None:
         if self._version is not None or self._evaluation_version is not None:

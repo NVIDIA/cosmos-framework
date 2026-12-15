@@ -7,9 +7,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
+import torch
 from torch.distributed.checkpoint import FileSystemReader, FileSystemWriter
 
-from cosmos_framework.utils.lazy_config import LazyCall as L
 from cosmos_framework.posttrain.algorithm.ppo.wire import canonical_digest
 from cosmos_framework.posttrain.checkpoint import POSTTRAIN_MANIFEST, CheckpointManager
 from cosmos_framework.posttrain.config.build import REPLICA_INDEX_ENV
@@ -18,6 +18,7 @@ from cosmos_framework.posttrain.config.rl import JointPPOConfig
 from cosmos_framework.posttrain.control.checkpointing import CheckpointLifecycle, save_policy_checkpoint
 from cosmos_framework.posttrain.control.loop.decision_window import collect_decision_window
 from cosmos_framework.posttrain.entrypoints.joint_ppo import CollectorCheckpointState, setup_experience
+from cosmos_framework.posttrain.roles.env.ppo_window import PPOWindowCollector
 from cosmos_framework.posttrain.roles.reward.worker import RewardWorker
 from cosmos_framework.posttrain.roles.trainer.joint_ppo import JointPPOTrainer
 from cosmos_framework.posttrain.tests.helpers.joint_ppo import (
@@ -28,6 +29,7 @@ from cosmos_framework.posttrain.tests.helpers.joint_ppo import (
 )
 from cosmos_framework.posttrain.utils.entry import resolve_all
 from cosmos_framework.posttrain.workers.worker_group import WorkerGroup
+from cosmos_framework.utils.lazy_config import LazyCall as L
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
@@ -57,7 +59,7 @@ class FileObjects:
 
 @pytest.fixture
 def file_objects(tmp_path, monkeypatch):
-    from cosmos_framework.checkpoint import s3_filesystem
+    from cosmos_framework.checkpoint.storage import s3_filesystem
     from cosmos_framework.runtime.io import easy_io
 
     objects = FileObjects(tmp_path / "objects")
@@ -144,11 +146,48 @@ def test_setup_experience_restores_selected_store_cursor_and_continues_training(
         assert restored.optimizer_step == 2 and restored.publication_version() == 1
 
         resumed = WorkerGroup("collector", "env", body=resumed_collector)
+        data = CollectorCheckpointState(resumed)
+        provenance = restored.loaded_checkpoint_provenance()
+        from cosmos_framework.posttrain.utils.entry import resolve_identical
+
+        assert provenance is not None
+        assert resolve_identical(data.loaded_checkpoint_provenance(), operation="collector provenance") == provenance
+        # A local external pending checkpoint must be copied with the same data
+        # generation that setup loaded, before evaluation may advance its journal.
+        if backend == "local":
+            target = str(tmp_path / "resumed")
+            coordinator = recovery.coordinator(target, restored, data=data, initial_step=2)
+            resumed_collector.set_loaded_checkpoint_provenance({**provenance, "signature": "changed"})
+            with pytest.raises(RuntimeError, match="data cursor and policy loaded different"):
+                coordinator.copy_external_pending(2)
+            assert not Path(coordinator.path(2)).exists()
+            resumed_collector.set_loaded_checkpoint_provenance(provenance)
+            coordinator.copy_external_pending(2)
+            assert recovery.manager.load_component(coordinator.path(2), "data") == data.state_dict()
+            assert recovery.manager.checkpoint_provenance(location) == provenance
         resolve_all(resumed.bind_rollout(WorkerGroup("rollout", "rollout", body=restored.model)))
         resumed_gateway = GaussianGateway()
         train_window(restored, resumed, WorkerGroup("sim", "env", body=resumed_gateway), 1)
         assert restored.optimizer_step == 4 and restored.publication_version() == 2
         assert resumed_collector.state_dict()["next_window"] == 2
+        if backend == "local":
+            original_load = CheckpointManager.load_component
+            cursor_mutations = []
+
+            def mutate_after_read(manager, path, component):
+                value = original_load(manager, path, component)
+                if component == "data":
+                    torch.save({**value, "injected_mutation": True}, Path(path) / "data.pt")
+                return value
+
+            # Stable provenance must be checked before the collector accepts
+            # its cursor. No live collector state may be committed on failure.
+            with monkeypatch.context() as patch:
+                patch.setattr(CheckpointManager, "load_component", mutate_after_read)
+                patch.setattr(PPOWindowCollector, "load_state_dict", lambda self, state: cursor_mutations.append(state))
+                with pytest.raises(RuntimeError, match="checkpoint changed while it was being loaded"):
+                    setup_experience(config, output, location, recipe, 1, members=("collector",))
+            assert cursor_mutations == []
     finally:
         collector.close()
         gateway.close()

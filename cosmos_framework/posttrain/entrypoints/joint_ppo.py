@@ -119,10 +119,14 @@ def setup_experience(
                 lifecycle = CheckpointLifecycle.from_config(
                     config, recipe, run_out_dir=output, resume_checkpoint=resume
                 )
-                state = lifecycle.manager.load_component(resume, "data")
+                state, provenance = lifecycle.manager.load_checkpoint(
+                    resume, lambda: lifecycle.manager.load_component(resume, "data")
+                )
                 if state is None:
                     raise ValueError("joint PPO checkpoint is missing collection progress")
                 collector.load_state_dict(state["collectors"][str(replica)])
+                if provenance is not None:
+                    collector.set_loaded_checkpoint_provenance(provenance)
             bodies["collector"] = collector
         if "rm" in members:
             bodies["rm"] = RewardWorker([instantiate(config.reward)], training_group_size=1)
@@ -143,6 +147,10 @@ class CollectorCheckpointState:
 
         states = resolve_all(self.collector.state_dict())
         return {"collectors": {str(state["replica"]): state for state in states}}
+
+    def loaded_checkpoint_provenance(self):
+        """Let the coordinator compare every collector's loaded generation with policy."""
+        return self.collector.loaded_checkpoint_provenance()
 
 
 def manifest(evaluation_enabled: bool = True):

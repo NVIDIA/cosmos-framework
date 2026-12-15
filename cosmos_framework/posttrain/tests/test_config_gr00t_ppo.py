@@ -79,3 +79,26 @@ def test_shared_config_overrides_and_fixed_partition(tmp_path):
     config.rl.max_steps = 81
     with pytest.raises(ValueError, match="divisible"):
         validate_joint_ppo_config(config, 2)
+
+
+@pytest.mark.parametrize("ranks", [1, 2, 4])
+def test_spatial_optimizer_recipe_keeps_global_work_on_one_or_more_learners(tmp_path, ranks):
+    from cosmos_framework.posttrain.configs.gr00t_n1d7_libero_quantized_optimizer import make_config
+    from cosmos_framework.utils.lazy_config import instantiate
+
+    config = make_config()
+    config.model.checkpoint_path = "test-checkpoint"
+    config.environment.config.sim_python = "python"
+    for split in ("train", "eval"):
+        path = tmp_path / f"{split}.json"
+        fixed_manifest(split).write(path)
+        setattr(config.environment.config, f"{split}_manifest", str(path))
+    validate_joint_ppo_config(config, ranks)
+    recipe = instantiate(config.rl)
+    assert (recipe.num_envs, recipe.window_decisions, recipe.global_minibatch, recipe.microbatch) == (4, 16, 64, 2)
+    assert recipe.optimizer.update_policy == "fp32_master"
+    assert recipe.decisions // recipe.global_minibatch == 1
+    with pytest.raises(ValueError, match="positive learner width"):
+        validate_joint_ppo_config(config, 0)
+    with pytest.raises(ValueError, match="equal environment shards"):
+        validate_joint_ppo_config(config, 3)
