@@ -135,6 +135,19 @@ def _download_file(url: str, path: Path):
     meta_path.write_text(json.dumps({"url": url}))
 
 
+_INPUT_CACHE: contextvars.ContextVar[tuple[Path, Path] | None] = contextvars.ContextVar("input_cache", default=None)
+
+
+@contextlib.contextmanager
+def staged_downloads(staging: Path, output_dir: Path):
+    """Read matching URL inputs from the previous run. Write new inputs only under staging."""
+    token = _INPUT_CACHE.set((staging, output_dir))
+    try:
+        yield
+    finally:
+        _INPUT_CACHE.reset(token)
+
+
 @overload
 def download_file(url: str, output_dir: Path, output_name: str) -> str: ...
 
@@ -153,7 +166,18 @@ def download_file(url, output_dir, output_name):
         return url
     ext = Path(url).suffix.lower()
     download_path = output_dir / f"{output_name}{ext}"
-    if is_rank0():
+    cache = _INPUT_CACHE.get()
+    if cache is not None:
+        staging, output = cache
+        previous = output / download_path.relative_to(staging)
+        metadata = Path(f"{previous}.meta")
+        if previous.is_file() and metadata.is_file() and json.loads(metadata.read_text())["url"] == url:
+            return str(previous)
+        if is_rank0():
+            download_path.parent.mkdir(parents=True, exist_ok=True)
+            _download_file_url(url, download_path)
+            Path(f"{download_path}.meta").write_text(json.dumps({"url": url}))
+    elif is_rank0():
         _download_file(url, download_path)
     return str(download_path)
 

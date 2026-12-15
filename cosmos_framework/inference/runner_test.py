@@ -400,10 +400,7 @@ def test_experiment_options_require_a_config_file_before_request_preparation(
     with pytest.raises(ValueError, match="pass config_file"):
         runner.run_inference([_request(tmp_path)], tmp_path / "out", pipeline=pipeline, **options)
     assert not pipeline.calls
-    document = json.loads((tmp_path / "out" / "setup_args.json").read_text())
-    assert document["config_file"] == "cosmos_framework/configs/base/config.py"
-    assert document["experiment"] == options.get("experiment", "")
-    assert document["experiment_overrides"] == options.get("experiment_overrides", [])
+    assert not list((tmp_path / "out").rglob("*"))
 
 
 def test_exported_document_overrides_apply_root_keys_and_keep_the_topology_check(
@@ -3030,7 +3027,7 @@ def test_two_rank_skip_receipt_write_failure_at_build_aborts_every_rank(tmp_path
     assert "results" not in rank0 and "results" not in rank1
     assert rank0["error"]["type"] == "PermissionError"
     assert rank0["error"]["message"] == (
-        f"[Errno 13] Permission denied: '{tmp_path / 'out-0' / 'bad' / 'sample_outputs.json'}'"
+        f"[Errno 13] Permission denied: '{tmp_path / 'out-0' / 'bad' / 'sample_outputs.json.tmp'}'"
     )
     assert rank1["error"] == {
         "type": "RuntimeError",
@@ -3409,7 +3406,7 @@ def test_packed_batch_the_original_could_not_merge_is_rejected_before_loading(
     assert str(rejected.value) == message
     assert standalone.executor is None and pipeline.calls == []
     written = [str(file.relative_to(tmp_path / "out")) for file in sorted((tmp_path / "out").rglob("*"))]
-    assert written == ["setup_args.json"]
+    assert written == []
     # One sample per batch (the default budget) generates both requests as before.
     monkeypatch.setattr(loading_pipeline, "load_mot_inference", lambda *args, **kwargs: pipeline)
     results = standalone.run([path], tmp_path / "ok")
@@ -3596,7 +3593,7 @@ def test_two_rank_mismatched_packed_batch_is_rejected_before_loading(tmp_path: P
             "Attribute 'guidance' is not the same for all samples: [4.0, 6.0]",
         )
         assert report["load_calls"] == 0 and report["calls"] == [] and report["latent_calls"] == []
-    assert rank0["files"] == ["setup_args.json"] and rank1["files"] == []
+    assert rank0["files"] == rank1["files"] == []
     assert rank0["initialized"] and rank1["initialized"]
 
 
@@ -3630,7 +3627,7 @@ def test_two_rank_reasoner_and_vision_samples_cannot_share_several_replicas(tmp_
         assert report["error"]["type"] == "ValueError"
         assert report["error"]["message"].startswith("Reasoner and vision samples cannot share a run over several")
         assert report["load_calls"] == 0 and report["calls"] == [] and report["reasoner_seeds"] == []
-    assert rank0["files"] == ["setup_args.json"] and rank1["files"] == []
+    assert rank0["files"] == rank1["files"] == []
     assert rank0["initialized"] and rank1["initialized"]
 
 
@@ -3679,7 +3676,7 @@ def test_two_rank_reasoner_replicas_must_share_the_decode_limit(tmp_path: Path, 
                 "Attribute 'max_new_tokens' is not the same for all samples: [2, 100]"
             )
             assert report["load_calls"] == 0 and report["calls"] == [] and report["reasoner_seeds"] == []
-        assert rank0["files"] == ["setup_args.json"] and rank1["files"] == []
+        assert rank0["files"] == rank1["files"] == []
     assert rank0["initialized"] and rank1["initialized"]
 
 
@@ -3715,7 +3712,7 @@ def test_modelopt_fp8_with_dp_shard_is_rejected_before_loading_like_the_original
     )
     if dp_shard_size > 1:
         # Rejected in the setup vote on every rank, right after the snapshot is resolved: the original
-        # message, no loader call, no sample document or receipt; rank 0 holds setup_args.json only.
+        # message, no loader call, no sample document or receipt; no rank has published setup metadata.
         for report in reports:
             assert "results" not in report
             assert (report["error"]["type"], report["error"]["message"]) == (
@@ -3723,7 +3720,7 @@ def test_modelopt_fp8_with_dp_shard_is_rejected_before_loading_like_the_original
                 "ModelOpt FP8 checkpoints are not supported for DP sharded models.",
             )
             assert report["load_calls"] == 0 and report["calls"] == [] and report["latent_calls"] == []
-        assert reports[0]["files"] == ["setup_args.json"]
+        assert reports[0]["files"] == []
         assert all(report["files"] == [] for report in reports[1:])
     else:
         # dp_shard 1: the same publication loads and runs (two one-rank replicas; the second runs the padding
@@ -4103,6 +4100,64 @@ def test_resume_verified_samples_without_rewriting_results(tmp_path: Path, pipel
     assert receipt.read_bytes() == old and len(pipeline.calls) == 1
 
 
+@pytest.mark.parametrize("change", ["setup", "url"])
+def test_rejected_resume_keeps_original_inputs_and_setup(
+    tmp_path: Path, multimodal: RecordingPipeline, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    from cosmos_framework.inference.preprocessing import requests
+
+    downloads = []
+
+    def download(url: str, path: Path) -> None:
+        downloads.append(url)
+        Image.new("RGB", (8, 6), Path(url).stem).save(path)
+
+    monkeypatch.setattr(requests, "_download_file_url", download)
+    out = tmp_path / "out"
+
+    def run(color: str, **options: Any) -> list:
+        request = _request(
+            tmp_path, model_mode="reasoner", prompt="Describe.", vision_path=f"https://example.org/{color}.png"
+        )
+        return runner.run_inference([request], out, pipeline=multimodal, **options)
+
+    def inventory() -> dict:
+        return {p.relative_to(out): (p.resolve(), p.read_bytes()) for p in out.rglob("*") if p.is_file()}
+
+    first = run("red")
+    before = inventory()
+    assert Path("sample/inputs/vision.png.meta") in before
+    with pytest.raises(ValueError, match="different request"):
+        if change == "setup":
+            run("red", quantization_fp8_granularity="per_tensor")
+        else:
+            run("blue")
+    assert inventory() == before
+    assert run("red") == first
+    assert downloads.count("https://example.org/red.png") == 1
+    assert len(multimodal.net.calls) == 1
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_skipped_and_expanded_destinations_are_checked_together(
+    tmp_path: Path, pipeline: RecordingPipeline, reverse: bool
+) -> None:
+    records = tmp_path / "requests.jsonl"
+    rows = [
+        {"name": "cube", "prompt": "A cube", "num_frames": 1, "num_outputs": 2},
+        {"name": "cube/0", "prompt": "Invalid", "num_frames": 1, "enable_sound": True},
+    ]
+    if reverse:
+        rows.reverse()
+    records.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    out = tmp_path / "out"
+    for _ in range(2):
+        with pytest.raises(ValueError, match="Duplicate inference output directory"):
+            runner.run_inference([records], out, pipeline=pipeline, skip_invalid_samples=True)
+        assert not pipeline.calls
+        assert not list(out.rglob("*"))
+
+
 def test_resume_rejects_changed_image_at_same_path(tmp_path: Path, multimodal: RecordingPipeline) -> None:
     image = tmp_path / "cube.png"
     Image.new("RGB", (8, 6), "red").save(image, compress_level=0)
@@ -4134,8 +4189,11 @@ def test_resume_tracks_nested_inputs_and_audio(tmp_path: Path) -> None:
     assert inferencer._input_digest(audio) != first
 
 
-def test_resume_rejects_replaced_local_shard(tmp_path: Path, pipeline: RecordingPipeline) -> None:
-    shard = pipeline.snapshot.path / "transformer" / "model.safetensors"
+@pytest.mark.parametrize(
+    "component", ["transformer/model.safetensors", "lidar_vae/config.json", "lidar_vae/model.safetensors"]
+)
+def test_resume_rejects_replaced_local_shard(tmp_path: Path, pipeline: RecordingPipeline, component: str) -> None:
+    shard = pipeline.snapshot.path / component
     shard.parent.mkdir()
     shard.write_bytes(b"first")
     out = tmp_path / "out"

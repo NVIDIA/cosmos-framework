@@ -535,6 +535,8 @@ jobs:
             cosmos_framework/inference/runner_test.py::test_t2i_cli_preserves_defaults_overrides_metadata_and_pixels \
             cosmos_framework/inference/runner_test.py::test_duplicate_request_names_fail_before_writing \
             cosmos_framework/inference/runner_test.py::test_resume_verified_samples_without_rewriting_results \
+            cosmos_framework/inference/runner_test.py::test_rejected_resume_keeps_original_inputs_and_setup \
+            cosmos_framework/inference/runner_test.py::test_skipped_and_expanded_destinations_are_checked_together \
             cosmos_framework/inference/runner_test.py::test_resume_rejects_changed_image_at_same_path \
             cosmos_framework/inference/runner_test.py::test_resume_rejects_replaced_local_shard \
             cosmos_framework/inference/runner_test.py::test_resume_tracks_nested_inputs_and_audio \

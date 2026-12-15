@@ -311,3 +311,15 @@ def test_verify_reads_the_sample_where_the_inference_entry_writes_it(tmp_path: P
     (sample_dir / "0").mkdir(parents=True)
     assert _verify_sample_output_dir(sample_dir) == sample_dir / "0"
     assert _verify_sample_output_dir(tmp_path / "absent") == tmp_path / "absent"
+
+
+@pytest.mark.parametrize("size", ["4B", "8B", "30B-A3B", "235B-A22B"])
+def test_export_registry_pins_public_reasoner_backbones(size: str) -> None:
+    from cosmos_framework.checkpoint.loading import CheckpointConfig
+    from cosmos_framework.checkpoint.registrations import register_checkpoints
+
+    register_checkpoints()
+    repository = f"Qwen/Qwen3-VL-{size}-Instruct"
+    checkpoint = CheckpointConfig.from_uri(f"hf://{repository}")
+    assert checkpoint.hf.repository == repository
+    assert len(checkpoint.hf.revision) == 40

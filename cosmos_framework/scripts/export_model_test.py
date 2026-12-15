@@ -178,6 +178,38 @@ def test_export_unregistered_hf_repository_uses_explicit_source():
     assert spec.include == ()
 
 
+def _exercise_edge_inventory(exporter, spec, snapshot, output):
+    """Only materialize files the export actually downloads into an empty cache."""
+    import fnmatch
+
+    import torch
+    from safetensors.torch import save_file
+
+    from cosmos_framework.checkpoint.formats.checkpoint_readers import SafetensorsCheckpoint
+
+    weights = {
+        "model.visual.weight": "vision_encoder/model.safetensors",
+        "model.layers.0.weight": "transformer/diffusion_pytorch_model-00001-of-00002.safetensors",
+        "model.layers.1.weight": "transformer/diffusion_pytorch_model-00002-of-00002.safetensors",
+    }
+
+    def included(name):
+        return not spec.include or any(fnmatch.fnmatch(name, pattern) for pattern in spec.include)
+
+    for name in exporter._EDGE_REASONER_METADATA_FILES:
+        if included(name):
+            (snapshot / name).write_text("{}")
+    if included("model.safetensors.index.json"):
+        (snapshot / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weights}))
+    for key, name in weights.items():
+        if included(name):
+            (snapshot / name).parent.mkdir(exist_ok=True)
+            save_file({key: torch.ones(1)}, str(snapshot / name))
+    assert SafetensorsCheckpoint(snapshot).tensor_names == sorted(weights)
+    exporter._copy_edge_reasoner_assets(snapshot, output)
+    assert SafetensorsCheckpoint(output / "edge_reasoner").tensor_names == sorted(weights)
+
+
 @pytest.mark.parametrize("tier", ["nano", "super", "edge"])
 @pytest.mark.parametrize("local_override", [False, True])
 @pytest.mark.parametrize("source", ["sft", "inference"])
@@ -216,6 +248,8 @@ def test_export_entry_resolves_vision_source(tier, local_override, source, tmp_p
 
     def download(spec):
         downloads.append(spec)
+        if tier == "edge" and source == "sft":
+            _exercise_edge_inventory(exporter, spec, snapshot, tmp_path / "bundle")
         return str(snapshot)
 
     class BeforeModelConstruction(Exception):
@@ -249,6 +283,63 @@ def test_export_entry_resolves_vision_source(tier, local_override, source, tmp_p
             from cosmos_framework.checkpoint.loading import CheckpointConfig as RuntimeCheckpoint
 
             assert RuntimeCheckpoint.from_uri("hf://nvidia/Cosmos3-Edge").hf.include == ()
+
+
+@pytest.mark.parametrize("tier", ["4b", "8b", "30b_a3b", "235b_a22b"])
+def test_public_reasoner_cli_downloads_registered_backbone(tier, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import torch
+
+    from cosmos_framework.checkpoint.loading import CheckpointDirHf
+    from cosmos_framework.configs.base.defaults import reasoner
+
+    with patch.dict(os.environ), torch.no_grad():
+        from cosmos_framework.scripts import export_model as entry
+        from cosmos_framework.tools.export import export_model as exporter
+
+    suffix = "_GCP" if tier == "235b_a22b" else ""
+    preset = getattr(reasoner, f"Qwen3VLMoT_VLM_{tier}_Instruct{suffix}_Config")
+    uri = preset.pretrained_weights.backbone_path
+    from copy import deepcopy
+
+    from cosmos_framework.configs.base.experiment.sft.models.nano_model_config import NANO_MODEL_CONFIG
+
+    config = deepcopy(NANO_MODEL_CONFIG)
+    config["action_gen"] = False
+    config["vlm_config"]["model_name"] = preset.model_name
+    config["vlm_config"]["pretrained_weights"]["backbone_path"] = uri
+    checkpoint = SimpleNamespace(checkpoint_type=exporter.CheckpointType.DCP)
+    monkeypatch.setattr(exporter.CheckpointOverrides, "build_checkpoint", lambda self, **_: checkpoint)
+    monkeypatch.setattr(exporter, "_load_export_config", lambda _: SimpleNamespace(model={"config": config}))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "export_model",
+            "--checkpoint-path",
+            str(tmp_path),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--vit",
+            "--no-bundle-lidar-vae",
+        ],
+    )
+
+    class DownloadReached(Exception):
+        pass
+
+    def download(spec):
+        assert spec.repository == uri.removeprefix("hf://")
+        assert re.fullmatch("[0-9a-f]{40}", spec.revision)
+        assert spec.revision == helpers.resolve_backbone_download(uri).revision
+        assert not spec.include or "*.safetensors" in spec.include
+        raise DownloadReached
+
+    monkeypatch.setattr(CheckpointDirHf, "download", download)
+    with pytest.raises(DownloadReached):
+        entry.main()
 
 
 def test_public_preset_backbones_agree_between_training_and_export(monkeypatch, tmp_path):

@@ -237,15 +237,8 @@ _TOKENIZER_REGISTRY_URI_PREFIX = "s3://bucket/cosmos3/pretrained/huggingface"
 # '_PROCESSOR_HF_INCLUDE' in 'cosmos_framework.inference.inference'.
 PROCESSOR_HF_INCLUDE = ("*.json", "*.jinja", "merges.txt", "vocab.json")
 
-# Files fetched when export resolves the Edge ViT bundle from the hub: the
-# 'vision_encoder/' artifact plus the HF-standard config/processor files
-# (~1 GB) — never the generation shards ('transformer/', 'vae/') or demo
-# assets the bundle doesn't need (tens of GB on a cold cache). Applied at the
-# export call site only: the registry entry itself must stay unfiltered
-# because training's backbone seeding downloads the full repo through it
-# ('load_language_model' resolves the root model.safetensors.index.json,
-# whose weight_map points into 'transformer/*.safetensors').
-EDGE_VIT_BUNDLE_HF_INCLUDE = ("vision_encoder/*", *PROCESSOR_HF_INCLUDE)
+# The Edge index spans the visual tower and both transformer shards.
+EDGE_VIT_BUNDLE_HF_INCLUDE = ("vision_encoder/*", "transformer/*.safetensors", *PROCESSOR_HF_INCLUDE)
 
 
 def resolve_backbone_download(configured_uri: str) -> CheckpointHf | None:
