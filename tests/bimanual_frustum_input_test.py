@@ -16,6 +16,7 @@ from cosmos_framework.inference.bimanual import (
     load_bimanual_frustum_geometry,
     recover_bimanual_camera_poses,
 )
+from cosmos_framework.inference.preprocessing.frustum_geometry import load_frustum_geometry
 
 
 def test_frustum_path_resolves_relative_to_manifest(tmp_path: Path) -> None:
@@ -106,15 +107,29 @@ def _write_chunk16_actions(path: Path, names: str | list[str] | None) -> torch.T
     return torch.linalg.inv(poses[0]) @ poses
 
 
-@pytest.mark.parametrize("names", ["agibotworld", ["agibotworld"], ["agibotworld", "camera_pose"] * 32])
-def test_frustum_config_recovers_camera_poses_from_bimanual_sidecar(tmp_path: Path, names: str | list[str]) -> None:
+@pytest.mark.parametrize("pose_source", ["agibot_unified_v1_chunk16", "bimanual_unified_v1_chunk16"])
+@pytest.mark.parametrize(
+    "names",
+    [
+        "agibotworld",
+        ["agibotworld"],
+        ["agibotworld", "camera_pose"] * 32,
+        "agibot_gear_gripper",
+        ["agibot_gear_gripper_ext"],
+        ["embodiment_c_gripper", "camera_pose"] * 32,
+        ["camera_pose", "embodiment_c_gripper_ext"] * 32,
+    ],
+)
+def test_frustum_config_recovers_camera_poses_from_bimanual_sidecar(
+    tmp_path: Path, names: str | list[str], pose_source: str
+) -> None:
     actions = tmp_path / "actions.json"
     expected = _write_chunk16_actions(actions, names)
     config = tmp_path / "frustum.json"
     config.write_text(
         json.dumps(
             {
-                "pose_source": "bimanual_unified_v1_chunk16",
+                "pose_source": pose_source,
                 "image_size": [640, 360],
                 "fps": 30,
                 "horizontal_fov_degrees": 90.0,
@@ -131,6 +146,8 @@ def test_frustum_config_recovers_camera_poses_from_bimanual_sidecar(tmp_path: Pa
     torch.testing.assert_close(recovered, expected, atol=1e-5, rtol=1e-5)
     geometry = load_bimanual_frustum_geometry(config, actions)
     torch.testing.assert_close(geometry["c2w"], expected, atol=1e-5, rtol=1e-5)
+    native = load_frustum_geometry(config, actions)
+    torch.testing.assert_close(geometry["c2w"], native["c2w"])
     assert geometry["fps"] == 30
     assert "c2w" not in json.loads(config.read_text())
 
@@ -143,8 +160,9 @@ def test_frustum_recovery_requires_explicit_aligned_domains(tmp_path: Path, name
         recover_bimanual_camera_poses(actions)
 
 
-def test_frustum_camera_recovery_rejects_non_agibot_domains(tmp_path: Path) -> None:
+@pytest.mark.parametrize("domain", ["xdof_yam", "behavior1k_lerobot", "unknown"])
+def test_frustum_camera_recovery_rejects_non_agibot_domains(tmp_path: Path, domain: str) -> None:
     actions = tmp_path / "actions.json"
-    _write_chunk16_actions(actions, "xdof_yam")
+    _write_chunk16_actions(actions, domain)
     with pytest.raises(ValueError, match="AgiBot/camera"):
         recover_bimanual_camera_poses(actions)

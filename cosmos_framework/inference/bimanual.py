@@ -17,19 +17,20 @@ import torch
 # layout. Slots without semantics for a row's domain must remain exactly zero;
 # otherwise the model receives conditioning that no training sample could have
 # produced. This applies equally to uniform and mixed-domain sidecars.
+# Released checkpoints use the GEAR names and local exports use the
+# embodiment-c names. All five share domain 15 and the same ego-pose slots.
+_AGIBOT_DOMAIN_NAMES = (
+    "agibotworld",
+    "agibot_gear_gripper",
+    "agibot_gear_gripper_ext",
+    "embodiment_c_gripper",
+    "embodiment_c_gripper_ext",
+)
 _AGIBOT_VALID_ACTION_RANGES: tuple[tuple[int, int], ...] = ((0, 18), (33, 34), (34, 43), (58, 59))
 _DOMAIN_VALID_ACTION_RANGES: dict[str, tuple[tuple[int, int], ...]] = {
     "camera_pose": ((0, 9),),
     "hand_pose": ((0, 33), (34, 58)),
-    # Released checkpoints retain the AgiBot GEAR names. Framework-local
-    # exports use the embodiment-c aliases. Training routes all five names to
-    # domain 15 with the same head/right-wrist/right-gripper/left-wrist/
-    # left-gripper unified-v1 semantics.
-    "agibotworld": _AGIBOT_VALID_ACTION_RANGES,
-    "agibot_gear_gripper": _AGIBOT_VALID_ACTION_RANGES,
-    "agibot_gear_gripper_ext": _AGIBOT_VALID_ACTION_RANGES,
-    "embodiment_c_gripper": _AGIBOT_VALID_ACTION_RANGES,
-    "embodiment_c_gripper_ext": _AGIBOT_VALID_ACTION_RANGES,
+    **dict.fromkeys(_AGIBOT_DOMAIN_NAMES, _AGIBOT_VALID_ACTION_RANGES),
     "behavior1k_lerobot": ((0, 18), (33, 34), (34, 43), (58, 59)),
     "abc_yam": ((9, 18), (33, 34), (34, 43), (58, 59)),
     "molmoact2_yam": ((9, 18), (33, 34), (34, 43), (58, 59)),
@@ -191,7 +192,7 @@ def recover_bimanual_camera_poses(action_path: Path) -> torch.Tensor:
     if actions.ndim != 2 or actions.shape[1] != 59 or not bool(torch.isfinite(actions).all()):
         raise ValueError("Camera recovery requires finite [T,59] actions")
     names = _expand_domain_names(payload.get("domain_names"), action_count=len(rows), fallback=None)
-    if not set(names) <= {"agibotworld", "camera_pose"}:
+    if not set(names) <= {*_AGIBOT_DOMAIN_NAMES, "camera_pose"}:
         raise ValueError("Camera recovery supports only AgiBot/camera domains with valid ego-pose slots")
 
     normalizer = make_camera_global_asinh_normalizer(pose_convention="backward_chunk_anchored_16f")
