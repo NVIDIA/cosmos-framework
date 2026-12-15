@@ -80,7 +80,7 @@ def load_frustum_geometry(
     if "pose_source" in geometry:
         if "c2w" in geometry:
             raise ValueError("Specify explicit c2w or pose_source, not both")
-        if geometry["pose_source"] == "agibot_unified_v1_chunk16":
+        if geometry["pose_source"] in ("agibot_unified_v1_chunk16", "bimanual_unified_v1_chunk16"):
             if action_path is None:
                 raise ValueError("Action-derived frustum poses require action_path")
             geometry["c2w"] = recover_agibot_camera_poses(action_path)
@@ -92,5 +92,8 @@ def load_frustum_geometry(
                 raise ValueError(f"Camera-batch geometry must not be overridden: {sorted(conflicts)}")
             geometry.update(camera_geometry)
         else:
-            raise ValueError("Unsupported frustum pose_source; expected agibot_unified_v1_chunk16 or camera_batch")
+            raise ValueError(
+                "Unsupported frustum pose_source; expected agibot_unified_v1_chunk16, "
+                "bimanual_unified_v1_chunk16 or camera_batch"
+            )
     return geometry
