@@ -719,7 +719,8 @@ def _prepare_requests(
         if staging is None:
             request.download(request.output_dir / "inputs")
         else:
-            with staged_downloads(staging, output_dir):
+            # API callers can initialize a process group without torchrun's RANK environment.
+            with staged_downloads(staging, output_dir, writer=_rank_world_size()[0] == 0):
                 request.download(staging / request.name / "inputs")
         prepared.append((request, requested_args))
     return prepared
@@ -755,7 +756,7 @@ def _stage_inputs(output_dir: Path, rank: int) -> Iterator[Path]:
     names = [f".pending-{uuid4().hex}"]
     if dist.is_initialized() and dist.get_world_size() > 1:
         dist.broadcast_object_list(names, src=0)
-    staging = output_dir.absolute() / names[0]
+    staging = output_dir / names[0]
     try:
         yield staging
     finally:
@@ -781,8 +782,15 @@ def _published_paths(value: Any, staging: Path, output_dir: Path) -> Any:
     return value
 
 
-def _publish_inputs(staging: Path, output_dir: Path) -> None:
-    targets = [(path, output_dir / path.relative_to(staging)) for path in staging.rglob("*") if path.is_file()]
+def _publish_inputs(staging: Path, output_dir: Path, names: set[str]) -> None:
+    # Download happens before the final sample validation. Only pending, accepted requests
+    # own files to publish. A nested sample name can also live below another sample's inputs.
+    targets = [
+        (path, output_dir / path.relative_to(staging))
+        for name in sorted(names)
+        for path in (staging / name / "inputs").glob("*")
+        if path.is_file()
+    ]
     for _, target in targets:
         if not target.parent.resolve().is_relative_to(output_dir.resolve()):
             raise ValueError(f"Invalid inference input directory: {target.parent}")
@@ -912,10 +920,23 @@ def _write_result(directory: Path, result: SampleOutputs, resume_key: str | None
     temp.replace(receipt)
 
 
-def _validate_skip_destination(directory: Path) -> None:
-    path = directory / "sample_outputs.json"
-    if path.exists() and SampleOutputs.model_validate_json(path.read_text()).status == "success":
-        raise ValueError(f"Cannot replace successful output {path} with an invalid request.")
+def _validate_shared_inputs(directory: Path, name: str, destinations: set[Path]) -> None:
+    """Protect successful receipts outside the proposed layout that still own <name>/inputs."""
+    if not directory.is_dir():
+        return
+    # The normal resume check validates each requested destination. Skips have none. Check
+    # the root and every other index, even when earlier indices are missing or failed.
+    indexed = (p for p in directory.iterdir() if p.name.isdigit() and p.is_dir())
+    for candidate in (directory, *indexed):
+        if candidate in destinations:
+            continue
+        path = candidate / "sample_outputs.json"
+        if not path.exists():
+            continue
+        result = SampleOutputs.model_validate_json(path.read_text())
+        # A numeric subdirectory can itself be a separately named sample (e.g. "group/0").
+        if result.status == "success" and (candidate == directory or result.name == name):
+            raise ValueError(f"Cannot replace inputs for successful output {path}. Use a fresh output directory.")
 
 
 def _skip_receipt(
@@ -933,7 +954,7 @@ def _skip_receipt(
     log.warning(message)
     receipt = SampleOutputs(args=requested_args, status="skip", message=message)
     if write:
-        _validate_skip_destination(request.output_dir)
+        _validate_shared_inputs(request.output_dir, receipt.name, set())
         request.output_dir.mkdir(parents=True, exist_ok=True)
         _write_result(request.output_dir, receipt, None)
     return receipt
@@ -2294,6 +2315,8 @@ class Inferencer:
             rank=rank, world_size=world_size, cp_size=cp_size, cfgp_size=cfgp_size
         )
         if _resolved_batch is None:
+            # Match the absolute paths used for cached inputs and resolved sample arguments.
+            output_dir = output_dir.expanduser().resolve()
             output_dir.mkdir(parents=True, exist_ok=True)
             setup_args = self._complete_setup_args(
                 setup,
@@ -2456,8 +2479,12 @@ class Inferencer:
                         if resolved in destinations:
                             raise ValueError(f"Duplicate inference output directory: {directory}")
                         destinations.add(resolved)
-                    for directory in skipped_dirs:
-                        _validate_skip_destination(directory)
+                    by_name: dict[str, set[Path]] = {result.name: set() for result in skipped}
+                    for sample in samples:
+                        assert sample.output_dir is not None
+                        by_name.setdefault(sample.name, set()).add(sample.output_dir)
+                    for name, directories in by_name.items():
+                        _validate_shared_inputs(output_dir / name, name, directories)
 
                     staged_samples = samples
                     if staging.exists():
@@ -2541,9 +2568,12 @@ class Inferencer:
             if _resolved_batch is None:
                 with sync_distributed_errors(device):
                     if rank == 0:
-                        if not samples or len(complete) != len(samples):
-                            _publish_inputs(staging, output_dir)
-                            (output_dir / "setup_args.json").write_text(setup_args.model_dump_json(indent=2))
+                        pending = {sample.name for sample in samples if sample.output_dir not in complete}
+                        if pending:
+                            _publish_inputs(staging, output_dir, pending)
+                        setup_path = output_dir / "setup_args.json"
+                        if pending or (not samples and not setup_path.exists()):
+                            setup_path.write_text(setup_args.model_dump_json(indent=2))
                         for directory, result in zip(skipped_dirs, skipped, strict=True):
                             directory.mkdir(parents=True, exist_ok=True)
                             _write_result(directory, result, None)

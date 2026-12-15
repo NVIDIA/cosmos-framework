@@ -4100,19 +4100,132 @@ def test_resume_verified_samples_without_rewriting_results(tmp_path: Path, pipel
     assert receipt.read_bytes() == old and len(pipeline.calls) == 1
 
 
-@pytest.mark.parametrize("change", ["setup", "url"])
-def test_rejected_resume_keeps_original_inputs_and_setup(
-    tmp_path: Path, multimodal: RecordingPipeline, monkeypatch: pytest.MonkeyPatch, change: str
-) -> None:
+def _image_downloads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     from cosmos_framework.inference.preprocessing import requests
 
-    downloads = []
+    downloads: list[str] = []
 
     def download(url: str, path: Path) -> None:
         downloads.append(url)
         Image.new("RGB", (8, 6), Path(url).stem).save(path)
 
     monkeypatch.setattr(requests, "_download_file_url", download)
+    return downloads
+
+
+def _output_inventory(out: Path) -> dict:
+    return {
+        p.relative_to(out): (p.resolve(), p.read_bytes(), p.stat().st_mtime_ns) for p in out.rglob("*") if p.is_file()
+    }
+
+
+def test_staged_url_uses_process_group_writer(
+    tmp_path: Path, pipeline: RecordingPipeline, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    downloads = _image_downloads(monkeypatch)
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    monkeypatch.delenv("RANK", raising=False)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+    request = _request(tmp_path, model_mode="reasoner", vision_path="https://example.org/red.png")
+    view = inferencer._request_view(pipeline.snapshot, None)
+    staging = tmp_path / "out/.pending"
+    monkeypatch.setattr(dist, "get_rank", lambda: 1)
+    inferencer._prepare_requests([request], tmp_path / "out", view, None, staging=staging)
+    assert not downloads and not staging.exists()
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    inferencer._prepare_requests([request], tmp_path / "out", view, None, staging=staging)
+    assert downloads == ["https://example.org/red.png"]
+    assert (staging / "sample/inputs/vision.png").is_file()
+
+
+@pytest.mark.parametrize("num_outputs", [1, 2])
+def test_relative_url_resume_uses_absolute_paths(
+    tmp_path: Path, multimodal: RecordingPipeline, monkeypatch: pytest.MonkeyPatch, num_outputs: int
+) -> None:
+    downloads = _image_downloads(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    url = "https://example.org/red.png"
+    request = _request(tmp_path, model_mode="reasoner", vision_path=url, num_outputs=num_outputs)
+    cli = tyro.cli(runner.InferenceArgs, args=["-i", str(request), "-o", "relative"])
+    first = runner.run_inference(cli.input, cli.output, pipeline=multimodal)
+    before = _output_inventory(cli.output)
+    assert runner.run_inference(cli.input, cli.output, pipeline=multimodal) == first
+    assert runner.run_inference(cli.input, cli.output.resolve(), pipeline=multimodal) == first
+    assert all(result.args["vision_path"] == str(tmp_path / "relative/sample/inputs/vision.png") for result in first)
+    assert downloads == [url] and len(multimodal.net.calls) == num_outputs
+    assert _output_inventory(cli.output) == before
+
+
+@pytest.mark.parametrize(
+    ("original", "retry", "invalid"),
+    [(2, 2, True), (2, 1, True), (1, 2, False), (2, 1, False), (3, 2, False)],
+)
+def test_url_resume_protects_shared_inputs(
+    tmp_path: Path,
+    multimodal: RecordingPipeline,
+    monkeypatch: pytest.MonkeyPatch,
+    original: int,
+    retry: int,
+    invalid: bool,
+) -> None:
+    downloads = _image_downloads(monkeypatch)
+    out = tmp_path / "out"
+    red, blue = "https://example.org/red.png", "https://example.org/blue.png"
+    first = _request(tmp_path, model_mode="reasoner", vision_path=red, num_outputs=original)
+    results = runner.run_inference([first], out, pipeline=multimodal)
+    assert len(results) == original and all(result.status == "success" for result in results)
+    if original == 3:
+        # Even if earlier receipts disappeared, the surviving index still owns the shared input.
+        for index in range(2):
+            (out / "sample" / str(index) / "sample_outputs.json").unlink()
+    before = _output_inventory(out)
+    mode = "audio_image2video" if invalid else "reasoner"
+    changed = _request(tmp_path, model_mode=mode, vision_path=blue, num_outputs=retry)
+    with pytest.raises(ValueError) as error:
+        runner.run_inference([changed], out, pipeline=multimodal, skip_invalid_samples=True)
+    assert downloads == [red, blue]
+    assert _output_inventory(out) == before
+    assert "successful" in str(error.value)
+    assert not list(out.glob(".pending-*"))
+    assert len(multimodal.net.calls) == original
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_skip_publishes_only_accepted_inputs(
+    tmp_path: Path, multimodal: RecordingPipeline, monkeypatch: pytest.MonkeyPatch, mixed: bool
+) -> None:
+    downloads = _image_downloads(monkeypatch)
+    out = tmp_path / "out"
+    invalid = {"name": "group/skip", "model_mode": "audio_image2video", "vision_path": "https://example.org/blue.png"}
+    valid = {
+        "name": "group/ok",
+        "prompt": "Describe.",
+        "model_mode": "reasoner",
+        "vision_path": "https://example.org/red.png",
+        "num_outputs": 2,
+    }
+    path = _requests(tmp_path, invalid, valid) if mixed else _requests(tmp_path, invalid)
+    if mixed:
+        results = runner.run_inference([path], out, pipeline=multimodal, skip_invalid_samples=True)
+        assert [r.status for r in results] == ["skip", "success", "success"]
+        assert (out / "group/ok/inputs/vision.png.meta").is_file()
+        assert (out / "group/ok/inputs/vision.png").is_file()
+    else:
+        with pytest.raises(ValueError, match="All 1 inference samples were skipped"):
+            runner.run_inference([path], out, pipeline=multimodal, skip_invalid_samples=True)
+    assert invalid["vision_path"] in downloads
+    skipped = out / "group/skip"
+    assert "requires a sound_path" in _receipt(skipped)["message"]
+    assert list(skipped.iterdir()) == [skipped / "sample_outputs.json"]
+    assert not list(out.glob(".pending-*"))
+
+
+@pytest.mark.parametrize("change", ["setup", "url"])
+def test_rejected_resume_keeps_original_inputs_and_setup(
+    tmp_path: Path, multimodal: RecordingPipeline, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    downloads = _image_downloads(monkeypatch)
     out = tmp_path / "out"
 
     def run(color: str, **options: Any) -> list:
@@ -4121,18 +4234,15 @@ def test_rejected_resume_keeps_original_inputs_and_setup(
         )
         return runner.run_inference([request], out, pipeline=multimodal, **options)
 
-    def inventory() -> dict:
-        return {p.relative_to(out): (p.resolve(), p.read_bytes()) for p in out.rglob("*") if p.is_file()}
-
     first = run("red")
-    before = inventory()
+    before = _output_inventory(out)
     assert Path("sample/inputs/vision.png.meta") in before
     with pytest.raises(ValueError, match="different request"):
         if change == "setup":
             run("red", quantization_fp8_granularity="per_tensor")
         else:
             run("blue")
-    assert inventory() == before
+    assert _output_inventory(out) == before
     assert run("red") == first
     assert downloads.count("https://example.org/red.png") == 1
     assert len(multimodal.net.calls) == 1

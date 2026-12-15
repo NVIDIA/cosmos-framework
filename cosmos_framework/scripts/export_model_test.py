@@ -285,8 +285,17 @@ def test_export_entry_resolves_vision_source(tier, local_override, source, tmp_p
             assert RuntimeCheckpoint.from_uri("hf://nvidia/Cosmos3-Edge").hf.include == ()
 
 
-@pytest.mark.parametrize("tier", ["4b", "8b", "30b_a3b", "235b_a22b"])
-def test_public_reasoner_cli_downloads_registered_backbone(tier, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "preset_name",
+    [
+        "Qwen3VLMoT_VLM_4b_Instruct_Config",
+        "Qwen3VLMoT_VLM_8b_Instruct_Config",
+        "Qwen3VLMoT_VLM_30b_a3b_Instruct_Config",
+        "Qwen3VLMoT_VLM_235b_a22b_Instruct_GCP_Config",
+        "CosmosReason2_VLM_2b_GCP_Config",
+    ],
+)
+def test_public_reasoner_cli_downloads_registered_backbone(preset_name, tmp_path, monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import patch
 
@@ -299,8 +308,7 @@ def test_public_reasoner_cli_downloads_registered_backbone(tier, tmp_path, monke
         from cosmos_framework.scripts import export_model as entry
         from cosmos_framework.tools.export import export_model as exporter
 
-    suffix = "_GCP" if tier == "235b_a22b" else ""
-    preset = getattr(reasoner, f"Qwen3VLMoT_VLM_{tier}_Instruct{suffix}_Config")
+    preset = getattr(reasoner, preset_name)
     uri = preset.pretrained_weights.backbone_path
     from copy import deepcopy
 
@@ -331,7 +339,7 @@ def test_public_reasoner_cli_downloads_registered_backbone(tier, tmp_path, monke
         pass
 
     def download(spec):
-        assert spec.repository == uri.removeprefix("hf://")
+        assert spec.repository == preset.model_name == uri.removeprefix("hf://")
         assert re.fullmatch("[0-9a-f]{40}", spec.revision)
         assert spec.revision == helpers.resolve_backbone_download(uri).revision
         assert not spec.include or "*.safetensors" in spec.include
