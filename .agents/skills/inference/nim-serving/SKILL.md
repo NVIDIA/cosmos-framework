@@ -79,4 +79,6 @@ Look up the operator’s setting in the [Generator reference](../../../../nim/do
 
 Apply a launch override by recreating the container with the same image. Check the resolved settings in the startup log and compare the same request in a fresh output directory. If the user wants to change a shipped default or implementation, follow the [source layout](../../../../nim/docs/code-structure.md) to the setting and engine that consumes it, rebuild, and exercise the affected runtime.
 
-For a comparison or tuning task, choose a [NIM optimization skill](../../optimizations/README.md). Check which image the user runs before applying options. The Framework image reads `COSMOS3_` settings. The packaged NIM uses `NIM_` settings.
+If Generator weights leave too little GPU memory, compare [offloading modes](../../optimizations/offloading/SKILL.md#oss-nim-recipe). To reduce repeated work during denoising, evaluate [DiT caching](../../optimizations/dit-caching/SKILL.md).
+
+For other tuning tasks, choose a [NIM optimization skill](../../optimizations/README.md). Check which image the user runs before applying options. The Framework image reads `COSMOS3_` settings. The packaged NIM uses `NIM_` settings.

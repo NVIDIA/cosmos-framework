@@ -1,8 +1,8 @@
 # Generator deployment
 
-## Start with NIM
+## Start with packaged NIM
 
-Start with the [Nano launch](../SKILL.md#cosmos-nim). Pin one mode in both preflight and launch.
+Start with the [Nano launch](../SKILL.md#packaged-cosmos-nim). Pin one mode in both preflight and launch.
 Selectors filter existing profiles. Use these checks when comparing trials.
 
 | Trial              | Docker option               | What to inspect                                    |
@@ -18,9 +18,9 @@ Remove the selector to inspect automatic selection. Keep the selected profile ID
 Keep both [guardrail selectors](https://github.com/NVIDIA/cosmos-framework/blob/737df55619877d4a1f0f91e3adcef32b915f3f51/.agents/skills/cookbooks/cosmos3/nim/configuration.md#advanced-profile-controls)
 set to `resident` in preflight and launch so only the weight placement changes.
 
-### Submit an OSS NIM request
+### Test a packaged NIM
 
-From the Cosmos Framework root, use the [OSS clients](https://github.com/NVIDIA/cosmos-framework/tree/737df55619877d4a1f0f91e3adcef32b915f3f51/.agents/skills/cookbooks/cosmos3/nim/examples)
+From the Cosmos Framework root, use the [cookbook clients](https://github.com/NVIDIA/cosmos-framework/tree/737df55619877d4a1f0f91e3adcef32b915f3f51/.agents/skills/cookbooks/cosmos3/nim/examples)
 against a running Nano Generator. Use the cookbook client environment with Python 3.10+, requests and PyYAML.
 Set `NIM_URL` to the service base URL if remote. Set `TASK=t2v` for video or leave it unset for an image.
 Archive previous output before repeating. Each run submits one generation request.
@@ -64,7 +64,7 @@ rejects full compilation with CPU offload.
 
 ## Compare the same video request
 
-From the Cosmos Framework root, run this in a separate shell with the OSS client dependencies, curl
+From the Cosmos Framework root, run this in a separate shell with the cookbook client dependencies, curl
 and ffprobe. Reuse the NIM video client's prompts, seed and dimensions. If you serve a local checkpoint,
 set `SERVED_MODEL` to its advertised model ID. Use a fresh output path for each run.
 
@@ -95,7 +95,7 @@ video timeout and worker logs. Verify prompt processing and template settings be
 ## Run edge-guided Transfer
 
 For Nano FP8 with resident guardrails and 40 GiB of available VRAM, the 38 GiB layer-wise Transfer
-floor fits while the 44 GiB component floor exceeds the budget. Use the [NIM launch](../SKILL.md#cosmos-nim)
+floor fits while the 44 GiB component floor exceeds the budget. Use the [NIM launch](../SKILL.md#packaged-cosmos-nim)
 with `NIM_OFFLOAD_MODE=layer` and at least 36 GiB of host RAM. To match the client's 60-minute timeout,
 add `-e NIM_TRITON_REQUEST_TIMEOUT=3600000000` before the image name. The backend defaults to 30 minutes.
 
@@ -123,6 +123,13 @@ uses 50 denoising steps for this case. Keep the control, seed and step count fix
 
 ## Multiview exception
 
-Use the [multiview settings](https://github.com/NVIDIA/cosmos-framework/blob/737df55619877d4a1f0f91e3adcef32b915f3f51/.agents/skills/cookbooks/cosmos3/nim/configuration.md#L197-L231)
+For the Framework image, `COSMOS3_MEMORY__OFFLOAD_MODE=layer` selects
+[DiT layer streaming](../../../../../nim/cosmos3_serving/generator/runtime/diffusion.py#L175-L190)
+and enables [VAE tiling](../../../../../nim/cosmos3_serving/configs/generator.py#L215-L216).
+The [Multiview defaults](../../../../../nim/cosmos3_serving/configs/generator.py#L53-L62)
+also stage camera and LiDAR modules on the GPU for encoding and decoding. Keep the model
+variant and camera layout fixed when comparing peak memory.
+
+For the packaged NIM, use the [multiview settings](https://github.com/NVIDIA/cosmos-framework/blob/737df55619877d4a1f0f91e3adcef32b915f3f51/.agents/skills/cookbooks/cosmos3/nim/configuration.md#L197-L231)
 for multiview. The layer profile couples DiT streaming to VAE tiling and can also stage camera and LiDAR modules.
 Its tensor-parallel profiles and memory floors differ from ordinary Nano. Do not apply the single-GPU table to them.

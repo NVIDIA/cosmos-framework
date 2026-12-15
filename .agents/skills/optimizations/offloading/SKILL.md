@@ -1,17 +1,25 @@
 ---
-name: cosmos3-offloading
-description: >
-  Choose and configure CPU weight offloading for Cosmos3 inference. Use when
-  a Generator runs out of VRAM, comparing model-wise (component) and layer-wise offloading,
-  reproducing a NIM profile in vLLM-Omni, or deciding whether standalone
-  vLLM prefetch or UVA can help a Reasoner deployment.
+name: offloading
+description: >-
+  Use when a Generator runs out of GPU memory, choosing component or layer-wise
+  CPU weight offloading, or comparing memory and transfer costs. Covers the
+  Cosmos3 OSS NIM Recipe, packaged NIM, vLLM-Omni and standalone vLLM Reasoner.
+license: OpenMDW-1.1
 ---
 
-# Cosmos3 inference offloading
+# Choose CPU weight offloading for inference
 
 Keep weights on the GPU if the peak workload fits. If you need to free VRAM, **try component offloading
 first when each stack fits separately**. Use layer-wise offloading when the active stack leaves too little
 room for activations, or when profiling shows that computation hides the extra transfers.
+
+## Identify the deployment
+
+- **Built from this repository's [NIM Recipe](../../../../nim/README.md)**. Use
+  [Framework settings](#oss-nim-recipe) and check the resolved configuration in the startup log.
+- **Pulled a [packaged NIM](#packaged-cosmos-nim)**. Select a profile and check its tags.
+- **Launching the engine directly**. Use [vLLM-Omni](#vllm-omni) for generation or
+  [vLLM](#standalone-reasoner) for chat.
 
 ## When to use this skill
 
@@ -23,8 +31,8 @@ room for activations, or when profiling shows that computation hides the extra t
 
 1. Identify the peak. For VAE decode or chat KV cache pressure, address that allocation first.
 2. Record the checkpoint, precision, guardrails, cache, resolution, steps and available GPU and host memory.
-   The NIM deployment example uses general-purpose Nano FP8 on one discrete GPU with resident guardrails.
-3. Run one server at a time. Check the selected profile or registered offload hooks before timing.
+   The packaged NIM example uses general-purpose Nano FP8 on one discrete GPU with resident guardrails.
+3. Run one server at a time. Verify the active mode before timing.
 
 ## How offloading works
 
@@ -48,18 +56,22 @@ vLLM-Omni prefetches automatically during layer-wise offloading. The separate
 
 ## Choose the Generator mode
 
-| Start here | NIM selector             | vLLM-Omni option             | When to choose it                                                        |
-| ---------- | ------------------------ | ---------------------------- | ------------------------------------------------------------------------ |
-| Resident   | `NIM_OFFLOAD_MODE=none`  | Omit offload flags           | Both stacks and the peak working set fit.                                |
-| Component  | `NIM_OFFLOAD_MODE=model` | `--enable-cpu-offload`       | Each stack fits separately. Often a good fit for images and short clips. |
-| Layer-wise | `NIM_OFFLOAD_MODE=layer` | `--enable-layerwise-offload` | Large video activations need the space. Check copy waits on each step.   |
+| Placement  | OSS NIM Recipe                       | Packaged NIM             | Direct vLLM-Omni             |
+| ---------- | ------------------------------------ | ------------------------ | ---------------------------- |
+| Resident   | `COSMOS3_MEMORY__OFFLOAD_MODE=none`  | `NIM_OFFLOAD_MODE=none`  | Omit offload flags           |
+| Component  | `COSMOS3_MEMORY__OFFLOAD_MODE=model` | `NIM_OFFLOAD_MODE=model` | `--enable-cpu-offload`       |
+| Layer-wise | `COSMOS3_MEMORY__OFFLOAD_MODE=layer` | `NIM_OFFLOAD_MODE=layer` | `--enable-layerwise-offload` |
 
 For a fixed model, each full generator pass streams roughly the same weight bytes regardless of token
 count. Longer or higher-resolution videos usually take more compute per block, giving prefetch more
 time to finish. Their larger activations also leave less VRAM for weights. Small images often expose
 copy waits, which makes component offloading a good starting point when it fits.
 
-These examples use general-purpose Nano on one discrete GPU. NIM selects a compatible profile at startup
+### Packaged NIM memory requirements
+
+These thresholds apply to packaged Nano profiles on one discrete GPU. For a Framework build,
+check the [model memory requirements](../../../../nim/README.md#model-memory-requirements)
+and measure the peak on your workload. The packaged NIM selects a compatible profile at startup
 when the variable is unset. Pin the mode for comparisons. Switching from image to video requests does
 not change it.
 
@@ -112,9 +124,38 @@ At 15 ms per generator pass, the total rises to 565 ms and component offloading 
 These are illustrative transfer delays. [Measure overlap per block](references/tuning.md#estimate-the-cost)
 and compare end-to-end latency before choosing a mode.
 
-## Run in Cosmos NIM or vLLM-Omni
+## Run the Generator
 
-### Cosmos NIM
+### OSS NIM Recipe
+
+The [Framework Generator](../../../../nim/cosmos3_serving/configs/generator.py#L96-L104)
+defaults to `none`. Setting only `NIM_OFFLOAD_MODE` leaves that default unchanged.
+From the repository root, preview a Nano FP8 video request on GPU 0 with component offloading.
+
+```bash
+UV_NO_CONFIG=1 make -C nim -n gen-smoke-e2e RC=cosmos3-oss:local \
+  MODEL_ROOT="$HOME/cosmos3-models" VARIANT=nano PRECISION=fp8 CASE=t2v \
+  EXTRA_RUN_DOCKER_ARGS='-e COSMOS3_MEMORY__OFFLOAD_MODE=model'
+```
+
+Check the printed Docker command for `-e COSMOS3_MEMORY__OFFLOAD_MODE=model`.
+The preview needs Make and a checkout. It starts no container and downloads no weights.
+For a real run, follow the [serving skill](../../inference/nim-serving/SKILL.md) to check
+the host and build the image. With GPU 0 free, remove `-n`. Check `t2v/result.json`
+and `t2v/vision.mp4` in the printed output directory. Repeat with `layer` on the same input.
+
+For a [persistent server](../../../../nim/README.md#2-start-the-server), set the example's
+precision to `fp8` and add the same `-e` option before the image name. Recreate the container for
+each mode. In `docker logs cosmos3-serving`, find `Resolved generator config` and check
+`offload_mode=model` or `offload_mode=layer` on the `memory` line.
+The [metadata endpoint](../../../../nim/cosmos3_serving/generator/api/app.py#L214-L221)
+reports the model and variant. Only the packaged NIM example below uses profile tags.
+
+[Guardrail placement](../../../../nim/docs/generator-optimizations.md#precision-memory-and-vae)
+is independent of model weight placement. Keep those settings fixed when comparing modes.
+For [Multiview](references/generator.md#multiview-exception), layer mode also enables VAE tiling.
+
+### Packaged Cosmos NIM
 
 Follow the [Generator deployment cookbook](https://github.com/NVIDIA/cosmos-framework/blob/737df55619877d4a1f0f91e3adcef32b915f3f51/.agents/skills/cookbooks/cosmos3/nim/deployment.md#launch-generator)
 for NGC authentication and a writable cache. With Docker GPU access, an exported `NGC_API_KEY`
@@ -135,7 +176,7 @@ docker run -d --name cosmos3-generator --gpus '"device=0"' \
   -e NIM_PERF_PROFILE=latency -e NIM_OFFLOAD_MODE=model nvcr.io/nim/nvidia/cosmos3:2.2.0
 ```
 
-Wait for HTTP 200 from `/v1/health/ready`. Run the [OSS profile inspector and image or video client](references/generator.md#submit-an-oss-nim-request).
+Wait for HTTP 200 from `/v1/health/ready`. Run the [packaged NIM profile inspector and request client](references/generator.md#test-a-packaged-nim).
 Confirm the requested `offload` mode and check that `text_guard_offload` and `video_guard_offload`
 both report `resident`. If no profile matches, check host memory limits
 and free VRAM before changing precision. Stop and remove your test container before reusing its name.
@@ -160,13 +201,15 @@ Check [deployment constraints](references/generator.md#reproduce-the-weight-poli
 
 ## Standalone Reasoner
 
-Reasoner NIM serves chat separately. It has no CPU weight offload profile. Omit Generator selectors.
+The [Framework Reasoner](../../../../nim/docs/reasoner-optimizations.md#prefill-batching-and-memory)
+and packaged Reasoner NIM serve chat separately. Neither exposes the Generator weight offload
+setting. Omit both Generator selectors.
 In direct vLLM, try prefetch for selected layers or UVA for a per-GPU host weight budget.
 Use the [vLLM launch examples](references/reasoner.md) and measure prefill and decode separately.
 
 ## Verify performance and correctness
 
-1. Confirm the NIM profile or [engine log](references/tuning.md#verify-the-result). In a trace, look for
+1. Check the Framework startup log, packaged NIM profile or [engine log](references/tuning.md#verify-the-result). In a trace, look for
    a reasoner load followed by a generator load, or block copies in both phases. Measure compute-stream waits.
 2. Compare feasible modes sequentially on the same GPU. Keep request, seed, precision and compilation fixed.
    Exclude one warmup. Report median and range over three runs, peak VRAM and peak host memory.
@@ -195,7 +238,8 @@ for mode in none model layer; do
 done
 ```
 
-Expect no offload flags for none and exactly one offload mode for each other file.
+Use `oss_generator` for the Framework container and `nim_generator` for the packaged image.
+For direct Omni, expect no offload flags for `none` and exactly one mode for each other file.
 Pass the `omni_kwargs` object as keyword arguments to Omni. The report itself is not an engine config.
 
 ### Reasoner comparison
@@ -212,6 +256,8 @@ Expect no NIM offload flags. The standalone example selects indices 6, 7, 14 and
 
 ## References and related skills
 
+- [DiT caching](../dit-caching/SKILL.md) can change how often the Generator runs a full pass.
+  Hold caching fixed while comparing offload modes.
 - [Native Cosmos Framework offload](https://github.com/NVIDIA/cosmos-framework/blob/737df55619877d4a1f0f91e3adcef32b915f3f51/docs/inference.md#component-cpu-offloading)
   has separate text-prefill restrictions and requires `--no-use-cuda-graphs`.
 - Use [Cosmos3 inference](https://github.com/NVIDIA/cosmos-framework/blob/737df55619877d4a1f0f91e3adcef32b915f3f51/.agents/skills/cosmos3-inference/SKILL.md) for native workflows and

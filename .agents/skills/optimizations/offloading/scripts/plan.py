@@ -20,6 +20,7 @@ def generator(mode):
         kwargs["enable_layerwise_offload"] = True
         flags.append("--enable-layerwise-offload")
     return {
+        "oss_generator": {"COSMOS3_MEMORY__OFFLOAD_MODE": mode},
         "nim_generator": {"NIM_OFFLOAD_MODE": mode},
         "omni_kwargs": kwargs,
         "omni_flags": flags,
