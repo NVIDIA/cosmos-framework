@@ -147,6 +147,8 @@ def load_streaming_transfer_media(sample_args: OmniSampleArgs) -> StreamingTrans
             aspect_ratio=sample_args.aspect_ratio,
             max_frames=sample_args.max_frames,
         )  # input_frames: [3,T,H,W]
+        if input_frames.shape[1] == 0:
+            raise ValueError("Streaming Transfer input video contains no frames")
         final_aspect_ratio = sample_args.aspect_ratio or detected_aspect_ratio
     else:
         if transfer.control_path is None:
@@ -168,6 +170,8 @@ def load_streaming_transfer_media(sample_args: OmniSampleArgs) -> StreamingTrans
         input_frames=input_frames,
     )  # [3,T,H,W]
     total_frames = int(control_frames.shape[1])
+    if total_frames == 0:
+        raise ValueError("Streaming Transfer control video contains no frames")
     height, width = int(control_frames.shape[2]), int(control_frames.shape[3])
     output_fps = input_fps if input_fps > 0 else float(sample_args.fps)
     return StreamingTransferMedia(

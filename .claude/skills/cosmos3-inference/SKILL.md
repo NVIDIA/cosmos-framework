@@ -47,7 +47,7 @@ All paths below are relative to the cosmos3 package root (`../../../` from this 
 
 - **Path resolution**: relative paths in input JSON files are resolved relative to the **JSON file's directory**, not the working directory.
 - **Seed**: always pass `--seed` for reproducible results. Without it, a random seed is used each time.
-- **Resume**: interrupted runs can be resumed by re-running the same command — existing outputs are skipped automatically.
+- **File-based inference regenerates outputs by default.** Use unique sample names. Add `--resume` to reuse successful results with matching receipts and complete outputs. If inputs or settings changed, or an older receipt lacks a resume key, rerun without `--resume`. Choose a fresh output directory to keep previous results. Benchmarks and profiling runs never skip work by reusing a result.
 - **`--keep-going`**: continues processing remaining samples after a per-sample failure (e.g. guardrail rejection). Used in online serving by default.
 - **Unique names**: every sample in a run must have a unique `name` field, or the script will error.
 

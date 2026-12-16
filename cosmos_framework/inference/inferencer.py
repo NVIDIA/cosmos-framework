@@ -136,6 +136,7 @@ from cosmos_framework.inference.preprocessing.requests import (
     _deep_merge,
     sample_output_dir,
     staged_downloads,
+    write_sample_result,
 )
 from cosmos_framework.inference.preprocessing.samples import _fallback_seed, _finalize_sample_args_list
 from cosmos_framework.inference.preprocessing.super_resolution import (
@@ -923,7 +924,7 @@ def _checkpoint_files(snapshot: DiffusersSnapshot | None, checkpoint: str | Path
         yield str(path), str(path.resolve()), stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
-def _completed_sample(sample: OmniSampleArgs, resume_key: str) -> SampleOutputs | None:
+def _completed_sample(sample: OmniSampleArgs, accepted_keys: Sequence[str]) -> SampleOutputs | None:
     """Reuse only a matching, successful receipt with all its artifacts still present."""
     directory = sample.output_dir
     if directory is None:
@@ -937,7 +938,7 @@ def _completed_sample(sample: OmniSampleArgs, resume_key: str) -> SampleOutputs 
         raise ValueError(f"Invalid inference receipt {receipt}. Use a fresh output directory.") from exc
     if result.status != "success":
         return None
-    if result.resume_key != resume_key or result.args != sample.model_dump(mode="json"):
+    if not result.resume_key or result.resume_key not in accepted_keys or result.args != sample.model_dump(mode="json"):
         raise ValueError(f"Output {directory} belongs to a different request or model. Use a fresh output directory.")
     if not result.outputs:
         return None
@@ -968,14 +969,6 @@ def _check_resume_mask(mask: list[bool], device: str) -> None:
     dist.all_reduce(counts, op=dist.ReduceOp.SUM)
     if ((counts != 0) & (counts != dist.get_world_size())).any():
         raise ValueError("Ranks disagree about completed outputs. Use a shared output directory.")
-
-
-def _write_result(directory: Path, result: SampleOutputs, resume_key: str | None) -> None:
-    result.resume_key = resume_key
-    receipt = directory / "sample_outputs.json"
-    temp = receipt.with_suffix(".json.tmp")
-    temp.write_text(result.model_dump_json())
-    temp.replace(receipt)
 
 
 def _successful_receipts(directory: Path, destinations: set[Path]) -> Iterator[tuple[Path, SampleOutputs]]:
@@ -1021,7 +1014,7 @@ def _skip_receipt(
     if write:
         _validate_shared_inputs(request.output_dir, receipt.name, set())
         request.output_dir.mkdir(parents=True, exist_ok=True)
-        _write_result(request.output_dir, receipt, None)
+        write_sample_result(request.output_dir, receipt, None)
     return receipt
 
 
@@ -2177,6 +2170,7 @@ class Inferencer:
         sample_overrides: OmniSampleOverrides | None = None,
         optimize_multiview_raw_pixel_memory: bool | None = None,
         keep_going: bool = False,
+        resume: bool = False,
         skip_invalid_samples: bool = False,
         guardrails: bool = False,
         offload_guardrail_models: bool = False,
@@ -2199,7 +2193,7 @@ class Inferencer:
         diffusion_cache_residual_order: int | None = None,
         diffusion_cache_max_consecutive_cached: int | None = None,
     ) -> list[SampleOutputs]:
-        """Resolve requests, execute shared sampling, and save results and errors."""
+        """Run file requests, regenerating by default. Set resume=True to reuse verified, complete results."""
         return self._run(
             input_paths,
             output_dir,
@@ -2207,6 +2201,7 @@ class Inferencer:
             sample_overrides=sample_overrides,
             optimize_multiview_raw_pixel_memory=optimize_multiview_raw_pixel_memory,
             keep_going=keep_going,
+            resume=resume,
             skip_invalid_samples=skip_invalid_samples,
             guardrails=guardrails,
             offload_guardrail_models=offload_guardrail_models,
@@ -2291,6 +2286,7 @@ class Inferencer:
         sample_overrides: OmniSampleOverrides | None = None,
         optimize_multiview_raw_pixel_memory: bool | None = None,
         keep_going: bool = False,
+        resume: bool = False,
         skip_invalid_samples: bool = False,
         guardrails: bool = False,
         offload_guardrail_models: bool = False,
@@ -2313,7 +2309,7 @@ class Inferencer:
         diffusion_cache_residual_order: int | None = None,
         diffusion_cache_max_consecutive_cached: int | None = None,
     ) -> list[SampleOutputs]:
-        """Resolve requests, execute shared sampling, and save results and errors."""
+        """Run file requests, regenerating by default. Set resume=True to reuse verified, complete results."""
         validate_pass_options(warmup=warmup, num_iterations=num_iterations, benchmark=benchmark)
         vision_codec = VisionCodecOptions(
             use_vae_decode_compile=use_vae_decode_compile,
@@ -2557,15 +2553,20 @@ class Inferencer:
                     for index, sample in enumerate(samples):
                         assert sample.output_dir is not None
                         output_order[sample.output_dir] = index
-                    # Timing runs need the same receipt as ordinary runs, but must execute every scheduled pass.
+                    # Write a key even on the first, ordinary run so a later explicit resume can use it.
+                    # Timing runs must execute every scheduled pass, even when validation is requested.
                     if requests is None:
                         reuse_outputs = not (benchmark or profile or debug or warmup or num_iterations > 1)
-                        identity = (
+                        # A read-only load on shared storage can advance ctime along with atime. Use the
+                        # resolved paths, inode, size and mtime to identify shards across cold and warm runs.
+                        files = list(_checkpoint_files(snapshot, self.checkpoint_path))
+                        source = (
                             str(self.checkpoint_path),
                             self.revision,
                             getattr(snapshot, "path", None),
                             getattr(snapshot, "revision", None),
-                            list(_checkpoint_files(snapshot, self.checkpoint_path)),
+                        )
+                        generation_options = (
                             self.sampler,
                             guardrails,
                             setup_args.model_dump(
@@ -2587,18 +2588,36 @@ class Inferencer:
                             use_taehv_super_decoder,
                             cache_options,
                         )
-                        model_key = hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode())
+                        signatures = [[entry[:-1] for entry in files]]
+                        if resume and files:
+                            # Also recognize a matching receipt written with the original ctime-inclusive key.
+                            signatures.append(files)
+                        model_keys = []
+                        for signature in signatures:
+                            identity = (*source, signature, *generation_options)
+                            model_keys.append(
+                                hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode())
+                            )
                         # Cache only for this invocation. Multiple outputs often share the same media.
                         digest = functools.cache(_input_digest)
                         for index, sample in enumerate(samples):
                             assert sample.output_dir is not None
-                            key = model_key.copy()
+                            keys = [key.copy() for key in model_keys]
+                            # Only this dispatch changes the computation. Keep existing non-streaming keys reusable.
+                            if stream_condition and _is_single_view_transfer(sample):
+                                for key in keys:
+                                    key.update(b"condition_stream_encode=true")
                             inputs = staged_samples[index].model_dump(mode="python", exclude={"output_dir"})
                             for path in sorted(set(_input_files(inputs))):
                                 published = _published_paths(path, staging, output_dir)
-                                key.update(json.dumps((str(published), digest(path.resolve()))).encode())
-                            resume_keys[sample.output_dir] = key.hexdigest()
-                            cached = _completed_sample(sample, resume_keys[sample.output_dir])
+                                media = json.dumps((str(published), digest(path.resolve()))).encode()
+                                for key in keys:
+                                    key.update(media)
+                            accepted_keys = [key.hexdigest() for key in keys]
+                            resume_keys[sample.output_dir] = accepted_keys[0]
+                            if not resume:
+                                continue
+                            cached = _completed_sample(sample, accepted_keys)
                             if reuse_outputs and cached is not None:
                                 complete.add(sample.output_dir)
                                 if index % num_replicas == replica_id:
@@ -2608,7 +2627,15 @@ class Inferencer:
                         from cosmos_framework.inference.preprocessing import streaming_transfer
 
                         streaming_transfer.refuse_mixed_transfer_samples(samples)
-                        streaming_batch_key = streaming_transfer.streaming_transfer_batch_key
+
+                        # Batch compatibility decodes media before the writer publishes inputs. The batch itself
+                        # must retain its final paths for generation and receipts, including on cache hits.
+                        def staged_batch_key(sample: OmniSampleArgs) -> object | None:
+                            assert sample.output_dir is not None
+                            staged = staged_samples[output_order[sample.output_dir]]
+                            return streaming_transfer.streaming_transfer_batch_key(staged)
+
+                        streaming_batch_key = staged_batch_key
                     batches = self._plan_batches(
                         samples,
                         settings,
@@ -2628,7 +2655,7 @@ class Inferencer:
                         )
                     ):
                         raise ValueError(ar_requests.AR_SINGLE_SAMPLE_BATCHES)
-            if resume_keys:
+            if resume and resume_keys:
                 _check_resume_mask([sample.output_dir in complete for sample in samples], device)
             if _resolved_batch is None:
                 with sync_distributed_errors(device):
@@ -2641,8 +2668,8 @@ class Inferencer:
                             setup_path.write_text(setup_args.model_dump_json(indent=2))
                         for directory, result in zip(skipped_dirs, skipped, strict=True):
                             directory.mkdir(parents=True, exist_ok=True)
-                            _write_result(directory, result, None)
-        if resume_keys:
+                            write_sample_result(directory, result, None)
+        if resume and resume_keys:
             if len(complete) == len(samples):
                 return [*skipped, *resumed] if writer else []
             batches = _resume_batches(batches, complete)
@@ -2758,7 +2785,7 @@ class Inferencer:
                             result = lidar_transfer.save_lidar_sample(
                                 sample, output, getattr(executor, "pipeline", executor)
                             )
-                            _write_result(sample.output_dir, result, resume_keys.get(sample.output_dir))
+                            write_sample_result(sample.output_dir, result, resume_keys.get(sample.output_dir))
                             results.append(result)
                         return results
                     with prepare_timer, sync_distributed_errors(device):
@@ -2977,7 +3004,9 @@ class Inferencer:
                                 )
                                 results.append(ar_result)
                                 if saving:
-                                    _write_result(batch[0].output_dir, ar_result, resume_keys.get(batch[0].output_dir))
+                                    write_sample_result(
+                                        batch[0].output_dir, ar_result, resume_keys.get(batch[0].output_dir)
+                                    )
                                 return results
                             if any(job is not None for job in joint_sensor_jobs):
                                 # row 14: legacy inference.py:3999-4024 -- the joint camera + range-sensor sample is a batch of its own,
@@ -3004,7 +3033,7 @@ class Inferencer:
                                 if joint_result is not None:
                                     results.append(joint_result)
                                     if saving:
-                                        _write_result(
+                                        write_sample_result(
                                             batch[0].output_dir, joint_result, resume_keys.get(batch[0].output_dir)
                                         )
                                 return results
@@ -3333,7 +3362,7 @@ class Inferencer:
                         if saving:
                             assert len(results) == len(batch)
                             for sample, result in zip(batch, results):
-                                _write_result(sample.output_dir, result, resume_keys.get(sample.output_dir))
+                                write_sample_result(sample.output_dir, result, resume_keys.get(sample.output_dir))
                 return results
 
             try:
@@ -3402,7 +3431,7 @@ class Inferencer:
                 with sync_distributed_errors(device):
                     if writer:
                         for sample, result in zip(batch, results):
-                            _write_result(sample.output_dir, result, resume_keys.get(sample.output_dir))
+                            write_sample_result(sample.output_dir, result, resume_keys.get(sample.output_dir))
                 if not keep_going:
                     # legacy: packages/cosmos3/cosmos3/common/inference.py:Inference._handle_sample_exception
                     message = results[0].message if results else f"Error generating the padding batch: {failure}"
@@ -3523,6 +3552,9 @@ class Inferencer:
             codec_options["include_visual"] = True
         if self.attention_io_layout != "sequence_sharded":
             codec_options["attention_io_layout"] = self.attention_io_layout
+        # A resolved Hub path loads as a local directory. Retain its revision on the resident executor.
+        if getattr(snapshot, "revision", None) is not None:
+            codec_options["revision"] = snapshot.revision
         if setup and setup.quantization_method is not None and snapshot.is_modelopt_fp8:
             raise ValueError("The checkpoint is already quantized with ModelOpt FP8.")
         if setup and setup.quantization_method is not None and dp_shard_size > 1:
