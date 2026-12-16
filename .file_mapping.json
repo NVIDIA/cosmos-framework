@@ -1,6 +1,6 @@
 {
  "_destination_dir": "cosmos_framework",
- "_file_count": 2557,
+ "_file_count": 2559,
  "_generated_at": "2026-12-09T02:38:58Z",
  "_source_dir": "projects/cosmos3/cosmos_framework",
  "files": {
@@ -4008,6 +4008,11 @@
    "destination": "cosmos_framework/datasets/reasoner/video_decoder_qwen.py",
    "sha256": "4b7c26a6a8e92917d053e6c4a95bc90b8b15fe56fcd21f517098aca37264a873"
   },
+  "projects/cosmos3/cosmos_framework/defaults/audio_image2video/sample_args.json": {
+   "destination": "cosmos_framework/defaults/audio_image2video/sample_args.json",
+   "executable": false,
+   "sha256": "dcbe1f97ac29075a5a810036583511e9f92d8d38354dd9febe9a192e2efcd6d8"
+  },
   "projects/cosmos3/cosmos_framework/defaults/forward_dynamics/sample_args.json": {
    "destination": "cosmos_framework/defaults/forward_dynamics/sample_args.json",
    "sha256": "7466733d5e0a077d9edef8a8e48251edd037793bc1d0ebdc1691206a3eb63ce5"
@@ -4031,6 +4036,11 @@
   "projects/cosmos3/cosmos_framework/defaults/neg_prompts.json": {
    "destination": "cosmos_framework/defaults/neg_prompts.json",
    "sha256": "5ef32d9dcedfd5099be30d4dc9d5e959ad40da77f4d5daad782b40b195dbbb54"
+  },
+  "projects/cosmos3/cosmos_framework/defaults/policy/sample_args.json": {
+   "destination": "cosmos_framework/defaults/policy/sample_args.json",
+   "executable": false,
+   "sha256": "26b661b183d30ea3b836f37b0b34a90cdc355381f96aac5af2bed5ad92618531"
   },
   "projects/cosmos3/cosmos_framework/defaults/prompt_upsampler.txt": {
    "destination": "cosmos_framework/defaults/prompt_upsampler.txt",

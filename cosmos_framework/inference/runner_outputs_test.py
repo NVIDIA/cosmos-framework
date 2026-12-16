@@ -51,6 +51,26 @@ def test_library_runs_write_no_log_files(tmp_path: Path, pipeline: RecordingPipe
     assert not (tmp_path / "out" / "sample" / "profile.json.gz").exists()
 
 
+def test_cli_rerun_preserves_previous_logs(tmp_path: Path) -> None:
+    from cosmos_framework.runtime.logging import log
+
+    (tmp_path / "setup_args.json").write_text("{}")
+    paths = [tmp_path / name for name in ("console.log", "debug.log")]
+    for path in paths:
+        path.write_text("previous run\n")
+    try:
+        runner.init_cli_logging(tmp_path)
+        log.info("rerun marker")
+        log.logger.complete()
+        for path in paths:
+            text = path.read_text()
+            assert text.startswith("previous run\n")
+            assert "rerun marker" in text
+    finally:
+        log.logger.remove()
+        log.logger.add(sys.stderr)
+
+
 def test_cli_logging_attaches_the_original_sinks(tmp_path: Path) -> None:
     from cosmos_framework.runtime.logging import log
 
@@ -235,6 +255,24 @@ def test_cli_rejects_invalid_options_before_creating_any_file(
     with pytest.raises(ValueError, match=match):
         runner.main()
     assert not out.exists()
+
+
+def test_benchmark_validates_prior_receipt_but_never_skips_measured_passes(
+    tmp_path: Path, pipeline: RecordingPipeline
+) -> None:
+    request, out = _request(tmp_path), tmp_path / "out"
+    plain = runner.run_inference([request], out, pipeline=pipeline)[0]
+    assert plain.resume_key and len(pipeline.calls) == 1
+    measured = runner.run_inference([request], out, pipeline=pipeline, benchmark=True, warmup=1, num_iterations=2)[0]
+    assert measured.resume_key == plain.resume_key and len(pipeline.calls) == 4
+    assert runner.run_inference([request], out, pipeline=pipeline)[0] == plain
+    before = {path: path.read_bytes() for path in out.rglob("*") if path.is_file()}
+    with pytest.raises(ValueError, match="different request"):
+        runner.run_inference(
+            [request], out, pipeline=pipeline, benchmark=True, quantization_fp8_granularity="per_tensor"
+        )
+    assert len(pipeline.calls) == 4
+    assert before == {path: path.read_bytes() for path in out.rglob("*") if path.is_file()}
 
 
 def test_benchmark_passes_write_the_same_bytes_as_a_plain_run(tmp_path: Path, pipeline: RecordingPipeline) -> None:

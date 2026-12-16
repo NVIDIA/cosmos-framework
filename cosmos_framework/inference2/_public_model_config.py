@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+from pathlib import Path
 from typing import Any
 
+_REASONER_ROOT = (Path(__file__).resolve().parents[1] / "model/reasoner").as_posix() + "/"
 _PUBLIC_TARGET_KEY = "_target"
 _PUBLIC_TYPE_KEY = "_type"
 _CLASS_NAME_KEY = "class_name"
@@ -194,6 +196,10 @@ def _canonicalize_module_path(path: str) -> str:
         ("cosmos_framework.model.generator.tokenizers.", "projects.cosmos3.vfm.tokenizers."),
         ("cosmos_framework.model.generator.diffusion.", "projects.cosmos3.vfm.diffusion."),
         ("cosmos_framework.model.generator.", "projects.cosmos3.vfm.models."),
+        (
+            "cosmos_framework.data.reasoner.processors.factory.build_processor_lazy",
+            "projects.cosmos3.vfm.processors.build_processor_lazy",
+        ),
         ("cosmos_framework.data.generator.processors.", "projects.cosmos3.vfm.processors."),
         ("cosmos.model.vfm.tokenizers.", "projects.cosmos3.vfm.tokenizers."),
         ("cosmos.model.vfm.diffusion.", "projects.cosmos3.vfm.diffusion."),
@@ -230,6 +236,10 @@ def _replace_vfm_module_prefix(canonical_path: str, *, package: str) -> str:
         ("projects.cosmos3.vfm.models.", f"{package}.model.generator."),
         ("projects.cosmos3.vfm.tokenizers.", f"{package}.model.generator.tokenizers."),
         ("projects.cosmos3.vfm.diffusion.", f"{package}.model.generator.diffusion."),
+        (
+            "projects.cosmos3.vfm.processors.build_processor_lazy",
+            f"{package}.data.reasoner.processors.factory.build_processor_lazy",
+        ),
         ("projects.cosmos3.vfm.processors.", f"{package}.data.generator.processors."),
         ("projects.cosmos3.vfm.datasets.", f"{package}.data.generator."),
         ("projects.cosmos3.vfm.scripts.action.", f"{package}.data.generator.action_scripts."),
@@ -259,6 +269,8 @@ def _public_string_from_runtime_file_prefix(value: str, *, package: str) -> str 
         # Mirrors the module-path rules in ``_canonicalize_module_path``.
         (f"{package}/configs/base/defaults/reasoner/", "configs/base/defaults/vlm/"),
         (f"{package}/configs/base/reasoner/", "configs/base/vlm/"),
+        (_REASONER_ROOT, "models/vlm/"),
+        (f"{package}/model/reasoner/", "models/vlm/"),
         (f"{package}/model/generator/reasoner/", "models/vlm/"),
         (f"{package}/data/generator/augmentors/reasoner/", "datasets/augmentors/vlm/"),
         (f"{package}/data/generator/reasoner/", "datasets/vlm/"),
@@ -298,7 +310,7 @@ def _replace_vfm_file_prefix(suffix: str, *, package: str) -> str:
         # the module-path rules in ``_replace_vfm_module_prefix``.
         ("configs/base/defaults/vlm/", f"{package}/configs/base/defaults/reasoner/"),
         ("configs/base/vlm/", f"{package}/configs/base/reasoner/"),
-        ("models/vlm/", f"{package}/model/generator/reasoner/"),
+        ("models/vlm/", _REASONER_ROOT if package == "cosmos_framework" else f"{package}/model/generator/reasoner/"),
         ("datasets/augmentors/vlm/", f"{package}/data/generator/augmentors/reasoner/"),
         ("datasets/vlm/", f"{package}/data/generator/reasoner/"),
         ("utils/vlm/", f"{package}/utils/generator/reasoner/"),

@@ -15,7 +15,10 @@ import json
 from pathlib import Path
 from typing import Any
 
-_VLM_MODEL_TARGET = "cosmos_framework.model.generator.vlm_model.VLMModel"
+_VLM_MODEL_TARGETS = {
+    "cosmos_framework.model.generator.vlm_model.VLMModel",
+    "cosmos_framework.trainer.pipelines.reasoner.pipeline.ReasonerPipeline",
+}
 
 
 def _read_config(config_file: str | Path) -> dict[str, Any]:
@@ -31,10 +34,20 @@ def _read_config(config_file: str | Path) -> dict[str, Any]:
 
 
 def is_vlm_training_config(config_file: str | Path) -> bool:
+    """Detect both saved VLM layouts without matching comments or a nested policy."""
+    import yaml
+
     try:
-        return _VLM_MODEL_TARGET in Path(config_file).read_text(encoding="utf-8")
-    except OSError:
+        config = _read_config(config_file)
+    except (OSError, ValueError, yaml.YAMLError):
         return False
+    if not isinstance(config, dict):
+        return False
+    model = config.get("model")
+    target = model.get("_target_") if isinstance(model, dict) else None
+    if target is None:
+        target = config.get("_target_")
+    return isinstance(target, str) and target in _VLM_MODEL_TARGETS
 
 
 def infer_vlm_base_model(config_file: str | Path) -> str | None:
@@ -135,7 +148,7 @@ def export_vlm_dcp(
     if local_source.exists():
         model_source = str(local_source.resolve())
 
-    import cosmos_framework.model.generator.reasoner.cosmos3_edge  # noqa: F401
+    import cosmos_framework.model.reasoner.edge  # noqa: F401
 
     kwargs: dict[str, Any] = {
         "dtype": getattr(torch, dtype),

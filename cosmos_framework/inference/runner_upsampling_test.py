@@ -149,7 +149,7 @@ def test_negative_prompt_and_text_guardrail_keep_the_request_prompt(
     # The original's outer data_batch kept the request prompt (the upsampler returned a copy), so the
     # save-phase text guardrail checked the request's caption, and negatives were never upsampled.
     assert native.calls[0]["prompts"] == [FENCED_REPLY]
-    assert native.calls[0]["negative_prompts"] == ["blurry\n\nMeta: This image is of 256x256 resolution."]
+    assert native.calls[0]["negative_prompts"] == ["blurry. This image is of 256x256 resolution."]
     assert fake.text.seen == ["A red cube."]
 
 
@@ -195,8 +195,6 @@ def test_reasoner_requests_ignore_the_opt_in_like_the_original(tmp_path: Path, n
     # reasoner call runs, with the reasoner defaults, not the upsampler's sampling knobs.
     assert len(native.net.calls) == 1 and native.net.calls[0]["do_sample"] is False
     assert (tmp_path / "out" / "sample" / "reasoner_text.txt").read_text() == "a blue cube"
-
-
 
 
 def test_size_table_gate_applies_to_the_endpoint_path_only(tmp_path: Path, native: RecordingPipeline) -> None:
