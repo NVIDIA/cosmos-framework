@@ -541,7 +541,11 @@ def test_cosmos_rl_items_fn_matches_the_reference_wording_byte_for_byte():
 
     from cosmos_framework.posttrain.configs.grpo_qwen3b_gsm8k import gsm8k_items_cosmos_rl
 
-    source = Path(__file__).resolve().parents[4] / "packages/cosmos-rl/cosmos_rl/tools/dataset/gsm8k_grpo.py"
+    repo_root = next(
+        (p for p in Path(__file__).resolve().parents if (p / ".git").exists()),
+        Path(__file__).resolve().parents[4 if Path(__file__).resolve().parents[2].name == "cosmos3" else 3],
+    )
+    source = repo_root / "packages/cosmos-rl/cosmos_rl/tools/dataset/gsm8k_grpo.py"
     literals = [
         ast.unparse(node)
         for node in ast.walk(ast.parse(source.read_text()))

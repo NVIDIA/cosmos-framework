@@ -58,9 +58,11 @@ hf download nvidia/Cosmos3-Nano-Sim-Bimanual \
 python tools/check_bimanual_mixed_inputs.py --checkpoint-path "$CHECKPOINT_DIR"
 ```
 
-The check reads the export's current manifests and downloaded assets without
-loading model weights or requiring a GPU. Preserve the downloaded `config.json`,
-transformer config, action metadata, and weights together.
+The default check reads the published manifests and downloaded assets without
+loading model weights or requiring a GPU. The launch example below passes
+`--input` to validate the exact manifest used for inference, including custom rows.
+Preserve the downloaded `config.json`, transformer config, action metadata, and
+weights together.
 
 ## Input contract
 
@@ -69,17 +71,19 @@ The model repository publishes `sim_bimanual_unifiedv1_hf.jsonl` and
 to its current Hugging Face image and action sidecar. The sidecar contains:
 
 - `action_space: "normalized_unified_v1"` and an `action` array.
-- Either a scalar `domain_names` string for a single-domain rollout, or one
-  list entry per action row. A mixed example has 300 `agibotworld`, 300
-  `camera_pose`, then 300 `agibotworld`; the checkpoint maps these to domain
-  IDs 15, 2, and 15.
+- For a single domain, set `domain_names` to `"agibotworld"` or
+  `["agibotworld"]`. Both apply to every action row. A per-row list must
+  have exactly as many names as actions. For example, a four-row sequence
+  can use `["agibotworld", "camera_pose", "camera_pose", "agibotworld"]`
+  to select domain IDs 15, 2, 2, and 15 in order.
 - Values already normalized and masked by the source; inference only appends
   five zero channels. Do not normalize these values again.
 
-Every sidecar row is checked against its declared domain's canonical 59D
-validity mask. Slots without meaning for that domain must be exactly zero. This
-validation applies to uniform sidecars as well as mixed-domain sidecars; mixed
-inputs additionally exercise domain transitions.
+The inference CLI requires `domain_names` in the sidecar even when the manifest
+sets `domain_name`. Run `tools/check_bimanual_mixed_inputs.py` before inference
+to check every row against its declared domain's canonical 59D validity mask.
+Slots without meaning for that domain must be exactly zero. The CLI loader
+checks camera-only rows but relies on the producer to mask robot rows.
 
 Prefer a raw, unpadded initial image for new examples. If a transport asset
 already contains a surrounding canvas, declare its real pixel rectangle with
@@ -123,6 +127,7 @@ PY
 INPUT_MANIFEST="${INPUT_MANIFEST:-$CHECKPOINT_DIR/agibot_example.jsonl}"
 OUTPUT_DIR="${OUTPUT_DIR:-$PWD/outputs/bimanual_hf_examples}"
 export COSMOS_TRAINING=0
+python tools/check_bimanual_mixed_inputs.py --checkpoint-path "$CHECKPOINT_DIR" --input "$INPUT_MANIFEST" || exit 1
 torchrun --standalone --nproc-per-node=1 \
   -m cosmos_framework.scripts.inference \
   -i "$INPUT_MANIFEST" \
@@ -185,7 +190,7 @@ explicit OpenCV `c2w` matrices or derive them from the sidecar:
 
 ```json
 {
-  "pose_source": "bimanual_unified_v1_chunk16",
+  "pose_source": "agibot_unified_v1_chunk16",
   "image_size": [832, 480],
   "fps": 30,
   "horizontal_fov_degrees": 90.0,
@@ -197,6 +202,7 @@ explicit OpenCV `c2w` matrices or derive them from the sidecar:
 }
 ```
 
+The CLI also accepts `bimanual_unified_v1_chunk16` from the published frustum file.
 `image_size` is `[width, height]`. Supply either `intrinsics` or
 `horizontal_fov_degrees`, not both; measured calibration is preferred. The
 action-derived pose source accepts AgiBot/camera-domain unified-v1 sidecars and

@@ -444,7 +444,7 @@ class SimGatewayBody:
         self._proc = subprocess.Popen(
             argv,
             env=self._child_env(),
-            cwd=os.environ.get("IMAGINAIRE_ROOT", os.getcwd()),
+            cwd=os.environ.get("POSTTRAIN_REPO_ROOT") or os.environ.get("COSMOS_REPO_ROOT") or os.getcwd(),
             # Its own process group, so teardown can signal the whole tree. Isaac spawns
             # children of its own, and terminating only the child it was handed leaves those
             # holding the card -- which the next cell to draw this node sees as a GPU that is

@@ -76,7 +76,10 @@ def test_validate_exits_one_on_invalid_manifest(
 @pytest.mark.CPU
 def test_dpo_main_validate_does_not_import_training_dependencies() -> None:
     """DPO's static manifest remains usable without importing the training stack."""
-    repo_root = Path(__file__).resolve().parents[4]
+    repo_root = next(
+        (p for p in Path(__file__).resolve().parents if (p / ".git").exists()),
+        Path(__file__).resolve().parents[4 if Path(__file__).resolve().parents[2].name == "cosmos3" else 3],
+    )
     code = (
         "import sys;"
         "sys.argv = ['dpo', '--validate-manifest'];"
@@ -325,7 +328,10 @@ def test_opd_validate_rejects_temperature_mismatch_before_cluster_work(
 def test_validate_deps_are_torch_and_ray_free() -> None:
     # Every control module the --validate path ships, pinned BY NAME rather than transitively: a direct
     # torch/ray import added to any one of them must not be able to slip through a refactor of another.
-    repo_root = Path(__file__).resolve().parents[4]
+    repo_root = next(
+        (p for p in Path(__file__).resolve().parents if (p / ".git").exists()),
+        Path(__file__).resolve().parents[4 if Path(__file__).resolve().parents[2].name == "cosmos3" else 3],
+    )
     modules = ("manifest", "capability", "capabilities_builtin", "recipe", "bind")
     code = (
         "import sys;"
