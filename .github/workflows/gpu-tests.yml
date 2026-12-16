@@ -543,6 +543,10 @@ jobs:
             cosmos_framework/inference/runner_test.py::test_url_resume_protects_shared_inputs \
             cosmos_framework/inference/runner_test.py::test_skip_publishes_only_accepted_inputs \
             cosmos_framework/inference/runner_test.py::test_staged_url_uses_process_group_writer \
+            cosmos_framework/inference/runner_test.py::test_url_inputs_and_generated_artifacts_must_not_alias \
+            cosmos_framework/inference/runner_test.py::test_url_inputs_allow_nonconflicting_nested_outputs \
+            cosmos_framework/inference/runner_test.py::test_url_inputs_protect_indexed_cache \
+            cosmos_framework/inference/runner_test.py::test_url_inputs_protect_variable_length_transfer \
             cosmos_framework/inference/runner_test.py::test_skipped_and_expanded_destinations_are_checked_together \
             cosmos_framework/inference/runner_test.py::test_resume_rejects_changed_image_at_same_path \
             cosmos_framework/inference/runner_test.py::test_resume_rejects_replaced_local_shard \
@@ -561,6 +565,7 @@ jobs:
             cosmos_framework/inference/common/public_model_config_test.py::test_optional_yam_target_has_no_unresolvable_alias \
             cosmos_framework/scripts/export_model_test.py \
             cosmos_framework/tools/export/export_model_test.py::test_export_registry_pins_public_reasoner_backbones \
+            cosmos_framework/tools/export/export_model_test.py::test_vit_download_in_fresh_process \
             cosmos_framework/scripts/export_vlm_dcp_test.py::test_edge_registration_before_loading_weights \
             cosmos_framework/scripts/export_vlm_dcp_test.py::test_evaluation_routes_saved_reasoner_to_vlm_export \
             cosmos_framework/scripts/export_vlm_dcp_test.py::test_edge_sft_recipe_loads_nemotron_resource \

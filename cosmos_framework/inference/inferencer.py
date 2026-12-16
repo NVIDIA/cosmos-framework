@@ -782,18 +782,76 @@ def _published_paths(value: Any, staging: Path, output_dir: Path) -> Any:
     return value
 
 
-def _publish_inputs(staging: Path, output_dir: Path, names: set[str]) -> None:
-    # Download happens before the final sample validation. Only pending, accepted requests
-    # own files to publish. A nested sample name can also live below another sample's inputs.
+def _vision_artifacts(sample: OmniSampleArgs) -> Iterator[Path]:
+    """Reserve the vision filenames the media writer can emit before it knows the decoded frame count."""
+    if (
+        sample.model_mode in {ModelMode.REASONER, ModelMode.POLICY}
+        or sample.multiview is not None
+        or sample.lidar is not None
+    ):
+        return
+    assert sample.output_dir is not None
+    # Single-view Transfer trims to the control length, which can differ from the requested frame count.
+    # The writer uses PNG for image edits, JPEG for other stills and MP4 for multi-frame clips.
+    if sample.num_frames == 1 or sample.transfer_hints:
+        yield sample.output_dir / ("vision.png" if sample.model_mode == ModelMode.IMAGE2IMAGE else "vision.jpg")
+    if sample.num_frames > 1 or sample.transfer_hints:
+        yield sample.output_dir / "vision.mp4"
+
+
+def _cached_input(path: Path) -> bool:
+    """A cache hit is absent from staging. Even a lost URL sidecar can leave a receipt referencing the file."""
+    if Path(f"{path}.meta").is_file():
+        return True
+    if path.parent.name == "inputs":
+        for _, result in _successful_receipts(path.parent.parent, set()):
+            source = result.args.get("vision_path")
+            if source and Path(source).resolve() == path:
+                return True
+    return False
+
+
+def _publish_inputs(staging: Path, output_dir: Path, pending: list[OmniSampleArgs]) -> None:
+    # Download happens before final validation. Only pending, accepted requests own files to publish.
     targets = [
         (path, output_dir / path.relative_to(staging))
-        for name in sorted(names)
+        for name in sorted({sample.name for sample in pending})
         for path in (staging / name / "inputs").glob("*")
         if path.is_file()
     ]
+    # A sample named "scene/inputs" can produce the very same vision file as a URL on "scene".
+    # Validate the whole plan before publishing any file, in either order and through aliases.
+    inputs: set[Path] = set()
+    root = output_dir.resolve()
     for _, target in targets:
-        if not target.parent.resolve().is_relative_to(output_dir.resolve()):
+        if not target.parent.resolve().is_relative_to(root):
             raise ValueError(f"Invalid inference input directory: {target.parent}")
+        resolved = target.resolve()
+        if resolved in inputs or target.is_dir():
+            raise ValueError(f"Conflicting inference inputs at {target}. Use a fresh output directory.")
+        inputs.add(resolved)
+        receipt = target.parent / "sample_outputs.json"
+        if receipt.is_file():
+            result = SampleOutputs.model_validate_json(receipt.read_text())
+            if result.status == "success" and any(
+                file.resolve() == resolved for output in result.outputs for file in output.files
+            ):
+                raise ValueError(
+                    f"Cannot replace successful output {target} with an input. Use a fresh output directory."
+                )
+
+    inputs.update(Path(s.vision_path).resolve() for s in pending if s.vision_path is not None)
+    for sample in pending:
+        for artifact in _vision_artifacts(sample):
+            resolved = artifact.resolve()
+            # Saving writes through file links, unlike the atomic replacement used for downloads.
+            if artifact.is_symlink() or (artifact.is_file() and artifact.stat().st_nlink > 1):
+                raise ValueError(f"Cannot write a linked inference output: {artifact}. Use a fresh output directory.")
+            if resolved in inputs or _cached_input(resolved):
+                raise ValueError(
+                    f"Cannot replace inference input {artifact} with an output. Use a fresh output directory."
+                )
+
     for path, target in targets:
         target.parent.mkdir(parents=True, exist_ok=True)
         path.replace(target)
@@ -920,8 +978,8 @@ def _write_result(directory: Path, result: SampleOutputs, resume_key: str | None
     temp.replace(receipt)
 
 
-def _validate_shared_inputs(directory: Path, name: str, destinations: set[Path]) -> None:
-    """Protect successful receipts outside the proposed layout that still own <name>/inputs."""
+def _successful_receipts(directory: Path, destinations: set[Path]) -> Iterator[tuple[Path, SampleOutputs]]:
+    """Find successful receipts outside the proposed layout, including noncontiguous indices."""
     if not directory.is_dir():
         return
     # The normal resume check validates each requested destination. Skips have none. Check
@@ -934,8 +992,15 @@ def _validate_shared_inputs(directory: Path, name: str, destinations: set[Path])
         if not path.exists():
             continue
         result = SampleOutputs.model_validate_json(path.read_text())
+        if result.status == "success":
+            yield path, result
+
+
+def _validate_shared_inputs(directory: Path, name: str, destinations: set[Path]) -> None:
+    """Protect successful receipts outside the proposed layout that still own <name>/inputs."""
+    for path, result in _successful_receipts(directory, destinations):
         # A numeric subdirectory can itself be a separately named sample (e.g. "group/0").
-        if result.status == "success" and (candidate == directory or result.name == name):
+        if path.parent == directory or result.name == name:
             raise ValueError(f"Cannot replace inputs for successful output {path}. Use a fresh output directory.")
 
 
@@ -2568,7 +2633,7 @@ class Inferencer:
             if _resolved_batch is None:
                 with sync_distributed_errors(device):
                     if rank == 0:
-                        pending = {sample.name for sample in samples if sample.output_dir not in complete}
+                        pending = [sample for sample in samples if sample.output_dir not in complete]
                         if pending:
                             _publish_inputs(staging, output_dir, pending)
                         setup_path = output_dir / "setup_args.json"

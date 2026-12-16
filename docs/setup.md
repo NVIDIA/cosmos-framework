@@ -37,7 +37,7 @@ ______________________________________________________________________
 - [NVIDIA CUDA >=12.8](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/#ubuntu)
 - Linux x86-64/aarch64
 - glibc >=2.35 (e.g. Ubuntu >=22.04)
-- Python >=3.10
+- Python >=3.10,<3.14 (`.python-version` and the root `Dockerfile` default to Python `3.13`; the root `cu130-train` / `cu128-train` groups pin PyTorch `2.10`, `cu130-torch213-train` targets PyTorch `2.13`, and `docker/posttrain/environment/pyproject.toml` pins Python `>=3.12,<3.14` with PyTorch `2.11` for RL/SFT post-training)
 - Multi-node training additionally requires a working NCCL setup (IB/RoCE recommended) and a shared filesystem visible to all ranks for checkpoint I/O
 - Free disk: ~150 GiB recommended for a first-run inference or training workflow (Hugging Face cache ~90 GiB, uv cache ~20 GiB, run outputs ~30 GiB). See [FAQ → Expected disk footprint](./faq.md#q-how-much-disk-space-do-i-need) for the breakdown and how to relocate caches.
 

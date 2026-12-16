@@ -79,7 +79,7 @@ from cosmos_framework.checkpoint.formats.huggingface import (
     convert_weight_from_nemotron_vl_hf,
     convert_weight_from_qwen3_hf,
 )
-from cosmos_framework.checkpoint.loading import CheckpointConfig, sanitize_uri
+from cosmos_framework.checkpoint.loading import CheckpointConfig, CheckpointDirHf, sanitize_uri
 from cosmos_framework.checkpoint.registrations import register_checkpoints
 from cosmos_framework.checkpoint.storage.s3_filesystem import S3StorageReader
 from cosmos_framework.configs.core.registry import convert_target_to_string
@@ -1323,11 +1323,10 @@ def export_model(args: Args) -> None:
             checkpoint: CheckpointConfig | None = CheckpointConfig.maybe_from_uri(sanitized_uri)
             if checkpoint is None:
                 raise ValueError(f"Invalid checkpoint path: {configured_uri}")
+            hf = checkpoint.hf
             # Both the checkpoint reader and the Edge bundle copier consume every shard in the root index.
             # Limit this download to the indexed components and metadata without changing the training registry.
-            if is_edge_model and not excludes_reasoner_weights and checkpoint.hf.repository == "nvidia/Cosmos3-Edge":
-                from cosmos_framework.checkpoint.loading import CheckpointDirHf
-
+            if is_edge_model and not excludes_reasoner_weights and hf.repository == "nvidia/Cosmos3-Edge":
                 include = (
                     "vision_encoder/*",
                     "transformer/*.safetensors",
@@ -1336,8 +1335,13 @@ def export_model(args: Args) -> None:
                     "merges.txt",
                     "vocab.json",
                 )
-                return CheckpointDirHf(**(checkpoint.hf.model_dump() | {"include": include})).download()
-            return checkpoint.hf.download()
+                return CheckpointDirHf(**(hf.model_dump() | {"include": include})).download()
+            if not is_edge_model and isinstance(hf, CheckpointDirHf) and hf.include:
+                # Inference may have registered only tokenizer files before export initialized training.
+                # Use a fresh request so a cached tokenizer-only path cannot bypass the weight download.
+                include = tuple(dict.fromkeys((*hf.include, "*.json", "*.safetensors")))
+                return CheckpointDirHf(**(hf.model_dump() | {"include": include})).download()
+            return hf.download()
 
         if args.download_reasoner_checkpoint:
             vlm_checkpoint_path = str(

@@ -278,11 +278,13 @@ def test_export_entry_resolves_vision_source(tier, local_override, source, tmp_p
         expected = helpers.resolve_backbone_download(config["vlm_config"]["pretrained_weights"]["backbone_path"])
         assert downloads[0].repository == expected.repository
         assert downloads[0].revision == expected.revision
-        assert downloads[0].include == (helpers.EDGE_VIT_BUNDLE_HF_INCLUDE if tier == "edge" else expected.include)
         if tier == "edge":
+            assert downloads[0].include == helpers.EDGE_VIT_BUNDLE_HF_INCLUDE
             from cosmos_framework.checkpoint.loading import CheckpointConfig as RuntimeCheckpoint
 
             assert RuntimeCheckpoint.from_uri("hf://nvidia/Cosmos3-Edge").hf.include == ()
+        else:
+            assert downloads[0].include == (expected.include + ("*.safetensors",) if expected.include else ())
 
 
 @pytest.mark.parametrize(

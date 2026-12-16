@@ -4119,6 +4119,142 @@ def _output_inventory(out: Path) -> dict:
     }
 
 
+@pytest.mark.parametrize("alias", [False, True])
+@pytest.mark.parametrize("same_batch", [False, True])
+@pytest.mark.parametrize("input_first", [False, True])
+def test_url_inputs_and_generated_artifacts_must_not_alias(
+    tmp_path: Path,
+    multimodal: RecordingPipeline,
+    monkeypatch: pytest.MonkeyPatch,
+    alias: bool,
+    same_batch: bool,
+    input_first: bool,
+) -> None:
+    _image_downloads(monkeypatch)
+    out = tmp_path / "out"
+    cache = out / "scene/inputs"
+    if alias:
+        cache.mkdir(parents=True)
+        (out / "scene-alias").symlink_to(cache, target_is_directory=True)
+    image = {"name": "scene-alias" if alias else "scene/inputs", "prompt": "A red cube.", "num_frames": 1, "seed": 7}
+    reasoner = {
+        "name": "scene",
+        "model_mode": "reasoner",
+        "prompt": "Describe.",
+        "vision_path": "https://example.org/red.jpg",
+    }
+    first, second = (reasoner, image) if input_first else (image, reasoner)
+
+    def run(*requests: dict[str, Any]) -> list:
+        return runner.run_inference([_requests(tmp_path, *requests)], out, pipeline=multimodal)
+
+    original = [] if same_batch else run(first)
+    if not same_batch:
+        assert original[0].status == "success"
+        with Image.open(cache / "vision.jpg") as picture:
+            assert picture.size == ((8, 6) if input_first else (256, 256))
+    before = _output_inventory(out)
+    calls = (len(multimodal.calls), len(multimodal.net.calls))
+    with pytest.raises(ValueError, match="vision.jpg"):
+        if same_batch:
+            run(first, second)
+        else:
+            run(second)
+    assert _output_inventory(out) == before
+    assert not list(out.glob(".pending-*"))
+    if not same_batch:
+        assert run(first) == original
+        assert _output_inventory(out) == before
+    assert (len(multimodal.calls), len(multimodal.net.calls)) == calls
+
+
+def test_url_inputs_allow_nonconflicting_nested_outputs(
+    tmp_path: Path, multimodal: RecordingPipeline, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    downloads = _image_downloads(monkeypatch)
+    out = tmp_path / "out"
+    url = "https://example.org/red.png"
+    path = _requests(
+        tmp_path,
+        {"name": "scene/inputs", "prompt": "A red cube.", "num_frames": 1, "seed": 7},
+        {"name": "scene", "model_mode": "reasoner", "prompt": "Describe.", "vision_path": url},
+    )
+    results = runner.run_inference([path], out, pipeline=multimodal)
+    assert len(results) == 2 and all(result.status == "success" for result in results)
+    before = _output_inventory(out)
+    assert {Path("scene/inputs/vision.jpg"), Path("scene/inputs/vision.png")} <= before.keys()
+    assert runner.run_inference([path], out, pipeline=multimodal) == results
+    assert _output_inventory(out) == before
+    assert downloads == [url] and len(multimodal.calls) == len(multimodal.net.calls) == 1
+
+
+@pytest.mark.parametrize("alias", ["missing-metadata", "symlink", "hardlink"])
+def test_url_inputs_protect_indexed_cache(
+    tmp_path: Path, multimodal: RecordingPipeline, monkeypatch: pytest.MonkeyPatch, alias: str
+) -> None:
+    _image_downloads(monkeypatch)
+    out = tmp_path / "out"
+    base = _request(
+        tmp_path, name="scene", model_mode="reasoner", vision_path="https://example.org/red.jpg", num_outputs=2
+    )
+    results = runner.run_inference([base], out, pipeline=multimodal)
+    cached = out / "scene/inputs/vision.jpg"
+    name = "scene/inputs" if alias == "missing-metadata" else "linked"
+    if alias == "missing-metadata":
+        # Index 1 still references its input even if the metadata and index 0 receipt have gone.
+        (out / "scene/inputs/vision.jpg.meta").unlink()
+        (out / "scene/0/sample_outputs.json").unlink()
+    else:
+        link = out / name / "vision.jpg"
+        link.parent.mkdir()
+        if alias == "symlink":
+            link.symlink_to(cached)
+        else:
+            link.hardlink_to(cached)
+    before = _output_inventory(out)
+    image = _requests(tmp_path, {"name": name, "prompt": "A red cube.", "num_frames": 1})
+    with pytest.raises(ValueError, match="vision.jpg"):
+        runner.run_inference([image], out, pipeline=multimodal)
+    assert _output_inventory(out) == before and not list(out.glob(".pending-*"))
+    assert len(results) == len(multimodal.net.calls) == 2 and not multimodal.calls
+
+
+@pytest.mark.parametrize(
+    ("mode", "frames", "extension"),
+    [("image2image", 17, "mp4"), ("image2image", 1, "mp4"), ("image2image", 17, "png"), ("text2video", 17, "jpg")],
+)
+def test_url_inputs_protect_variable_length_transfer(
+    tmp_path: Path, pipeline: RecordingPipeline, mode: str, frames: int, extension: str
+) -> None:
+    from cosmos_framework.inference.preprocessing.control_media_test import write_ffv1_video
+
+    out = tmp_path / "out"
+    cache = out / "scene/inputs"
+    cache.mkdir(parents=True)
+    media = cache / f"vision.{extension}"
+    media.write_bytes(b"cached input")
+    Path(f"{media}.meta").write_text(json.dumps({"url": f"https://example.org/source.{extension}"}))
+    source = tmp_path / "source.png"
+    Image.new("RGB", (48, 32), "red").save(source)
+    control = source
+    if extension == "mp4":
+        control = tmp_path / "control.mkv"
+        write_ffv1_video(control, np.zeros((5, 32, 48, 3), dtype=np.uint8), fps=12)
+    request = _request(
+        tmp_path,
+        name="scene/inputs",
+        num_frames=frames,
+        resolution="256",
+        model_mode=mode,
+        vision_path=str(source) if mode == "image2image" else None,
+        depth={"control_path": str(control)},
+    )
+    before = _output_inventory(out)
+    with pytest.raises(ValueError, match=media.name):
+        runner.run_inference([request], out, pipeline=pipeline)
+    assert not pipeline.calls and _output_inventory(out) == before
+
+
 def test_staged_url_uses_process_group_writer(
     tmp_path: Path, pipeline: RecordingPipeline, monkeypatch: pytest.MonkeyPatch
 ) -> None:
