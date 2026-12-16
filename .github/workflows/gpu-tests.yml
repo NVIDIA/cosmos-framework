@@ -535,6 +535,7 @@ jobs:
             cosmos_framework/inference/runner_test.py::test_t2i_cli_preserves_defaults_overrides_metadata_and_pixels \
             cosmos_framework/inference/runner_test.py::test_duplicate_request_names_fail_before_writing \
             cosmos_framework/inference/runner_test.py::test_resume_verified_samples_without_rewriting_results \
+            cosmos_framework/inference/runner_test.py::test_resume_retries_interrupted_video_overwrite \
             cosmos_framework/inference/runner_outputs_test.py \
             cosmos_framework/inference/preprocessing/batching_test.py \
             cosmos_framework/inference/inferencer_ar_admission_test.py \
@@ -576,6 +577,7 @@ jobs:
             cosmos_framework/tools/export/source_model_test.py::test_published_edge_and_super_resolve_shipped_reasoner_json \
             cosmos_framework/inference/runner_sound_test.py::test_registered_modes_ship_modality_defaults \
             cosmos_framework/inference/runner_sound_test.py::test_audio_image2video_cli_uses_the_supplied_image_and_complete_audio_track \
+            cosmos_framework/inference/runner_sound_test.py::test_audio_image2video_resume_is_stable_across_partial_url_cache_hits \
             cosmos_framework/inference/runner_sound_test.py::test_audio_image2video_requires_both_inputs \
             cosmos_framework/inference/runner_sound_test.py::test_published_avae_requires_every_tensor_of_every_present_component \
             cosmos_framework/inference/policy_test.py \

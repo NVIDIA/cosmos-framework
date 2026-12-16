@@ -494,6 +494,46 @@ def test_audio_image2video_cli_uses_the_supplied_image_and_complete_audio_track(
     assert torch.equal(waveform, output["sound"])
 
 
+@pytest.mark.parametrize("partial_on_write", [False, True])
+def test_audio_image2video_resume_is_stable_across_partial_url_cache_hits(
+    tmp_path: Path, pipeline: SoundRecordingPipeline, monkeypatch: pytest.MonkeyPatch, partial_on_write: bool
+) -> None:
+    import wave
+
+    from PIL import Image
+
+    from cosmos_framework.inference.preprocessing import requests
+
+    image, audio = "https://example.org/frame.jpg", "https://example.org/tone.wav"
+    downloads = []
+
+    def download(url: str, path: Path) -> None:
+        downloads.append(url)
+        if url == image:
+            Image.new("RGB", (256, 256), (80, 40, 60)).save(path)
+        else:
+            assert url == audio
+            with wave.open(str(path), "wb") as clip:
+                clip.setparams((1, 2, SAMPLE_RATE // 2, 0, "NONE", ""))
+                clip.writeframes(b"\x00\x40" * 2400)
+
+    monkeypatch.setattr(requests, "_download_file_url", download)
+    path = _request(
+        tmp_path, model_mode="audio_image2video", vision_path=image, sound_path=audio, num_frames=NUM_FRAMES, seed=4
+    )
+    out = tmp_path / "out"
+    (result,) = runner.run_inference([path], out, pipeline=pipeline)
+    assert result.status == "success" and result.resume_key
+    # Only the image must be staged again. Its temporary path sorts before the cached audio.
+    (out / "sample/inputs/vision.jpg.meta").unlink()
+    if partial_on_write:
+        (regenerated,) = runner.run_inference([path], out, pipeline=pipeline)
+        assert regenerated.resume_key == result.resume_key
+    assert runner.run_inference([path], out, pipeline=pipeline, resume=True) == [result]
+    assert downloads.count(audio) == 1 and downloads.count(image) == 2
+    assert len(pipeline.calls) == 1 + int(partial_on_write)
+
+
 def test_audio_image2video_requires_both_inputs(tmp_path: Path, pipeline: SoundRecordingPipeline) -> None:
     from PIL import Image
 
