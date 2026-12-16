@@ -280,6 +280,31 @@ def test_reruns_regenerate_by_default_even_with_a_legacy_receipt(
     assert [call["seed"] for call in pipeline.calls] == [[9], [9], [9], [10]]
 
 
+@pytest.mark.parametrize(("original", "retry"), [(1, 2), (2, 1), (3, 2)])
+def test_default_rerun_can_change_output_count_without_replacing_inputs(
+    tmp_path: Path, pipeline: RecordingPipeline, original: int, retry: int
+) -> None:
+    out = tmp_path / "out"
+    first = _request(tmp_path, seed=9, num_outputs=original)
+    assert len(runner.run_inference([first], out, pipeline=pipeline)) == original
+    before = {p: p.read_bytes() for p in out.rglob("*") if p.is_file()}
+    changed = _request(tmp_path, seed=9, num_outputs=retry)
+    with pytest.raises(ValueError, match="successful"):
+        runner.run_inference([changed], out, pipeline=pipeline, resume=True)
+    assert len(pipeline.calls) == original
+    assert {p: p.read_bytes() for p in out.rglob("*") if p.is_file()} == before
+
+    results = runner.run_inference([changed], out, pipeline=pipeline)
+    assert len(results) == retry
+    assert len(pipeline.calls) == original + retry
+    for index, result in enumerate(results):
+        directory = out / "sample" if retry == 1 else out / "sample" / str(index)
+        assert result.status == "success" and result.args["seed"] == 9 + index
+        assert result.outputs[0].files == [directory / "vision.jpg"]
+        assert (directory / "vision.jpg").stat().st_size
+        assert json.loads((directory / "sample_outputs.json").read_text())["resume_key"] == result.resume_key
+
+
 def test_resume_ignores_checkpoint_metadata_only_changes(
     tmp_path: Path, pipeline: RecordingPipeline, monkeypatch: pytest.MonkeyPatch
 ) -> None:

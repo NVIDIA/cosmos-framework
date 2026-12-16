@@ -812,13 +812,19 @@ def _cached_input(path: Path) -> bool:
     return False
 
 
+def _staged_input_files(staging: Path, name: str) -> Iterator[Path]:
+    """Yield the downloaded files and sidecars this sample would publish."""
+    for path in (staging / name / "inputs").glob("*"):
+        if path.is_file():
+            yield path
+
+
 def _publish_inputs(staging: Path, output_dir: Path, pending: list[OmniSampleArgs]) -> None:
     # Download happens before final validation. Only pending, accepted requests own files to publish.
     targets = [
         (path, output_dir / path.relative_to(staging))
         for name in sorted({sample.name for sample in pending})
-        for path in (staging / name / "inputs").glob("*")
-        if path.is_file()
+        for path in _staged_input_files(staging, name)
     ]
     # A sample named "scene/inputs" can produce the very same vision file as a URL on "scene".
     # Validate the whole plan before publishing any file, in either order and through aliases.
@@ -2545,7 +2551,10 @@ class Inferencer:
                         assert sample.output_dir is not None
                         by_name.setdefault(sample.name, set()).add(sample.output_dir)
                     for name, directories in by_name.items():
-                        _validate_shared_inputs(output_dir / name, name, directories)
+                        # A default rerun may change the output count. An old layout matters only if
+                        # we might publish shared inputs, write a skip receipt or reuse prior results.
+                        if resume or not directories or any(_staged_input_files(staging, name)):
+                            _validate_shared_inputs(output_dir / name, name, directories)
 
                     staged_samples = samples
                     if staging.exists():
@@ -2608,9 +2617,13 @@ class Inferencer:
                                 for key in keys:
                                     key.update(b"condition_stream_encode=true")
                             inputs = staged_samples[index].model_dump(mode="python", exclude={"output_dir"})
-                            for path in sorted(set(_input_files(inputs))):
-                                published = _published_paths(path, staging, output_dir)
-                                media = json.dumps((str(published), digest(path.resolve()))).encode()
+                            # Sort by the final paths. Cache misses live under a temporary staging directory.
+                            media_inputs = (
+                                (_published_paths(path, staging, output_dir), digest(path.resolve()))
+                                for path in set(_input_files(inputs))
+                            )
+                            for published, checksum in sorted(media_inputs):
+                                media = json.dumps((str(published), checksum)).encode()
                                 for key in keys:
                                     key.update(media)
                             accepted_keys = [key.hexdigest() for key in keys]
@@ -2757,6 +2770,14 @@ class Inferencer:
             def run_pass(save_outputs: bool, profiler_context: Any) -> list[SampleOutputs]:
                 results = []
                 saving = writer and not padding and save_outputs and (_resolved_batch is None or _save_prepared_outputs)
+                # The writers overwrite artifacts in place. Retire this batch's receipts before any
+                # write so an interrupted encoder cannot leave a partial video marked successful.
+                if save_outputs:
+                    with sync_distributed_errors(device):
+                        if saving:
+                            for sample in batch:
+                                assert sample.output_dir is not None
+                                (sample.output_dir / "sample_outputs.json").unlink(missing_ok=True)
                 with self._get_timer("OmniInference.generate_batch"), profiler_context:
                     # legacy inference.py:4270-4273: --benchmark on a single autoregressive sample starts the interactive
                     # clock at the batch's start after one device barrier; causal multiview returned before it (never measured)

@@ -4100,6 +4100,34 @@ def test_resume_verified_samples_without_rewriting_results(tmp_path: Path, pipel
     assert receipt.read_bytes() == old and len(pipeline.calls) == 1
 
 
+def test_resume_retries_interrupted_video_overwrite(
+    tmp_path: Path, pipeline: RecordingPipeline, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    av = pytest.importorskip("av")
+    request = _request(tmp_path, seed=9, num_frames=5, num_outputs=2)
+    out = tmp_path / "out"
+    first = runner.run_inference([request], out, pipeline=pipeline)
+    video = out / "sample/0/vision.mp4"
+    prefix = video.read_bytes()[:16]
+    untouched = _output_inventory(out / "sample/1")
+
+    def interrupt(frames: Any, handle: Any, **kwargs: Any) -> None:
+        handle.write(prefix)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(media, "_write_video", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            runner.run_inference([request], out, pipeline=pipeline)
+    assert video.read_bytes() == prefix
+    repaired = runner.run_inference([request], out, pipeline=pipeline, resume=True)
+    assert repaired == first
+    assert [call["seed"] for call in pipeline.calls] == [[9], [10], [9], [9]]
+    assert _output_inventory(out / "sample/1") == untouched
+    with av.open(str(video)) as container:
+        assert sum(1 for _ in container.decode(video=0)) == 5
+
+
 def _image_downloads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     from cosmos_framework.inference.preprocessing import requests
 
