@@ -22,7 +22,10 @@ CONVERTER_MODULE = "cosmos_framework.scripts.convert_model_to_dcp"
 CONVERTER_SHA256 = "e52221ce4b065d67146294d3de61b99e69a8afb1424bd159453a97c6e8d52ffe"
 CONVERTER_IMPL_MODULE = "cosmos_framework.tools.export.convert_model_to_dcp"
 CONVERTER_IMPL_SHA256 = "0adf22d2b0c8708ae96a5839afeb698c6e93bccadc094517af695f49863ded4f"
-# The original converter and the first forwarder both issued schema-1 receipts.
+# Historical fingerprints are evidence for already-issued receipts only. Fresh
+# conversions still require both live module pins in check_environment().
+FIRST_FORWARDER_SHA256 = "02cd753b2c72914d2d99b8c97ace2239ddff34dec1e1363cda05b9d43f2d2934"
+FIRST_IMPLEMENTATION_SHA256 = "716ec6f4d04182638f87bd4b13824af474f261867bc126875939f1e96a42817b"
 LEGACY_CONVERTER_SHA256 = "fd9fb5c09ee24605bf19915b17ee52e7b218defe23610122f083ecc8e9891339"
 WAN_REPO = "Wan-AI/Wan2.2-TI2V-5B"
 WAN_REVISION = "921dbaf3f1674a56f47e83fb80a34bac8a8f203e"
@@ -247,8 +250,16 @@ def verify(output: Path, source: Path | None = None) -> None:
     if recorded_identity.get("schema") == 1:
         expected["schema"] = 1
         del expected["converter"]["implementation"]
-        if converter.get("sha256") == LEGACY_CONVERTER_SHA256:
-            expected["converter"]["sha256"] = LEGACY_CONVERTER_SHA256
+        if converter.get("sha256") not in (LEGACY_CONVERTER_SHA256, FIRST_FORWARDER_SHA256):
+            raise ValueError("Legacy converter does not match a supported schema 1 entry point")
+        expected["converter"]["sha256"] = converter["sha256"]
+    elif recorded_identity.get("schema") == 2:
+        implementation = converter.get("implementation")
+        if not isinstance(implementation, dict):
+            raise ValueError("Conversion implementation does not match")
+        pair = converter.get("sha256"), implementation.get("sha256")
+        if pair == (FIRST_FORWARDER_SHA256, FIRST_IMPLEMENTATION_SHA256):
+            expected["converter"]["sha256"], expected["converter"]["implementation"]["sha256"] = pair
     if recorded_identity != expected:
         raise ValueError("Conversion source revision, converter, options or auxiliary identity does not match")
     check_audio_files(receipt.get("derived_source_files"), source)

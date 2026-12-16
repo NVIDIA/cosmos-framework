@@ -26,10 +26,9 @@ from cosmos_framework.inference.preprocessing.images import ConditioningMedia
 from cosmos_framework.inference.preprocessing.omni_requests import ModelMode, OmniSampleArgs
 
 SOUND_REQUEST_FIELDS = frozenset({"enable_sound"})
-# The original admitted enable_sound on every mode and ignored it outside text2video / image2video / video2video
-# (image2image, action and transfer samples returned before the sound block, text2image raised KeyError 'video' in
-# inject_sound_into_batch); the route admits it on these three modes and refuses it elsewhere (RF-032-7 D9, declared).
-SOUND_MODEL_MODES = frozenset({ModelMode.TEXT2VIDEO, ModelMode.IMAGE2VIDEO, ModelMode.VIDEO2VIDEO})
+SOUND_MODEL_MODES = frozenset(
+    {ModelMode.TEXT2VIDEO, ModelMode.IMAGE2VIDEO, ModelMode.AUDIO_IMAGE2VIDEO, ModelMode.VIDEO2VIDEO}
+)
 
 # Below this RMS (~-80 dBFS) a prefix is effectively silent and no stable splice gain
 # can be estimated from it.
@@ -117,6 +116,24 @@ def extract_conditioning_audio(
     return audio.float(), sample_rate
 
 
+def _resample_audio(source_audio: torch.Tensor, source_sample_rate: int, target_sample_rate: int) -> torch.Tensor:
+    source_audio = source_audio.float()
+    if source_sample_rate != target_sample_rate:
+        import scipy.signal
+
+        source_device = source_audio.device
+        divisor = gcd(source_sample_rate, target_sample_rate)
+        source_audio = torch.from_numpy(
+            scipy.signal.resample_poly(
+                source_audio.detach().cpu().numpy(),
+                up=target_sample_rate // divisor,
+                down=source_sample_rate // divisor,
+                axis=-1,
+            )
+        ).to(device=source_device, dtype=torch.float32)
+    return source_audio
+
+
 def create_conditioned_audio(
     source_audio: torch.Tensor,
     source_sample_rate: int,
@@ -133,20 +150,7 @@ def create_conditioned_audio(
     selected by video2video. Only complete sound latent frames are marked as conditioning.
     """
     target_sample_rate = audio_info.sample_rate
-    source_audio = source_audio.float()
-    if source_sample_rate != target_sample_rate:
-        import scipy.signal
-
-        source_device = source_audio.device
-        divisor = gcd(source_sample_rate, target_sample_rate)
-        source_audio = torch.from_numpy(
-            scipy.signal.resample_poly(
-                source_audio.detach().cpu().numpy(),
-                up=target_sample_rate // divisor,
-                down=source_sample_rate // divisor,
-                axis=-1,
-            )
-        ).to(device=source_device, dtype=torch.float32)
+    source_audio = _resample_audio(source_audio, source_sample_rate, target_sample_rate)
 
     hop_size = int(audio_info.tokenizer.temporal_compression_factor)
 
@@ -292,6 +296,27 @@ def sound_inputs_from_batch(
     return inputs
 
 
+def _audio_clip_inputs(sample: OmniSampleArgs, audio_info: AudioTokenizerInfo) -> SoundSampleInputs:
+    """Align the supplied waveform to the requested duration and condition on every encoded hop."""
+    import soundfile as sf
+
+    assert sample.sound_path is not None
+    waveform, source_rate = sf.read(sample.sound_path, dtype="float32", always_2d=True)
+    audio = _resample_audio(torch.from_numpy(waveform).T, source_rate, audio_info.sample_rate)
+    channels = int(audio_info.tokenizer.audio_channels)
+    if audio.shape[0] == 1 and channels == 2:
+        audio = audio.repeat(2, 1)
+    elif audio.shape[0] == 2 and channels == 1:
+        audio = audio.mean(0, keepdim=True)
+    elif audio.shape[0] != channels:
+        raise ValueError(f"Cannot convert {audio.shape[0]}-channel audio to {channels} channels.")
+    samples = int(sample.num_frames / sample.fps * audio_info.sample_rate)
+    audio = torch.nn.functional.pad(audio[:, :samples], (0, max(0, samples - audio.shape[1])))
+    hop = int(audio_info.tokenizer.temporal_compression_factor)
+    # The inference codec pads the final partial hop before encoding.
+    return SoundSampleInputs(audio=audio, condition_frame_indexes_sound=list(range(-(-samples // hop))))
+
+
 def sound_sample_inputs(
     sample: OmniSampleArgs,
     audio_info: AudioTokenizerInfo,
@@ -311,6 +336,8 @@ def sound_sample_inputs(
     """
     if not audio_info.has_sound:
         raise ValueError("enable_sound=True but model has no sound tokenizer")
+    if sample.model_mode == ModelMode.AUDIO_IMAGE2VIDEO:
+        return _audio_clip_inputs(sample, audio_info)
     condition_frame_indexes_sound: list[int] | None = None
     source = None
     if sample.model_mode == ModelMode.VIDEO2VIDEO:

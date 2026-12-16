@@ -113,5 +113,5 @@ execution assets, not a second AutoML entrypoint.
 - **NGC / PyTorch containers**: inherited libraries can conflict with PyTorch. Do not clear `LD_LIBRARY_PATH` automatically: required CUDA compatibility libraries may be there. See [`docs/setup.md`](./docs/setup.md#pytorch-import-issue) and verify CUDA initialization after changing paths.
 - **Reproducibility**: always pass `--seed <int>`. Without it a random seed is used each run.
 - **JSON paths**: relative paths inside input JSON files resolve relative to the JSON file's directory, not the working directory.
-- **Inference outputs**: re-running the same command regenerates requests and overwrites matching output paths. Use a fresh output directory to preserve earlier results.
+Use unique sample names. Repeat the same file-based inference command to reuse matching successful receipts with complete artifacts. Use a fresh directory when changing settings, replacing inputs in place, benchmarking, or using older receipts.
 - **Separation of concerns**: keep training-time imports out of `cosmos_framework/inference/`, and keep heavyweight inference-only deps (vLLM, Ray Serve, Gradio) gated behind optional extras so plain training installs stay slim.

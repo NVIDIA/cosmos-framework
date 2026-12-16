@@ -216,3 +216,14 @@ def test_nonfinite_batch_fails(monkeypatch: pytest.MonkeyPatch, bundle: Path) ->
     monkeypatch.setattr(bimanual_config, "make_bimanual_local_dataloader", lambda **kwargs: [batch])
     with pytest.raises(ValueError, match="Non-finite tensor"):
         materialize_batch(bundle, 0)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_default_abc_grippers_share_the_shipped_bindings():
+    from cosmos_framework.data.generator.action.lance.abc_gripper_manifest import ABC_GRIPPER_MANIFEST_PATH
+    from cosmos_framework.datasets.generator.action.lance.abc_gripper_manifest import load_abc_gripper_manifest
+
+    manifest = load_abc_gripper_manifest()
+    assert manifest.path.samefile(ABC_GRIPPER_MANIFEST_PATH)
+    assert len(manifest.bindings) == 122414

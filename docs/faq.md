@@ -306,7 +306,7 @@ python -m cosmos_framework.scripts.upsample_prompts -i "inputs/omni/*.json" -o o
 
 ### Batch inference resume
 
-The inference script automatically skips samples whose output files already exist. If a run is interrupted, re-run the same command to resume.
+Use unique sample names. Repeat the same file-based inference command to reuse matching successful receipts with complete artifacts. Use a fresh directory when changing settings, replacing inputs in place, benchmarking, or using older receipts.
 
 ### Generate all modalities at once
 

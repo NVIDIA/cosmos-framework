@@ -51,6 +51,7 @@ _PROSE_SUFFIXES = {".md", ".rst", ".txt"}
 
 _URL_RE = re.compile(r"https?://[^\s<>'\"`)\]}]+", re.IGNORECASE)
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@nvidia\.com\b", re.IGNORECASE)
+_INTERNAL_ENV_RE = re.compile(r"\b(?:IMAGINAIRE_[A-Z0-9_]+|I4_[A-Z0-9_]+)\b")
 _IPV4_RE = re.compile(r"(?<![\w.=<>~!-])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
 _IPV6_RE = re.compile(r"(?<![0-9a-fA-F:])[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4}){2,7}(?:%[\w.-]+)?(?![0-9a-fA-F:])")
 _PRIVATE_NETWORKS = tuple(
@@ -237,7 +238,11 @@ def _python_prose_lines(text: str) -> dict[int, str]:
             if not isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) or not node.body:
                 continue
             first = node.body[0]
-            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+            if (
+                isinstance(first, ast.Expr)
+                and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)
+            ):
                 val = first.value
                 if val.end_lineno is not None and val.end_col_offset is not None:
                     spans.append((pos(val.lineno, val.col_offset), pos(val.end_lineno, val.end_col_offset)))
@@ -376,6 +381,11 @@ def scan_tree(root: Path, config: HygieneConfig) -> list[Finding]:
         if text is None:
             continue
         add(_scan_text(rel, text, config))
+        if _INTERNAL_ENV_RE.search(text):
+            for lineno, raw_line in enumerate(text.splitlines(), 1):
+                if _INTERNAL_ENV_RE.search(raw_line):
+                    digest = hashlib.sha256(raw_line.strip().encode("utf-8")).hexdigest()
+                    add([Finding(path=rel, line=lineno, rule="internal-env-var", line_sha256=digest)])
         if suffix == ".ipynb":
             try:
                 for chunk in _notebook_text_chunks(text):

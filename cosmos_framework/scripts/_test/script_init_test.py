@@ -14,6 +14,7 @@ SCRIPT_MODULES = [
     pytest.param("cosmos_framework.tools.export.export_schemas", id="runtime.launch.script_init"),
 ]
 WRAPPER_MODULES = [
+    "cosmos_framework.scripts.export_config_store",
     "cosmos_framework.scripts.export_model",
     "cosmos_framework.scripts.convert_model_to_dcp",
     "cosmos_framework.scripts.convert_model_to_diffusers",

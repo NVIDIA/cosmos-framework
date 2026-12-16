@@ -766,7 +766,8 @@ def init_cli_logging(output_dir: Path) -> None:
 
     script_init._init_log_console()
     script_init.init_cli_console()
-    script_init.init_output_dir(output_dir)
+    # The CLI starts logging before request validation. A rejected rerun must not truncate prior logs.
+    script_init.init_output_dir(output_dir, resume=(output_dir / "setup_args.json").is_file())
 
 
 PLATEAU_SCHEDULE_OVERRIDE = "model.config.rectified_flow_inference_config.plateau_schedule="
