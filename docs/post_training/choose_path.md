@@ -55,4 +55,4 @@ Joint PPO also trains GR00T-N1.7 and π0.5 robot policies on LIBERO-Spatial; see
 
 ## AutoML (preview)
 
-AutoML searches Reasoner SFT hyperparameters against held-out evaluation; its GEPA Auto-Prompter optimizes evaluation prompts without training model weights. It requires the `nvidia-automl-core` wheel, which is not yet published to a package index. See [AutoML](../automl.md).
+AutoML searches Reasoner SFT hyperparameters against held-out evaluation; its GEPA Auto-Prompter optimizes evaluation prompts without training model weights. Install `nvidia-automl-core` from source using the [AutoML installation guide](../automl.md#installation-from-source); a published wheel is not required. Ordinary `uv sync --all-extras` does not install the core. Follow the guide's post-sync installation and `--no-sync` invocation, and retain the installed revision when resuming an experiment.
