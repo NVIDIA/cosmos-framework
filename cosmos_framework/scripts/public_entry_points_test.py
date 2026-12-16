@@ -35,3 +35,38 @@ def test_documented_entry_point_forwards_to_its_implementation(name: str, target
     forwarded = re.findall(r'run_module\(\s*"([^"]+)"', Path(spec.origin).read_text())
     assert forwarded == [f"{_PACKAGE}.{target}"]
     assert importlib.util.find_spec(forwarded[0]) is not None
+
+
+def test_export_config_store_defaults_to_installed_module(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cosmos_framework.configs.base import config
+    from cosmos_framework.runtime.launch import script_init
+
+    monkeypatch.setattr(script_init, "init_script", lambda **kwargs: None)
+    from cosmos_framework.tools.export.export_config_store import Args
+
+    default = Args.model_fields["config_file"].default
+    assert config.get_config_module(default) == config.__name__
+
+
+def test_config_store_exports_live_padding_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import yaml
+    from omegaconf import OmegaConf
+
+    from cosmos_framework.configs.base.defaults.callbacks import BASIC_CALLBACKS
+    from cosmos_framework.configs.core.registry import locate
+    from cosmos_framework.runtime.launch import script_init
+    from cosmos_framework.runtime.manifests.mot import get_padding_stats
+
+    monkeypatch.setattr(script_init, "init_script", lambda **kwargs: None)
+    from cosmos_framework.tools.export.export_config_store import _save_config
+
+    node = OmegaConf.create(BASIC_CALLBACKS, flags={"allow_objects": True})
+    _save_config(node, "basic.yaml", "callbacks", "trainer.callbacks", tmp_path, "error")
+    provider = yaml.safe_load((tmp_path / "callbacks/basic.yaml").read_text())["sequence_packing_padding"][
+        "get_padding_stats"
+    ]
+    assert locate(provider["_target_"])(provider["name"]) is get_padding_stats
+    assert node.sequence_packing_padding.get_padding_stats is get_padding_stats
+    node.sequence_packing_padding.get_padding_stats = lambda: {}
+    with pytest.raises(ValueError, match="get_padding_stats"):
+        _save_config(node, "custom.yaml", "callbacks", "trainer.callbacks", tmp_path, "error")

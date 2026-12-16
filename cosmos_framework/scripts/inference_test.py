@@ -52,7 +52,16 @@ def _run_cli(
     monkeypatch.setattr(inferencer.DiffusersSnapshot, "from_pretrained", lambda *args, **kwargs: pipe.snapshot)
     monkeypatch.setattr(loading, "load_mot_inference", lambda *args, **kwargs: events.append("create") or pipe)
     monkeypatch.setattr(inferencer, "_rank_world_size", lambda: (0, 1))
-    monkeypatch.setattr(inferencer, "dist", Mock(is_initialized=lambda: True, barrier=lambda: events.append("barrier")))
+    monkeypatch.setattr(
+        inferencer,
+        "dist",
+        Mock(
+            is_initialized=lambda: True,
+            get_rank=lambda: 0,
+            get_world_size=lambda: 1,
+            barrier=lambda: events.append("barrier"),
+        ),
+    )
     monkeypatch.setattr(inferencer, "sync_distributed_errors", lambda *args: nullcontext())
     monkeypatch.setattr(
         runner.OmniSampleOverrides, "download", lambda self, path: events.append(f"download {self.name}")

@@ -327,9 +327,24 @@ def _reasoner_resource(value: str) -> Path:
     depend on the working directory (the framework CI runs pytest from the clone root since main 5f9c2eed886).
     """
     text = value.removeprefix(_PUBLIC_VFM_URI_PREFIX)
+    # Published snapshots can contain repository-relative resources underneath
+    # a project-specific VFM root. Only translate its model-family JSON layout.
+    parts = Path(value).parts
+    if (
+        len(parts) == 8
+        and parts[0] == "projects"
+        and parts[2:5] == ("vfm", "models", "vlm")
+        and parts[6] == "configs"
+        and parts[7].endswith(".json")
+        and ".." not in parts
+    ):
+        text = "/".join(parts[3:])
     for prefix in _REASONER_RESOURCE_PREFIXES:
         if text.startswith(prefix):
-            resource = importlib.resources.files(_REASONER_PACKAGE).joinpath(text[len(prefix) :])
+            relative = text[len(prefix) :]
+            if relative.startswith("nemotron_3_dense_vl/"):
+                relative = "nemotron/" + relative.removeprefix("nemotron_3_dense_vl/")
+            resource = importlib.resources.files(_REASONER_PACKAGE).joinpath(relative)
             with importlib.resources.as_file(resource) as path:
                 if path.is_file():
                     return path
