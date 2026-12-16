@@ -341,6 +341,51 @@ def test_failed_sample_excludes_leftover_predictions_and_metrics(tmp_path, statu
     assert json.loads((tmp_path / "out/metrics_aggregate.json").read_text()) == {}
 
 
+@pytest.mark.parametrize("failure", ["skip", "error"])
+@pytest.mark.parametrize("retry_succeeded", [True, False])
+def test_conflicting_receipts_do_not_silently_drop_retries_or_score_stale_outputs(tmp_path, failure, retry_succeeded):
+    args = _vision_args(tmp_path, "sample/*/vision.mp4")
+    sample = tmp_path / "preds/sample"
+    sample.mkdir()
+    parent = sample / "sample_outputs.json"
+    if retry_succeeded:
+        parent.write_text(json.dumps({"status": failure}))
+    for index in ("0", "1"):
+        output = sample / index
+        output.mkdir()
+        (output / "vision.mp4").touch()
+        (output / "sample_outputs.json").write_text('{"status": "success"}')
+    if not retry_succeeded:
+        parent.write_text(json.dumps({"status": failure}))
+    (tmp_path / "gt/sample.mp4").touch()
+
+    # Receipts have no run ID. Neither write order is safe to infer after a copy.
+    with pytest.raises(ValueError, match="Conflicting.*sample_outputs.json") as error:
+        eval_vision(args)
+    assert str(parent) in str(error.value)
+    assert str(sample / "0/sample_outputs.json") in str(error.value)
+    assert not list((tmp_path / "out").rglob("metrics*.json"))
+
+
+def test_duplicate_metric_destination_is_rejected_before_any_write(tmp_path):
+    from PIL import Image
+
+    args = _vision_args(tmp_path, "**/*.png")
+    args.gt_extension = ".png"
+    group = tmp_path / "preds/group"
+    (group / "sample").mkdir(parents=True)
+    for key in ("first", "sample"):
+        Image.new("RGB", (32, 32), "black").save(tmp_path / f"gt/{key}.png")
+    for path, color in (("first.png", 20), ("sample.png", 10), ("sample/vision.png", 90)):
+        Image.new("RGB", (32, 32), (color,) * 3).save(group / path)
+
+    with pytest.raises(ValueError, match="metrics.json") as error:
+        eval_vision(args)
+    assert "group/sample.png" in str(error.value)
+    assert "group/sample/vision.png" in str(error.value)
+    assert not list((tmp_path / "out").rglob("metrics*.json"))
+
+
 @pytest.mark.parametrize("receipt", ["null", "[]", "not JSON"])
 def test_invalid_output_receipt_identifies_the_file(tmp_path, receipt):
     args = _vision_args(tmp_path)

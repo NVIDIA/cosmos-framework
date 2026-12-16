@@ -89,8 +89,10 @@ file to distinguish numeric sample names from output indices.
   `--predictions-glob 'selected/sample/vision.mp4'` for the single output or
   `--predictions-glob 'selected/sample/*/vision.mp4'` for the numbered outputs.
 - The scorer excludes videos marked `skip` or `error` in `sample_outputs.json`.
-  A failed sample also excludes any numbered videos left from earlier runs.
-  Standalone videos without receipts remain eligible.
+  A sample-level failure also excludes numbered videos without a success receipt.
+  If a selected numbered output reports success but the sample reports failure,
+  the scorer cannot tell which run came last. It stops before writing scores.
+  Rerun inference in a fresh directory. Standalone videos without receipts remain eligible.
 - Both `<group>/<key>/vision.mp4` and `<group>/<key>/<output_index>/vision.mp4` use
   `<gt-dir>/<key><gt-extension>` (default extension `.mp4`). Each numbered output gets its own
   score against the same target. For other file names, the key is the file stem. Predictions
@@ -99,6 +101,9 @@ file to distinguish numeric sample names from output indices.
   `4k+1` frames, while the ground truth keeps its original length. A difference in height or
   width skips that clip.
 - Metrics are grouped by the path between `--predictions-dir` and the sample directory.
+  If two predictions would write the same `metrics.json`, such as `group/sample.png` and
+  `group/sample/vision.png`, scoring stops before writing either result. Narrow
+  `--predictions-glob` or score each selection in a separate run.
   Predictions at the top level are grouped under `default`. Each `metrics.json` is written to the
   same relative location under `-o`. The vision summary in `metrics_aggregate.json` uses only
   scores written by this run. Older per-sample files can still be present in a reused directory.

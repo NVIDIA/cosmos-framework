@@ -125,43 +125,64 @@ def eval_action(args: EvalArgs) -> list[SampleOutputs]:
     return all_outputs
 
 
-def _failed_output(directory: Path) -> bool:
+def _output_status(directory: Path) -> str | None:
     receipt = directory / "sample_outputs.json"
     try:
         result = json.loads(receipt.read_text())
     except FileNotFoundError:
-        return False  # Older outputs and standalone media may have no receipt.
+        return None  # Older outputs and standalone media may have no receipt.
     except ValueError as exc:
         raise ValueError(f"Invalid inference receipt: {receipt}") from exc
     if not isinstance(result, dict):
         raise ValueError(f"Expected a JSON object in {receipt}")
-    status = result.get("status")
-    if status in ("skip", "error"):
-        log.warning(f"Skipping output marked {status!r} in {receipt}")
-        return True
-    return False
+    return result.get("status")
 
 
-def _select_vision_predictions(paths: list[Path], predictions_dir: Path) -> list[tuple[Path, str, str]]:
+def _select_vision_predictions(
+    paths: list[Path], predictions_dir: Path, output_dir: Path
+) -> list[tuple[Path, str, str, Path]]:
     """Validate the full selection before decoding videos or writing any metrics."""
     root = predictions_dir.resolve()
     layouts: dict[Path, bool] = {}
+    destinations: dict[Path, Path] = {}
     selected = []
     for path in paths:
         key, group = derive_match_key_and_group(path, root)
-        if path.name.startswith("vision."):
+        bucket = group or "default"
+        prediction = path.resolve()
+        if prediction.name.startswith("vision."):
             sample = root / group / key
-            output = path.resolve().parent
+            output = prediction.parent
             indexed = output != sample
-            # Admission failures are recorded at the sample root before output expansion.
-            if _failed_output(sample) or (indexed and _failed_output(output)):
+            # Admission failures precede output expansion. A retry can leave receipts from
+            # both runs, with no run ID to establish which one supersedes the other.
+            sample_status = _output_status(sample)
+            output_status = _output_status(output) if indexed else sample_status
+            if sample_status in ("skip", "error") and output_status == "success":
+                raise ValueError(
+                    f"Conflicting inference receipts: {sample / 'sample_outputs.json'} reports {sample_status!r} "
+                    f"but {output / 'sample_outputs.json'} reports success. Rerun inference in a fresh directory."
+                )
+            if sample_status in ("skip", "error") or output_status in ("skip", "error"):
+                log.warning(f"Skipping {path} due to a skipped or failed inference receipt")
                 continue
             if layouts.setdefault(sample, indexed) != indexed:
                 raise ValueError(
                     f"Both single and numbered outputs matched for {sample.relative_to(root)}. "
                     "Use --predictions-glob to select one layout or use a fresh inference directory."
                 )
-        selected.append((path, key, group))
+            sample_dir = output_dir / output.relative_to(root)
+        else:
+            sample_dir = output_dir / bucket / key
+        metric_file = sample_dir / "metrics.json"
+        destination = metric_file.resolve()
+        if destination in destinations:
+            raise ValueError(
+                f"Predictions {destinations[destination]} and {path} both write to {metric_file}. "
+                "Use --predictions-glob to select one prediction per destination."
+            )
+        destinations[destination] = path
+        selected.append((path, key, bucket, metric_file))
     return selected
 
 
@@ -199,11 +220,10 @@ def eval_vision(args: EvalArgs) -> None:
     log.info(f"Found {len(pred_paths)} prediction file(s) under {args.predictions_dir} / {args.predictions_glob!r}")
     if not pred_paths:
         raise ValueError(f"no prediction files matched {args.predictions_glob!r} under {args.predictions_dir}")
-    selected = _select_vision_predictions(pred_paths, args.predictions_dir)
+    selected = _select_vision_predictions(pred_paths, args.predictions_dir, output_dir)
     metric_files: list[Path] = []
     skipped_missing_gt = 0
-    for i, (pred_path, match_key, group) in enumerate(selected):
-        bucket = group or "default"
+    for i, (pred_path, match_key, bucket, metric_file) in enumerate(selected):
         gt_path = args.gt_dir / f"{match_key}{args.gt_extension}"
         if not gt_path.exists():
             relative_pred_path = pred_path.resolve().relative_to(args.predictions_dir.resolve())
@@ -220,13 +240,8 @@ def eval_vision(args: EvalArgs) -> None:
             log.warning(f"[{i + 1}/{len(selected)}] skip {pred_path} (shape mismatch): {e}")
             continue
 
-        if pred_path.name.startswith("vision."):
-            sample_dir = output_dir / pred_path.resolve().relative_to(args.predictions_dir.resolve()).parent
-        else:
-            sample_dir = output_dir / bucket / match_key
-        sample_dir.mkdir(parents=True, exist_ok=True)
+        metric_file.parent.mkdir(parents=True, exist_ok=True)
         metrics = {"mode": bucket, "name": match_key, **video_metrics}
-        metric_file = sample_dir / "metrics.json"
         metric_file.write_text(json.dumps(metrics, indent=2, sort_keys=True))
         metric_files.append(metric_file)
         log.info(f"[{i + 1}/{len(selected)}] {bucket}/{match_key}: {video_metrics}")
