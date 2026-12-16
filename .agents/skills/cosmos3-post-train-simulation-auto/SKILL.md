@@ -217,6 +217,14 @@ For same-phase resume, restore complete model/EMA, optimizer, scheduler, iterati
 and supported loader state. Reuse that run's output identity; do not apply fresh
 warm-start resets again. The CLI's stop iteration is an absolute endpoint.
 
+For both Transfer-Auto and Sim-Auto, keep each rank's dataloader state when
+resuming the same stage. A restart discards unused slots in a context-parallel
+window. With CP=4 and one microstep per update, a run stopped at step 2 and
+restarted through step 3 has consumed two raw batches per rank. Older versions
+can reject the next restart because they infer only one batch from the step
+number. On those versions, stop at complete CP windows when possible. Follow
+the recipe's separate data reset instructions when changing stages.
+
 ### Export and check inference
 
 Export from the **saved resolved training config**, with the chosen weight
