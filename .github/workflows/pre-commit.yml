@@ -43,6 +43,10 @@ jobs:
           python ci/check_license_artifacts.py . "$RUNNER_TEMP/license-dist/framework"
           uv build --no-sources --out-dir "$RUNNER_TEMP/license-dist/ludus" packages/ludus-renderer
           python ci/check_license_artifacts.py packages/ludus-renderer "$RUNNER_TEMP/license-dist/ludus"
+          uv build --no-sources --out-dir "$RUNNER_TEMP/license-dist/transformers-cosmos3" packages/transformers-cosmos3
+          python ci/check_license_artifacts.py packages/transformers-cosmos3 "$RUNNER_TEMP/license-dist/transformers-cosmos3"
+          uv build --no-sources --out-dir "$RUNNER_TEMP/license-dist/vllm-cosmos3" packages/vllm-cosmos3
+          python ci/check_license_artifacts.py packages/vllm-cosmos3 "$RUNNER_TEMP/license-dist/vllm-cosmos3"
       - name: Check NVIDIA/cosmos main skills against the framework checkout
         run: |
           GIT_LFS_SKIP_SMUDGE=1 git clone --branch main --filter=blob:none --depth 1 https://github.com/NVIDIA/cosmos.git "$RUNNER_TEMP/nvidia-cosmos"
