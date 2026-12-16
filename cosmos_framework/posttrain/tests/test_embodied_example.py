@@ -266,7 +266,14 @@ def test_a_backend_supplies_its_own_embodiment_without_a_preload():
         [sys.executable, "-c", probe],
         capture_output=True,
         text=True,
-        cwd=str(pathlib.Path(__file__).resolve().parents[4]),
+        cwd=str(
+            next(
+                (p for p in pathlib.Path(__file__).resolve().parents if (p / ".git").exists()),
+                pathlib.Path(__file__)
+                .resolve()
+                .parents[4 if pathlib.Path(__file__).resolve().parents[2].name == "cosmos3" else 3],
+            )
+        ),
     )
     assert done.returncode == 0, f"stdout={done.stdout!r}\nstderr={done.stderr[-1500:]}"
     assert "OK" in done.stdout
