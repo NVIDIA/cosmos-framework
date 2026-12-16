@@ -6,6 +6,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -36,6 +37,7 @@ class NonCosmosQwen3VLExampleTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             arguments = capture.read_text().splitlines()
             self.assertEqual(arguments.count(str(ROOT)), 2)
+            self.assertIn(("-o", "addopts="), pairwise(arguments))
             self.assertIn("examples/non_cosmos_qwen3_vl/validate_adapter.py", arguments)
             self.assertIn("--confcutdir=examples/non_cosmos_qwen3_vl", arguments)
             self.assertEqual(arguments[-2:], ["--collect-only", "-q"])
