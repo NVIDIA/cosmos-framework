@@ -390,9 +390,14 @@ mean, standard deviation and standard error per split and per task, plus the pai
 the control. `FULL_METRICS=1` adds SSIM and LPIPS (LPIPS needs `pip install lpips`).
 
 `evaluate.sh` writes a `run_manifest.txt` next to each split's results: the checkpoint (path, plus a fingerprint
-of its DCP metadata and shard sizes and times), data root, tissues, normalizer, split, stride, seed, sample count and metric
-settings, plus `complete=1` once the split finished. Running the same command again skips completed
-splits and redoes interrupted ones. Existing results with other settings, or without a manifest, stop
+of its DCP metadata and shard sizes and times), data root, tissues, normalizer (path, plus a SHA-256 of the
+file the evaluator loads), split, stride, seed, sample count and metric
+settings, plus `complete=1` once the split finished. A split is finished when every sample the evaluator
+selected (one `<window>/` directory each: `NUM_SAMPLES`, or fewer if the split is shorter, which the
+script reports) has the requested metrics in its `metrics.json` and `metrics_aggregate.json` counts them
+all; otherwise the script exits non-zero and does not mark the split complete. Running the same command
+again repeats this check, skips completed splits and redoes interrupted or partial ones. Existing results
+with other settings (including a checkpoint or normalizer changed in place), or without a manifest, stop
 the script: evaluate into a fresh output directory. `summarize_results.py` stops with an error if the
 runs share no clips.
 
@@ -591,7 +596,8 @@ Failure modes:
 | `RuntimeError: Missing key in checkpoint state_dict: net_ema...layers.<k>` in evaluation                                                                                               | The checkpoint comes from the 2-layer smoke model (`SMOKE=1`); inference builds the full model. Evaluate only full-run checkpoints.                                                                                                                                                                                                                               |
 | `ERROR: tissue_<N>: extracted ... of ... files` from the download, or `RuntimeError: tissue_<N>: converted ... expected ...` from the converter, or a tissue line with `"skipped" > 0` | Incomplete download or unzip of that tissue (interrupted job, full disk). Run `scripts/download_suturebot.sh <N>` again (it redoes unverified tissues), then convert again; `meta/suturebot_episodes.json` lists skipped episodes and their errors.                                                                                                               |
 | Control split means more than about 0.05 dB from 27.02 dB (val) or 28.13 dB (test)                                                                                                     | Wrong normalizer: `SUTUREBOT_NORMALIZER` must be unset (or the shipped SutureBot file) for the control.                                                                                                                                                                                                                                                           |
-| `ERROR: ... was evaluated with other settings` or `... holds results without run_manifest.txt` from `evaluate.sh`                                                                      | The output directory holds results of another checkpoint, sample count, stride, seed or metric setting (or of an older script). Evaluate into a fresh output directory; the script never reuses or overwrites such results.                                                                                                                                       |
+| `ERROR: ... was evaluated with other settings` or `... holds results without run_manifest.txt` from `evaluate.sh`                                                                      | The output directory holds results of another checkpoint or normalizer (also one rewritten at the same path), sample count, stride, seed or metric setting (or of an older script, including one without `normalizer_sha256` in the manifest). Evaluate into a fresh output directory; the script never reuses or overwrites such results.                        |
+| `ERROR: the evaluation of ... is incomplete` from `evaluate.sh`                                                                                                                        | Some selected samples have no metrics, or `metrics_aggregate.json` does not count them all; the line above the error names the split, metric and first sample. Fix the cause in the evaluation log and run the same command again: it redoes that split.                                                                                                          |
 
 ## Known limitations
 

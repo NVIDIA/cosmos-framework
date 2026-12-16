@@ -108,17 +108,38 @@ def test_summarize_keeps_partial_overlap(tmp_path: Path) -> None:
 
 # --- evaluate.sh: never mistake stale or pilot results for the requested evaluation --------------------
 
-# Stands in for `python -m cosmos3_h_embodied.scripts.eval`: records the call and writes an aggregate whose
-# count is the requested --dataset.num-samples.
+# Stands in for `python -m cosmos3_h_embodied.scripts.eval` (other `python -c` calls go to python3): records
+# the call and writes what the pinned evaluator writes. It selects min(--dataset.num-samples, STUB_SPLIT_LEN)
+# samples and creates a directory for each; the first STUB_SCORED of them (default: all) get a metrics.json
+# (minus the metric STUB_DROP), and the aggregate counts the samples that have each metric.
 _STUB_PYTHON = """#!/usr/bin/env bash
+[[ "$1" == -c ]] && exec python3 "$@"
 echo "$@" >> "$STUB_LOG"
-out=""; n=0
+out=""; n=0; family=""; metrics="psnr"
 while [[ $# -gt 0 ]]; do
-    case "$1" in -o) out="$2"; shift;; --dataset.num-samples) n="$2"; shift;; esac; shift
+    case "$1" in
+        -o) out="$2"; shift;; --dataset.num-samples) n="$2"; shift;; --dataset.dataset) family="$2"; shift;;
+        --full-metrics) metrics="psnr ssim lpips";;
+    esac; shift
 done
-mkdir -p "$out"
-echo "{\\"forward_dynamics\\": {\\"psnr\\": {\\"count\\": $n, \\"mean\\": 27.0}}}" > "$out/metrics_aggregate.json"
+(( n > ${STUB_SPLIT_LEN:-100000} )) && n=$STUB_SPLIT_LEN
+scored=${STUB_SCORED:-$n}
+(( scored > n )) && scored=$n
+entries=""; aggregate=""
+for m in $metrics; do
+    [[ "$m" == "${STUB_DROP:-}" ]] && continue
+    entries+="${entries:+, }\\"$m\\": 27.0"
+    aggregate+="${aggregate:+, }\\"$m\\": {\\"count\\": $scored, \\"mean\\": 27.0}"
+done
+for (( i = 0; i < n; i++ )); do
+    d="$out/$family/forward_dynamics/$i"
+    mkdir -p "$d"
+    echo "{}" > "$d/sample_args.json"
+    (( i < scored )) && echo "{\\"mode\\": \\"forward_dynamics\\", $entries}" > "$d/metrics.json"
+done
+echo "{\\"forward_dynamics\\": {$aggregate}}" > "$out/metrics_aggregate.json"
 """
+_DEFAULT_NORMALIZER = "suturebot_backward_anchored_worldtrans_rot6d.json"
 
 
 @pytest.fixture
@@ -133,8 +154,15 @@ def eval_env(tmp_path: Path) -> dict:
     (ckpt / ".metadata").write_bytes(b"dcp-metadata")
     (ckpt / "__0_0.distcp").write_bytes(b"weights-v1")
     (tmp_path / "data").mkdir()
+    # A cosmos3_h_embodied with only the shipped SutureBot action statistics, which evaluate.sh digests.
+    normalizers = tmp_path / "pkg" / "cosmos3_h_embodied" / "data" / "normalizers"
+    normalizers.mkdir(parents=True)
+    (normalizers.parents[1] / "__init__.py").write_text("")
+    (normalizers / _DEFAULT_NORMALIZER).write_text('{"mean": [0.0]}')
     env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", OPENH_DATA_ROOT=str(tmp_path / "data"),
-               STUB_LOG=str(tmp_path / "calls.log"), SEEDS="1")  # fmt: skip
+               PYTHONPATH=str(tmp_path / "pkg"), STUB_LOG=str(tmp_path / "calls.log"), SEEDS="1")  # fmt: skip
+    for name in ("SUTUREBOT_NORMALIZER", "FULL_METRICS", "NUM_SAMPLES", "NPROC"):
+        env.pop(name, None)
     return {"env": env, "ckpt": ckpt, "out": tmp_path / "eval", "log": tmp_path / "calls.log"}
 
 
@@ -193,3 +221,70 @@ def test_evaluate_refuses_a_checkpoint_rewritten_at_the_same_path(eval_env: dict
 
     assert result.returncode != 0 and "checkpoint_fingerprint" in result.stderr
     assert _calls(eval_env) == 2
+
+
+def test_evaluate_refuses_a_normalizer_rewritten_at_the_same_path(eval_env: dict, tmp_path: Path) -> None:
+    normalizer = tmp_path / "normalizer.json"
+    normalizer.write_text('{"mean": [0.0]}')
+    assert _evaluate(eval_env, NUM_SAMPLES="1", SUTUREBOT_NORMALIZER=str(normalizer)).returncode == 0
+    normalizer.write_text('{"mean": [1.0]}')  # e.g. recomputed statistics written to the same file
+
+    result = _evaluate(eval_env, NUM_SAMPLES="1", SUTUREBOT_NORMALIZER=str(normalizer))
+
+    assert result.returncode != 0 and "other settings" in result.stderr and "normalizer_sha256" in result.stderr
+    assert _calls(eval_env) == 2
+
+
+def test_evaluate_refuses_a_missing_normalizer(eval_env: dict, tmp_path: Path) -> None:
+    result = _evaluate(eval_env, SUTUREBOT_NORMALIZER=str(tmp_path / "does_not_exist.json"))
+    assert result.returncode != 0 and "not found" in result.stderr
+    assert _calls(eval_env) == 0
+
+
+def _complete(e: dict, split: str) -> bool:
+    return "complete=1" in (e["out"] / split / "seed_1" / "run_manifest.txt").read_text().splitlines()
+
+
+def test_evaluate_neither_completes_nor_reuses_a_partial_aggregate(eval_env: dict) -> None:
+    # 128 samples selected, one scored: the aggregate exists but covers one sample.
+    partial = _evaluate(eval_env, NUM_SAMPLES="128", STUB_SCORED="1")
+    assert partial.returncode != 0 and "127 of 128 selected samples have no psnr" in partial.stderr
+    assert _calls(eval_env) == 1 and _count(eval_env, "val") == 1 and not _complete(eval_env, "val")
+
+    retry = _evaluate(eval_env, NUM_SAMPLES="128", STUB_SCORED="1")
+    assert retry.returncode != 0 and "skipping" not in retry.stdout
+    assert _calls(eval_env) == 2
+
+    # The same partial results marked complete, as the earlier script left them, are not reused either.
+    with (eval_env["out"] / "val" / "seed_1" / "run_manifest.txt").open("a") as f:
+        f.write("complete=1\n")
+    full = _evaluate(eval_env, NUM_SAMPLES="128")
+    assert full.returncode == 0, full.stderr
+    assert "running it again" in full.stdout and "skipping" not in full.stdout
+    assert _calls(eval_env) == 4 and _count(eval_env, "val") == 128 and _count(eval_env, "test") == 128
+    assert _complete(eval_env, "val") and _complete(eval_env, "test")
+
+    same = _evaluate(eval_env, NUM_SAMPLES="128")
+    assert same.returncode == 0 and same.stdout.count("skipping") == 2
+    assert _calls(eval_env) == 4
+
+
+def test_evaluate_accepts_a_split_shorter_than_num_samples(eval_env: dict) -> None:
+    short = _evaluate(eval_env, NUM_SAMPLES="128", STUB_SPLIT_LEN="5")
+    assert short.returncode == 0, short.stderr
+    assert "the split has 5 samples, fewer than the 128 requested" in short.stdout
+    assert _count(eval_env, "val") == 5 and _complete(eval_env, "val")
+
+    same = _evaluate(eval_env, NUM_SAMPLES="128", STUB_SPLIT_LEN="5")
+    assert same.returncode == 0 and same.stdout.count("skipping") == 2
+    assert _calls(eval_env) == 2
+
+
+def test_evaluate_requires_every_requested_metric(eval_env: dict) -> None:
+    result = _evaluate(eval_env, NUM_SAMPLES="4", FULL_METRICS="1", STUB_DROP="lpips")
+    assert result.returncode != 0 and "4 of 4 selected samples have no lpips" in result.stderr
+    assert not _complete(eval_env, "val")
+
+    full = _evaluate(eval_env, NUM_SAMPLES="4", FULL_METRICS="1")
+    assert full.returncode == 0, full.stderr
+    assert _complete(eval_env, "val") and _complete(eval_env, "test")
