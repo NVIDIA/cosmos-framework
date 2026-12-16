@@ -72,8 +72,10 @@ Changing the output path can change the default seed.
 
 Before [scoring pre-generated videos](./evaluation.md#scoring-pre-generated-videos),
 check the status in `sample_outputs.json`. Exclude samples marked `skip` or
-`error` even if an earlier run left a video in the same directory. Write
-evaluation results to a separate, fresh directory.
+`error` even if an earlier run left a video in the same directory. If the
+scorer requires a numeric index for a single output, follow the
+[Quickstart scoring example](./get_started/quickstart.md#score-the-video-with-a-reference).
+Write evaluation results to a separate, fresh directory.
 
 To see all available arguments:
 

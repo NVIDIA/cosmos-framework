@@ -75,7 +75,7 @@ For a per-subpackage tour with descriptions, see [`docs/code_structure.md`](./do
 | [docs/inference.md](./docs/inference.md)           | Sample arguments, parallelism, schemas, troubleshooting.          |
 | [docs/faq.md](./docs/faq.md)                       | Troubleshooting (OOM, NCCL, slow training) + env vars.            |
 
-Edit agent skills in [`.agents/skills/`](./.agents/skills). The entries in [`.claude/skills/`](./.claude/skills) link to those directories.
+Agent skills (codebase navigation, env troubleshooting, inference, post-training, setup) live in [`.agents/skills/`](./.agents/skills) and [`.claude/skills/`](./.claude/skills).
 
 Find Generate Media, Reasoning, Transfer, NIM, Action and Simulation inference recipes in [the Cosmos skills directory](https://github.com/NVIDIA/cosmos/tree/main/skills). Framework setup and Simulation post-training recipes live in this repository.
 
