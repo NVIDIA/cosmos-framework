@@ -1,5 +1,5 @@
 ---
-name: cosmos3-optimization-train-dflash
+name: train-dflash
 description: >
   Train, resume, adapt and export a DFlash speculative decoding drafter for a frozen
   Cosmos3 Edge or Nano Reasoner with NVIDIA ModelOpt. Use when preparing target-generated
@@ -19,8 +19,8 @@ DFlash uses intermediate target features, a known token and masked positions to 
 ## When to use this skill
 
 - “Train a DFlash head for my Cosmos3 Reasoner.” “Export checkpoint 4000 for vLLM.” “Change depth, then test resume.”
-- Train when long autoregressive decoding dominates and a matching draft is unavailable or performs poorly after a fine-tune. For an unmodified stock target, try the [bundled OSS draft](../../../nim/docs/reasoner-optimizations.md) first. Prompt lookup can be cheaper for copying. For short replies dominated by image encoding, prefill or queues, measure those costs before spending a training budget.
-- For target post-training, use [framework training](../../../docs/training.md). For acceptance or throughput with an existing draft, use [evaluate speculative decoding](../cosmos3-optimization-evaluate-specdec/SKILL.md).
+- Train when long autoregressive decoding dominates and a matching draft is unavailable or performs poorly after a fine-tune. For an unmodified stock target, try the [bundled OSS draft](../../../../nim/docs/reasoner-optimizations.md) first. Prompt lookup can be cheaper for copying. For short replies dominated by image encoding, prefill or queues, measure those costs before spending a training budget.
+- For target post-training, use [framework training](../../../../docs/training.md). For acceptance or throughput with an existing draft, use [evaluate speculative decoding](../evaluate-specdec/SKILL.md).
 
 ## Read this first
 
@@ -35,7 +35,7 @@ DFlash uses intermediate target features, a known token and masked positions to 
 
 Recommended starting point: Linux x86-64, Bash, Git, Python 3.12, uv 0.11.29, an NVIDIA driver compatible with the PyTorch CUDA 12.8 wheels, native BF16 and a writable local filesystem with file locks. Use a high-memory GPU such as an H100 for the smoke; exact minimum VRAM and run time are unknown. The full notebook examples request eight GPUs on one node. Every rank holds the target; adding ranks is not model sharding. Budget for HF caches, the target, retained **full** checkpoints with optimizer state, the final model and the draft. A Nano conversion also loads the Qwen shell and Cosmos weights on CPU. Check RAM, free disk and quota before downloading.
 
-Use [framework setup](../../../docs/setup.md) for system packages, CUDA troubleshooting and the separate Nano conversion environment. Have network access to GitHub, PyPI, PyTorch and Hugging Face, accept applicable licenses and provide `HF_TOKEN` through the environment if required. Do not print tokens. FFmpeg shared libraries and a compatible video decoder are needed for video training. Do not clear `LD_LIBRARY_PATH` or reset scheduler device restrictions.
+Use [framework setup](../../../../docs/setup.md) for system packages, CUDA troubleshooting and the separate Nano conversion environment. Have network access to GitHub, PyPI, PyTorch and Hugging Face, accept applicable licenses and provide `HF_TOKEN` through the environment if required. Do not print tokens. FFmpeg shared libraries and a compatible video decoder are needed for video training. Do not clear `LD_LIBRARY_PATH` or reset scheduler device restrictions.
 
 ### Install the selected variant
 
@@ -85,7 +85,7 @@ set -euo pipefail
 unset PYTHONPATH
 v=edge
 w="$HOME/cosmos-dflash"
-s=.agents/skills/cosmos3-optimization-train-dflash
+s=.agents/skills/optimizations/train-dflash
 test -s "$s/assets/train-smoke.jsonl"
 test -w .
 PYTHONPATH="$w/Model-Optimizer:$w/Model-Optimizer/examples/speculative_decoding" \
@@ -127,7 +127,7 @@ test ! -e "$w/edge"
 test -s "$w/edge/model.safetensors.index.json"
 ```
 
-**Nano only, stock BF16 Reasoner:** for the stock smoke use the preconverted [OSS serving profile](../../../nim/cosmos3_serving/model/profile_contract.py) `nim/nvidia/cosmos3:reasoner-nano-bf16-final-v2`. The [public downloader](../../../nim/scripts/download_checkpoints.py) fetches the stock pair; train against the target only. The existing draft is not an initialization checkpoint. The extra `six` dependency is for the download client.
+**Nano only, stock BF16 Reasoner:** for the stock smoke use the preconverted [OSS serving profile](../../../../nim/cosmos3_serving/model/profile_contract.py) `nim/nvidia/cosmos3:reasoner-nano-bf16-final-v2`. The [public downloader](../../../../nim/scripts/download_checkpoints.py) fetches the stock pair; train against the target only. The existing draft is not an initialization checkpoint. The extra `six` dependency is for the download client.
 
 ```bash
 set -euo pipefail
@@ -141,7 +141,7 @@ test -s "$target/config.json"
 ln -sT "$target" "$w/nano"
 ```
 
-**Nano alternative, when the exact Hub source is required:** instead of the stock profile, use the public [Reasoner conversion](../../../cosmos_framework/scripts/convert_model_to_vlm_safetensors.py) at framework revision `301a6246d3fe9399a5caa7671017ef3ee5d3cc94`. The converter downloads the catalog's `nvidia/Cosmos3-Nano` and the `Qwen/Qwen3-VL-8B-Instruct` shell. Record resolved revisions. Use the Framework lock in a separate environment, not either ModelOpt venv. If already synced, skip the sync line. Require zero unexpected and zero missing Cosmos tensors for the base release; otherwise stop and check the input variant and vision shards. Do not assume that different sources are byte-identical.
+**Nano alternative, when the exact Hub source is required:** instead of the stock profile, use the public [Reasoner conversion](../../../../cosmos_framework/scripts/convert_model_to_vlm_safetensors.py) at framework revision `301a6246d3fe9399a5caa7671017ef3ee5d3cc94`. The converter downloads the catalog's `nvidia/Cosmos3-Nano` and the `Qwen/Qwen3-VL-8B-Instruct` shell. Record resolved revisions. Use the Framework lock in a separate environment, not either ModelOpt venv. If already synced, skip the sync line. Require zero unexpected and zero missing Cosmos tensors for the base release; otherwise stop and check the input variant and vision shards. Do not assume that different sources are byte-identical.
 
 ```bash
 set -euo pipefail
@@ -171,7 +171,7 @@ Reference: [per-variant recipe differences](references/recipe-deltas.md). Set `v
 set -euo pipefail
 v=edge
 w="$HOME/cosmos-dflash"
-s=.agents/skills/cosmos3-optimization-train-dflash
+s=.agents/skills/optimizations/train-dflash
 py="$w/env-$v/bin/python"
 args=(--variant "$v" --model "$w/$v" --modelopt "$w/Model-Optimizer")
 case "$v" in
@@ -202,7 +202,7 @@ Supply one zero-based target layer per draft layer in **strictly increasing orde
 ```bash
 set -euo pipefail
 w="$HOME/cosmos-dflash"
-s=.agents/skills/cosmos3-optimization-train-dflash
+s=.agents/skills/optimizations/train-dflash
 py="$w/env-edge/bin/python"
 base=(--variant edge --model "$w/edge" --modelopt "$w/Model-Optimizer" --trust-remote-code)
 train=("${base[@]}" --run "$w/run-adapt" --steps 3 --depth 4 --target-layers 1,9,17,25)
@@ -241,7 +241,7 @@ On an allocated eight-GPU node, set `v` to the selected target and put the merge
 set -euo pipefail
 v=edge
 w="$HOME/cosmos-dflash"
-s=.agents/skills/cosmos3-optimization-train-dflash
+s=.agents/skills/optimizations/train-dflash
 py="$w/env-$v/bin/python"
 base=(--variant "$v" --model "$w/$v" --modelopt "$w/Model-Optimizer")
 case "$v" in
@@ -273,7 +273,7 @@ Reference: [export contract](references/recipe-deltas.md#step-4-export-a-saved-u
 ```bash
 set -euo pipefail
 w="$HOME/cosmos-dflash"
-s=.agents/skills/cosmos3-optimization-train-dflash
+s=.agents/skills/optimizations/train-dflash
 "$w/env-edge/bin/python" "$s/scripts/train_export.py" export \
   --variant edge \
   --model "$w/edge" \
@@ -289,7 +289,7 @@ s=.agents/skills/cosmos3-optimization-train-dflash
 
 1. Require exactly `config.json` and `model.safetensors` inside the export. The wrapper checks the exported tensors against the saved draft before creating a manifest. The [verifier](scripts/verify_export.py) checks `DFlashDraftModel`, Qwen3 draft geometry, target depth, mask, capture IDs, RoPE and **every** BF16 tensor shape. Expect 58 tensors at depth five, 47 at depth four. The five-layer Nano projection is `[4096, 20480]`. Block 8 proposes seven tokens; one position is the known context token.
 2. Keep the sibling `<export>.manifest.json` separately. Export creates it exclusively; re-verification recomputes hashes for both files and the target. For a pre-existing trusted export **without** a manifest, `--create-manifest` on the verifier establishes a new baseline, not proof of its training history. Never regenerate a mismatching manifest. Report the target, step, loss, checks and artifact paths, not a speedup.
-3. For deployment, follow the [OSS NIM Reasoner launch](../../../nim/README.md#2-start-the-server) and [speculation settings](../../../nim/docs/reasoner-optimizations.md). Use the matching variant, BF16 and original target. For a custom target mount it read-only at `/target` and set `COSMOS3_MODEL__MODEL_PATH=/target`. Mount the **compact export directory** read-only at `/draft`; add `COSMOS3_SPECULATIVE__METHOD=dflash`, `COSMOS3_SPECULATIVE__DFLASH_MODEL_PATH=/draft` and `COSMOS3_SPECULATIVE__NUM_SPECULATIVE_TOKENS=7` to the container environment for block 8. Use absolute container paths readable by its UID. Confirm the resolved model and draft, not just a successful request.
+3. For deployment, follow the [OSS NIM Reasoner launch](../../../../nim/README.md#2-start-the-server) and [speculation settings](../../../../nim/docs/reasoner-optimizations.md). Use the matching variant, BF16 and original target. For a custom target mount it read-only at `/target` and set `COSMOS3_MODEL__MODEL_PATH=/target`. Mount the **compact export directory** read-only at `/draft`; add `COSMOS3_SPECULATIVE__METHOD=dflash`, `COSMOS3_SPECULATIVE__DFLASH_MODEL_PATH=/draft` and `COSMOS3_SPECULATIVE__NUM_SPECULATIVE_TOKENS=7` to the container environment for block 8. Use absolute container paths readable by its UID. Confirm the resolved model and draft, not just a successful request.
 
 Only for an already running OSS Reasoner on localhost, after checking its bundled JPEG is hydrated with Git LFS, run this client from `nim/`:
 
@@ -299,7 +299,7 @@ cd nim
 COSMOS_URL=http://127.0.0.1:8000 bash examples/first_request.sh reasoner
 ```
 
-Require a nonempty caption and successful `result.json` in the printed attempt directory. The helper checks `/health` and discovers `/v1/models`. This verifies a request, not speculative acceptance. Use [the sibling evaluation skill](../cosmos3-optimization-evaluate-specdec/SKILL.md) to compare target-only and DFlash under matched prompts, sampling and concurrency.
+Require a nonempty caption and successful `result.json` in the printed attempt directory. The helper checks `/health` and discovers `/v1/models`. This verifies a request, not speculative acceptance. Use [the sibling evaluation skill](../evaluate-specdec/SKILL.md) to compare target-only and DFlash under matched prompts, sampling and concurrency.
 
 ## Troubleshoot before retrying
 

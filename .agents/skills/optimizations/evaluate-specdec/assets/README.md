@@ -2,7 +2,7 @@
 
 [prompts.jsonl](prompts.jsonl) contains six original smoke questions: four text (copying, arithmetic, structured output and explanation), one image and one video. They are not a benchmark or a training set. Do not report a quality or speed claim from this sample.
 
-The two media files are unchanged copies of the [OSS Reasoner examples](../../../../nim/examples/assets/README.md) at Framework revision `301a6246d3fe9399a5caa7671017ef3ee5d3cc94`. Keep the original provenance and license terms. The local Git attributes mirror the example folder so the evaluator receives real media, not pointers.
+The two media files are unchanged copies of the [OSS Reasoner examples](../../../../../nim/examples/assets/README.md) at Framework revision `301a6246d3fe9399a5caa7671017ef3ee5d3cc94`. Keep the original provenance and license terms. The local Git attributes mirror the example folder so the evaluator receives real media, not pointers.
 
 SHA256:
 

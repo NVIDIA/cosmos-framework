@@ -81,4 +81,6 @@ Apply a launch override by recreating the container with the same image. Check t
 
 If Generator weights leave too little GPU memory, compare [offloading modes](../../optimizations/offloading/SKILL.md#oss-nim-recipe). To reduce repeated work during denoising, evaluate [DiT caching](../../optimizations/dit-caching/SKILL.md).
 
+For a Reasoner, [compare DFlash and n-gram decoding](../../optimizations/evaluate-specdec/SKILL.md) with a standard run. If the target has changed, [check draft compatibility or train a new drafter](../../optimizations/train-dflash/SKILL.md).
+
 For other tuning tasks, choose a [NIM optimization skill](../../optimizations/README.md). Check which image the user runs before applying options. The Framework image reads `COSMOS3_` settings. The packaged NIM uses `NIM_` settings.

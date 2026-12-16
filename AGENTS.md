@@ -77,7 +77,7 @@ For a per-subpackage tour with descriptions, see [`docs/code_structure.md`](./do
 
 Agent skills (codebase navigation, env troubleshooting, inference, post-training, setup) live in [`.agents/skills/`](./.agents/skills) and [`.claude/skills/`](./.claude/skills).
 
-For the open-source Cosmos3 NIM, use the [serving skill](./.agents/skills/inference/nim-serving/SKILL.md) to build the image and send a first request. The [optimization skills](./.agents/skills/optimizations/README.md) cover Generator attention, weight offloading and DiT caching, Reasoner video processing and multi-replica routing.
+For the open-source Cosmos3 NIM, use the [serving skill](./.agents/skills/inference/nim-serving/SKILL.md) to build the image and send a first request. The [optimization skills](./.agents/skills/optimizations/README.md) cover Generator attention, weight offloading and DiT caching, Reasoner video processing, speculative decoding and multi-replica routing.
 
 Find Generate Media, Reasoning, Transfer, packaged NIM, Action and Simulation inference recipes in [the Cosmos skills directory](https://github.com/NVIDIA/cosmos/tree/main/skills). Framework setup and Simulation post-training recipes live in this repository.
 

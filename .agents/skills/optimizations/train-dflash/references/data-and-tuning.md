@@ -83,7 +83,7 @@ On one B200 with the stock Nano Reasoner and the [ModelOpt worker](https://githu
 - **Vision startup:** for `The 'fa3' backend is not supported on Blackwell GPUs`, set `export SGLANG_EXTRA_ARGS="${SGLANG_EXTRA_ARGS:-} --mm-attention-backend triton_attn"` in that compute cell. This fixed startup. Neither switch is a training flag. See [ModelOpt PR #2205](https://github.com/NVIDIA/Model-Optimizer/pull/2205).
 - **Video binding:** after those fixes the native client still logged `More image data items provided than corresponding tokens` and answered “blue, red” for both clips. Stop and check the processor, chat template and media placeholders. Switching only to `API_MODE=openai` on that same image gave HTTP 500 in `video_grid_thw`.
 
-**Tested alternative for a small Nano pilot:** keep the same target and use the [evaluation skill's vLLM 0.32.0 environment](../../cosmos3-optimization-evaluate-specdec/SKILL.md#install-once) on one B200, without a draft. Start the server in one terminal on an idle GPU with port 8000 free:
+**Tested alternative for a small Nano pilot:** keep the same target and use the [evaluation skill's vLLM 0.32.0 environment](../../evaluate-specdec/SKILL.md#install-once) on one B200, without a draft. Start the server in one terminal on an idle GPU with port 8000 free:
 
 ```bash
 set -euo pipefail

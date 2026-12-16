@@ -1,5 +1,5 @@
 ---
-name: cosmos3-optimization-evaluate-specdec
+name: evaluate-specdec
 description: >-
   Use when measuring or tuning speculative decoding for a Cosmos3 Reasoner or a
   compatible vLLM model. Compare target-only, DFlash and prompt lookup on text,
@@ -17,7 +17,7 @@ Answer a workload question, not just “what is the acceptance length?” For ex
 
 The target ordinarily decodes one token per pass. DFlash uses target features to propose several tokens in parallel. The target verifies the block, accepts a prefix and supplies a correction or bonus token. Verification should preserve the target distribution with a compatible sampler; check that the implementation actually does. The extra draft work and memory pay off only if they save enough target passes.
 
-- **Long, decode-bound replies at low batch:** try DFlash. Use an existing compatible draft. If you changed the target and need a new draft, see [train DFlash](../cosmos3-optimization-train-dflash/SKILL.md).
+- **Long, decode-bound replies at low batch:** try DFlash. Use an existing compatible draft. If you changed the target and need a new draft, see [train DFlash](../train-dflash/SKILL.md).
 - **Copying, repeated instructions or repeated spans:** try GPU n-gram lookup. It searches the prompt instead of loading learned weights. Little repetition usually means few useful proposals.
 - **Short answers, long visual prompts or saturated batching:** start with target-only. Measure prefill, queueing and decode separately before deciding. Never infer a video gain from text.
 - **Saved results only:** skip installation and go directly to [audit results](#audit-results). **Running endpoint:** use [existing services](#existing-services). **New comparison:** use the single-GPU path below. For a full container deployment follow [OSS NIM](#oss-nim).
@@ -38,7 +38,7 @@ This path uses the **native vLLM wheel with two Framework patches**, not the com
 
 ### Install once
 
-Use a **new, dedicated** environment. Unmodified vLLM 0.32.0 lacks the Edge capture remap. Apply [Edge support](../../../nim/patches/vllm/edge-dflash-support.patch) and the [multimodal boundary fix](../../../nim/patches/vllm/dflash-mm-scheduler-boundary.patch) only to this disposable environment. Never apply them twice or to an installed NIM. A failed patch check means stop and verify the revisions. These patches do not establish parity with a [complete serving build](../../../nim/Dockerfile).
+Use a **new, dedicated** environment. Unmodified vLLM 0.32.0 lacks the Edge capture remap. Apply [Edge support](../../../../nim/patches/vllm/edge-dflash-support.patch) and the [multimodal boundary fix](../../../../nim/patches/vllm/dflash-mm-scheduler-boundary.patch) only to this disposable environment. Never apply them twice or to an installed NIM. A failed patch check means stop and verify the revisions. These patches do not establish parity with a [complete serving build](../../../../nim/Dockerfile).
 
 ```bash
 set -euo pipefail
@@ -61,11 +61,11 @@ done
 "$py" -c 'import torch, transformers, vllm; assert torch.cuda.is_available(); print(torch.__version__, transformers.__version__, vllm.__version__, torch.cuda.get_device_name())'
 ```
 
-Optional: run `"$HOME/cosmos-specdec/serve/bin/python" -B .agents/skills/cosmos3-optimization-evaluate-specdec/eval/test_controls.py` to test [checkpoint, load and reporting guards](eval/test_controls.py) locally without downloading models.
+Optional: run `"$HOME/cosmos-specdec/serve/bin/python" -B .agents/skills/optimizations/evaluate-specdec/eval/test_controls.py` to test [checkpoint, load and reporting guards](eval/test_controls.py) locally without downloading models.
 
 ### Fetch the stock pair
 
-The [Framework downloader](../../../nim/scripts/download_checkpoints.py) prepares both [profile artifacts](../../../nim/cosmos3_serving/model/profile_contract.py) from `nim/nvidia/cosmos3` and prints a workspace path. `--with six` supplies a missing transitive SDK import on clean installations. Reusing the same root reuses completed downloads.
+The [Framework downloader](../../../../nim/scripts/download_checkpoints.py) prepares both [profile artifacts](../../../../nim/cosmos3_serving/model/profile_contract.py) from `nim/nvidia/cosmos3` and prints a workspace path. `--with six` supplies a missing transitive SDK import on clean installations. Reusing the same root reuses completed downloads.
 
 ```bash
 set -euo pipefail
@@ -77,7 +77,7 @@ test -s "$w/models/dl/cosmos3_vreasoner-edge-bf16-final-v2/config.json"
 test -s "$w/models/dl/cosmos3_vdflash-edge-bf16-v1-export-80000/model.safetensors"
 ```
 
-**Own checkpoints:** skip the download. Set `target` to the exact local Reasoner and `draft` to the matching two-file deployment export in the comparison block. Verify hashes and [target compatibility](../cosmos3-optimization-train-dflash/references/adapt-target.md), not just the directory names. A training checkpoint is not a draft. A block of eight includes the known token: start with **seven proposals**, not eight. Record the draft depth and feature taps. Do not edit the weights to sweep the proposal count.
+**Own checkpoints:** skip the download. Set `target` to the exact local Reasoner and `draft` to the matching two-file deployment export in the comparison block. Verify hashes and [target compatibility](../train-dflash/references/adapt-target.md), not just the directory names. A training checkpoint is not a draft. A block of eight includes the known token: start with **seven proposals**, not eight. Record the draft depth and feature taps. Do not edit the weights to sweep the proposal count.
 
 Check that the training `target_layer_ids` are strictly increasing and match the export. ModelOpt uses the supplied order, but vLLM captures in decoder order; editing IDs after training cannot fix a misaligned projection. The managed runner checks both checkpoints for quantization metadata and non-BF16 tensors, then verifies the pinned engine's INFO log. Keep INFO logging enabled. Use [existing services](#existing-services) for other precisions.
 
@@ -87,13 +87,13 @@ For Nano, use the matching BF16 Reasoner and Nano draft in a runtime supporting 
 
 On a B200 with the wheel-only install, append `--attention-backend FLASH_ATTN` inside the quoted `--vllm-args` below for both arms. With that setting, three passes over the six mixed prompts completed without request errors or truncation. Both arms failed the JSON ordering check and the thermostat wording differed. This is a useful example of comparable timing with a failed quality check, not a deployment recommendation.
 
-Choose `kind=text`, `image` or `video` for the requested [bundled slice](assets/README.md). Each produces `outputs/<kind>/{none,dflash}.json`, server logs, `summary.json` and `report.md`. For the **OSS first-request smoke** set `kind=smoke`: it uses the image slice and additionally runs the [real OSS NIM client](../../../nim/examples/first_request.sh) after timing on the DFlash server. It needs `curl` and the matching Framework checkout. It writes `outputs/reasoner_image_caption/{request.json,response.json,response.txt,result.json}`. The helper requires a fresh `outputs` directory in this mode. The server is still native vLLM.
+Choose `kind=text`, `image` or `video` for the requested [bundled slice](assets/README.md). Each produces `outputs/<kind>/{none,dflash}.json`, server logs, `summary.json` and `report.md`. For the **OSS first-request smoke** set `kind=smoke`: it uses the image slice and additionally runs the [real OSS NIM client](../../../../nim/examples/first_request.sh) after timing on the DFlash server. It needs `curl` and the matching Framework checkout. It writes `outputs/reasoner_image_caption/{request.json,response.json,response.txt,result.json}`. The helper requires a fresh `outputs` directory in this mode. The server is still native vLLM.
 
 ```bash
 set -euo pipefail
 unset PYTHONPATH
 kind=text
-s=.agents/skills/cosmos3-optimization-evaluate-specdec
+s=.agents/skills/optimizations/evaluate-specdec
 w="$HOME/cosmos-specdec"
 site=$("$w/serve/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
 for patch in edge-dflash-support dflash-mm-scheduler-boundary; do
@@ -128,7 +128,7 @@ This explicitly cycles the selected prompts in order for **synthetic load only**
 
 ## OSS NIM
 
-For the actual OSS container, use [the serving skill](../cosmos3-serving/SKILL.md) and [host and storage checks](../../../nim/README.md#prerequisites). The following runs the [official smoke test](../../../nim/README.md#run-a-smoke-test) from source on an idle GPU 0. It requires Docker, Buildx, NVIDIA Container Toolkit, Make and a host-visible writable model cache. Building the engine can take much longer than a wheel install. Skip the build line if this revision's image already exists.
+For the actual OSS container, use [the serving skill](../../inference/nim-serving/SKILL.md) and [host and storage checks](../../../../nim/README.md#prerequisites). The following runs the [official smoke test](../../../../nim/README.md#run-a-smoke-test) from source on an idle GPU 0. It requires Docker, Buildx, NVIDIA Container Toolkit, Make and a host-visible writable model cache. Building the engine can take much longer than a wheel install. Skip the build line if this revision's image already exists.
 
 ```bash
 set -euo pipefail
@@ -143,7 +143,7 @@ UV_NO_CONFIG=1 make -C nim reasoner-smoke-e2e \
   TEST_OUTPUT_ROOT="$PWD/outputs/oss"
 ```
 
-Require a grounded `reasoner_image_caption/response.txt` in the printed directory. This tests a request and cleans up its temporary service. It is **not** a measurement pair. For a production-like comparison use the [persistent launch](../../../nim/README.md#2-start-the-server) with `runtime=reasoner`, variant `edge` and precision `bf16`. Start with `COSMOS3_SPECULATIVE__METHOD=none`; restart with `dflash` and seven proposals. Hold `COSMOS3_ACCELERATION__KV_CACHE_DTYPE=bfloat16` fixed. For your own draft use a read-only mount and `COSMOS3_SPECULATIVE__DFLASH_MODEL_PATH` **inside** the container. For released NIM use `NIM_SPECULATIVE_METHOD` instead. See [runtime mapping](references/runtime-mapping.md) before switching launchers.
+Require a grounded `reasoner_image_caption/response.txt` in the printed directory. This tests a request and cleans up its temporary service. It is **not** a measurement pair. For a production-like comparison use the [persistent launch](../../../../nim/README.md#2-start-the-server) with `runtime=reasoner`, variant `edge` and precision `bf16`. Start with `COSMOS3_SPECULATIVE__METHOD=none`; restart with `dflash` and seven proposals. Hold `COSMOS3_ACCELERATION__KV_CACHE_DTYPE=bfloat16` fixed. For your own draft use a read-only mount and `COSMOS3_SPECULATIVE__DFLASH_MODEL_PATH` **inside** the container. For released NIM use `NIM_SPECULATIVE_METHOD` instead. See [runtime mapping](references/runtime-mapping.md) before switching launchers.
 
 For a controlled pair also set `COSMOS3_ACCELERATION__ENABLE_FLASHINFER_AUTOTUNE=false` in **both** OSS launches. Otherwise the baseline can autotune while DFlash disables it. If comparing defaults intentionally, label this a deployment comparison and do not attribute the whole change to speculation.
 
@@ -153,7 +153,7 @@ Use this option on the Docker host after building the image and preparing the st
 
 ```bash
 set -euo pipefail
-s=.agents/skills/cosmos3-optimization-evaluate-specdec
+s=.agents/skills/optimizations/evaluate-specdec
 models="$HOME/cosmos-specdec/models"
 image=cosmos3-oss:local
 out="$PWD/outputs/oss-pair"
@@ -221,7 +221,7 @@ For sequential restarts on the same hardware, run this block **once per arm** wi
 
 ```bash
 set -euo pipefail
-s=.agents/skills/cosmos3-optimization-evaluate-specdec
+s=.agents/skills/optimizations/evaluate-specdec
 method=none
 url=http://127.0.0.1:8000
 curl -fsS "$url/v1/models"
@@ -246,7 +246,7 @@ Python 3.12 standard library only. The [fixture](eval/fixtures/pair.json) tests 
 
 ```bash
 set -euo pipefail
-s=.agents/skills/cosmos3-optimization-evaluate-specdec
+s=.agents/skills/optimizations/evaluate-specdec
 python3 "$s/scripts/summarize.py" --input "$s/eval/fixtures/pair.json" --out outputs/audit
 python3 -B - "$s" <<'PY'
 import json
@@ -270,13 +270,13 @@ assert summarize(runs[1])["counter_status"] == "counter reset"
 PY
 ```
 
-The fixture has six new drafts, 24 proposals and 12 accepted tokens. vLLM **AL = 1 + 12/6 = 3**, **AR = 12/24 = 0.5**. Output throughput increases from 10 to 20 tokens/s. The FP8 candidate is not comparable. The shorter draft misses the expected answer. Missing counters and zero denominators are unavailable, not zero acceptance. Check `comparisons[].comparable` before quoting any ratio: an offline audit can finish successfully while rejecting input pairs.
+The fixture has six new drafts, 24 proposals and 12 accepted tokens. vLLM **AL = 1 + 12/6 = 3**, **AR = 12/24 = 0.5**. Output throughput increases from 10 to 20 tokens/s. The FP8 candidate is not comparable. The shorter draft matches the baseline throughput but misses the expected answer. Check both `performance_comparable` and `quality_status` before reporting a speedup. Missing counters and zero denominators indicate unavailable statistics.
 
 For existing [ModelOpt SpecDec Bench](https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/specdec_bench) outputs, use a separate audit directory. Set both input paths to directories containing `timing.json` or `acceptance_rate.json`.
 
 ```bash
 set -euo pipefail
-s=.agents/skills/cosmos3-optimization-evaluate-specdec
+s=.agents/skills/optimizations/evaluate-specdec
 python3 "$s/scripts/summarize.py" \
   --modelopt "$HOME/bench/none" "$HOME/bench/dflash" --out outputs/modelopt
 ```
