@@ -1211,3 +1211,63 @@ def test_loading_warns_when_a_fixed_step_checkpoint_ignores_the_sampler(
     inference.OmniInference._create(setup_args, guardrails=None, _timer=None)
 
     assert any(f"--sampler {sampler} is ignored" in w for w in warnings) is warns
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_native_checkpoint_keeps_pipeline_and_executor_ownership(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    from types import ModuleType
+
+    from cosmos_framework.inference import inference
+    from cosmos_framework.inference.args import OmniSetupOverrides
+    from cosmos_framework.inference.common import config as config_module
+
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    (checkpoint / "shard.distcp").touch()
+    (checkpoint / ".metadata").touch()
+    module_config = tmp_path / "recipe.py"
+    module_config.touch()
+    setup = OmniSetupOverrides(
+        checkpoint_path=str(checkpoint),
+        config_file=str(module_config),
+        experiment="native_action_policy",
+        output_dir=tmp_path / "output",
+        use_torch_compile=False,
+        use_cuda_graphs=False,
+        diffusion_cache=False,
+        dp_replicate_size=1,
+        dp_shard_size=1,
+        cp_size=1,
+        cfgp_size=1,
+    ).build_setup(world_size=1, local_world_size=1, device_memory_bytes=80 * 1024**3)
+    language_model = SimpleNamespace()
+    pipeline = SimpleNamespace(
+        config=SimpleNamespace(rectified_flow_inference_config=SimpleNamespace(scheduler_type=setup.sampler)),
+        net=SimpleNamespace(language_model=language_model),
+        tokenizer_vision_gen=None,
+    )
+    # No codec, model config or parameters on the executor: this is the native loader's contract.
+    executor = SimpleNamespace(pipeline=pipeline, config=SimpleNamespace(training_policy="separate"))
+    loader_module = ModuleType("cosmos_framework.runtime.manifests.mot_checkpoint")
+    load = Mock(return_value=(executor, {"resolved": "recipe"}))
+    loader_module.load_model_from_checkpoint = load
+    monkeypatch.setitem(sys.modules, loader_module.__name__, loader_module)
+    save_config = Mock()
+    monkeypatch.setattr(config_module, "save_config", save_config)
+    monkeypatch.setattr(inference.Cosmos3OmniModel, "before_load_model", Mock())
+    after_load = Mock()
+    monkeypatch.setattr(inference.Cosmos3OmniModel, "after_load_model", after_load)
+
+    pipe = inference.OmniInference._create(setup, guardrails=None, _timer=None)
+
+    assert pipe.model is pipeline
+    assert pipe.executor is executor
+    assert pipe.model_config is pipeline.config
+    assert language_model._local_checkpoint_dir == str(checkpoint)
+    after_load.assert_called_once_with(pipeline)
+    save_config.assert_called_once_with({"resolved": "recipe"}, setup.output_dir)
+    assert load.call_args.kwargs["experiment_name"] == "native_action_policy"

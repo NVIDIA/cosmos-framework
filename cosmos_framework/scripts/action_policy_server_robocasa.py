@@ -65,6 +65,8 @@ import tyro
 from omegaconf import DictConfig
 from PIL import Image
 
+from cosmos_framework.data.generator.processors.data_utils import get_vision_data_resolution
+
 # Action-specific helpers live in the in-tree project tree. Imports stay as
 # `projects.cosmos3.vfm.*` and are auto-rewritten to `cosmos3._src.vfm.*` by the
 # cosmos-framework release script.
@@ -97,7 +99,6 @@ from cosmos_framework.scripts.action_policy_server_utils import (
     maybe_init_distributed,
 )
 from cosmos_framework.utils import log
-from cosmos_framework.data.generator.processors.data_utils import get_vision_data_resolution
 from cosmos_framework.utils.lazy_config import instantiate
 
 _DEFAULT_ACTION_CHUNK_SIZE = 32  # RoboCasa recipe chunk_length; only a fallback when the config omits it
@@ -446,8 +447,8 @@ def _load_introspection_config_dict(setup_args: OmniSetupArgs) -> dict:
         # Fallback: re-parse the .py module without instantiating anything.
         import importlib
 
-        from cosmos_framework.inference.common.config import unstructure_config
         from cosmos_framework.configs.base import config as config_helper
+        from cosmos_framework.inference.common.config import unstructure_config
 
         config_module = importlib.import_module(config_helper.get_config_module(setup_args.config_file))
         config = config_module.make_config()
@@ -634,6 +635,7 @@ class ActionModelService:
         pipe = OmniInference.create(setup_args)
         self.pipe: OmniInference = pipe
         self.model = pipe.model
+        self.executor = pipe.executor if pipe.executor is not None else self.model
         self.model.eval()
         # OmniInference always uses OmniSetupArgs at runtime, but the base class
         # types the attribute as the more general SetupArgs.
@@ -1064,7 +1066,7 @@ class ActionModelService:
         t_inf0 = time.monotonic()
         with self._lock:
             with torch.inference_mode():
-                samples = self.model.generate_samples_from_batch(
+                samples = self.executor.generate_samples_from_batch(
                     batch,
                     guidance=self.cfg.guidance,
                     seed=[self.cfg.seed] * n,
@@ -1166,7 +1168,7 @@ class ActionModelService:
         t_inf0 = time.monotonic()
         with self._lock:
             with torch.inference_mode():
-                samples = self.model.generate_samples_from_batch(
+                samples = self.executor.generate_samples_from_batch(
                     batch,
                     guidance=self.cfg.guidance,
                     seed=[self.cfg.seed],
@@ -1261,9 +1263,9 @@ class ActionModelService:
         train_batch = next(iter(train_dataset))  # pyrefly: ignore[no-matching-overload]
 
         with torch.inference_mode():
-            self.model.training_step(val_batch, 0)
+            self.executor.training_step(val_batch, 0)
             sample_num = 1
-            val_result = self.model.generate_samples_from_batch(
+            val_result = self.executor.generate_samples_from_batch(
                 val_batch,
                 guidance=1.0,
                 seed=[0 for _ in range(sample_num)],
@@ -1282,8 +1284,8 @@ class ActionModelService:
             log.info(f"Val video MSE: {np.mean(video_mse_list)}")
             log.info(f"Val action MSE: {np.mean(action_mse_list)}")
 
-            self.model.training_step(train_batch, 0)
-            train_result = self.model.generate_samples_from_batch(
+            self.executor.training_step(train_batch, 0)
+            train_result = self.executor.generate_samples_from_batch(
                 train_batch,
                 guidance=1.0,
                 seed=list(range(20)),

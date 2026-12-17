@@ -54,8 +54,12 @@ def validate_joint_recipe(model: Gr00tN1d7ModelConfig, environment: LiberoConfig
     environment.__post_init__()
     if not model.checkpoint_path or not environment.sim_python:
         raise ValueError("GR00T recipe requires model.checkpoint_path and environment.config.sim_python")
-    if ranks < 2:
-        raise ValueError("GR00T joint PPO currently requires at least two learner ranks")
+    if ranks < 1:
+        raise ValueError("GR00T joint PPO requires a positive learner rank count")
+    # One learner uses ordinary BF16 parameters (the same storage and compute
+    # dtype as the sharded policy). Parallelize deliberately needs no FSDP cast
+    # in that case. The shared PPO validator still enforces equal environment
+    # partitions and sufficient decisions for normalization on every learner.
     if model.execution_horizon != environment.execution_horizon or model.action_dim != 7:
         raise ValueError("GR00T action geometry differs from the bound LIBERO environment")
     if environment.suite == "libero_10":

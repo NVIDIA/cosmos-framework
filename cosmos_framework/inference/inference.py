@@ -1650,7 +1650,7 @@ class OmniInference(Inference):
                 else []
             )
             Cosmos3OmniModel.before_load_model()
-            model, config = load_model_from_checkpoint(
+            executor, config = load_model_from_checkpoint(
                 experiment_name=setup_args.experiment,
                 config_file=setup_args.config_file,
                 checkpoint_path=setup_args.checkpoint_path,
@@ -1668,7 +1668,10 @@ class OmniInference(Inference):
                 use_cache_checkpoint=setup_args.checkpoint_cache_dir is not None,
                 cache_checkpoint_rootdir=str(setup_args.checkpoint_cache_dir or ""),
             )
-            model = cast("OmniMoTModel", model)
+            # The native loader returns the execution owner after the pipeline split.
+            # Keep codecs/parameters on the pipeline, as in the exported-HF route.
+            model = cast("OmniMoTModel", executor.pipeline)
+            kwargs["executor"] = executor
             Cosmos3OmniModel.after_load_model(model)
             # Thread a local checkpoint dir to the reasoner LM (consumed by
             # Edge's lazy ``_ensure_vision_tower``) so a checkpoint-bundled

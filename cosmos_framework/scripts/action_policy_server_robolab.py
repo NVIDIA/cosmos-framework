@@ -460,6 +460,7 @@ class RobolabPolicyService:
         pipe = OmniInference.create(setup_args)
         self.pipe: OmniInference = pipe
         self.model = pipe.model
+        self.executor = pipe.executor if pipe.executor is not None else self.model
         self.model.eval()
         assert isinstance(pipe.setup_args, OmniSetupArgs)
         self.setup_args: OmniSetupArgs = pipe.setup_args
@@ -677,7 +678,7 @@ class RobolabPolicyService:
         log.info(f"[robolab-policy-server] prompt={data_batch['ai_caption'][0]!r} seed={seed}")
 
         with torch.inference_mode():
-            return self.model.generate_samples_from_batch(
+            return self.executor.generate_samples_from_batch(
                 data_batch,
                 guidance=self.cfg.guidance,
                 guidance_interval=(

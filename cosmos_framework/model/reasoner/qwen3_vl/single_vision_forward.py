@@ -11,8 +11,9 @@ they carry ``grad_fn`` but contribute no features.
 
 The forward is installed on one backbone instance, never as the class default: a decode step with a
 KV cache would otherwise pay a dummy vision call every step. It serves the framework-native dense and
-MoE backbones (any installed Transformers) and the Transformers 4.57 ``Qwen3VLModel`` /
-``Qwen3VLMoeModel``. The module imports no attention backend or model family, so it stays cheap to
+MoE backbones (any installed Transformers), Transformers 4.57 ``Qwen3VLModel`` /
+``Qwen3VLMoeModel``, and the pinned 5.8.1 dense ``Qwen3VLModel`` used by native SFT.
+The module imports no attention backend or model family, so it stays cheap to
 import on either path.
 """
 
@@ -41,12 +42,13 @@ _NATIVE_BACKBONES: frozenset[tuple[str, str]] = frozenset(
 _TRANSFORMERS_VERSION_PREFIX = "4.57."
 
 
-def make_single_vision_forward(output_cls: type) -> Callable[..., object]:
+def make_single_vision_forward(output_cls: type, *, transformers5: bool = False) -> Callable[..., object]:
     """Build the one-vision-call backbone forward that returns ``output_cls``.
 
     Args:
         output_cls: The backbone's ``<ModelClass>OutputWithPast`` dataclass. Dense and MoE both expose
             the only fields this forward populates: ``(last_hidden_state, past_key_values, rope_deltas)``.
+        transformers5: Use the pinned 5.8.1 dense vision output and upstream position-ID APIs.
 
     Returns:
         An unbound function to bind on one backbone instance (see :func:`install_single_vision_forward`).
@@ -70,6 +72,7 @@ def make_single_vision_forward(output_cls: type) -> Callable[..., object]:
         image_grid_thw: torch.LongTensor | None = None,
         video_grid_thw: torch.LongTensor | None = None,
         cache_position: torch.LongTensor | None = None,
+        mm_token_type_ids: torch.IntTensor | None = None,
         **kwargs: Any,
     ) -> Any:
         r"""
@@ -113,9 +116,14 @@ def make_single_vision_forward(output_cls: type) -> Callable[..., object]:
         if has_image or has_video:
             visual_pixel_values = torch.cat(visual_pixel_values_list, dim=0).type(self.visual.dtype)  # [N_patch,D]
             visual_grid_thw = torch.cat(visual_grid_thw_list, dim=0)  # [N_media,3]
-            visual_embeds, deepstack_visual_feature_lists = self.visual(
-                visual_pixel_values, grid_thw=visual_grid_thw
-            )  # visual_embeds: [N_visual,C]
+            if transformers5:
+                vision_output = self.visual(visual_pixel_values, grid_thw=visual_grid_thw, return_dict=True)
+                visual_embeds = vision_output.pooler_output
+                deepstack_visual_feature_lists = vision_output.deepstack_features
+            else:
+                visual_embeds, deepstack_visual_feature_lists = self.visual(
+                    visual_pixel_values, grid_thw=visual_grid_thw
+                )  # visual_embeds: [N_visual,C]
             image_embeds = visual_embeds[:image_embed_len]  # [N_image_visual,C]
             video_embeds = visual_embeds[image_embed_len : image_embed_len + video_embed_len]  # [N_video_visual,C]
             deepstack_image_embeds = [
@@ -150,7 +158,11 @@ def make_single_vision_forward(output_cls: type) -> Callable[..., object]:
                 dtype=self.visual.dtype,
             )  # [N_dummy_patch,D]
             dummy_thw = torch.tensor([[1, dummy_h, dummy_w]], device=inputs_embeds.device)  # [1,3]
-            image_embeds, deepstack_image_embeds = self.visual(dummy_pixels, grid_thw=dummy_thw)
+            if transformers5:
+                vision_output = self.visual(dummy_pixels, grid_thw=dummy_thw, return_dict=True)
+                image_embeds, deepstack_image_embeds = vision_output.pooler_output, vision_output.deepstack_features
+            else:
+                image_embeds, deepstack_image_embeds = self.visual(dummy_pixels, grid_thw=dummy_thw)
             image_embeds = image_embeds[0:0]  # [0,C]
             deepstack_image_embeds = [e[0:0] for e in deepstack_image_embeds]  # each: [0,C]
 
@@ -185,7 +197,20 @@ def make_single_vision_forward(output_cls: type) -> Callable[..., object]:
             visual_pos_masks = video_mask
             deepstack_visual_embeds = deepstack_video_embeds
 
-        if position_ids is None:
+        if position_ids is None and transformers5:
+            # Use the pinned upstream implementation: TF5 requires processor-provided
+            # modality IDs and changed cache/padding semantics. The TF4 RoPE routine
+            # must not be called with TF5's different positional argument order.
+            position_ids = self.compute_3d_position_ids(
+                input_ids=input_ids,
+                inputs_embeds=inputs_embeds,
+                image_grid_thw=image_grid_thw,
+                video_grid_thw=video_grid_thw,
+                attention_mask=attention_mask,
+                past_key_values=past_key_values,
+                mm_token_type_ids=mm_token_type_ids,
+            )
+        elif position_ids is None:
             attention_mask_tensor = (
                 attention_mask if not isinstance(attention_mask, dict) else attention_mask["full_attention"]
             )
@@ -259,18 +284,21 @@ def make_single_vision_forward(output_cls: type) -> Callable[..., object]:
             visual_pos_masks = local["visual_pos_masks"]
             deepstack_visual_embeds = local["deepstack_visual_embeds"]
 
+        if not transformers5:
+            kwargs["cache_position"] = cache_position
         outputs = self.language_model(
             input_ids=None,
             position_ids=position_ids,
             attention_mask=attention_mask,
             past_key_values=past_key_values,
             inputs_embeds=inputs_embeds,
-            cache_position=cache_position,
             visual_pos_masks=visual_pos_masks,
             deepstack_visual_embeds=deepstack_visual_embeds,
             **kwargs,
         )
 
+        if transformers5:
+            return output_cls(**outputs, rope_deltas=self.rope_deltas)
         return output_cls(
             last_hidden_state=outputs.last_hidden_state,
             past_key_values=outputs.past_key_values,
@@ -290,21 +318,27 @@ def install_single_vision_forward(model: torch.nn.Module, *, allow_native: bool 
         model: The backbone (``model.model`` below a conditional-generation module).
         allow_native: Accept the framework-native dense/MoE backbones, which carry their own vendored
             modeling and therefore need no Transformers version check. ``False`` accepts only the
-            Transformers 4.57 classes.
+            Transformers 4.57 classes or pinned 5.8.1 dense class.
 
     Raises:
-        ValueError: The installed Transformers is not 4.57.x for a Transformers backbone, or ``model`` is
+        ValueError: The installed Transformers is not 4.57.x or pinned 5.8.1 for a Transformers backbone, or ``model`` is
             none of the supported backbones.
     """
+    transformers5 = False
     if not (allow_native and (type(model).__module__, type(model).__name__) in _NATIVE_BACKBONES):
-        if not transformers.__version__.startswith(_TRANSFORMERS_VERSION_PREFIX):
+        transformers5 = transformers.__version__ == "5.8.1"
+        if not transformers5 and not transformers.__version__.startswith(_TRANSFORMERS_VERSION_PREFIX):
             raise ValueError(f"monkey patching transformers version {transformers.__version__} is not supported")
 
         # Imported here so the native path never loads the Transformers Qwen3-VL modeling modules.
         from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLModel
-        from transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe import Qwen3VLMoeModel
 
-        if not isinstance(model, (Qwen3VLModel, Qwen3VLMoeModel)):
+        supported = (Qwen3VLModel,)
+        if not transformers5:
+            from transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe import Qwen3VLMoeModel
+
+            supported += (Qwen3VLMoeModel,)
+        if not isinstance(model, supported):
             raise ValueError(
                 f"Trying to monkey patch a model that is not a Qwen3VLModel/Qwen3VLMoeModel instance: {type(model)}"
             )
@@ -315,7 +349,7 @@ def install_single_vision_forward(model: torch.nn.Module, *, allow_native: bool 
     model_module = importlib.import_module(type(model).__module__)
     output_cls = getattr(model_module, f"{type(model).__name__}OutputWithPast")
 
-    patched_forward = make_single_vision_forward(output_cls)
+    patched_forward = make_single_vision_forward(output_cls, transformers5=transformers5)
 
     # Replace the forward method
     model.forward = patched_forward.__get__(model, type(model))

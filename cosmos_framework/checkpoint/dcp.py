@@ -1940,6 +1940,9 @@ class DistributedCheckpointer(AbstractCheckpointer):
         *,
         on_data_state_loaded: Callable[[int], None] | None = None,
     ) -> int:
+        # The trainer loads (or finds nothing to load) before its first save, so refuse here
+        # rather than after `save_iter` iterations of training.
+        self._require_sync_for_rank_local_optimizer(optimizer)
         if self.callbacks is not None:
             self.callbacks.on_load_checkpoint_start(model)
 
@@ -2062,6 +2065,17 @@ class DistributedCheckpointer(AbstractCheckpointer):
                         raise ValueError(
                             f"Unexpected keys (found in checkpoint but not in model): {results.unexpected_keys}"
                         )
+
+                elif key == "optim" and getattr(optimizer, "rank_local_checkpoint", False):
+                    # Rank-owned opaque payloads (eight-bit moments, scales, masters): the container
+                    # owns the whole load, including whether strict_resume / keys_to_skip_loading
+                    # start it fresh instead (OptimizersContainer.load_rank_local_checkpoint).
+                    optimizer.load_rank_local_checkpoint(
+                        storage_reader,
+                        path=cur_key_ckpt_full_path,
+                        strict_resume=strict_resume,
+                        keys_to_skip_loading=keys_to_skip_loading,
+                    )
 
                 elif key == "optim":
                     log.info("- Loading the optimizer...")
@@ -2539,6 +2553,26 @@ class DistributedCheckpointer(AbstractCheckpointer):
 
         log.info(f"Saved checkpoint to {self._checkpoint_location(checkpoint_file)}")
 
+    def _require_sync_for_rank_local_optimizer(self, optimizer: Any) -> None:
+        """Rank-local opaque optimizer payloads are not staged through the pinned-memory async path.
+
+        Only the eight-bit ``OptimizersContainer`` itself writes and loads its rank-local payload
+        here; a bare FP32-master optimizer, or a wrapper around the container, would go through
+        the generic optimizer state path and is refused.
+        """
+        if not getattr(optimizer, "rank_local_checkpoint", False):
+            from cosmos_framework.utils.quantized_optimizer_names import refuse_rank_local_optimizer
+
+            refuse_rank_local_optimizer(
+                optimizer, "DistributedCheckpointer", remedy="pass the eight-bit OptimizersContainer itself"
+            )
+        async_mode = getattr(self, "async_mode", AsyncMode.DISABLED)  # subclasses/tests may skip __init__
+        if async_mode != AsyncMode.DISABLED and getattr(optimizer, "rank_local_checkpoint", False):
+            raise ValueError(
+                "rank-local quantized optimizer checkpoints require synchronous DCP saves; "
+                "set checkpoint.dcp_async_mode_enabled=false"
+            )
+
     def save(
         self,
         model: ModelStatePort,
@@ -2557,6 +2591,7 @@ class DistributedCheckpointer(AbstractCheckpointer):
             grad_scaler (torch.amp.GradScaler): The gradient scaler (for mixed precision training).
             iteration (int): Current iteration number.
         """
+        self._require_sync_for_rank_local_optimizer(optimizer)
         if self.async_mode != AsyncMode.DISABLED:
             self._wait_for_previous_async_checkpoint()
 

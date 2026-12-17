@@ -110,11 +110,15 @@ def test_resolve_config_precedence(monkeypatch):
     monkeypatch.delenv("POSTTRAIN_CONTAINER_MOUNTS", raising=False)
     monkeypatch.setenv("POSTTRAIN_CONTAINER_IMAGE", "/<runtime-image>")
     monkeypatch.setenv("POSTTRAIN_SLURM_ACCOUNT", "envacct")
+    monkeypatch.setenv("POSTTRAIN_SLURM_PARTITION", "configured-partition")
+    with pytest.raises(ValueError, match="container_mounts is required"):
+        resolve_config()
+    monkeypatch.setenv("POSTTRAIN_CONTAINER_MOUNTS", "/shared:/shared")
     c = resolve_config()  # env
     assert c.container_image == "/<runtime-image>"
     assert c.account == "envacct"
-    assert c.partition == "interactive"  # default
-    assert c.container_mounts == ""  # default
+    assert c.partition == "configured-partition"
+    assert c.container_mounts == "/shared:/shared"
     c2 = resolve_config(container_image="/<runtime-image>", account="argacct")  # arg wins over env
     assert c2.container_image == "/<runtime-image>"
     assert c2.account == "argacct"
@@ -162,10 +166,10 @@ def test_build_sbatch_script_contains_config_and_quotes_run():
     # 2) the long-lived keep-alive REUSES the rootfs and carries the mounts (sleep infinity), else
     #    attaches lose /lustre and hit `cd: .../imaginaire4: No such file or directory`.
     assert (
-        "srun --overlap --ntasks-per-node=1 --container-image '/<runtime-image>' --container-mounts /lustre:/lustre"
+        "srun --overlap --ntasks-per-node=1 --kill-on-bad-exit=1 --container-image '/<runtime-image>' --container-mounts /lustre:/lustre"
         in s
     )
-    assert "--container-name cn --container-workdir /repo sleep infinity &" in s
+    assert '"${SLURM_NODEID:?}"; exec sleep infinity' in s
     # 3) readiness requires every declared mount in each node's mount table: an attach before a node's
     #    keep-alive is up succeeds in a mount-less container, and Ray then starts there without the repo.
     assert (
@@ -178,6 +182,78 @@ def test_build_sbatch_script_contains_config_and_quotes_run():
     assert "pip install" in s
     assert "if ! srun" in s and "multinode dependency installation failed" in s
     assert "/dev/null" not in s.split("pip install", 1)[1].split("fi", 1)[0]
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("nodes", [1, 2])
+@pytest.mark.parametrize("keeper_fails", [False, True])
+def test_container_keeper_precedes_attach_and_failed_keeper_stops_launch(tmp_path, nodes, keeper_fails):
+    """Execute the generated shell against a rootfs-lock race, not just string checks."""
+    import os
+    import sys
+
+    srun = tmp_path / "srun"
+    srun.write_text(
+        f"#!{sys.executable}\n"
+        "import os,pathlib,sys,time\n"
+        "root=pathlib.Path(os.environ['FAKE_STATE']); args=sys.argv[1:]\n"
+        "if '--container-image' in args and args[-1]=='true': sys.exit(0)\n"
+        "if '--container-image' in args:\n"
+        " for node in range(int(os.environ['FAKE_NODES'])):\n"
+        "  time.sleep(0.15)\n"
+        "  if (root/'early-attach').exists() or os.environ['KEEPER_FAILS']=='1': sys.exit(9)\n"
+        "  (root/f'ready-{node}').touch()\n"
+        "  print(f'POSTTRAIN_CONTAINER_READY {node}',flush=True)\n"
+        " time.sleep(0.5)\n"
+        " sys.exit(0)\n"
+        "if not all((root/f'ready-{n}').exists() for n in range(int(os.environ['FAKE_NODES']))):\n"
+        " (root/'early-attach').touch(); sys.exit(8)\n"
+        "(root/'mounted-probe').touch()\n"
+    )
+    srun.chmod(0o755)
+    native = tmp_path / "cosmos_framework/posttrain/utils/launch_multinode.sh"
+    native.parent.mkdir(parents=True)
+    native.write_text('#!/bin/bash\ntouch "$FAKE_STATE/native-started"\n')
+    script = build_sbatch_script(
+        run="true",
+        nodes=nodes,
+        gpus_per_node=1,
+        account="test",
+        partition="test",
+        time_limit="00:05:00",
+        container_image="/image",
+        container_mounts="/shared:/shared",
+        container_name="test",
+        repo_root=str(tmp_path),
+        ray_port=26379,
+        log_path=str(tmp_path / "slurm-%j.out"),
+        pip_install=False,
+    )
+    # Retain the actual ordering and failure logic, shortening only polling delays.
+    result = subprocess.run(
+        ["bash", "-c", script.replace("sleep 5", "sleep 0.02")],
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "SLURM_JOB_ID": "test",
+            "FAKE_STATE": str(tmp_path),
+            "FAKE_NODES": str(nodes),
+            "KEEPER_FAILS": str(int(keeper_fails)),
+        },
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert not (tmp_path / "early-attach").exists(), result.stderr
+    if keeper_fails:
+        assert result.returncode != 0
+        assert not (tmp_path / "mounted-probe").exists()
+        assert not (tmp_path / "native-started").exists()
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (tmp_path / "mounted-probe").exists()
+        assert (tmp_path / "native-started").exists()
 
 
 @pytest.mark.L0
@@ -353,6 +429,9 @@ def test_submit_multinode_flow_mocked(monkeypatch, tmp_path):
     from cosmos_framework.posttrain.utils import launch_multinode as lm
 
     monkeypatch.setenv("POSTTRAIN_CONTAINER_IMAGE", "/<runtime-image>")
+    monkeypatch.setenv("POSTTRAIN_CONTAINER_MOUNTS", "/shared:/shared")
+    monkeypatch.setenv("POSTTRAIN_SLURM_PARTITION", "batch")
+    monkeypatch.setenv("POSTTRAIN_SLURM_ACCOUNT", "test-account")
     calls = []
     sacct_seq = iter(["", "12345|RUNNING|0:0\n", "12345|COMPLETED|0:0\n"])  # empty, running, done
 
@@ -511,3 +590,39 @@ def test_build_sbatch_script_mode_selects_launcher():
     for script in (ray, tr):
         assert "--container-workdir /workspace/cosmos-framework" in script
         assert "REPO_ROOT=/r CONTAINER_WORKDIR=/workspace/cosmos-framework" in script
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("gpu_count", [1, 2, 4])
+@pytest.mark.parametrize("timed", [False, True])
+def test_ray_steps_explicitly_request_all_supervisor_gpus(tmp_path, gpu_count, timed):
+    """The real timeout executes srun directly, bypassing an exported shell wrapper."""
+    import os
+    import subprocess
+
+    launcher = pathlib.Path(__file__).resolve().parents[1] / "utils" / "launch_multinode.sh"
+    source = launcher.read_text()
+    name = "run_timed" if timed else "run"
+    start = source.index(name + "() {")
+    body = source[start : source.index("\n}\n", start) + 3]
+    executable = tmp_path / "srun"
+    executable.write_text('#!/bin/bash\nprintf "%s\\n" "$@"\n')
+    executable.chmod(0o755)
+    env = {**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"]}
+    env.pop("SLURM_GPUS_PER_TASK", None)
+    env.update(
+        GPUS_PER_NODE=str(gpu_count),
+        CONTAINER_NAME="native",
+        CONTAINER_WORKDIR="/repo",
+        RAY_RUNTIME_ENV="",
+        POSTTRAIN_RUNTIME_ENV="",
+        VENV_ACTIVATE="",
+    )
+    invocation = 'run_timed worker 3 "echo checked"' if timed else 'run worker "echo checked"'
+    result = subprocess.run(["bash", "-c", body + invocation], env=env, check=True, text=True, capture_output=True)
+    args = result.stdout.splitlines()
+    assert f"--gpus-per-task={gpu_count}" in args
+    assert "--nodes=1" in args and "--ntasks=1" in args and "--overlap" in args
+    assert args[args.index("-w") + 1] == "worker"
+    assert args[-1].endswith("echo checked")

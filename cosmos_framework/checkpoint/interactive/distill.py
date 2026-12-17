@@ -45,6 +45,7 @@ from cosmos_framework.runtime.io import easy_io
 from cosmos_framework.runtime.logging import log
 from cosmos_framework.runtime.profiling.timers import timer
 from cosmos_framework.trainer.optimization.interactive.phase_optimizer import is_optimizer_container
+from cosmos_framework.utils.quantized_optimizer_names import refuse_rank_local_optimizer
 
 __all__: tuple[str, ...] = (
     "DistributedCheckpointer",
@@ -178,6 +179,11 @@ class DistributedCheckpointer(_DistributedCheckpointer):
         scheduler: Any = None,
         grad_scaler: torch.amp.GradScaler | None = None,
     ) -> int:
+        # Per-phase optimizers go through torch's generic DCP state, which cannot hold rank-local
+        # (eight-bit / FP32-master) payloads, sync or async: refuse before training.
+        refuse_rank_local_optimizer(
+            optimizer, "Distillation checkpointing", "use a standard optimizer for distillation"
+        )
         if self.callbacks is not None:
             self.callbacks.on_load_checkpoint_start(model)
 
@@ -353,6 +359,11 @@ class DistributedCheckpointer(_DistributedCheckpointer):
         iteration: int = 0,
         epoch: int | None = None,
     ) -> None:
+        # Per-phase optimizers go through torch's generic DCP state, which cannot hold rank-local
+        # (eight-bit / FP32-master) payloads, sync or async: refuse before training.
+        refuse_rank_local_optimizer(
+            optimizer, "Distillation checkpointing", "use a standard optimizer for distillation"
+        )
         if self.async_mode != AsyncMode.DISABLED:
             self._wait_for_previous_async_checkpoint()
 

@@ -43,11 +43,11 @@ def test_data_selection_and_validation_require_explicit_sources() -> None:
 
 @pytest.mark.parametrize("remote", [False, True], ids=["local", "s3"])
 def test_recipe_preflight_and_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, remote: bool) -> None:
+    from cosmos_framework.configs.base.config import load_config
     from cosmos_framework.posttrain.control.bind import bind_check
     from cosmos_framework.posttrain.control.recipe import sft_manifest
     from cosmos_framework.posttrain.entrypoints.sft import role_specs, validate_config
     from cosmos_framework.posttrain.utils import object_store
-    from cosmos_framework.configs.base.config import load_config
 
     data_root = "s3://test-bucket/sft" if remote else str(tmp_path)
     monkeypatch.setenv("SFT_DATA_ROOT", data_root)
@@ -207,8 +207,8 @@ def test_native_recipe_carries_the_canary_contract(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, apex_present: None
 ) -> None:
     """configs/sft_qwen3_vl_moe_native.py: sdpa, fusedadam, bf16 storage, and research document section 5's fields."""
-    from cosmos_framework.posttrain.entrypoints.sft import validate_config
     from cosmos_framework.configs.base.config import load_config
+    from cosmos_framework.posttrain.entrypoints.sft import validate_config
 
     model_dir = tmp_path / "model"
     model_dir.mkdir()
@@ -235,8 +235,8 @@ def test_validate_config_refuses_adamw_below_fp32_master_on_the_hf_seat(
 ) -> None:
     """The rounding mechanism is seat-agnostic: the dense HF recipe at a bfloat16 master (set, or unset and falling
     back to the model dtype) with adamw is refused; the recipe's own fp32 master is accepted."""
-    from cosmos_framework.posttrain.entrypoints.sft import validate_config
     from cosmos_framework.configs.base.config import load_config
+    from cosmos_framework.posttrain.entrypoints.sft import validate_config
 
     for split in ("train", "validation"):
         (tmp_path / f"{split}.jsonl").write_text("{}\n")
@@ -982,7 +982,9 @@ def test_deterministic_knob_reaches_setup(monkeypatch: pytest.MonkeyPatch) -> No
     calls: list[str] = []
     monkeypatch.setattr("cosmos_framework.posttrain.utils.determinism.enable_determinism", lambda: calls.append("on"))
     monkeypatch.setattr(entry, "validate_config", lambda config: config.rl)
-    monkeypatch.setattr("cosmos_framework.utils.config.load_config", lambda path, opts: SimpleNamespace(rl=state["rl"]))
+    monkeypatch.setattr(
+        "cosmos_framework.configs.base.config.load_config", lambda path, opts: SimpleNamespace(rl=state["rl"])
+    )
     monkeypatch.setattr(
         "cosmos_framework.posttrain.control.checkpointing.CheckpointLifecycle.from_config", lambda config, rl: None
     )
