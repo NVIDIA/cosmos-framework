@@ -114,7 +114,7 @@ An **NVIDIA NIM** is a production-ready container that runs AI models on NVIDIA 
 
 Cosmos3 NIM comes preconfigured with optimizations such as FP8 and NVFP4 precision, speculative decoding, and video token pruning. For example, on a single H20, Cosmos3-Nano generated 480p video **about 3× faster** with NIM in FP8 than with PyTorch in BF16. With CPU offloading, the Nano Generator in BF16 needs **31 GiB of GPU memory instead of 58 GiB**.
 
-Cosmos3 NIM is **free to use**, and an NVIDIA AI Enterprise subscription includes enterprise support.
+Cosmos3 NIM is free to use for development, evaluation, and production deployments, with enterprise support through an NVIDIA AI Enterprise license.
 
 [Deploy Cosmos3 NIM](https://docs.nvidia.com/nim/cosmos/latest/deployment.html)
 
