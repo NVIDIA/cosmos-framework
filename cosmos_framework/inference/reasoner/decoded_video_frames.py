@@ -1,6 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
+# Source Repository: https://github.com/QwenLM/Qwen3-VL
+# fetch_decoded_video and process_vision_info are adapted from
+# qwen-vl-utils/src/qwen_vl_utils/vision_process.py (fetch_video and process_vision_info), Apache-2.0
+# Commit Hash: 0dcc180d854f4b132f8059b10bbf0b5fd5dae9ed (qwen-vl-utils 0.0.14)
+# Modifications: decoded frames are resized once on the model's grid instead of through the
+# frame-list branch, the frame rate comes from the content item, a max_pixels above the limit
+# is reported once per value, and process_vision_info always returns the video metadata.
+
 """Prepare frames the Framework has already decoded for the Qwen processor."""
 
 from __future__ import annotations
