@@ -79,7 +79,7 @@ Look up the operator’s setting in the [Generator reference](../../../../nim/do
 
 Apply a launch override by recreating the container with the same image. Check the resolved settings in the startup log and compare the same request in a fresh output directory. If the user wants to change a shipped default or implementation, follow the [source layout](../../../../nim/docs/code-structure.md) to the setting and engine that consumes it, rebuild, and exercise the affected runtime.
 
-If Generator weights leave too little GPU memory, compare [offloading modes](../../optimizations/offloading/SKILL.md#oss-nim-recipe). To reduce repeated work during denoising, evaluate [DiT caching](../../optimizations/dit-caching/SKILL.md).
+To convert a BF16 Generator checkpoint to FP8 or NVFP4, use the [quantization skill](../../cosmos3-quantization/SKILL.md). If Generator weights leave too little GPU memory, compare [offloading modes](../../optimizations/offloading/SKILL.md#oss-nim-recipe). To reduce repeated work during denoising, evaluate [DiT caching](../../optimizations/dit-caching/SKILL.md).
 
 For a Reasoner, [compare DFlash and n-gram decoding](../../optimizations/evaluate-specdec/SKILL.md) with a standard run. If the target has changed, [check draft compatibility or train a new drafter](../../optimizations/train-dflash/SKILL.md).
 

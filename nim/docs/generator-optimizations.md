@@ -40,6 +40,10 @@ Multiview derives its maskless kernel from the attention backend. To change it, 
 
 ## Precision, memory, and VAE
 
+To create FP8 or NVFP4 weights from a BF16 checkpoint, follow the [quantization skill](../../.agents/skills/cosmos3-quantization/SKILL.md). `COSMOS3_CORE__PRECISION` selects the checkpoint precision. It does not convert the weights.
+
+For a local export, [prepare the workspace](../README.md#run) with the Generator guardrails first. Setting `COSMOS3_MODEL__MODEL_PATH` skips automatic downloads. Point it at the export inside the container, mount the source files its symlinks use, and match `COSMOS3_CORE__MODEL_VARIANT` and `COSMOS3_CORE__PRECISION` to the export.
+
 Use the [offloading skill](../../.agents/skills/optimizations/offloading/SKILL.md#oss-nim-recipe) to choose between component and layer offloading, preview the launch and verify the mode in the server log.
 
 | Environment variable                                                        | Values and defaults                                                                                    | When to use it                                                                                                                                                                                                                                          |

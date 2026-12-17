@@ -38,36 +38,52 @@ The recipe has three steps. Each step runs alone. Step 2 is optional and has two
 ## MAPS (mixed activation precision across steps)
 
 The export writes `quantization_config.runtime.diffusion_step_policy` into `transformer/config.json` with
-the upstream `add_diffusion_step_policy` helper. The runtime uses A16 activations in the first 3 and the
+the upstream `add_diffusion_step_policy` helper. The policy asks for A16 activations in the first 3 and the
 last 3 denoising steps and in the reasoner, and A8 (native FP8) in the other steps. The weights stay FP8 in
 all steps. `hf_quant_config.json` at the root does not carry the policy (the same as the other recipes).
 `--mixed-precision-steps N` changes the count (default 3).
 
+The framework's native inference does not read the policy ([`docs/inference.md`](../../../../docs/inference.md)).
+Pass the export as `--checkpoint-path`, without `--quantization-method`, and add
+`--mixed-precision-first-steps 3 --mixed-precision-last-steps 3` (N for `--mixed-precision-steps N`). Without
+these flags every step runs A8.
+
 ## The three commands
 
-Setup is the one in `quantization-readme.md` (`cu130-train` group, `nvidia-modelopt[torch]==0.44.0`).
-`SRC` is the BF16 checkpoint directory, for example a snapshot of `nvidia/Cosmos3-Nano-Transfer-Auto`.
+Run the Setup (once) block of [`SKILL.md`](../SKILL.md) first. Set `SRC` to the BF16 checkpoint directory (for example
+a snapshot of `nvidia/Cosmos3-Nano-Transfer-Auto`), `REQUESTS` to a request JSONL file and `WORK` to a new directory
+for the results.
 `calibrate` and `capture` decode the WSM control videos with `torchcodec`, which needs the FFmpeg shared
 libraries (`libavutil` and others) and the NPP libraries (`libnppicc.so.13`, in the `nvidia/cu13` wheel)
 on `LD_LIBRARY_PATH`. If the host has no FFmpeg, install FFmpeg 4 to 8.
 
 ```bash
-# 1. Calibrate. One run for each shard of requests (GPU needed), then merge the shard files.
-python -m cosmos_framework.quantization.transfer_auto calibrate \
-  --checkpoint "$SRC" --requests requests/shard0.jsonl --output amax-shard0.json
-python -m cosmos_framework.quantization.transfer_auto calibrate \
-  --merge amax-shard0.json amax-shard1.json --output amax.json
-
-# 2. (Optional) Capture projection inputs from the BF16 model (GPU needed), then search the weight scales.
-python -m cosmos_framework.quantization.transfer_auto capture \
-  --checkpoint "$SRC" --requests requests/capture.jsonl --output captures.pt
-python -m cosmos_framework.quantization.transfer_auto search \
-  --source "$SRC" --activation-amax amax.json --captures captures.pt --output weight_scales.json
-
-# 3. Export from the pristine BF16 source. Leave out --weight-scales for the plain max recipe.
-python -m cosmos_framework.quantization.transfer_auto export \
-  --source "$SRC" --activation-amax amax.json --weight-scales weight_scales.json --output "$OUT"
+set -euo pipefail
+export FRAMEWORK_ROOT="${FRAMEWORK_ROOT:-/path/to/cosmos-framework}"
+PY="${COSMOS3_QUANTIZE_VENV:-$FRAMEWORK_ROOT/.venv}/bin/python"
+: "${SRC:?set SRC to the BF16 checkpoint directory}"
+: "${REQUESTS:?set REQUESTS to a request JSONL file}"
+: "${WORK:?set WORK to a new directory for the results}"
+test -x "$PY" || { echo "$PY is missing: run the Setup (once) block of SKILL.md first"; exit 1; }
+test ! -e "$WORK/fp8" || { echo "$WORK/fp8 exists and export refuses it: set WORK to a new directory"; exit 1; }
+mkdir -p "$WORK"
+cd "$FRAMEWORK_ROOT"
+# 1. Calibrate (GPU).
+"$PY" -m cosmos_framework.quantization.transfer_auto calibrate \
+  --checkpoint "$SRC" --requests "$REQUESTS" --output "$WORK/amax.json" --output-dir "$WORK/calibrate-media"
+# 2. Capture projection inputs from the BF16 model (GPU), then search the weight scales.
+"$PY" -m cosmos_framework.quantization.transfer_auto capture \
+  --checkpoint "$SRC" --requests "$REQUESTS" --output "$WORK/captures.pt" --output-dir "$WORK/capture-media"
+"$PY" -m cosmos_framework.quantization.transfer_auto search \
+  --source "$SRC" --activation-amax "$WORK/amax.json" --captures "$WORK/captures.pt" --output "$WORK/weight_scales.json"
+# 3. Export from the BF16 source.
+"$PY" -m cosmos_framework.quantization.transfer_auto export \
+  --source "$SRC" --activation-amax "$WORK/amax.json" --weight-scales "$WORK/weight_scales.json" --output "$WORK/fp8"
 ```
+
+Step 2 is optional: without it, run `export` without `--weight-scales` (the plain max recipe). For several
+request shards, run `calibrate` once per shard and join the files with
+`calibrate --merge <amax-a.json> <amax-b.json> --output <amax.json>`.
 
 The same steps are available as Python functions: `calibrate_transfer_auto`, `search_weight_scales` and
 `export_transfer_auto_fp8`.
