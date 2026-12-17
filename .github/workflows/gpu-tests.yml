@@ -344,9 +344,9 @@ jobs:
       - name: Sync environment (cu128-train)
         run: uv sync --all-extras --group=cu128-train
 
-      # Launch both pinned public four-step checkpoints through the real CLI.
-      # Validate FixedStep selection and decoded image/video content.
-      - name: Distilled Super inference smoke (T2I + I2V, 4 GPU)
+      # Exercise the original T2I release with its decoder-only audio codec
+      # alongside the two distilled checkpoints through the same public CLI.
+      - name: Super inference smoke (original T2I + four-step T2I and I2V, 4 GPU)
         run: |
           export LD_LIBRARY_PATH=
           export COSMOS_DOWNLOAD_CACHE_DIR="$RUNNER_WORKSPACE/cosmos_input_cache"
