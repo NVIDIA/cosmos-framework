@@ -622,10 +622,10 @@ def test_multi_gpu_cases_get_the_multi_gpu_runner_label(checkout: Path, tmp_path
     assert live.multi_gpu_runner_label == "cursor-serial"
 
 
-def test_load_skill_plan_tolerates_bad_json(checkout: Path):
+def test_load_skill_plan_rejects_bad_json(checkout: Path):
     rm.eval_config_path(checkout, SKILL).write_text("{not json")
-    plan = rm.load_skill_plan(checkout, SKILL)
-    assert plan.skipped_reason is not None and "not valid JSON" in plan.skipped_reason
+    with pytest.raises(rm.OrchestrationError, match="invalid JSON"):
+        rm.load_skill_plan(checkout, SKILL)
 
 
 def test_find_cached_result_takes_newest_run_of_this_version():
@@ -1270,7 +1270,7 @@ def test_main_runs_matrix_and_keeps_one_comment_updated(tmp_path: Path, checkout
     assert env["COSMOS_EVAL_SKILL_CONTENT_SHA"] == rm.skill_content_sha256(checkout / ".agents" / "skills" / SKILL)
     canary_env = read_env(workdir, f"{CANARY}-claude-smoke-hello")
     assert canary_env["COSMOS_EVAL_SKILL_CONTENT_SHA"] == rm.skill_content_sha256(checkout / rm.CANARY_DIR)
-    assert env["GITHUB_SHA"] == SHA and env["GITHUB_REF"] == "refs/pull/128/merge"
+    assert env["GITHUB_SHA"] == SHA and env["GITHUB_REF"] == f"refs/pull/{run_info().pr_number}/merge"
     assert env["GITHUB_HEAD_REF"] == "skill-eval-config" and env["GITHUB_BASE_REF"] == "main"
     assert env["GITHUB_ACTOR"] == "octocat"
     assert "GITHUB_TOKEN" not in env and "GH_TOKEN" not in env  # the write-scoped job token never reaches containers
@@ -1351,7 +1351,7 @@ def test_main_dry_run_prints_plan_without_touching_github(tmp_path: Path, checko
     )
     assert "  skill cosmos3-inference: not evaluated — eval.config not found at" in out
     assert out.index(f"{CANARY}/claude/smoke-hello: run") < out.index(
-        f"{SKILL}/claude/hello: reused PASS {DASH}/runs/r1/"
+        f"{SKILL}/claude/hello: reused PASS (report r1)"
     )
     assert f"{SKILL}/codex/hello: run" in out
     assert [method for method, _url, _payload in github.calls] == ["GET", "GET"]  # compare lookups only, nothing posted
@@ -1494,9 +1494,12 @@ def test_clear_stale_outputs_moves_previous_attempt_aside(tmp_path: Path):
     published = output_dir / SKILL / "published.json"
     published.parent.mkdir(parents=True)
     published.write_text('{"status": "ok"}')
+    report = published.with_name("report.json")
+    report.write_text('{"first_attempt": "FAIL"}')
     log_path.write_text("[cosmos-eval] status: PASS\n")
     rm.clear_stale_outputs(output_dir, SKILL, log_path)
     assert not published.exists() and not log_path.exists()
+    assert not report.exists() and report.with_name("report.json.prev").exists()
     assert published.with_name("published.json.prev").exists() and log_path.with_name("cell.log.prev").exists()
     rm.clear_stale_outputs(output_dir, SKILL, log_path)  # nothing left to move: no error
 

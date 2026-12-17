@@ -58,7 +58,8 @@ temporal order if the application needs a video.
 ## Control contract and timing
 
 `session.step` accepts the same `normalized_unified_v1` object as schema-5
-action sidecars: `action` and scalar or per-row `domain_names`. Supply exactly
+action sidecars. Set `domain_names` to a string or a one-element list for
+the entire chunk, or supply one name per row of `action`. Supply exactly
 `teacher_forcing_frames_per_chunk * temporal_compression_factor` action rows.
 For the released chunk-2, compression-4 model this is eight rows per step.
 Controls take effect at the next chunk boundary; already generated frames

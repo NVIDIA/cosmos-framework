@@ -64,6 +64,31 @@ def test_reasoner_resource_resolves_the_document_s_uri_and_the_restored_legacy_p
         source_model._reasoner_resource("somewhere/else.json")
 
 
+@pytest.mark.parametrize(
+    ("saved", "resource"),
+    [
+        (
+            "cosmos3://vfm/models/vlm/nemotron_3_dense_vl/configs/Nemotron-2B-Dense-VL.json",
+            "nemotron/configs/Nemotron-2B-Dense-VL.json",
+        ),
+        (
+            "projects/archive/vfm/models/vlm/qwen3_vl/configs/Qwen3-VL-32B-Instruct.json",
+            "qwen3_vl/configs/Qwen3-VL-32B-Instruct.json",
+        ),
+    ],
+)
+def test_published_edge_and_super_resolve_shipped_reasoner_json(saved: str, resource: str) -> None:
+    expected = Path(source_model.__file__).resolve().parents[2] / "model/reasoner" / resource
+    assert source_model._reasoner_resource(saved) == expected
+    assert expected.is_file()
+
+
+def test_non_project_paths_are_not_treated_as_bundled_resources() -> None:
+    for prefix in ("workspace/archive", "projects/..", "projects/extra/archive"):
+        with pytest.raises(FileNotFoundError):
+            source_model._reasoner_resource(f"{prefix}/vfm/models/vlm/qwen3_vl/configs/Qwen3-VL-32B-Instruct.json")
+
+
 def test_unsupported_language_model_targets_are_refused() -> None:
     with pytest.raises(ValueError, match="base configuration target"):
         source_model._mot_config_class("unknown_alias")

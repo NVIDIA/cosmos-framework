@@ -1,4 +1,4 @@
-# Cosmos3 OSS serving container
+# Cosmos3 NIM Recipe
 
 NVIDIA NIM packages a model’s optimized inference software as a containerized microservice. Applications send requests over HTTP, and the service runs inference on NVIDIA GPUs. [Introduction to NVIDIA NIM](https://docs.api.nvidia.com/nim/docs/introduction)
 

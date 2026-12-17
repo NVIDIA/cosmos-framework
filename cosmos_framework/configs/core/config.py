@@ -176,7 +176,7 @@ class JobConfig:
     # Run/job name.
     name: str = ""
     # W&B mode, can be "online", or "disabled".
-    wandb_mode: str = "online"
+    wandb_mode: str = "disabled"
     # Cluster configuration (optional, for cluster-specific settings).
     cluster: Optional[Any] = None
 

@@ -26,7 +26,8 @@
 
 ## Framework Documentation
 
-- [Quickstart](#setup)
+- [Quickstart](./docs/get_started/quickstart.md)
+- [Documentation site](https://nvidia.github.io/cosmos-framework/)
 - [Setup](./docs/setup.md)
 - [Training (Supervised Fine-Tuning)](./docs/training.md)
   - [JSONL Dataset](./docs/dataset_jsonl.md)

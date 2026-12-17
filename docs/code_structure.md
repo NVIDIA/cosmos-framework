@@ -8,21 +8,19 @@ ______________________________________________________________________
 
 - [Repository Layout](#repository-layout)
 - [The `cosmos_framework/` Package](#the-cosmos_framework-package)
-  - [`cosmos_framework/algorithm/`](#cosmos_frameworkalgorithm)
   - [`cosmos_framework/callbacks/`](#cosmos_frameworkcallbacks)
   - [`cosmos_framework/checkpoint/`](#cosmos_frameworkcheckpoint)
-  - [`cosmos_framework/communicator/`](#cosmos_frameworkcommunicator)
   - [`cosmos_framework/configs/`](#cosmos_frameworkconfigs)
-  - [`cosmos_framework/controller/`](#cosmos_frameworkcontroller)
   - [`cosmos_framework/data/`](#cosmos_frameworkdata)
+  - [`cosmos_framework/datasets/`](#cosmos_frameworkdatasets)
   - [`cosmos_framework/evaluation/`](#cosmos_frameworkevaluation)
   - [`cosmos_framework/inference/`](#cosmos_frameworkinference)
-  - [`cosmos_framework/launcher/`](#cosmos_frameworklauncher)
+  - [`cosmos_framework/inference2/`](#cosmos_frameworkinference2)
   - [`cosmos_framework/model/`](#cosmos_frameworkmodel)
   - [`cosmos_framework/tools/`](#cosmos_frameworktools)
   - [`cosmos_framework/trainer/`](#cosmos_frameworktrainer)
   - [`cosmos_framework/utils/`](#cosmos_frameworkutils)
-  - [`cosmos_framework/workers/`](#cosmos_frameworkworkers)
+  - [`cosmos_framework/posttrain/`](#cosmos_frameworkposttrain)
 - [Supporting Directories](#supporting-directories)
 - [Where to Add New Code](#where-to-add-new-code)
 
@@ -35,8 +33,10 @@ ______________________________________________________________________
 ```text
 Cosmos/
 ├── cosmos_framework/             # Main package (training infra + inference subpackage)
-│   ├── inference/      # Inference subpackage (model, args, defaults, Ray serving, common helpers, SFT experiment configs)
-│   └── ...             # Training-infra subpackages: data, model, trainer, callbacks, checkpoint, …
+│   ├── defaults/       # Public inference CLI sample defaults
+│   ├── inference/      # Inference CLI, model execution and serving
+│   ├── posttrain/      # RL/SFT algorithms, orchestration, workers and launchers
+│   ├── ...             # Training subpackages: data, datasets, model, trainer, checkpoint, …
 │   └── scripts/        # CLI entry-point scripts: train.py, _train.py, inference.py, export_model.py, …
 ├── packages/           # Backend shim packages: transformers-cosmos3, vllm-cosmos3
 ├── docs/               # User documentation (you are here)
@@ -49,7 +49,7 @@ Cosmos/
 └── .python-version     # Python version pin (used by uv)
 ```
 
-`cosmos_framework/` is the single Python package. Training infrastructure (data, model, trainer, callbacks, checkpoint, utils, …) lives in top-level subpackages; inference (Diffusers / Transformers / vLLM-friendly inference core, Ray serving, per-modality defaults, training-side experiment YAMLs) lives under `cosmos_framework/inference/`. The library-style backend shims that load Cosmos3 checkpoints into upstream ecosystems live under `packages/{transformers,vllm}-cosmos3/` (Diffusers needs no shim: diffusers ≥ 0.39 ships `Cosmos3OmniPipeline` natively).
+`cosmos_framework/` is the single Python package. Training infrastructure (data, model, trainer, callbacks, checkpoint, utils, …) lives in top-level subpackages. Inference execution and serving live under `cosmos_framework/inference/`; the public CLI reads sample defaults from `cosmos_framework/defaults/`. The library-style backend shims that load Cosmos3 checkpoints into upstream ecosystems live under `packages/{transformers,vllm}-cosmos3/` (Diffusers needs no shim: diffusers ≥ 0.39 ships `Cosmos3OmniPipeline` natively).
 
 ## The `cosmos_framework/` Package
 
@@ -57,45 +57,33 @@ The `cosmos_framework/` package is organized around the workflow of a large-scal
 
 ```text
 cosmos_framework/
-├── algorithm/      # Loss functions, reward models, RL algorithms        [planned]
-│   ├── loss/
-│   ├── reward/
-│   └── rl/
-├── callbacks/      # Lifecycle hooks (logging, profiling, eval triggers, checkpoint cadence)
-├── checkpoint/     # Saving, loading, conversion (DCP ↔ HF safetensors)
-├── communicator/   # Inter-process / inter-worker communication primitives  [planned]
-├── configs/        # Pydantic-validated TOML schema + LazyConfig experiment SKUs
-│   ├── base/       # config.py, experiment/{action,sft,posttrain_video}/, vlm/, defaults/
-│   └── toml_config/# sft_config.py (pydantic schema), toml_config_helper.py
-├── controller/     # Top-level orchestration of multi-worker training jobs  [planned]
-├── data/           # Dataset loading, batching, augmentation, sharding
-├── evaluation/     # Eval harness for trained checkpoints                [planned]
-├── inference/      # Inference engine + modality defaults + Ray serving + shared helpers
-├── launcher/       # Job launching (Slurm, torchrun, k8s)                [planned]
-├── model/          # Model definitions and parallelism wrappers
-├── tools/          # In-package CLI utilities (flops/, visualize/)
-├── trainer/        # Training loop, optimizer step, gradient accumulation
-├── utils/          # Shared low-level utilities (logging, config, distributed helpers, vfm/, vlm/)
-└── workers/        # Specialized roles in a distributed RL job           [planned]
-    ├── reference/  # Reference / frozen-policy worker (KL anchor)
-    ├── reward/     # Reward-model worker
-    ├── rollout/    # On-policy rollout generation worker
-    └── simulations/# Simulator-driven environment worker
+├── callbacks/      # Training lifecycle hooks
+├── checkpoint/     # Saving, loading and checkpoint conversion
+├── configs/        # Training schemas, experiment configs and shared serialization
+├── data/           # Dataset construction, processing, decoding and packing
+├── datasets/       # Generator/reasoner datasets and data-loader implementations
+├── defaults/       # Public inference CLI sample defaults
+├── evaluation/     # Metrics, inference evaluation and task-specific suites
+├── inference/      # Inference CLI implementation, model execution and serving
+├── inference2/     # Checkpoint resolution, architecture mapping and conversion
+├── model/          # Model definitions
+├── parallelism/    # Distributed parallelism helpers
+├── posttrain/      # RL/SFT runtime
+│   ├── algorithm/  # Objectives, RL updates and reward functions
+│   ├── comm/       # Communication and weight transfer
+│   ├── control/    # Job orchestration, placement and lifecycle
+│   ├── launcher/   # Run reservation and Slurm launching
+│   ├── roles/      # Trainer, rollout, reward and other role implementations
+│   └── workers/    # Worker groups and execution backends
+├── scripts/        # Public command entry points
+├── tools/          # In-package CLI utilities
+├── trainer/        # Native training loop and pipelines
+└── utils/          # Shared utilities
 ```
 
-> **Note — some subpackages above don't exist yet.** Entries tagged **`[planned]`** (`algorithm/`, `communicator/`, `controller/`, `evaluation/`, `launcher/`, `workers/`) describe the intended home for functionality that has not yet landed in this release. The directories are intentionally absent on disk — they will be created when their respective feature areas (RL training, multi-worker orchestration, the distributed evaluation harness, job launchers, RL worker roles) come online. The "Where to Add New Code" table at the bottom of this document still applies: when you build one of these features, create the matching subpackage and put the code there. Subpackages without the tag (`callbacks/`, `checkpoint/`, `configs/`, `data/`, `inference/`, `model/`, `tools/`, `trainer/`, `utils/`, plus `scripts/` covered separately) exist today.
-
-### `cosmos_framework/algorithm/`
-
-*Planned — not yet present in this release; the subpackage will be created when RL / loss work lands.*
-
-Algorithmic primitives that are independent of the model and trainer.
-
-- `loss/` — supervised and distillation losses (cross-entropy, flow-matching, KL, etc.).
-- `reward/` — reward functions and learned reward heads.
-- `rl/` — RL update rules (PPO, GRPO, DPO-family) that consume losses and rewards.
-
-Add new objectives here, not inside the trainer.
+This map highlights the main workflow directories rather than every subpackage.
+RL orchestration lives under `posttrain/`; there are no top-level `algorithm/`,
+`communicator/`, `controller/`, `launcher/` or `workers/` directories.
 
 ### `cosmos_framework/callbacks/`
 
@@ -109,62 +97,69 @@ All checkpoint I/O lives here:
 - HuggingFace `safetensors` import/export
 - Schema migration and resume-from-step logic
 
-### `cosmos_framework/communicator/`
-
-*Planned — not yet present in this release; the subpackage will be created when multi-worker comms land.*
-
-Communication primitives between processes — point-to-point send/recv, broadcast helpers, and any RPC-style channels used between the controller and workers. Keep raw `torch.distributed` / NCCL calls out of business logic; route them through this layer.
-
 ### `cosmos_framework/configs/`
 
-Configuration system for training runs:
+Training schemas and shared configuration helpers:
 
 - `configs/toml_config/` — the user-facing pydantic schema for the structured TOML interface consumed by `cosmos_framework.scripts.train --sft-toml=…`. `sft_config.py` defines `SFTExperimentConfig` (with `extra="forbid"` on every sub-model). `toml_config_helper.py` handles VFM↔VLM path remaps and OmegaConf env interpolation.
-- `configs/base/` — internal LazyConfig-based experiment SKUs. `base/experiment/sft/*.py` registers Cosmos3 SFT experiments (e.g. `vision_sft_nano.py`, `vision_sft_super.py`). `base/vlm/` is the VLM-side analogue with its own `config.py`, `experiment/`, `defaults/`, and `freeze_config.py`.
+- `configs/base/` — internal LazyConfig-based experiment SKUs. `base/experiment/sft/*.py` registers Cosmos3 SFT experiments (e.g. `vision_sft_nano.py`, `vision_sft_super.py`). `base/reasoner/` contains Reasoner-specific configuration.
+- `configs/core/` — shared configuration serialization and registry; its `serialization.py` defines the package root used by the public CLI defaults loader.
 
 See [`docs/sft_config.md`](./sft_config.md) for the full field-by-field TOML reference.
 
-### `cosmos_framework/controller/`
-
-*Planned — not yet present in this release; the subpackage will be created when multi-worker orchestration lands.*
-
-The orchestrator for a multi-worker job. The controller drives the training loop, hands batches to rollout/reward workers, collects gradients, and decides when to checkpoint or evaluate. Think "head node logic" — there is one controller per job.
-
 ### `cosmos_framework/data/`
 
-Datasets, samplers, collators, augmentations, and data-side parallelism (e.g. sequence packing, multi-aspect batching). New dataset formats and new augmentations both live here.
+Dataset construction, processors, augmentors, decoders, tokenizers and sequence packing.
+For example, `data/generator/local_datasets/sft_dataset.py` constructs native SFT datasets.
+
+### `cosmos_framework/datasets/`
+
+Generator and Reasoner dataset and data-loader implementations, including
+`datasets/generator/joint_dataloader.py`. Both trees are active: native SFT configs
+import dataset construction from `data/` and loader implementations from `datasets/`.
+Follow the imports in the relevant recipe before choosing where to extend it.
 
 ### `cosmos_framework/evaluation/`
-
-*Planned — not yet present in this release; the subpackage will be created when the offline eval harness lands.*
 
 Evaluation harnesses run against trained checkpoints — metrics, dataset-driven eval loops, and reporting. Distinct from `inference/`: evaluation is offline and metric-oriented.
 
 ### `cosmos_framework/inference/`
 
-The full inference subpackage:
+The public CLI at [`scripts/inference.py`](../cosmos_framework/scripts/inference.py)
+delegates to `inference/runner.py`. Follow these imports for CLI changes:
 
-- `args.py` — sampling/setup args (`SamplingArgs`, `SamplingOverrides`, `OmniSetupArgs`, `OmniSetupOverrides`, `OmniSampleOverrides`), plus the modality-defaults loader and the `_RESOLUTION_SHIFT_DEFAULTS` table.
-- `model.py`, `inference.py` — model + inference engine entry points used by `cosmos_framework/scripts/inference.py`.
-- `common/` — shared helpers for args, init, config, checkpoints (used by both training and inference scripts).
-- `defaults/<mode>/sample_args.json` — per-modality default sample arguments (text2image, text2video, image2video, image2image, video2video, forward_dynamics, inverse_dynamics, wam, reasoner) plus `prompt_upsampler.txt` and `video_captioner.txt` system prompts.
-- `ray/` — Ray Serve / Submit / Gradio entry points (`cosmos_framework.inference.ray.serve`, `cosmos_framework.inference.ray.submit`, `cosmos_framework.inference.ray.gradio`) and their YAML configs under `ray/configs/`.
-- `configs/{checkpoint,model}/` — per-checkpoint and per-model inference configs.
-- Modality entry points: `vision.py`, `action.py`, `sound.py`, `transfer.py`, `interactive.py`, `prompt_upsampling.py`, `dataset.py`.
+- `runner.py` — CLI arguments and orchestration; imports `Inferencer` from `inferencer.py`.
+- `preprocessing/omni_requests.py`, `preprocessing/requests.py` — sample/setup schemas and validation.
+- `loading/`, `config/` — checkpoint loading and inference configuration.
+- `inferencer.py`, `pipelines/`, `postprocessing/` — model execution and output handling.
+- `services/` — serving implementations and `services/ray_serve_configs/` YAML files. The `ray/serve.py`, `ray/submit.py` and `ray/gradio.py` entry points delegate here; older YAML files remain under `ray/configs/`.
+
+The CLI defaults loader in `preprocessing/omni_requests.py` imports `PACKAGE_DIR`
+from [`configs/core/serialization.py`](../cosmos_framework/configs/core/serialization.py).
+It reads `cosmos_framework/defaults/<mode>/sample_args.json`.
+Negative prompt files named by these defaults resolve in the same tree.
+
+Older modules also remain: `args.py`, `common/`, `model.py` and `inference.py`.
+The loader in `args.py` imports `PACKAGE_DIR` from `common/config.py`, so it reads
+`cosmos_framework/inference/defaults/<mode>/sample_args.json` instead.
+Its configuration tree is `inference/configs/`, distinct from the CLI's `inference/config/`.
+Both defaults trees exist; use the loader's imports to choose which one to edit.
 
 Training-side experiment SKUs live separately at `cosmos_framework/configs/base/experiment/sft/*.py` (see [`cosmos_framework/configs/`](#cosmos_frameworkconfigs)) — not under `inference/`.
 
 Library-style backend shims that adapt Cosmos3 checkpoints to the Transformers / vLLM ecosystems live separately under `packages/{transformers,vllm}-cosmos3/`. Diffusers needs no shim: diffusers ≥ 0.39 ships `Cosmos3OmniPipeline` / `Cosmos3OmniTransformer` natively.
 
-### `cosmos_framework/launcher/`
+### `cosmos_framework/inference2/`
 
-*Planned — not yet present in this release; the subpackage will be created when launcher back-ends land.*
-
-Job launching back-ends: Slurm, `torchrun`, and Kubernetes adapters. Selects the launch path based on the environment and forwards process rank/world-size to the controller.
+Checkpoint resolution, architecture mapping and DCP/Diffusers conversion utilities.
+It is not the public inference CLI; start with `scripts/inference.py` and
+`inference/runner.py` for generation. See the [inference guide](inference.md).
 
 ### `cosmos_framework/model/`
 
-Model architectures and the parallelism wrappers around them (FSDP, tensor parallel, context parallel, pipeline parallel). The trainer is model-agnostic; everything the trainer touches goes through this layer.
+Model architectures and the parallelism wrappers around them (FSDP, tensor parallel, context parallel, pipeline parallel). `model/image_editing/` currently contains only `__init__.py`, and `model/omni/`
+contains only `.gitkeep`; neither provides a standalone model implementation.
+Generator and Reasoner implementations live in `model/generator/` and `model/reasoner/`.
 
 ### `cosmos_framework/tools/`
 
@@ -172,27 +167,27 @@ CLI entry points surfaced from the package (as opposed to standalone scripts in 
 
 ### `cosmos_framework/trainer/`
 
-The training loop itself — gradient accumulation, optimizer step, scheduler step, mixed-precision policy, and the dispatcher that fires callbacks. Stays narrow on purpose: model details live in `model/`, algorithm details in `algorithm/`.
+The training loop itself — gradient accumulation, optimizer step, scheduler step, mixed-precision policy, and the dispatcher that fires callbacks. Stays narrow on purpose: model details live in `model/`, post-training objectives live in `posttrain/algorithm/`.
 
 ### `cosmos_framework/utils/`
 
 Shared low-level helpers (logging, config loading, distributed setup, profiling). Keep this folder *thin* — anything substantial should grow into its own subpackage.
 
-### `cosmos_framework/workers/`
+### `cosmos_framework/posttrain/`
 
-*Planned — not yet present in this release; the subpackage will be created when RL worker roles land.*
+The RL/SFT runtime owns objectives in `algorithm/`, worker execution in `workers/`,
+role implementations in `roles/`, communication in `comm/`, orchestration in
+`control/`, and run/Slurm launching in `launcher/`. Extend these existing directories
+for post-training features. Start with the [post-training path chooser](post_training/choose_path.md).
 
-Specialized worker roles for distributed RL jobs. Each worker is a long-running process the controller talks to:
-
-- `reference/` — frozen reference policy (for KL anchoring in PPO/GRPO/DPO).
-- `reward/` — reward-model worker; computes scalar rewards for rollouts.
-- `rollout/` — on-policy generation worker; samples trajectories from the current policy.
-- `simulations/` — simulator-backed environment worker (used when reward comes from a sim rather than a learned model).
-
-Add new worker types as sibling subpackages — each owns its own startup, message loop, and shutdown.
+`docs/post_training/` contains the Framework path chooser and support matrix.
+`docs/posttrain/` contains synced runtime guides; follow the
+[documentation editing guide](README.md) rather than editing those generated pages locally.
+The Python runtime is `cosmos_framework/posttrain/`; `post_training/` is a documentation directory.
 
 ## Supporting Directories
 
+- `docs/` — user guides, including standalone topic pages; use the [documentation overview](README.md) and [site navigation manifest](../tools/docs/nav.yml) to find them.
 - `tests/` — pytest tests, mirroring the `cosmos_framework/` package layout.
 - `examples/` — runnable end-to-end examples; see `examples/README.md`.
 - `docker/` — Dockerfiles and image build helpers; see `docker/README.md`.
@@ -203,15 +198,15 @@ Add new worker types as sibling subpackages — each owns its own startup, messa
 
 | You want to add…                            | Put it in…                                                                       |
 | ------------------------------------------- | -------------------------------------------------------------------------------- |
-| A new loss function                         | `cosmos_framework/algorithm/loss/`                                               |
-| A new RL update rule                        | `cosmos_framework/algorithm/rl/`                                                 |
-| A new reward function or head               | `cosmos_framework/algorithm/reward/`                                             |
+| A new loss function                         | `cosmos_framework/posttrain/algorithm/` (post-training objectives)               |
+| A new RL update rule                        | `cosmos_framework/posttrain/algorithm/`                                          |
+| A new reward function or head               | `cosmos_framework/posttrain/algorithm/reward/`                                   |
 | A new model architecture                    | `cosmos_framework/model/`                                                        |
 | A new dataset format / augmentation         | `cosmos_framework/data/`                                                         |
 | A new training callback                     | `cosmos_framework/callbacks/`                                                    |
 | A new checkpoint format or converter        | `cosmos_framework/checkpoint/`                                                   |
-| A new launcher back-end (Slurm flavor, k8s) | `cosmos_framework/launcher/`                                                     |
-| A new RL worker role                        | `cosmos_framework/workers/<new_role>/`                                           |
+| A new launcher back-end (Slurm flavor, k8s) | `cosmos_framework/posttrain/launcher/`                                           |
+| A new RL worker role                        | `cosmos_framework/posttrain/roles/` (roles), `posttrain/workers/` (execution)    |
 | A new evaluation suite                      | `cosmos_framework/evaluation/`                                                   |
 | A new runnable example                      | `examples/`                                                                      |
 | A new standalone CLI tool                   | `tools/` (repo root) for non-cosmos imports, otherwise `cosmos_framework/tools/` |

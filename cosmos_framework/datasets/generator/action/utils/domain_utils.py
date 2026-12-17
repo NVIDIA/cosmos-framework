@@ -20,7 +20,10 @@ EMBODIMENT_TO_DOMAIN_ID: dict[str, int] = {
     "embodiment_b": 9,
     "robomind-franka-dual": 12,
     "robomind-ur": 13,
+    # Released schema-5 checkpoints also use the AgiBot GEAR spellings.
     "agibotworld": 15,
+    "agibot_gear_gripper": 15,
+    "agibot_gear_gripper_ext": 15,
     "embodiment_c_gripper": 15,
     "embodiment_c_gripper_ext": 15,
     "xdof_yam": 16,
@@ -73,6 +76,8 @@ EMBODIMENT_TO_RAW_ACTION_DIM: dict[str, int] = {
     "robomind-ur": 10,
     "embodiment_b": 30,
     "agibotworld": 29,
+    "agibot_gear_gripper": 29,
+    "agibot_gear_gripper_ext": 29,
     "embodiment_c_gripper": 29,
     "embodiment_c_gripper_ext": 29,
     "webhumanaction_body": 57,  # ego/head(9) + [R_wrist(9)+R_fingertips(15)] + [L_wrist(9)+L_fingertips(15)]
@@ -94,7 +99,6 @@ EMBODIMENT_TO_RAW_ACTION_DIM: dict[str, int] = {
     "geniesim3_g2a": 29,
     "geniesim3_g2a_joint": 16,
     "embodiment_b_20260828": 50,
-
     # (variable with ``keypoint_option`` and ``rotation_format``) and ``robocasa``
     # (10 arm-only, 15/20 with the mobile base, per ``use_base_action`` /
     # ``base_encoding``) are absent because their raw width is set per-dataset at

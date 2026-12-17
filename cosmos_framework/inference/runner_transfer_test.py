@@ -128,7 +128,10 @@ def test_a_url_control_is_downloaded_before_generation(
     assert [o.status for o in outputs] == ["success"] and len(pipeline.calls) == 1
     assert fetched == [url]
     downloaded = tmp_path / "out" / "sample" / "inputs" / "transfer_control.mkv"  # legacy name: args.py:298
-    assert downloaded.is_symlink() and downloaded.exists()
+    # Staged URL inputs are published as durable files, independent of the temporary download directory.
+    assert downloaded.is_file() and not downloaded.is_symlink()
+    assert downloaded.read_bytes() == (tmp_path / "control.mkv").read_bytes()
+    assert json.loads(downloaded.with_suffix(".mkv.meta").read_text()) == {"url": url}
 
 
 def test_the_prompt_carries_the_emphasis_sentence_after_formatting(tmp_path: Path, pipeline: RecordingPipeline) -> None:
