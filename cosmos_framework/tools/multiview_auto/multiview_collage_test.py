@@ -3,11 +3,17 @@
 
 from __future__ import annotations
 
+import json
+import shutil
+import subprocess
+
 import pytest
 
+from cosmos_framework.tools.multiview_auto import multiview_collage
 from cosmos_framework.tools.multiview_auto.multiview_collage import (
     _MADS_11VIEW_CAMERA_CELLS,
     MAX_GIF_BYTES,
+    _parse_ffmpeg_size,
     _parse_ffprobe_size,
     cell_xy,
     choose_camera_grid,
@@ -15,6 +21,7 @@ from cosmos_framework.tools.multiview_auto.multiview_collage import (
     collect_views,
     find_sample_dirs,
     gif_target_width,
+    make_collage,
     tile_filter,
     tile_size,
 )
@@ -193,17 +200,120 @@ def test_tile_size_matches_first_view_aspect() -> None:
     assert "pad=320:180" in fit
 
 
+def _ffprobe_json(**stream: object) -> str:
+    return json.dumps({"programs": [], "streams": [stream] if stream else []})
+
+
 def test_parse_ffprobe_size_reads_the_first_video_stream() -> None:
-    assert _parse_ffprobe_size("1920,1080\n") == (1920, 1080)
-    assert _parse_ffprobe_size("1920,1080\n640,480\n") == (1920, 1080)
+    assert _parse_ffprobe_size(_ffprobe_json(width=1920, height=1080)) == (1920, 1080)
+
+
+@pytest.mark.parametrize("rotation", [90, -90, 270, -270])
+def test_parse_ffprobe_size_turns_a_quarter_rotated_stream_upright(rotation: int) -> None:
+    # FFmpeg 5+ reports the display matrix as side data; ffprobe prints it for phone clips.
+    stream = {"width": 1920, "height": 1080, "side_data_list": [{"rotation": rotation}]}
+    assert _parse_ffprobe_size(_ffprobe_json(**stream)) == (1080, 1920)
+
+
+def test_parse_ffprobe_size_reads_the_legacy_rotate_tag() -> None:
+    # FFmpeg 4 reports the same rotation as a stream tag.
+    assert _parse_ffprobe_size(_ffprobe_json(width=1920, height=1080, tags={"rotate": "90"})) == (1080, 1920)
+    assert _parse_ffprobe_size(_ffprobe_json(width=1920, height=1080, tags={"rotate": "180"})) == (1920, 1080)
 
 
 def test_parse_ffprobe_size_returns_none_so_video_size_can_fall_back() -> None:
-    # ffprobe exits 0 with empty stdout on a file with no video stream; the caller then uses ffmpeg,
+    # ffprobe exits 0 with no stream on a file with no video stream; the caller then uses ffmpeg,
     # whose error names the file.
     assert _parse_ffprobe_size("") is None
-    assert _parse_ffprobe_size("N/A,N/A\n") is None
-    assert _parse_ffprobe_size("1920\n") is None
+    assert _parse_ffprobe_size(_ffprobe_json()) is None
+    assert _parse_ffprobe_size(_ffprobe_json(width="N/A", height="N/A")) is None
+    assert _parse_ffprobe_size("not json") is None
+
+
+_FFMPEG_BANNER = """\
+Input #0, mov,mp4,m4a,3gp,3g2,mj2, from '/runs/1280x720/vision_view0_camera_front_wide_120fov.mp4':
+  Metadata:
+    major_brand     : isom
+  Duration: 00:00:01.00, start: 0.000000, bitrate: 21 kb/s
+  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(progressive), 64x32 [SAR 1:1 DAR 2:1], 10 fps
+    Metadata:
+      handler_name    : VideoHandler
+    Side data:
+      Display Matrix: rotation of 90.00 degrees
+  Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 2 kb/s
+At least one output file must be specified
+"""
+
+
+def test_parse_ffmpeg_size_reads_the_video_stream_not_the_path() -> None:
+    # The fallback used to take the first NNNxNNN anywhere in the banner, here the run directory.
+    assert _parse_ffmpeg_size(_FFMPEG_BANNER) == (32, 64)
+    assert _parse_ffmpeg_size(_FFMPEG_BANNER.replace("rotation of 90.00", "rotation of 180.00")) == (64, 32)
+
+
+def test_parse_ffmpeg_size_reads_the_ffmpeg4_rotation() -> None:
+    banner = """\
+  Stream #0:0(und): Video: h264 (avc1 / 0x31637661), yuv420p(tv, bt709), 1920x1080, 30 fps (default)
+    Metadata:
+      rotate          : 90
+      handler_name    : VideoHandler
+    Side data:
+      displaymatrix: rotation of -90.00 degrees
+"""
+    assert _parse_ffmpeg_size(banner) == (1080, 1920)
+
+
+def test_parse_ffmpeg_size_ignores_other_streams_and_files_without_video() -> None:
+    banner = """\
+  Stream #0:0: Video: h264, yuv420p, 640x480, 30 fps
+  Stream #0:1: Video: h264, yuv420p, 320x240, 30 fps
+    Side data:
+      Display Matrix: rotation of 90.00 degrees
+"""
+    assert _parse_ffmpeg_size(banner) == (640, 480)
+    assert _parse_ffmpeg_size("  Stream #0:0: Audio: aac, 48000 Hz\n") is None
+    assert _parse_ffmpeg_size("") is None
+
+
+def _rotated_clip(path, rotation: int) -> None:
+    """64x32 coded clip shown at ``rotation`` degrees, as a phone records a portrait video."""
+    ffmpeg = multiview_collage._ffmpeg()
+    raw = path.with_name("raw.mp4")
+    encode = ["-f", "lavfi", "-i", "testsrc=size=64x32:rate=10", "-t", "0.5", "-pix_fmt", "yuv420p", str(raw)]
+    subprocess.run([ffmpeg, "-v", "error", "-y", *encode], check=True)
+    tag = [ffmpeg, "-v", "error", "-y", "-display_rotation", str(rotation), "-i", str(raw), "-c", "copy", str(path)]
+    if subprocess.run(tag, capture_output=True).returncode != 0:
+        pytest.skip("this ffmpeg has no -display_rotation (FFmpeg 6.1+)")
+    raw.unlink()
+
+
+@pytest.fixture(params=["ffprobe", "ffmpeg"])
+def probe(request, monkeypatch) -> str:
+    """Probe with ffprobe, or with the ffmpeg fallback as when only imageio-ffmpeg is installed."""
+    try:
+        multiview_collage._ffmpeg()
+    except RuntimeError:
+        pytest.skip("requires ffmpeg")
+    if request.param == "ffprobe" and shutil.which("ffprobe") is None:
+        pytest.skip("requires ffprobe")
+    if request.param == "ffmpeg":
+        which = shutil.which
+        monkeypatch.setattr(multiview_collage.shutil, "which", lambda name: None if name == "ffprobe" else which(name))
+    return request.param
+
+
+def test_video_size_is_the_upright_size_ffmpeg_decodes(tmp_path, probe: str) -> None:
+    clip = tmp_path / "640x480" / "vision_view0_camera_front_wide_120fov.mp4"
+    clip.parent.mkdir()
+    _rotated_clip(clip, 90)
+    assert multiview_collage._video_size(clip) == (32, 64)
+
+
+def test_collage_tiles_follow_a_rotated_first_view(tmp_path, probe: str) -> None:
+    # A portrait first view sets a portrait tile, instead of being shrunk into a landscape one.
+    _rotated_clip(tmp_path / "vision_view0_camera_front_wide_120fov.mp4", 90)
+    (out,) = make_collage(tmp_path, tile_width=64, labels=False)
+    assert multiview_collage._video_size(out) == (64, 128)
 
 
 def test_find_sample_dirs(tmp_path) -> None:
