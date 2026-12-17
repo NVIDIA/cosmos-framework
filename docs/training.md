@@ -28,7 +28,7 @@ Fine-tune a pre-trained Cosmos3 model on your own dataset using supervised fine-
 
 Prerequisites:
 
-- [Setup](../README.md#setup)
+- [Setup](./setup.md)
 - [Environment Variables](./environment_variables.md)
 - [FAQ](./faq.md) — troubleshooting (OOM during SFT, defaults), common pitfalls.
 
@@ -436,7 +436,7 @@ python -m cosmos_framework.scripts.export_model \
   -o $RUN_DIR/model
 ```
 
-The exported safetensors land at `$RUN_DIR/model` and can be used in [Inference](../README.md#inference) commands by passing `--checkpoint-path $RUN_DIR/model`.
+The exported safetensors land at `$RUN_DIR/model` and can be used in [Inference](./inference.md) commands by passing `--checkpoint-path $RUN_DIR/model`.
 
 ### ViT / vision tower (Cosmos3-Edge)
 
@@ -480,7 +480,7 @@ python -m cosmos_framework.scripts.convert_model_to_diffusers \
   -o $RUN_DIR/diffusers
 ```
 
-The input is the Hugging Face safetensors directory produced by `export_model` above — not a raw DCP checkpoint, so run the export first. The result at `$RUN_DIR/diffusers` can be loaded with `diffusers` or passed to [Inference](../README.md#inference) via `--checkpoint-path $RUN_DIR/diffusers`.
+The input is the Hugging Face safetensors directory produced by `export_model` above — not a raw DCP checkpoint, so run the export first. The result at `$RUN_DIR/diffusers` can be loaded with `diffusers` or passed to [Inference](./inference.md) via `--checkpoint-path $RUN_DIR/diffusers`.
 
 A generation-only checkpoint with no reasoner vision tower (`include_visual` unset) is converted without a `vision_encoder/` sidecar automatically; pass `--skip-vision-encoder` to force-skip it even when a tower is present.
 
