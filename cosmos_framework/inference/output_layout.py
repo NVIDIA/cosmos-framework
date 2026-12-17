@@ -49,6 +49,8 @@ def is_output_index_dir(directory: Path) -> bool:
         receipt = json.loads((directory / SAMPLE_RECEIPT).read_text())
     except (OSError, ValueError):
         return True
+    if not isinstance(receipt, dict):
+        return True
     name, written_to = receipt.get("name"), receipt.get("output_dir")
     if not isinstance(name, str) or not isinstance(written_to, str):
         return True

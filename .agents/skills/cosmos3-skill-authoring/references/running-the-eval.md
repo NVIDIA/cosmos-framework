@@ -1,17 +1,17 @@
 # Running the skill eval: GitHub CI, local runs, and reading the dashboard
 
-Everything here was exercised on the `cosmos3-inference-generate-media` skill (PRs #324 and #327, October 2026); the
-eval-derived fixes and the 44/44 result cited in § 4 come from the stacked PR #327, which merges into the #324
-branch before that branch reaches `main`. The evaluator is `cosmos-skill-eval` (Harbor-based); its image and the dashboard URL are the `image:` and
-`dashboard:` values of `.github/skill-eval.yml` (CI reads them from the repository variables `COSMOS_SKILL_EVAL_IMAGE` and
-`COSMOS_SKILL_EVAL_DASHBOARD` when set).
+The worked example in § 4 comes from `cosmos3-inference-generate-media`
+(PRs #324 and #327, October 2026). The evaluator is `cosmos-skill-eval`.
+The image and dashboard entries in `.github/skill-eval.yml` are placeholders.
+CI uses the Actions variable `COSMOS_SKILL_EVAL_IMAGE` and the masked
+repository secret `COSMOS_SKILL_EVAL_DASHBOARD`.
 
 ## 1. The GitHub CI runner
 
 ### What runs, and where
 
-- **Which skills**: every `.agents/skills/<name>/` touched by the PR (base…head diff) that has an
-  `eval/eval.config` at the PR head. Nothing is configured per skill in CI; the PR diff decides.
+- **Which skills** — the PR diff selects skills with an `eval/eval.config` at
+  the PR head. A change to a shared input can select affected cases in other skills.
 - **Cells**: `cases × backends` = every `evals[].id` of the eval.config × `claude, codex, cursor, opencode`
   (`.github/skill-eval.yml` `backends:`). One cell is one GitHub Actions job; GitHub queues the cells over all
   idle runners. 11 cases × 4 backends ≈ 2 h on three nodes.
@@ -21,16 +21,11 @@ branch before that branch reaches `main`. The evaluator is `cosmos-skill-eval` (
   | ----------------- | ------------------ | -------- | ----------------------------------------------------------------------- |
   | runner A          | 1× H100 PCIe 80 GB | 125 GiB  | the smallest host-RAM class: offload routes that pin > 120 GiB die here |
   | runner B          | 1× H100 SXM 80 GB  | 251 GiB  | SXM in a VM (NVLink disabled by the driver config)                      |
-  | runner C          | 4× H100 NVL 94 GB  | 1 TB     | only GPU 0 is used per cell; 95,830 MiB total                           |
+  | runner C          | 4× H100 NVL 94 GB  | 1 TB     | also handles multi-GPU cases                                            |
 
-  A cell lands on any of them, so a skill must work on all three classes (80 GB and 94 GB GPUs, 125 GiB to
-  1 TB of host RAM). Hardware-dependent choices belong inside the documented command (SKILL.md § "Writing
-  commands that pass on the first attempt"), not in prose. Cursor cells are no exception any more: they were pinned to
-  runner C (label `cursor-serial`, one at a time) while the cursor backend ran Composer 2.5 and the Cursor service
-  rejected sessions with `RetriableError: [resource_exhausted]`; with Claude Sonnet 5.5 as the cursor model the 11
-  cursor cells ran four at a time on 2026-10-29 without a rejection, so `serial_backends` is empty in
-  `.github/skill-eval.yml`. Since evaluator 0.3.3 (image `v20261101`) such an exit is a transient `model_api` failure
-  that the cell retries by itself after `COSMOS_EVAL_RETRY_BACKOFF_S` (120 s).
+  Single-GPU cells can land on any runner. Make hardware-dependent choices
+  inside the command. Multi-GPU cases use the designated runner. The Cursor
+  backend uses `cursor/cursor-grok-4.6-high` in `.github/skill-eval.yml`.
 - **Task container**: the evaluator image itself (Ubuntu 22.04, python 3.10 + a 3.12 venv first on PATH, docker
   CLI, no CUDA toolkit, no ffmpeg); the agent runs as root; `docker: true` cases get the host docker socket
   (read-only mount) so they can run container-served backends. Everything else (framework wheels, venvs,
@@ -38,9 +33,36 @@ branch before that branch reaches `main`. The evaluator is `cosmos-skill-eval` (
 
 ### Triggers
 
-The workflow never runs automatically. The trigger is a PR comment whose first line is `/run-skill-eval [args]`
-— it fires only once the workflow file is on `main` (the comment runs `main`'s copy) — or a manual dispatch of
-the workflow with the same args, which is the way until then:
+Skill eval is opt-in. The GitHub-hosted `gate` job checks the actor's repository
+role before any self-hosted work. Every route requires `write`, `maintain` or
+`admin`. Organisation membership, read or triage access alone is insufficient,
+even if GitHub lets the actor apply labels. Confirm owner approval and the PR
+head first. If you lack access, ask a maintainer.
+
+- **Apply one trigger label.** `run-skill-eval` runs the touched skills,
+  `run-skill-eval-smoke` selects the CPU canary only, `run-skill-eval-failed`
+  selects non-PASS cells and `run-skill-eval-force` runs all cells afresh.
+  The workflow removes trigger labels so they can be reapplied. The `Skill`
+  category label does not trigger evaluation.
+- **Comment on the PR.** Start the first line with `/run-skill-eval [args]`.
+  The workflow on `main` handles comments. GitHub's owner, member or collaborator
+  association is a preliminary filter before the role check.
+- **Dispatch manually.** In Actions → skill-eval → Run workflow, select the
+  default branch (`main`) and supply the PR number, scope (`full` or `smoke`)
+  and optional arguments. For example, with `PR_NUMBER` set to the PR number,
+  run `gh workflow run skill-eval.yml --ref main -f pr_number="$PR_NUMBER" -f scope=full -f args='rerun-failed'`.
+
+**Forks.** An authorized `/run-skill-eval` comment starts only a GitHub-hosted
+static review. The `fork-review` job reads changed `eval/eval.config` files as
+data and reports case and GPU counts in the Actions summary. No fork code runs.
+Labels and dispatches cannot evaluate fork PRs. For a GPU run, a maintainer
+must review the complete diff at the exact fork head SHA, including scripts and
+dependencies, cherry-pick only approved changes onto a branch in this repository,
+verify the result and open a new PR. Request `/run-skill-eval` there. Review any
+new head again before running it. Never execute raw fork code locally or on a
+self-hosted runner.
+
+For same-repository PRs, comment and dispatch arguments have the same meaning.
 
 | what you want                                                                                                                                                                                                                                       | `/run-skill-eval` args                         |
 | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
@@ -52,39 +74,31 @@ the workflow with the same args, which is the way until then:
 | cells: only the matching cells, shell globs over `<backend>/<case>` or `<skill>/<backend>/<case>` (case-sensitive); the rest keep their newest published result (shown and counted as reused), or read "not selected" when the version has none yet | `cells=codex/*,cursor/<case>` (alias `rerun=`) |
 | group: file the runs under this dashboard group                                                                                                                                                                                                     | `group=<id>`                                   |
 
-Args combine (`/run-skill-eval force cells=opencode/*`); an unknown token is reported in the PR comment and
-ignored. A comment, label or dispatch counts only when its author holds the write, maintain or admin role on the
-repository (the workflow's `gate` job asks the collaborators API; organisation membership or a read / triage role is
-refused), and a comment only once the workflow file is on `main` (the comment runs `main`'s copy; on a PR that adds or
-changes the workflow, a comment does nothing until the merge). `workflow_dispatch` takes the same args — Actions →
-skill-eval → Run workflow (PR number, scope `full` | `smoke`, args), or from a shell against the copy on any branch:
-`gh workflow run skill-eval.yml --repo <owner>/<repo> --ref <branch> -f pr_number=<N> -f scope=full|smoke -f args='<args>'`
-— the way to run the eval before the workflow is on `main`, and also how one cell is re-measured
-(`force cells=<backend>/<case>`). PRs from forks never run, whatever
-the trigger: the `plan` job refuses a head that is not in this repository (fork code is not executed on the
-self-hosted runners). One `plan` at a time per PR (`cancel-in-progress: false`: later triggers queue). Parser:
-`.github/scripts/skill_eval/run_matrix.py` `parse_trigger_args`.
+Combine arguments to target a fresh run, e.g. `/run-skill-eval force cells=opencode/*`.
+Check the plan for unrecognized arguments. Only one `plan` runs at a time per PR.
+See the [CI orchestrator](../../../../.github/scripts/skill_eval/README.md#what-triggers-it)
+and [workflow](../../../../.github/workflows/skill-eval.yml).
 
 ### What you get back
 
-- **One PR comment per head commit**, updated live: header (head sha, run link), one table per skill with a cell per
-  case × backend — ⏳ queued · 🟢 running · ✅ PASS · ⚠️ PARTIAL · ❌ FAIL · ❔ NO-REPORT · ⛔ ERROR · 💥 launcher error
-  (failed before publishing) — each finished cell linking its report. Re-runs of the same commit (`cells=`,
-  `rerun-failed`, a re-trigger) rewrite that commit's comment; a run of a new commit posts a new comment, and the
-  earlier commits' comments stay as they were. Every comment lists the PR's earlier runs under "Previous runs on
-  this PR".
-- **Newest result per cell**: the comment always shows, for every cell, the newest result of the skill version
-  across runs — a partial run (`cells=`, `rerun-failed`) replaces only the cells it ran; every other cell keeps the
-  newest known result, picked up at each update even when a concurrent run published it; a cell with no result yet
-  reads `— not selected`; a cell's own older result is superseded by a newer run's result for that cell.
-- **A dashboard group per skill version**: `ci-pr<N>-<sha7>` of the first head that produced that skill
-  content (the skill directory's content hash). Harness-only commits land in the same group and replace cells;
-  a skill change opens a new group.
-- **Cache rule**: a cell is reused when the newest result for the same skill content is PASS or FAIL
+- **Same-repository PRs** — `announce` posts the initial plan. At completion,
+  `report` publishes the final results. The bot maintains one comment per head
+  commit. Follow the **GitHub Actions** link for live job progress. Evaluations
+  can continue even if the initial comment fails.
+- **Reading the matrix** — 🟢 first-attempt pass, 🟡 passed after correction,
+  ✅ passed without attempt data, 🔴 failed, 🟠 partial, ⚠️ no report, 💥 error,
+  ⏳ queued and `—` outside the selection. The ID beside a verdict is its
+  dashboard report ID. Large matrices show group IDs and keep individual
+  report IDs in the workflow artifacts.
+- **Dashboard groups** default to `ci-pr<N>-<sha7>` for a skill version.
+  Check the group for results across runs. Shared input changes can affect
+  version matching. A recorded change in evaluator image or configured agent
+  model can also prevent reuse.
+- **Cache rule** — the newest eligible result is reused for PASS or FAIL
   (`rerun-failed`: PASS only; `force`: never). NO-REPORT and ERROR cells always run again, at most three
   times for report-less failures ("three strikes"): after the third such result `rerun-failed` leaves the cell alone;
   a `force` run or an explicit `cells=<backend>/<case>` selection runs it again (`force cells=…` re-measures just that cell).
-- **Statuses**: as defined in SKILL.md § "How the evaluator judges your skill". `⛔ ERROR` with
+- **Statuses**: as defined in SKILL.md § "How the evaluator judges your skill". `💥 ERROR` with
   `failure_class: model_api` and "Budget has been exceeded" means the inference-hub key is out of budget —
   nothing about the skill.
 
@@ -97,17 +111,26 @@ budget before a campaign (the inference gateway's key-info endpoint, with the ke
 
 ## 2. Running locally
 
-Any host with docker, an NVIDIA GPU and the image can run one cell exactly as CI does. On the lease hosts the
-pieces are already in place (`~/cosmos-skill-eval-src`, `~/cosmos-skill-eval.env`, a checkout of this repository).
+Export `COSMOS_SKILL_EVAL_IMAGE` with the approved evaluator image tag or digest
+from the runner operator. The public YAML contains a placeholder. Set `SKILL_NAME`
+to the skill directory name and `CASE_ID` to an eval ID. Run from a reviewed
+repository root with Docker, an NVIDIA GPU, the launcher and its env file.
+The example publishes results by default. Use `--no-publish` for a private run.
 
 ```bash
-# one cell: <skill-checkout> is a checkout of this repository (the skill directory is mounted from it)
-~/cosmos-skill-eval-src/scripts/cosmos-skill-eval \
-  --env-file ~/cosmos-skill-eval.env \
-  --image "$(sed -n 's/^image: //p' .github/skill-eval.yml)" \
-  --skill-src ~/cosmos-framework \
-  --output-dir ~/my-run-claude-<case> \
-  eval /workspace/skill-source/.agents/skills/<skill-name> --backend claude --case <case>
+(
+  set -eu
+  case "${COSMOS_SKILL_EVAL_IMAGE:-}" in
+    ""|*set-COSMOS_SKILL_EVAL_IMAGE*)
+      echo "Export COSMOS_SKILL_EVAL_IMAGE with the approved evaluator image." >&2
+      exit 2 ;;
+  esac
+  : "${SKILL_NAME:?Set SKILL_NAME}" "${CASE_ID:?Set CASE_ID}"
+  ~/cosmos-skill-eval-src/scripts/cosmos-skill-eval \
+    --env-file ~/cosmos-skill-eval.env --image "$COSMOS_SKILL_EVAL_IMAGE" \
+    --skill-src "$(pwd -P)" --output-dir "$HOME/run-claude-$SKILL_NAME-$CASE_ID" \
+    eval "/workspace/skill-source/.agents/skills/$SKILL_NAME" --backend claude --case "$CASE_ID"
+)
 ```
 
 - `--env-file`: `NVIDIA_API_KEY` (inference hub), `HF_TOKEN`, `NGC_API_KEY`, `CURSOR_API_KEY` as the cases
@@ -130,14 +153,17 @@ pieces are already in place (`~/cosmos-skill-eval-src`, `~/cosmos-skill-eval.env
   one-run group). Open `group:` for this run's matrix; open `compare:`, which has B preselected, and pick A
   (`group:<id>`, `branch:<name>` or `run:<run_id>`) — or write the URL yourself (§ 3). The same values are in
   `published.json` beside `report.json` (`url`, `group_url`, `compare_url`, `s3_prefix`) for scripts.
-- Lease shortcut (generate-media only): `IMAGE=… OUT_PREFIX=loop ~/run-case.sh <backend> <case>` runs one
-  `cosmos3-inference-generate-media` cell detached with the docker-socket guard — the script names that skill directory;
-  copy and edit it for another skill. Outputs under `~/<prefix>-<backend>-<case>/`, log
-  `~/<prefix>-<backend>-<case>.log`. Run directories contain root-owned files (written from inside containers):
-  remove them with `sudo rm -rf`.
 - Never run two cells on the same GPU at once: every task container gets "GPU 0".
 
 ## 3. Reading the results
+
+Use the GitHub Actions link to follow jobs. The Actions run number and dashboard
+report ID are different. For detailed results, authorized reviewers can use
+their organization's evaluation dashboard over the required network or VPN.
+Obtain its address privately from a maintainer. Append `/runs/<run_id>/` for
+the report ID beside a verdict or `/skills/<skill>/groups/<group>/` for the
+group ID in the heading. Keep the address, report URLs and private transcripts
+out of public PRs, logs and attachments. Share IDs and a public-safe summary.
 
 - **Run page** `/runs/<run_id>/`: one tab per case × backend with the agent's `eval_report.md` (verdict,
   "First attempt: SUCCEEDED | FAILED", self-corrections), the transcript, the judge's assertion audit and
@@ -190,8 +216,8 @@ budget — and runs after their confirmation; nothing is pushed to the skill PR 
    budget — a decision for the owner; the alternative they may choose is the compare view's newest result per cell
    (`compare?a=branch:<skill PR branch>&b=branch:<fixes PR branch>`, § 3).
 6. **Describe**: the fix table (ID, problem, fix, where as `file:lines` permalinks at the head, evidence = the
-   affected cells' reports before the fix, result = the cells in the proof run) and the compare link in the fixes PR
-   body, plus the sentence that `eval/eval.config` is unchanged.
+   affected cells' report IDs before the fix, result = report IDs in the proof run). Include both group IDs
+   and state whether `eval/eval.config` changed.
 
 Worked example (PRs #324 → #327, October 2026): baseline group `ci-pr324-b50b766` 42/44 PASS, 14/44 first-attempt;
 the fixes were developed in five iterations of per-cell reruns (a failing cell is re-run alone after each fix, the

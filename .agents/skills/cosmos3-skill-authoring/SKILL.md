@@ -25,6 +25,27 @@ on the first attempt, for each of the four agent backends, on every runner class
 Self-corrections count against the skill. [cosmos3-inference-generate-media skill](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-generate-media/SKILL.md)
 is the worked example behind every rule in this file.
 
+## Before creating or moving a skill
+
+- Ping Christina Wang (`@christinayyw`) and Yao Xu (`@yaoxu-crypto`) first.
+  Share the use case, proposed location and relevant public sources so they
+  can check for overlap and coordinate publication.
+- Verify the source and redistribution rights for code, data, media and weights.
+  Check that every required repo, revision, model and dependency is publicly
+  released and document any access terms. Replace private dependencies with
+  tested public equivalents. Inspect source text, notebook outputs and assets
+  for internal references before copying. If rights or a runnable public path
+  are unclear, hold the affected material and ask its owner.
+- From the repository root, run
+  `python3 .agents/skills/cosmos3-skill-authoring/scripts/check_public.py "$SOURCE"`
+  with `SOURCE` set to a source file or directory. The offline scan checks
+  filenames, text and notebook content. Verify public availability and
+  merge status of pinned commits separately.
+- For each new or moved destination, coordinate a new `nvda.ws` link with the
+  maintainers. Replace affected references, including cookbook anchors, and
+  record the destination, short URL and corresponding analytics report in the
+  link register. Mark superseded mappings so earlier reports remain traceable.
+
 ## Skill directory structure
 
 ```
@@ -33,7 +54,7 @@ is the worked example behind every rule in this file.
 ├── eval/
 │   └── eval.config     # required for CI evaluation — see below
 ├── assets/             # vendored sample data the eval cases consume
-├── references/         # optional: sources migrated 1:1 (notebooks, READMEs) with marked skill notes
+├── references/         # optional: approved sources migrated 1:1 (notebooks, READMEs) with marked skill notes
 └── scripts/            # optional: deterministic helpers SKILL.md links to (shebang, executable)
 ```
 
@@ -53,7 +74,7 @@ Rules the automated static checks enforce (keep them green):
   score, visible as the dashboard's "Static" tile) — but the budget is never a
   reason to drop a pin, a prerequisite, a success signal or a recovery step.
   Keep the essential workflow, the worked example and every decision rule in
-  SKILL.md; put conditional detail, long notes and 1:1 migrated sources in
+  SKILL.md; put conditional detail, long notes and cleared source material in
   `references/` and link to them at the step where they matter — the worked
   example is held to the same budget, with its long notes under
   `references/`; put deterministic, repetitive operations in `scripts/`. One
@@ -118,9 +139,9 @@ forward workflow test; run them against the finished skill with a fresh agent.
 - **Scope and label**: every note names its variant and host class ("Variant 2
   only"; "on 80 GB GPUs"); every number says where it was measured and when
   ("one run" is not a benchmark); untested paths are "unverified — not a route".
-- **Keep migrated sources verbatim and mark what you add.** A `references/` file
-  migrated from a notebook or README keeps the source wording and headings;
-  every eval-derived addition sits next to the source text as a marked note
+- **Keep cleared source text verbatim and mark what you add.** A `references/` file
+  migrated from a notebook or README keeps the approved wording and headings.
+  Every eval-derived addition sits next to the source text as a marked note
   ("Skill note (not in the source): …"), and every deviation from the source
   is declared in the block that carries it and listed in the fixes PR.
 
@@ -251,13 +272,14 @@ Authoring rules:
   PASS / FAIL is the tester's own verdict; a first-attempt failure makes the
   first-attempt assertion fail (`first_attempt` = FAIL) even if a retry later
   succeeded — it does not change the cell status.
-- **Smoke data must be tiny — and vendored.** Use the ORIGINAL workload's
-  data, cut to 1–2 images/videos (or the smallest input the pipeline
+- **Smoke data must be tiny — and vendored.** Use the workload's
+  cleared data, cut to 1–2 images/videos (or the smallest input the pipeline
   accepts), and COPY those files into the skill's `assets/` directory. Never
   reference assets in another repository — source material may be retired
-  once a skill ships. If the original data is gated or unavailable, pick a
-  small open Hugging Face asset of the same modality and say so in the
-  prompt. Never require a multi-GB download for a smoke case.
+  once a skill ships. If bundling the original data is prohibited or
+  impractical, pick a small redistributable Hugging Face asset of the same
+  modality and say so in the prompt. Never require a multi-GB download for a
+  smoke case.
 - **Reference bundled data naturally and skill-relatively.** Prompts should
   read like a user task: "using the skill's bundled text2image prompt
   (assets/prompts/robot_draping.json)". The evaluator delivers the whole
@@ -290,42 +312,67 @@ Authoring rules:
 
 Full detail: [`references/running-the-eval.md`](references/running-the-eval.md).
 
-**GitHub CI (self-hosted H100 runners).** Nothing runs automatically. Two
-triggers: an owner, member or collaborator comments `/run-skill-eval [args]`
-on the PR — this fires only once the workflow file is on `main` (the comment
-runs `main`'s copy) — or someone dispatches the workflow with the same args
-(Actions → skill-eval → Run workflow, or
-`gh workflow run skill-eval.yml --ref <branch> -f pr_number=<N> -f scope=full|smoke -f args='<args>'`,
-which runs the copy on the branch you name): the dispatch is the way until the
-workflow is on `main`, and also the way to re-measure one cell
-(`force cells=<backend>/<case>`). No args: every touched skill with an
-`eval/eval.config`, all four backends; cells with a reusable result for the
-same skill content are reused. Args: `force` (run
-everything, reuse nothing — after a skill change you want fully re-measured),
-`rerun-failed` (only the cells that are not PASS), `smoke-only` (alias `smoke`;
-the CPU-only canary alone, a pipeline check — add `force`, otherwise cached
-canary cells are reused and nothing runs), `with-smoke` (the canary first, then
-the skills — the canary never runs unless asked for), `cells=<backend>/<case>,…`
-(only the matching cells; shell globs over `<backend>/<case>` or
-`<skill>/<backend>/<case>`), `group=<id>` (file the runs under that dashboard
-group).
-The run posts one live comment per head commit (case × backend table with report links; same-commit re-runs update it)
-and files the cells under the dashboard group `ci-pr<N>-<sha7>` of the skill
-version. Three runners, one cell each at a time: H100 PCIe 80 GB with 125 GiB
-host RAM, H100 SXM 80 GB with 251 GiB, H100 NVL 94 GB with 1 TB — a cell lands
-on any of them, so the skill must work on all three. An 11 × 4 matrix takes
-about two hours and roughly $100–130 of inference-hub budget (the
-`COSMOS_SKILL_EVAL_NVIDIA_API_KEY` secret); `ERROR` cells with `model_api`
-reasons are gateway or budget problems, not the skill.
+**GitHub CI (self-hosted H100 runners).** Skill eval is opt-in. Each trigger
+requires `write`, `maintain` or `admin` on this repository. Membership, read
+or triage access alone is insufficient. Obtain the skill owner's go-ahead and
+check the PR head before selecting one route.
 
-**Locally** (any docker + GPU host with the image; the CI runner hosts already
-have the launcher, env file and image):
+- **PR label** — `run-skill-eval` (default), `run-skill-eval-smoke` (canary only),
+  `run-skill-eval-failed` (non-PASS cells) or `run-skill-eval-force` (fresh full run).
+- **PR comment** — start the first line with `/run-skill-eval [args]`. This runs
+  the workflow on `main`. Owner, member or collaborator is only the initial filter.
+- **Manual dispatch** — Actions → skill-eval → Run workflow. Select the default
+  branch (`main`), PR number, scope (`full` or `smoke`) and optional args.
+
+On a fork PR, an authorized `/run-skill-eval` comment starts only a GitHub-hosted
+static review of changed eval configurations. Read the Actions summary. No fork
+code executes and no trigger can start a GPU run on the fork. A maintainer must
+review the complete diff at the exact SHA, cherry-pick only approved changes
+onto a branch in this repository, verify the diff and open a new PR. Request
+the GPU eval on that PR. Review again if the head changes. Never execute
+raw fork code locally or on a self-hosted runner.
+
+For same-repository PRs, the default run covers affected skills with an
+`eval/eval.config` across all four backends and reuses eligible results. Options include
+`force` (fresh results), `rerun-failed` (non-PASS cells), `smoke-only` (alias
+`smoke`, add `force` to bypass a cached canary), `with-smoke` (canary first),
+`cells=<backend>/<case>,…` (glob filters) and `group=<id>` (dashboard group).
+Use `force cells=<backend>/<case>` to re-measure one cell.
+
+The bot posts the initial plan and final results in one PR comment per head
+commit. Follow **GitHub Actions** for live progress. Public comments show
+verdicts, group IDs and individual report IDs. Keep dashboard addresses and
+private report links out of GitHub. With authorized access, connect to the
+required network or VPN and open the evaluation dashboard using the address
+provided privately by your maintainer. Use the group ID (`ci-pr<N>-<sha7>` by
+default) or the [report ID](references/running-the-eval.md#3-reading-the-results)
+to find the evidence. Ask a maintainer for a public summary if you lack access.
+
+Single-GPU
+cells can land on any runner class. Multi-GPU cells use the designated node.
+The worked 11 × 4 matrix took about two hours and $100–130 of inference-hub
+budget. For `ERROR` cells with `model_api` reasons, check the gateway and budget.
+
+**Locally.** Export `COSMOS_SKILL_EVAL_IMAGE` with the approved evaluator image tag or digest
+from the runner operator. The public YAML contains a placeholder. Set `SKILL_NAME`
+to the skill directory name and `CASE_ID` to an eval ID. Run from a reviewed
+repository root with Docker, an NVIDIA GPU, the launcher and its env file.
+The example publishes results by default. Use `--no-publish` for a private run.
 
 ```bash
-~/cosmos-skill-eval-src/scripts/cosmos-skill-eval --env-file ~/cosmos-skill-eval.env \
-  --image "$(sed -n 's/^image: //p' .github/skill-eval.yml)" --skill-src <checkout> \
-  --output-dir ~/run-claude-my-case \
-  eval /workspace/skill-source/.agents/skills/<skill-name> --backend claude --case <id>
+(
+  set -eu
+  case "${COSMOS_SKILL_EVAL_IMAGE:-}" in
+    ""|*set-COSMOS_SKILL_EVAL_IMAGE*)
+      echo "Export COSMOS_SKILL_EVAL_IMAGE with the approved evaluator image." >&2
+      exit 2 ;;
+  esac
+  : "${SKILL_NAME:?Set SKILL_NAME}" "${CASE_ID:?Set CASE_ID}"
+  ~/cosmos-skill-eval-src/scripts/cosmos-skill-eval \
+    --env-file ~/cosmos-skill-eval.env --image "$COSMOS_SKILL_EVAL_IMAGE" \
+    --skill-src "$(pwd -P)" --output-dir "$HOME/run-claude-$SKILL_NAME-$CASE_ID" \
+    eval "/workspace/skill-source/.agents/skills/$SKILL_NAME" --backend claude --case "$CASE_ID"
+)
 ```
 
 The env file supplies `NVIDIA_API_KEY` (required, never baked into the image;
@@ -333,7 +380,7 @@ the launcher prints where the key came from, never its value) and the case
 credentials; `COSMOS_EVAL_GROUP_ID=<group>` files the run under a dashboard
 group; `--no-publish` keeps it private. The container publishes by itself (S3
 upload + dashboard refresh) and ends with the links (`<dashboard>` below is the
-dashboard host named in the reference). Image `v20261030` and older print two
+configured dashboard host). Image `v20261030` and older print two
 lines: `[cosmos-eval] published: <dashboard>/runs/<run_id>/` and
 `[cosmos-eval] s3: s3://…/runs/<run_id>/`. Image `v20261031` and newer
 (evaluator 0.3.2) print four: `[cosmos-eval] group:
@@ -377,9 +424,9 @@ measured skill and its fixes stay reviewable apart (full detail:
    the gateway, a budget cap, a runner or an agent service is a rerun, not a fix.
 4. **Proof.** A forced full run on the fixes PR head, or, when the owner decides
    against spending it, the compare view's newest result per cell.
-5. **Describe.** The fix table (ID, problem, fix, where, evidence, result) and
-   the compare link in the fixes PR; the sentence that `eval/eval.config` is
-   unchanged.
+5. **Describe.** Include the fix table (ID, problem, fix, where, evidence,
+   result) with the before and after group IDs in the fixes PR. Confirm that
+   `eval/eval.config` is unchanged when that is true.
 
 Owner gates: each iteration — which cells to treat, which fix, which rerun, and
 any full run — is proposed to the skill owner and runs only after they confirm.
@@ -391,20 +438,38 @@ carries both to `main`.
 
 - Keep changes inside `.agents/skills/<skill-name>/` (plus docs the skill
   references). Don't touch other skills' layouts.
-- Sign off commits (`git commit -s`).
+- **Before each commit**, inspect the staged diff, new files and binary assets.
+  Review notebook cells, outputs, metadata, attachments, generated artifacts,
+  examples, eval fixtures and logs. Clear stale outputs. Remove secrets, internal
+  paths, buckets, hosts, endpoints, jobs, bug IDs, codenames, release-stage
+  wording, personal branches, non-public pins, review history and personal
+  or customer identifiers. Preserve required attribution. Confirm all
+  remaining material is cleared for release.
+- Run both checks before committing from the root of a **full checkout**.
+  `python3 ci/check_public_hygiene.py` applies the repository's CI rules to
+  tracked files on disk. Resolve new findings without changing the baseline.
+  `python3 .agents/skills/cosmos3-skill-authoring/scripts/check_public.py --staged`
+  checks the exact staged blobs. Exit 1 flags blocking findings and exit 2 means the
+  scan was incomplete. Resolve findings, re-stage and check again. Inspect
+  every review notice, even on exit 0. Binary content, Git LFS objects and files
+  over 32 MiB need manual review, as do retained notebook outputs and attachments.
+- Apply the same check to commit messages, branch names, public PR text,
+  attachments and report links. Cite the category and `file:line` without
+  repeating removed values. Keep sensitive provenance in a private record.
+  Sign off commits (`git commit -s`).
+- Open a draft PR per skill. Apply the `Skill` category label if authorized,
+  or ask a maintainer. This label does not start the eval.
 - PR description: what the skill does, which notebooks/use-cases each eval
   case covers, where the smoke data comes from, and the GPU footprint. For a
   fix PR: one table — ID, problem, fix applied, where (`file:lines` permalinks),
   evidence (the report of each affected cell before the fix, fatal vs
-  self-correction), result in the final run — plus the compare-view link and the
-  sentence that `eval/eval.config` is unchanged.
-- Trigger the eval (above); read every cell that is not PASS with first-attempt
-  PASS before asking for review.
-- Never publish: secrets or tokens, private endpoints, internal paths or
-  buckets, customer or individual identities, third-party material without
-  redistribution rights, internal log excerpts, or claims such as
-  "production-ready" without approved evidence. Keep internal detail in the
-  migration record or the PR, not in the skill.
+  self-correction), result in the final run — plus the group and report IDs.
+  State whether `eval/eval.config` changed.
+- With authorization, run the eval above or ask a maintainer to trigger it.
+  Review all failures and self-corrections. When ready for review, request
+  `christinayyw` and `yaoxu-crypto` as reviewers if authorized, or ask a
+  maintainer to do so. Exclude the PR author. Never self-review.
+  Report only claims supported by approved evidence.
 - When writing a skill as an agent: do not choose between conflicting sources,
   do not invent supported ranges or thresholds, do not declare a path verified
   without a run that shows it — ask, or write "unknown".

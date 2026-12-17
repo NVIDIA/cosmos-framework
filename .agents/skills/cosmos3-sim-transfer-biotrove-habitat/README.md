@@ -217,7 +217,7 @@ The habitat run uses `prepared/specs/biotrove_85278_seg.json` only.
 cd "$COSMOS_FRAMEWORK_DIR"
 source .venv/bin/activate
 export PATH="$HOME/.local/bin:$PATH"
-unset LD_LIBRARY_PATH
+# Keep CUDA compatibility libraries on the inherited library path.
 export COSMOS_TRAINING=0
 
 # Skill note (not in the source): the source also passed --condition-stream-encode. The inference entry point of

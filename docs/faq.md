@@ -306,7 +306,11 @@ python -m cosmos_framework.scripts.upsample_prompts -i "inputs/omni/*.json" -o o
 
 ### Batch inference resume
 
-Use unique sample names. Repeat the same file-based inference command to reuse matching successful receipts with complete artifacts. Use a fresh directory when changing settings, replacing inputs in place, benchmarking, or using older receipts.
+Use unique sample names. Repeating a file-based inference command regenerates outputs by default.
+
+To continue an interrupted run, add `--resume` and use the same output directory. In Python, pass `resume=True` to `run_inference` or `Inferencer.run`. The runner reuses a successful result only if its receipt matches the request and model and all listed files are present and nonempty. It retries failed samples and regenerates missing outputs. Benchmarks and profiling runs never skip work by reusing a result.
+
+If you change inputs or settings, or an older `sample_outputs.json` lacks `resume_key`, rerun without `--resume` to regenerate the results. Use a fresh output directory to keep earlier results or to download new content from an unchanged input URL.
 
 ### Generate all modalities at once
 
