@@ -14,7 +14,7 @@ Run from the repository root:
 
 ```bash
 python -m cosmos_framework.tools.data.sft.caption_from_video --video /data/videos -o /data/captions --server http://localhost:8000/v1
-python -m cosmos_framework.tools.data.sft.captions_to_sft_jsonl /data/captions /data/videos -o /data/sft.jsonl
+python -m cosmos_framework.tools.data.sft.captions_to_sft_jsonl --captions-dir /data/captions --videos-dir /data/videos -o /data/sft.jsonl
 python -m cosmos_framework.tools.data.sft.curator_to_sft_jsonl --help
 ```
 
