@@ -39,16 +39,19 @@ docker build \
   .
 ```
 
-Set your Hugging Face token and launch the container, which installs the dependencies:
+Run this block in Bash. If you need a token, create one with read access in your [Hugging Face settings](https://huggingface.co/settings/tokens). The container installs the dependencies on startup.
 
 ```bash
-# Set your Hugging Face token (https://huggingface.co/settings/tokens):
-export HF_TOKEN=<your_hf_token>
+if [[ -z "${HF_TOKEN:-}" ]]; then
+  read -r -s -p "Hugging Face token " HF_TOKEN
+  printf '\n'
+fi
+export HF_TOKEN
 
 docker run \
   -it \
   -e HF_HOME=/workspace/.cache/huggingface \
-  -e HF_TOKEN=$HF_TOKEN \
+  -e HF_TOKEN \
   --net host \
   --rm \
   --runtime nvidia \

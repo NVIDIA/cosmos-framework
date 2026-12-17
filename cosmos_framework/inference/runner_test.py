@@ -4088,16 +4088,44 @@ def test_resume_verified_samples_without_rewriting_results(tmp_path: Path, pipel
     first = runner.run_inference([request], out, pipeline=pipeline)
     receipt = out / "sample/sample_outputs.json"
     before = receipt.stat().st_mtime_ns
-    again = runner.run_inference([request], out, pipeline=pipeline)
+    again = runner.run_inference([request], out, pipeline=pipeline, resume=True)
     assert again == first
     assert len(pipeline.calls) == 1
     assert receipt.stat().st_mtime_ns == before
     old = receipt.read_bytes()
     with pytest.raises(ValueError, match="different request"):
-        runner.run_inference([_request(tmp_path, seed=10)], out, pipeline=pipeline)
+        runner.run_inference([_request(tmp_path, seed=10)], out, pipeline=pipeline, resume=True)
     with pytest.raises(ValueError, match="different request"):
-        runner.run_inference([request], out, pipeline=pipeline, quantization_fp8_granularity="per_tensor")
+        runner.run_inference([request], out, pipeline=pipeline, resume=True, quantization_fp8_granularity="per_tensor")
     assert receipt.read_bytes() == old and len(pipeline.calls) == 1
+
+
+def test_resume_retries_interrupted_video_overwrite(
+    tmp_path: Path, pipeline: RecordingPipeline, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    av = pytest.importorskip("av")
+    request = _request(tmp_path, seed=9, num_frames=5, num_outputs=2)
+    out = tmp_path / "out"
+    first = runner.run_inference([request], out, pipeline=pipeline)
+    video = out / "sample/0/vision.mp4"
+    prefix = video.read_bytes()[:16]
+    untouched = _output_inventory(out / "sample/1")
+
+    def interrupt(frames: Any, handle: Any, **kwargs: Any) -> None:
+        handle.write(prefix)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(media, "_write_video", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            runner.run_inference([request], out, pipeline=pipeline)
+    assert video.read_bytes() == prefix
+    repaired = runner.run_inference([request], out, pipeline=pipeline, resume=True)
+    assert repaired == first
+    assert [call["seed"] for call in pipeline.calls] == [[9], [10], [9], [9]]
+    assert _output_inventory(out / "sample/1") == untouched
+    with av.open(str(video)) as container:
+        assert sum(1 for _ in container.decode(video=0)) == 5
 
 
 def _image_downloads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -4145,8 +4173,8 @@ def test_url_inputs_and_generated_artifacts_must_not_alias(
     }
     first, second = (reasoner, image) if input_first else (image, reasoner)
 
-    def run(*requests: dict[str, Any]) -> list:
-        return runner.run_inference([_requests(tmp_path, *requests)], out, pipeline=multimodal)
+    def run(*requests: dict[str, Any], resume: bool = False) -> list:
+        return runner.run_inference([_requests(tmp_path, *requests)], out, pipeline=multimodal, resume=resume)
 
     original = [] if same_batch else run(first)
     if not same_batch:
@@ -4163,7 +4191,7 @@ def test_url_inputs_and_generated_artifacts_must_not_alias(
     assert _output_inventory(out) == before
     assert not list(out.glob(".pending-*"))
     if not same_batch:
-        assert run(first) == original
+        assert run(first, resume=True) == original
         assert _output_inventory(out) == before
     assert (len(multimodal.calls), len(multimodal.net.calls)) == calls
 
@@ -4183,7 +4211,7 @@ def test_url_inputs_allow_nonconflicting_nested_outputs(
     assert len(results) == 2 and all(result.status == "success" for result in results)
     before = _output_inventory(out)
     assert {Path("scene/inputs/vision.jpg"), Path("scene/inputs/vision.png")} <= before.keys()
-    assert runner.run_inference([path], out, pipeline=multimodal) == results
+    assert runner.run_inference([path], out, pipeline=multimodal, resume=True) == results
     assert _output_inventory(out) == before
     assert downloads == [url] and len(multimodal.calls) == len(multimodal.net.calls) == 1
 
@@ -4286,8 +4314,8 @@ def test_relative_url_resume_uses_absolute_paths(
     cli = tyro.cli(runner.InferenceArgs, args=["-i", str(request), "-o", "relative"])
     first = runner.run_inference(cli.input, cli.output, pipeline=multimodal)
     before = _output_inventory(cli.output)
-    assert runner.run_inference(cli.input, cli.output, pipeline=multimodal) == first
-    assert runner.run_inference(cli.input, cli.output.resolve(), pipeline=multimodal) == first
+    assert runner.run_inference(cli.input, cli.output, pipeline=multimodal, resume=True) == first
+    assert runner.run_inference(cli.input, cli.output.resolve(), pipeline=multimodal, resume=True) == first
     assert all(result.args["vision_path"] == str(tmp_path / "relative/sample/inputs/vision.png") for result in first)
     assert downloads == [url] and len(multimodal.net.calls) == num_outputs
     assert _output_inventory(cli.output) == before
@@ -4368,7 +4396,7 @@ def test_rejected_resume_keeps_original_inputs_and_setup(
         request = _request(
             tmp_path, model_mode="reasoner", prompt="Describe.", vision_path=f"https://example.org/{color}.png"
         )
-        return runner.run_inference([request], out, pipeline=multimodal, **options)
+        return runner.run_inference([request], out, pipeline=multimodal, resume=True, **options)
 
     first = run("red")
     before = _output_inventory(out)
@@ -4412,13 +4440,13 @@ def test_resume_rejects_changed_image_at_same_path(tmp_path: Path, multimodal: R
     first = runner.run_inference([request], out, pipeline=multimodal)
     assert first[0].status == "success"
     before = (out / "sample/sample_outputs.json").read_bytes()
-    assert runner.run_inference([request], out, pipeline=multimodal) == first
+    assert runner.run_inference([request], out, pipeline=multimodal, resume=True) == first
     original = image.stat()
     Image.new("RGB", (8, 6), "blue").save(image, compress_level=0)
     os.utime(image, ns=(original.st_atime_ns, original.st_mtime_ns))
     assert image.stat().st_size == original.st_size
     with pytest.raises(ValueError, match="different request"):
-        runner.run_inference([request], out, pipeline=multimodal)
+        runner.run_inference([request], out, pipeline=multimodal, resume=True)
     assert len(multimodal.net.calls) == 1
     assert (out / "sample/sample_outputs.json").read_bytes() == before
 
@@ -4445,12 +4473,12 @@ def test_resume_rejects_replaced_local_shard(tmp_path: Path, pipeline: Recording
     out = tmp_path / "out"
     request = _request(tmp_path, seed=5)
     first = runner.run_inference([request], out, pipeline=pipeline)
-    assert runner.run_inference([request], out, pipeline=pipeline) == first
+    assert runner.run_inference([request], out, pipeline=pipeline, resume=True) == first
     replacement = tmp_path / "replacement"
     replacement.write_bytes(b"other")
     replacement.replace(shard)
     with pytest.raises(ValueError, match="different request"):
-        runner.run_inference([request], out, pipeline=pipeline)
+        runner.run_inference([request], out, pipeline=pipeline, resume=True)
     assert len(pipeline.calls) == 1
 
 
@@ -4459,12 +4487,12 @@ def test_resume_missing_artifacts_and_retry_errors(tmp_path: Path, pipeline: Rec
     request = _request(tmp_path, seed=9, num_outputs=2)
     runner.run_inference([request], out, pipeline=pipeline)
     (out / "sample/1/vision.jpg").unlink()
-    again = runner.run_inference([request], out, pipeline=pipeline)
+    again = runner.run_inference([request], out, pipeline=pipeline, resume=True)
     assert [call["seed"] for call in pipeline.calls] == [[9], [10], [10]]
     assert [r.args["seed"] for r in again] == [9, 10]
     receipt = out / "sample/0/sample_outputs.json"
     receipt.write_text(json.dumps(dict(json.loads(receipt.read_text()), status="error")))
-    runner.run_inference([request], out, pipeline=pipeline)
+    runner.run_inference([request], out, pipeline=pipeline, resume=True)
     assert [call["seed"] for call in pipeline.calls] == [[9], [10], [10], [9]]
 
 
