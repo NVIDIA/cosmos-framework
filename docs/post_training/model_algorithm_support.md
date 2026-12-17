@@ -1,5 +1,9 @@
 # Model and algorithm support
 
+Start with [Choose a training path](choose_path.md) to pick a workflow.
+For post-training launcher commands, configuration examples and checkpoint
+handling, use the [posttrain guide](../posttrain/README.md).
+
 Use the matrix to choose a model and training method, then follow a linked recipe or adapt the closest example. **Support and recipe availability are separate:** an existing model/algorithm core counts as supported even when configuration, launch scripts or data wiring still need adaptation.
 
 ## Support matrix

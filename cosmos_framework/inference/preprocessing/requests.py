@@ -1201,3 +1201,12 @@ class SampleOutputs(ArgsBase):
 
     def map_files(self, func: Callable[[Path], Path]) -> Self:
         return self.model_copy(update={"outputs": [output.map_files(func) for output in self.outputs]})
+
+
+def write_sample_result(directory: Path, result: SampleOutputs, resume_key: str | None) -> None:
+    """Atomically publish the same receipt for every inference route."""
+    result.resume_key = resume_key
+    receipt = directory / "sample_outputs.json"
+    temp = receipt.with_suffix(".json.tmp")
+    temp.write_text(result.model_dump_json())
+    temp.replace(receipt)

@@ -2,9 +2,15 @@
 
 ## Unreleased
 
-- New features
-
-- Breaking changes
+- The public package now follows the Framework source layout. For direct
+  Python imports, consult the [package map](docs/code_structure.md).
+- File-based inference regenerates outputs by default. Pass `--resume` to
+  reuse successful outputs with matching receipts. Use a fresh output
+  directory when changing the number of outputs or comparing runs.
+- For checkpoint migration, keep the original run configuration with its
+  DCP checkpoint. Follow the [export instructions](docs/training.md) before
+  using a trained checkpoint for inference. A previous training run's DCP
+  directory and an exported model directory serve different purposes.
 
 ## 1.2.2 (May 14, 2026)
 

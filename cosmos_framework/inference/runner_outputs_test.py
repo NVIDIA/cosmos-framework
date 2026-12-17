@@ -257,19 +257,132 @@ def test_cli_rejects_invalid_options_before_creating_any_file(
     assert not out.exists()
 
 
+@pytest.mark.parametrize("benchmark", [False, True])
+def test_reruns_regenerate_by_default_even_with_a_legacy_receipt(
+    tmp_path: Path, pipeline: RecordingPipeline, benchmark: bool
+) -> None:
+    out = tmp_path / "out"
+
+    def generate(seed: int):
+        return runner.run_inference([_request(tmp_path, seed=seed)], out, pipeline=pipeline, benchmark=benchmark)[0]
+
+    first = generate(9)
+    assert generate(9) == first
+    assert len(pipeline.calls) == 2
+    receipt = out / "sample/sample_outputs.json"
+    legacy = json.loads(receipt.read_text())
+    del legacy["resume_key"]
+    receipt.write_text(json.dumps(legacy))
+    assert generate(9) == first
+    changed = generate(10)
+    assert changed.args["seed"] == 10
+    assert changed.resume_key and json.loads(receipt.read_text())["args"]["seed"] == 10
+    assert [call["seed"] for call in pipeline.calls] == [[9], [9], [9], [10]]
+
+
+@pytest.mark.parametrize(("original", "retry"), [(1, 2), (2, 1), (3, 2)])
+def test_default_rerun_can_change_output_count_without_replacing_inputs(
+    tmp_path: Path, pipeline: RecordingPipeline, original: int, retry: int
+) -> None:
+    out = tmp_path / "out"
+    first = _request(tmp_path, seed=9, num_outputs=original)
+    assert len(runner.run_inference([first], out, pipeline=pipeline)) == original
+    before = {p: p.read_bytes() for p in out.rglob("*") if p.is_file()}
+    changed = _request(tmp_path, seed=9, num_outputs=retry)
+    with pytest.raises(ValueError, match="successful"):
+        runner.run_inference([changed], out, pipeline=pipeline, resume=True)
+    assert len(pipeline.calls) == original
+    assert {p: p.read_bytes() for p in out.rglob("*") if p.is_file()} == before
+
+    results = runner.run_inference([changed], out, pipeline=pipeline)
+    assert len(results) == retry
+    assert len(pipeline.calls) == original + retry
+    for index, result in enumerate(results):
+        directory = out / "sample" if retry == 1 else out / "sample" / str(index)
+        assert result.status == "success" and result.args["seed"] == 9 + index
+        assert result.outputs[0].files == [directory / "vision.jpg"]
+        assert (directory / "vision.jpg").stat().st_size
+        assert json.loads((directory / "sample_outputs.json").read_text())["resume_key"] == result.resume_key
+
+
+def test_resume_ignores_checkpoint_metadata_only_changes(
+    tmp_path: Path, pipeline: RecordingPipeline, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cosmos_framework.inference import inferencer
+
+    shard = pipeline.snapshot.path / "model.safetensors"
+    shard.write_bytes(b"first")
+    out = tmp_path / "out"
+    request = _request(tmp_path, seed=9)
+    first = runner.run_inference([request], out, pipeline=pipeline)
+    original = inferencer._checkpoint_files
+
+    def after_read(snapshot: Any, checkpoint: str | Path):
+        for *metadata, ctime in original(snapshot, checkpoint):
+            yield (*metadata, ctime + 1)
+
+    # Some shared filesystems update ctime on the first read with no change to mtime or content.
+    monkeypatch.setattr(inferencer, "_checkpoint_files", after_read)
+    assert runner.run_inference([request], out, pipeline=pipeline, resume=True) == first
+    stamp = shard.stat().st_mtime_ns
+    shard.write_bytes(b"other")
+    os.utime(shard, ns=(stamp, stamp + 2_000_000_000))
+    with pytest.raises(ValueError, match="different request"):
+        runner.run_inference([request], out, pipeline=pipeline, resume=True)
+    assert len(pipeline.calls) == 1
+
+
+def test_resume_keeps_resolved_hub_revision_after_loading(
+    tmp_path: Path, pipeline: RecordingPipeline, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    from cosmos_framework.inference import inferencer
+    from cosmos_framework.inference.loading import pipeline as loading_pipeline
+
+    resolved = replace(pipeline.snapshot, revision="a" * 40)
+    monkeypatch.setattr(inferencer.DiffusersSnapshot, "from_pretrained", lambda *args, **kwargs: resolved)
+
+    def load(source: Path, **options: Any) -> RecordingPipeline:
+        # Loading an already resolved local snapshot can only retain a revision the owner forwards.
+        assert source == resolved.path
+        pipeline.snapshot = replace(resolved, revision=options.get("revision"))
+        return pipeline
+
+    monkeypatch.setattr(loading_pipeline, "load_mot_inference", load)
+    owner = inferencer.Inferencer("nvidia/Cosmos3-Nano", device="cpu", local_files_only=True)
+    request, out = _request(tmp_path), tmp_path / "out"
+    first = owner.run([request], out)
+    assert owner.run([request], out, resume=True) == first
+    assert len(pipeline.calls) == 1
+
+
+def test_cli_resume_is_opt_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    options = []
+    monkeypatch.setattr(runner, "init_cli_logging", lambda directory: None)
+    monkeypatch.setattr(runner, "run_inference", lambda *args, **kwargs: options.append(kwargs["resume"]) or [])
+    argv = ["inference", "-i", str(_request(tmp_path)), "-o", str(tmp_path / "out")]
+    for flags in ([], ["--resume"], ["--no-resume"]):
+        monkeypatch.setattr(sys, "argv", [*argv, *flags])
+        runner.main()
+    assert options == [False, True, False]
+
+
 def test_benchmark_validates_prior_receipt_but_never_skips_measured_passes(
     tmp_path: Path, pipeline: RecordingPipeline
 ) -> None:
     request, out = _request(tmp_path), tmp_path / "out"
     plain = runner.run_inference([request], out, pipeline=pipeline)[0]
     assert plain.resume_key and len(pipeline.calls) == 1
-    measured = runner.run_inference([request], out, pipeline=pipeline, benchmark=True, warmup=1, num_iterations=2)[0]
+    measured = runner.run_inference(
+        [request], out, pipeline=pipeline, resume=True, benchmark=True, warmup=1, num_iterations=2
+    )[0]
     assert measured.resume_key == plain.resume_key and len(pipeline.calls) == 4
-    assert runner.run_inference([request], out, pipeline=pipeline)[0] == plain
+    assert runner.run_inference([request], out, pipeline=pipeline, resume=True)[0] == plain
     before = {path: path.read_bytes() for path in out.rglob("*") if path.is_file()}
     with pytest.raises(ValueError, match="different request"):
         runner.run_inference(
-            [request], out, pipeline=pipeline, benchmark=True, quantization_fp8_granularity="per_tensor"
+            [request], out, pipeline=pipeline, resume=True, benchmark=True, quantization_fp8_granularity="per_tensor"
         )
     assert len(pipeline.calls) == 4
     assert before == {path: path.read_bytes() for path in out.rglob("*") if path.is_file()}

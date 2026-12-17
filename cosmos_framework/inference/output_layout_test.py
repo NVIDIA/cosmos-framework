@@ -70,3 +70,11 @@ def test_output_index_dir_without_a_receipt_keeps_the_index_reading(tmp_path):
     assert is_output_index_dir(bare)
     (bare / SAMPLE_RECEIPT).write_text(json.dumps({"seed": 1}))
     assert is_output_index_dir(bare)
+
+
+@pytest.mark.parametrize("receipt", ["null", "[]", "42", '"sample"'])
+def test_non_object_receipt_preserves_index_fallback(tmp_path: Path, receipt: str) -> None:
+    directory = tmp_path / "sample" / "0"
+    directory.mkdir(parents=True)
+    (directory / SAMPLE_RECEIPT).write_text(receipt)
+    assert is_output_index_dir(directory)
