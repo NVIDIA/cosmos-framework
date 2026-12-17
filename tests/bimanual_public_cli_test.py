@@ -22,13 +22,12 @@ class BimanualPublicCliTests(unittest.TestCase):
 
             import tyro
 
-            from cosmos_framework.inference.args import ModelMode
-            from cosmos_framework.inference.common.args import tyro_cli
-            from cosmos_framework.scripts.inference import InferenceArgs
-            from cosmos_framework.utils.flags import TRAINING
+            from cosmos_framework.configs.core.flags import TRAINING
+            from cosmos_framework.inference.preprocessing.omni_requests import ModelMode
+            from cosmos_framework.inference.runner import InferenceArgs
 
             assert not TRAINING
-            args = tyro_cli(
+            args = tyro.cli(
                 InferenceArgs,
                 args=[
                     '-i', os.environ['BIMANUAL_TEST_INPUT_MANIFEST'],
@@ -40,15 +39,13 @@ class BimanualPublicCliTests(unittest.TestCase):
                     '--no-use-torch-compile', '--no-diffusion-cache', '--no-guardrails',
                     '--video-save-quality=4',
                 ],
-                config=(tyro.conf.OmitArgPrefixes, tyro.conf.CascadeSubcommandArgs,
-                        tyro.conf.OmitSubcommandPrefixes),
             )
-            sample = args.setup.sample_overrides
+            sample = args.sample
             assert (sample.image_size, sample.num_steps, sample.video_save_quality) == (480, 4, 4)
             assert sample.action_chunk_size is None and sample.num_frames is None
             assert sample.domain_name is None and sample.action_path is None
             assert sample.model_mode == ModelMode.FORWARD_DYNAMICS
-            rows = type(sample).from_files(args.input_files, overrides=sample)
+            rows = type(sample).from_files(args.input, overrides=sample)
             assert [(row.domain_name, row.action_chunk_size, row.num_frames) for row in rows] == [
                 ('agibotworld', 4, 5), ('xdof_yam', 900, 901), ('hand_pose', 1800, 1801),
             ]

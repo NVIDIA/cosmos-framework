@@ -449,3 +449,139 @@ def test_prepared_batch_preserves_sound_decode_and_conditioned_prefix(
     assert torch.equal(decoded[0], expected) and torch.equal(audio, original_audio)
     assert data["sound"][0] is audio and plan.condition_frame_indexes_sound == prefix
     assert not (tmp_path / "out").exists()
+
+
+def test_registered_modes_ship_modality_defaults() -> None:
+    from cosmos_framework.inference.preprocessing.omni_requests import ModelMode, _load_modality_defaults
+
+    for mode in ModelMode:
+        assert _load_modality_defaults(mode.value)
+    assert _load_modality_defaults("policy")["num_steps"] == 10
+
+
+def test_audio_image2video_cli_uses_the_supplied_image_and_complete_audio_track(
+    tmp_path: Path, pipeline: SoundRecordingPipeline
+) -> None:
+    import wave
+
+    import tyro
+    from PIL import Image
+
+    image = tmp_path / "image.jpg"
+    Image.new("RGB", (256, 256), (80, 40, 60)).save(image)
+    audio = tmp_path / "tone.wav"
+    with wave.open(str(audio), "wb") as clip:
+        clip.setparams((1, 2, SAMPLE_RATE // 2, 0, "NONE", ""))
+        clip.writeframes(b"\x00\x40" * 2400)
+    path = _request(tmp_path, model_mode="audio_image2video", vision_path=str(image), num_frames=NUM_FRAMES)
+    args = tyro.cli(
+        runner.InferenceArgs, args=["-i", str(path), "-o", str(tmp_path / "out"), "--sound-path", str(audio)]
+    )
+    (result,) = runner.run_inference(args.input, args.output, pipeline=pipeline, sample_overrides=args.sample, debug=True)
+    assert result.status == "success"
+    (call,) = pipeline.calls
+    assert call["conditioning_images"][0] is not None
+    (sound,) = call["sound"]
+    waveform = sound["audio"]
+    assert waveform.shape == (2, PLACEHOLDER_SAMPLES)
+    assert torch.equal(waveform[0], waveform[1])
+    assert torch.allclose(waveform[:, 100:4500], torch.full((2, 4400), 0.5), atol=0.002)
+    assert not waveform[:, 4800:].any()
+    assert sound["condition_frame_indexes_sound"] == list(range(-(-PLACEHOLDER_SAMPLES // HOP)))
+    assert pipeline.decoded == []
+    _, data, output = _dumps(tmp_path / "out" / "sample")
+    assert data["sequence_plan"][0].condition_frame_indexes_vision == [0]
+    assert torch.equal(waveform, output["sound"])
+
+
+@pytest.mark.parametrize("partial_on_write", [False, True])
+def test_audio_image2video_resume_is_stable_across_partial_url_cache_hits(
+    tmp_path: Path, pipeline: SoundRecordingPipeline, monkeypatch: pytest.MonkeyPatch, partial_on_write: bool
+) -> None:
+    import wave
+
+    from PIL import Image
+
+    from cosmos_framework.inference.preprocessing import requests
+
+    image, audio = "https://example.org/frame.jpg", "https://example.org/tone.wav"
+    downloads = []
+
+    def download(url: str, path: Path) -> None:
+        downloads.append(url)
+        if url == image:
+            Image.new("RGB", (256, 256), (80, 40, 60)).save(path)
+        else:
+            assert url == audio
+            with wave.open(str(path), "wb") as clip:
+                clip.setparams((1, 2, SAMPLE_RATE // 2, 0, "NONE", ""))
+                clip.writeframes(b"\x00\x40" * 2400)
+
+    monkeypatch.setattr(requests, "_download_file_url", download)
+    path = _request(
+        tmp_path, model_mode="audio_image2video", vision_path=image, sound_path=audio, num_frames=NUM_FRAMES, seed=4
+    )
+    out = tmp_path / "out"
+    (result,) = runner.run_inference([path], out, pipeline=pipeline)
+    assert result.status == "success" and result.resume_key
+    # Only the image must be staged again. Its temporary path sorts before the cached audio.
+    (out / "sample/inputs/vision.jpg.meta").unlink()
+    if partial_on_write:
+        (regenerated,) = runner.run_inference([path], out, pipeline=pipeline)
+        assert regenerated.resume_key == result.resume_key
+    assert runner.run_inference([path], out, pipeline=pipeline, resume=True) == [result]
+    assert downloads.count(audio) == 1 and downloads.count(image) == 2
+    assert len(pipeline.calls) == 1 + int(partial_on_write)
+
+
+def test_audio_image2video_requires_both_inputs(tmp_path: Path, pipeline: SoundRecordingPipeline) -> None:
+    from PIL import Image
+
+    image = tmp_path / "image.jpg"
+    Image.new("RGB", (256, 256)).save(image)
+    path = _request(tmp_path, model_mode="audio_image2video", vision_path=str(image), num_frames=NUM_FRAMES)
+    with pytest.raises(ValueError, match="sound_path"):
+        runner.run_inference([path], tmp_path / "out", pipeline=pipeline)
+    path = _request(tmp_path, model_mode="audio_image2video", sound_path=str(image), num_frames=NUM_FRAMES)
+    with pytest.raises(ValueError, match="vision_path"):
+        runner.run_inference([path], tmp_path / "out2", pipeline=pipeline)
+    assert not pipeline.calls
+
+
+@pytest.mark.parametrize("kind", ["full", "decoder", "missing", "shape", "partial_encoder"])
+def test_published_avae_requires_every_tensor_of_every_present_component(tmp_path: Path, kind: str) -> None:
+    from safetensors.torch import save_file
+
+    from cosmos_framework.inference.codecs.avae import load_avae_weights
+
+    # A single decoder block under the native hierarchy. Use the public layout on disk.
+    model = torch.nn.Module()
+    model.encoder = torch.nn.Linear(2, 2)
+    model.decoder = torch.nn.Module()
+    block = torch.nn.Module()
+    block.layers = torch.nn.ModuleList([torch.nn.Linear(2, 2)])
+    model.decoder.layers = torch.nn.ModuleList([torch.nn.Identity(), block])
+    weights = {"decoder.block.0.snake1.weight": torch.ones(2, 2), "decoder.block.0.snake1.bias": torch.ones(2)}
+    if kind in ("full", "partial_encoder"):
+        weights["encoder.weight"] = torch.ones(2, 2)
+    if kind == "full":
+        weights["encoder.bias"] = torch.zeros(2)
+    if kind == "shape":
+        weights["decoder.block.0.snake1.weight"] = torch.ones(2, 3)
+    if kind == "missing":
+        del weights["decoder.block.0.snake1.weight"]
+    path = tmp_path / "audio.safetensors"
+    save_file(weights, path)
+    if kind in ("missing", "shape", "partial_encoder"):
+        with pytest.raises(RuntimeError, match="Missing key|size mismatch"):
+            load_avae_weights(model, path)
+        return
+    load_avae_weights(model, path)
+    assert torch.equal(block.layers[0](torch.ones(2)), torch.full((2,), 3.0))
+    if kind == "decoder":
+        assert not list(model.encoder.parameters())
+        model.encoder.remove_weight_norm()
+        with pytest.raises(RuntimeError, match="decoder-only"):
+            model.encoder(torch.ones(2))
+    else:
+        assert torch.equal(model.encoder(torch.ones(2)), torch.full((2,), 2.0))

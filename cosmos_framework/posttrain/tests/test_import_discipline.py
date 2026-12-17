@@ -46,8 +46,11 @@ import pytest
 
 from cosmos_framework.posttrain.embodied import plugin_surface
 
-#: Repo root -- four levels up from cosmos_framework/posttrain/tests/.
-_REPO = Path(__file__).resolve().parents[4]
+#: Repo root -- resolved across both standalone cosmos-framework and monorepo layouts.
+_REPO = next(
+    (p for p in Path(__file__).resolve().parents if (p / ".git").exists()),
+    Path(__file__).resolve().parents[4 if Path(__file__).resolve().parents[2].name == "cosmos3" else 3],
+)
 
 _PKG = "cosmos_framework.posttrain"
 

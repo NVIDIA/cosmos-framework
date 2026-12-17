@@ -425,6 +425,7 @@ def run_inference(
     optimize_multiview_raw_pixel_memory: bool | None = None,
     pipeline: InferenceExecutionPort | None = None,
     keep_going: bool = False,
+    resume: bool = False,
     skip_invalid_samples: bool = False,
     guardrails: bool = False,
     offload_guardrail_models: bool = False,
@@ -564,6 +565,7 @@ def run_inference(
         sample_overrides=sample_overrides,
         optimize_multiview_raw_pixel_memory=optimize_multiview_raw_pixel_memory,
         keep_going=keep_going,
+        resume=resume,
         skip_invalid_samples=skip_invalid_samples,
         guardrails=guardrails,
         offload_guardrail_models=offload_guardrail_models,
@@ -618,6 +620,9 @@ class InferenceArgs:
     local_files_only: bool = False
     keep_going: bool = False
     """If True, record per-sample errors as ``status='error'`` outputs and continue instead of raising them."""
+    resume: bool = False
+    """Reuse verified matching file outputs and retry missing or failed samples. By default, reruns regenerate.
+    Timing runs always execute every pass. With --resume, mismatched or unverified successes require a fresh directory."""
     skip_invalid_samples: bool = False
     """If True, skip samples whose modality (e.g. action, sound) is not supported by the
     loaded model and emit a ``status='skip'`` output instead of raising. Useful for tests
@@ -765,7 +770,8 @@ def init_cli_logging(output_dir: Path) -> None:
     from cosmos_framework.runtime.launch import script_init
 
     script_init._init_log_console()
-    script_init.init_output_dir(output_dir)
+    # The CLI starts logging before request validation. A rejected rerun must not truncate prior logs.
+    script_init.init_output_dir(output_dir, resume=(output_dir / "setup_args.json").is_file())
 
 
 PLATEAU_SCHEDULE_OVERRIDE = "model.config.rectified_flow_inference_config.plateau_schedule="
@@ -803,6 +809,7 @@ def main() -> None:
         sample_overrides=args.sample,
         optimize_multiview_raw_pixel_memory=args.optimize_multiview_raw_pixel_memory,
         keep_going=args.keep_going,
+        resume=args.resume,
         skip_invalid_samples=args.skip_invalid_samples,
         guardrails=args.guardrails,
         offload_guardrail_models=args.offload_guardrail_models,

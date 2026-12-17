@@ -99,9 +99,24 @@ def native_avae_state_dict(published: Mapping[str, torch.Tensor]) -> dict[str, t
     return native
 
 
+class _UnavailableEncoder(torch.nn.Module):
+    """Decoder-only releases cannot condition on audio. Never expose an uninitialized encoder."""
+
+    def forward(self, audio: torch.Tensor) -> torch.Tensor:
+        raise RuntimeError("This decoder-only AVAE checkpoint cannot encode audio. Use a full audio tokenizer.")
+
+    def remove_weight_norm(self) -> None:
+        """The generator calls this on both halves. This one has no parameters."""
+
+
 def load_avae_weights(model: torch.nn.Module, path: str | Path) -> None:
-    """Load the published safetensors into the native generator; every tensor must map and nothing may be missing."""
-    model.load_state_dict(native_avae_state_dict(load_file(str(path))), strict=True)
+    """Strictly load a full codec or a published decoder-only codec such as Super-Text2Image."""
+    weights = native_avae_state_dict(load_file(str(path)))
+    if not any(name.startswith("encoder.") for name in weights):
+        # Remove the encoder itself, not just its keys from the strictness check. If even one
+        # encoder weight was published, the full encoder must be present and loadable.
+        model.encoder = _UnavailableEncoder()
+    model.load_state_dict(weights, strict=True)
 
 
 class AVAEAudioCodec(AVAEAdapter):

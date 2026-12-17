@@ -1510,3 +1510,35 @@ def test_truncated_cached_weights_rejected_offline_and_online_pinned_shortcut(
         monkeypatch.setenv("HF_ENDPOINT", "http://127.0.0.1:1")
         with pytest.raises(requests.exceptions.ConnectionError):
             CheckpointDirHf(repository="org/mock-model", revision=_SHA_B).download()
+
+
+def test_hf_cli_project_points_to_surviving_checkpoint_hf_cli_without_sdk_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    expected_project = Path(checkpoint_db.__file__).resolve().parents[1] / "checkpoint" / "hf_cli"
+    assert checkpoint_db._HF_CLI_PROJECT == expected_project
+    assert (checkpoint_db._HF_CLI_PROJECT / "pyproject.toml").is_file()
+    assert (checkpoint_db._HF_CLI_PROJECT / "uv.lock").is_file()
+
+    fake_uv = tmp_path / "fake_uv"
+    fake_uv.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, pathlib, sys\n"
+        "args = sys.argv[1:]\n"
+        "proj = pathlib.Path(args[args.index('--project') + 1])\n"
+        "assert (proj / 'pyproject.toml').is_file(), f'missing {proj}/pyproject.toml'\n"
+        "assert (proj / 'uv.lock').is_file(), f'missing {proj}/uv.lock'\n"
+        "assert '--locked' in args\n"
+        "c_idx = args.index('-c')\n"
+        "marker = pathlib.Path(args[c_idx + 2])\n"
+        "marker.write_bytes(b'1')\n"
+        "print(json.dumps({'path': '/cli/downloaded'}))\n",
+        encoding="utf-8",
+    )
+    fake_uv.chmod(0o755)
+    monkeypatch.setattr(checkpoint_db, "_iter_uv_candidates", lambda: [str(fake_uv)])
+    result = checkpoint_db._transfer_with_cli_or_sdk(
+        ["org/mock-model"],
+        sdk_transfer=lambda: (_ for _ in ()).throw(AssertionError("SDK fallback must not mask missing hf_cli project")),
+    )
+    assert result == "/cli/downloaded"

@@ -6,9 +6,659 @@
       "cosmos_framework.model._base"
     ],
     [
+      "cosmos_framework/checkpoint/formats/safetensors_loader_indexed_test.py",
+      "shallow-checkout-parents",
+      "line 32: parents[4] > repo_root parents[3]"
+    ],
+    [
       "cosmos_framework/configs/base/config.py",
       "broken-import",
       "cosmos_framework.callbacks.one_logger"
+    ],
+    [
+      "cosmos_framework/datasets/generator/lance/av_drive_exclusion.py",
+      "shallow-checkout-parents",
+      "line 40: parents[6] > repo_root parents[4]"
+    ],
+    [
+      "cosmos_framework/inference/__main__.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/action.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.callbacks.wandb"
+    ],
+    [
+      "cosmos_framework/inference/action.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.logging.wandb"
+    ],
+    [
+      "cosmos_framework/inference/action.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/ar_dispatch.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/args.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.callbacks.wandb"
+    ],
+    [
+      "cosmos_framework/inference/args.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.logging.wandb"
+    ],
+    [
+      "cosmos_framework/inference/args.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/camera.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.callbacks.wandb"
+    ],
+    [
+      "cosmos_framework/inference/camera.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.logging.wandb"
+    ],
+    [
+      "cosmos_framework/inference/camera.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/common/args.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.callbacks.wandb"
+    ],
+    [
+      "cosmos_framework/inference/common/args.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.logging.wandb"
+    ],
+    [
+      "cosmos_framework/inference/common/args.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/common/inference.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.callbacks.wandb"
+    ],
+    [
+      "cosmos_framework/inference/common/inference.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.logging.wandb"
+    ],
+    [
+      "cosmos_framework/inference/common/inference.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/dataset.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.callbacks.wandb"
+    ],
+    [
+      "cosmos_framework/inference/dataset.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.logging.wandb"
+    ],
+    [
+      "cosmos_framework/inference/dataset.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/dataset_samples.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.callbacks.wandb"
+    ],
+    [
+      "cosmos_framework/inference/dataset_samples.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.logging.wandb"
+    ],
+    [
+      "cosmos_framework/inference/dataset_samples.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/fixtures/script.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.callbacks.wandb"
+    ],
+    [
+      "cosmos_framework/inference/fixtures/script.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.logging.wandb"
+    ],
+    [
+      "cosmos_framework/inference/fixtures/script.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/inference.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.callbacks.wandb"
+    ],
+    [
+      "cosmos_framework/inference/inference.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.logging.wandb"
+    ],
+    [
+      "cosmos_framework/inference/inference.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/inferencer.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/joint_sensor_dispatch.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/lidar_transfer.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.callbacks.wandb"
+    ],
+    [
+      "cosmos_framework/inference/lidar_transfer.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.logging.wandb"
+    ],
+    [
+      "cosmos_framework/inference/lidar_transfer.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/loading/compile.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/loading/pipeline.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/model.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.callbacks.wandb"
+    ],
+    [
+      "cosmos_framework/inference/model.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.logging.wandb"
+    ],
+    [
+      "cosmos_framework/inference/model.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/multiview.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.callbacks.wandb"
+    ],
+    [
+      "cosmos_framework/inference/multiview.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.logging.wandb"
+    ],
+    [
+      "cosmos_framework/inference/multiview.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/multiview_causal.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.callbacks.wandb"
+    ],
+    [
+      "cosmos_framework/inference/multiview_causal.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.logging.wandb"
+    ],
+    [
+      "cosmos_framework/inference/multiview_causal.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/pipelines/interactive/ar_multiview_chunking.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/pipelines/interactive/ar_multiview_joint.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/pipelines/interactive/ar_multiview_transfer.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/pipelines/interactive/ar_video.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/pipelines/interactive/session.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/pipelines/joint_sensor_transfer.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/pipelines/lidar_transfer.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/pipelines/multiview_chunking.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/pipelines/omni.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/pipelines/transfer.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/pipelines/transfer_chunking.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/postprocessing/ar_multiview_joint_outputs.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/postprocessing/ar_multiview_outputs.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/postprocessing/ar_outputs.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/postprocessing/joint_sensor_outputs.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/postprocessing/media.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/postprocessing/multiview_outputs.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/postprocessing/sensor_kpi_dumps.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/postprocessing/sound_outputs.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/postprocessing/super_resolution.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/postprocessing/transfer_outputs.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/action.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/ar_requests.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/batching.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/camera_pose.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/camera_trajectory.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/causal_view_captions.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/control_chunks.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/control_hints.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/control_media.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/control_requests.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/dataset_requests.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/dataset_samples.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/frustum_geometry.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/high_resolution_runtime.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/joint_sensor_requests.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/multiview.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/multiview_ar_requests.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/multiview_captions.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/multiview_completion.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/multiview_entries.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/multiview_prompt_entries.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/multiview_requests.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/multiview_rolling_entries.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/omni_requests.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/prompts.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/reasoner_media.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/requests.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/samples.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/sound.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/streaming_transfer.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/super_resolution.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/preprocessing/transfer_geometry.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/ray/gradio.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/ray/serve.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/ray/submit.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/runner.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/sampling/component_unipc.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/services/gradio_ui.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/services/guardrails/blocklist/blocklist.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/services/guardrails/core.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/services/guardrails/face_blur_filter/face_blur_filter.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/services/guardrails/presets.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/services/guardrails/qwen3guard/qwen3guard.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/services/native_prompt_upsampling.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/services/ray_serve.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/services/submit.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/services/upsample_prompts.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/transfer.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.callbacks.wandb"
+    ],
+    [
+      "cosmos_framework/inference/transfer.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.logging.wandb"
+    ],
+    [
+      "cosmos_framework/inference/transfer.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference/transfer_streaming.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.callbacks.wandb"
+    ],
+    [
+      "cosmos_framework/inference/transfer_streaming.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.logging.wandb"
+    ],
+    [
+      "cosmos_framework/inference/transfer_streaming.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference2/_convert_model_to_diffusers.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.callbacks.wandb"
+    ],
+    [
+      "cosmos_framework/inference2/_convert_model_to_diffusers.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.logging.wandb"
+    ],
+    [
+      "cosmos_framework/inference2/_convert_model_to_diffusers.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference2/_model_io.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference2/convert_model_to_dcp.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/inference2/convert_model_to_diffusers.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.callbacks.wandb"
+    ],
+    [
+      "cosmos_framework/inference2/convert_model_to_diffusers.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.logging.wandb"
+    ],
+    [
+      "cosmos_framework/inference2/convert_model_to_diffusers.py",
+      "unguarded-inference-wandb",
+      "cosmos_framework.runtime.profiling.allocator_stats"
+    ],
+    [
+      "cosmos_framework/runtime/io/tokenizer/lidar_paths.py",
+      "shallow-checkout-parents",
+      "line 36: parents[7] > repo_root parents[4]"
     ]
   ],
   "lockfile_licenses": [
@@ -65,19 +715,394 @@
   ],
   "public_hygiene": [
     [
+      ".agents/skills/cookbooks/cosmos3/generator/action/finetune/action_fd_droid_posttrain.md",
+      "internal-env-var",
+      "f2b9cc65052569722ec1300b11827d46fba9394640f5e9c8f92d8f01080915d4"
+    ],
+    [
+      ".agents/skills/cookbooks/cosmos3/generator/action/finetune/launch_sft_action_fd_droid_posttrain.sh",
+      "internal-env-var",
+      "9203634a512101e1b3533355c8f523a59e46caa715f15de4a563c2702866f490"
+    ],
+    [
+      ".agents/skills/cookbooks/cosmos3/generator/action/finetune/launch_sft_action_fd_droid_posttrain.sh",
+      "internal-env-var",
+      "a27132559dc8896266289277e39a8dfccd5cddb8a4f0d25134b8a980a1937d51"
+    ],
+    [
+      ".agents/skills/cookbooks/cosmos3/generator/action/finetune/launch_sft_action_policy_droid_nano.sh",
+      "internal-env-var",
+      "ffb7d689db3860bdc5cc0336918823efc5a51c2501e7a7468585175a66c8b944"
+    ],
+    [
+      ".agents/skills/cookbooks/cosmos3/generator/action/finetune/launch_sft_action_policy_libero_10_nano.sh",
+      "internal-env-var",
+      "ffb7d689db3860bdc5cc0336918823efc5a51c2501e7a7468585175a66c8b944"
+    ],
+    [
+      ".agents/skills/cookbooks/cosmos3/generator/action/finetune/launch_sft_action_policy_libero_all_nano.sh",
+      "internal-env-var",
+      "ffb7d689db3860bdc5cc0336918823efc5a51c2501e7a7468585175a66c8b944"
+    ],
+    [
+      ".agents/skills/cookbooks/cosmos3/generator/action/finetune/launch_sft_action_policy_robocasa_nano.sh",
+      "internal-env-var",
+      "4f6512970c1dbe48dd34913b9b90d8231667494af0670d9967978836e0077e64"
+    ],
+    [
+      ".agents/skills/cookbooks/cosmos3/generator/action/finetune/toml/sft_config/action_fd_droid_posttrain.toml",
+      "internal-env-var",
+      "59a78791b88c483849bbca6e7015fd18f58075c2b7b61c3daf7828a3ec789692"
+    ],
+    [
+      ".agents/skills/cookbooks/cosmos3/generator/action/finetune/toml/sft_config/action_policy_droid_nano.toml",
+      "internal-env-var",
+      "545bd0bd0c0211697cff780064c4f0fd3f9413c767e6fb8dc3349a010be731b7"
+    ],
+    [
+      ".agents/skills/cookbooks/cosmos3/generator/action/finetune/toml/sft_config/action_policy_libero_10_nano.toml",
+      "internal-env-var",
+      "7fb63cba8fe4ed04358247ed05e24554960583964e2ec87bb5574a08c817908f"
+    ],
+    [
+      ".agents/skills/cookbooks/cosmos3/generator/action/finetune/toml/sft_config/action_policy_libero_all_nano.toml",
+      "internal-env-var",
+      "7fb63cba8fe4ed04358247ed05e24554960583964e2ec87bb5574a08c817908f"
+    ],
+    [
+      ".agents/skills/cookbooks/cosmos3/generator/audiovisual/distill/common.sh",
+      "internal-env-var",
+      "166e298dffdb0acbed6d4d523d0421aa0000f1a52e855b2b9cd58aa5990a7b72"
+    ],
+    [
+      ".agents/skills/cookbooks/cosmos3/generator/audiovisual/distill/common.sh",
+      "internal-env-var",
+      "2aea1d126be0934b7c1f3e7909d23bf2731eb965ba7f6e38ee86c755b0fa04c4"
+    ],
+    [
+      ".agents/skills/cookbooks/cosmos3/generator/audiovisual/distill/common.sh",
+      "internal-env-var",
+      "fff5535b60424eb6dec6dfab32a84b58d6d3d05ca3adb7e9609f8f658b6141a6"
+    ],
+    [
+      ".agents/skills/cookbooks/cosmos3/generator/audiovisual/finetune/launch_sft_vision_edge.sh",
+      "internal-env-var",
+      "6494f027b57acf121655121c4ecf56b31038ff363cbcb0e9bc7ee351cb3c7b56"
+    ],
+    [
+      ".agents/skills/cookbooks/cosmos3/generator/audiovisual/finetune/launch_sft_vision_nano.sh",
+      "internal-env-var",
+      "6494f027b57acf121655121c4ecf56b31038ff363cbcb0e9bc7ee351cb3c7b56"
+    ],
+    [
+      ".agents/skills/cookbooks/cosmos3/generator/audiovisual/finetune/launch_sft_vision_super.sh",
+      "internal-env-var",
+      "6494f027b57acf121655121c4ecf56b31038ff363cbcb0e9bc7ee351cb3c7b56"
+    ],
+    [
+      ".agents/skills/cookbooks/cosmos3/reasoner/finetune/launch_sft_llava_ov.sh",
+      "internal-env-var",
+      "f6be1488eb1f01876d069c5d11c72f1c17ce88a47f5633c8b72524c8702f092a"
+    ],
+    [
+      ".agents/skills/cookbooks/cosmos3/reasoner/finetune/launch_sft_videophy2_edge.sh",
+      "internal-env-var",
+      "f6be1488eb1f01876d069c5d11c72f1c17ce88a47f5633c8b72524c8702f092a"
+    ],
+    [
+      ".agents/skills/cookbooks/cosmos3/reasoner/finetune/launch_sft_videophy2_nano.sh",
+      "internal-env-var",
+      "f6be1488eb1f01876d069c5d11c72f1c17ce88a47f5633c8b72524c8702f092a"
+    ],
+    [
+      ".agents/skills/cookbooks/cosmos3/reasoner/finetune/launch_sft_videophy2_super.sh",
+      "internal-env-var",
+      "f6be1488eb1f01876d069c5d11c72f1c17ce88a47f5633c8b72524c8702f092a"
+    ],
+    [
       ".agents/skills/cosmos-framework-docs/SKILL.md",
       "internal-resource",
       "defa8f4046cbf7b0fa1209c5b544732a06715f7d7cb8c7b74b4d313e3f70fa95"
     ],
     [
-      ".agents/skills/evaluation/cosmos3/generator/physics_iq/run_with_cosmos_framework.ipynb",
-      "dependency-source",
-      "07bb065c4f5705e045c903cbeb7edb27306d5ed7a7318896833f82c6ffd97f0d"
+      ".agents/skills/cosmos3-edge-worker-safety/isafetybench/launch/launch_lora_isafety_edge.sh",
+      "internal-env-var",
+      "03c11ed9c5cf4ef17d8587d3710cc43e2eee1289e3ee81f98e436ca8b3e6336d"
     ],
     [
-      ".agents/skills/evaluation/cosmos3/generator/physics_iq/run_with_cosmos_framework.ipynb",
-      "dependency-source",
-      "fcff896e49178a234284b35d9a284f9a3ee0959c333fa7ba7bfec1041317243b"
+      ".agents/skills/cosmos3-edge-worker-safety/isafetybench/launch/launch_sft_isafety_edge.sh",
+      "internal-env-var",
+      "03c11ed9c5cf4ef17d8587d3710cc43e2eee1289e3ee81f98e436ca8b3e6336d"
+    ],
+    [
+      ".agents/skills/cosmos3-failuregen-yam-bimanual/assets/failuregen/src/failuregen/yam_training/launch.py",
+      "internal-env-var",
+      "8629fd6533f3fb0d5651fffa59b697b4d707584dfa559961034d40992291e755"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-bonsai-vineyard-lora/references/training.md",
+      "internal-env-var",
+      "2dd62fbc1663a52c4d04aa4a5a4b899e3f9f61f869b1ed48461095fb5af213ff"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-bonsai-vineyard-lora/references/training.md",
+      "internal-env-var",
+      "9fc44f18a567f7c9a0162624f86f53b60fcd288845065de0b7ecb92a5429a65f"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-bonsai-vineyard-lora/scripts/train.sh",
+      "internal-env-var",
+      "a4e507b1f85e893270af352fc9a1fef755204c49972e281408c9b2c4581e6b31"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-auto/SKILL.md",
+      "internal-env-var",
+      "846c12bc582cd549f215bc3ccf8f90221f1fb3c2ce6c00efd37e9e0abad09587"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-auto/SKILL.md",
+      "internal-env-var",
+      "8c510643ffc29ae5a8dd6801addc1fba7cc63457b5a8fe816c88f4921780772a"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-auto/SKILL.md",
+      "internal-env-var",
+      "a64871f7bd65b4fc4d135d63bacd3a795a48f781dd08bd5f89c9dcb21d4d915e"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-auto/SKILL.md",
+      "internal-env-var",
+      "c18ad9ac5806406ea7addb72662d01583abcedaa778874848c2bab646c4694fe"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-auto/SKILL.md",
+      "internal-env-var",
+      "cbe276cb667a4246b9e891a61a896f9c5f43ff0c3fe7046788b2be29ce5acc4e"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-auto/eval/eval.config",
+      "internal-env-var",
+      "420cdbe13dafac1fa6575c55ce9aeeea95b13cb630f7186060cdff16e7c8a79f"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-auto/eval/eval.config",
+      "internal-env-var",
+      "64592b55c38169f2671492a1ab6e28ab8cccf44e1b14453450a88a1fe6f8ac23"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-auto/eval/eval.config",
+      "internal-env-var",
+      "bf1056a9db5e62bff856ca306576acee49ad0a516a2f5007d3f1e2e100758a32"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-auto/references/runtime.md",
+      "internal-env-var",
+      "e284f81f419c8b5fbc7d8162c56229cb7da8e79f6db331b6f81c1d69c992b792"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-auto/references/sim-auto-checkpoint-preparation.md",
+      "internal-env-var",
+      "8c510643ffc29ae5a8dd6801addc1fba7cc63457b5a8fe816c88f4921780772a"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-auto/references/sim-auto-checkpoint-preparation.md",
+      "internal-env-var",
+      "9b5bfd54978c05f3659a427a5790454c93241a6ed073a0e2df9938f15849b16e"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-auto/references/sim-auto-runtime.md",
+      "internal-env-var",
+      "846c12bc582cd549f215bc3ccf8f90221f1fb3c2ce6c00efd37e9e0abad09587"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-auto/references/training-bundle-and-short-check.md",
+      "internal-env-var",
+      "93a2fe36bdb4e2596ee636dc6c09b0c349a51ac21dbffc32b50f344b97609ef7"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-auto/references/training-bundle-and-short-check.md",
+      "internal-env-var",
+      "abed87873c2cd7b245fc7100e37a7b5b8f738ccbeca7343c3a8218bfbf1733a0"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-auto/references/training-bundle-and-short-check.md",
+      "internal-env-var",
+      "d5b60cbfbaafd07f76fd0852f45655607725fb6245ffcac38dd13e9ca90c1c07"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-bimanual/SKILL.md",
+      "internal-env-var",
+      "1a718761acb90559bb43121bee657eaf2dea30bfe5e0e30dd4d8814629decfca"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-bimanual/SKILL.md",
+      "internal-env-var",
+      "67a921f2a95173e3a0a2f43474369dc0a61a012bdada57ecb17335b06e00d62a"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-bimanual/SKILL.md",
+      "internal-env-var",
+      "c27f1a7fd13658b6b227754f02ae0751fadf036a97217045adfa37852e45bf03"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-bimanual/eval/eval.config",
+      "internal-env-var",
+      "9d8869a48de7a007c2dc17173e7ef2b72c28b1354589a45e3193496dd0abce43"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-bimanual/references/canonical-recipe.md",
+      "internal-env-var",
+      "dd424ae18005f07fab53835f200f58b86b74c4ba709696e56a9eda746039b5e8"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-bimanual/references/environment.md",
+      "internal-env-var",
+      "649564c48db15d85e146ca5239316b952971d064fdd399c7f58f2186258dae28"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-bimanual/references/multinode-launcher.md",
+      "internal-env-var",
+      "c9695fcddb5279735474165e92939e96bb635606c3549f3f6a216ad4f234d304"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-bimanual/references/troubleshooting.md",
+      "internal-env-var",
+      "3e57957fa1f6f5efeec704c7003cecaac71f8642bbca40fc626cee297fa944ed"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-bimanual/references/troubleshooting.md",
+      "internal-env-var",
+      "9cca33a7b39b24476bc7fb03b24ff75fcd677163bc239df290fe3b668fa1b7b9"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-transfer/SKILL.md",
+      "internal-env-var",
+      "3007f76c6042c18befa738e9d960f75634718435cf050f912dd09f6b3683c428"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-transfer/SKILL.md",
+      "internal-env-var",
+      "514a0f87349bd37e8a72c34a56f719333d584644bbb7472290d59d6ec42b89a6"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-transfer/SKILL.md",
+      "internal-env-var",
+      "57099262e20514f62b49d9d739dbb3e67266531ef675e91bfccbede02a326203"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-transfer/SKILL.md",
+      "internal-env-var",
+      "6205d9facaf0d3fc4baabe05581037864b3b2f57dd6b4178ffcca5fb33b5556e"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-transfer/SKILL.md",
+      "internal-env-var",
+      "666a2e06bb75b523faf16b3ee576ee11a79797313dc10c3e508f5dbceea99e33"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-transfer/SKILL.md",
+      "internal-env-var",
+      "6b11d6f0aad4b81275d93938746dfe07ad948728814d993aebed300db9b318fb"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-transfer/SKILL.md",
+      "internal-env-var",
+      "830d344f7386ebb4fbfcc5d83d523c4049e56e512a0b70fa4480bef2f3a94747"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-transfer/SKILL.md",
+      "internal-env-var",
+      "c7447ebc0f071e716df26e98b69ffe7c6a145ec93f4185cc9c11dcefdd6397d5"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-transfer/SKILL.md",
+      "internal-env-var",
+      "eca2ee0f71e05634da2514fab4fae7bfb0dd5572f66c226427ca111178d0059f"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-transfer/eval/eval.config",
+      "internal-env-var",
+      "1697c08b7210f4594ee39342cf8a6127dbedbb9e7174e4a2a35a1186bbf88af6"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-transfer/references/checkpoint-and-resume.md",
+      "internal-env-var",
+      "0dc6a6bedf19487dc0ec256e4a3bc0f55286e0813e7a962e7886c617412a8b9a"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-transfer/references/environment.md",
+      "internal-env-var",
+      "4e4b7c34a6b089d517c9248520bab3fcdbce6145add2f36ba7eeab2387e1af72"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-transfer/references/local-training.md",
+      "internal-env-var",
+      "3007f76c6042c18befa738e9d960f75634718435cf050f912dd09f6b3683c428"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-transfer/references/local-training.md",
+      "internal-env-var",
+      "514a0f87349bd37e8a72c34a56f719333d584644bbb7472290d59d6ec42b89a6"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-transfer/references/local-training.md",
+      "internal-env-var",
+      "6205d9facaf0d3fc4baabe05581037864b3b2f57dd6b4178ffcca5fb33b5556e"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-transfer/references/local-training.md",
+      "internal-env-var",
+      "645335621b8c8bd5cf78f286a3c663a864eb7fb1d3f87261ace12ebac75cc1ea"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-transfer/references/local-training.md",
+      "internal-env-var",
+      "830d344f7386ebb4fbfcc5d83d523c4049e56e512a0b70fa4480bef2f3a94747"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-transfer/references/multinode-training.md",
+      "internal-env-var",
+      "830d344f7386ebb4fbfcc5d83d523c4049e56e512a0b70fa4480bef2f3a94747"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-transfer/references/multinode-training.md",
+      "internal-env-var",
+      "87a05cdc0c548bda5f835befc4ed089f54ecc9a4e5d7efb8b5b0917adfab3089"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation-transfer/references/multinode-training.md",
+      "internal-env-var",
+      "8aa91b2243c28891ba7c55dcf21d85e0c38ccff4edf1a34dcbfc909756902d75"
+    ],
+    [
+      ".agents/skills/cosmos3-post-train-simulation/SKILL.md",
+      "internal-env-var",
+      "aa79985c6dc42f18c5aa5469fc9f3972166314a2c1f22baf5a5444fb8ac53620"
+    ],
+    [
+      ".agents/skills/cosmos3-post-training/SKILL.md",
+      "internal-env-var",
+      "68d122d83a3a328c2452e12cfb767accf6c417ff8ee8051b67effb95e296e75d"
+    ],
+    [
+      ".agents/skills/cosmos3-post-training/SKILL.md",
+      "internal-env-var",
+      "be6525646e4107d5e04a4f2e07e808c3457b7a68d747d089c60bbfd90181f447"
+    ],
+    [
+      ".agents/skills/cosmos3-post-training/SKILL.md",
+      "internal-env-var",
+      "cda2567b128d2ff819ab0e6c3b4d92f25e1a62d330fb6139edf6e3f7152dc348"
+    ],
+    [
+      ".agents/skills/cosmos3-qwen3-vl-robovqa-sft/scripts/run.sh",
+      "internal-env-var",
+      "5e31249c8c81d4769ebdee10ce6b0ae85b9c06c891f512a2d61b57162d02e9f9"
+    ],
+    [
+      ".agents/skills/cosmos3-qwen3-vl-robovqa-sft/scripts/run.sh",
+      "internal-env-var",
+      "e995aaf69fbcd3784e677b655386e2503f7fc1b1b66255b1909441f46aad85db"
     ],
     [
       ".github/workflows/gpu-tests.yml",
@@ -85,9 +1110,39 @@
       "7cc276f7358991568c71f8a3bbdf48641cb3292cbea60567909c8969d7541995"
     ],
     [
+      "AGENTS.md",
+      "internal-env-var",
+      "3952e56625c09ce2fe3dcacfdb1a3d9c352d27cd0e38b327e4ea0973af4c2d3b"
+    ],
+    [
+      "AGENTS.md",
+      "internal-env-var",
+      "39b900bd392021600d629bb0b654a79eaecb44e508acce3319be95e81967cded"
+    ],
+    [
+      "conftest.py",
+      "internal-env-var",
+      "866970bfda7a231b01f0711d6ba16ae9948d51ecc88686cb2714ff0cd2b7e9d9"
+    ],
+    [
       "conftest.py",
       "legacy-internal-name",
       "866970bfda7a231b01f0711d6ba16ae9948d51ecc88686cb2714ff0cd2b7e9d9"
+    ],
+    [
+      "cosmos_framework/automl/preflight.py",
+      "internal-env-var",
+      "bb0775cae6396db597ffde56628fea98d806692557fc90a4b600499c9a524af4"
+    ],
+    [
+      "cosmos_framework/automl/workload.py",
+      "internal-env-var",
+      "5d473e4772c7df309b16e8bf4d967fc9d01d32f5967bff22ba5e39febf71e5ae"
+    ],
+    [
+      "cosmos_framework/callbacks/termination_test.py",
+      "internal-env-var",
+      "7cc0008d3713399d1af336e144b4380c76a146aab868470b720c6b9012756dcf"
     ],
     [
       "cosmos_framework/callbacks/tokenizer/radar/heldout_validation.py",
@@ -100,6 +1155,11 @@
       "2f75032b5dcba33e5f43d4619bca8852c754566c672a0ba914c2a518aad725aa"
     ],
     [
+      "cosmos_framework/callbacks/tokenizer/uniae/wandb_util_test.py",
+      "internal-env-var",
+      "bb822871c4cb8439224bdc8eb6ba06062b430544558994a7dea662ad90b9644a"
+    ],
+    [
       "cosmos_framework/callbacks/tokens_per_sec.py",
       "internal-provenance",
       "522c5800dc21afddf50bfbd06ba5d5c6d3f33389a12dc97b2d77de8e50b9a860"
@@ -108,6 +1168,11 @@
       "cosmos_framework/callbacks/tokens_per_sec.py",
       "internal-provenance",
       "a16960fbf50a885ff82844c3325f788c07f0d14ddce9e35203558c3d2447f98d"
+    ],
+    [
+      "cosmos_framework/checkpoint/base_test.py",
+      "internal-env-var",
+      "bb822871c4cb8439224bdc8eb6ba06062b430544558994a7dea662ad90b9644a"
     ],
     [
       "cosmos_framework/checkpoint/base_test.py",
@@ -151,6 +1216,11 @@
     ],
     [
       "cosmos_framework/checkpoint/formats/huggingface_vlm.py",
+      "internal-env-var",
+      "f66c777c89f01bd56304d65a829117c34aa8cd1a5f77d5eb1ad3e96740bd0afd"
+    ],
+    [
+      "cosmos_framework/checkpoint/formats/huggingface_vlm.py",
       "internal-provenance",
       "4e1b67b8047921adb9cace9b2cc222ad45e4b55882efff264c6613e098bb8bf1"
     ],
@@ -185,14 +1255,49 @@
       "80c69d06b5c9196096a9186f1fbfd7fe141d429b9ec0df150283b33f0ce47f9d"
     ],
     [
+      "cosmos_framework/checkpoint/image_editing/firered_test.py",
+      "internal-env-var",
+      "bb822871c4cb8439224bdc8eb6ba06062b430544558994a7dea662ad90b9644a"
+    ],
+    [
+      "cosmos_framework/checkpoint/loading.py",
+      "internal-env-var",
+      "4ff30a419ddaeab3dee5367e7bb65c14661efe02246a721ddb2eb60c81fa9eaf"
+    ],
+    [
+      "cosmos_framework/checkpoint/loading.py",
+      "internal-env-var",
+      "a36d0eeeff1fab8d2ccddae6240ecd3c903a4eb5498fe05e47681bc530d46a0a"
+    ],
+    [
       "cosmos_framework/checkpoint/loading.py",
       "internal-provenance",
       "31596f2a38b2f74ed5de1f047a0c59456e096173b19341dc6cfdfbb4440632b2"
     ],
     [
+      "cosmos_framework/checkpoint/loading_test.py",
+      "internal-env-var",
+      "4f09ba99161f856abcd58c790cfa3a6f33efa98c0146fe690553289ad9cc9f34"
+    ],
+    [
+      "cosmos_framework/checkpoint/loading_test.py",
+      "internal-env-var",
+      "cd41562f9d1585c65cb565c0fd0680305d64a81b4457080acbb4c7fa86111607"
+    ],
+    [
+      "cosmos_framework/checkpoint/pretrained_models_downloader.py",
+      "internal-env-var",
+      "f66c777c89f01bd56304d65a829117c34aa8cd1a5f77d5eb1ad3e96740bd0afd"
+    ],
+    [
       "cosmos_framework/checkpoint/resume_policy.py",
       "internal-resource",
       "bee184ee91f766dba092a669b1781dcb436735a2513c0cf83174fb26dae716b8"
+    ],
+    [
+      "cosmos_framework/checkpoint/serialization_test.py",
+      "internal-env-var",
+      "bb822871c4cb8439224bdc8eb6ba06062b430544558994a7dea662ad90b9644a"
     ],
     [
       "cosmos_framework/checkpoint/storage/background_store_test.py",
@@ -230,6 +1335,11 @@
       "fe21f2bfe4b2859e8c2dc3b6c10d57a40eb1804fae0f963824f2624bb8aba219"
     ],
     [
+      "cosmos_framework/checkpoint/uniae/dcp_optimizer_resume_gpu_test.py",
+      "internal-env-var",
+      "c85509dc79b6e9e159d2493fcff6d16178bef9f91b29b5d4e6dc08ff69276fcb"
+    ],
+    [
       "cosmos_framework/configs/base/defaults/activation_checkpointing.py",
       "internal-provenance",
       "b8682b38bb6f227f2277f955c2e64306ab46ea76f1564a799c857865065cd4f1"
@@ -238,6 +1348,11 @@
       "cosmos_framework/configs/base/defaults/activation_checkpointing.py",
       "internal-provenance",
       "ee227462abb7b43a1fe39b297aff79a447a1a983644bd64be98598a849a457e7"
+    ],
+    [
+      "cosmos_framework/configs/base/defaults/callbacks.py",
+      "internal-env-var",
+      "a012bd92faa6aedd12b2b82b60e6ba5a63355345277b6cd12c71d7a8b267f9e8"
     ],
     [
       "cosmos_framework/configs/base/defaults/checkpointer.py",
@@ -298,6 +1413,11 @@
       "cosmos_framework/configs/base/defaults/cluster.py",
       "internal-resource",
       "c83707425be358e4fee94a2cf20cc37e52f2ceb4b3754e9f54da5c4c2cc5da5f"
+    ],
+    [
+      "cosmos_framework/configs/base/defaults/reasoner.py",
+      "internal-env-var",
+      "a675ea6f5537236a733f3a5cdde0825354745c6bd79eb4000999f1981e0969ba"
     ],
     [
       "cosmos_framework/configs/base/defaults/reasoner.py",
@@ -430,6 +1550,11 @@
       "9b09ca693f006dc747f4c040dfe1781eed43044fcdef6b28b8258ae3134a2d7a"
     ],
     [
+      "cosmos_framework/configs/base/reasoner/defaults/callbacks.py",
+      "internal-env-var",
+      "a012bd92faa6aedd12b2b82b60e6ba5a63355345277b6cd12c71d7a8b267f9e8"
+    ],
+    [
       "cosmos_framework/configs/base/reasoner/defaults/checkpointer.py",
       "internal-resource",
       "0fea8793dea177defdd5f8806fbda5d600f7da9dc1203f6f1e4e6ecb1dd57c5f"
@@ -468,6 +1593,11 @@
       "cosmos_framework/configs/base/reasoner/experiment/pre_exp012_phase2_vlm_smoke.py",
       "internal-provenance",
       "67ab797eb42d204739f5ff268f0e61a540a5948cbed97c8f2542b46ba264923d"
+    ],
+    [
+      "cosmos_framework/configs/core/config.py",
+      "internal-env-var",
+      "501177c2454dc5374bc9fec355abc66b84b07710b4bdc591d5212f2624161040"
     ],
     [
       "cosmos_framework/configs/core/legacy_identities.py",
@@ -595,6 +1725,16 @@
       "b795518d09e6ef8a61142f0f153d6f04fd53465117aea64af0466f2d10c531da"
     ],
     [
+      "cosmos_framework/configs/simulation/common/auto_profiles.py",
+      "internal-env-var",
+      "e9ece27cd9211cf70a95d8355116ab3eb7ba46feb3916af27aadfd3d6b134520"
+    ],
+    [
+      "cosmos_framework/configs/toml_config/sft_config.py",
+      "internal-env-var",
+      "9c8ca3736b9d8942c504be8efafc497557e961ad8c2865cfc242cd31038dee53"
+    ],
+    [
       "cosmos_framework/contracts/inference.py",
       "internal-provenance",
       "b9825a08d9d4889a5b38f31c5c99ceb0e3d7eb7ecf60ba9a1fd2dd62485cc266"
@@ -603,6 +1743,16 @@
       "cosmos_framework/data/generator/action/datasets/cosmos3_action_lerobot.py",
       "internal-provenance",
       "bb7616a4fed178c9205b55a450d02f673b77fa00456769b2a2acc7487cd0cd81"
+    ],
+    [
+      "cosmos_framework/data/generator/action/utils/episode_filters_test.py",
+      "internal-env-var",
+      "40a8255a5b9d7d4ff54ad649f544b73a4c856d4f7ed7bbff1f775adc9474d7da"
+    ],
+    [
+      "cosmos_framework/data/generator/action/utils/episode_filters_test.py",
+      "internal-env-var",
+      "6f8b198b04fd0294b1519a7230f5c6bfca81596b541e2030fede52284c7c3f35"
     ],
     [
       "cosmos_framework/data/generator/cost_model/budget_test.py",
@@ -1140,6 +2290,11 @@
       "c86b60a05163e15decd32f5bf7822cd92c0c70567021952b5d690edc39c7db78"
     ],
     [
+      "cosmos_framework/inference/fixtures/script.py",
+      "internal-env-var",
+      "02739ebcb2b1c35ad44b26829d87e76d800bd1b5cfb5890f92161e15554e9316"
+    ],
+    [
       "cosmos_framework/inference/inferencer.py",
       "internal-provenance",
       "5cb9823c48f1ff9a62e81f1b4e61f7de2e58cf7c5c2643f66507b5b3975875de"
@@ -1435,6 +2590,46 @@
       "efe9c544b47c5b5da91fb19ad1dd206bae8790cd75ec64bc8f2f171674ef21ff"
     ],
     [
+      "cosmos_framework/posttrain/control/checkpointing.py",
+      "internal-env-var",
+      "49c394fe5c16adb0c1510aafc467136200833b1fb24ee749dd776ece748ca4b9"
+    ],
+    [
+      "cosmos_framework/posttrain/control/checkpointing.py",
+      "internal-env-var",
+      "b417a6d27b2271757196e5a7d47ccfce0f4e12ef501be9a5c6affc8be4a55948"
+    ],
+    [
+      "cosmos_framework/posttrain/embodied/__init__.py",
+      "internal-env-var",
+      "c1540632325923c60a20d32ef4c3ca7c6716d826773cd9f2b391c4f6e3cc63b0"
+    ],
+    [
+      "cosmos_framework/posttrain/model/gr00t/runtime/env.sh",
+      "internal-env-var",
+      "2fd30f5bf088185e3826f8b9bd9b595c95f0565da0ee5cf749b42edcbcf74d67"
+    ],
+    [
+      "cosmos_framework/posttrain/tests/helpers/pi05_fused_replay.py",
+      "internal-env-var",
+      "bb36e595e6bce6a3c1afa6d389e50945d3d9fa3f13e16cd0cd2abf5fc7a43869"
+    ],
+    [
+      "cosmos_framework/posttrain/tests/pi05_integration_cli.py",
+      "internal-env-var",
+      "966fa9a31d4c4049cc9fe8a0c9d22c2c3072e30371e187753ba097d082061607"
+    ],
+    [
+      "cosmos_framework/posttrain/tests/test_algorithm_grpo_kl_reference.py",
+      "internal-env-var",
+      "bb822871c4cb8439224bdc8eb6ba06062b430544558994a7dea662ad90b9644a"
+    ],
+    [
+      "cosmos_framework/posttrain/tests/test_control_checkpointing.py",
+      "internal-env-var",
+      "bb822871c4cb8439224bdc8eb6ba06062b430544558994a7dea662ad90b9644a"
+    ],
+    [
       "cosmos_framework/posttrain/tests/test_control_placement_colocate.py",
       "private-address-literal",
       "5f4ce8f42719f22b518ceb88e7e41c07ee8454cb5ea18384546162e7223c3e68"
@@ -1475,6 +2670,21 @@
       "f632df56e432c37133725eeaf095a16ace108820ac23016e3ad83c46c9aabcf1"
     ],
     [
+      "cosmos_framework/posttrain/tests/test_entrypoints_grpo.py",
+      "internal-env-var",
+      "bb822871c4cb8439224bdc8eb6ba06062b430544558994a7dea662ad90b9644a"
+    ],
+    [
+      "cosmos_framework/posttrain/tests/test_entrypoints_sft.py",
+      "internal-env-var",
+      "62229be97cc0e411a74ecd66f3904d24fd82e0473e0680b4477ebc1872447857"
+    ],
+    [
+      "cosmos_framework/posttrain/tests/test_entrypoints_sft_validate_rows.py",
+      "internal-env-var",
+      "7cc0008d3713399d1af336e144b4380c76a146aab868470b720c6b9012756dcf"
+    ],
+    [
       "cosmos_framework/posttrain/tests/test_roles_rollout_vllm_omni_weights.py",
       "private-address-literal",
       "42af4f31e781d06c7fa6cb6f57fe14d0e854768e7cdd822315c1f046d97a46f9"
@@ -1485,9 +2695,69 @@
       "cd5ed58fa94b3248deef9e778c7dcda3b73757b8fe014284e4e62113bfd14ee4"
     ],
     [
+      "cosmos_framework/posttrain/tests/test_utils_entry.py",
+      "internal-env-var",
+      "bb822871c4cb8439224bdc8eb6ba06062b430544558994a7dea662ad90b9644a"
+    ],
+    [
+      "cosmos_framework/posttrain/tests/test_utils_entry_refuse_cold_restart.py",
+      "internal-env-var",
+      "bb822871c4cb8439224bdc8eb6ba06062b430544558994a7dea662ad90b9644a"
+    ],
+    [
       "cosmos_framework/posttrain/tests/test_utils_launch_multinode.py",
       "legacy-internal-name",
       "4853867e5d9992d613714e583a6dd8e3a677d9e6cc18bcfba09fd37a9947c1d2"
+    ],
+    [
+      "cosmos_framework/posttrain/tests/test_utils_launch_multinode_profiles.py",
+      "internal-env-var",
+      "23fb37c937167eb16b4205b4c8c41e7d391e8fed6079c23b2725652cffadff57"
+    ],
+    [
+      "cosmos_framework/posttrain/tests/test_utils_provenance.py",
+      "internal-env-var",
+      "6e6239833e5aeeeaec104e72a0cb587cc14e63e6ab4c2ccc258038b49281a0ef"
+    ],
+    [
+      "cosmos_framework/posttrain/tests/test_utils_provenance.py",
+      "internal-env-var",
+      "77eb2c7310d048babe4268e1ace09d6b000cd132362f9b0eb2f85e6c1d7549c7"
+    ],
+    [
+      "cosmos_framework/posttrain/tests/test_utils_provenance.py",
+      "internal-env-var",
+      "e40f891738b8ac51e568011688c52abd5ba9e12cc0650033dcee7b14bc6e4830"
+    ],
+    [
+      "cosmos_framework/posttrain/tests/test_validate_sft_rows.py",
+      "internal-env-var",
+      "62229be97cc0e411a74ecd66f3904d24fd82e0473e0680b4477ebc1872447857"
+    ],
+    [
+      "cosmos_framework/posttrain/utils/entry.py",
+      "internal-env-var",
+      "b417a6d27b2271757196e5a7d47ccfce0f4e12ef501be9a5c6affc8be4a55948"
+    ],
+    [
+      "cosmos_framework/posttrain/utils/launch_multinode.py",
+      "internal-env-var",
+      "a30cbc3695b0b0b4e3b28158fcd0d66e062c58b82b8eb2f66d3a0f6fe5c4cc8b"
+    ],
+    [
+      "cosmos_framework/posttrain/utils/launch_multinode.py",
+      "internal-env-var",
+      "fc99cfc77b71d5cddeadb59c292c5bbeca7dd39678ab5d09ca078248e4cf4642"
+    ],
+    [
+      "cosmos_framework/posttrain/utils/provenance.py",
+      "internal-env-var",
+      "057c3f69e4cd1dd90b8820c2245f374c2f9fd5efd64bd8dfcba39dc799348d4b"
+    ],
+    [
+      "cosmos_framework/posttrain/utils/provenance.py",
+      "internal-env-var",
+      "fcb5b528c13b7d71c8d00f3b1dc44f06c5d2fac31eacea91962e8e1aef65c557"
     ],
     [
       "cosmos_framework/runtime/device.py",
@@ -1540,6 +2810,31 @@
       "dfd02fb3dfef7fab81905ca5692f17c38d775e57d7c07bb2adb842b5fd49331e"
     ],
     [
+      "cosmos_framework/runtime/io/object_store.py",
+      "internal-env-var",
+      "281ea2c362510f168815d6afb29c875fe8fab4cc134c1fce6cf1c1f788b46ff0"
+    ],
+    [
+      "cosmos_framework/runtime/io/object_store.py",
+      "internal-env-var",
+      "3bf108070efda858c3a4d5eccb7697397e86b3c241ac8cadf2a5a975f2914eff"
+    ],
+    [
+      "cosmos_framework/runtime/io/object_store.py",
+      "internal-env-var",
+      "8a396bd8283dbad36dbebaabaf389c3fe63a1ace5f5ab710cdd42404795a4b31"
+    ],
+    [
+      "cosmos_framework/runtime/io/s3_utils.py",
+      "internal-env-var",
+      "3bf108070efda858c3a4d5eccb7697397e86b3c241ac8cadf2a5a975f2914eff"
+    ],
+    [
+      "cosmos_framework/runtime/io/s3_utils.py",
+      "internal-env-var",
+      "8a396bd8283dbad36dbebaabaf389c3fe63a1ace5f5ab710cdd42404795a4b31"
+    ],
+    [
       "cosmos_framework/runtime/io/tokenizer/lidar_paths.py",
       "internal-resource",
       "055c5841f5f2efc2fd369c00b80ce45cb03c4e24ecb0ba676657b386ba2e8c9f"
@@ -1555,9 +2850,79 @@
       "a382ac343d987d701a83b61e9407bed94e21e603595e34c5eeb1a79137ad7ca5"
     ],
     [
+      "cosmos_framework/runtime/io/tokenizer/uniae_paths.py",
+      "internal-env-var",
+      "05718cbac671926d3362ff712d03a736c962f2a66d88ca4ba296ae44791124b3"
+    ],
+    [
+      "cosmos_framework/runtime/io/tokenizer/uniae_paths.py",
+      "internal-env-var",
+      "16724a49716f3a725382d1f5fbd9695e6d4916a5bdd2da0b6dd378a3483024c0"
+    ],
+    [
+      "cosmos_framework/runtime/io/tokenizer/uniae_paths.py",
+      "internal-env-var",
+      "993a7ee26f5b357b6ea90c3557338e21e9ce230e87803c50889cb82e723a8294"
+    ],
+    [
+      "cosmos_framework/runtime/io/tokenizer/uniae_paths.py",
+      "internal-env-var",
+      "c0f987c2ab8f159e7393a29199a20fa164f770f59ca3e3e37b977f5ad9989a18"
+    ],
+    [
+      "cosmos_framework/runtime/io/tokenizer/uniae_paths_offline_test.py",
+      "internal-env-var",
+      "ef3918ea83ae5b40af413accf5a6185cfa32895b86bbad78990622bae53be065"
+    ],
+    [
+      "cosmos_framework/runtime/launch/defaults.py",
+      "internal-env-var",
+      "106a0e5dfbe2d80f4c584473a06b8b2170fb7db9f8c5cb73fa117cac95a17f6d"
+    ],
+    [
+      "cosmos_framework/runtime/launch/defaults.py",
+      "internal-env-var",
+      "3c6f607fc35cc9b76e65351401439978b0bebf8dec270a23ce2869270117e8aa"
+    ],
+    [
+      "cosmos_framework/runtime/launch/defaults.py",
+      "internal-env-var",
+      "9819932007d53b61e2f204bf81a3b661591f5acc466958fc85a0f9b935115c09"
+    ],
+    [
+      "cosmos_framework/runtime/launch/defaults.py",
+      "internal-env-var",
+      "bb37ea8ade36d3b47aaf7472fc3453e18f7ddb44d4752b163ddc5d5dbb8a4725"
+    ],
+    [
+      "cosmos_framework/runtime/launch/process.py",
+      "internal-env-var",
+      "33dc28b648cbad5ff39518675074c72cdb6f79179309977a130cf6aedb23904a"
+    ],
+    [
+      "cosmos_framework/runtime/launch/process.py",
+      "internal-env-var",
+      "9e872dad4ab141eaedfbd6e251231d433dfb50417dbb89ed6988561be39db156"
+    ],
+    [
+      "cosmos_framework/runtime/launch/reproducibility_test.py",
+      "internal-env-var",
+      "dc4153d2bba80e7c287bbacdf5b81bfefa511cbf36e074828dc86ef0b6b7e749"
+    ],
+    [
+      "cosmos_framework/runtime/logging/wandb_test.py",
+      "internal-env-var",
+      "bb822871c4cb8439224bdc8eb6ba06062b430544558994a7dea662ad90b9644a"
+    ],
+    [
       "cosmos_framework/runtime/manifests/tokenizer_uniae_noncausal.py",
       "internal-resource",
       "1d1677430eed2ba7fe1058799fcadbf9120c361247a1d77bb0a4a4c76ae61524"
+    ],
+    [
+      "cosmos_framework/runtime/profiling/profilers_test.py",
+      "internal-env-var",
+      "bb822871c4cb8439224bdc8eb6ba06062b430544558994a7dea662ad90b9644a"
     ],
     [
       "cosmos_framework/runtime/transforms/lora_test.py",
@@ -1573,6 +2938,11 @@
       "cosmos_framework/scripts/export_model_test.py",
       "internal-resource",
       "862a942692341c044eb16b5756c554719db63e27cb3ee1a2609cdc897725e9d7"
+    ],
+    [
+      "cosmos_framework/scripts/training/train_yaml.py",
+      "internal-env-var",
+      "05aa7bb9c2115028ab62aa76f95313fdfe40df9c9991efe72f2dcc74021cd190"
     ],
     [
       "cosmos_framework/tools/compare_input_probes.py",
@@ -1825,6 +3195,11 @@
       "d0c2695dedf6da3aaa278d94adbbf18b1f497d71fcc79a0491b6febab5a4d96c"
     ],
     [
+      "cosmos_framework/tools/tokenizer/visual/data/download_pretrained_models_test.py",
+      "internal-env-var",
+      "ef3918ea83ae5b40af413accf5a6185cfa32895b86bbad78990622bae53be065"
+    ],
+    [
       "cosmos_framework/tools/tokenizer/visual/data/run_vqa_dedup_materialization_worker.sh",
       "internal-provenance",
       "59944eefcd31b6e08a86a46e88a56e9a6850cca4a8323c83b3073bed2a2b71e7"
@@ -1833,6 +3208,16 @@
       "cosmos_framework/tools/tokenizer/visual/data/verify_s4_object_manifest_preflight_test.py",
       "internal-provenance",
       "d017b3181c539d9de6fd9ee8a528cad05a902a6f7a314b3bf378122d742f8e42"
+    ],
+    [
+      "cosmos_framework/tools/tokenizer/visual/run_activitynet_framewise_psnr_eval.sh",
+      "internal-env-var",
+      "1f0e656097d5737c089e6c2a5af06d7d55cdfc749411b77004a77b9447ae409b"
+    ],
+    [
+      "cosmos_framework/tools/tokenizer/visual/run_activitynet_framewise_psnr_eval.sh",
+      "internal-env-var",
+      "448624e924b4abcd68f6088ef74e322b01d7b60732ccdf92af00a6c266c74d54"
     ],
     [
       "cosmos_framework/tools/tokenizer/visual/run_activitynet_framewise_psnr_eval.sh",
@@ -1878,6 +3263,16 @@
       "cosmos_framework/tools/tokenizer/visual/run_imagenet_zeroshot.py",
       "internal-resource",
       "b6d5977e94596002dc4444720fb21ac7f2e18239fec80f3de7b39453122baedc"
+    ],
+    [
+      "cosmos_framework/tools/tokenizer/visual/run_offline_recon_eval.sh",
+      "internal-env-var",
+      "1f0e656097d5737c089e6c2a5af06d7d55cdfc749411b77004a77b9447ae409b"
+    ],
+    [
+      "cosmos_framework/tools/tokenizer/visual/run_offline_recon_eval.sh",
+      "internal-env-var",
+      "448624e924b4abcd68f6088ef74e322b01d7b60732ccdf92af00a6c266c74d54"
     ],
     [
       "cosmos_framework/tools/tokenizer/visual/run_offline_recon_eval.sh",
@@ -1995,9 +3390,254 @@
       "2c4408e556f57bd98a37fa7c1686e764d1a856a41539aa9cdb2fe080ab2dc402"
     ],
     [
+      "cosmos_framework/utils/checkpoint_db.py",
+      "internal-env-var",
+      "4ff30a419ddaeab3dee5367e7bb65c14661efe02246a721ddb2eb60c81fa9eaf"
+    ],
+    [
+      "cosmos_framework/utils/checkpoint_db.py",
+      "internal-env-var",
+      "a36d0eeeff1fab8d2ccddae6240ecd3c903a4eb5498fe05e47681bc530d46a0a"
+    ],
+    [
+      "cosmos_framework/utils/checkpoint_db_test.py",
+      "internal-env-var",
+      "30cae39851db658a149b63737fddf7b34797f1b73b363fef211ddad9a3c09ec2"
+    ],
+    [
+      "cosmos_framework/utils/checkpoint_db_test.py",
+      "internal-env-var",
+      "68336c319ee08c208d05ee0439a524e6b08d525f2811cf583b92f1f443cfab4a"
+    ],
+    [
+      "cosmos_framework/utils/checkpoint_db_test.py",
+      "internal-env-var",
+      "cd41562f9d1585c65cb565c0fd0680305d64a81b4457080acbb4c7fa86111607"
+    ],
+    [
+      "cosmos_framework/utils/checkpoint_db_test.py",
+      "internal-env-var",
+      "e73b55d9c9a1c8ad21226259fc58d4746ce5f23efafdf7997f6a8176a6917910"
+    ],
+    [
+      "cosmos_framework/utils/checkpoint_db_test.py",
+      "internal-env-var",
+      "ef8144000883b5f03e0764fec0398b7194e27186d0d1e5c352b2651cbed3ccf0"
+    ],
+    [
+      "docs/action_fd_droid_posttrain.md",
+      "internal-env-var",
+      "e368b2956437c778bc6c79427e8b3af8b65bc730aea3a25958d60265901d246a"
+    ],
+    [
+      "docs/action_fd_droid_posttrain.md",
+      "internal-env-var",
+      "f2b9cc65052569722ec1300b11827d46fba9394640f5e9c8f92d8f01080915d4"
+    ],
+    [
       "docs/action_policy_libero_posttrain.md",
       "dependency-source",
       "b9d3049e0f7171280c18f66a2b72c3fffc6440f0dfe8a3c9b930c24bcd0e0dd7"
+    ],
+    [
+      "docs/action_policy_libero_posttrain.md",
+      "internal-env-var",
+      "e368b2956437c778bc6c79427e8b3af8b65bc730aea3a25958d60265901d246a"
+    ],
+    [
+      "docs/cookbook_to_skill_migration.md",
+      "internal-env-var",
+      "2bcd4b1f08f24900dd97869604941911039d4b9f33587ac7e010ca11dcc56da1"
+    ],
+    [
+      "docs/environment_variables.md",
+      "internal-env-var",
+      "0c48a3ca3e8633ede259b2afce27dce2ac86221a6b62819f6c7a8bec6145098c"
+    ],
+    [
+      "docs/faq.md",
+      "internal-env-var",
+      "36ae7a4f470926d2b10b6eb3850377f6a78e6ec0bfe0736148d02a49164c491b"
+    ],
+    [
+      "docs/faq.md",
+      "internal-env-var",
+      "74420709d47ba24b9fd72e28af971e34cc495631f82a75097987b387c15a6764"
+    ],
+    [
+      "docs/posttrain/guides/grpo.md",
+      "internal-env-var",
+      "f589d272f63e1ab37b9cdd4654a56ef279159a7d2a92f3e748933b84521d8617"
+    ],
+    [
+      "docs/posttrain/guides/opd.md",
+      "internal-env-var",
+      "8755b988608e915681b6fb3578f90d43043fb8fc3b4461363d3ca37d3e8838bf"
+    ],
+    [
+      "docs/posttrain/guides/opd.md",
+      "internal-env-var",
+      "97aa2d6453a232f4e3cf9ffb932de314932c7272129479704397d8906a428fd9"
+    ],
+    [
+      "docs/posttrain/guides/opd.md",
+      "internal-env-var",
+      "b8d8553873e6ff33c154269d49f06696ea9490045b452385be45d21699220ca7"
+    ],
+    [
+      "docs/posttrain/guides/opd.md",
+      "internal-env-var",
+      "c6c00011deb1cd6b134c763963a31c97ad4c094f8dab416234969e7667ce490f"
+    ],
+    [
+      "docs/posttrain/howto/run-posttrain.md",
+      "internal-env-var",
+      "2b44539a56c691a8bb31df785d89c7ad927b019bde5b29a1bc78516981d6054d"
+    ],
+    [
+      "docs/posttrain/howto/run-posttrain.md",
+      "internal-env-var",
+      "da18a8f9f65095dc81336986d4f54a76a37648662e64b9d9e71f535e9d1eb357"
+    ],
+    [
+      "docs/posttrain/reference/checkpoint.md",
+      "internal-env-var",
+      "1db309e7df8914f571812a8547f4b962fc6de3d492bff9a09f6cdc88bb9fb5cd"
+    ],
+    [
+      "docs/posttrain/reference/checkpoint.md",
+      "internal-env-var",
+      "2b990a8fff5d7c8ab7f770484edfcbd26decae1efdf9abb90372e958706ee954"
+    ],
+    [
+      "docs/posttrain/reference/checkpoint.md",
+      "internal-env-var",
+      "f454f37cc7127a386e0813625e31f4fb7389f9263e87098beb6ab857e6414121"
+    ],
+    [
+      "docs/posttrain/troubleshooting.md",
+      "internal-env-var",
+      "eaf19ae620d73918715714c690ed520560d505051089d9c2b265950ea6a03faa"
+    ],
+    [
+      "docs/setup.md",
+      "internal-env-var",
+      "6b9a281a5387dcbb9101e34b85d1a71bd952c8d4fc962ea92c8608f18a4b3703"
+    ],
+    [
+      "docs/sft_config.md",
+      "internal-env-var",
+      "15e52abb48dd1ba1bc31380351238f198340de87f75eceba1a68b4e9a44afeaf"
+    ],
+    [
+      "docs/training.md",
+      "internal-env-var",
+      "16c9bc60e83eb8dd63bf369b49c39532f9e2752483764d5c76fda76498bf6767"
+    ],
+    [
+      "docs/training.md",
+      "internal-env-var",
+      "1ab9f63ebb62711758ff9ee7d2e963a9bdd51f2eef0377e66bdeb26b2402552a"
+    ],
+    [
+      "docs/training.md",
+      "internal-env-var",
+      "1c4205598125ff0ebcc25f1a198f17649fa702af35f75adee4ec1b5052a68fc3"
+    ],
+    [
+      "docs/training.md",
+      "internal-env-var",
+      "25bf5854673f27fe0059105f3bc579aa743cfa8c014187a307ba09b210cd94b8"
+    ],
+    [
+      "docs/training.md",
+      "internal-env-var",
+      "279ea1d9fcba73bd9798135edbd63e250dea00282d2cce3d22b7a1043222fa92"
+    ],
+    [
+      "docs/training.md",
+      "internal-env-var",
+      "814a5efa4da6e2a41cb21993f07d99a81265a344a2451c3fafea1ff5103786a1"
+    ],
+    [
+      "docs/training_sim_auto.md",
+      "internal-env-var",
+      "034f620663808f0520a848c239622f872e82fd99b0f8b49d55fb1e6b2c353cd2"
+    ],
+    [
+      "docs/training_sim_auto.md",
+      "internal-env-var",
+      "0c99d481dd3f230afdfff7036e2ee369ae94f46971fab531e6278896bd01c9a6"
+    ],
+    [
+      "docs/training_sim_auto.md",
+      "internal-env-var",
+      "3098b4fae452106394f4d4f052a7b394edb0f86bedb2a4ae9241fc65027cc479"
+    ],
+    [
+      "docs/training_sim_auto.md",
+      "internal-env-var",
+      "49547a759624bbd425185d64e2c880b840761fe448e03eec602346c042237eed"
+    ],
+    [
+      "docs/training_sim_auto.md",
+      "internal-env-var",
+      "6e1f5cd4f1446939a5bef54f6964a2bcd7dcf1242f3958dd1b8e091189261667"
+    ],
+    [
+      "docs/training_sim_auto.md",
+      "internal-env-var",
+      "8326a2c9d99a625c04fe10de375d43e9914416cbfef945eaff46e72f242ef351"
+    ],
+    [
+      "docs/training_sim_auto.md",
+      "internal-env-var",
+      "d456568dde8e731c116475179a688e9e8f43bc7c4e58fb1d0ad3c6b066003b38"
+    ],
+    [
+      "docs/training_sim_auto.md",
+      "internal-env-var",
+      "e199f2fafb846b08b45c8b4714c8d418c2c1f79351eeeb599b974af7f90faee1"
+    ],
+    [
+      "docs/training_sim_transfer_stage0.md",
+      "internal-env-var",
+      "b73668b2847f35c7905f97daf6684f7f78541f47bc02563d8840ea7122d4c347"
+    ],
+    [
+      "docs/training_transfer_auto.md",
+      "internal-env-var",
+      "ddeaf236badfcb522aaa0511f743257e15901b3b28fce70b3623ee694d701791"
+    ],
+    [
+      "examples/_sft_launcher_common.sh",
+      "internal-env-var",
+      "3884240ceafdfc445a9487c64608aeffb1c540837913fbf1e8a5078a5020d6ad"
+    ],
+    [
+      "examples/_sft_launcher_common.sh",
+      "internal-env-var",
+      "a27132559dc8896266289277e39a8dfccd5cddb8a4f0d25134b8a980a1937d51"
+    ],
+    [
+      "examples/toml/sft_config/action_fd_droid_posttrain.toml",
+      "internal-env-var",
+      "59a78791b88c483849bbca6e7015fd18f58075c2b7b61c3daf7828a3ec789692"
+    ],
+    [
+      "examples/toml/sft_config/action_policy_droid_nano.toml",
+      "internal-env-var",
+      "545bd0bd0c0211697cff780064c4f0fd3f9413c767e6fb8dc3349a010be731b7"
+    ],
+    [
+      "examples/toml/sft_config/action_policy_libero_10_nano.toml",
+      "internal-env-var",
+      "7fb63cba8fe4ed04358247ed05e24554960583964e2ec87bb5574a08c817908f"
+    ],
+    [
+      "examples/toml/sft_config/action_policy_libero_all_nano.toml",
+      "internal-env-var",
+      "7fb63cba8fe4ed04358247ed05e24554960583964e2ec87bb5574a08c817908f"
     ],
     [
       "packages/ludus-renderer/ludus_renderer/clipgt.py",
@@ -2013,6 +3653,31 @@
       "packages/ludus-renderer/ludus_renderer/clipgt.py",
       "legacy-internal-name",
       "b5ed4caf58b245cc6e321c092f5e161dbccfdba137c3db28f47afaca79eda09a"
+    ],
+    [
+      "tests/action_policy_regression_test.py",
+      "internal-env-var",
+      "84b90e5a1ee1dfc3a9732360133f8875457f6f7acc3a0f5a8c12b27e35ab5c51"
+    ],
+    [
+      "tests/automl/workload_test.py",
+      "internal-env-var",
+      "ea236e5ad92452773bc66e807b14f2b21e23880666395dc410d455e57c108f20"
+    ],
+    [
+      "tests/hf_cli_resources_test.py",
+      "internal-env-var",
+      "01a4d3dfa174f0d1414d0a3dc8b5bf18cb20ebe98ae484a22acf722a9ff30e9e"
+    ],
+    [
+      "tests/launch_regression_test.py",
+      "internal-env-var",
+      "63b87ac060a62852d02549c23bc9979b91e2f497c031325e908ff3e240a23ab4"
+    ],
+    [
+      "tests/nano_training_smoke_test.py",
+      "internal-env-var",
+      "9e27527e3773f2eb3d69141c34b797d4346d81691d0565e9fa824b4ef0740958"
     ]
   ],
   "removed_license_dependencies": [

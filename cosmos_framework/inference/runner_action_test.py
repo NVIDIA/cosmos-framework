@@ -495,18 +495,22 @@ def test_an_empty_domain_name_is_refused_with_the_original_text(
 
 
 def test_embodiment_tables_follow_the_live_legacy_tree() -> None:
-    # The two tables are re-copied from cosmos_framework/datasets/generator/action/utils/domain_utils.py at main T'
-    # (last change f3348d35107, which gave webhumanaction_hand its fixed width 48; RF-032-3.md "tables follow T",
-    # advanced to T' by RF-056 sync round 2): 35 domains, 31 fixed widths, four variable-width domains; the three
-    # entries the stale copy had wrong, and the recorded domain unchanged (no re-record needed).
-    assert len(EMBODIMENT_TO_DOMAIN_ID) == 35 and len(EMBODIMENT_TO_RAW_ACTION_DIM) == 31
+    # The released AgiBot aliases add two names to the 35 legacy entries. They use
+    # the same projector and raw action width as the original AgiBot domain.
+    assert len(EMBODIMENT_TO_DOMAIN_ID) == 37
+    assert len(EMBODIMENT_TO_RAW_ACTION_DIM) == 33
+    for name in ("agibotworld", "agibot_gear_gripper", "agibot_gear_gripper_ext"):
+        assert (EMBODIMENT_TO_DOMAIN_ID[name], EMBODIMENT_TO_RAW_ACTION_DIM[name]) == (15, 29)
     assert sorted(set(EMBODIMENT_TO_DOMAIN_ID) - set(EMBODIMENT_TO_RAW_ACTION_DIM)) == [
         "hand_pose",
         "libero",
         "no_action",
         "robocasa",
     ]
-    assert (EMBODIMENT_TO_DOMAIN_ID["embodiment_b_20260828"], EMBODIMENT_TO_RAW_ACTION_DIM["embodiment_b_20260828"]) == (32, 50)
+    assert (
+        EMBODIMENT_TO_DOMAIN_ID["embodiment_b_20260828"],
+        EMBODIMENT_TO_RAW_ACTION_DIM["embodiment_b_20260828"],
+    ) == (32, 50)
     assert EMBODIMENT_TO_DOMAIN_ID["webhumanaction_hand"] == 31
     assert EMBODIMENT_TO_RAW_ACTION_DIM["webhumanaction_hand"] == 48
     assert EMBODIMENT_TO_RAW_ACTION_DIM["webhumanaction_body"] == 57

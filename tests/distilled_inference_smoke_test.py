@@ -1,15 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
-"""4-GPU inference smoke tests for the published Cosmos3 distilled models.
+"""4-GPU inference smoke tests for the published Cosmos3 Super models.
 
-Runs the real public inference CLI against both pinned four-step checkpoints:
+Runs the real public inference CLI against three published checkpoints:
 
+* ``Cosmos3-Super-Text2Image`` -> a non-degenerate JPEG with the original BF16 model.
 * ``Cosmos3-Super-Text2Image-4Step`` -> a non-degenerate JPEG.
 * ``Cosmos3-Super-Image2Video-4Step`` -> a non-degenerate 121-frame MP4.
 
-Both runs must select the checkpoint-defined FixedStep schedule. The test is
-smoke-level output validation, not a numerical or visual-quality golden.
+The original model must run the default UniPC sampler. Both distilled models
+must run the checkpoint-defined FixedStep schedule. These tests check decoded
+outputs and sampler selection. They do not use a numerical or visual golden.
 
 Invocation from the repository root on a node with at least four GPUs::
 
@@ -72,7 +74,7 @@ def _run(cmd: list[str], log_file: Path) -> str:
     return text
 
 
-def _run_distilled_inference(
+def _run_super_inference(
     *,
     checkpoint: str,
     input_path: str,
@@ -80,7 +82,7 @@ def _run_distilled_inference(
     mode_args: tuple[str, ...],
     log_file: Path,
 ) -> str:
-    """Launch one published distilled checkpoint on four GPUs."""
+    """Launch one published Super checkpoint on four GPUs."""
     cmd = [
         "torchrun",
         "--nproc_per_node=4",
@@ -99,7 +101,6 @@ def _run_distilled_inference(
         "--cp-size=1",
         "--cfgp-size=1",
         *mode_args,
-        "--guidance=1.0",
         "--seed=1",
         "--no-guardrails",
     ]
@@ -167,9 +168,31 @@ if MAX_GPUS == 4:
 
     @pytest.mark.level(2)
     @pytest.mark.gpus(4)
+    def test_super_text2image_inference(tmp_path: Path) -> None:
+        # This release includes a decoder-only audio codec. The four-step model
+        # disables audio entirely, so it cannot catch a loader regression here.
+        output_dir = tmp_path / "super_t2i"
+        log = _run_super_inference(
+            checkpoint="Cosmos3-Super-Text2Image",
+            input_path="inputs/omni/t2i.json",
+            output_dir=output_dir,
+            mode_args=("--resolution=768", "--aspect-ratio=1,1", "--num-frames=1"),
+            log_file=tmp_path / "super_t2i.log",
+        )
+
+        assert "Using sampler: UniPC" in log
+        sample_dir = _single_sample_dir(output_dir)
+        sample_args = json.loads((sample_dir / "sample_args.json").read_text())
+        assert sample_args["model_mode"] == "text2image"
+        assert sample_args["resolution"] == "768"
+        assert sample_args["num_frames"] == 1
+        _assert_image_has_content(sample_dir / "vision.jpg")
+
+    @pytest.mark.level(2)
+    @pytest.mark.gpus(4)
     def test_distilled_text2image_inference(tmp_path: Path) -> None:
         output_dir = tmp_path / "t2i"
-        log = _run_distilled_inference(
+        log = _run_super_inference(
             checkpoint="Cosmos3-Super-Text2Image-4Step",
             input_path="inputs/omni/t2i.json",
             output_dir=output_dir,
@@ -177,6 +200,7 @@ if MAX_GPUS == 4:
                 "--resolution=768",
                 "--aspect-ratio=1,1",
                 "--fps=30",
+                "--guidance=1.0",
                 "--num-frames=1",
             ),
             log_file=tmp_path / "t2i.log",
@@ -194,7 +218,7 @@ if MAX_GPUS == 4:
     @pytest.mark.gpus(4)
     def test_distilled_image2video_inference(tmp_path: Path) -> None:
         output_dir = tmp_path / "i2v"
-        log = _run_distilled_inference(
+        log = _run_super_inference(
             checkpoint="Cosmos3-Super-Image2Video-4Step",
             input_path="inputs/omni/i2v.json",
             output_dir=output_dir,
@@ -202,6 +226,7 @@ if MAX_GPUS == 4:
                 "--resolution=480",
                 "--aspect-ratio=4,3",
                 "--fps=30",
+                "--guidance=1.0",
                 "--num-frames=121",
             ),
             log_file=tmp_path / "i2v.log",
