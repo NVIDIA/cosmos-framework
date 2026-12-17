@@ -13,7 +13,7 @@
 
 # Cosmos Framework
 
-**Cosmos Framework** is a PyTorch toolkit for training and serving physical AI models. Build models that reason about video, generate new scenes or predict robot actions from observations.
+**Cosmos Framework** is a PyTorch toolkit for training and serving physical AI models. Build models that reason about video, generate new scenes or predict robot actions from observations. Run Cosmos3 in Python with [`cosmos_framework`](./cosmos_framework) or serve it through an HTTP API with [NVIDIA NIM](#inference-optimization-with-nvidia-nim).
 
 Start with a [recipe](#training-pipelines-and-recipes) for Cosmos3, Qwen, GR00T-N1.7 or π0.5. [Use your own data, rewards or simulator](#customize-a-recipe) while reusing the framework’s distributed training, checkpointing and evaluation tools.
 
@@ -452,7 +452,7 @@ To [quantize weights at load time](./docs/inference.md#model-arguments), set `--
 
 ### Inference optimization with NVIDIA NIM
 
-[Build one Docker image](./nim/README.md) for Cosmos3. At launch, select the **Generator** for images, videos and actions or the **Reasoner** for questions about images and videos.
+Deploy the [prebuilt Cosmos3 NIM container](https://docs.nvidia.com/nim/cosmos/latest/deployment.html) from NGC with a standard model or your own compatible checkpoint. To customize the runtime or API, build a Docker image from the open-source [Cosmos3 NIM Recipe](./nim/README.md). At launch, choose **Generator** for images, videos and actions or **Reasoner** for questions about images and videos.
 
 [Check GPU compatibility](./nim/README.md#gpu-compatibility) · [Start the server](./nim/README.md#2-start-the-server) · [Run a smoke test](./nim/README.md#run-a-smoke-test) · [Explore NIM optimizations](./nim/)
 
@@ -470,7 +470,7 @@ The [DROID policy server](./docs/action_policy_droid_server.md) streams actions 
 
 ## Agent skills
 
-Claude Code, Codex CLI, Cursor and other compatible coding agents can load [`AGENTS.md`](./AGENTS.md) for the repository map and select a task-specific `SKILL.md` when the request matches its description.
+Claude Code, Codex CLI, Cursor and other compatible coding agents can load [`AGENTS.md`](./AGENTS.md) for the repository map and select a task-specific `SKILL.md` when the request matches its description. Use [`cosmos3-serving`](./.agents/skills/cosmos3-serving/SKILL.md) to build, configure and troubleshoot the Cosmos3 NIM Recipe container.
 
 <details>
 <summary><strong>Find a skill for your task</strong> · Setup, training, inference and troubleshooting</summary>
