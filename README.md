@@ -24,7 +24,7 @@ To explore Cosmos models, visit the [Cosmos repository](https://github.com/nvidi
 - **Get started** · [Setup](#setup) · [Generate your first video](./docs/get_started/quickstart.md) · [Documentation](https://nvidia.github.io/cosmos-framework/)
 - **Train** · [Training pipelines and recipes](#training-pipelines-and-recipes) · [Support Matrix](#support-matrix) · [Supervised fine-tuning](#supervised-fine-tuning) · [Post-training and RL](#post-training-and-rl) · [Simulation](#simulation)
 - **Customize** · [Shared components and infrastructure](#shared-components-and-infrastructure) · [Run and debug training](#run-and-debug-training)
-- **Run and serve** · [Inference](#inference) · [NVIDIA NIM](#inference-optimization-with-nvidia-nim) · [Quantization](#quantization) · [Policy server](#policy-server)
+- **Run and serve** · [Inference](#inference) · [NVIDIA NIM](#inference-optimization-with-nvidia-nim) ([prebuilt](#prebuilt-container) or [custom](#custom-container)) · [Quantization](#quantization) · [Policy server](#policy-server)
 - **Develop** · [Agent skills](#agent-skills) · [Reference](#reference) · [FAQ](./docs/faq.md)
 
 ## Training pipelines and recipes
@@ -452,7 +452,17 @@ To [quantize weights at load time](./docs/inference.md#model-arguments), set `--
 
 ### Inference optimization with NVIDIA NIM
 
-Deploy the [prebuilt Cosmos3 NIM container](https://docs.nvidia.com/nim/cosmos/latest/deployment.html) from NGC with a standard model or your own compatible checkpoint. To customize the runtime or API, build a Docker image from the open-source [Cosmos3 NIM Recipe](./nim/README.md). At launch, choose **Generator** for images, videos and actions or **Reasoner** for questions about images and videos.
+Cosmos3 NIM serves models through an HTTP API on NVIDIA GPUs. At launch, choose **Generator** for images, videos and actions or **Reasoner** for questions about images and videos.
+
+#### Prebuilt container
+
+Pull the Cosmos3 NIM image from NVIDIA NGC to serve a standard model or your own compatible checkpoint. NIM selects an inference profile based on your model and available GPUs.
+
+[Deploy Cosmos3 NIM](https://docs.nvidia.com/nim/cosmos/latest/deployment.html) · [Check supported GPUs and profiles](./.agents/skills/cookbooks/cosmos3/nim/support-matrix.md) · [Bring your own checkpoint](./.agents/skills/cookbooks/cosmos3/nim/bring-your-own-checkpoint.md)
+
+#### Custom container
+
+Build a Docker image from the open-source [Cosmos3 NIM Recipe](./nim/README.md) to customize the runtime, adapt the API or change how the server handles requests.
 
 [Check GPU compatibility](./nim/README.md#gpu-compatibility) · [Start the server](./nim/README.md#2-start-the-server) · [Run a smoke test](./nim/README.md#run-a-smoke-test) · [Explore NIM optimizations](./nim/)
 
