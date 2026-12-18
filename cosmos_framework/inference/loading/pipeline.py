@@ -53,6 +53,7 @@ def load_mot_inference(
     dp_shard_size: int = 1,
     cp_size: int = 1,
     cfgp_size: int = 1,
+    fsdp_cpu_offload: bool = False,
     fsdp_separate_reasoner_mlp: bool = False,
     cpu_offload: bool = False,
     include_visual: bool = False,
@@ -67,6 +68,8 @@ def load_mot_inference(
     """Load a published snapshot in the original order and bind it to the common pipeline executor."""
     from cosmos_framework.inference.config.hf import pipeline_config_from_hf
 
+    if cpu_offload and fsdp_cpu_offload:
+        raise ValueError("CPU offload and FSDP CPU offload are mutually exclusive.")
     if vision_codec is not None:
         if vision_codec.use_vae_encode_compile and sample_resolution is None and model_resolution is None:
             raise ValueError(ENCODE_COMPILE_RESOLUTION_MESSAGE)
@@ -91,6 +94,8 @@ def load_mot_inference(
     )
     if cpu_offload:
         config.parallelism.inference_cpu_initialization = True
+    if fsdp_cpu_offload:
+        config.parallelism.fsdp_cpu_offload = True
     codec_options = {}
     if fsdp_separate_reasoner_mlp:
         config.parallelism.fsdp_separate_reasoner_mlp = True

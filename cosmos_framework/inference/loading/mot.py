@@ -65,6 +65,7 @@ def _inference_parallel_dims(
     cp_size: int,
     cfgp_size: int,
     lb: int = 1,
+    fsdp_cpu_offload: bool = False,
     fsdp_separate_reasoner_mlp: bool = False,
 ) -> ParallelDims | None:
     import torch.distributed as dist
@@ -75,6 +76,8 @@ def _inference_parallel_dims(
     for name, degree in degrees.items():
         if type(degree) is not int or degree < 1:
             raise ValueError(f"{name} must be a positive integer, got {degree!r}.")
+    if fsdp_cpu_offload and dp_shard_size == 1:
+        raise ValueError("FSDP CPU offload requires dp_shard_size > 1.")
     if all(degree == 1 for degree in degrees.values()):
         return None
     if not dist.is_initialized():
@@ -93,6 +96,7 @@ def _inference_parallel_dims(
         cfgp=cfgp_size,
         lb=lb,
         enable_inference_mode=True,
+        fsdp_cpu_offload=fsdp_cpu_offload,
         fsdp_separate_reasoner_mlp=fsdp_separate_reasoner_mlp,
     )
 
@@ -144,6 +148,7 @@ def load_mot_network(
         cp_size=cp_size,
         cfgp_size=cfgp_size,
         lb=config.parallelism.vae_load_balance_group_size,
+        fsdp_cpu_offload=config.parallelism.fsdp_cpu_offload,
         fsdp_separate_reasoner_mlp=config.parallelism.fsdp_separate_reasoner_mlp,
     )
     dtype = getattr(torch, config.precision) if dtype is None else dtype
@@ -154,6 +159,9 @@ def load_mot_network(
     model.pad_for_cuda_graphs = bool(config.compile.use_cuda_graphs)
     prepare_published_quantization(model, snapshot, dp_shard_size=dp_shard_size)
     _checkpoint_plan(model, snapshot)
+    if config.parallelism.fsdp_cpu_offload:
+        # Initialize buffers before FSDP materializes and offloads each decoder block.
+        model.init_weights(buffer_device=device)
     if parallel_dims is not None or config.compile.enabled:
         from cosmos_framework.runtime.manifests.mot_hf import parallelize_inference_network
 
@@ -172,6 +180,10 @@ def load_mot_network(
         )
 
         materialize_inference_net_on_cpu(model, buffer_device=device)
+    elif config.parallelism.fsdp_cpu_offload:
+        from cosmos_framework.runtime.manifests.mot import materialize_non_offloaded_state
+
+        materialize_non_offloaded_state(model, device=device)
     else:
         model.to_empty(device=device)
         model.init_weights(buffer_device=device)

@@ -446,6 +446,7 @@ def run_inference(
     mixed_precision_first_steps: int = 0,
     mixed_precision_last_steps: int = 0,
     prefill_text_kv: bool = False,
+    fsdp_cpu_offload: bool = False,
     fsdp_separate_reasoner_mlp: bool = False,
     sampler: Literal["unipc", "edm"] = "unipc",
     max_model_len: int | None = None,
@@ -515,6 +516,7 @@ def run_inference(
         mixed_precision_first_steps=mixed_precision_first_steps,
         mixed_precision_last_steps=mixed_precision_last_steps,
         prefill_text_kv=prefill_text_kv,
+        fsdp_cpu_offload=fsdp_cpu_offload,
         fsdp_separate_reasoner_mlp=fsdp_separate_reasoner_mlp,
         sampler=sampler,
         use_torch_compile=use_torch_compile,
@@ -662,6 +664,8 @@ class InferenceArgs:
     prefill_text_kv: bool = False
     """Prepare text K/V once before denoising. Both offload modes enable this implicitly."""
 
+    fsdp_cpu_offload: bool = False
+    """Keep FSDP decoder-layer shards on CPU between forwards during distributed inference."""
     fsdp_separate_reasoner_mlp: bool = False
     """Shard reasoner MLPs separately during inference, preserving the model's opt-in FSDP policy."""
     cp_size: int = 0
@@ -828,6 +832,7 @@ def main() -> None:
         mixed_precision_first_steps=args.mixed_precision_first_steps,
         mixed_precision_last_steps=args.mixed_precision_last_steps,
         prefill_text_kv=args.prefill_text_kv,
+        fsdp_cpu_offload=args.fsdp_cpu_offload,
         fsdp_separate_reasoner_mlp=args.fsdp_separate_reasoner_mlp,
         sampler=args.sampler,
         max_model_len=args.max_model_len,

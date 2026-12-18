@@ -3565,6 +3565,8 @@ class Inferencer:
         setup = self._setup_args
         if setup and (setup.enable_cpu_offload or setup.enable_layerwise_offload):
             codec_options["cpu_offload"] = True
+        if setup and setup.fsdp_cpu_offload:
+            codec_options["fsdp_cpu_offload"] = True
         if self.fsdp_separate_reasoner_mlp:
             codec_options["fsdp_separate_reasoner_mlp"] = True
         # legacy built the reasoner's visual tower with every Nano / Super load (include_visual: true in the registry
