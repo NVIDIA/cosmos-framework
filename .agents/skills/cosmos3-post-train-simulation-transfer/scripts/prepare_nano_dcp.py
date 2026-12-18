@@ -19,9 +19,9 @@ from typing import Any
 MODEL_REPO = "nvidia/Cosmos3-Nano"
 MODEL_REVISION = "e59a53c25979a090fa8706c9acc0c254a6e89b92"
 CONVERTER_MODULE = "cosmos_framework.scripts.convert_model_to_dcp"
-CONVERTER_SHA256 = "02cd753b2c72914d2d99b8c97ace2239ddff34dec1e1363cda05b9d43f2d2934"
+CONVERTER_SHA256 = "e52221ce4b065d67146294d3de61b99e69a8afb1424bd159453a97c6e8d52ffe"
 CONVERTER_IMPL_MODULE = "cosmos_framework.tools.export.convert_model_to_dcp"
-CONVERTER_IMPL_SHA256 = "716ec6f4d04182638f87bd4b13824af474f261867bc126875939f1e96a42817b"
+CONVERTER_IMPL_SHA256 = "0adf22d2b0c8708ae96a5839afeb698c6e93bccadc094517af695f49863ded4f"
 # Historical fingerprints are evidence for already-issued receipts only. Fresh
 # conversions still require both live module pins in check_environment().
 FIRST_FORWARDER_SHA256 = "02cd753b2c72914d2d99b8c97ace2239ddff34dec1e1363cda05b9d43f2d2934"

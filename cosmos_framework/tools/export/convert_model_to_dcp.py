@@ -8,7 +8,8 @@ from cosmos_framework.runtime.launch.script_init import init_script
 init_script(
     env={
         "COSMOS_DEVICE": "cpu",
-    }
+    },
+    cli=__name__ == "__main__",
 )
 
 import math

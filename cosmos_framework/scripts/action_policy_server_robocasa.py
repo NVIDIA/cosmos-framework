@@ -43,7 +43,7 @@ from cosmos_framework.inference.common.init import (  # noqa: F401  (is_rank0 ma
     is_rank0,
 )
 
-init_script()
+init_script(cli=__name__ == "__main__")
 
 import base64
 import binascii
