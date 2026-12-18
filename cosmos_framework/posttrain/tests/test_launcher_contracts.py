@@ -110,7 +110,10 @@ assert ContinuationPlan and hf_export_complete and align_coverage and RunReserva
 """
     result = subprocess.run(
         [sys.executable, "-c", code],
-        cwd=Path(__file__).resolve().parents[4],
+        cwd=next(
+            (p for p in Path(__file__).resolve().parents if (p / ".git").exists()),
+            Path(__file__).resolve().parents[4 if Path(__file__).resolve().parents[2].name == "cosmos3" else 3],
+        ),
         capture_output=True,
         text=True,
     )

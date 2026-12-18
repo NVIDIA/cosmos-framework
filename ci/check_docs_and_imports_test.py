@@ -23,6 +23,27 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class CheckDocsAndImportsTest(unittest.TestCase):
+    def test_type_checking_guards_only_skip_type_only_imports(self) -> None:
+        cases = [
+            ("if TYPE_CHECKING:\n    pass\nelse:\n    ", True),
+            ("if not TYPE_CHECKING:\n    ", True),
+            ("if typing.TYPE_CHECKING:\n    ", False),
+            ("if not typing.TYPE_CHECKING:\n    pass\nelse:\n    ", False),
+            ("if TYPE_CHECKING or enabled:\n    ", True),
+            ("if TYPE_CHECKING and enabled:\n    pass\nelse:\n    ", True),
+            ("if ENABLE_TYPE_CHECKING:\n    ", True),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for guard, runtime in cases:
+                with self.subTest(guard=guard):
+                    source = guard + "import cosmos_framework.absent, wandb\n"
+                    broken = check_docs_and_imports._broken_imports_in_source(root, source)
+                    self.assertEqual(broken, ["cosmos_framework.absent"] if runtime else [])
+                    imports, wandb = check_docs_and_imports._collect_top_level_imports(("demo.py",), source)
+                    self.assertEqual(wandb, runtime)
+                    self.assertEqual("cosmos_framework.absent" in imports, runtime)
+
     def test_lazy_exports_do_not_mask_removed_config_helpers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

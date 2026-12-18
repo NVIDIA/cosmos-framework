@@ -248,10 +248,39 @@ class ConversionReceiptTest(unittest.TestCase):
         del receipt["runtime"]["framework_revision"]
         receipt["identity"]["schema"] = 1
         del receipt["identity"]["converter"]["implementation"]
-        for digest in (prep.LEGACY_CONVERTER_SHA256, prep.CONVERTER_SHA256):
+        for digest in (prep.LEGACY_CONVERTER_SHA256, prep.FIRST_FORWARDER_SHA256):
             receipt["identity"]["converter"]["sha256"] = digest
             receipt_path.write_text(json.dumps(receipt))
             prep.verify(self.output)
+
+    def test_historical_converter_pair_is_atomic_across_upgrades(self) -> None:
+        self.run_fixture_conversion()
+        path = self.output / prep.RECEIPT
+        receipt = json.loads(path.read_text())
+        converter = receipt["identity"]["converter"]
+        with patch.object(prep, "CONVERTER_SHA256", "1" * 64), patch.object(prep, "CONVERTER_IMPL_SHA256", "2" * 64):
+            old = prep.FIRST_FORWARDER_SHA256, prep.FIRST_IMPLEMENTATION_SHA256
+            new = prep.CONVERTER_SHA256, prep.CONVERTER_IMPL_SHA256
+            for entry in (old[0], new[0]):
+                for implementation in (old[1], new[1]):
+                    converter["sha256"] = entry
+                    converter["implementation"]["sha256"] = implementation
+                    path.write_text(json.dumps(receipt))
+                    if (entry, implementation) in (old, new):
+                        prep.verify(self.output)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "does not match"):
+                            prep.verify(self.output)
+            receipt["identity"]["schema"] = 1
+            del converter["implementation"]
+            for entry in (prep.LEGACY_CONVERTER_SHA256, old[0], new[0]):
+                converter["sha256"] = entry
+                path.write_text(json.dumps(receipt))
+                if entry == new[0]:
+                    with self.assertRaisesRegex(ValueError, "does not match"):
+                        prep.verify(self.output)
+                else:
+                    prep.verify(self.output)
 
     def test_incomplete_recipe_audio_writes_no_receipt(self) -> None:
         def partial_conversion(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:

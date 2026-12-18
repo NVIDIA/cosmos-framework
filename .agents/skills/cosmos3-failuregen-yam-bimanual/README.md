@@ -135,6 +135,16 @@ assets/
 
 ## Dataset
 
+For the three prepared examples, download the pinned inference bundle.
+It contains all six input recordings. You can run these examples without
+access to the full dataset.
+
+The full YAM dataset requires separate access. An anonymous request to the
+dataset endpoint may return HTTP 401. Before planning new training, verify
+that the dataset page opens with your account and that you can download
+the recordings. If access is unavailable, use the prepared examples or
+supply your own recordings following the annotation guide.
+
 | Name                    | Source                                                                                                                                    | Contents                                                                                 |
 | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
 | Prepared example inputs | Pinned [inference bundle](https://huggingface.co/nvidia/failure-gen-yam-bimanual-inference/tree/97c2dd19d639232c38d25a9c129a17b83239c770) | Episodes 40, 42, 43, 46, 61, and 79; overhead and two wrist views; prepared EEF actions. |

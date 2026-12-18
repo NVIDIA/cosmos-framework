@@ -617,6 +617,21 @@ def _frustum_file(tmp_path: Path, **fields: Any) -> Path:
     return path
 
 
+@pytest.mark.parametrize("source", ["agibot_unified_v1_chunk16", "bimanual_unified_v1_chunk16"])
+def test_bimanual_guide_frustum_is_admitted_by_cli(tmp_path: Path, source: str) -> None:
+    guide = Path(__file__).resolve().parents[3] / "docs/inference_bimanual.md"
+    section = guide.read_text().split("## Optional frustum history retrieval", 1)[1]
+    geometry = json.loads(section.split("```json", 1)[1].split("```", 1)[0])
+    assert geometry["pose_source"] == "agibot_unified_v1_chunk16"
+    geometry["pose_source"] = source
+    sample = _forward_dynamics_sample(tmp_path, kv_cache_frustum_path=str(_frustum_file(tmp_path, **geometry)))
+    request = admit_ar_request(
+        sample, action=_action_inputs(), student=_student("tf"), setup=_SETUP, temporal_compression_factor=4, seed=_SEED
+    )
+    assert request.frustum_geometry is not None
+    poses = request.frustum_geometry["c2w"]
+    assert poses.shape == (93, 4, 4)
+    torch.testing.assert_close(poses[0], torch.eye(4, dtype=poses.dtype))
 
 
 def test_frustum_geometry_errors_are_the_loaders_own(tmp_path: Path) -> None:
@@ -631,7 +646,8 @@ def test_frustum_geometry_errors_are_the_loaders_own(tmp_path: Path) -> None:
         ({"pose_source": "agibot_unified_v1_chunk16", "c2w": []}, "Specify explicit c2w or pose_source, not both"),
         (
             {"pose_source": "lidar"},
-            "Unsupported frustum pose_source; expected agibot_unified_v1_chunk16 or camera_batch",
+            "Unsupported frustum pose_source; expected agibot_unified_v1_chunk16, "
+            "bimanual_unified_v1_chunk16 or camera_batch",
         ),
     ):
         sample = _forward_dynamics_sample(tmp_path, kv_cache_frustum_path=str(_frustum_file(tmp_path, **fields)))

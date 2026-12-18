@@ -16,7 +16,8 @@ from typing import Any, Literal, Mapping, cast
 
 ABCGripperSubset = Literal["realsense_crank", "realsense_flexible", "realsense_linear", "zed"]
 
-ABC_GRIPPER_MANIFEST_PATH: Path = Path(__file__).parent / "manifests" / "abc_130k_grippers.json"
+# Share the public action reader's byte-identical manifest.
+ABC_GRIPPER_MANIFEST_PATH: Path = Path(__file__).parents[4] / "data/generator/action/lance/manifests" / "abc_130k_grippers.json"
 ABC_GRIPPER_MANIFEST_SCHEMA_VERSION: int = 1
 ABC_GRIPPER_DATASET_VERSION: str = "ABC-130k_lerobot_20260725"
 

@@ -50,7 +50,7 @@ The canonical setup reference is `docs/setup.md`. The README (`README.md` § Set
 - **NGC container caveat**: inherited libraries can conflict with PyTorch, but clearing `LD_LIBRARY_PATH` can also remove required CUDA compatibility libraries. Follow the setup guide's conditional troubleshooting instead of clearing it automatically.
 - **CUDA compatibility**: compare the host driver with the selected CUDA build's requirements. `nvidia-smi` reports driver capability, not the installed toolkit; its CUDA version need not equal `torch.version.cuda`.
 - **`HF_HOME`**: controls where checkpoints are cached (default: `~/.cache/huggingface`). Set this if disk space is tight or you want a shared cache.
-- **Conflicting env vars**: stale `HF_TOKEN` or `HUGGING_FACE_HUB_TOKEN` env vars can silently override CLI auth. Check with `printenv | grep HF_`.
+- **Conflicting env vars**: stale `HF_TOKEN` or `HUGGING_FACE_HUB_TOKEN` env vars can silently override CLI auth. Check presence without displaying credentials using `for name in HF_TOKEN HUGGING_FACE_HUB_TOKEN; do if [[ -n ${!name:-} ]]; then echo "$name is set"; fi; done` in Bash.
 - **AutoML is a separate source install**: `uv sync --all-extras` does not install
   the core engine. For AutoML setup, follow `docs/automl.md#installation-from-source`
   and the `cosmos-automl` skill: ask whether to use `NVIDIA-TAO/tao-automl`'s `main`

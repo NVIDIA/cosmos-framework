@@ -209,7 +209,7 @@ def _run_inference(args, rank, world_size, local_rank):
 
         # Importing the package registers model_type="cosmos3_edge" with the
         # transformers Auto classes (framework-native classes, no remote code).
-        import cosmos_framework.model.generator.reasoner.cosmos3_edge  # noqa: F401
+        import cosmos_framework.model.reasoner.edge  # noqa: F401
         from cosmos_framework.data.reasoner.processors.cosmos3_edge_processing import build_cosmos3_edge_processor
 
         model = AutoModelForImageTextToText.from_pretrained(

@@ -76,7 +76,7 @@ from typing_extensions import Self, override
 from cosmos_framework.utils import log
 from cosmos_framework.utils.flags import EXPERIMENTAL_CHECKPOINTS, INTERNAL, StrEnum
 
-_HF_CLI_PROJECT = Path(__file__).resolve().with_name("hf_cli")
+_HF_CLI_PROJECT = Path(__file__).resolve().parents[1] / "checkpoint" / "hf_cli"
 _COMMIT_HASH_RE = re.compile(r"^[0-9a-f]{40}$")
 _HF_DEFAULT_ENDPOINT = "https://huggingface.co"
 _HF_STAGING_ENDPOINT = "https://hub-ci.huggingface.co"
@@ -852,7 +852,9 @@ def _verify_snapshot_against_inventory(
 ) -> tuple[bool, str]:
     """Verify ``snapshots/<commit_hash>`` satisfies the selected files and expected sizes of ``inventory_files``."""
     size_map: Mapping[str, int | None] = inventory_files if isinstance(inventory_files, Mapping) else {}
-    all_inventory_paths = list(inventory_files.keys()) if isinstance(inventory_files, Mapping) else list(inventory_files)
+    all_inventory_paths = (
+        list(inventory_files.keys()) if isinstance(inventory_files, Mapping) else list(inventory_files)
+    )
     expected_files = _filter_paths(
         all_inventory_paths,
         allow_patterns=eff_include,
@@ -1548,8 +1550,7 @@ class CheckpointDirHf(_CheckpointHf):
                         return fallback_resolved_dir
                 raise
             inventory_files = {
-                _normalize_repo_rel_path(rel_path, field_name="remote repo file"): None
-                for rel_path in raw_remote_files
+                _normalize_repo_rel_path(rel_path, field_name="remote repo file"): None for rel_path in raw_remote_files
             }
 
         expected_files = _filter_paths(

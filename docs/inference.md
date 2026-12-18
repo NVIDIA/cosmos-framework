@@ -44,7 +44,7 @@ ______________________________________________________________________
 
 Prerequisites:
 
-- [Setup](../README.md#setup)
+- [Setup](./setup.md)
 - [Environment Variables](./environment_variables.md)
 - [FAQ](./faq.md) — troubleshooting (OOM, NCCL hangs), defaults, common pitfalls.
 
@@ -66,6 +66,18 @@ Outputs:
   - `sample_args.json`: Sample arguments.
   - `sample_outputs.json`: Generation status, action (if enabled).
   - `vision.jpg`, `vision.mp4`: Vision output (if enabled).
+
+With `num_outputs` greater than one, each output has a numbered directory
+such as `<sample_name>/0/vision.mp4` or `<sample_name>/1/vision.mp4`.
+Use a fresh output directory for each comparison and set `--seed` explicitly.
+Changing the output path can change the default seed.
+
+Before [scoring pre-generated videos](./evaluation.md#scoring-pre-generated-videos),
+check the status in `sample_outputs.json`. Exclude samples marked `skip` or
+`error` even if an earlier run left a video in the same directory. If the
+scorer requires a numeric index for a single output, follow the
+[Quickstart scoring example](./get_started/quickstart.md#score-the-video-with-a-reference).
+Write evaluation results to a separate, fresh directory.
 
 To see all available arguments:
 

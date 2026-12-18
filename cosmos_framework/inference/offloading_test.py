@@ -10,10 +10,13 @@ import torch
 from torch import nn
 
 from cosmos_framework.configs.base.defaults.compile import CompileConfig
-from cosmos_framework.model.mot.sequence_pack import get_gen_seq
 from cosmos_framework.inference.component_offloading import Cosmos3CPUOffload
 from cosmos_framework.inference.layerwise_offloading import Cosmos3LayerwiseOffload
 from cosmos_framework.inference.offloading_storage import _LayerWeights
+from cosmos_framework.inference.optimization.component_offload import (
+    materialize_inference_net_on_cpu as _materialize_inference_net_on_cpu,
+)
+from cosmos_framework.model.generator.mot.text_prefill_test import _model, _pack
 from cosmos_framework.model.mot.inference_text_kv_memory import (
     InferenceTextKVMemoryState,
     InferenceTextKVPrefill,
@@ -21,11 +24,18 @@ from cosmos_framework.model.mot.inference_text_kv_memory import (
     make_inference_text_kv_cache,
     prefill_inference_text_kv,
 )
-from cosmos_framework.model.mot.parallelize import apply_compile
-from cosmos_framework.model.generator.mot.text_prefill_test import _model, _pack
-from cosmos_framework.inference.optimization.component_offload import materialize_inference_net_on_cpu as _materialize_inference_net_on_cpu
+from cosmos_framework.model.mot.sequence_pack import get_gen_seq
 from cosmos_framework.model.reasoner.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
 from cosmos_framework.model.reasoner.qwen3_vl.qwen3_vl import Qwen3VLTextRotaryEmbedding
+
+# Public releases before the strategy split ship the same helper under model.mot.
+try:
+    from cosmos_framework.parallelism.strategies.mot import apply_compile
+except ModuleNotFoundError as exc:
+    if exc.name != "cosmos_framework.parallelism.strategies.mot":
+        raise
+    from cosmos_framework.model.mot.parallelize import apply_compile
+
 
 pytestmark = [pytest.mark.L0, pytest.mark.GPU, pytest.mark.gpus(1)]
 

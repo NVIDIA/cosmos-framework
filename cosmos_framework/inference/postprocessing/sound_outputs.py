@@ -52,6 +52,10 @@ def decoded_sounds(
     for latent, sample_inputs, mode in zip(latents, inputs, modes, strict=True):
         if sample_inputs is None:
             raise ValueError("The executor returned sound for a sample without a sound input.")
+        if mode == ModelMode.AUDIO_IMAGE2VIDEO:
+            # Preserve the input track instead of replacing it with a lossy codec reconstruction.
+            waveforms.append(sample_inputs.audio)
+            continue
         decoded = pipeline.decode_sound(latent).squeeze(0)  # [C,N]
         if mode == ModelMode.VIDEO2VIDEO and sample_inputs.condition_frame_indexes_sound:
             decoded = restore_conditioned_audio_prefix(

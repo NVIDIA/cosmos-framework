@@ -88,7 +88,6 @@ LEGACY_TARGETS: dict[str, str] = {
     "projects.cosmos3.cosmos3.datasets.action.dataloaders.InfiniteDataLoader": "cosmos_framework.datasets.generator.action.dataloaders.InfiniteDataLoader",
     "projects.cosmos3.cosmos3.datasets.action.unified_dataset.dataset_entry": "cosmos_framework.datasets.generator.action.unified_dataset.dataset_entry",
     "projects.cosmos3.cosmos3.datasets.action.unified_dataset.wrap_dataset": "cosmos_framework.datasets.generator.action.unified_dataset.wrap_dataset",
-    "projects.cosmos3.cosmos3.datasets.action.yam_dataset.XDOFYAMDataset": "cosmos_framework.datasets.generator.action.yam_dataset.XDOFYAMDataset",
     "projects.cosmos3.cosmos3.datasets.joint_dataloader.IterativeJointDataLoader": "cosmos_framework.datasets.generator.joint_dataloader.IterativeJointDataLoader",
     "projects.cosmos3.cosmos3.models.mot.unified_mot.Nemotron3DenseVLMoTConfig.from_json_file": "cosmos_framework.model.mot.unified_mot.Nemotron3DenseVLMoTConfig.from_json_file",
     "projects.cosmos3.cosmos3.models.mot.unified_mot.Nemotron3DenseVLTextForCausalLM": "cosmos_framework.model.mot.nemotron.Nemotron3DenseVLTextForCausalLM",
@@ -109,6 +108,8 @@ LEGACY_TARGETS: dict[str, str] = {
     "projects.cosmos3.tokenizer.lidar_tokenizer.range_projection.LidarRangeProjectionConfig": "cosmos_framework.data.tokenizer.lidar.range_projection.LidarRangeProjectionConfig",
 }
 
+# Resolve optional datasets such as XDOFYAMDataset here, not via unconditional aliases.
+# A distribution without the matching module must fail with UnsupportedLegacyIdentityError.
 # Legacy dataset owners moved under the framework's generator tree as a block (item 2 of the review shares this rule).
 _PREFIX_RULES: tuple[tuple[str, str], ...] = ((LEGACY_ROOT + "datasets.", FRAMEWORK_ROOT + "datasets.generator."),)
 
