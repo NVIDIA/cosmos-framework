@@ -1105,26 +1105,6 @@
       "e995aaf69fbcd3784e677b655386e2503f7fc1b1b66255b1909441f46aad85db"
     ],
     [
-      ".claude/skills/cosmos3-post-training/SKILL.md",
-      "internal-env-var",
-      "68d122d83a3a328c2452e12cfb767accf6c417ff8ee8051b67effb95e296e75d"
-    ],
-    [
-      ".claude/skills/cosmos3-post-training/SKILL.md",
-      "internal-env-var",
-      "be6525646e4107d5e04a4f2e07e808c3457b7a68d747d089c60bbfd90181f447"
-    ],
-    [
-      ".claude/skills/cosmos3-post-training/SKILL.md",
-      "internal-env-var",
-      "d859a7baaf6d6fa6cc1d612532ffc0ee05cd7dc2609d118328968ec6bc125ae2"
-    ],
-    [
-      ".claude/skills/cosmos3-post-training/SKILL.md",
-      "legacy-internal-name",
-      "d859a7baaf6d6fa6cc1d612532ffc0ee05cd7dc2609d118328968ec6bc125ae2"
-    ],
-    [
       ".github/workflows/gpu-tests.yml",
       "internal-resource",
       "7cc276f7358991568c71f8a3bbdf48641cb3292cbea60567909c8969d7541995"
