@@ -7,6 +7,11 @@ Returns ``fps``, ``duration`` (seconds), ``width``, ``height`` and
 ``total_frames`` for a video file.  Used by both ``caption_from_video.py``
 (to fill the structured caption's media fields) and ``captions_to_sft_jsonl.py``
 (to build SFT JSONL rows), so the two stay consistent.
+
+``width`` and ``height`` are the size the frames are shown and decoded at: a
+clip with a 90° or 270° rotation (phone footage usually is one) reports its
+stored size swapped, because ffmpeg rotates the frames upright when it decodes
+them.
 """
 
 import json
@@ -14,6 +19,18 @@ import subprocess
 from pathlib import Path
 
 _VIDEO_EXTENSIONS = (".mp4", ".mov", ".avi", ".mkv", ".webm")
+
+
+def _rotation_degrees(video_stream: dict) -> float:
+    """Return the rotation players apply to the stored frames, in degrees (0 when there is none).
+
+    ffprobe reports it in the stream's display matrix side data (current
+    ffmpeg) or, from older ffmpeg, as a ``rotate`` tag.
+    """
+    for side_data in video_stream.get("side_data_list") or []:
+        if "rotation" in side_data:
+            return float(side_data["rotation"])
+    return float((video_stream.get("tags") or {}).get("rotate") or 0)
 
 
 def probe_video_metadata(video_path: str | Path) -> dict:
@@ -55,6 +72,9 @@ def probe_video_metadata(video_path: str | Path) -> dict:
 
     width = int(video_stream["width"])
     height = int(video_stream["height"])
+    # ffmpeg decodes rotated clips upright, so report the size the frames come out at.
+    if abs(_rotation_degrees(video_stream)) % 180 == 90:
+        width, height = height, width
 
     # nb_frames may be absent; fall back to duration * fps.
     total_frames = int(video_stream.get("nb_frames") or round(duration * fps))
