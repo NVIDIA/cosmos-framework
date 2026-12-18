@@ -3,7 +3,7 @@
 
 """Tests for VLLMRollout (the contract body=(a); §8.2 #6 engine integration).
 
-Needs a GPU and the `vllm` package (the vLLM venv: vllm==0.19.1 / torch==2.10.0), so it is
+Needs a GPU and the Posttrain vLLM runtime (see docs/posttrain/howto/run-posttrain.md), so it is
 skip-guarded and marked L1/GPU (vLLM engine init > 30s). Verifies the MVP contract:
 group integrity + per-token logprob (π_old)."""
 
