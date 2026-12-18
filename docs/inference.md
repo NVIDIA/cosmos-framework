@@ -1,6 +1,8 @@
 # Inference
 
 > **Skill:** `.agents/skills/cosmos3-inference/SKILL.md`
+>
+> **Serving:** to deploy Cosmos3 for serving, use the prebuilt [Cosmos3 NIM](../.agents/skills/cookbooks/cosmos3/nim/README.md) or build your own from the [Cosmos3 NIM Recipe](../nim/README.md).
 
 <!--TOC-->
 

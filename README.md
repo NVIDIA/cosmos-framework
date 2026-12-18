@@ -13,10 +13,13 @@
 
 # Cosmos-Framework
 
-**Cosmos-Framework** is an end-to-end framework for training and serving world models, including the **Cosmos3** model family. The core Python package is [`cosmos_framework/`](./cosmos_framework).
+**Cosmos-Framework** is an end-to-end framework for training and serving world models, including the **Cosmos3** model family. You can run Cosmos3 directly with the core Python package [`cosmos_framework/`](./cosmos_framework) or deploy it as an API with [**NVIDIA NIM**](#optimized-inference-with-nvidia-nim), a production-ready container optimized for faster inference and lower GPU memory use.
 
 - **Training** — distributed FSDP / TP / CP / PP trainer, native DCP checkpoints with HuggingFace `safetensors` import/export, JSONL / WebDataset / LeRobot dataset adapters. Entry point: `cosmos_framework.scripts.train`. See [`docs/training.md`](./docs/training.md).
 - **Inference** — Diffusers / Transformers / vLLM backends with offline batch generation and online serving (Ray + Gradio). Entry point: `cosmos_framework.scripts.inference`. Ecosystem-facing shim libraries (lightweight standalone wrappers for downstream projects) live under [`packages/`](./packages). For Cosmos3-Nano generation on GPUs with limited VRAM, see the standalone [Diffusers CPU-GPU offloading adapter](./packages/diffusers-cpu-offloading/README.md).
+- **Serving**
+  - **Prebuilt container** — Deploy [Cosmos3 NIM](#optimized-inference-with-nvidia-nim) from NGC for faster inference and lower GPU memory use.
+  - **Custom container** — Build from source with the [Cosmos3 NIM Recipe](./nim/README.md).
 - **Policy serving** — a server-client pipeline for deploying Cosmos3 policies. See [`docs/action_policy_droid_server.md`](./docs/action_policy_droid_server.md).
 - **Post-training and RL** — supervised, preference-based, reinforcement-learning, distillation, diffusion, and embodied-policy optimization under `cosmos_framework.posttrain`. See [`docs/posttrain/`](./docs/posttrain/index.md).
 
@@ -32,8 +35,10 @@
 - [Training (Supervised Fine-Tuning)](./docs/training.md)
   - [JSONL Dataset](./docs/dataset_jsonl.md)
 - [Inference](./docs/inference.md)
-  - [Inference optimization with NVIDIA NIM](./nim/)
   - [Evaluation](./docs/evaluation.md)
+- [Serving](#serving)
+  - [Optimized inference with NVIDIA NIM](./.agents/skills/cookbooks/cosmos3/nim/README.md)
+  - [Build your own NIM with the Cosmos3 NIM Recipe](./nim/README.md)
 - [Policy Server](./docs/action_policy_droid_server.md)
 - [Post-training and RL](./docs/posttrain/index.md)
   - [Step-by-step container run guide](./docs/posttrain/howto/run-posttrain.md)
@@ -102,11 +107,23 @@ python -m cosmos_framework.scripts.inference \
     --seed=0
 ```
 
-### Inference optimization with NVIDIA NIM
+## Serving
 
-Simplify optimization and deployment of Cosmos 3 models with NVIDIA NIM. One container for reasoning, generation, and action prediction.
+### Optimized inference with NVIDIA NIM
 
-[Build the Docker image](./nim/README.md) · [Run a smoke test](./nim/README.md#run-a-smoke-test)
+An **NVIDIA NIM** is a production-ready container that runs AI models on NVIDIA GPUs and exposes them through standard APIs. Cosmos3 NIM supports generation and reasoning. Start with a standard model or bring your own checkpoint (BYOC).
+
+Cosmos3 NIM comes preconfigured with optimizations such as FP8 and NVFP4 precision, speculative decoding, and video token pruning. For example, on a single H20, Cosmos3-Nano generated 480p video **about 3× faster** with NIM in FP8 than with PyTorch in BF16. With CPU offloading, the Nano Generator in BF16 needs **31 GiB of GPU memory instead of 58 GiB**.
+
+Cosmos3 NIM is free to use for development, evaluation, and production deployments, with enterprise support through an NVIDIA AI Enterprise license.
+
+[Deploy Cosmos3 NIM](https://docs.nvidia.com/nim/cosmos/latest/deployment.html)
+
+### Build your own NIM with the Cosmos3 NIM Recipe
+
+The **Cosmos3 NIM Recipe** makes the serving code behind Cosmos3 NIM available as open source. Inspect how each request runs, change the runtime settings, or use the recipe with a coding agent to adapt the Dockerfile and serving code for your own model, API, or deployment.
+
+[Build your own NIM](./nim/README.md)
 
 ## Policy Server
 
@@ -164,6 +181,7 @@ mirrored under [`.claude/skills/`](./.claude/skills) for Claude Code:
 | [`cosmos3-setup`](./.agents/skills/cosmos3-setup/SKILL.md)                       | Installation, environment setup, checkpoint downloads, Docker.                                                                           |
 | [`cosmos3-codebase-nav`](./.agents/skills/cosmos3-codebase-nav/SKILL.md)         | "Where is X" / "where do I change parameter Y" questions across `cosmos_framework/`.                                                     |
 | [`cosmos3-inference`](./.agents/skills/cosmos3-inference/SKILL.md)               | Running offline or online inference, parallelism, sampling parameters.                                                                   |
+| [`cosmos3-serving`](./.agents/skills/cosmos3-serving/SKILL.md)                   | Building, configuring and troubleshooting the Cosmos3 NIM Recipe container in `nim/`.                                                    |
 | [`cosmos3-post-training`](./.agents/skills/cosmos3-post-training/SKILL.md)       | SFT post-training end-to-end: data prep, DCP conversion, launch, export.                                                                 |
 | [`cosmos-automl`](./.agents/skills/cosmos-automl/SKILL.md)                       | Reasoner hyperparameter search and GEPA prompt optimization; [main/development-branch setup](./docs/automl.md#installation-from-source). |
 | [`cosmos3-env-troubleshoot`](./.agents/skills/cosmos3-env-troubleshoot/SKILL.md) | Diagnosing install/runtime errors (ImportError, CUDA, Docker, checkpoint failures).                                                      |
