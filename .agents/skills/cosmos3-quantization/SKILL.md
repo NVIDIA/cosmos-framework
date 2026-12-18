@@ -351,6 +351,13 @@ request JSONL files (7 cameras, all 35 steps), optionally searches the weight sc
 static E4M3 from the BF16 source. Three commands: `calibrate`, `search`, `export`
 (`python -m cosmos_framework.quantization.transfer_auto <command>`). Read the reference before the first command.
 
+## Variant 5 — Nano Transfer-Auto INT8 (multiview)
+
+Reference: [`references/quantize-transfer-auto-int8.md`](references/quantize-transfer-auto-int8.md).
+`cosmos_framework/quantization/int8.py` exports 504 linears to W8A8 INT8 (per-output-channel weights, dynamic
+per-token activations, SmoothQuant alpha 0.5) with the MAPS policy in the checkpoint. Two commands:
+`channel-amax` and the export (`python -m cosmos_framework.quantization.int8`).
+
 ## Demo vs. full runs (README)
 
 |                     | `DEMO=1` (default)              | `DEMO=0` (full calibration)                    |
@@ -459,14 +466,15 @@ checkpoint (and any backing HF cache) at its original absolute path inside Docke
 The full cookbook content lives in `references/`, migrated 1:1 — read the matching file before the first command (see
 the top). Do not look for the notebooks; these files replace them.
 
-| File                                       | Content                                                                                                                                                   |
-| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `references/quantization-readme.md`        | The cookbook README: single-call API, Mixed activation precision, Setup (once), the three Run commands, Demo vs. full runs, What gets produced, Inference |
-| `references/quantize-cosmos3.md`           | Variant 1 — the former `quantize_cosmos3.ipynb`: Edge, Nano and Super video models (`t2v`)                                                                |
-| `references/quantize-super-text2image.md`  | Variant 2 — the former `quantize_super_text2image.ipynb`: Super Text-to-Image base and 4-step distilled (`t2i`)                                           |
-| `references/quantize-super-image2video.md` | Variant 3 — the former `quantize_super_image2video.ipynb`: Super Image-to-Video base and 4-step distilled (`i2v`), conditioning images                    |
-| `references/quantize-transfer-auto.md`     | Variant 4 — Nano Transfer-Auto recipe (`cosmos_framework/quantization/transfer_auto.py`): calibrate, weight-scale search, export; 504 linears; MAPS       |
-| `../cookbooks/cosmos3/README.md`           | Shared environment setup guide (Cosmos Framework section, system packages, vLLM / vLLM-Omni server install); not part of this skill                       |
+| File                                        | Content                                                                                                                                                   |
+| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `references/quantization-readme.md`         | The cookbook README: single-call API, Mixed activation precision, Setup (once), the three Run commands, Demo vs. full runs, What gets produced, Inference |
+| `references/quantize-cosmos3.md`            | Variant 1 — the former `quantize_cosmos3.ipynb`: Edge, Nano and Super video models (`t2v`)                                                                |
+| `references/quantize-super-text2image.md`   | Variant 2 — the former `quantize_super_text2image.ipynb`: Super Text-to-Image base and 4-step distilled (`t2i`)                                           |
+| `references/quantize-super-image2video.md`  | Variant 3 — the former `quantize_super_image2video.ipynb`: Super Image-to-Video base and 4-step distilled (`i2v`), conditioning images                    |
+| `references/quantize-transfer-auto.md`      | Variant 4 — Nano Transfer-Auto recipe (`cosmos_framework/quantization/transfer_auto.py`): calibrate, weight-scale search, export; 504 linears; MAPS       |
+| `references/quantize-transfer-auto-int8.md` | Variant 5 — Nano Transfer-Auto INT8 W8A8 recipe (`cosmos_framework/quantization/int8.py`): SmoothQuant, MAPS policy in the checkpoint                     |
+| `../cookbooks/cosmos3/README.md`            | Shared environment setup guide (Cosmos Framework section, system packages, vLLM / vLLM-Omni server install); not part of this skill                       |
 
 Origin: the retired cookbooks/cosmos3/quantization notebooks and README of the public cosmos-framework repository
 (part 2 of the COOKBOOK "Quantized (FP8)" row); superseded by this skill.
