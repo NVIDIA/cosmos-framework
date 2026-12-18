@@ -187,8 +187,9 @@ dev = [
   "ruff==0.12.7",
   "uv",
 ]
-vllm = [
-  "vllm==0.19.1",
+# Keep the default at Torch 2.10 when uv resolves all groups together.
+# This group only guides resolution. Select a CUDA group for training.
+torch210 = [
   "torch==2.10.0",
 ]
 # Match nvcr.io/nvidia/pytorch:25.11-py3: https://docs.nvidia.com/deeplearning/frameworks/pytorch-release-notes/rel-26-01.html
@@ -351,7 +352,7 @@ repository = "https://github.com/NVIDIA/cosmos-framework"
 # Keep the locked `uv` runtime dependency equal to it: the Posttrain guide
 # activates this project's venv, whose `uv` then runs that sync.
 required-version = "==0.11.29"
-constraint-dependencies = ["pydantic-extra-types==2.11.1", "uv==0.11.29"]
+constraint-dependencies = ["uv==0.11.29"]
 # Install the optional AutoML engine from tao-automl/main (or an explicitly
 # selected development branch) after sync; see docs/automl.md. Keep ordinary
 # Framework setup independent of that source installation. The extras above
@@ -369,11 +370,8 @@ conflicts = [
     {group = "cu130-torch213"},
     {group = "cu130-torch213-train"},
   ],
-  # vllm pins torch==2.10.0, which is satisfied by the cu128/cu130 torch 2.10.0
-  # local builds, so vllm may combine with those. It is incompatible only with
-  # the torch 2.13.0 groups; keep those mutually exclusive with vllm.
   [
-    {group = "vllm"},
+    {group = "torch210"},
     {group = "cu130-torch213"},
     {group = "cu130-torch213-train"},
   ],
@@ -434,8 +432,6 @@ explicit = true
 
 [tool.uv.audit]
 ignore = [
-  # diskcache: No known fix
-  "GHSA-w8v5-vhqr-4h9v",
   # transformers: Upgrade to >=5
   "GHSA-69w3-r845-3855",
   "PYSEC-2025-217",
@@ -443,9 +439,6 @@ ignore = [
   "GHSA-7g5w-pq96-8c5w",
   # torch, no fix
   "PYSEC-2026-139",
-  # Need vllm 0.20
-  "GHSA-83vm-p52w-f9pw",
-  "GHSA-hpv8-x276-m59f"
 ]
 
 [tool.hatch.build.targets.sdist]
