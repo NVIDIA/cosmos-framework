@@ -23,12 +23,15 @@ class SFTDatasetEnv:
         shuffle: bool = True,
         seed: int = 0,
         training: bool = True,
+        continuous_shards: bool = False,
     ) -> None:
         if type(world_size) is not int or world_size < 1 or type(rank) is not int or not 0 <= rank < world_size:
             raise ValueError("invalid SFT data-parallel coordinates")
         if not len(dataset):
             raise ValueError("SFT dataset is empty")
-        if training and len(dataset) % world_size:
+        if training and continuous_shards and len(dataset) < world_size:
+            raise ValueError("SFT training requires at least one row per worker")
+        if training and not continuous_shards and len(dataset) % world_size:
             raise ValueError("SFT training dataset length must be divisible by the DP world size; no rows are dropped")
         self.dataset: Any = dataset
         self.rank: int = rank
@@ -39,6 +42,7 @@ class SFTDatasetEnv:
             dataset,
             shard_index=rank,
             shard_count=world_size,
+            continuous_shards=training and continuous_shards,
             shuffle=shuffle,
             seed=seed,
             cursor_resume="strict",
@@ -139,6 +143,7 @@ def build_sft_env(
         rank=rank,
         world_size=world_size,
         shuffle=config.shuffle,
+        continuous_shards=getattr(config, "continuous_shards", False),
         seed=seed,
         training=training,
     )

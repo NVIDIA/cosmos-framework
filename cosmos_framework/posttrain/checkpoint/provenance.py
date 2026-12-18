@@ -7,6 +7,8 @@ from __future__ import annotations
 import os
 from collections.abc import Callable
 from hashlib import sha256
+from pathlib import Path
+from stat import S_ISREG
 from typing import Any
 
 from cosmos_framework.posttrain.checkpoint.io import (
@@ -15,6 +17,7 @@ from cosmos_framework.posttrain.checkpoint.io import (
     fsync_directory,
     is_complete_iter_dir,
 )
+from cosmos_framework.posttrain.utils.artifact_identity import sha256_file
 
 EXTERNAL_COPY_PROVENANCE_FILE = ".external_copy_provenance.json"
 CheckpointProvenance = dict[str, int | str]
@@ -29,13 +32,21 @@ def _rank() -> int:
 def checkpoint_inventory_signature(
     checkpoint_dir: str,
     overrides: dict[str, str] | None = None,
+    *,
+    hash_contents: bool = False,
 ) -> str:
-    """Hash checkpoint structure plus small-file contents without reading giant tensors."""
+    """Fingerprint a checkpoint. Replicated adapter publication binds every shard's bytes."""
     normalized_overrides = {relative.replace(os.sep, "/"): path for relative, path in (overrides or {}).items()}
     digest = sha256()
-    for directory, dirnames, filenames in os.walk(checkpoint_dir):
+
+    def raise_walk_error(error: OSError) -> None:
+        raise error
+
+    for directory, dirnames, filenames in os.walk(checkpoint_dir, onerror=raise_walk_error if hash_contents else None):
         dirnames.sort()
         filenames.sort()
+        if hash_contents and any(os.path.islink(os.path.join(directory, name)) for name in dirnames):
+            raise ValueError("replicated adapter checkpoint contains a linked directory")
         relative_directory = os.path.relpath(directory, checkpoint_dir)
         digest.update(f"dir\0{relative_directory}\0".encode("utf-8", errors="surrogateescape"))
         for filename in filenames:
@@ -53,6 +64,15 @@ def checkpoint_inventory_signature(
             ):
                 continue
             path = normalized_overrides.get(relative.replace(os.sep, "/"), os.path.join(directory, filename))
+            if hash_contents:
+                # Different clients of one shared mount can report different large-shard
+                # attributes after a DCP save. Hash bounded reads on the CPU on each rank.
+                if not S_ISREG(os.stat(path, follow_symlinks=False).st_mode):
+                    raise ValueError(f"replicated adapter checkpoint entry is not a regular file: {relative!r}")
+                digest.update(f"sha256\0{relative}\0".encode("utf-8", errors="surrogateescape"))
+                _, checksum = sha256_file(Path(path))
+                digest.update(bytes.fromhex(checksum))
+                continue
             stat = os.stat(path, follow_symlinks=False)
             kind = "symlink" if os.path.islink(path) else "file"
             if kind == "file" and stat.st_size <= 4 * 1024 * 1024:
@@ -74,7 +94,7 @@ def checkpoint_inventory_signature(
     return digest.hexdigest()
 
 
-def checkpoint_provenance(source_dir: str) -> CheckpointProvenance:
+def checkpoint_provenance(source_dir: str, *, hash_contents: bool = False) -> CheckpointProvenance:
     """Build a stable, cheap identity for one immutable training checkpoint."""
     source = os.path.realpath(os.path.expanduser(source_dir))
     if not os.path.isdir(source):
@@ -84,7 +104,7 @@ def checkpoint_provenance(source_dir: str) -> CheckpointProvenance:
             f"external pending checkpoint source is incomplete: {source!r} "
             "(model, optimizer, and trainer components are required)"
         )
-    signature = checkpoint_inventory_signature(source)
+    signature = checkpoint_inventory_signature(source, hash_contents=hash_contents)
     return {"version": 1, "source": source, "signature": signature}
 
 
