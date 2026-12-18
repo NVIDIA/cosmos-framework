@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 
 import itertools
+import random
 from collections.abc import Iterator
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
+import numpy as np
 import pytest
 import torch
 
@@ -333,3 +335,58 @@ def test_resume_from_final_save_does_not_repeat_completed_validation(monkeypatch
         save_iter=2,
     )
     assert resumed == {6: uninterrupted[6]}
+
+
+def _draw() -> tuple[float, float, float]:
+    return random.random(), float(np.random.rand()), torch.rand(1).item()
+
+
+def _run_seeded_validation(validation_seed: int | None) -> tuple[list[list[tuple[float, float, float]]], list[Any]]:
+    """Two validations with training draws around them; returns the draws seen in each validation and the training draws."""
+    random.seed(0)
+    np.random.seed(0)
+    torch.manual_seed(0)
+    trainer = object.__new__(Trainer)
+    trainer.config = SimpleNamespace(
+        trainer=SimpleNamespace(max_val_iter=2, prefetch_validation=False, validation_seed=validation_seed)
+    )
+    trainer._validation_iterator = None
+    trainer.callbacks = mock.Mock()
+    seen: list[tuple[float, float, float]] = []
+
+    def _validation_step(data_batch: dict[str, int], iteration: int) -> tuple[dict[str, Any], torch.Tensor]:
+        seen.append(_draw())
+        return {}, torch.zeros(())
+
+    model = SimpleNamespace(config=SimpleNamespace(ema=SimpleNamespace(enabled=False)), eval=mock.Mock())
+    trainer.executor = SimpleNamespace(pipeline=model, validation_step=_validation_step)
+    windows, training_draws = [], [_draw()]
+    with mock.patch.object(trainer_module.device, "to", lambda batch, device: batch):
+        for iteration in (100, 200):
+            seen.clear()
+            trainer.validate(_CountingValidationLoader(), iteration=iteration)
+            windows.append(list(seen))
+            training_draws.append(_draw())
+    return windows, training_draws
+
+
+def test_validation_seed_scores_the_same_draws_and_restores_the_training_rng() -> None:
+    windows, training_draws = _run_seeded_validation(validation_seed=7)
+    assert windows[0] == windows[1]
+    assert windows[0][0] != windows[0][1]
+    # The training RNG continues as if validation had not run.
+    _, unvalidated = _run_seeded_validation(validation_seed=7)
+    random.seed(0)
+    np.random.seed(0)
+    torch.manual_seed(0)
+    assert training_draws == unvalidated == [_draw() for _ in range(3)]
+
+
+def test_validation_seed_none_keeps_drawing_from_the_training_rng() -> None:
+    windows, training_draws = _run_seeded_validation(validation_seed=None)
+    assert windows[0] != windows[1]
+    random.seed(0)
+    np.random.seed(0)
+    torch.manual_seed(0)
+    straight = [_draw() for _ in range(7)]
+    assert training_draws == [straight[0], straight[3], straight[6]]

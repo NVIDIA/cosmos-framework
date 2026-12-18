@@ -705,6 +705,14 @@ class TrainerConfig(BaseModel):
         default=False,
         description="Run one validation pass before the first training step.",
     )
+    validation_seed: Optional[int] = Field(
+        default=None,
+        description=(
+            "Reseed the Python, NumPy and torch RNGs (seed + rank) for each validation pass and restore the "
+            "training RNG afterwards, so every pass scores the same samples, noise and timesteps. None keeps "
+            "the RNG running through validation."
+        ),
+    )
     callbacks: TrainerCallbacksConfig = Field(default_factory=TrainerCallbacksConfig)
 
 

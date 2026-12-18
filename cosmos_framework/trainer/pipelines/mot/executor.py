@@ -3668,8 +3668,11 @@ class MoTPipelineExecutor(Executor):
     # ------------------------ validation and EMA policy ------------------------
 
     @torch.no_grad()
-    def validation_step(self, data_batch: dict[str, torch.Tensor], iteration: int):
-        pass
+    def validation_step(
+        self, data_batch: dict[str, torch.Tensor], iteration: int
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+        """The training objective on a validation batch, without gradients."""
+        return self.training_step(data_batch, iteration)
 
     def ema_beta(self, iteration: int) -> float:
         """
