@@ -2337,6 +2337,42 @@ def test_ledger_keeps_peer_results_when_the_dashboard_has_not_listed_them(
     assert sleeps == []
 
 
+@pytest.mark.parametrize("image", ["example:1", "example:2"])
+def test_gpu_retry_keeps_planned_image_and_records_actual_attempt(
+    tmp_path: Path, checkout: Path, launcher: Path, monkeypatch, capsys, image: str
+):
+    github = FakeGitHub()
+    github.pr["head"]["repo"] = {"full_name": REPO}
+    github.pr["state"] = "open"
+    monkeypatch.setattr(rm, "git_head", lambda checkout: SHA)
+    env = plan_env(
+        tmp_path, GITHUB_SERVER_URL="https://github.com", GITHUB_RUN_ATTEMPT="1", COSMOS_SKILL_EVAL_IMAGE="example:1"
+    )
+    deps = make_deps(env, github, FakeDashboard())
+    config = write_config(tmp_path, launcher)
+    common = ["--config", str(config), "--checkout", str(checkout), "--defer-publish"]
+    plan = tmp_path / "plan.json"
+    assert rm.main(["plan", *common, "--plan-out", str(plan)], deps) == 0
+
+    env.update(GITHUB_RUN_ATTEMPT="2", COSMOS_SKILL_EVAL_IMAGE=image)
+    results = tmp_path / "results"
+    args = ["cell", *common, "--plan", str(plan), "--results-dir", str(results)]
+    args += ["--skill", SKILL, "--backend", "claude", "--case", "hello"]
+    code = rm.main(args, deps)
+    name = f"{SKILL}-claude-hello"
+    if image != "example:1":
+        assert code == 2 and "evaluator image" in capsys.readouterr().out
+        assert not (tmp_path / "work" / SHA7 / f"{name}.argv").exists()
+        assert not (results / f"{name}.json").exists()
+        return
+    assert code == 0
+    argv = read_argv(tmp_path / "work", name)
+    assert argv[argv.index("--image") + 1] == "example:1"
+    assert read_env(tmp_path / "work", name)["GITHUB_RUN_ATTEMPT"] == "2"
+    result = json.loads((results / f"{name}.json").read_text())
+    assert (result["status"], result["run_attempt"], result["job_attempt"]) == ("PASS", "1", "2")
+
+
 def test_cell_mode_writes_its_result_file(tmp_path: Path, checkout: Path, launcher: Path):
     github = FakeGitHub()
     dashboard = FakeDashboard({SKILL: []})
@@ -2809,6 +2845,50 @@ def test_apply_cache_modes_and_cells_selection_in_the_comment(checkout: Path):
     assert body.rstrip().endswith("❌ done — 1/4 passed (1 failed, 1 no report, 1 errors)")
     assert body.count("— not selected") == 4
     assert rm.matrix_entries(cells, canary=False) == []
+
+
+def test_numeric_workflow_attempt_orders_reuse_refresh_and_reportless_streak():
+    info = run_info()
+    old = catalog_run("late", SHA, "c", "codex", "PASS", "2026-10-18T07:30:00Z")
+    retry = catalog_run("retry", SHA, "c", "codex", "NO-REPORT", "2026-10-18T07:20:00Z")
+    old["source"] = {"github": {"run_id": info.run_id, "run_attempt": "9"}}
+    retry["source"] = {"github": {"run_id": int(info.run_id), "run_attempt": 10}}
+    runs = [old, retry]
+    assert rm.find_run_result(runs, info, "c", "codex", started_at=None).run_id == "retry"
+    assert rm.reportless_streak(runs, info.version_for(SKILL), "c", "codex", DASH, info=info) == 1
+    cell = rm.Cell(SKILL, "c", "codex", state=rm.CellState.DONE, run_id="late", status="PASS")
+    assert rm.refresh_from_catalog([cell], info, {SKILL: runs}) == 1
+    assert (cell.run_id, cell.producer) == ("retry", (987, 10))
+    # A subsequent partial catalog must not undo the refresh.
+    assert rm.refresh_from_catalog([cell], info, {SKILL: [old]}) == 0
+    plan = rm.plan_to_dict(info, [], [cell], ["codex"], FIXED_NOW, rm.TriggerOptions())
+    rm.public_plan(plan)
+    assert rm.plan_from_dict(plan)[2][0].producer == (987, 10)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        {},
+        {"run_id": "manual-local", "run_attempt": "5"},
+        {"run_id": "9" * 100},
+        {"run_id": 1, "repository": "other/repo"},
+        {"run_id": 1, "pr_number": 999},
+        {"run_id": 1, "server_url": "https://elsewhere.example"},
+    ],
+)
+def test_unrelated_or_manual_results_keep_timestamp_fallback(source):
+    info = run_info()
+    early = catalog_run("early", SHA, "c", "codex", "FAIL", "2026-10-18T07:10:00Z")
+    late = catalog_run("late", SHA, "c", "codex", "PASS", "2026-10-18T07:20:00Z")
+    early["source"] = {"github": {"run_id": "22"}}
+    late["source"] = {"github": source}
+    cell = rm.Cell(SKILL, "c", "codex")
+    rm.apply_cache([cell], info, None, catalogs={SKILL: [early, late]})
+    assert (cell.run_id, cell.producer) == ("late", (0, 0))
+    plan = rm.plan_to_dict(info, [], [cell], ["codex"], FIXED_NOW, rm.TriggerOptions())
+    rm.public_plan(plan)
+    assert "source_run_id" not in plan["cells"][0]
 
 
 def test_find_run_result_prefers_this_runs_publish_then_newer_version_matches():
