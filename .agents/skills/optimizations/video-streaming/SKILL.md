@@ -28,7 +28,7 @@ For another model, [check session support](references/engine.md#adapt-another-mo
 
 1. **Choose the task.** Decide whether the answer should describe the latest image, a change or a past observation. This determines both the prompt and how much history to keep.
 2. **Set the working directory.** Run each Bash block from the root of the [Cosmos Framework checkout](../../../../nim/README.md). If the skill is installed separately, substitute its absolute path for `.agents/skills/optimizations/video-streaming`. Use a fresh `--out` path per run.
-3. **Choose the runtime.** For the client, install [uv](https://docs.astral.sh/uv/getting-started/installation/). The [replay script](scripts/replay.py) pins Python 3.12 and its packages. The first run needs download access or a populated cache. For local serving see [GPU setup and Make preview](references/benchmark.md#test-a-local-server). With only Python and this folder, [practice scoring](references/benchmark.md#score-a-recording).
+3. **Choose the runtime.** The client reads the bundled VP9 clip on CPU and sends individual JPEG frames to the server. For the client, install [uv](https://docs.astral.sh/uv/getting-started/installation/). The [replay script](scripts/replay.py) pins Python 3.12 and its packages. The first run needs download access or a populated cache. For local serving see [GPU setup and Make preview](references/benchmark.md#test-a-local-server). With only Python and this folder, [practice scoring](references/benchmark.md#score-a-recording).
 
 ## Write the prompt for the stream
 

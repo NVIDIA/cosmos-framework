@@ -16,7 +16,7 @@ from pathlib import Path
 from compare import compare, coverage
 
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
-RING_VIDEO = "c4b959df36224815494e8d4d5c63d4a50b843c2feaeb43665c7696aa0ea5c972"
+RING_VIDEO = "9315c87f71d930c14588f34ec098d7afa1e4caf50c00078c61c198fc64a299b7"
 TASK_CONFIGS = {"current": "ring.json", "lag3": "ring_lag3.json"}
 UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 LOG = re.compile(r"(REFILL_FRAME|REFILL_PROBE|REFILL_DONE|streaming re-prefill triggered:) req=(\S+) (.*)")
