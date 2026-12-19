@@ -36,15 +36,12 @@ def config(root, name=".agents/skills/demo", **extra):
     ("directory", "name", "skill"),
     [
         (".agents/skills", ".agents/skills/demo", "demo"),
-        (".agents/skills", ".agents/skills/inference/demo", "demo"),
-        (".agents/skills", ".agents/skills/optimizations/demo", "demo"),
         ("skills", "skills/demo", "demo"),
         ("skills", ".github/scripts/skill_eval/cosmos3-ci-smoke", "cosmos3-ci-smoke"),
     ],
 )
 def test_gpu_selection(runner, directory, name, skill):
     path = config(runner, name, gpus=4)
-    (path.parents[1] / "SKILL.md").touch()
     assert rp.requested_gpus(runner, directory, skill, "cpu") == 0
     assert rp.requested_gpus(runner, directory, skill, "gpu") == 4
     path.write_text(json.dumps({"evals": [{"id": "gpu", "gpus": 2}, {"id": "cpu"}]}))

@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 """Run the skill-eval matrix (cases x backends) for one PR head and keep ONE PR comment updated.
 
-Which skills run is detected from the PR: every shipped skill under `.agents/skills/` changed between the PR base
+Which skills run is detected from the PR: every `.agents/skills/<name>/**` changed between the PR base
 and head whose `eval/eval.config` exists at the head, alphabetically. The `cosmos3-ci-smoke` canary
 (.github/scripts/skill_eval/cosmos3-ci-smoke) runs first, but only on request: trigger argument `with-smoke`
 (canary + skills) or `smoke-only` (canary alone), or `smoke: true` in the config (`smoke: false` = never).
@@ -72,7 +72,6 @@ DOCKER_FAILURE_RE = re.compile(
 )
 
 SKILLS_DIR = PurePosixPath(".agents/skills")  # shipped skills, relative to the checkout root
-SKILL_GROUPS = ("inference", "optimizations")
 # Trusted adapters can declare shared files/directories relative to SKILLS_DIR.
 # The same rules drive diff expansion and the proof required to reuse a published case.
 SKILL_DEPENDENCIES: dict[str, dict[str, tuple[str, ...]]] = {}  # path -> consumer skill -> case globs
@@ -654,22 +653,13 @@ def validate_skill_sources(checkout: Path) -> None:
                 validate_definition(Path(parent) / name)
 
 
-def skill_dir(skill: str, *, checkout: Path | None = None, canary: bool = False) -> PurePosixPath:
+def skill_dir(skill: str, *, canary: bool = False) -> PurePosixPath:
     """Skill directory relative to the checkout root (= its path under /workspace/skill-source in the container)."""
-    if canary:
-        return CANARY_DIR
-    name = matrix_identifier(skill)
-    direct = SKILLS_DIR / name
-    if checkout is not None and not (checkout / direct / "SKILL.md").is_file():
-        for group in SKILL_GROUPS:
-            nested = SKILLS_DIR / group / name
-            if (checkout / nested / "SKILL.md").is_file():
-                return nested
-    return direct
+    return CANARY_DIR if canary else SKILLS_DIR / matrix_identifier(skill)
 
 
 def eval_config_path(checkout: Path, skill: str, *, canary: bool = False) -> Path:
-    return checkout / skill_dir(skill, checkout=checkout, canary=canary) / "eval" / "eval.config"
+    return checkout / skill_dir(skill, canary=canary) / "eval" / "eval.config"
 
 
 def load_skill_plan(checkout: Path, skill: str, *, canary: bool = False) -> SkillPlan:
@@ -1456,9 +1446,7 @@ def targets_in_paths(paths: Iterable[str]) -> dict[str, set[str]]:
         if not file.is_relative_to(SKILLS_DIR):
             continue
         relative = file.relative_to(SKILLS_DIR)
-        # Group indexes do not own an eval. Use the skill's leaf name for dashboard and case IDs.
-        depth = 1 if relative.parts and relative.parts[0] in SKILL_GROUPS else 0
-        owner = matrix_identifier(relative.parts[depth]) if len(relative.parts) > depth + 1 else None
+        owner = matrix_identifier(relative.parts[0]) if len(relative.parts) > 1 else None
         for source in (relative, *relative.parents):
             consumers = SKILL_DEPENDENCIES.get(str(source))
             if consumers:
@@ -1572,7 +1560,7 @@ def changed_paths(info: RunInfo, checkout: Path, api: GitHubApi | None) -> list[
 
 
 def detect_changed_skills(info: RunInfo, checkout: Path, api: GitHubApi | None) -> list[str]:
-    """Shipped skills touched by the PR: skills under `.agents/skills/` in the base...head diff, alphabetical."""
+    """Shipped skills touched by the PR: `.agents/skills/<name>/**` in the base...head diff, alphabetical."""
     skills = skills_in_paths(changed_paths(info, checkout, api))
     log(f"skills touched: {', '.join(skills) or 'none'}")
     return skills
@@ -1713,7 +1701,7 @@ def resolve_skill_version(checkout: Path, info: RunInfo, plan: SkillPlan, runs: 
     Group: `--group`/`group=` when given; else the PR's newest run of this version (anchoring); else a new
     `ci-pr<N>-<sha7>`. Equivalence is best effort: a commit git cannot resolve is just not equivalent.
     """
-    path = skill_dir(plan.name, checkout=checkout, canary=plan.canary)
+    path = skill_dir(plan.name, canary=plan.canary)
     content = skill_content_sha256(checkout / path)
     tree = skill_tree_sha(checkout, info.head_sha, path)
     equivalent = [info.head_sha]
@@ -2236,7 +2224,7 @@ def build_launcher_command(
     if cell.backend == "cursor" and config.cursor_model:
         command += ["-e", f"COSMOS_EVAL_CURSOR_MODEL={config.cursor_model}"]
     command += ["--github-env"]
-    command += ["eval", f"/workspace/skill-source/{skill_dir(cell.skill, checkout=checkout, canary=cell.canary)}"]
+    command += ["eval", f"/workspace/skill-source/{skill_dir(cell.skill, canary=cell.canary)}"]
     command += ["--backend", cell.backend, "--case", cell.case]
     return command
 
