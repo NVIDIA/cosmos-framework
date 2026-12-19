@@ -26,7 +26,7 @@ def guide(name):
 
 class SkillCommandsTest(unittest.TestCase):
     def test_droid_cookbook_starts_torchrun_only_with_packaged_config(self):
-        script = SKILLS / "cookbooks/cosmos3/generator/action/finetune/launch_sft_action_fd_droid_posttrain.sh"
+        script = SKILLS / "cosmos3-post-train-action/references/finetune/launch_sft_action_fd_droid_posttrain.sh"
         config = Path("cosmos_framework/model/reasoner/qwen3_vl/configs/Qwen3-VL-8B-Instruct.json")
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
@@ -58,6 +58,18 @@ class SkillCommandsTest(unittest.TestCase):
             self.assertFalse((work / "args").exists())
             (work / config).parent.mkdir(parents=True)
             shutil.copyfile(ROOT / config, work / config)
+            (work / "examples").mkdir()
+            shutil.copyfile(ROOT / "examples/_sft_launcher_common.sh", work / "examples/_sft_launcher_common.sh")
+            # Keep this launcher test independent of the GPU training environment.
+            (work / "python").symlink_to(sys.executable)
+            job_config = work / "cosmos_framework/configs/core/config.py"
+            job_config.parent.mkdir(parents=True)
+            job_config.write_text("class JobConfig:\n    path_local = '/other/output'\n")
+            conflict = launch()
+            self.assertNotEqual(conflict.returncode, 0)
+            self.assertIn("Conflicting trainer output", conflict.stdout + conflict.stderr)
+            self.assertFalse((work / "args").exists())
+            job_config.write_text("import os\nclass JobConfig:\n    path_local = os.environ['OUTPUT_ROOT']\n")
             result = launch()
             self.assertEqual(result.returncode, 0, result.stderr)
             args = (work / "args").read_text()

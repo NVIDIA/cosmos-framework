@@ -5,13 +5,13 @@
 packages/
 outputs/
 
-# Cosmos3 finetune cookbook runtime artifacts (downloads, converted ckpts, runs)
-cookbooks/cosmos3/generator/audiovisual/finetune/data/
-cookbooks/cosmos3/generator/audiovisual/finetune/checkpoints/
-cookbooks/cosmos3/generator/audiovisual/finetune/outputs/
-cookbooks/cosmos3/generator/action/finetune/data/
-cookbooks/cosmos3/generator/action/finetune/checkpoints/
-cookbooks/cosmos3/generator/action/finetune/outputs/
-cookbooks/cosmos3/reasoner/finetune/data/
-cookbooks/cosmos3/reasoner/finetune/checkpoints/
-cookbooks/cosmos3/reasoner/finetune/outputs/
+# Cosmos3 training skill runtime artifacts (downloads, converted ckpts, runs)
+cosmos3-post-train-generation/references/finetune/data/
+cosmos3-post-train-generation/references/finetune/checkpoints/
+cosmos3-post-train-generation/references/finetune/outputs/
+cosmos3-post-train-action/references/finetune/data/
+cosmos3-post-train-action/references/finetune/checkpoints/
+cosmos3-post-train-action/references/finetune/outputs/
+cosmos3-post-train-reasoning/references/finetune/data/
+cosmos3-post-train-reasoning/references/finetune/checkpoints/
+cosmos3-post-train-reasoning/references/finetune/outputs/

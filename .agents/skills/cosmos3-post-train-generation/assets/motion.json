@@ -1,0 +1,25 @@
+{
+  "uuid": "moving-square-01",
+  "duration": 2.5416666666666665,
+  "width": 256,
+  "height": 256,
+  "vision_path": "motion.mp4",
+  "t2w_windows": [
+    {
+      "start_frame": 0,
+      "end_frame": 60,
+      "temporal_interval": 1,
+      "caption_json": {
+        "subjects": [{"description": "An orange square", "action": "slides from left to right"}],
+        "background_setting": "A uniform dark blue background",
+        "cinematography": {"camera_motion": "static", "framing": "wide", "camera_angle": "front"},
+        "actions": [{"time": "0:00-0:02", "description": "The square moves horizontally at a steady speed."}],
+        "temporal_caption": "An orange square slides right across the middle of a dark blue background.",
+        "resolution": {"H": 256, "W": 256},
+        "aspect_ratio": "1,1",
+        "duration": "2.54s",
+        "fps": 24
+      }
+    }
+  ]
+}
