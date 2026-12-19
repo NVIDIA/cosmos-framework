@@ -21,6 +21,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import run_matrix as matrix
+
 
 class Busy(RuntimeError):
     """Temporary contention. Wait on this job instead of draining the queue."""
@@ -36,8 +38,12 @@ def setting(name, default):
 def requested_gpus(checkout, skills_dir, skill, case):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", skill):
         raise ValueError("Invalid skill name")
-    root = ".github/scripts/skill_eval" if skill == "cosmos3-ci-smoke" else skills_dir
-    path = checkout.resolve() / root / skill / "eval/eval.config"
+    root = checkout.resolve()
+    canary = skill == matrix.CANARY_SKILL
+    if canary or skills_dir == str(matrix.SKILLS_DIR):
+        path = matrix.eval_config_path(root, skill, canary=canary)
+    else:
+        path = root / skills_dir / skill / "eval/eval.config"
     if path.resolve() != path or not path.is_file() or path.stat().st_size > 4 * 1024**2:
         raise ValueError("Expected a regular eval.config inside the checkout")
     config = json.loads(path.read_text(encoding="utf-8"))
@@ -160,5 +166,5 @@ def main(argv=None):
 if __name__ == "__main__":
     try:
         main()
-    except (Busy, OSError, KeyError, TypeError, ValueError) as exc:
+    except (Busy, OSError, KeyError, TypeError, ValueError, matrix.OrchestrationError) as exc:
         sys.exit(f"Runner preflight failed: {exc}")

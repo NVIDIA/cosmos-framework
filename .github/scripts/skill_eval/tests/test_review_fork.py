@@ -114,6 +114,26 @@ def test_ambiguous_json_fails(github, prefix):
         rf.main([])
 
 
+def test_grouped_configs_are_counted(github):
+    api, pr, files, summary = github
+    files[0]["filename"] = ".agents/skills/inference/serve/eval/eval.config"
+    files.append(dict(files[0], filename=".agents/skills/optimizations/demo/eval/eval.config"))
+    pr["changed_files"] = len(files)
+    api.side_effect = [pr, files, RAW, RAW, pr]
+    rf.main([])
+    assert "| 2 | 2 | 0 | 4 | 2 | 4 |" in summary.read_text()
+
+
+def test_malformed_grouped_config_fails_review(github):
+    api, pr, files, _ = github
+    files[0]["filename"] = ".agents/skills/optimizations/demo/eval/eval.config"
+    raw = b'{"evals": []}'
+    files[0]["sha"] = hashlib.sha1(f"blob {len(raw)}\0".encode() + raw, usedforsecurity=False).hexdigest()
+    api.side_effect = [pr, files, raw, pr]
+    with pytest.raises(SystemExit):
+        rf.main([])
+
+
 def test_no_config_changes_make_no_blob_requests(github):
     api, pr, files, summary = github
     files[0]["filename"] = UNTRUSTED
