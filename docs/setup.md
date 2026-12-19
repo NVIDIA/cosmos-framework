@@ -16,6 +16,7 @@ ______________________________________________________________________
   - [Advanced](#advanced)
     - [Virtual Environment](#virtual-environment)
     - [CUDA Variants](#cuda-variants)
+  - [Migrating from the retired vLLM group](#migrating-from-the-retired-vllm-group)
 - [Environment Variables](#environment-variables)
 - [Verify the GPU and media runtime](#verify-the-gpu-and-media-runtime)
 - [Downloading Base Checkpoints](#downloading-base-checkpoints)
@@ -239,6 +240,10 @@ This repository is **training-focused**, so the `*-train` dependency groups are 
 | **CUDA 13.0 (recommended)** | `--group=cu130-train`  | [NVIDIA Driver](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-toolkit-release-notes/index.html#cuda-toolkit-major-component-versions) |
 | CUDA 12.8                   | `--group=cu128-train`  | [NVIDIA Driver](https://docs.nvidia.com/cuda/archive/12.8.0/cuda-toolkit-release-notes/index.html#cuda-toolkit-major-component-versions) |
 
+The internal `torch210` group keeps the default root lock on PyTorch 2.10 when
+no CUDA group is selected. It does not install the CUDA training stack or
+constrain separate `uv pip install` commands. Use a training group above.
+
 CUDA 13 normally requires driver 580 or newer. With an older driver, such as
 570, use the CUDA 12.8 group unless your platform supplies a supported
 [CUDA forward-compatibility setup](https://docs.nvidia.com/deploy/cuda-compatibility/forward-compatibility.html).
@@ -251,6 +256,30 @@ not the version installed in the Python environment; exact equality with
 </details>
 
 </details>
+
+### Migrating from the retired vLLM group
+
+Remove `--group=vllm` from Framework install commands. The group no longer
+exists. Updating the checkout alone leaves installed packages in place.
+The next `uv sync` removes vLLM from the project environment if the selected
+dependencies no longer require it. Using `--inexact` can leave the old version installed.
+
+For standalone Reasoner serving, start in a new directory outside the checkout.
+Run `uv venv --python 3.13 .venv` and `source .venv/bin/activate`, then use
+`uv pip install` with a reviewed [vLLM release](https://github.com/vllm-project/vllm/releases)
+and matching PyTorch and CUDA wheels. On CUDA 12.8, check that the selected
+release provides a compatible build before installing.
+[Native Reasoner support](../.agents/skills/cookbooks/cosmos3/README.md#vllm)
+does not require the legacy plugin. The cookbook's minimum version describes
+model support only. We checked dependency resolution for vLLM 0.32.0 on Linux
+ARM64. We did not test plugin registration or inference with the official wheel.
+
+vLLM 0.25.0 first fixed [CVE-2026-59719](https://github.com/advisories/GHSA-v267-gpq6-pvhv).
+Other [known vulnerabilities](https://github.com/advisories/GHSA-h3rc-j82p-2c3h)
+affect releases through 0.31.0. Audit the full environment before serving.
+The [plugin lock](../packages/vllm-cosmos3/uv.lock) (0.22.0) and
+[Posttrain lock](../docker/posttrain/environment/uv.lock) (0.23.0) still select
+affected versions. Do not use either as a fix or replace its wheel in place.
 
 ## Environment Variables
 
