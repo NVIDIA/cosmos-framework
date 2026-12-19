@@ -858,13 +858,20 @@ def workflow_producer(run_id, attempt) -> tuple[int, int]:
 
 def _catalog_producer(github: dict, info: RunInfo | None) -> tuple[int, int]:
     # Equivalent content can be reused across PRs, but only compare workflow IDs in the same PR.
-    if info and (
-        str(github.get("repository") or info.repo).lower() != info.repo.lower()
-        or str(github.get("pr_number") or info.pr_number) != str(info.pr_number)
-        or str(github.get("server_url") or info.server_url).rstrip("/") != info.server_url.rstrip("/")
+    if (
+        info is None
+        or info.pr_number <= 0
+        or str(github.get("pr_number")) != str(info.pr_number)
+        or str(github.get("repository")).lower() != info.repo.lower()
+        or str(github.get("server_url")).rstrip("/") != info.server_url.rstrip("/")
     ):
         return 0, 0
     return workflow_producer(github.get("run_id"), github.get("run_attempt"))
+
+
+def comparable_producers(left: tuple[int, int], right: tuple[int, int]) -> bool:
+    """Different workflows need only run IDs. Within a workflow both attempts must be known."""
+    return bool(left[0] and right[0] and (left[0] != right[0] or (left[1] and right[1])))
 
 
 def _run_result(run: dict, case: str, backend: str, dashboard: str, info: RunInfo | None = None) -> CachedResult | None:
@@ -901,27 +908,37 @@ def _run_result(run: dict, case: str, backend: str, dashboard: str, info: RunInf
     )
 
 
-def _newest_first(results: Iterable[CachedResult]) -> Iterable[CachedResult]:
-    """Order Actions results like the publisher, even if an older workflow finished later.
-
-    Rank manual and legacy results separately by date. Compare only the two leaders by
-    date so a manual result between two overlapping workflows cannot reverse their order.
-    """
-    actions, legacy = [], []
-    for result in results:
-        (actions if result.producer[0] else legacy).append(result)
-    actions.sort(key=lambda r: (r.producer, _created_at_key(r.created_at)), reverse=True)
-    legacy.sort(key=lambda r: _created_at_key(r.created_at), reverse=True)
-    manual = iter(legacy)
-    other = next(manual, None)
-    for result in actions:
+def _merge_by_date(primary: Iterable[CachedResult], fallback: list[CachedResult]) -> Iterable[CachedResult]:
+    """Insert records missing provenance by date, without reordering known workflows or attempts."""
+    fallback.sort(key=lambda r: _created_at_key(r.created_at), reverse=True)
+    dated = iter(fallback)
+    other = next(dated, None)
+    for result in primary:
         while other and _created_at_key(other.created_at) > _created_at_key(result.created_at):
             yield other
-            other = next(manual, None)
+            other = next(dated, None)
         yield result
     if other:
         yield other
-    yield from manual
+    yield from dated
+
+
+def _newest_first(results: Iterable[CachedResult]) -> Iterable[CachedResult]:
+    """Compare workflow IDs first. A missing attempt is unknown, never an earlier attempt."""
+    workflows: dict[int, list[CachedResult]] = {}
+    for result in results:
+        workflows.setdefault(result.producer[0], []).append(result)
+    legacy = workflows.pop(0, [])
+
+    def actions():
+        for workflow in sorted(workflows, reverse=True):
+            known, unknown = [], []
+            for result in workflows[workflow]:
+                (known if result.producer[1] else unknown).append(result)
+            known.sort(key=lambda r: (r.producer[1], _created_at_key(r.created_at)), reverse=True)
+            yield from _merge_by_date(known, unknown)
+
+    yield from _merge_by_date(actions(), legacy)
 
 
 def newest_result(
@@ -1039,7 +1056,7 @@ def find_cached_result(
 def find_run_result(
     runs: list[dict], info: RunInfo, case: str, backend: str, *, started_at: datetime | None
 ) -> CachedResult | None:
-    """The cell's result as published by THIS Actions run (`source.github.run_id`), whatever its status.
+    """The cell's result as published by this Actions run on the same PR, whatever its status.
 
     Fallback: the newest version-matching run created since the plan started (a manifest without the run id).
     Older runs of the version are never taken: the cache already decided about them — and in `force` mode they
@@ -1052,7 +1069,7 @@ def find_run_result(
         candidate = _run_result(run, case, backend, info.dashboard, info)
         if candidate is None:
             continue
-        if candidate.source_run_id == info.run_id:
+        if candidate.producer[0] and candidate.source_run_id == info.run_id:
             own.append(candidate)
             continue
         if started_at is None or _created_at_key(candidate.created_at) < started_at:
@@ -1176,21 +1193,21 @@ def refresh_from_catalog(
         own_run_id = cell.run_id or run_id_from_url(cell.url)
         if own_run_id is None or newest.run_id == own_run_id:
             continue  # the cell's own result is the newest (or cannot be told apart from it)
-        producer, created = cell.producer, cell.created_at
-        if not producer[0] or not created:
+        producer, created = cell.producer, parse_created_at(cell.created_at)
+        if not producer[0] or created is None:
             own = next((run for run in runs if str(run.get("run_id")) == own_run_id), {})
             current = _run_result(own, cell.case, cell.backend, info.dashboard, info)
-            if current and not producer[0]:
-                producer = current.producer
-            created = created or own.get("created_at")
-        if producer[0] and newest.producer[0] and producer != newest.producer:
+            if current:
+                if not producer[0]:
+                    producer = current.producer
+                created = created or parse_created_at(current.created_at)
+            elif created is None and cell.state is CellState.DONE:
+                continue  # An unlisted job result may still be newer than the entire catalog.
+        if comparable_producers(producer, newest.producer) and producer != newest.producer:
             if newest.producer < producer:
                 continue
-        else:
-            own_created = parse_created_at(created)
-            newest_created = parse_created_at(newest.created_at)
-            if own_created is None or newest_created is None or newest_created <= own_created:
-                continue
+        elif (_created_at_key(newest.created_at), newest.producer) <= (created or UNDATED, producer):
+            continue
         previous = f"{cell.status} ({own_run_id})"
         cell.adopt(newest, CellState.CACHED)
         changed += 1

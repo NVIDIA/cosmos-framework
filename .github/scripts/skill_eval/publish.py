@@ -146,19 +146,21 @@ def newer(new, old):
         return True
     if new.status == "skipped":
         return False
-    if new.producer and old.producer:
+    if matrix.comparable_producers((new.producer, new.attempt), (old.producer, old.attempt)):
         # An older workflow finishing last can update its own cells, never a newer selection.
         return (new.producer, new.attempt, new.status != "queued") >= (
             old.producer,
             old.attempt,
             old.status != "queued",
         )
-    # A retry without a trustworthy start date cannot safely be displaced by a cache snapshot.
-    if (new.producer and not new.started) or (old.producer and not old.started):
-        return bool(new.producer)
+    # Protect an undated retry with no report. An undated cached report can yield to a dated one.
+    if new.producer and not new.started and not new.report:
+        return True
+    if old.producer and not old.started and not old.report:
+        return False
     if new.report and new.report == old.report:
-        return bool(new.producer)
-    return (new.started, new.producer) > (old.started, old.producer)
+        return (new.producer, new.attempt) > (old.producer, old.attempt)
+    return (new.started, new.producer, new.attempt) > (old.started, old.producer, old.attempt)
 
 
 def environment(info):
