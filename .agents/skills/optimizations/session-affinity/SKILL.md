@@ -5,7 +5,7 @@ description: >-
   replicas. Route related requests to one worker, choose a session key and TTL,
   put shared media first and verify prefix cache hits. Covers sticky routing with
   NVIDIA Dynamo, X-Dynamo-Session-ID and --router-session-affinity-ttl-secs.
-  The two-worker example uses the packaged Cosmos3 Reasoner NIM.
+  The two-worker example uses the OSS Cosmos3 Reasoner image.
 license: OpenMDW-1.1
 ---
 
@@ -58,14 +58,10 @@ counter rises; without the header round robin alternates between the workers.
 5. **Verify from the workers, not the client.** Client latency is noisy on a
    handful of requests. The proof is which worker's request counter moved and
    whether its prefix-cache hits rose (Verify the output).
-6. **Variant 1 pins**: image `nvcr.io/nim/nvidia/cosmos3:2.2.0` for the
-   frontend and both workers (it bundles `ai-dynamo==1.5.0.dev20260902`, whose
-   `dynamo.frontend` has the affinity options); Nano Reasoner FP8; one GPU with
-   at least 72,300 MiB, i.e. an 80 GB-class GPU (two workers of 30 GiB each
-   may take at most 85% of the GPU, the rest stays free for CUDA and the
-   system; a 64 GiB GPU is too small); Docker with the NVIDIA container
-   toolkit; `curl` and `python3` on the host (the NIM image has no `curl`); `NGC_API_KEY` exported. Do not swap in another frontend
-   version: the worker and frontend must speak the same Dynamo runtime.
+6. **Use one OSS image for all three containers.** The frontend and workers
+   must speak the same Dynamo protocol. The example uses Nano Reasoner FP8
+   and two 30 GiB workers on one idle GPU with at least 72,300 MiB. This
+   leaves at least 15% for CUDA and the system.
 
 ## How it works
 
@@ -133,48 +129,47 @@ deployment:
    is derived from the media content or its UUID.
 4. **Identical replicas**: every replica behind one model name must publish
    the same model card (same checkpoint, tokenizer and context length). Pin
-   the context length (`--max-model-len`, or `NIM_MAX_MODEL_LEN` for the NIM)
-   rather than letting each engine size it from its own free memory (Things
-   not obvious below).
-5. **Proxies**: any proxy between client and frontend must forward the header.
-   The Cosmos3 NIM worker proxy forwards affinity headers by default
-   (`NIM_DYNAMO_PROXY_FORWARDED_REQUEST_HEADERS_LIST` adds others).
+   the context length with `COSMOS3_BATCHING__MAX_MODEL_LEN` in the OSS image
+   or `--max-model-len` in vLLM.
+5. **Proxies** must forward `X-Dynamo-Session-ID` to the frontend.
 6. **Measure**: compare round robin and affinity on the same replica count and
    the same request file, one deployment at a time, and check per-worker
    metrics as in Verify the output.
 
-## Variant 1 — Cosmos3 Reasoner NIM, Docker, two workers on one GPU
+## Variant 1 — OSS Cosmos3 Reasoner, Docker, two workers on one GPU
 
-Reference: [`../../cookbooks/cosmos3/nim/configuration.md`](../../cookbooks/cosmos3/nim/configuration.md)
-("Run NIM as a Dynamo Worker"); scripts in this skill.
+In production each replica normally has its own GPU. This example shares one
+GPU. Run the commands from this skill’s directory on a dedicated Linux host
+with Docker, Buildx, Make, NVIDIA Container Toolkit, Python 3 and curl.
+Reserve host ports 8000 and 18300–18301 on a trusted network.
 
-Two workers share one GPU to keep the example on a single device; in
-production each replica normally has its own GPU. Paths below are relative to
-this skill's directory; run every command from it.
-
-1. **Check the host.** Use a dedicated Linux Docker host with the prerequisites
-   above and an idle GPU. The example uses host networking. Reserve port 8000
-   and ports 18100–18101, 18200–18201 and 18300–18301 on a trusted network.
-   Check `docker info` and export `NGC_API_KEY` in the launch environment.
-
-2. **Launch the frontend and workers.** The script logs in to NGC, pulls the
-   pinned image and checks the GPU for compute processes and sufficient
-   memory. It starts the workers one at a time. Both use the same checkpoint
-   in `$LOCAL_NIM_CACHE/cosmos3-sa`. Use a directory on the Docker host with
-   at least 50 GB free. The script assigns uid 1000 to the subdirectory it
-   creates and checks that the container user can write there.
+1. **Build the [OSS image](../../../../nim/README.md#1-build-the-image).**
+   Set `FRAMEWORK_ROOT` to the Framework checkout (in the evaluator, `/app/repo`).
+   The public base image and Nano checkpoints support guest access.
+   If you already built the same checkout, set `OSS_IMAGE` to its local tag
+   and skip the build.
 
    ```bash
-   LOCAL_NIM_CACHE=/tmp/cosmos3-sa-nim-cache bash scripts/launch_local.sh
+   export FRAMEWORK_ROOT="${FRAMEWORK_ROOT:-$(git rev-parse --show-toplevel)}"
+   export OSS_IMAGE="${OSS_IMAGE:-cosmos3-oss:local}"
+   make -C "$FRAMEWORK_ROOT/nim" build IMAGE="$OSS_IMAGE"
    ```
 
-   Success ends with `frontend lists 2 generate instance(s)` and a `READY:`
-   line; with a cold model cache the workers were ready after 239 s and 178 s
-   on 1x H100 NVL, and after 261 s and 200 s on 1x H100 80 GB. On failure the script prints the failing container's last
-   160 log lines; fix the cause, run `bash scripts/teardown_local.sh`, then
-   relaunch. Teardown only removes containers and the discovery volume
-   labeled by this example. If another deployment already uses a name,
-   leave it running and choose a different host.
+2. **Launch the frontend and workers.** The script checks the GPU and pins
+   all three containers to the printed image ID. It starts the workers one
+   at a time behind a shared frontend. The first downloads missing weights
+   to `$MODEL_ROOT/cosmos3-sa` on the Docker host. The second reuses them.
+   Allow 50 GB for the cache. An existing cache must be writable by uid 1000.
+
+   ```bash
+   MODEL_ROOT="/tmp/cosmos3-sa-models-$(id -u)" bash scripts/launch_local.sh
+   ```
+
+   Wait for `frontend lists 2 generate instance(s)` and `READY:`. Record the
+   tag, image ID and worker startup times. On failure, save the logs with
+   `bash scripts/teardown_local.sh` before retrying. Teardown only removes
+   containers and the discovery volume labeled by this example. If another
+   deployment uses a name, leave it running and choose a different host.
 
 3. **Run the check.** Four questions with a stable session ID, then the same
    four without the header:
@@ -221,64 +216,45 @@ documented by the cookbook, *unverified by this skill*.
   run's prefix cache. In `with_session_id`, `prefix_hit_tokens` is near zero
   for the first request and covers most of the video's tokens for the next
   three, all on one worker. In `without_session_id`, round robin sends the
-  first request to each worker cold: two misses, then hits. Verified on a
-  fresh stack (1x H100 80 GB, NIM 2.2.0), run twice in a row: each run's
-  session went to one worker with 0/1712, then 1680/1710, 1680/1709 and
-  1680/1715 prefix-hit tokens; without the header the requests alternated
-  between the workers with 0/1713, 0/1711, 1680/1710 and 1680/1716. The
-  second run showed the same misses as the first.
-- **Latency is illustrative, not a benchmark**: the per-worker multimodal
-  processor cache (the decoded video) is not reset between phases or runs, so
-  only each worker's first request after a launch pays the full video
-  preparation together with any one-off warm-up (10.4 s and 9.5 s in the run
-  above). Later prefix-cache misses
-  took 0.2–0.6 s and hits about 0.1 s. Judge the check by the routing and the
-  prefix-cache hits; compare throughput with a benchmark such as the recipe in
-  the Decision table.
+  first request to each worker cold: two misses, then hits.
+- **Latency** includes video preparation and warm-up. Judge the check by
+  routing and prefix-cache hits. Measure throughput separately.
 - **Answers**: every `answer` is non-empty text about the video. The check
   does not grade answer quality.
 - **Where the counters come from**: each worker's Dynamo system port
   (`DYN_SYSTEM_PORT`, here `:18300/metrics` and `:18301/metrics`):
   `vllm:request_success_total`, `vllm:prefix_cache_queries_total`,
-  `vllm:prefix_cache_hits_total`. The NIM's own `/v1/metrics` in worker mode
-  does not carry the engine counters, and the frontend's `/metrics` does not
-  say which worker served a request.
+  `vllm:prefix_cache_hits_total`. The frontend’s metrics alone cannot show
+  which worker served a request.
 
 ## Things not obvious from the docs
 
-- **All replicas must publish the same model card.** A worker whose engine
-  derives its context length from free KV memory (the NIM's default
-  `NIM_MAX_MODEL_LEN=-1`) can publish a different `context_length` than its
-  peer. With `ai-dynamo` 1.5.0.dev20260902 the frontend then removes the model:
-  `/v1/models` turns empty although `/health` still lists both instances
-  (seen in this skill's verification run: 55,376 vs 59,552 tokens on two
-  workers with the same memory share). Pin the context length on every
-  replica; `scripts/launch_local.sh` sets `NIM_MAX_MODEL_LEN=32768`.
-- **A worker's readiness is not its registration.** With file discovery, each
-  NIM worker's private frontend sees every worker in the shared directory, so
-  the second worker's `/v1/health/ready` turns ready while its engine is still
-  loading. Gate on the shared frontend's `/health` instance count instead.
+- **Pin the same context length on both replicas.** Workers that size their
+  context from free memory can publish different model cards. The frontend
+  can then drop the model even while both instances appear in `/health`.
+  The launcher sets `COSMOS3_BATCHING__MAX_MODEL_LEN=32768` on both workers
+  and checks that `/v1/models` still lists the model after both register.
 - Dynamo's affinity binds on the first successful dispatch; there is no
   explicit unbind, only idle expiry.
 - The prefix cache works in fixed-size token blocks; the shared prefix must
   cover whole blocks to be reused, so a few leading tokens of difference
   (a timestamp in the system prompt, a per-request ID) defeat it entirely.
 - With two workers on one GPU (Variant 1), each worker gets a fixed memory
-  share (`NIM_GPU_MEMORY_UTILIZATION` computed from `WORKER_VRAM_GIB`); the
-  NIM's automatic sizing would give the first worker almost the whole GPU.
+  share (`COSMOS3_MEMORY__GPU_MEMORY_UTILIZATION` computed from `WORKER_VRAM_GIB`); the
+  engine’s automatic sizing would give the first worker almost the whole GPU.
   Start them one after the other, as the script does.
 - Round robin still benefits from caches when replicas see each item several
   times; affinity widens the gap as the replica count grows.
 
 ## Reference files
 
-| File                                                                                  | Owns                                                                                                    |
-| ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| [`scripts/launch_local.sh`](scripts/launch_local.sh)                                  | Variant 1 launch: NGC login, pull, cache check, file-discovery volume, frontend, two workers, readiness |
-| [`scripts/session_affinity_check.py`](scripts/session_affinity_check.py)              | The with/without-header comparison and the JSON report (standard library only)                          |
-| [`scripts/teardown_local.sh`](scripts/teardown_local.sh)                              | Log capture and container removal                                                                       |
-| [`assets/video_caption.mp4`](assets/video_caption.mp4)                                | 147 KB sample clip (copy of the Reasoner cookbook's `video_caption.mp4`)                                |
-| [`../../cookbooks/cosmos3/nim/dynamo/`](../../cookbooks/cosmos3/nim/dynamo/README.md) | The NIM's Dynamo deployment guides and manifests                                                        |
+| File                                                                                  | Owns                                                                              |
+| ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| [`scripts/launch_local.sh`](scripts/launch_local.sh)                                  | OSS image and cache checks, discovery volume, frontend, two workers and readiness |
+| [`scripts/session_affinity_check.py`](scripts/session_affinity_check.py)              | The with/without-header comparison and the JSON report (standard library only)    |
+| [`scripts/teardown_local.sh`](scripts/teardown_local.sh)                              | Log capture and container removal                                                 |
+| [`assets/video_caption.mp4`](assets/video_caption.mp4)                                | 147 KB sample clip (copy of the Reasoner cookbook's `video_caption.mp4`)          |
+| [`../../cookbooks/cosmos3/nim/dynamo/`](../../cookbooks/cosmos3/nim/dynamo/README.md) | The NIM's Dynamo deployment guides and manifests                                  |
 
 ## Related skills
 

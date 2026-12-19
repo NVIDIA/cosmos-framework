@@ -1,6 +1,6 @@
 ---
 name: video-token-pruning
-description: Choose, tune, or port EVS and VidCom² (VidCom2) for video-language model inference. Use when a builder wants to shorten video prefill, verify actual token counts and warm latency in a packaged Cosmos NIM, choose a pruning rate for static or dynamic footage, or add visual-token selection to an unsupported model.
+description: Choose, tune, or port EVS and VidCom² (VidCom2) for video-language model inference. Use when a builder wants to shorten video prefill, verify actual token counts and warm latency in the OSS Cosmos Reasoner, choose a pruning rate for static or dynamic footage, or add visual-token selection to an unsupported model.
 license: OpenMDW-1.1
 ---
 
@@ -30,9 +30,9 @@ These are starting hypotheses based on what each selector scores. In a published
 
 ## Choose a pruning rate for static and dynamic video
 
-**For a packaged Cosmos3 NIM**, set `NIM_VIDEO_PRUNING_METHOD` and `NIM_VIDEO_PRUNING_RATE`. After preparing the GPU host and cache, run `bash .agents/skills/optimizations/video-token-pruning/scripts/compare_packaged_nim.sh` from the Cosmos Framework repository root. It pairs warm time to first answer token with measured visual-token counts for pruning off, EVS and VidCom². Accept the comparison only when all six launches report the same selected profile. [Prerequisites and packaged NIM comparison](references/packaged-nim.md) · [Comparison runner](scripts/compare_packaged_nim.sh)
-
 In the OSS Cosmos Reasoner, set `COSMOS3_MULTIMODAL__VIDEO_PRUNING_METHOD` to `evs` or `vidcom2`. Both take the same control, `COSMOS3_MULTIMODAL__VIDEO_PRUNING_RATE`. Its value `q` is the fraction of visual tokens to remove. Zero disables pruning. At `q=0.5` either method targets half the tokens, subject to rounding and its minimum token count. A paper reporting 25% **retained** corresponds to `q=0.75`. Use `0 ≤ q < 1` with the pinned engine. [OSS configuration and vLLM flags](references/cosmos-reasoner.md)
+
+**Optional packaged NIM comparison**, set `NIM_VIDEO_PRUNING_METHOD` and `NIM_VIDEO_PRUNING_RATE`. After preparing the GPU host and cache, run `bash .agents/skills/optimizations/video-token-pruning/scripts/compare_packaged_nim.sh` from the Cosmos Framework repository root. It pairs warm time to first answer token with measured visual-token counts for pruning off, EVS and VidCom². Accept the comparison only when all six launches report the same selected profile. [Prerequisites and packaged NIM comparison](references/packaged-nim.md) · [Comparison runner](scripts/compare_packaged_nim.sh)
 
 1. **Choose representative clips and score the answers that matter.** Include static backgrounds, camera motion, cuts, brief events and the smallest required detail. Label each applicable task separately (for example, event recall, final position, timestamp error or exact digit). Split by source video so near-duplicate clips stay together. Establish the allowable loss per task and desired serving metric. If quality tolerances are unspecified, report the measured trade-offs and identify the first observed failures.
 2. **Measure an unpruned baseline.** Use `q=0` for the pinned OSS example. Freeze the checkpoint, actual sampled frames, resolution, prompts, decoding, cache conditions and concurrency. If the unpruned run misses an event, check whether it was sampled and visible. Save paired answers and actual visual-token counts.

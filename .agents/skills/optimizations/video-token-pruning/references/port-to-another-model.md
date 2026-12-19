@@ -68,19 +68,25 @@ Expected output counts are `evs 33 17` and `vidcom2 33 9`. EVS retains the first
 
 ### Exercise the port through a server
 
-The served-port evaluation uses the vLLM **inside** the packaged Cosmos3 image and starts its OpenAI-compatible server directly. LLaVA-OneVision has its own processor and is outside the stock Cosmos Reasoner profile. Passing this test establishes engine-adapter integration. A product that advertises LLaVA through its NIM entrypoint also needs a compatible model/profile loader and a request through that entrypoint. [Cosmos checkpoint compatibility](https://docs.nvidia.com/nim/cosmos/latest/bring-your-own-checkpoint.html)
+The served-port evaluation starts vLLM directly from the [OSS image](../../../../../nim/README.md#1-build-the-image) built from this checkout. LLaVA-OneVision has its own processor and falls outside the stock Cosmos Reasoner profile. This checks the engine adapter. Serving LLaVA through the NIM entrypoint would also require a compatible model loader and a request through that entrypoint.
 
-1. Use a single visible GPU, an NGC-authenticated Docker host, and the public checkpoint `llava-hf/llava-onevision-qwen2-0.5b-ov-hf`. Resolve the checkpoint to one snapshot revision for all runs. Start a disposable development container using the following commands. On a shared evaluator host, pass its assigned GPU identifier. Copy the two bundled MP4s and the client into this container with `docker cp`. Use `docker exec` to reach its loopback endpoint. Record the image digest, installed vLLM version, adapter paths, checkpoint revision and launch commands. [Checkpoint](https://huggingface.co/llava-hf/llava-onevision-qwen2-0.5b-ov-hf)
+1. Use one idle GPU and pin the [public checkpoint](https://huggingface.co/llava-hf/llava-onevision-qwen2-0.5b-ov-hf) to the same snapshot revision for all runs. Set `FRAMEWORK_ROOT` to the Framework checkout (in the evaluator, `/app/repo`). If you already built this checkout, set `OSS_IMAGE` to its local tag and skip the build. Only the served-port case needs Docker and a GPU.
 
    ```bash
-   image=nvcr.io/nim/nvidia/cosmos3:2.2.0
-   dev=$(docker run -d --gpus "device=${GPU_DEVICE:-0}" --shm-size 16g \
+   export FRAMEWORK_ROOT="${FRAMEWORK_ROOT:-$(git rev-parse --show-toplevel)}"
+   export OSS_IMAGE="${OSS_IMAGE:-cosmos3-oss:local}"
+   make -C "$FRAMEWORK_ROOT/nim" build IMAGE="$OSS_IMAGE"
+   image=$(docker image inspect -f '{{.Id}}' "$OSS_IMAGE")
+   echo "$OSS_IMAGE $image"
+   dev=$(docker run -d --gpus "device=${GPU_DEVICE:-0}" --shm-size 16g -e VLLM_VIDEO_LOADER_BACKEND=pynvvc \
        --entrypoint /bin/sleep "$image" infinity)
-   docker exec "$dev" /opt/nim/.venv/bin/python -c \
-       'import torch, vllm; print(vllm.__version__, torch.cuda.get_device_name())'
+   docker exec "$dev" python3 -c \
+       'import torch, vllm; print(vllm.__version__, vllm.__file__, torch.cuda.get_device_name())'
    ```
 
-2. First run the image's original model code with pruning disabled. Inside the container, use `/opt/nim/.venv/bin/python -m vllm.entrypoints.cli.main serve llava-hf/llava-onevision-qwen2-0.5b-ov-hf --revision "$REVISION" --enforce-eager --max-model-len 16384 --max-num-seqs 2 --no-enable-prefix-caching --mm-processor-cache-gb 0`. Wait for `/health`. Collect reference requests before changing adapter behavior. For each patched arm, restart the server with the same arguments and the intended method and rate. Check `vllm serve --help` for the controls in the image. Record changes against the image's installed source. Use the pinned upstream source above to locate the corresponding installed hooks.
+   Use the assigned GPU identifier on a shared evaluator host. Copy the MP4s and client into the disposable container with `docker cp`. Reach its loopback endpoint with `docker exec`. Record the local image ID, installed version and paths, checkpoint revision and launch commands. Remove the container with `docker rm -f "$dev"` after collecting the outputs.
+
+2. First run the original adapter with pruning disabled. The bundled MP4s use H.264. The OSS image decodes them on NVDEC, so keep the `pynvvc` backend enabled when launching vLLM directly. Inside the container set `REVISION` to the pinned checkpoint commit and run `python3 -m vllm.entrypoints.cli.main serve llava-hf/llava-onevision-qwen2-0.5b-ov-hf --revision "$REVISION" --host 127.0.0.1 --enforce-eager --max-model-len 16384 --max-num-seqs 2 --no-enable-prefix-caching --mm-processor-cache-gb 0`. Wait for `/health` and collect reference requests. For the port, copy the installed `vllm` package into a writable directory under `/tmp` and prepend its parent to `PYTHONPATH`. Verify the imported path before restarting the server with the same arguments and the intended method and rate. Save the diff against the original installed source.
 
 3. Use `assets/probe_s02.mp4` and `assets/probe_s08.mp4`. Both have 640×480 frames and a moving dot. Request different frame counts, e.g. 4 and 8 via `media_io_kwargs.video.num_frames`, and verify the sampled lengths at the adapter. Send the same simple caption prompt with temperature zero and a short fixed generation limit. Ask for `return_token_ids: true`. Send each clip alone, then issue the two chat requests concurrently. Capture their request IDs in the same worker scheduling step. Retry the mixed pair if they ran in separate steps. When comparing mixed versus single, compare each clip’s *own* unpadded prompt IDs, position IDs, packed features, and generated token IDs. Compare ordered retained indices exactly. For packed features the verifier accepts identical digests or compares the saved tensors element by element, allowing the rounding differences specified below.
 

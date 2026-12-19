@@ -6,21 +6,18 @@
 # round-robin routing plus session affinity. Run as one call; it returns when both workers are
 # registered with the frontend, or exits non-zero with the failing container's log tail.
 #
-# Environment (all optional except NGC_API_KEY):
-#   NGC_API_KEY        required; forwarded to the workers by name
-#   NIM_IMAGE          default nvcr.io/nim/nvidia/cosmos3:2.2.0
-#   LOCAL_NIM_CACHE    default $HOME/.cache/nim/cosmos3 (parent of the shared cosmos3-sa cache)
+# Environment (optional):
+#   OSS_IMAGE          local image built from nim/ (default cosmos3-oss:local)
+#   MODEL_ROOT         writable checkpoint cache on the Docker host
 #   GPU_DEVICE         default 0
 #   WORKER_VRAM_GIB    default 30 (vLLM share per worker; two workers must fit on the GPU)
 #   AFFINITY_TTL_SECS  default 300
 #   MAX_MODEL_LEN      default 32768 (pinned on both workers, see below)
-#   FRONTEND_PORT      default 8000; workers use 18100/18101 (NIM HTTP), 18200/18201 (private
-#                      frontend), 18300/18301 (Dynamo system port)
+#   FRONTEND_PORT      default 8000, workers use 18300/18301 for metrics
 set -euo pipefail
 
-: "${NGC_API_KEY:?export NGC_API_KEY first}"
-NIM_IMAGE="${NIM_IMAGE:-nvcr.io/nim/nvidia/cosmos3:2.2.0}"
-LOCAL_NIM_CACHE="${LOCAL_NIM_CACHE:-$HOME/.cache/nim/cosmos3}"
+OSS_IMAGE="${OSS_IMAGE:-cosmos3-oss:local}"
+MODEL_ROOT="${MODEL_ROOT:-/tmp/cosmos3-sa-models-$(id -u)}"
 GPU_DEVICE="${GPU_DEVICE:-0}"
 WORKER_VRAM_GIB="${WORKER_VRAM_GIB:-30}"
 AFFINITY_TTL_SECS="${AFFINITY_TTL_SECS:-300}"
@@ -44,55 +41,58 @@ if docker volume inspect "$DISCOVERY_VOLUME" >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "$NGC_API_KEY" | docker login nvcr.io --username '$oauthtoken' --password-stdin >/dev/null
-docker pull -q "$NIM_IMAGE"
+# Pin all three containers to the same locally built image, even if its tag changes.
+image=$(docker image inspect -f '{{.Id}}' "$OSS_IMAGE") || {
+  echo "Build $OSS_IMAGE from the Framework checkout with make -C nim build IMAGE=$OSS_IMAGE" >&2
+  exit 1
+}
+echo "Using $OSS_IMAGE ($image)"
 
 # Check the selected GPU before allocating storage or starting any services.
-processes=$(docker run --rm --gpus "device=$GPU_DEVICE" --entrypoint nvidia-smi "$NIM_IMAGE" \
+processes=$(docker run --rm --gpus "device=$GPU_DEVICE" --entrypoint nvidia-smi "$image" \
   --query-compute-apps=pid --format=csv,noheader)
 if [[ -n "$processes" ]]; then
   echo "GPU $GPU_DEVICE is busy. Select an idle GPU." >&2
   exit 1
 fi
-total_mib=$(docker run --rm --gpus "device=$GPU_DEVICE" --entrypoint nvidia-smi "$NIM_IMAGE" \
+total_mib=$(docker run --rm --gpus "device=$GPU_DEVICE" --entrypoint nvidia-smi "$image" \
   --query-gpu=memory.total --format=csv,noheader,nounits | head -n1 | tr -d ' ')
 util=$(awk -v g="$WORKER_VRAM_GIB" -v t="$total_mib" 'BEGIN { printf "%.3f", g * 1024 / t }')
 if awk -v u="$util" 'BEGIN { exit !(u * 2 > 0.85) }'; then
   echo "GPU $GPU_DEVICE has ${total_mib} MiB: two workers of ${WORKER_VRAM_GIB} GiB do not fit" >&2
   exit 1
 fi
-echo "GPU $GPU_DEVICE: ${total_mib} MiB total, NIM_GPU_MEMORY_UTILIZATION=${util} per worker"
+echo "GPU $GPU_DEVICE: ${total_mib} MiB total, COSMOS3_MEMORY__GPU_MEMORY_UTILIZATION=${util} per worker"
 
-# The daemon may create the bind mount as root. Change ownership only on
-# creation of our own subdirectory, leaving existing cache permissions intact.
-docker run --rm --user 0 --entrypoint /bin/sh -v "$LOCAL_NIM_CACHE:/cache" "$NIM_IMAGE" -ec '
+# Docker may create the bind mount as root. Leave existing cache permissions intact.
+docker run --rm --user 0 --entrypoint /bin/sh -v "$MODEL_ROOT:/cache" "$image" -ec '
   if [ ! -e /cache/cosmos3-sa ]; then
     mkdir /cache/cosmos3-sa
     chown 1000:1000 /cache/cosmos3-sa
   fi
   test -d /cache/cosmos3-sa && test ! -L /cache/cosmos3-sa
 '
-LOCAL_NIM_CACHE="$LOCAL_NIM_CACHE/cosmos3-sa"
-docker run --rm --entrypoint /bin/sh -v "$LOCAL_NIM_CACHE:/opt/nim/.cache" "$NIM_IMAGE" \
-  -ec 'probe=$(mktemp /opt/nim/.cache/.probe.XXXXXX) && rm "$probe"' \
-  || { echo "$LOCAL_NIM_CACHE is not writable by uid 1000. Choose a writable cache directory." >&2; exit 1; }
+MODEL_ROOT="$MODEL_ROOT/cosmos3-sa"
+docker run --rm --entrypoint /bin/sh -v "$MODEL_ROOT:/models" "$image" \
+  -ec 'probe=$(mktemp /models/.probe.XXXXXX) && rm "$probe"' \
+  || { echo "$MODEL_ROOT must be writable by container uid 1000." >&2; exit 1; }
 
 # Only use a fresh, labelled volume. Never clear a pre-existing discovery directory.
 docker volume create --label "$OWNER_LABEL" "$DISCOVERY_VOLUME" >/dev/null
-docker run --rm --user 0 --entrypoint /bin/sh -v "$DISCOVERY_VOLUME:/dynamo-discovery" "$NIM_IMAGE" \
+docker run --rm --user 0 --entrypoint /bin/sh -v "$DISCOVERY_VOLUME:/dynamo-discovery" "$image" \
   -c 'chown 1000:1000 /dynamo-discovery'
 
 dyn_env=(-e DYN_FILE_KV=/dynamo-discovery -e DYN_REQUEST_PLANE=tcp
-         -e DYN_TCP_MAX_MESSAGE_SIZE=67108864 -e DYN_MM_ALLOW_INTERNAL=1)
+         -e DYN_TCP_MAX_MESSAGE_SIZE=67108864)
 
 docker run -d --label "$OWNER_LABEL" --name ${PREFIX}-frontend \
   --network host \
   -v "$DISCOVERY_VOLUME:/dynamo-discovery" \
   "${dyn_env[@]}" \
-  --entrypoint /opt/nim/.venv/bin/python \
-  "$NIM_IMAGE" \
+  --entrypoint python3 \
+  "$image" \
   -m dynamo.frontend \
-    --http-port "$FRONTEND_PORT" \
+    --http-host 127.0.0.1 --http-port "$FRONTEND_PORT" \
     --discovery-backend file \
     --dyn-chat-processor dynamo \
     --router-mode round-robin \
@@ -108,12 +108,11 @@ except Exception:
 '
 }
 
-worker_registered() {  # index
-  [ "$(generate_instances)" -ge $(( $1 + 1 )) ] && curl -fsS --max-time 10 "http://localhost:$((18100 + $1))/v1/health/ready"
+worker_registered() {
+  [ "$(generate_instances)" -ge $(( $1 + 1 )) ] &&
+    curl -fsS --max-time 10 "http://localhost:$((18300 + $1))/metrics" >/dev/null
 }
 
-# A worker's own /v1/health/ready can turn ready early: its private frontend shares the
-# discovery directory and already sees the other worker. Gate on the shared frontend instead.
 wait_ready() {  # container check-command...
   local name=$1 start=$SECONDS
   shift
@@ -144,22 +143,30 @@ for i in 0 1; do
     --ulimit memlock=-1 \
     --ulimit stack=67108864 \
     --ulimit nofile=65536:65536 \
-    -e NGC_API_KEY \
-    -e NIM_MODEL_TYPE=reasoner \
-    -e NIM_MODEL_VARIANT=nano \
-    -e NIM_PRECISION=fp8 \
-    -e NIM_DYNAMO_WORKER=true \
-    -e NIM_DISCOVERY_BACKEND=file \
-    -e NIM_GPU_MEMORY_UTILIZATION="$util" \
-    -e NIM_MAX_MODEL_LEN="$MAX_MODEL_LEN" \
-    -e NIM_HTTP_API_PORT=$((18100 + i)) \
-    -e NIM_DYNAMO_PROXY_PORT=$((18200 + i)) \
+    -e COSMOS3_VERBOSE_VIDEO_LOG=1 \
+    -e COSMOS3_MODEL_TYPE=reasoner \
+    -e COSMOS3_CORE__MODEL_VARIANT=nano \
+    -e COSMOS3_CORE__PRECISION=fp8 \
+    -e COSMOS3_DYNAMO__WORKER=true \
+    -e COSMOS3_DYNAMO__DISCOVERY_BACKEND=file \
+    -e COSMOS3_MEMORY__GPU_MEMORY_UTILIZATION="$util" \
+    -e COSMOS3_BATCHING__MAX_MODEL_LEN="$MAX_MODEL_LEN" \
+    -e COSMOS3_MODEL__WORKSPACE=/models \
+    -e HOME=/models \
     -e DYN_SYSTEM_PORT=$((18300 + i)) \
     -e DYN_SELF_HOST_METADATA=true \
     "${dyn_env[@]}" \
-    -v "$LOCAL_NIM_CACHE:/opt/nim/.cache" \
+    -v "$MODEL_ROOT:/models" \
     -v "$DISCOVERY_VOLUME:/dynamo-discovery" \
-    "$NIM_IMAGE" >/dev/null
+    --entrypoint python3 "$image" -c '
+from cosmos3_serving.commands import DynamoWorkerStartupCommand
+from cosmos3_serving.configs import parse_config
+from cosmos3_serving.launcher import Launcher
+
+# Use only the worker. Both replicas share the frontend started above.
+config = parse_config(prepare_checkpoints=True)
+raise SystemExit(Launcher(DynamoWorkerStartupCommand.from_config(config)).run())
+' >/dev/null
   wait_ready ${PREFIX}-worker-$i worker_registered "$i"
 done
 
@@ -172,7 +179,7 @@ sys.exit(0 if models else 1)
 echo "frontend lists $(generate_instances) generate instance(s)"
 sleep 20
 if [ "$(generate_instances)" -lt 2 ] || ! curl -fsS --max-time 10 "http://localhost:${FRONTEND_PORT}/v1/models" | grep -q '"id"'; then
-  echo "the frontend dropped the model after the second worker joined: check that both workers use the same NIM_MAX_MODEL_LEN" >&2
+  echo "the frontend dropped the model after the second worker joined: check that both workers use the same COSMOS3_BATCHING__MAX_MODEL_LEN" >&2
   exit 1
 fi
 echo "READY: frontend http://localhost:${FRONTEND_PORT}, worker metrics http://localhost:18300/metrics http://localhost:18301/metrics"
