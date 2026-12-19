@@ -1,6 +1,6 @@
 # Cosmos3 FP8 Quantization Examples
 
-> **Skill note (not in the source):** this file is the cookbook README `README.md` (retired into this skill from `.agents/skills/cookbooks/cosmos3/quantization/README.md`, cosmos-framework `main` bbd4a67) copied verbatim; only relative link targets were re-pointed so that they resolve from this directory (the three notebooks this migration moved, and the cookbook and skill files whose relative path changed when the README moved), each one listed in the migration record.
+> **Skill note (not in the source):** this file is the cookbook README `README.md` (retired into this skill from the former cookbooks/cosmos3/quantization README, cosmos-framework `main` bbd4a67) copied verbatim; only relative link targets were re-pointed so that they resolve from this directory (the three notebooks this migration moved, and the cookbook and skill files whose relative path changed when the README moved), each one listed in the migration record, and the three `### Run` commands, which execute the retired notebooks, are quoted as text with a skill note instead of `bash` blocks.
 
 Convert the Cosmos3 checkpoints to static-scale **FP8** with NVIDIA TensorRT Model
 Optimizer (ModelOpt). FP8 reduces weight storage and can accelerate
@@ -64,6 +64,9 @@ Use a Linux machine with an NVIDIA GPU and Hugging Face model access
 [Framework environment setup](../../cookbooks/cosmos3/README.md#cosmos-framework), including system
 libraries. Use the local checkout, not a separate PyPI or Git installation:
 
+> **Skill note (not in the source):** run SKILL.md **Setup (once)** instead of this block; the Jupyter kernel it
+> registers serves only the retired notebooks.
+
 ```bash
 cd /path/to/cosmos-framework
 export FRAMEWORK_ROOT="$PWD"
@@ -99,13 +102,7 @@ The notebook runs Edge first, then Nano and Super.
 
 ### Run
 
-```bash
-cd "$FRAMEWORK_ROOT/.agents/skills/cookbooks/cosmos3/quantization"
-DEMO=1 "$COSMOS3_QUANTIZE_VENV/bin/jupyter" nbconvert --to notebook --execute --output-dir "$RUN_ARTIFACTS" \
-  --ExecutePreprocessor.kernel_name=cosmos3-quantize \
-  --ExecutePreprocessor.timeout=7200 \
-  quantize_cosmos3.ipynb
-```
+> **Skill note (not in the source):** `quantize_cosmos3.ipynb` is retired (its cells are `references/quantize-cosmos3.md`), so this command has no target and is quoted as text, not run: `cd "$FRAMEWORK_ROOT/.agents/skills/cookbooks/cosmos3/quantization"` then `DEMO=1 "$COSMOS3_QUANTIZE_VENV/bin/jupyter" nbconvert --to notebook --execute --output-dir "$RUN_ARTIFACTS" --ExecutePreprocessor.kernel_name=cosmos3-quantize --ExecutePreprocessor.timeout=7200 quantize_cosmos3.ipynb`. Run SKILL.md Variant 1 instead.
 
 ### Notebook walkthrough
 
@@ -121,13 +118,7 @@ two use different checkpoint weights and sampler presets (50-step UniPC vs.
 
 ### Run
 
-```bash
-cd "$FRAMEWORK_ROOT/.agents/skills/cookbooks/cosmos3/quantization"
-DEMO=1 "$COSMOS3_QUANTIZE_VENV/bin/jupyter" nbconvert --to notebook --execute --output-dir "$RUN_ARTIFACTS" \
-  --ExecutePreprocessor.kernel_name=cosmos3-quantize \
-  --ExecutePreprocessor.timeout=7200 \
-  quantize_super_text2image.ipynb
-```
+> **Skill note (not in the source):** `quantize_super_text2image.ipynb` is retired (its cells are `references/quantize-super-text2image.md`), so this command has no target and is quoted as text, not run: `cd "$FRAMEWORK_ROOT/.agents/skills/cookbooks/cosmos3/quantization"` then `DEMO=1 "$COSMOS3_QUANTIZE_VENV/bin/jupyter" nbconvert --to notebook --execute --output-dir "$RUN_ARTIFACTS" --ExecutePreprocessor.kernel_name=cosmos3-quantize --ExecutePreprocessor.timeout=7200 quantize_super_text2image.ipynb`. Run SKILL.md Variant 2 instead.
 
 ### Notebook walkthrough
 
@@ -144,14 +135,7 @@ notebook falls back to a public calibration image dataset.
 
 ### Run
 
-```bash
-cd "$FRAMEWORK_ROOT/.agents/skills/cookbooks/cosmos3/quantization"
-DEMO=1 I2V_COND_DIR=/path/to/cond_images \
-  "$COSMOS3_QUANTIZE_VENV/bin/jupyter" nbconvert --to notebook --execute --output-dir "$RUN_ARTIFACTS" \
-  --ExecutePreprocessor.kernel_name=cosmos3-quantize \
-  --ExecutePreprocessor.timeout=7200 \
-  quantize_super_image2video.ipynb
-```
+> **Skill note (not in the source):** `quantize_super_image2video.ipynb` is retired (its cells are `references/quantize-super-image2video.md`), so this command has no target and is quoted as text, not run: `cd "$FRAMEWORK_ROOT/.agents/skills/cookbooks/cosmos3/quantization"` then `DEMO=1 I2V_COND_DIR=/path/to/cond_images "$COSMOS3_QUANTIZE_VENV/bin/jupyter" nbconvert --to notebook --execute --output-dir "$RUN_ARTIFACTS" --ExecutePreprocessor.kernel_name=cosmos3-quantize --ExecutePreprocessor.timeout=7200 quantize_super_image2video.ipynb`. Run SKILL.md Variant 3 instead.
 
 ### Notebook walkthrough
 

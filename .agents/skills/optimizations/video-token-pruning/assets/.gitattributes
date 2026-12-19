@@ -1,0 +1,3 @@
+# Bundle the tiny synthetic clips for runners without Git LFS.
+probe_s02.mp4 -filter -diff -merge -text
+probe_s08.mp4 -filter -diff -merge -text

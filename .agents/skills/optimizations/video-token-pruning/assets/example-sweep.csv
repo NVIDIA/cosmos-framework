@@ -1,0 +1,6 @@
+arm,removal_fraction,visual_input,visual_kept,caption_correct_of_20,location_correct_of_20,median_ttft_ms
+baseline,0,1024,1024,19,18,180
+evs,0.25,1024,768,19,18,158
+vidcom2,0.25,1024,768,19,17,149
+evs,0.50,1024,512,19,16,121
+vidcom2,0.50,1024,512,18,15,116
