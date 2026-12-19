@@ -16,6 +16,8 @@ import re
 import sys
 from pathlib import Path
 
+import run_matrix as matrix
+
 SHA = re.compile(r"[0-9a-f]{40}")
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 MAX_CONFIG = 256 * 1024
@@ -102,7 +104,9 @@ def review(repo, number, sha, skills_dir):
         raise ValueError
     initial = snapshot(repo, number, sha)
     changed = initial[2]
-    pattern = re.compile(re.escape(skills_dir) + r"/[^/]+/eval/eval\.config")
+    groups = "|".join(map(re.escape, matrix.SKILL_GROUPS))
+    prefix = f"(?:(?:{groups})/)?" if skills_dir == str(matrix.SKILLS_DIR) else ""
+    pattern = re.compile(re.escape(skills_dir) + "/" + prefix + r"[^/]+/eval/eval\.config")
     paths = set()
     configs = removed = 0
     counts = []

@@ -67,9 +67,11 @@ can be ignored, leaving default selection in effect.
 The planner compares `BASE_SHA...HEAD_SHA` via GitHub, including both sides of renames.
 If the API fails or reaches its 300-file limit, the full-history candidate checkout supports
 `git diff --name-only --no-renames -z <base>...HEAD`. If neither source works, planning fails.
-By default a changed file under `.agents/skills/<name>/` selects that skill. The planner reads
-`eval/eval.config` at the PR head and combines the case IDs in file order with the configured
-backends. Check the plan log for deleted skills or missing configs. Each matrix can have up to 256 jobs.
+Changed files select the skill that contains them. Skills can live directly under `.agents/skills/`
+or one level deeper in `inference/` or `optimizations/`. The planner rejects duplicate skill names and lists
+the conflicting paths. Fork reviews check configurations in all three locations. Edits to group indexes
+alone select no skills. The planner reads `eval/eval.config` at the PR head and combines the case IDs
+in file order with the configured backends. Check the plan log for deleted skills or missing configs. Each matrix can have up to 256 jobs.
 
 Trusted adapters can declare shared inputs in `SKILL_DEPENDENCIES`. The planner unions the affected
 case patterns across all changed inputs. Ordinary edits within a skill select its full set of cases.
