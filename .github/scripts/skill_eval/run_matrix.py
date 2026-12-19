@@ -568,6 +568,7 @@ class Cell:
     # `(n selected, m reused)`, the progress line's `reused` and the plan print count the decision, so they do not drift
     job: bool | None = None
     first_attempt: str | None = None
+    producer: tuple[int, int] = (0, 0)  # Actions run ID and job attempt, independent of the dashboard run ID
 
     @property
     def is_job(self) -> bool:
@@ -581,6 +582,7 @@ class Cell:
         self.state, self.status, self.url, self.reason = state, result.status, result.url, None
         self.run_id, self.created_at = result.run_id, result.created_at or None
         self.first_attempt = result.first_attempt
+        self.producer = result.producer
 
     @property
     def finished(self) -> bool:
@@ -751,6 +753,7 @@ class CachedResult:
     image: str | None = None  # manifest `env.image`: the evaluator image that produced the result (0.3.3+ manifests)
     first_attempt: str | None = None
     model: str | None = None  # manifest `backends[].model` for this backend: the agent model that ran the cell
+    producer: tuple[int, int] = (0, 0)
 
 
 def contains_endpoint(data, dashboard: str) -> bool:
@@ -843,7 +846,28 @@ def first_attempt(report: dict, case: str, backend: str) -> str | None:
     return None
 
 
-def _run_result(run: dict, case: str, backend: str, dashboard: str) -> CachedResult | None:
+def workflow_producer(run_id, attempt) -> tuple[int, int]:
+    """Only carry numeric Actions identifiers into public plans. Manual runs may have arbitrary IDs."""
+
+    def number(value):
+        return int(value) if re.fullmatch(r"[1-9][0-9]{0,19}", str(value)) else 0
+
+    workflow = number(run_id)
+    return workflow, number(attempt) if workflow else 0
+
+
+def _catalog_producer(github: dict, info: RunInfo | None) -> tuple[int, int]:
+    # Equivalent content can be reused across PRs, but only compare workflow IDs in the same PR.
+    if info and (
+        str(github.get("repository") or info.repo).lower() != info.repo.lower()
+        or str(github.get("pr_number") or info.pr_number) != str(info.pr_number)
+        or str(github.get("server_url") or info.server_url).rstrip("/") != info.server_url.rstrip("/")
+    ):
+        return 0, 0
+    return workflow_producer(github.get("run_id"), github.get("run_attempt"))
+
+
+def _run_result(run: dict, case: str, backend: str, dashboard: str, info: RunInfo | None = None) -> CachedResult | None:
     """The cell's result inside one catalog run, or None when the run does not contain the cell."""
     if not run.get("run_id"):
         return None
@@ -870,28 +894,46 @@ def _run_result(run: dict, case: str, backend: str, dashboard: str) -> CachedRes
         verdict=verdict,
         group_id=str(run["group_id"]) if run.get("group_id") else None,
         source_run_id=str(github["run_id"]) if github.get("run_id") else None,
+        producer=_catalog_producer(github, info),
         image=str(env["image"]) if env.get("image") else None,
         model=model,
         first_attempt=first_attempt(run, case, backend),
     )
 
 
-def _newer(candidate: CachedResult, best: CachedResult | None) -> bool:
-    return best is None or _created_at_key(candidate.created_at) > _created_at_key(best.created_at)
+def _newest_first(results: Iterable[CachedResult]) -> Iterable[CachedResult]:
+    """Order Actions results like the publisher, even if an older workflow finished later.
+
+    Rank manual and legacy results separately by date. Compare only the two leaders by
+    date so a manual result between two overlapping workflows cannot reverse their order.
+    """
+    actions, legacy = [], []
+    for result in results:
+        (actions if result.producer[0] else legacy).append(result)
+    actions.sort(key=lambda r: (r.producer, _created_at_key(r.created_at)), reverse=True)
+    legacy.sort(key=lambda r: _created_at_key(r.created_at), reverse=True)
+    manual = iter(legacy)
+    other = next(manual, None)
+    for result in actions:
+        while other and _created_at_key(other.created_at) > _created_at_key(result.created_at):
+            yield other
+            other = next(manual, None)
+        yield result
+    if other:
+        yield other
+    yield from manual
 
 
 def newest_result(
-    runs: list[dict], version: SkillVersion, case: str, backend: str, dashboard: str
+    runs: list[dict], version: SkillVersion, case: str, backend: str, dashboard: str, *, info: RunInfo | None = None
 ) -> CachedResult | None:
     """Newest run of this skill version (content sha or an equivalent commit) that contains the cell, any status."""
-    best: CachedResult | None = None
-    for run in runs:
-        if not version.matches(run, case):
-            continue
-        candidate = _run_result(run, case, backend, dashboard)
-        if candidate is not None and _newer(candidate, best):
-            best = candidate
-    return best
+    results = (
+        result
+        for run in runs
+        if version.matches(run, case) and (result := _run_result(run, case, backend, dashboard, info))
+    )
+    return next(_newest_first(results), None)
 
 
 def reportless_streak(
@@ -901,6 +943,8 @@ def reportless_streak(
     backend: str,
     dashboard: str,
     config: Config | RunInfo | None = None,
+    *,
+    info: RunInfo | None = None,
 ) -> int:
     """How many of the cell's newest version-matching results in a row ended without a report (NO-REPORT / ERROR,
     or a pre-v2 FAIL whose verdict says NO-REPORT). Stops at the first PASS / FAIL / PARTIAL."""
@@ -908,12 +952,11 @@ def reportless_streak(
         r
         for run in runs
         if version.matches(run, case)
-        and (r := _run_result(run, case, backend, dashboard))
+        and (r := _run_result(run, case, backend, dashboard, info))
         and not environment_mismatch(r, backend, config)
     ]
-    results.sort(key=lambda r: _created_at_key(r.created_at), reverse=True)
     streak = 0
-    for result in results:
+    for result in _newest_first(results):
         if result.status in (NO_REPORT, ERROR_STATUS) or result.verdict in (NO_REPORT, ERROR_STATUS):
             streak += 1
         else:
@@ -1002,29 +1045,24 @@ def find_run_result(
     Older runs of the version are never taken: the cache already decided about them — and in `force` mode they
     are exactly the results being replaced. `started_at=None` disables the fallback.
     """
-    best: CachedResult | None = None
-    for run in runs:
-        candidate = _run_result(run, case, backend, info.dashboard)
-        if candidate is not None and candidate.source_run_id == info.run_id and _newer(candidate, best):
-            best = candidate
-    if best is not None or started_at is None:
-        return best
-    if started_at.tzinfo is None:
+    own, fallback = [], []
+    if started_at is not None and started_at.tzinfo is None:
         started_at = started_at.replace(tzinfo=timezone.utc)
     for run in runs:
+        candidate = _run_result(run, case, backend, info.dashboard, info)
+        if candidate is None:
+            continue
+        if candidate.source_run_id == info.run_id:
+            own.append(candidate)
+            continue
+        if started_at is None or _created_at_key(candidate.created_at) < started_at:
+            continue
         skill_block = run.get("skill") if isinstance(run.get("skill"), dict) else {}
         if not info.version_for(str(skill_block.get("name") or "")).matches(run, case):
             continue
-        candidate = _run_result(run, case, backend, info.dashboard)
-        if (
-            candidate is None
-            or _created_at_key(candidate.created_at) < started_at
-            or environment_mismatch(candidate, backend, info)
-        ):
-            continue
-        if _newer(candidate, best):
-            best = candidate
-    return best
+        if not environment_mismatch(candidate, backend, info):
+            fallback.append(candidate)
+    return next(_newest_first(own or fallback), None)
 
 
 def apply_cache(
@@ -1052,7 +1090,7 @@ def apply_cache(
             cell.state = CellState.SKIPPED  # no job; the refresh below carries the version's newest result, if any
             continue
         version = info.version_for(cell.skill)
-        newest = newest_result(catalogs[cell.skill], version, cell.case, cell.backend, info.dashboard)
+        newest = newest_result(catalogs[cell.skill], version, cell.case, cell.backend, info.dashboard, info=info)
         mismatch = environment_mismatch(newest, cell.backend, config or info) if newest is not None else None
         if mismatch:
             # the same skill content, evaluated by another image or model: not evidence for this environment
@@ -1067,7 +1105,7 @@ def apply_cache(
             log(f"reused {cell.label}: {newest.status} (report {newest.run_id})")
         elif newest is not None:
             streak = reportless_streak(
-                catalogs[cell.skill], version, cell.case, cell.backend, info.dashboard, config or info
+                catalogs[cell.skill], version, cell.case, cell.backend, info.dashboard, config or info, info=info
             )
             if streak >= MAX_REPORTLESS_ATTEMPTS and not options.force and not options.cells:
                 # Three report-less results in a row for the same skill content: another automatic re-run would most
@@ -1097,14 +1135,6 @@ def run_id_from_url(url: str | None) -> str | None:
     return match.group(1) if match else None
 
 
-def _catalog_created_at(runs: list[dict], run_id: str) -> str | None:
-    """`created_at` of the catalog run with this id; None while the dashboard does not list it (or lists no date)."""
-    for run in runs:
-        if str(run.get("run_id") or "") == run_id:
-            return str(run["created_at"]) if run.get("created_at") else None
-    return None
-
-
 def refresh_from_catalog(
     cells: list[Cell],
     info: RunInfo,
@@ -1120,10 +1150,8 @@ def refresh_from_catalog(
       later: published since the plan, e.g. by the full run this partial run overlaps with);
     - DONE / CACHED / EXHAUSTED whose own result — identified by the dashboard run id of its link — is older than the
       version's newest for the cell -> CACHED with the newer one, no reason: rendered like a fresh result, counted by
-      the status shown ("superseded" in the log), not as reused (Cell.is_job stays). Newest = the result whose run
-      STARTED last: the manifest `created_at` the publisher stamps at the run's start (second resolution), the order
-      the dashboard shows a group in; equal seconds keep the own result. A cell started earlier never supersedes one
-      started later, however late it finishes.
+      the status shown ("superseded" in the log), not as reused (Cell.is_job stays). Compare Actions run ID and
+      attempt first, then manifest creation time for a tie or when either result lacks workflow provenance.
     Never a downgrade on a guess: the own result stays when it is the newest, when its run is not listed yet (its
     `created_at` is unknown — the next refresh compares once the catalog dates it) or when the skill's catalog was not
     fetched. QUEUED / RUNNING cells are about to publish their own result and a launcher error (💥) has none to
@@ -1136,7 +1164,7 @@ def refresh_from_catalog(
         runs = catalogs.get(cell.skill)
         if runs is None:
             continue
-        newest = newest_result(runs, info.version_for(cell.skill), cell.case, cell.backend, info.dashboard)
+        newest = newest_result(runs, info.version_for(cell.skill), cell.case, cell.backend, info.dashboard, info=info)
         if newest is None or environment_mismatch(newest, cell.backend, config or info):
             continue
         if cell.state is CellState.SKIPPED:
@@ -1148,10 +1176,21 @@ def refresh_from_catalog(
         own_run_id = cell.run_id or run_id_from_url(cell.url)
         if own_run_id is None or newest.run_id == own_run_id:
             continue  # the cell's own result is the newest (or cannot be told apart from it)
-        own_created = parse_created_at(cell.created_at or _catalog_created_at(runs, own_run_id))
-        newest_created = parse_created_at(newest.created_at)
-        if own_created is None or newest_created is None or newest_created <= own_created:
-            continue
+        producer, created = cell.producer, cell.created_at
+        if not producer[0] or not created:
+            own = next((run for run in runs if str(run.get("run_id")) == own_run_id), {})
+            current = _run_result(own, cell.case, cell.backend, info.dashboard, info)
+            if current and not producer[0]:
+                producer = current.producer
+            created = created or own.get("created_at")
+        if producer[0] and newest.producer[0] and producer != newest.producer:
+            if newest.producer < producer:
+                continue
+        else:
+            own_created = parse_created_at(created)
+            newest_created = parse_created_at(newest.created_at)
+            if own_created is None or newest_created is None or newest_created <= own_created:
+                continue
         previous = f"{cell.status} ({own_run_id})"
         cell.adopt(newest, CellState.CACHED)
         changed += 1
@@ -2282,7 +2321,8 @@ def build_launcher_env(base: Mapping[str, str], info: RunInfo, pull_request: dic
             "GITHUB_REF_NAME": f"{info.pr_number}/merge",
             "GITHUB_REPOSITORY": info.repo,
             "GITHUB_RUN_ID": info.run_id,
-            "GITHUB_RUN_ATTEMPT": info.run_attempt,
+            # A retried cell can reuse an earlier plan. Attribute the report to the executing job.
+            "GITHUB_RUN_ATTEMPT": base.get("GITHUB_RUN_ATTEMPT") or info.run_attempt,
             "GITHUB_SERVER_URL": info.server_url,
             "GITHUB_WORKFLOW": "skill-eval",
             "GITHUB_JOB": "run",
@@ -2743,6 +2783,7 @@ def _attempt_cell(
     clear_stale_outputs(output_dir, cell.skill, log_path)
     cell.state, cell.status, cell.url, cell.reason = CellState.RUNNING, None, None, None
     cell.run_id = cell.created_at = cell.first_attempt = None
+    cell.producer = (0, 0)
     log(f"start {cell.label} -> {output_dir}")
     on_update()
     if deps.before_launch:
@@ -2829,6 +2870,11 @@ def plan_to_dict(
                 "reason": cell.reason,
                 **({"first_attempt": cell.first_attempt} if cell.first_attempt else {}),
                 "dashboard_run_id": cell.run_id,  # of the result shown — not the Actions run
+                **(
+                    {"source_run_id": cell.producer[0], "source_run_attempt": cell.producer[1]}
+                    if cell.producer[0]
+                    else {}
+                ),
                 "created_at": cell.created_at,
                 "job": cell.job,  # the plan's decision: True = this run executes the cell
                 "env_changed": cell.env_changed,  # why the version's newest result was not reused, if so
@@ -2896,6 +2942,9 @@ def plan_from_dict(
                     str(raw_cell["dashboard_run_id"]) if raw_cell.get("dashboard_run_id") else run_id_from_url(cell.url)
                 )
                 cell.created_at = raw_cell["created_at"] if isinstance(raw_cell.get("created_at"), str) else None
+                cell.producer = workflow_producer(raw_cell.get("source_run_id"), raw_cell.get("source_run_attempt"))
+                if raw_cell.get("first_attempt") in (PASS, FAIL):
+                    cell.first_attempt = raw_cell["first_attempt"]
             # the plan's decision, for every cell (a queued cell's True matters once a refresh shows another run's result
             # in it); None = a plan without the field: `is_job` then reads the state
             cell.job = raw_cell["job"] if isinstance(raw_cell.get("job"), bool) else None
@@ -3034,6 +3083,7 @@ def reconcile_cells(
             if own is not cell:
                 cell.state, cell.status, cell.url, cell.reason = own.state, own.status, own.url, own.reason
                 cell.duration_s, cell.run_id, cell.created_at = own.duration_s, own.run_id, own.created_at
+                cell.producer, cell.first_attempt = own.producer, own.first_attempt
             continue
         if cell.skill not in catalogs:
             catalogs[cell.skill] = fetch_catalog(info.dashboard, cell.skill, urlopen, sleep=sleep)
@@ -3041,6 +3091,7 @@ def reconcile_cells(
         if hit is not None:
             cell.adopt(hit, CellState.DONE)
             continue
+        cell.producer, cell.first_attempt = (0, 0), None
         recorded = (ledger or {}).get(cell.label)
         if recorded is not None:  # a cell job already posted this result; the dashboard may simply not list it yet
             cell.state, cell.status, cell.url, cell.reason = CellState.DONE, recorded[0], recorded[1] or None, None
@@ -3642,6 +3693,8 @@ def mode_cell(args: argparse.Namespace, deps: Deps) -> int:
     if cell.state is CellState.EXHAUSTED:
         log(f"{cell.label}: not re-run ({cell.reason}), nothing to run")
         return 0
+    if config.image != info.image:
+        raise OrchestrationError("evaluator image differs from the plan. Start a new run to use the current image.")
     if not args.fake_launcher and not config.launcher.exists():
         raise OrchestrationError(f"launcher not found: {config.launcher}")
     check_checkout_head(checkout, info.head_sha)
