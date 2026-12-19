@@ -11,8 +11,8 @@ description: >-
 
 Choose a [Vision SFT recipe](references/finetune/README.md) for captioned video.
 To check the path before a long training job, use the small moving-square fixture.
-The Edge check exercises distributed training. The Nano and Super checks decode
-the same clip and resolve the production recipe without loading weights.
+Edge and Nano each support two-step training. The lighter Nano and Super checks
+decode the same clip and resolve the production recipe without loading weights.
 
 ## Read this first
 
@@ -32,11 +32,11 @@ the same clip and resolve the production recipe without loading weights.
    dataset, converted weights and checkpoints under the checkout's
    `outputs-training/`. Keep large files and credentials out of reports.
 
-| Goal                     | Short check                                           | Full training                                                           |
-| ------------------------ | ----------------------------------------------------- | ----------------------------------------------------------------------- |
-| Edge full generation SFT | [Two steps on four GPUs](#1-train-edge-for-two-steps) | [Edge TOML](references/finetune/toml/sft_config/vision_sft_edge.toml)   |
-| Nano full generation SFT | [Decode and resolve](#2-check-nano) on one GPU        | [Nano TOML](references/finetune/toml/sft_config/vision_sft_nano.toml)   |
-| Super attention adapters | [Check LoRA](#3-check-super-lora) on one GPU          | [Super TOML](references/finetune/toml/sft_config/vision_sft_super.toml) |
+| Goal                     | Short check                                                                         | Full training                                                           |
+| ------------------------ | ----------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| Edge full generation SFT | [Two steps on four GPUs](#1-train-edge-for-two-steps)                               | [Edge TOML](references/finetune/toml/sft_config/vision_sft_edge.toml)   |
+| Nano full generation SFT | [Preflight](#2-check-nano) on one GPU or [train](#train-nano-for-two-steps) on four | [Nano TOML](references/finetune/toml/sft_config/vision_sft_nano.toml)   |
+| Super attention adapters | [Check LoRA](#3-check-super-lora) on one GPU                                        | [Super TOML](references/finetune/toml/sft_config/vision_sft_super.toml) |
 
 ## Prepare the checkout
 
@@ -96,6 +96,36 @@ Check the `nano.json` report for `vision_sft_nano`, 61 decoded frames, context p
 parameters, including `moe_gen`. The understanding pathway remains outside the
 optimizer selection. The full run saves every 100 iterations through 500.
 
+## Train Nano for two steps
+
+For an actual Nano weight update, reserve four H100s (94 GiB each for the tested
+profile), 32 GiB of shared memory and at least 150 GiB free on the work filesystem.
+Use the [training environment](#prepare-the-checkout) above and authenticate for
+[Cosmos3-Nano](https://huggingface.co/nvidia/Cosmos3-Nano),
+[Wan2.2 VAE](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B) and
+[the Qwen tokenizer](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct).
+Use a saved Hugging Face login or `HF_TOKEN`. Never print credentials.
+The first command prepares the same moving-square clip as the Nano preflight.
+The second converts the pinned released weights and trains with that clip.
+
+```bash
+set -euo pipefail
+bash examples/prepare_skill_training.sh python .agents/skills/cosmos3-post-train-generation/scripts/check.py \
+  nano outputs-training/nano-data outputs/nano-input.json
+bash examples/prepare_skill_training.sh python examples/nano_training_smoke.py vision \
+  outputs-training/nano-run outputs/nano-train.json --dataset outputs-training/nano-data/data
+```
+
+The [short training profile](../../../examples/nano_training_smoke.py) uses four
+FSDP shards, one sample per rank, full activation checkpointing and zero warmup
+so both optimizer steps have a positive learning rate. It disables EMA, compilation,
+validation, checkpoint saving and export. Check that both loss values and gradient
+norms are finite in the log. Compare the `nano-train.json` report to the
+[optimizer observations](../../../examples/observe_train.py) on all four ranks.
+Each step must change sampled parameters with nonzero gradients. Expect eight
+observations and a peak memory measurement. This verifies optimizer updates
+on a tiny input. Use the full recipe for a resumable checkpoint.
+
 ## 3. Check Super LoRA
 
 For a request to check adapter scope and sharding, inspect the actual optimizer
@@ -106,7 +136,7 @@ bash examples/prepare_skill_training.sh python .agents/skills/cosmos3-post-train
   super outputs-training/super outputs/super.json
 ```
 
-Verify the `super.json` report reports rank 16, alpha 32, the four generation-path
+Verify that `super.json` reports rank 16, alpha 32, the four generation-path
 attention projections and only `lora_` optimizer keys. Context parallelism 2 and
 data parallelism 4 divide the eight workers. EMA and compilation are off.
 The [LoRA guide](references/finetune/README.md#lora-fine-tuning) explains how to

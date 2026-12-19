@@ -21,7 +21,7 @@ description: >
 ## Read this first
 
 1. Use the **Framework checkout containing this skill**. When provided at `/app/repo`, use that copy. Shell blocks start at the checkout root and run as one Bash call. Links are relative to this skill. The [recipe directory](references/finetune/README.md) contains the launchers, TOMLs and default working data paths.
-2. Choose the model output below. For a launch plan, read the table and go straight to [Preview the launch](#preview-the-launch). For training, also read the linked data guide, [prepare the training host](#prepare-the-training-host) and check the GPU allocation. The smallest documented layout uses eight GPU workers. One to four GPUs can validate the launch plan.
+2. Choose the model output below. For a launch plan, read the table and go straight to [Preview the launch](#preview-the-launch). For training, also read the linked data guide, [prepare the training host](#prepare-the-training-host) and check the GPU allocation. Full recipes require at least eight GPU workers. For a two-step DROID weight update on four H100s, use the [synthetic training route](#train-on-a-tiny-droid-fixture).
 3. Keep the default recipe directory names when staging data. Supply **absolute paths** for overrides, and use a fresh output directory for each smoke run. Do not run a launcher without `--plan` until the user wants training and the resources are ready.
 
 ## Action policy
@@ -74,6 +74,86 @@ cat "$report"
 - `torchrun_argv` selects the matching SFT TOML, the last W&B setting is `disabled` and `training_started` is false. Preserve the JSON as emitted. Report the command, elapsed time, observed values and limits of the check.
 
 **Stop here for a planning request.** This validates configuration and the inventory contract only. A plan cannot confirm real data availability, Hydra composition, VRAM fit, checkpoint quality or simulator results. The example rendezvous address and synthetic filter prefix must stay out of real launches.
+
+## Train on a tiny DROID fixture
+
+Use this route for a short **training** check of the DROID policy or forward dynamics.
+For a request to plan an allocation, use the [launch preview](#preview-the-launch).
+To run the original schedules with robot recordings, follow [full training](#prepare-the-training-host).
+
+### Before starting
+
+1. Reserve a single Linux host with four H100s (94 GiB each for the tested profile),
+   32 GiB of shared memory and at least 150 GiB of free disk. Check `nvidia-smi` and
+   `df -h .`. Start at the root of the writable Framework checkout containing this skill.
+2. Accept the terms for [Cosmos3-Nano](https://huggingface.co/nvidia/Cosmos3-Nano),
+   [Wan2.2 VAE](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B) and
+   [Qwen3-VL tokenizer](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct).
+   Use an authenticated Hugging Face login or `HF_TOKEN`. Never print credentials.
+   This check needs no DROID download or robot connection.
+3. Run the shared setup once. It checks the current training environment or installs
+   locked dependencies into a new `.venv`. On a shared host, install FFmpeg and its
+   shared libraries first. The helper can install FFmpeg in a root Debian container.
+
+```bash
+bash examples/prepare_skill_training.sh
+```
+
+When setup prints `Training environment ready`, run **one** example below.
+The [fixture generator](scripts/prepare_droid.py) uses [six synthetic trajectories](assets/droid-trajectories.json).
+Each has 36 frames at 15 fps, synchronized wrist and two exterior views, gripper
+state and poses. The generator writes LeRobot v3 data locally. These coordinates
+illustrate the training interface and must never be used to command real hardware.
+
+### 1. Update a policy
+
+To train the action predictor for two steps, use the four successful episodes and
+the generated keep-ranges file. The policy uses joint positions and a 32-step horizon.
+
+```bash
+set -euo pipefail
+bash examples/prepare_skill_training.sh python .agents/skills/cosmos3-post-train-action/scripts/prepare_droid.py \
+  --output outputs-training/policy-data
+bash examples/prepare_skill_training.sh python examples/nano_training_smoke.py policy \
+  outputs-training/policy-run outputs/droid-policy-train.json \
+  --dataset outputs-training/policy-data/droid_plus_lerobot_640x360_20260412 \
+  --filter outputs-training/policy-data/droid-ranges.json
+```
+
+### 2. Update a forward dynamics model
+
+To train a predictor of future video given actions, supply both the success
+and failure splits. The recipe uses 16 steps of end-effector motion.
+
+```bash
+set -euo pipefail
+bash examples/prepare_skill_training.sh python .agents/skills/cosmos3-post-train-action/scripts/prepare_droid.py \
+  --output outputs-training/fd-data
+bash examples/prepare_skill_training.sh python examples/nano_training_smoke.py fd \
+  outputs-training/fd-run outputs/droid-fd-train.json \
+  --dataset outputs-training/fd-data/droid_plus_lerobot_640x360_20260412
+```
+
+### Verify the updates
+
+The [training driver](../../../examples/nano_training_smoke.py) converts the pinned
+released Nano model to DCP. It runs the native recipe with four FSDP shards, one sample
+per rank at resolution 256 and full activation checkpointing. EMA, compilation, validation,
+checkpoint saving and export are off. No training state is uploaded.
+
+Check the two losses and gradient norms against the run log. For each rank,
+[optimizer hooks](../../../examples/observe_train.py) sample local weights and
+the corresponding gradients before and after each optimizer call. Verify two
+finite updates per rank with nonzero gradients and changed parameters. The JSON
+report includes eight observations and peak CUDA memory. Relative report paths
+start under `/app/artifacts` when present, or under the checkout. Keep model
+files in the work directory.
+
+On a failed setup, check host drivers and free disk. If a download fails, confirm
+access to that repository before trying again. Keep earlier evidence intact
+and choose fresh fixture, run and report paths for a new attempt. A successful
+short run confirms updates on synthetic data. It does not measure task success,
+closed-loop behavior or convergence on the full dataset.
 
 ## Prepare the training host
 
