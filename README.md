@@ -8,21 +8,21 @@
 </p>
 
 <p align="center">
-    Part of the <a href="https://github.com/NVIDIA/Cosmos">NVIDIA Cosmos</a> Platform - the physical AI training framework.
+    Part of the NVIDIA Cosmos Platform - the physical AI training framework.
 </p>
 
 # Cosmos Framework
 
-**Cosmos Framework** is a PyTorch toolkit for training and serving physical AI models, including the Cosmos model family. Build models that reason about video, generate new scenes or predict robot actions from observations.
+**Cosmos Framework** is a PyTorch toolkit for training and serving physical AI models, including the <a href="https://github.com/NVIDIA/Cosmos">Cosmos<a> model family. Build models that reason about video, generate new scenes or predict robot actions from observations.
 
-Start with a [recipe](#training-pipelines-and-recipes) for Cosmos3, Qwen, GR00T-N1.7 or π0.5. [Use your own data, rewards or simulator](#customize-a-recipe) while reusing the framework’s distributed training, checkpointing and evaluation tools.
+Start with a [recipe](#training-pipelines-and-recipes) for Cosmos3, Qwen, GR00T-N1.7 or π0.5. [Use your own data, rewards or simulator](#customize-a-recipe) while reusing the framework’s distributed training, checkpointing and evaluation tools. You can also explore our [Agent skills](./.agents/skills/) and [AutoML](./docs/automl.md) for a more hands-off experience.
 
 To explore Cosmos models, visit the [Cosmos repository](https://github.com/nvidia/cosmos) or see the [Cosmos 3 overview](https://research.nvidia.com/labs/cosmos-lab/cosmos3/) and [technical report](https://research.nvidia.com/labs/cosmos-lab/cosmos3/technical-report.pdf). Run Cosmos3 in Python with [`cosmos_framework`](./cosmos_framework) or serve it through an HTTP API with [NVIDIA NIM](#inference-optimization-with-nvidia-nim).
 
 ## Table of contents
 
 - **Get started** · [Setup](#setup) · [Documentation](https://nvidia.github.io/cosmos-framework/) · [Generate your first video with Cosmos](./docs/get_started/quickstart.md)
-- **Train** · [Training pipelines and recipes](#training-pipelines-and-recipes) · [Support Matrix](#support-matrix) · [Supervised fine-tuning](#supervised-fine-tuning) · [Post-training and RL](#post-training-and-rl) · [Simulation](#simulation)
+- **Train** · [Training pipelines and recipes](#training-pipelines-and-recipes) · [Support Matrix](#support-matrix) · [SFT](#supervised-fine-tuning) · [Post-training and RL](#post-training-and-rl) · [Simulation](#simulation)
 - **Customize** · [Shared components and infrastructure](#shared-components-and-infrastructure) · [Run and debug training](#run-and-debug-training)
 - **Run and serve** · [Inference](#inference) · [NVIDIA NIM](#inference-optimization-with-nvidia-nim) ([prebuilt](#prebuilt-container) or [custom](#custom-container)) · [Quantization](#quantization) · [Policy server](#policy-server)
 - **Develop** · [Agent skills](#agent-skills) · [Reference](#reference) · [FAQ](./docs/faq.md)
@@ -121,11 +121,13 @@ To explore Cosmos models, visit the [Cosmos repository](https://github.com/nvidi
   </tbody>
 </table>
 
-[Check model requirements](./docs/post_training/model_algorithm_support.md) for each combination. **R** in the detailed matrix marks a reference recipe, example configuration or documented launch. For GR00T-N1.7 SFT, you supply the offline data and training loop.
+Check detailed support [here](./docs/post_training/model_algorithm_support.md).
 
 ### Supervised fine-tuning
 
-Follow the [Cosmos3 training guide](./docs/training.md) for generators, reasoners and robot policies. For Qwen and compatible Hugging Face models, follow the [conversation SFT guide](./docs/posttrain/guides/sft.md).
+Follow the [Cosmos3 training guide](./docs/training.md) for image/video generation, visual reasoning, and robot action.
+
+For Qwen and compatible Hugging Face models, follow the [conversation SFT guide](./docs/posttrain/guides/sft.md).
 
 ### Post-training and RL
 
