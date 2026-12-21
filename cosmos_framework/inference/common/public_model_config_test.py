@@ -5,13 +5,13 @@ import json
 
 import pytest
 
+from cosmos_framework.configs.core.registry import convert_target_to_string, locate
 from cosmos_framework.inference.common.public_model_config import (
     build_public_model_config,
     load_model_config_from_hf_config,
     restore_model_config_from_public_model_config,
 )
-from cosmos_framework.model.generator.tokenizers.lidar.lidar_tokenizer_v1 import LidarTokenizerV1Interface
-from cosmos_framework.utils.lazy_config.registry import convert_target_to_string, locate
+from cosmos_framework.runtime.manifests.lidar_tokenizer_v1 import LidarTokenizerV1Interface
 
 
 def test_lidar_tokenizer_saved_target_round_trip() -> None:
@@ -63,7 +63,7 @@ def test_public_model_config_round_trip_removes_internal_metadata():
                         "_target_": "cosmos_framework.configs.base.defaults.reasoner.create_vlm_config",
                         "base_config": {
                             "_target_": "cosmos_framework.model.generator.mot.unified_mot.Qwen3VLMoTConfig.from_json_file",
-                            "json_file": "cosmos_framework/model/generator/reasoner/qwen3_vl/configs/Qwen3-VL-32B-Instruct.json",
+                            "json_file": "cosmos_framework/model/reasoner/qwen3_vl/configs/Qwen3-VL-32B-Instruct.json",
                         },
                     },
                 },
@@ -218,3 +218,78 @@ def test_temporal_window_public_config_round_trip(
 
     assert restored == runtime_config
     assert build_public_model_config(restored) == public_config
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("causal", [False, True])
+def test_published_auto_mask_uses_current_schema(causal):
+    from omegaconf import DictConfig
+
+    from cosmos_framework.inference.common.config import structure_config
+    from cosmos_framework.inference.model import Cosmos3OmniConfig
+
+    mask = {
+        "_type": "flex_attention_mask_config",
+        "cross_view_temporal_window": {
+            "_type": "cross_view_temporal_window_config",
+            "bounds": [-0.4, 0.0],
+            "includes_first_frame": True,
+        },
+        "same_view_temporal_window": {"_type": "same_view_temporal_window_config", "sensor_to_sensor_bounds": None},
+    }
+    model = {
+        "_target": "omni_mot_causal_model" if causal else "omni_mot_model",
+        "config": {
+            "_type": "omni_mot_causal_model_config" if causal else "omni_mot_model_config",
+            "multiview_attention": {"_type": "flex_attention_config", "mask": mask},
+        },
+    }
+    if causal:
+        model["config"]["flex_attention"] = {
+            "_type": "causal_flex_attention_config",
+            "mask": {**mask, "_type": "causal_flex_attention_mask_config"},
+        }
+        model["config"]["teacher_forcing_replay_policy"] = {"_type": "teacher_forcing_replay_policy_config"}
+    saved = Cosmos3OmniConfig(model=model)
+    restored = structure_config(saved.model, DictConfig)
+    assert saved.to_dict()["model"] == model
+    for name in ("multiview_attention", "flex_attention") if causal else ("multiview_attention",):
+        current = restored.config[name].mask
+        assert list(current.cross_view.temporal_window_bounds) == [-0.4, 0.0]
+        assert current.cross_view.attends_first_frame
+        assert "cross_view_temporal_window" not in current
+    mask["same_view_temporal_window"]["sensor_to_sensor_bounds"] = [-1.0, 0.0]
+    with pytest.raises(ValueError, match="same-view"):
+        structure_config(Cosmos3OmniConfig(model=model).model, DictConfig)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("size", ["8B", "32B"])
+def test_inference2_qwen_resources_and_policy_processor(size, tmp_path, monkeypatch):
+    from cosmos_framework.data.reasoner.processors.factory import build_processor_lazy
+    from cosmos_framework.inference2 import _public_model_config as reader
+
+    public = {
+        "base_config": {
+            "_target": "qwen3_vl_mot_config_from_json_file",
+            "json_file": f"cosmos3://vfm/models/vlm/qwen3_vl/configs/Qwen3-VL-{size}-Instruct.json",
+        },
+        "tokenizer": {"_target": "build_processor_lazy"},
+    }
+    monkeypatch.chdir(tmp_path)
+    restored = reader.load_model_config_from_hf_config({"model": public})
+    assert locate(restored["tokenizer"]["_target_"]) is build_processor_lazy
+    base = restored["base_config"]
+    assert locate(base["_target_"])(base["json_file"]).text_config.hidden_size > 0
+    assert reader.build_public_model_config(restored) == public
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_optional_yam_target_has_no_unresolvable_alias():
+    from cosmos_framework.configs.core.legacy_identities import UnsupportedLegacyIdentityError, translate_target
+
+    with pytest.raises(UnsupportedLegacyIdentityError, match="XDOFYAMDataset"):
+        translate_target("projects.cosmos3.cosmos3.datasets.action.yam_dataset.XDOFYAMDataset")

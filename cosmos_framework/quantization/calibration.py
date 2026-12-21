@@ -27,12 +27,12 @@ from datasets import load_dataset
 from modelopt.torch.utils.vlm_dataset_utils import get_vlm_dataset_dataloader
 from PIL import Image
 
-from cosmos_framework.data.generator.sequence_packing import SequencePlan
-from cosmos_framework.model.generator.diffusion.samplers.fixed_step import (
-    FixedStepSampler,
-)
-from cosmos_framework.model.generator.utils.data_and_condition import (
+from cosmos_framework.data.generator.conditioning.data_and_condition import (
     GenerationDataClean,
+)
+from cosmos_framework.data.sequence_packing.common.sequence import SequencePlan
+from cosmos_framework.generation.diffusion.solvers.fixed_step import (
+    FixedStepSampler,
 )
 
 QUANT_CONFIGS = {"fp8": mtq.FP8_DEFAULT_CFG}
@@ -135,7 +135,7 @@ def apply_legacy_attention(model, *, text_width: int = 512) -> None:
     """
     import torch.nn.functional as F
 
-    from cosmos_framework.data.generator.sequence_packing.runtime import (
+    from cosmos_framework.model.mot.sequence_pack import (
         from_mode_splits,
         get_causal_seq,
         get_full_only_seq,
@@ -396,7 +396,7 @@ def _pack_framework_denoiser_input(
         x0_tokens_vision=[latent],
         fps_vision=torch.tensor([frame_rate], dtype=torch.float32),
     )
-    packed_sequence = mdl._pack_input_sequence(
+    packed_sequence = mdl.pack_input_sequence(
         [SequencePlan(has_text=True, has_vision=True, condition_frame_indexes_vision=[0] if i2v else [])],
         [text_indexes],
         clean_data,

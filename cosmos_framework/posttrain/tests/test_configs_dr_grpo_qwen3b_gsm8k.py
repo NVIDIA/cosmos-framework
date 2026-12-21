@@ -11,7 +11,7 @@ import pytest
 from cosmos_framework.posttrain.config.config_grpo import PosttrainGRPOConfig
 from cosmos_framework.posttrain.configs import dr_grpo_qwen3b_gsm8k, grpo_qwen3b_gsm8k
 from cosmos_framework.posttrain.tests.helpers.config import skip_recipe_registration
-from cosmos_framework.utils.config import load_config
+from cosmos_framework.configs.base.config import load_config
 
 
 @pytest.mark.L0

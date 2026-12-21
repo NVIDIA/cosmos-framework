@@ -11,20 +11,20 @@ from typing import Any
 import torch
 from typing_extensions import override
 
-from cosmos_framework.data.generator.sequence_packing import PackedSequence, SequencePlan
-from cosmos_framework.model.generator.consistency_model.tf_dcm import (
-    TeacherForcingDCMModel,
+from cosmos_framework.data.sequence_packing import PackedSequence, SequencePlan
+from cosmos_framework.trainer.pipelines.interactive.tf_dcm import (
+    TeacherForcingDCMExecutor as TeacherForcingDCMModel,
     compute_endpoint_consistency_loss,
     sample_teacher_forcing_dcm_ladder,
 )
-from cosmos_framework.model.generator.mot.causal_cosmos3_vfm_network import build_interactive_multiview_mask_items
-from cosmos_framework.model.generator.mot.context_parallel_utils import context_parallel_broadcast_tensor_list
-from cosmos_framework.model.generator.utils.data_and_condition import (
+from cosmos_framework.model.mot.causal.network import build_interactive_multiview_mask_items
+from cosmos_framework.parallelism.context import context_parallel_broadcast_tensor_list
+from cosmos_framework.data.generator.conditioning.data_and_condition import (
     GenerationDataClean,
     GenerationDataNoised,
     _expand_per_sample_to_per_vision_item,
 )
-from cosmos_framework.model.generator.utils.kv_cache import TeacherForcingMemoryState
+from cosmos_framework.model.mot.causal.kv_cache import TeacherForcingMemoryState
 
 
 class TeacherForcingJointDCMModel(TeacherForcingDCMModel):

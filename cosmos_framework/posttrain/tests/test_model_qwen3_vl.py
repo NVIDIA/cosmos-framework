@@ -233,7 +233,7 @@ def test_builder_rejects_incomplete_lifecycle(
 @pytest.mark.CPU
 def test_dummy_vision_forward_override_accepts_i4_native_qwen3_vl() -> None:
     """Text/empty FSDP lanes use the same vision collective sequence as image-bearing peers."""
-    from cosmos_framework.model.generator.reasoner.qwen3_vl.qwen3_vl import Qwen3VLModel
+    from cosmos_framework.model.reasoner.qwen3_vl.qwen3_vl import Qwen3VLModel
 
     model = Qwen3VLModel.__new__(Qwen3VLModel)
     torch.nn.Module.__init__(model)
@@ -247,7 +247,7 @@ def test_dummy_vision_forward_override_accepts_i4_native_qwen3_vl() -> None:
 @pytest.mark.CPU
 def test_native_moe_adapter_flattens_and_restores_padded_hidden_states() -> None:
     """The vendored sparse block's packed tuple contract is adapted before decoder/FSDP wrapping."""
-    from cosmos_framework.model.generator.reasoner.qwen3_vl_moe.qwen3_vl_moe import (
+    from cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe import (
         Qwen3VLMoeTextSparseMoeBlock,
     )
 
@@ -287,7 +287,7 @@ def test_native_qwen_builder_passes_hsdp_mesh_and_degrees_to_fsdp(
     shard: int,
 ) -> None:
     """Both families keep the configured HSDP factorization through the native wrapping seam."""
-    from cosmos_framework.model.generator import parallelize_vlm
+    from cosmos_framework.model.reasoner import parallelize as parallelize_vlm
     from cosmos_framework.posttrain.config.model import Qwen3VLModelConfig
     from cosmos_framework.posttrain.model import qwen3_vl
 
@@ -322,7 +322,7 @@ def test_native_qwen_builder_passes_hsdp_mesh_and_degrees_to_fsdp(
     monkeypatch.setattr("transformers.AutoConfig.from_pretrained", lambda _path: resolved_config)
     monkeypatch.setattr(parallelize_vlm, "apply_ac", lambda _model, _config: [(net, "head", net.head)])
     monkeypatch.setattr(parallelize_vlm, "apply_fsdp", record_fsdp)
-    monkeypatch.setattr(parallelize_vlm, "fully_shard", record_fully_shard)
+    monkeypatch.setattr("cosmos_framework.parallelism.strategies.fsdp.fully_shard", record_fully_shard)
     monkeypatch.setattr(qwen3_vl, "build_qwen3_vl_policy", build_with_native_hooks)
 
     assert build_qwen3_vl_model(Qwen3VLModelConfig(name_or_path="test/checkpoint"), dims) is sentinel
@@ -359,7 +359,7 @@ def test_native_checkpoint_slices_match_fsdp_empty_and_uneven_shards(
     rows: int, shards: int, nonempty: int, last_rows: int
 ) -> None:
     """Loading preserves every row even when Ultra expert tensors have more ranks than experts."""
-    from cosmos_framework.model.generator.utils.safetensors_loader import _shard_first_dim
+    from cosmos_framework.checkpoint.formats.huggingface import _shard_first_dim
 
     source = torch.arange(rows, dtype=torch.float32)[:, None]  # [E,1]
     parts = [_shard_first_dim(source, shards, rank) for rank in range(shards)]  # each [E_local,1]

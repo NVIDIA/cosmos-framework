@@ -6,7 +6,7 @@ Read this file first — it is the canonical map for navigating the Cosmos repos
 
 - **Training infrastructure** — top-level subpackages under `cosmos_framework/` (data, model, trainer, callbacks, checkpoint, …).
 - **Inference infrastructure** — `cosmos_framework/inference/` (Diffusers / Transformers / vLLM-friendly inference core, online serving via Ray + Gradio).
-- **Backend packages** — `packages/{diffusers,transformers,vllm}-cosmos3/` provide library-style shims that load Cosmos3 checkpoints into the respective ecosystems.
+- **Backend packages** — `packages/{transformers,vllm}-cosmos3/` provide library-style shims that load Cosmos3 checkpoints into the respective ecosystems.
 - **Entry-point scripts** — `cosmos_framework/scripts/` (`train.py`, `inference.py`, `export_model.py`, …) invoked as `python -m cosmos_framework.scripts.<name>`. Primary training entry point: `cosmos_framework.scripts.train` driven by a structured, pydantic-validated TOML interface (`--sft-toml=<recipe-toml>`); the schema lives at [`cosmos_framework/configs/toml_config/sft_config.py`](./cosmos_framework/configs/toml_config/sft_config.py) and the canonical recipe pattern is documented in [`examples/README.md`](./examples/README.md).
 
 > All paths below are relative to the repository root (the directory containing `pyproject.toml`, the `cosmos_framework/` Python package, and `packages/`).
@@ -37,19 +37,19 @@ A `justfile` is provided at the root with longer recipes (`just install`, `just 
 
 ### Training (`cosmos_framework/`)
 
-| What                                                 | Where                                           |
-| ---------------------------------------------------- | ----------------------------------------------- |
-| Algorithms (losses, RL, reward)                      | `cosmos_framework/algorithm/{loss,reward,rl}`   |
-| Training loop                                        | `cosmos_framework/trainer/`                     |
-| Models + parallelism                                 | `cosmos_framework/model/`                       |
-| Datasets / data loading                              | `cosmos_framework/data/`                        |
-| Checkpoint I/O                                       | `cosmos_framework/checkpoint/`                  |
-| Callbacks (logging, eval)                            | `cosmos_framework/callbacks/`                   |
-| RL workers (rollout, reward, reference, simulations) | `cosmos_framework/workers/`                     |
-| Controller / orchestrator                            | `cosmos_framework/controller/`                  |
-| Launchers (Slurm, torchrun, k8s)                     | `cosmos_framework/launcher/`                    |
-| Evaluation harness                                   | `cosmos_framework/evaluation/`                  |
-| CLI tools                                            | `cosmos_framework/tools/`, `tools/` (repo root) |
+| What                                     | Where                                                  |
+| ---------------------------------------- | ------------------------------------------------------ |
+| Post-training algorithms and rewards     | `cosmos_framework/posttrain/algorithm/`                |
+| Training loop                            | `cosmos_framework/trainer/`                            |
+| Models + parallelism                     | `cosmos_framework/model/`                              |
+| Data loading                             | `cosmos_framework/data/`, `cosmos_framework/datasets/` |
+| Checkpoint I/O                           | `cosmos_framework/checkpoint/`                         |
+| Callbacks (logging, eval)                | `cosmos_framework/callbacks/`                          |
+| Post-training worker groups and dispatch | `cosmos_framework/posttrain/workers/`                  |
+| Post-training orchestration              | `cosmos_framework/posttrain/control/`                  |
+| Post-training launchers                  | `cosmos_framework/posttrain/launcher/`                 |
+| Evaluation harness                       | `cosmos_framework/evaluation/`                         |
+| CLI tools                                | `cosmos_framework/tools/`, `tools/` (repo root)        |
 
 For a per-subpackage tour with descriptions, see [`docs/code_structure.md`](./docs/code_structure.md).
 
@@ -59,10 +59,10 @@ For a per-subpackage tour with descriptions, see [`docs/code_structure.md`](./do
 | ------------------------ | -------------------------------------------------------------------------------- |
 | CLI entry point          | `cosmos_framework/scripts/inference.py`                                          |
 | Args / param definitions | `cosmos_framework/inference/args.py`                                             |
-| Per-modality defaults    | `cosmos_framework/inference/defaults/<mode>/sample_args.json`                    |
+| Per-modality defaults    | `cosmos_framework/defaults/<mode>/sample_args.json`                              |
 | Model / inference core   | `cosmos_framework/inference/model.py`, `cosmos_framework/inference/inference.py` |
 | Ray serving              | `cosmos_framework/inference/ray/`                                                |
-| Backend packages         | `packages/{diffusers,transformers,vllm}-cosmos3/`                                |
+| Backend packages         | `packages/{transformers,vllm}-cosmos3/`                                          |
 | Example inputs           | `inputs/omni/*.json`, `inputs/reasoner/*.json`                                   |
 
 ## Documentation
@@ -76,6 +76,8 @@ For a per-subpackage tour with descriptions, see [`docs/code_structure.md`](./do
 | [docs/faq.md](./docs/faq.md)                       | Troubleshooting (OOM, NCCL, slow training) + env vars.            |
 
 Agent skills (codebase navigation, env troubleshooting, inference, post-training, setup) live in [`.agents/skills/`](./.agents/skills) and [`.claude/skills/`](./.claude/skills).
+
+Find Generate Media, Reasoning, Transfer, NIM, Action and Simulation inference recipes in [the Cosmos skills directory](https://github.com/NVIDIA/cosmos/tree/main/skills). Framework setup and Simulation post-training recipes live in this repository.
 
 ## Common Tasks
 
@@ -93,7 +95,7 @@ execution assets, not a second AutoML entrypoint.
 | Single-GPU train (smoke) | `python -m cosmos_framework.scripts.train --sft-toml=examples/toml/sft_config/<recipe>.toml`                                                           |
 | Multi-GPU train          | `IMAGINAIRE_OUTPUT_ROOT=outputs/train torchrun --nproc-per-node=8 -m cosmos_framework.scripts.train --sft-toml=examples/toml/sft_config/<recipe>.toml` |
 | Resume from checkpoint   | Re-run the same `train --sft-toml=<recipe>.toml` against the same `IMAGINAIRE_OUTPUT_ROOT` (auto-resume from latest DCP).                              |
-| Export DCP → HF          | `python -m cosmos_framework.scripts.export_model --src <dcp> --dst <hf>`                                                                               |
+| Export DCP → HF          | `python -m cosmos_framework.scripts.export_model --checkpoint-path "$CHECKPOINT_PATH" --config-file "$RUN_DIR/config.yaml" -o "$RUN_DIR/model"`        |
 | Run a config sweep       | `just run python -m cosmos_framework.scripts.train --sft-toml=examples/toml/sft_config/<recipe>.toml -- key.path=value ...`                            |
 
 ### Inference
@@ -109,7 +111,7 @@ execution assets, not a second AutoML entrypoint.
 ## Gotchas
 
 - **NGC / PyTorch containers**: inherited libraries can conflict with PyTorch. Do not clear `LD_LIBRARY_PATH` automatically: required CUDA compatibility libraries may be there. See [`docs/setup.md`](./docs/setup.md#pytorch-import-issue) and verify CUDA initialization after changing paths.
-- **Reproducibility**: always pass `--seed <int>`. Without it a random seed is used each run.
+- **Reproducibility** — Set `--seed <int>` when comparing inference runs. File-based generation can derive an omitted seed from the sample name and output directory.
 - **JSON paths**: relative paths inside input JSON files resolve relative to the JSON file's directory, not the working directory.
-- **Inference outputs**: re-running the same command regenerates requests and overwrites matching output paths. Use a fresh output directory to preserve earlier results.
+- **File-based inference regenerates outputs by default.** Use unique sample names. Add `--resume` to reuse successful results with matching receipts and complete outputs. If inputs or settings changed, or an older receipt lacks a resume key, rerun without `--resume`. Choose a fresh output directory to keep previous results. Benchmarks and profiling runs never skip work by reusing a result.
 - **Separation of concerns**: keep training-time imports out of `cosmos_framework/inference/`, and keep heavyweight inference-only deps (vLLM, Ray Serve, Gradio) gated behind optional extras so plain training installs stay slim.

@@ -94,7 +94,7 @@ vllm serve "$OUTPUT_ROOT/nano-nvfp4-h6-r8-steps3" \
   --allowed-local-media-path / --port 8000 --init-timeout 1800
 ```
 
-Use the [generator inference requests](../../cosmos3-inference-generate-media/references/vllm-omni.md)
+Use the [generator inference requests](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-generate-media/references/vllm-omni.md)
 with the matching model. Mount the export, source and any backing cache at their
 original absolute paths in a container. Do not download an assumed NVFP4 repository
 or select NVFP4 using `--revision`.

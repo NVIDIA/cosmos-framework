@@ -9,7 +9,7 @@ from typing import Any
 
 def build_unipc_sampler(policy: Any) -> Any:
     """Build native UniPC with base shift 1; rollout applies runtime shift once."""
-    from cosmos_framework.model.generator.diffusion.samplers.unipc import UniPCSampler, UniPCSamplerConfig
+    from cosmos_framework.inference.sampling.diffusion_policy import UniPCSampler, UniPCSamplerConfig
 
     model = policy.omnimot
     inference = model.config.rectified_flow_inference_config

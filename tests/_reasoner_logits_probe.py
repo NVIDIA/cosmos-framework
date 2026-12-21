@@ -11,7 +11,7 @@ Launched by ``nano_reasoner_inference_smoke_test.py`` via::
 
 It (1) pins deterministic kernels so the first-token logits are reproducible
 run-to-run on the same GPU config, (2) monkey-patches the module-global
-``unified_mot._sample_next_token`` so its FIRST invocation (global rank 0)
+``reasoner._sample_next_token`` so its FIRST invocation (global rank 0)
 saves the first-token logits to ``$REASONER_LOGITS_DUMP``, then (3) forwards
 ``sys.argv`` to ``cosmos_framework.scripts.inference.main``.
 
@@ -41,9 +41,9 @@ def _install_determinism() -> None:
 def _install_logits_probe(dump_path: str) -> None:
     import torch
 
-    import cosmos_framework.model.generator.mot.unified_mot as unified_mot
+    from cosmos_framework.inference.pipelines import reasoner
 
-    original = unified_mot._sample_next_token
+    original = reasoner._sample_next_token
     state = {"saved": False}
 
     def _patched(logits, *args, **kwargs):
@@ -57,7 +57,7 @@ def _install_logits_probe(dump_path: str) -> None:
                 torch.save(logits[0].detach().float().cpu(), dump_path)
         return original(logits, *args, **kwargs)
 
-    unified_mot._sample_next_token = _patched
+    reasoner._sample_next_token = _patched
 
 
 def main() -> None:

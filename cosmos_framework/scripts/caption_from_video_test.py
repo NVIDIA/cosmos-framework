@@ -4,7 +4,7 @@
 
 import json
 
-from cosmos_framework.scripts.caption_from_video import (
+from cosmos_framework.tools.data.sft.caption_from_video import (
     _PACKAGE_DIR,
     _build_vlm_messages,
     _is_remote_ref,

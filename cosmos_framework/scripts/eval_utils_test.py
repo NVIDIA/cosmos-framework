@@ -24,15 +24,23 @@ from cosmos_framework.scripts.eval_utils import (
     extract_gt_video,
 )
 
+
 # ``cosmos_framework.scripts.eval`` calls ``init_script()`` at import time, which
 # initializes distributed state, error handlers and console logging and disables
 # autograd for the whole process. Patch the underlying ``_init_script`` to a
 # no-op while importing it: none of that is needed by unit tests that do not run
 # inference.
-with patch("cosmos_framework.inference.common.init._init_script", lambda **kwargs: None):
+def _stub_init_script(**kwargs) -> None:
+    """Skip the process/device setup but bind the logger field the framework's log format expects."""
+    from cosmos_framework.runtime.logging import log
+
+    log.logger.configure(extra={"job_name": ""})
+
+
+with patch("cosmos_framework.runtime.launch.script_init._init_script", _stub_init_script):
     if "cosmos_framework.scripts.eval" in sys.modules:
         del sys.modules["cosmos_framework.scripts.eval"]
-    from cosmos_framework.inference.dataset import DatasetArgs  # noqa: E402
+    from cosmos_framework.inference.preprocessing.dataset_requests import DatasetArgs
     from cosmos_framework.scripts.eval import (
         EvalArgs,  # noqa: E402
         eval_vision,  # noqa: E402
@@ -223,14 +231,24 @@ def test_compute_video_metrics_spatial_mismatch_still_errors(tmp_path, requires_
 # ---------------------------------------------------------------------------
 
 
-def test_derive_match_key_and_group_inference_py_output(tmp_path):
-    """Canonical inference.py output: <output_dir>/<sample.name>/<output_index>/vision.mp4."""
-    p = tmp_path / "t2v" / "episode_049683_clip000" / "0" / "vision.mp4"
-    p.parent.mkdir(parents=True)
-    p.touch()
-    key, group = derive_match_key_and_group(p, tmp_path)
-    assert key == "episode_049683_clip000"
-    assert group == "t2v"
+@pytest.mark.parametrize("group", ["", "selected", "model_x/t2v"])
+@pytest.mark.parametrize("index", ["", "0", "1"])
+def test_derive_match_key_and_group_inference_py_output(tmp_path, group, index):
+    """Native and indexed outputs of a sample share the same GT and group."""
+    p = tmp_path / group / "sample" / index / "vision.mp4"
+    assert derive_match_key_and_group(p, tmp_path) == ("sample", group)
+
+
+def test_derive_match_key_and_group_numeric_sample(tmp_path):
+    sample = tmp_path / "selected" / "123"
+    sample.mkdir(parents=True)
+    (sample / "sample_args.json").write_text(json.dumps({"name": "selected/123", "output_dir": str(sample)}))
+    assert derive_match_key_and_group(sample / "vision.mp4", tmp_path) == ("123", "selected")
+
+
+def test_derive_match_key_and_group_requires_sample_directory(tmp_path):
+    with pytest.raises(ValueError, match="expected"):
+        derive_match_key_and_group(tmp_path / "vision.mp4", tmp_path)
 
 
 def test_derive_match_key_and_group_non_vision_filename_uses_stem(tmp_path):
@@ -254,9 +272,153 @@ def test_derive_match_key_and_group_rejects_path_outside_predictions_dir(tmp_pat
 # ---------------------------------------------------------------------------
 
 
+def _vision_args(tmp_path: Path, pattern: str = "**/vision.mp4") -> EvalArgs:
+    from cosmos_framework.inference.preprocessing.omni_requests import OmniSetupOverrides
+
+    for name in ("preds", "gt", "out"):
+        (tmp_path / name).mkdir(exist_ok=True)
+    return EvalArgs(
+        setup=OmniSetupOverrides(output_dir=tmp_path / "out", checkpoint_path=""),
+        dataset=DatasetArgs(model_mode="vision"),
+        predictions_dir=tmp_path / "preds",
+        predictions_glob=pattern,
+        gt_dir=tmp_path / "gt",
+    )
+
+
+def test_reused_sample_requires_one_layout_before_scoring(tmp_path):
+    args = _vision_args(tmp_path)
+    sample = tmp_path / "preds/group/sample"
+    (sample / "0").mkdir(parents=True)
+    (sample / "vision.mp4").touch()
+    (sample / "0/vision.mp4").touch()
+    with pytest.raises(ValueError, match=r"group/sample.*--predictions-glob"):
+        eval_vision(args)
+    assert not list((tmp_path / "out").rglob("metrics.json"))
+
+
+def test_select_layout_and_exclude_stale_metrics_on_rerun(tmp_path):
+    from PIL import Image
+
+    args = _vision_args(tmp_path, "group/sample/vision.png")
+    sample = tmp_path / "preds/group/sample"
+    (sample / "0").mkdir(parents=True)
+    (sample / "1").mkdir()
+    args.gt_extension = ".png"
+    for path, color in (
+        (tmp_path / "gt/sample.png", 0),
+        (sample / "vision.png", 10),
+        (sample / "0/vision.png", 30),
+        (sample / "1/vision.png", 90),
+    ):
+        Image.new("RGB", (32, 32), (color,) * 3).save(path)
+    aggregate = tmp_path / "out/metrics_aggregate.json"
+    eval_vision(args)
+    first = json.loads(aggregate.read_text())["group"]["psnr"]
+    assert first["count"] == 1
+    assert first["mean"] == pytest.approx(20 * math.log10(255 / 10))
+
+    args.predictions_glob = "group/sample/*/vision.png"
+    eval_vision(args)
+    second = json.loads(aggregate.read_text())["group"]["psnr"]
+    assert second["count"] == 2
+    assert second["mean"] == pytest.approx(10 * math.log10(255**2 / (30 * 90)))
+
+
+@pytest.mark.parametrize("status", ["skip", "error"])
+@pytest.mark.parametrize("index", ["", "0"])
+def test_failed_sample_excludes_leftover_predictions_and_metrics(tmp_path, status, index):
+    args = _vision_args(tmp_path)
+    sample = tmp_path / "preds/group/sample"
+    output = sample / index
+    output.mkdir(parents=True)
+    (output / "vision.mp4").touch()
+    (sample / "sample_outputs.json").write_text(json.dumps({"status": status}))
+    _write_metrics(tmp_path / "out", "sample", "group", {"psnr": 27.0})
+    (tmp_path / "gt/sample.mp4").touch()
+    with patch("cosmos_framework.scripts.eval.read_media_frames", side_effect=AssertionError("stale video")):
+        eval_vision(args)
+    assert json.loads((tmp_path / "out/metrics_aggregate.json").read_text()) == {}
+
+
+@pytest.mark.parametrize("failure", ["skip", "error"])
+@pytest.mark.parametrize("retry_succeeded", [True, False])
+def test_conflicting_receipts_do_not_silently_drop_retries_or_score_stale_outputs(tmp_path, failure, retry_succeeded):
+    args = _vision_args(tmp_path, "sample/*/vision.mp4")
+    sample = tmp_path / "preds/sample"
+    sample.mkdir()
+    parent = sample / "sample_outputs.json"
+    if retry_succeeded:
+        parent.write_text(json.dumps({"status": failure}))
+    for index in ("0", "1"):
+        output = sample / index
+        output.mkdir()
+        (output / "vision.mp4").touch()
+        (output / "sample_outputs.json").write_text('{"status": "success"}')
+    if not retry_succeeded:
+        parent.write_text(json.dumps({"status": failure}))
+    (tmp_path / "gt/sample.mp4").touch()
+
+    # Receipts have no run ID. Neither write order is safe to infer after a copy.
+    with pytest.raises(ValueError, match="Conflicting.*sample_outputs.json") as error:
+        eval_vision(args)
+    assert str(parent) in str(error.value)
+    assert str(sample / "0/sample_outputs.json") in str(error.value)
+    assert not list((tmp_path / "out").rglob("metrics*.json"))
+
+
+def test_duplicate_metric_destination_is_rejected_before_any_write(tmp_path):
+    from PIL import Image
+
+    args = _vision_args(tmp_path, "**/*.png")
+    args.gt_extension = ".png"
+    group = tmp_path / "preds/group"
+    (group / "sample").mkdir(parents=True)
+    for key in ("first", "sample"):
+        Image.new("RGB", (32, 32), "black").save(tmp_path / f"gt/{key}.png")
+    for path, color in (("first.png", 20), ("sample.png", 10), ("sample/vision.png", 90)):
+        Image.new("RGB", (32, 32), (color,) * 3).save(group / path)
+
+    with pytest.raises(ValueError, match="metrics.json") as error:
+        eval_vision(args)
+    assert "group/sample.png" in str(error.value)
+    assert "group/sample/vision.png" in str(error.value)
+    assert not list((tmp_path / "out").rglob("metrics*.json"))
+
+
+@pytest.mark.parametrize("receipt", ["null", "[]", "not JSON"])
+def test_invalid_output_receipt_identifies_the_file(tmp_path, receipt):
+    args = _vision_args(tmp_path)
+    sample = tmp_path / "preds/group/sample"
+    sample.mkdir(parents=True)
+    (sample / "vision.mp4").touch()
+    (sample / "sample_outputs.json").write_text(receipt)
+    with pytest.raises(ValueError, match="sample_outputs.json"):
+        eval_vision(args)
+
+
+def test_failed_index_leaves_siblings_and_same_key_in_other_groups(tmp_path):
+    from PIL import Image
+
+    args = _vision_args(tmp_path, "**/vision.png")
+    args.gt_extension = ".png"
+    image = Image.new("RGB", (32, 32), "white")
+    Image.new("RGB", (32, 32), "black").save(tmp_path / "gt/sample.png")
+    for part, status in (("a/sample/0", "error"), ("a/sample/1", "success"), ("b/sample", None)):
+        folder = tmp_path / "preds" / part
+        folder.mkdir(parents=True)
+        image.save(folder / "vision.png")
+        if status:
+            (folder / "sample_outputs.json").write_text(json.dumps({"status": status}))
+    eval_vision(args)
+    agg = json.loads((tmp_path / "out/metrics_aggregate.json").read_text())
+    assert {k: v["psnr"]["count"] for k, v in agg.items()} == {"a": 1, "b": 1}
+    assert not (tmp_path / "out/a/sample/0/metrics.json").exists()
+
+
 def test_score_only_end_to_end(tmp_path, monkeypatch, requires_torchcodec):
     """Build a synthetic GT dir + predictions tree, run score_only, assert sidecars + aggregate."""
-    from cosmos_framework.inference.args import OmniSetupOverrides
+    from cosmos_framework.inference.preprocessing.omni_requests import OmniSetupOverrides
 
     gt_dir = tmp_path / "gt"
     pred_dir = tmp_path / "preds"
@@ -271,7 +433,9 @@ def test_score_only_end_to_end(tmp_path, monkeypatch, requires_torchcodec):
     for k in keys:
         frames = torch.randint(0, 256, (3, 5, 32, 32), generator=g, dtype=torch.int64).to(torch.uint8)
         _write_synthetic_mp4(gt_dir / f"{k}.mp4", frames)
-        bucket = pred_dir / "model_x" / "t2v" / k / "0"
+        bucket = pred_dir / "model_x" / "t2v" / k
+        if k != "clipC":
+            bucket = bucket / "0"
         bucket.mkdir(parents=True)
         # Pred = lightly-perturbed GT so PSNR is sane (codec lossy regardless).
         pred = (frames.float() + 4).clamp(0, 255).to(torch.uint8)
@@ -280,6 +444,12 @@ def test_score_only_end_to_end(tmp_path, monkeypatch, requires_torchcodec):
             second_output = bucket.parent / "1"
             second_output.mkdir()
             _write_synthetic_mp4(second_output / "vision.mp4", pred)
+
+    # A native request can cache its conditioning video next to the prediction.
+    inputs = pred_dir / "model_x/t2v/clipC/inputs"
+    inputs.mkdir()
+    (inputs / "vision.mp4").symlink_to(gt_dir / "clipC.mp4")
+    (inputs / "vision.mp4.meta").write_text(json.dumps({"url": "https://example.org/clipC.mp4"}))
 
     args = EvalArgs(
         setup=OmniSetupOverrides(output_dir=out_dir, checkpoint_path=""),
@@ -295,7 +465,7 @@ def test_score_only_end_to_end(tmp_path, monkeypatch, requires_torchcodec):
         (out_dir / "model_x/t2v/clipA/0/metrics.json", "clipA"),
         (out_dir / "model_x/t2v/clipA/1/metrics.json", "clipA"),
         (out_dir / "model_x/t2v/123/0/metrics.json", "123"),
-        (out_dir / "model_x/t2v/clipC/0/metrics.json", "clipC"),
+        (out_dir / "model_x/t2v/clipC/metrics.json", "clipC"),
     ]
     for sidecar, expected_name in sidecars:
         m = json.loads(sidecar.read_text())
@@ -313,7 +483,7 @@ def test_score_only_end_to_end(tmp_path, monkeypatch, requires_torchcodec):
 
 
 def test_score_only_missing_gt_logs_warning_and_skips(tmp_path, caplog, requires_torchcodec):
-    from cosmos_framework.inference.args import OmniSetupOverrides
+    from cosmos_framework.inference.preprocessing.omni_requests import OmniSetupOverrides
 
     gt_dir = tmp_path / "gt"
     pred_dir = tmp_path / "preds"
@@ -350,7 +520,7 @@ def test_score_only_missing_gt_logs_warning_and_skips(tmp_path, caplog, requires
 
 def test_score_only_single_mode_bucket(tmp_path, requires_torchcodec):
     """Predictions under one mode subdir → one bucket in aggregate (no t2v/i2v/v2v assumption)."""
-    from cosmos_framework.inference.args import OmniSetupOverrides
+    from cosmos_framework.inference.preprocessing.omni_requests import OmniSetupOverrides
 
     gt_dir = tmp_path / "gt"
     pred_dir = tmp_path / "preds"
@@ -384,7 +554,7 @@ def test_score_only_single_mode_bucket(tmp_path, requires_torchcodec):
 
 def test_score_only_flat_layout_uses_default_bucket(tmp_path, requires_torchcodec):
     """No mode subfolder in ``<pred_dir>/<key>/<output_index>/vision.mp4`` → default bucket."""
-    from cosmos_framework.inference.args import OmniSetupOverrides
+    from cosmos_framework.inference.preprocessing.omni_requests import OmniSetupOverrides
 
     gt_dir = tmp_path / "gt"
     pred_dir = tmp_path / "preds"

@@ -1,7 +1,19 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
+"""Self-describing, fixed-stride binary codec for per-frame action data.
 
-"""Native local-bundle Bimanual semantics; no remote index access."""
+ACT2 uses a spec-defined fixed-size header so training can calculate a
+frame-record range without first reading the object header::
+
+    bytes[0:4]       magic ``b"ACT2"``
+    bytes[4:8]       little-endian uint32 JSON length
+    bytes[8:N]       UTF-8 JSON header followed by zero padding
+    bytes[N:]        fixed-stride frame records followed by one per-clip record
+
+The JSON header fully describes the body for standalone decoding. Encoding and
+training instead resolve each source dataset through
+:data:`ACTION_BINARY_SPEC_BY_DATASET` into :data:`ACTION_BINARY_SPECS`.
+"""
 
 from __future__ import annotations
 
@@ -16,23 +28,11 @@ from typing import Any
 import numpy as np
 
 MAGIC: bytes = b"ACT2"
-
-
 VERSION: int = 2
-
-
 DEFAULT_ACT2_HEADER_SIZE_BYTES: int = 1024
-
-
 _HEADER_PREFIX_SIZE: int = 8
-
-
 MAX_ACT2_HEADER_JSON_BYTES: int = 16 * 1024 * 1024
-
-
 _DTYPE = np.dtype("<f4")
-
-
 ACTION_BINARY_CONTRACT_FINGERPRINT_KEY: str = "action_binary_contract_fingerprint"
 
 
@@ -393,7 +393,7 @@ ACTION_BINARY_SPECS: dict[str, ActionBinarySpec] = {
     ),
     "xdof_handpose_intrinsics8": ActionBinarySpec(
         # XDOF ITW carries the same hand/camera pose fields as the h7m4 drop,
-        # but camera_intrinsics is the embodiment_a-style 8-float clip field
+        # but camera_intrinsics is the Embodiment_a-style 8-float clip field
         # [fx, fy, cx, cy, k1, k2, p1, p2].
         per_frame_fields=(
             ActionFieldSpec(name="hand_left_cam", shape=(63,)),
@@ -635,7 +635,7 @@ ACTION_BINARY_SPECS: dict[str, ActionBinarySpec] = {
         ),
     ),
     # ---- WebHumanAction ------------------------------------------------------------
-    # embodiment_a-shaped hands (63-dim positions, 84-dim quaternion rotations -- embodiment_a's
+    # Embodiment_a-shaped hands (63-dim positions, 84-dim quaternion rotations -- embodiment_a's
     # convention, not VITRA's 189-dim matrices) plus a head and a full soma body.
     # Immutable legacy contract used by the existing production ACT2 bins. Keep its
     # zero-byte per-clip tail unchanged; the additive corrected contract below
@@ -673,7 +673,7 @@ ACTION_BINARY_SPECS: dict[str, ActionBinarySpec] = {
     ),
     "worldengine_walle": ActionBinarySpec(
         # WALLE_week_01_10k/batch_00/v0 shard_000 data parquet probe (2026-08-24):
-        # embodiment_a-shaped camera-frame hands and camera pose, but no per-clip
+        # Embodiment_a-shaped camera-frame hands and camera pose, but no per-clip
         # camera_intrinsics and no VITRA world-frame hand poses. The source also
         # carries a bool state_mask[2], encoded into ACT2 as a float32 mask field
         # to preserve the training contract.
@@ -687,7 +687,7 @@ ACTION_BINARY_SPECS: dict[str, ActionBinarySpec] = {
             ActionFieldSpec(name="state_mask", shape=(2,)),
         ),
     ),
-    # embodiment_b nvidia-20260828 drop: .../lerobot_v30/embodiment_b/nvidia-20260828/, 902
+    # Embodiment_b nvidia-20260828 drop: .../lerobot_v30/embodiment_b/nvidia-20260828/, 902
     # per-episode-group LeRobot shard roots. Its 20 per-frame fields encode to a
     # 1556-byte JSON header, over the default 1024-byte budget, so this spec uses
     # a larger header_size_bytes instead of packing fields into wider groups.
@@ -718,7 +718,6 @@ ACTION_BINARY_SPECS: dict[str, ActionBinarySpec] = {
     ),
 }
 
-
 ACTION_BINARY_SPEC_BY_DATASET: dict[str, str] = {
     "av": "av",
     "libero_10": "libero",
@@ -742,15 +741,14 @@ ACTION_BINARY_SPEC_BY_DATASET: dict[str, str] = {
     "mar_30_9000hr_lerobot": "embodiment_a",
     "apr_03_lerobot": "embodiment_a",
     "apr_06_10000hr_lerobot": "embodiment_a",
-    # 46,000 h mono/no-wrist embodiment_a. Verified against shard_00 data + episodes parquet:
+    # 46,000 h mono/no-wrist Embodiment_a. Verified against shard_00 data + episodes parquet:
     # the six per-frame columns match the embodiment_a spec exactly (84-dim quaternion
     # rotations, camera_position 3, camera_rotation 4) and camera_intrinsics is len 8
     # for the per-clip tail. Single view, observation.images.main.
     #
-    # NOTE its root ends in /v0/, so full-ingest inference produces the useless name
+
     # "v0". Pass --source-dataset explicitly with this key for this drop.
     "20260509_46000h_everyday_mono_no_wrist_lerobot": "embodiment_a",
-    "mecka__20260509_46000h_everyday_mono_no_wrist_lerobot": "embodiment_a",
     # VITRA ego4d. Roots are .../VITRA/processed/ego4d/<resolution>/, each a flat
     # single-shard layout, so the folder leaf is the RESOLUTION ("1440x1080") --
     # far too generic to register. Pass --source-dataset
@@ -793,11 +791,6 @@ ACTION_BINARY_SPEC_BY_DATASET: dict[str, str] = {
     # note above requires. The names here are the values to pass.
     "AgiBotWorld-Alpha_20260319": "agibot_world",
     "AgiBotWorld-Beta_20260102": "agibot_world",
-    # Released Bimanual local bundles retain the source-era canonical names.
-    # Their immutable ACT2 widths are the Framework's embodiment-c contracts.
-    "agibot_gear__AgiBotWorld-GEAR_20260208_agibot-custom": "embodiment_c",
-    "agibot_gear__AgiBotWorld-GEAR_20260208_agibot-offshelf": "embodiment_c",
-    "agibot_gear_ext__AgiBotWorld-GEAR_20260208_agibot-custom-ext": "embodiment_c_ext",
     "EmbodimentCWorld_20260208": "embodiment_c",
     "EmbodimentCWorld_20260208_dexhand": "embodiment_c_dexhand",
     "EmbodimentCWorld_20260208_ext": "embodiment_c_ext",
@@ -882,14 +875,13 @@ ACTION_BINARY_SPEC_BY_DATASET: dict[str, str] = {
     "umi_lerobot__fastumi_100k_single_arm": "umi_lerobot",
     "umi_lerobot__mvumi": "umi_lerobot",
     "umi_lerobot__touch_in_the_wild": "umi_lerobot",
-    # NOTE the DROID `failure` split (.../droid_plus_lerobot_640x360_20260412/failure/)
+
     # carries columns identical to the success split, so it shares the spec -- but it
     # is deliberately NOT registered under the inferred name "failure". That string is
     # generic enough that any other drop with a failure/ split would silently inherit
     # DROID's stride and decode garbage. Pass the explicit failure alias above instead.
     "embodiment_b_20260828__embodiment_b_20260828": "embodiment_b_20260828",
 }
-
 
 MIXED_SOURCE_DATASET_PARENTS: frozenset[str] = frozenset(
     {

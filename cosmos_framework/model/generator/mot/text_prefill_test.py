@@ -7,16 +7,16 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from cosmos_framework.data.generator.sequence_packing.runtime import get_gen_seq
-from cosmos_framework.model.generator.mot.attention import build_packed_sequence
-from cosmos_framework.model.generator.mot.inference_text_kv_memory import (
+from cosmos_framework.model.mot.sequence_pack import get_gen_seq
+from cosmos_framework.runtime.manifests.mot import build_packed_sequence
+from cosmos_framework.model.mot.inference_text_kv_memory import (
     InferenceTextKVMemoryState,
     install_inference_memory_attention_dispatch,
     make_inference_text_kv_cache,
     prefill_inference_text_kv,
 )
-from cosmos_framework.model.generator.mot.unified_mot import Qwen3VLTextModel
-from cosmos_framework.model.generator.reasoner.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
+from cosmos_framework.model.mot.qwen3_vl import Qwen3VLTextModel
+from cosmos_framework.model.reasoner.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
 
 pytestmark = [pytest.mark.L0, pytest.mark.GPU, pytest.mark.gpus(1)]
 
@@ -42,7 +42,7 @@ def _model():
         .eval()
     )
     model.rotary_emb.float()
-    return model, SimpleNamespace(language_model=SimpleNamespace(model=model))
+    return model, SimpleNamespace(language_model=SimpleNamespace(model=model), build_packed_sequence=build_packed_sequence)
 
 
 def _pack(model, lengths):

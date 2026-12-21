@@ -495,7 +495,7 @@ def resolve_reward_provider_catalog(factory_path: str = "") -> RewardProviderCat
 
     # Keep the reward contract import-light. This utility imports torch, but only driver/actor setup
     # needs dynamic authoring; importing algorithm.reward for a manifest descriptor should not.
-    from cosmos_framework.utils.serialization import load_callable
+    from cosmos_framework.runtime.serialization import load_callable
 
     try:
         factory = load_callable(factory_path)

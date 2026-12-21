@@ -3,24 +3,33 @@
 
 from hydra.core.config_store import ConfigStore
 
-from cosmos_framework.utils.lazy_config import LazyCall as L
+from cosmos_framework.configs.base.defaults.compile import CompileConfig
 from cosmos_framework.configs.base.defaults.parallelism import ParallelismConfig
-from cosmos_framework.configs.base.reasoner.defaults.policy_config import VLMModelConfig
-from cosmos_framework.model.generator.vlm_model import VLMModel
+from cosmos_framework.configs.core import LazyCall as L
+from cosmos_framework.runtime.compile_indexing import supports_avoid_32bit_indexing_guards
+from cosmos_framework.trainer.pipelines.reasoner.config import (
+    ReasonerPipelineConfig,
+    make_executor_config,
+)
+from cosmos_framework.trainer.pipelines.reasoner.executor import ReasonerExecutor
+from cosmos_framework.trainer.pipelines.reasoner.pipeline import ReasonerPipeline
 
 VLM_FSDP_CONFIG = dict(
     trainer=dict(
         distributed_parallelism="fsdp",
     ),
-    model=L(VLMModel)(
-        config=VLMModelConfig(
+    model=L(ReasonerPipeline)(
+        config=ReasonerPipelineConfig(
+            compile=CompileConfig(avoid_32bit_indexing_guards=supports_avoid_32bit_indexing_guards()),
             parallelism=ParallelismConfig(
                 data_parallel_shard_degree=8,
             ),
         ),
+        executor_config="${executor.config}",
         checkpoint="${checkpoint}",
         _recursive_=False,
     ),
+    executor=L(ReasonerExecutor)(config=make_executor_config(), _recursive_=False),
 )
 
 

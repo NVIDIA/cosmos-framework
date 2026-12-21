@@ -25,7 +25,7 @@ they differ, this skill says so and names the place in the block.
 - Use when a request is about post-training a Cosmos3 Simulation model and the model or the starting checkpoint is
   not settled: pick the row under "Route to a block skill", then follow that block skill from the top.
 - Use for what the blocks share: "Setup and data", "Stages and starting weights", "Checkpoint and resume rules".
-- Not for inference with the released checkpoints: `../cosmos3-inference-simulation/SKILL.md` (see "Try the released
+- Not for inference with the released checkpoints: [cosmos3-inference-simulation skill](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation/SKILL.md) (see "Try the released
   checkpoints first").
 - Not for supervised fine-tuning (SFT) of the Cosmos3 generator or reasoner, which is
   `../cosmos3-post-training/SKILL.md`: the Simulation blocks call some of the same Framework scripts
@@ -125,15 +125,15 @@ Read these in the block; do not carry a value from one block to another.
 
 Each block's starting-point table has a row for generating with the released checkpoint; the Auto block words it
 "Try a released model before training". For that, start at the inference entry skill
-[cosmos3-inference-simulation](../cosmos3-inference-simulation/SKILL.md): it chooses the model, states the shared
+[cosmos3-inference-simulation](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation/SKILL.md): it chooses the model, states the shared
 prerequisites and the rollout validation checklist, and routes to the inference block skills. The same inference
 block skills run a checkpoint you trained; each post-train block has a section for that step.
 
 ## Related skills
 
-| Skill                                      | When to use                                                                                                                                         |
-| ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `../cosmos3-inference-simulation/SKILL.md` | Inference with the released Simulation checkpoints: model chooser, shared prerequisites, validation checklist, router to the inference block skills |
-| `../cosmos3-post-training/SKILL.md`        | Supervised fine-tuning (SFT) of the Cosmos3 generator (Cosmos3-Nano, or Cosmos3-Super with LoRA) and reasoner                                       |
-| `../cosmos3-setup/SKILL.md`                | Installation and environment setup of the Cosmos Framework checkout                                                                                 |
-| `../cosmos3-env-troubleshoot/SKILL.md`     | Environment failures that are not specific to one model: every block's "Troubleshooting" section points here                                        |
+| Skill                                                                                                                         | When to use                                                                                                                                         |
+| ----------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [cosmos3-inference-simulation skill](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation/SKILL.md) | Inference with the released Simulation checkpoints: model chooser, shared prerequisites, validation checklist, router to the inference block skills |
+| `../cosmos3-post-training/SKILL.md`                                                                                           | Supervised fine-tuning (SFT) of the Cosmos3 generator (Cosmos3-Nano, or Cosmos3-Super with LoRA) and reasoner                                       |
+| `../cosmos3-setup/SKILL.md`                                                                                                   | Installation and environment setup of the Cosmos Framework checkout                                                                                 |
+| `../cosmos3-env-troubleshoot/SKILL.md`                                                                                        | Environment failures that are not specific to one model: every block's "Troubleshooting" section points here                                        |

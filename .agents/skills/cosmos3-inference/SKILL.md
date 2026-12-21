@@ -10,6 +10,8 @@ description: >
 
 # Cosmos3 Inference
 
+For Generate Media, Reasoning, Transfer, NIM, Action or Simulation recipes, open [the inference skills in NVIDIA/cosmos](https://github.com/NVIDIA/cosmos/tree/main/skills). This guide covers the Framework inference runtime.
+
 ## When to use this skill
 
 - Use when a user wants to generate images or videos with Cosmos3
@@ -27,11 +29,11 @@ All paths below are relative to the cosmos3 package root (`../../../` from this 
 | User question                                                           | Go to                                                                                   |
 | ----------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
 | How do I run inference? (single-GPU, multi-GPU)                         | `README.md` § Inference                                                                 |
-| Which model should I use? (Nano vs Super, memory, shift)                | `README.md` § Models                                                                    |
-| Which modality? (t2i, t2v, i2v, examples)                               | `README.md` § Modalities                                                                |
+| Which model should I use? (Nano vs Super, memory, shift)                | `docs/models/README.md` and `docs/inference.md` § Models                                |
+| Which modality? (t2i, t2v, i2v, examples)                               | `docs/inference.md` § Modes                                                             |
 | What parallelism preset? (latency vs throughput)                        | `README.md` § Inference                                                                 |
 | What input fields are available? (prompt, vision_path, num_frames, ...) | `docs/inference.md` § Sample Arguments                                                  |
-| What are the default parameter values?                                  | `cosmos_framework/inference/defaults/<model_mode>/sample_args.json` (per-modality JSON) |
+| What are the default parameter values?                                  | `cosmos_framework/defaults/<model_mode>/sample_args.json` (per-modality JSON)           |
 | How do I use custom defaults?                                           | `docs/inference.md` § Custom Defaults                                                   |
 | How do I override a parameter? (precedence)                             | `docs/faq.md` § How do I override a default parameter?                                  |
 | What is the shift parameter?                                            | `docs/faq.md` § What is the `shift` parameter?                                          |
@@ -44,8 +46,8 @@ All paths below are relative to the cosmos3 package root (`../../../` from this 
 ## Things not obvious from the docs
 
 - **Path resolution**: relative paths in input JSON files are resolved relative to the **JSON file's directory**, not the working directory.
-- **Seed**: always pass `--seed` for reproducible results. Without it, a random seed is used each time.
-- **Resume**: interrupted runs can be resumed by re-running the same command — existing outputs are skipped automatically.
+- **Seed**. Set `--seed` and record the model revision, hardware and runtime to reproduce a run. Outputs can vary across processes or devices even with the same seed.
+- **File-based inference regenerates outputs by default.** Use unique sample names. Add `--resume` to reuse successful results with matching receipts and complete outputs. If inputs or settings changed, or an older receipt lacks a resume key, rerun without `--resume`. Choose a fresh output directory when changing the output count or evaluating a new run. This keeps older images out of the evaluation. Benchmarks and profiling runs never skip work by reusing a result.
 - **`--keep-going`**: continues processing remaining samples after a per-sample failure (e.g. guardrail rejection). Used in online serving by default.
 - **Unique names**: every sample in a run must have a unique `name` field, or the script will error.
 

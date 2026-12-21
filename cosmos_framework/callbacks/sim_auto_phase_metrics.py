@@ -11,8 +11,8 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-from cosmos_framework.model._base import ImaginaireModel
-from cosmos_framework.utils.callback import Callback
+from cosmos_framework.callbacks.base import Callback
+from cosmos_framework.trainer.pipelines.base import PipelineBase
 
 LOSS_KEYS: tuple[str, ...] = ("vsd_loss", "total_generator_loss", "loss_fake_score", "total_critic_loss")
 
@@ -26,17 +26,16 @@ class PhaseMetrics(Callback):
 
     def on_training_step_end(
         self,
-        model: ImaginaireModel,
+        model: PipelineBase,
         data_batch: dict[str, torch.Tensor],  # Values: [...]; not inspected.
         output_batch: dict[str, torch.Tensor],  # Selected loss values: [].
         loss: torch.Tensor,  # []
         iteration: int = 0,
     ) -> None:
         # The trainer advances its counter before dispatching this callback.
-        get_phase = getattr(model, "get_phase")
         record: dict[str, str | int | float] = {
             "iteration": iteration,
-            "phase": str(get_phase(max(iteration - 1, 0))),
+            "phase": str(self.trainer.executor.get_phase(max(iteration - 1, 0))),
         }
         metric_values: dict[str, torch.Tensor | float] = {
             key: output_batch[key] for key in LOSS_KEYS if key in output_batch

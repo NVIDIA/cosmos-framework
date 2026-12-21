@@ -1,0 +1,30 @@
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 0e94133660..03487bc1a0 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -2130,7 +2130,9 @@ class Scheduler(SchedulerInterface):
+             # only cover part of the mm input, roll back to before the mm item.
+             if (
+                 self.scheduler_config.disable_chunked_mm_input
+-                and num_computed_tokens < start_pos
++                # Match the encoder window and rollback's speculative shift.
++                # Otherwise DFlash can repeatedly roll back to zero tokens.
++                and num_computed_tokens + shift_computed_tokens < start_pos
+                 and (num_computed_tokens + num_new_tokens)
+                 < (start_pos + num_encoder_tokens)
+             ):
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py b/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
+index 5a13441ee8..4525710d60 100644
+--- a/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
+@@ -115,8 +115,9 @@ class DFlashSpeculator(DraftModelSpeculator):
+ 
+     @property
+     def attn_vllm_config(self) -> VllmConfig:
+-        # The draft's attention differs from the target's in causality.
++        # Metadata must use the draft's head counts and attention mode.
+         config = copy.copy(super().attn_vllm_config)
++        config.model_config = self.draft_model_config
+         config.attention_config = replace(
+             self.vllm_config.attention_config,
+             use_non_causal=self.requires_non_causal,

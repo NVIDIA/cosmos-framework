@@ -5,35 +5,33 @@ from typing import Dict
 
 from hydra.core.config_store import ConfigStore
 
-from cosmos_framework.utils import config
-from cosmos_framework.checkpoint.dummy import Checkpointer as DummyCheckpointer
-from cosmos_framework.utils.config import CheckpointConfig
-from cosmos_framework.utils.lazy_config import LazyCall as L
-from cosmos_framework.checkpoint.dcp import DistributedCheckpointer
+from cosmos_framework.checkpoint.dcp import DistributedCheckpointer, DummyCheckpointer
+from cosmos_framework.configs.core import LazyCall as L
+from cosmos_framework.configs.core.config import CheckpointConfig, ObjectStoreConfig
 
-local_object_store = config.ObjectStoreConfig(
+local_object_store = ObjectStoreConfig(
     enabled=False,
 )
 
-pdx_object_store = config.ObjectStoreConfig(
+pdx_object_store = ObjectStoreConfig(
     enabled=True,
     credentials="credentials/pdx_vfm_checkpoint.secret",
     bucket="checkpoints",
 )
 
-s3_object_store = config.ObjectStoreConfig(
+s3_object_store = ObjectStoreConfig(
     enabled=True,
     credentials="credentials/s3_training.secret",
     bucket="bucket4",
 )
 
-s3_eu_object_store = config.ObjectStoreConfig(
+s3_eu_object_store = ObjectStoreConfig(
     enabled=True,
     credentials="credentials/s3_training_eu.secret",
     bucket="checkpoints-eu-west-3",
 )
 
-gcp_object_store = config.ObjectStoreConfig(
+gcp_object_store = ObjectStoreConfig(
     enabled=True,
     credentials="credentials/gcp_checkpoint.secret",
     bucket="bucket1",

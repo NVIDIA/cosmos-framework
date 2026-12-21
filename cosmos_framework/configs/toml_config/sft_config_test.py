@@ -34,7 +34,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 @pytest.mark.level(0)
 @pytest.mark.gpus(0)
 def test_wandb_defaults_are_opt_in() -> None:
-    from cosmos_framework.utils.config import JobConfig as RuntimeJobConfig
+    from cosmos_framework.configs.base.config import JobConfig as RuntimeJobConfig
 
     assert RuntimeJobConfig().wandb_mode == "disabled"
     assert JobConfig(task="vfm", experiment="vision_sft_nano").wandb_mode == "disabled"

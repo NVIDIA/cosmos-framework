@@ -8,12 +8,13 @@ import copy
 import uuid
 import weakref
 from contextlib import ExitStack
+from pathlib import Path
 from typing import Any
 
 import torch
 import torch.distributed as dist
 
-from cosmos_framework.model.generator.utils.action_stream import ARHistorySnapshot, StreamedActionChunk
+from cosmos_framework.inference.pipelines.action_stream import ARHistorySnapshot, StreamedActionChunk
 
 
 def require_idle_bimanual_model(model: Any) -> None:
@@ -24,6 +25,66 @@ def require_idle_bimanual_model(model: Any) -> None:
             raise RuntimeError("Close the active Bimanual session before starting another generation")
 
 
+def open_bimanual_session(
+    handle: Any,
+    *,
+    vision_path: Path,
+    prompt: str,
+    domain_name: str,
+    fps: int,
+    seed: int,
+    resolution: str,
+) -> BimanualSession:
+    """Prepare one seed frame and hand the route's live executor to the session."""
+    from cosmos_framework.inference.bimanual import load_bimanual_action_contract
+    from cosmos_framework.inference.preprocessing.action import build_action_batch
+    from cosmos_framework.inference.preprocessing.batching import _finalize_data_batch
+    from cosmos_framework.inference.preprocessing.images import read_media_frames
+    from cosmos_framework.inference.preprocessing.omni_requests import ModelMode
+
+    model = handle.model
+    require_idle_bimanual_model(model)
+    if handle.vae_decode_stream is not None:
+        raise ValueError("Bimanual sessions do not support a separate VAE decode device")
+    executor = handle.inferencer.executor
+    snapshot = getattr(executor, "snapshot", None)
+    contract = (
+        load_bimanual_action_contract(snapshot.path)
+        if snapshot is not None
+        else getattr(model, "_bimanual_action_contract", None)
+    )
+    if contract is None or domain_name not in contract.domain_ids:
+        raise ValueError("Select a schema-5 Bimanual checkpoint and one of its supported action domains")
+    frames, _ = read_media_frames(Path(vision_path), max_frames=1)
+    rows = model.tokenizer_vision_gen.temporal_compression_factor * model.config.teacher_forcing_frames_per_chunk
+    # These placeholders are never played back. The caller supplies each real transition in step().
+    data = build_action_batch(
+        video=frames,
+        action=torch.zeros(rows, contract.model_action_dim),
+        raw_action_dim=contract.action_dim,
+        prompt=prompt,
+        view_point="ego_view",
+        domain_name=domain_name,
+        domain_id=torch.tensor(contract.domain_ids[domain_name], dtype=torch.long),
+        model_mode=ModelMode.FORWARD_DYNAMICS,
+        action_chunk_size=rows,
+        fps=fps,
+        resolution=resolution,
+        input_video_key=model.input_video_key,
+        format_prompt_as_json=False,
+        device=executor.device,
+    )
+    return BimanualSession(
+        model,
+        _finalize_data_batch(data, batch_size=1, model=model),
+        domain_name=domain_name,
+        fps=fps,
+        seed=seed,
+        executor=executor,
+        contract=contract,
+    )
+
+
 class BimanualSession:
     """Use ``OmniInference.open_bimanual_session`` to prepare an initial image.
 
@@ -32,7 +93,17 @@ class BimanualSession:
     retained latent history. Close explicitly or use a ``with`` block.
     """
 
-    def __init__(self, model: Any, data_batch: dict[str, Any], *, domain_name: str, fps: int, seed: int = 0):
+    def __init__(
+        self,
+        model: Any,
+        data_batch: dict[str, Any],
+        *,
+        domain_name: str,
+        fps: int,
+        seed: int = 0,
+        executor: Any = None,
+        contract: Any = None,
+    ):
         require_idle_bimanual_model(model)
         if dist.is_initialized() and dist.get_world_size() != 1:
             raise ValueError(
@@ -46,7 +117,8 @@ class BimanualSession:
             raise ValueError("Bimanual sessions require a causal model with torch.compile and CUDA graphs disabled")
         if model.config.fixed_step_sampler_config is None:
             raise ValueError("Bimanual sessions require a distilled checkpoint with its fixed sampling schedule")
-        self.contract = getattr(model, "_bimanual_action_contract", None)
+        self._executor = executor
+        self.contract = contract if contract is not None else getattr(model, "_bimanual_action_contract", None)
         if self.contract is None or self.contract.model_action_dim != model.config.max_action_dim:
             raise ValueError("Bimanual sessions require the checkpoint's matching schema-5 action contract")
         if domain_name not in self.contract.domain_ids:
@@ -81,8 +153,7 @@ class BimanualSession:
         try:
             self._stack.enter_context(self.model.tokenizer_vision_gen.use_cached_decoder())
             data_batch = copy.deepcopy(self._initial_data_batch)
-            self._iterator = self.model.iter_samples_from_batch_autoregressive(
-                data_batch,
+            options = dict(
                 mode="forward_dynamics",
                 guidance=1.0,
                 seed=self.seed,
@@ -90,6 +161,12 @@ class BimanualSession:
                 on_kv_cache_update=self._record_history,
                 has_negative_prompt=f"neg_{self.model.input_caption_key}" in data_batch,
             )
+            if self._executor is None:
+                self._iterator = self.model.iter_samples_from_batch_autoregressive(data_batch, **options)
+            else:
+                from cosmos_framework.inference.pipelines.interactive.ar_video import iter_ar_latents_from_batch
+
+                self._iterator = iter_ar_latents_from_batch(self._executor, data_batch, **options)
             self.observation = self._decode(next(self._iterator)["vision"])
         except BaseException:
             self.close()

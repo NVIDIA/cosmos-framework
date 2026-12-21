@@ -112,8 +112,8 @@ def main():
         return {"processor": type(processor).__name__, "native_linear_patch_applied": applied}
 
     def decoder():
+        from cosmos_framework.data.decoders.torchcodec_video import TorchCodecVideoReader
         from cosmos_framework.inference.reasoner.framework_torchcodec_video import FrameworkTorchCodecVideoPreprocessor
-        from cosmos_framework.utils.generator.torchcodec_video import TorchCodecVideoReader
 
         vision = evaluation["vision"]
         if vision["video_decoder"] != "torchcodec-cuda-on-demand":

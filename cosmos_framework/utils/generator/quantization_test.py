@@ -9,7 +9,7 @@ import safetensors.torch
 import torch
 from torch import nn
 
-from cosmos_framework.utils.generator.quantization import (
+from cosmos_framework.runtime.transforms.quantization import (
     apply_modelopt_fp8_checkpoint_inplace,
     is_modelopt_fp8_checkpoint,
 )

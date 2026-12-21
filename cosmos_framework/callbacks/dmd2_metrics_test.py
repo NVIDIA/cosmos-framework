@@ -18,9 +18,9 @@ if "megatron.core" not in sys.modules:
     sys.modules["megatron"] = megatron_module
     sys.modules["megatron.core"] = megatron_core_module
 
-import cosmos_framework.callbacks.dmd2_metrics as ledger_module
-from cosmos_framework.callbacks.dmd2_metrics import DMD2ParityLedger
-from cosmos_framework.callbacks.grad_clip_distillation import GradClip
+import cosmos_framework.callbacks.interactive.dmd2_parity_ledger as ledger_module
+from cosmos_framework.callbacks.interactive.dmd2_parity_ledger import DMD2ParityLedger
+from cosmos_framework.callbacks.interactive.grad_clip import GradClip
 
 
 class _PhaseModel(torch.nn.Module):
@@ -78,6 +78,7 @@ def test_ledger_writes_sorted_sample_keys_phase_rng_and_present_metrics(
     output_path = tmp_path / "parity.jsonl"
     callback = DMD2ParityLedger(output_path=str(output_path))
     model = _PhaseModel()
+    callback.trainer = SimpleNamespace(executor=model)
     model._distillation_parity_grad_metrics = {
         "clip_grad_norm/net_selected_preclip": 3.0,
         "clip_grad_norm/net_selected_clip_scale": 0.5,
@@ -183,6 +184,7 @@ def test_ledger_phase_describes_completed_step(
     output_path = tmp_path / "parity.jsonl"
     callback = DMD2ParityLedger(output_path=str(output_path))
     model = _PhaseModel()
+    callback.trainer = SimpleNamespace(executor=model)
     monkeypatch.setattr(ledger_module, "_local_rng_checksum", lambda: "rank-0-rng")
     monkeypatch.setattr(ledger_module.distributed, "all_gather_object", lambda payload: [payload])
     monkeypatch.setattr(ledger_module.distributed, "is_rank0", lambda: True)
@@ -208,6 +210,7 @@ def test_grad_clip_exposes_computed_phase_metrics() -> None:
     model = _PhaseModel()
     optimizer = _PhaseOptimizer(parameter)
     callback = GradClip(clip_norm=10.0)
+    callback.trainer = SimpleNamespace(executor=model)
     callback.config = SimpleNamespace(trainer=SimpleNamespace(logging_iter=10))
     callback.on_training_step_start(model, {"is_image": True}, iteration=5)
 

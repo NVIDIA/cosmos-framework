@@ -41,7 +41,7 @@ Never edit `build/`: it is regenerated on every build.
 - Headings get GitHub-compatible anchors, so `#anchor` links work on GitHub and on the site. Renaming a heading breaks links to it: find them with `git grep -n --untracked '#<old-anchor>'`. `stage.py` fails on a link to a missing file, and the strict build fails on a missing anchor.
 - Do not edit `<!--TOC-->` blocks by hand. Pre-commit regenerates them, and the site drops them.
 - The content is published in the public NVIDIA/cosmos-framework repository and its site. Do not add internal hostnames, cluster paths such as `/lustre/...`, people's names, internal tickets or merge request numbers.
-- Every command, flag, default and number must match the code or a source you can cite; do not copy it from another page unchecked. CLI flags come from pydantic fields through tyro: the field `checkpoint_path` is the flag `--checkpoint-path`. Read the entry point's `main()`, such as `cosmos_framework/scripts/inference.py`, to find the model it parses; inference fields are in `cosmos_framework/inference/args.py` and `cosmos_framework/inference/common/args.py`, and checkpoint names and sizes in `_CHECKPOINTS` in `cosmos_framework/inference/args.py`.
+- Every command, flag, default and number must match the code or a source you can cite; do not copy it from another page unchecked. CLI flags come from pydantic fields through tyro: the field `checkpoint_path` is the flag `--checkpoint-path`. Read the entry point's `main()`, such as `cosmos_framework/scripts/inference.py`, to find the model it parses; inference fields are in `cosmos_framework/inference/preprocessing/omni_requests.py` and `cosmos_framework/inference/preprocessing/requests.py`, and checkpoint names and sizes in `_CHECKPOINTS` in `cosmos_framework/inference/preprocessing/omni_requests.py`.
 - Keep pages short: the conclusion first, then steps, and tables for choices. Model a new page on `docs/get_started/quickstart.md`; Markdown pages need no SPDX header. Keep a page's H1 unless asked to change it.
 
 ## Common changes
@@ -69,7 +69,7 @@ uv run --project tools/docs python tools/docs/stage.py
 uv run --project tools/docs mkdocs build --strict -f build/mkdocs.yml
 ```
 
-- Pre-commit formats Markdown and regenerates TOCs. Keep its changes, fix by hand what it reports but cannot fix, and run it again until it passes. It skips `.agents/skills/cookbooks/` and `.agents/skills/evaluation/`; for those pages only `stage.py` and the strict build check your edit.
+- Pre-commit formats Markdown and regenerates TOCs. Keep its changes, fix by hand what it reports but cannot fix, and run it again until it passes. For pages under `.agents/skills/cookbooks/`, pre-commit is skipped. Run `stage.py` and the strict build to check your edit.
 - `stage.py` prints each WARNING and ERROR with the file, often with the fix, ends with a `warnings: N, errors: N` line, and exits non-zero on any error. Fix every error and every warning about a file you changed.
 - Judge the strict build by its exit code. Its red banner about MkDocs 2.0 is not a warning; `NO_MKDOCS_2_WARNING=true` hides it.
 - Embedded images are copied next to their page. `*.png` and `*.jpg` are stored in Git LFS: if `stage.py` reports an LFS pointer, run the `git lfs pull` command it prints.

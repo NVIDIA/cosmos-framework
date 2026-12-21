@@ -63,7 +63,7 @@ class _RoutingModel(nn.Module):
 @pytest.mark.L0
 @pytest.mark.CPU
 def test_shared_classifier_routes_only_supported_muon_parameters() -> None:
-    from cosmos_framework.utils.generator.aux_optimizer_utils import split_orthogonalizable_params
+    from cosmos_framework.trainer.optimization.aux_optimizer_utils import split_orthogonalizable_params
 
     model = _RoutingModel()
     optimizer_param_ids = {id(parameter) for parameter in model.parameters()}
@@ -233,7 +233,7 @@ def test_build_optimizer_reuses_shared_muon_and_carries_posttrain_policy(monkeyp
 )
 def test_shared_muon_constructor_rejects_invalid_values_before_cuda_allocation(kwargs: dict[str, Any]) -> None:
     pytest.importorskip("transformer_engine")
-    from cosmos_framework.utils.generator.muon_with_aux_adamw import MuonWithAuxAdamW
+    from cosmos_framework.trainer.optimization.muon_with_aux_adamw import MuonWithAuxAdamW
 
     parameter = nn.Parameter(torch.ones(2, 2, dtype=torch.float32))  # [O,I]
     with pytest.raises(ValueError):

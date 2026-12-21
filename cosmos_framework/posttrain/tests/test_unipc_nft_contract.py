@@ -13,18 +13,19 @@ import torch
 
 pytest.importorskip("diffusers")
 
-from cosmos_framework.model.generator.diffusion.samplers.fm_solvers_unipc import FlowUniPCMultistepScheduler
-from cosmos_framework.model.generator.diffusion.samplers.unipc import UniPCSampler, UniPCSamplerConfig
+from cosmos_framework.generation.diffusion.solvers.unipc import FlowUniPCMultistepScheduler
+from cosmos_framework.inference.sampling.diffusion_policy import UniPCSampler, UniPCSamplerConfig
 from cosmos_framework.posttrain.model.unipc import build_unipc_sampler
 from cosmos_framework.posttrain.roles.rollout.wfm import WFMOnlineRollout
 from cosmos_framework.posttrain.tests.helpers.toy_model import ToyFlowModel
 
 
 def _cosmos_rl_unipc_module() -> ModuleType:
-    path = (
-        Path(__file__).resolve().parents[4]
-        / "packages/cosmos-rl/cosmos_rl/policy/model/wfm/samplers/fm_solvers_unipc.py"
+    repo_root = next(
+        (p for p in Path(__file__).resolve().parents if (p / ".git").exists()),
+        Path(__file__).resolve().parents[4 if Path(__file__).resolve().parents[2].name == "cosmos3" else 3],
     )
+    path = repo_root / "packages/cosmos-rl/cosmos_rl/policy/model/wfm/samplers/fm_solvers_unipc.py"
     spec = importlib.util.spec_from_file_location("cosmos_rl_nft_unipc_reference", path)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"cannot load Cosmos-RL UniPC reference from {path}")

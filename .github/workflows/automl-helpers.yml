@@ -13,17 +13,25 @@ on:
       - '.pytest.toml'
 permissions:
   contents: read
+  pull-requests: read
 jobs:
   cpu-regression:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Authorize PR CI
+        if: github.event_name == 'pull_request'
+        timeout-minutes: 5
+        uses: NVIDIA/cosmos-framework/.github/actions/authorize-ci@ad054f0e71c57532610bccfc334d7977c204da76
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - run: python -m pip install pytest jsonschema
+      - run: python -m pip install pytest jsonschema ruff==0.12.7
+      - run: ruff check --select I cosmos_framework/automl/preflight.py
       - name: Test execution helpers without GPU dependencies or scheduler access
         run: >-
           python -m pytest -o addopts= --confcutdir=tools/cosmos_workflows
           -o 'python_files=test_*.py *_test.py' tools/cosmos_workflows
+      - name: Verify converter receipts and release checkpoint preparation
+        run: python -m unittest discover -s tests/skills/cosmos3-post-train-simulation-transfer -p test_nano_conversion.py

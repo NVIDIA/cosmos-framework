@@ -10,7 +10,7 @@
 # cosmos3-ci-smoke canary (.github/scripts/skill_eval/cosmos3-ci-smoke) runs first, but only when asked
 # for: trigger argument `with-smoke` (canary + skills) or `smoke-only` (canary alone). Optional keys:
 #   smoke: true|false                   # canary on every full run / never (beats `with-smoke`); unset = on request
-#   skills: [cosmos3-inference-generate-media]    # explicit override: run exactly these, skip detection
+#   skills: [cosmos3-quantization]    # explicit override: run exactly these, skip detection
 
 backends: [claude, codex, cursor, opencode]
 # Where the cell jobs run. Every cell job's runs-on = runner_labels; a cell of a backend listed in serial_backends
@@ -29,8 +29,6 @@ serial_runner_label: cursor-serial
 # may land on a one-GPU node and fail at container start. The one-GPU cases of the same skill run on any runner.
 # Needs an evaluator image >= v20261113 (evaluator 0.3.5 reads a case's own `gpus`).
 multi_gpu_runner_label: cursor-serial
-# Evaluator image. >= v20261102: evaluator 0.3.4 — the cursor backend's default model is Claude Sonnet 5.5
-# (`cursor/claude-sonnet-5-5-medium`); `cursor_model` below states the same value explicitly.
 # Evaluator image. >= v20261101: evaluator 0.3.3 — a Cursor CLI exit on `RetriableError: [<status>]` (the service rejecting
 # the session after its own resume attempts) is a transient model_api failure that the cell retries once after
 # COSMOS_EVAL_RETRY_BACKOFF_S (120 s) instead of consuming a three-strikes attempt.
@@ -41,18 +39,16 @@ multi_gpu_runner_label: cursor-serial
 # first_attempt, honest post-report reasons); >= v20261028: status taxonomy v2 (NO-REPORT / ERROR statuses, status_reason, first_attempt),
 # arm auto-retry on model-gateway errors, instruction handed over via file; >= v20261027: read-only docker
 # socket mounts. The orchestrator's statuses, cache rule and group anchoring assume >= v20261028.
-# `image:` and `dashboard:` are placeholders: CI takes the real values from the repository variables
-# COSMOS_SKILL_EVAL_IMAGE and COSMOS_SKILL_EVAL_DASHBOARD (exported by the workflow; a local run of run_matrix.py
-# exports them too, or edits the two keys).
+# CI replaces these placeholders with the Actions variable COSMOS_SKILL_EVAL_IMAGE
+# and the masked secret COSMOS_SKILL_EVAL_DASHBOARD on self-hosted steps only.
+# Export the same names in your shell for a local run.
 image: cosmos-skill-eval:set-COSMOS_SKILL_EVAL_IMAGE
 dashboard: https://set-COSMOS_SKILL_EVAL_DASHBOARD.invalid
 launcher: ~/cosmos-skill-eval-src/scripts/cosmos-skill-eval
 env_file: ~/cosmos-skill-eval.env       # used only if it exists on the runner
 codex_model: openai/openai/gpt-6-astra
-# Cursor cells run Claude Sonnet 5.5 through Cursor's backend (Cursor model slug `claude-sonnet-5-5-medium`, listed by
-# `cursor-agent --list-models`; also the evaluator's default since image v20261102) so the four backends exercise four
-# different model families. Handed to the evaluator container as COSMOS_EVAL_CURSOR_MODEL for cursor cells only.
-cursor_model: cursor/claude-sonnet-5-5-medium
+# Pin the validated Cursor route explicitly and include the model in cache decisions.
+cursor_model: cursor/cursor-grok-4.6-high
 workdir: ~/ci-skill-eval
 # Runner health gate (see .github/scripts/skill_eval/README.md, "Runner health"): the check runs before every
 # cell; when it fails the repair runs once and the check is repeated. A cell whose launcher died on a docker

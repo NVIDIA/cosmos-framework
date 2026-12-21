@@ -23,8 +23,8 @@ test_max_gpus := env("TEST_MAX_GPUS",
 )
 test_max_processes := env("TEST_MAX_PROCESSES", "8")
 
-# Unset environment variables that interfere with uv virtual environment.
-export LD_LIBRARY_PATH := ''
+# Preserve CUDA driver/compatibility library paths inherited from the caller.
+# For conflicting libraries, follow docs/setup.md#pytorch-import-issue.
 # Avoid CUDA out-of-memory errors.
 export PYTORCH_ALLOC_CONF := 'expandable_segments:True'
 

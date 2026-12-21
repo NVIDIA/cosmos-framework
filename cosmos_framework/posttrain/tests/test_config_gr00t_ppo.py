@@ -55,7 +55,7 @@ def test_gr00t_rejects_unapproved_wandb_destination(monkeypatch):
 
 
 def test_shared_config_overrides_and_fixed_partition(tmp_path):
-    from cosmos_framework.utils.config import load_config
+    from cosmos_framework.configs.base.config import load_config
     from cosmos_framework.utils.lazy_config import instantiate
 
     for split in ("train", "eval"):

@@ -1,8 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
+
+from __future__ import annotations
+
 import os
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 import torch.distributed as dist
@@ -10,11 +13,13 @@ import wandb
 from torch import nn
 from torch.distributed.tensor import DTensor
 
-from cosmos_framework.model._base import ImaginaireModel
-from cosmos_framework.utils import distributed, log, misc
-from cosmos_framework.utils.callback import Callback
-from cosmos_framework.utils.easy_io import easy_io
-from cosmos_framework.data.generator.sequence_packing.runtime import get_gen_seq
+from cosmos_framework.callbacks.base import Callback
+from cosmos_framework.model.mot.sequence_pack import get_gen_seq
+from cosmos_framework.parallelism import context as distributed
+from cosmos_framework.runtime.io import easy_io
+from cosmos_framework.runtime.logging import log
+from cosmos_framework.runtime.profiling import timers as misc
+from cosmos_framework.trainer.pipelines.base import PipelineBase
 
 try:
     from apex.contrib.layer_norm import FastLayerNorm
@@ -32,7 +37,7 @@ class NormMonitor(Callback):
         log_stat_wandb: bool = False,
         save_s3: bool = False,
         track_activations: bool = False,
-    ):
+    ) -> None:
         """Monitor and log parameter/gradient/activation norms during training.
 
         Args:
@@ -64,7 +69,7 @@ class NormMonitor(Callback):
         self._hooks: list[torch.utils.hooks.RemovableHandle] = []
         self._should_record = False
 
-    def on_train_start(self, model: ImaginaireModel, iteration: int = 0) -> None:
+    def on_train_start(self, model: PipelineBase, iteration: int = 0) -> None:
         config_job = self.config.job
         self.local_dir = f"{config_job.path_local}/norm_monitor"
         if distributed.get_rank() == 0:
@@ -75,7 +80,7 @@ class NormMonitor(Callback):
         if self.track_activations:
             self._register_activation_hooks(model)
 
-    def _register_activation_hooks(self, model: ImaginaireModel) -> None:
+    def _register_activation_hooks(self, model: PipelineBase) -> None:
         """Register forward and backward hooks on transformer blocks to capture activation statistics.
 
         Hooks are registered at the block level (on model.model.layers children) rather than
@@ -100,7 +105,7 @@ class NormMonitor(Callback):
 
             # Forward hook to capture activation norms (block output)
             # Also registers a tensor hook for gradient tracking
-            def make_forward_hook(name: str):
+            def make_forward_hook(name: str) -> Any:
                 def forward_hook(
                     mod: nn.Module, inp: tuple[torch.Tensor, ...], out: torch.Tensor | tuple[torch.Tensor, ...]
                 ) -> None:
@@ -121,7 +126,7 @@ class NormMonitor(Callback):
 
                     # Register tensor hook for gradient tracking.
                     # This works with activation checkpointing (unlike module backward hooks).
-                    def make_tensor_grad_hook(hook_name: str):
+                    def make_tensor_grad_hook(hook_name: str) -> Any:
                         def tensor_grad_hook(grad: torch.Tensor | None) -> None:
                             # The block may get gradients internally via attention,
                             # even if the output is unused.
@@ -152,7 +157,7 @@ class NormMonitor(Callback):
             num_blocks = len(list(layers.named_children()))
             log.info(f"{self.__class__.__name__}: Registered activation hooks on {num_blocks} transformer blocks")
 
-    def on_train_end(self, model: ImaginaireModel, iteration: int = 0) -> None:
+    def on_train_end(self, model: PipelineBase, iteration: int = 0) -> None:
         """Clean up hooks when training ends."""
         for hook in self._hooks:
             hook.remove()
@@ -175,7 +180,7 @@ class NormMonitor(Callback):
 
     def on_before_optimizer_step(
         self,
-        model: ImaginaireModel,
+        model: PipelineBase,
         optimizer: torch.optim.Optimizer,
         scheduler: torch.optim.lr_scheduler.LRScheduler,
         grad_scaler: torch.amp.GradScaler,

@@ -1,0 +1,300 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "action_tokens_per_frame",
+    "model_action_dim",
+    "num_embodiment_domains",
+    "default_embodiment",
+    "embodiments",
+    "padding",
+    "input_contract",
+    "layout",
+    "normalizer",
+    "training_config_excerpt",
+    "contract_sha256"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 5
+    },
+    "action_tokens_per_frame": {
+      "const": 4
+    },
+    "model_action_dim": {
+      "const": 64
+    },
+    "num_embodiment_domains": {
+      "const": 32
+    },
+    "default_embodiment": {
+      "enum": [
+        "agibotworld",
+        "embodiment_c_gripper",
+        "embodiment_c_gripper_ext",
+        "molmoact2_yam",
+        "xdof_yam",
+        "abc_yam",
+        "hand_pose",
+        "behavior1k_lerobot",
+        "camera_pose"
+      ]
+    },
+    "embodiments": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "agibotworld": {
+          "const": {
+            "domain_id": 15,
+            "input_action_dim": 59
+          }
+        },
+        "embodiment_c_gripper": {
+          "const": {
+            "domain_id": 15,
+            "input_action_dim": 59
+          }
+        },
+        "embodiment_c_gripper_ext": {
+          "const": {
+            "domain_id": 15,
+            "input_action_dim": 59
+          }
+        },
+        "molmoact2_yam": {
+          "const": {
+            "domain_id": 16,
+            "input_action_dim": 59
+          }
+        },
+        "xdof_yam": {
+          "const": {
+            "domain_id": 16,
+            "input_action_dim": 59
+          }
+        },
+        "abc_yam": {
+          "const": {
+            "domain_id": 16,
+            "input_action_dim": 59
+          }
+        },
+        "hand_pose": {
+          "const": {
+            "domain_id": 3,
+            "input_action_dim": 59
+          }
+        },
+        "behavior1k_lerobot": {
+          "const": {
+            "domain_id": 22,
+            "input_action_dim": 59
+          }
+        },
+        "camera_pose": {
+          "const": {
+            "domain_id": 2,
+            "input_action_dim": 59
+          }
+        }
+      }
+    },
+    "padding": {
+      "const": {
+        "stage": "after_normalization_and_validity_mask",
+        "value": 0.0
+      }
+    },
+    "input_contract": {
+      "const": {
+        "action_space": "normalized_unified_v1",
+        "action_dim": 59,
+        "domain_routing": "scalar_or_per_action_row",
+        "validity": "masked_to_zero_after_normalization_by_source",
+        "runtime_normalization": false,
+        "model_mode": "forward_dynamics"
+      }
+    },
+    "layout": {
+      "const": {
+        "id": "unified_v1",
+        "pose_convention": "backward_chunk_anchored_16f",
+        "rotation_representation": "rot6d_columns",
+        "fields": [
+          {
+            "name": "ego_pose",
+            "offset": 0,
+            "size": 9
+          },
+          {
+            "name": "right_wrist_pose",
+            "offset": 9,
+            "size": 9
+          },
+          {
+            "name": "right_fingertips",
+            "offset": 18,
+            "size": 15
+          },
+          {
+            "name": "right_gripper_width_m",
+            "offset": 33,
+            "size": 1
+          },
+          {
+            "name": "left_wrist_pose",
+            "offset": 34,
+            "size": 9
+          },
+          {
+            "name": "left_fingertips",
+            "offset": 43,
+            "size": 15
+          },
+          {
+            "name": "left_gripper_width_m",
+            "offset": 58,
+            "size": 1
+          }
+        ]
+      }
+    },
+    "normalizer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "method",
+        "runtime_application",
+        "source"
+      ],
+      "properties": {
+        "method": {
+          "const": "global_asinh_unified_v1"
+        },
+        "runtime_application": {
+          "const": false
+        },
+        "source": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "path",
+            "artifact_path",
+            "sha256",
+            "repository_revision",
+            "pose_convention_authority"
+          ],
+          "properties": {
+            "path": {
+              "const": "projects/cosmos3/cosmos3/datasets/action/normalizers/global_asinh_v1_backward_anchored_gripper_metric.json"
+            },
+            "artifact_path": {
+              "type": "string",
+              "pattern": "^cosmos3_nano_sim_bimanual_action_sources/[0-9a-f]{64}\\.json$"
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "repository_revision": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "pose_convention_authority": {
+              "const": "resolved_canonical_lance_training_config"
+            }
+          }
+        }
+      }
+    },
+    "training_config_excerpt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "experiment",
+        "loader",
+        "datasets"
+      ],
+      "properties": {
+        "experiment": {
+          "type": "string",
+          "minLength": 1
+        },
+        "loader": {
+          "const": {
+            "action_schema": "unified_v1",
+            "global_asinh": true,
+            "metric_gripper": true,
+            "format_prompt_as_json": false,
+            "append_viewpoint_info": false,
+            "append_action_caption_semantics": false,
+            "append_duration_fps_timestamps": false,
+            "append_resolution_info": false,
+            "enable_mode_specific_prompt": false
+          }
+        },
+        "datasets": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "target",
+              "embodiment",
+              "pose_convention",
+              "rotation_format",
+              "translation_scale",
+              "camera_mask"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "target": {
+                "type": "string",
+                "minLength": 1
+              },
+              "embodiment": {
+                "enum": [
+                  "agibotworld",
+                  "embodiment_c_gripper",
+                  "embodiment_c_gripper_ext",
+                  "molmoact2_yam",
+                  "xdof_yam",
+                  "abc_yam",
+                  "hand_pose",
+                  "behavior1k_lerobot",
+                  "camera_pose"
+                ]
+              },
+              "pose_convention": {
+                "const": "backward_chunk_anchored_16f"
+              },
+              "rotation_format": {
+                "const": "rot6d"
+              },
+              "translation_scale": {
+                "const": 1.0
+              },
+              "camera_mask": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      }
+    },
+    "contract_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Cosmos3 Sim Bimanual model-ready unified-v1 contract (schema 5)"
+}

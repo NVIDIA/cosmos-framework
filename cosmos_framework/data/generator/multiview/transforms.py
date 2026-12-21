@@ -17,8 +17,8 @@ from typing import Any, Optional, TypeAlias
 import torch
 from einops import rearrange
 
-from cosmos_framework.data.generator.multiview.camera_geometry import SOURCE_FPS_KEY, SOURCE_GEOMETRY_KEY
-from cosmos_framework.data.generator.multiview.caption_format import (
+from cosmos_framework.datasets.generator.multiview.camera_geometry import SOURCE_FPS_KEY, SOURCE_GEOMETRY_KEY
+from cosmos_framework.datasets.generator.multiview.caption_format import (
     first_caption_paragraph,
     format_multiview_caption,
     format_separate_view_captions,
@@ -30,20 +30,20 @@ from cosmos_framework.data.generator.multiview.rig_sampler import (
     RandomCameraSampler,
     validate_camera_count_selection,
 )
-from cosmos_framework.data.imaginaire.webdataset.augmentors.augmentor import Augmentor
-from cosmos_framework.model.generator.tokenizers.lidar.preprocessing import (
+from cosmos_framework.data.augmentors.augmentor import Augmentor
+from cosmos_framework.data.tokenizer.lidar.preprocessing import (
     align_prepared_range_videos,
     load_prepared_lidar_video_3ch,
 )
-from cosmos_framework.model.generator.tokenizers.lidar.range_projection import (
+from cosmos_framework.data.tokenizer.lidar.range_projection import (
     LidarRangeProjectionConfig,
     transfer_range_projection,
 )
 from cosmos_framework.utils import log
-from cosmos_framework.utils.generator.data_utils import read_positive_int_metadata
-from cosmos_framework.utils.generator.multiview import slice_camera_major_frames
-from cosmos_framework.utils.generator.torchcodec_video import TorchCodecVideoReader
-from cosmos_framework.utils.generator.video_preprocess import resize_and_center_crop_tensor
+from cosmos_framework.data.generator.processors.data_utils import read_positive_int_metadata
+from cosmos_framework.data.generator.processors.multiview import slice_camera_major_frames
+from cosmos_framework.data.decoders.torchcodec_video import TorchCodecVideoReader
+from cosmos_framework.data.generator.processors.video_preprocess import resize_and_center_crop_tensor
 
 CameraKeyType: TypeAlias = str
 
@@ -1465,7 +1465,7 @@ class LidarTransferToTrainingFormat(Augmentor):
         self.normalized_conditioning_config = _normalize_conditioning_config(conditioning_config)
 
     def __call__(self, data_dict: dict[str, Any]) -> dict[str, Any] | None:
-        from cosmos_framework.data.generator.sequence_packing import SequencePlan
+        from cosmos_framework.data.sequence_packing.common.sequence import SequencePlan
 
         hdmap = data_dict.get("hdmap_range")
         lidar = data_dict.get("lidar_range")
@@ -1753,7 +1753,7 @@ class JointCamLidarToTrainingFormat(Augmentor):
         return _num_camera_views(data_dict)
 
     def __call__(self, data_dict: dict[str, Any]) -> dict[str, Any] | None:
-        from cosmos_framework.data.generator.sequence_packing import SequencePlan
+        from cosmos_framework.data.sequence_packing.common.sequence import SequencePlan
 
         camera_target = data_dict.get("video")
         camera_control = data_dict.get(self.control_key)
@@ -2069,7 +2069,7 @@ class MultiviewTransferToTrainingFormat(Augmentor):
         self.normalized_conditioning_config = _normalize_conditioning_config(conditioning_config)
 
     def __call__(self, data_dict: dict) -> dict | None:
-        from cosmos_framework.data.generator.sequence_packing import SequencePlan
+        from cosmos_framework.data.sequence_packing.common.sequence import SequencePlan
 
         control = data_dict.get(self.control_key)
         target = data_dict.get("video")

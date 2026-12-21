@@ -23,12 +23,12 @@ the Nano baseline except the Cosmos3-Edge deltas sourced verbatim from
     delta (dataclass-supported keys only).
 """
 
+from importlib.resources import files
+
 from cosmos_framework.configs.base.defaults.reasoner import create_vlm_config
-from cosmos_framework.data.generator.processors import build_processor_lazy
-from cosmos_framework.model.generator.mot.unified_mot import (
-    Nemotron3DenseVLMoTConfig,
-    Nemotron3DenseVLTextForCausalLM,
-)
+from cosmos_framework.data.reasoner.processors.factory import build_processor_lazy
+from cosmos_framework.model.mot.nemotron import Nemotron3DenseVLTextForCausalLM
+from cosmos_framework.model.mot.unified_mot import Nemotron3DenseVLMoTConfig
 from cosmos_framework.utils.lazy_config import LazyCall as L
 
 EDGE_MODEL_CONFIG = dict(
@@ -152,9 +152,8 @@ EDGE_MODEL_CONFIG = dict(
         model_instance=L(Nemotron3DenseVLTextForCausalLM)(
             config=L(create_vlm_config)(
                 base_config=L(Nemotron3DenseVLMoTConfig.from_json_file)(
-                    json_file=(
-                        "cosmos_framework/model/generator/reasoner/nemotron_3_dense_vl/configs/"
-                        "Nemotron-2B-Dense-VL.json"
+                    json_file=str(
+                        files("cosmos_framework.model.reasoner.nemotron") / "configs" / "Nemotron-2B-Dense-VL.json"
                     ),
                 ),
                 freeze_und=False,

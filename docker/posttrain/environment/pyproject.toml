@@ -6,6 +6,7 @@ name = "cosmos3-posttrain"
 version = "0.0.0"
 description = "Reproducible Python environment for Cosmos3 post-training"
 requires-python = ">=3.12,<3.14"
+license = {text = "Apache-2.0"}
 dependencies = [
   # Cosmos Framework runtime baseline, mirrored from commit a43d75716a45cd5390ef08badf0bd4cf1f7a23f0.
   # This project consumes the dependency contract, not the cosmos-framework package.

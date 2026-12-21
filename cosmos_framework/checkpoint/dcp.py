@@ -39,19 +39,27 @@ The sharded format enables efficient distributed saving/loading by:
 3. Supporting both local and cloud storage backends
 """
 
+from __future__ import annotations
+
 import dataclasses
 import enum
 import gc
+import hashlib
 import multiprocessing
 import os
 import pickle
+import pickletools
 import queue
 import re
 import socket
 import time
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Collection, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import timedelta
 from multiprocessing import get_context
-from typing import Any, Dict, Optional, Protocol, Tuple, Union, runtime_checkable
+from typing import TYPE_CHECKING, Any, Dict, Optional, Protocol, Tuple, Union, runtime_checkable
 
 import torch
 import torch.distributed as dist
@@ -64,6 +72,7 @@ from torch.distributed.checkpoint.metadata import (
     STATE_DICT_TYPE,
     Metadata,
     StorageMeta,
+    TensorStorageMetadata,
 )
 from torch.distributed.checkpoint.planner import LoadPlan
 from torch.distributed.checkpoint.state_dict import (
@@ -75,19 +84,32 @@ from torch.distributed.checkpoint.stateful import Stateful
 from torch.distributed.tensor import DTensor, Replicate
 from torch.nn.modules.module import _IncompatibleKeys
 
-from cosmos_framework.checkpoint.background_store import (
+from cosmos_framework.checkpoint.expert_layout import ExpertLayoutLoadPlanner
+from cosmos_framework.checkpoint.safe_dcp import SafeLoadPlanner
+from cosmos_framework.checkpoint.ssd_staging import (
+    MappedSnapshot,
+    SSDSnapshot,
+    SSDStager,
+    SSDStreamingWriter,
+)
+from cosmos_framework.checkpoint.storage.background_store import (
     build_background_store,
     reserve_background_store_socket,
 )
-from cosmos_framework.checkpoint.base import AbstractCheckpointer, CheckpointLoadSource
-from cosmos_framework.checkpoint.safe_dcp import SafeFileSystemReader, SafeLoadPlanner
-from cosmos_framework.checkpoint.s3_filesystem import S3StorageReader, S3StorageWriter
-from cosmos_framework.utils.config import CheckpointConfig, JobConfig
-from cosmos_framework.model._base import ImaginaireModel
-from cosmos_framework.utils import callback, distributed, log, misc
-from cosmos_framework.utils.easy_io import easy_io
-from cosmos_framework.utils.generator.rand_state import get_rand_state_dict, set_rand_state_dict
-from cosmos_framework.utils.safe_unpickle import safe_loads
+from cosmos_framework.checkpoint.storage.filesystem import FileSystemReader
+from cosmos_framework.checkpoint.storage.s3_filesystem import S3StorageReader, S3StorageWriter
+from cosmos_framework.configs.core.flags import INTERNAL
+from cosmos_framework.contracts.state import ModelStatePort
+from cosmos_framework.model.mot.kv_head_expansion import (
+    GEN_KV_PROJECTION_SUFFIXES,
+    find_gen_attention_head_dim,
+    repeat_kv_heads,
+)
+from cosmos_framework.parallelism import context as distributed
+from cosmos_framework.runtime.device import get_rand_state_dict, set_rand_state_dict
+from cosmos_framework.runtime.io import easy_io
+from cosmos_framework.runtime.logging import log
+from cosmos_framework.runtime.safe_unpickle import safe_loads
 
 
 def restore_rand_state(state_dict: dict[str, torch.Tensor], checkpoint_path: str, rng_key: str) -> None:
@@ -96,6 +118,286 @@ def restore_rand_state(state_dict: dict[str, torch.Tensor], checkpoint_path: str
         set_rand_state_dict(state_dict)
     except (pickle.UnpicklingError, EOFError, TypeError, ValueError) as e:
         raise ValueError(f"Refusing to load checkpoint state '{rng_key}' from '{checkpoint_path}': {e}") from e
+
+
+from cosmos_framework.runtime.profiling.timers import timer
+
+if TYPE_CHECKING:
+    from cosmos_framework.callbacks.base import CallBackGroup
+    from cosmos_framework.configs.core.config import CheckpointConfig, JobConfig, ObjectStoreConfig
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointLoadSource:
+    """Resolved checkpoint location and the object-store access needed to read it.
+
+    Same-job resume uses the save object store (where this job writes checkpoints).
+    Warm-start uses the load object store (where ``load_path`` lives). Bundling them
+    avoids threading a boolean through every load helper.
+    """
+
+    path: str
+    backend_key: str | None
+    object_store: ObjectStoreConfig
+    warm_start: bool
+
+    @property
+    def same_job_resume(self) -> bool:
+        return not self.warm_start
+
+    @property
+    def uses_object_store(self) -> bool:
+        """Whether this source should be read through its configured object store."""
+        return self.backend_key is not None
+
+    def __str__(self) -> str:
+        kind = "warm-start" if self.warm_start else "same-job"
+        if self.uses_object_store:
+            return f"{self.path} ({kind}, bucket={self.object_store.bucket})"
+        return f"{self.path} ({kind}, local)"
+
+
+class AbstractCheckpointer(ABC):
+    """The checkpointer class. Supports checkpoint saving/loading to both local disk or object store."""
+
+    def __init__(
+        self,
+        config_checkpoint: CheckpointConfig,
+        config_job: JobConfig,
+        callbacks: Optional[CallBackGroup] = None,
+    ):
+        """Constructor of the checkpointer.
+
+        Args:
+            config_checkpoint (CheckpointConfig): The config object for the checkpointer.
+        """
+        self.config_checkpoint = config_checkpoint
+        # Set the callback functions.
+        self.callbacks = callbacks
+        self.save_to_object_store = config_checkpoint.save_to_object_store.enabled
+        self.load_from_object_store = config_checkpoint.load_from_object_store.enabled
+
+        # Set checkpoint directories for local and object store paths
+        self._local_dirname = os.path.join(config_job.path_local, "checkpoints")
+        self._object_store_dirname = os.path.join(config_job.path, "checkpoints")
+
+        self.strict_resume = config_checkpoint.strict_resume
+        load_path = config_checkpoint.load_path or None
+        if not INTERNAL:
+            from cosmos_framework.checkpoint.loading import download_checkpoint_v2
+
+            if load_path and not self.load_from_object_store:
+                load_path = download_checkpoint_v2(load_path)
+        self.load_path = load_path
+        self.load_training_state = config_checkpoint.load_training_state
+        self.only_load_scheduler_state = config_checkpoint.only_load_scheduler_state
+        self.save_thread = None
+        self.verbose = config_checkpoint.verbose
+        self.keys_not_to_resume = config_checkpoint.keys_not_to_resume
+        self.keys_to_skip_loading = getattr(config_checkpoint, "keys_to_skip_loading", [])
+        self.broadcast_via_filesystem = config_checkpoint.broadcast_via_filesystem
+        # Create the object store client interface.
+        if config_checkpoint.load_from_object_store.enabled:
+            self.load_s3_backend_key = "_ckpt_s3_loader"
+            easy_io.set_s3_backend(
+                key="_ckpt_s3_loader",
+                backend_args={
+                    "backend": "s3",
+                    "path_mapping": {
+                        "s3://ckpt/": f"s3://{config_checkpoint.load_from_object_store.bucket}/",
+                    },
+                    "s3_credential_path": config_checkpoint.load_from_object_store.credentials,
+                },
+            )
+        else:
+            self.load_s3_backend_key = None
+
+        if config_checkpoint.save_to_object_store.enabled:
+            self.save_s3_backend_key = "_ckpt_s3_saver"
+            easy_io.set_s3_backend(
+                key="_ckpt_s3_saver",
+                backend_args={
+                    "backend": "s3",
+                    "path_mapping": {
+                        "s3://ckpt/": f"s3://{config_checkpoint.save_to_object_store.bucket}/",
+                    },
+                    "s3_credential_path": config_checkpoint.save_to_object_store.credentials,
+                },
+            )
+        else:
+            self.save_s3_backend_key = None
+
+    @abstractmethod
+    def save(
+        self,
+        model: ModelStatePort,
+        optimizer: torch.optim.Optimizer,
+        scheduler: torch.optim.lr_scheduler.LRScheduler,
+        grad_scaler: torch.amp.GradScaler,
+        iteration: int,
+        epoch: int | None = None,
+    ) -> None:
+        pass
+
+    @abstractmethod
+    def load(
+        self,
+        model: ModelStatePort,
+        optimizer: Optional[torch.optim.Optimizer] = None,
+        scheduler: Optional[torch.optim.lr_scheduler.LRScheduler] = None,
+        grad_scaler: Optional[torch.amp.GradScaler] = None,
+    ) -> int:
+        pass
+
+    def poll_async_save(self) -> None:
+        """Report an asynchronous save that has since finished, without blocking on one that has not.
+
+        Called once per optimizer step by
+        :class:`imaginaire.utils.callback.ConfirmAsyncCheckpoint`. Checkpointers that write in
+        the background override this to dispatch ``on_save_checkpoint_success`` as soon as the
+        write lands, instead of deferring it to the next save or to ``finalize()`` -- a job
+        killed abnormally in between would otherwise never confirm a checkpoint that is
+        already durable on disk. Synchronous checkpointers have nothing in flight, so the
+        default does nothing.
+        """
+
+    @property
+    def save_bucket(self):
+        """Get the bucket name for saving checkpoints."""
+        return self.config_checkpoint.save_to_object_store.bucket if self.save_to_object_store else None
+
+    @property
+    def load_bucket(self):
+        """Get the bucket name for loading checkpoints."""
+        return self.config_checkpoint.load_from_object_store.bucket if self.load_from_object_store else None
+
+    @property
+    def save_dirname(self):
+        return (
+            f"s3://{self.save_bucket}/{self._object_store_dirname}"
+            if self.save_to_object_store
+            else self._local_dirname
+        )
+
+    @property
+    def load_dirname(self):
+        return (
+            f"s3://{self.load_bucket}/{self._object_store_dirname}"
+            if self.load_from_object_store
+            else self._local_dirname
+        )
+
+    def finalize(self) -> None:
+        """Finalize the checkpointer."""
+        if self.save_thread:
+            self.save_thread.join()
+
+    def _same_job_load_source(self, path: str) -> CheckpointLoadSource:
+        """Build a load source for checkpoints written by this job (save object store)."""
+        return CheckpointLoadSource(
+            path=path,
+            backend_key=self.save_s3_backend_key if self.save_to_object_store else None,
+            object_store=self.config_checkpoint.save_to_object_store,
+            warm_start=False,
+        )
+
+    def _warm_start_load_source(self, path: str) -> CheckpointLoadSource:
+        """Build a load source for ``load_path`` warm-start (load object store)."""
+        return CheckpointLoadSource(
+            path=path,
+            backend_key=self.load_s3_backend_key,
+            object_store=self.config_checkpoint.load_from_object_store,
+            warm_start=True,
+        )
+
+    def _filter_resume_keys(
+        self,
+        resume_keys: set[str],
+        checkpoint_keys: list[str],
+        source: CheckpointLoadSource | None,
+    ) -> set[str]:
+        """Filter checkpoint components excluded from warm-start loading."""
+        keys_not_to_resume = set(self.keys_not_to_resume) if source is not None and source.warm_start else set()
+        invalid_keys = keys_not_to_resume.difference(checkpoint_keys)
+        if invalid_keys:
+            raise ValueError(f"Invalid keys to resume: {sorted(invalid_keys)} not in {checkpoint_keys}")
+        return resume_keys.difference(keys_not_to_resume)
+
+    def _read_latest_checkpoint_file(self) -> str | None:
+        """Get the file name of the latest saved checkpoint. If it doesn't exist, return None.
+
+        Reads from ``save_dirname`` (where ``_write_latest_checkpoint_file`` writes), so
+        same-job auto-resume works even when load and save buckets differ.
+
+        Returns:
+            checkpoint_file (str | None): file name of the latest saved checkpoint.
+        """
+        source = self._same_job_load_source(os.path.join(self.save_dirname, "latest_checkpoint.txt"))
+        if easy_io.exists(source.path, backend_key=source.backend_key):
+            return easy_io.load(source.path, backend_key=source.backend_key).strip()
+        return None
+
+    def has_resumable_checkpoint(self) -> bool:
+        """True iff a ``latest_checkpoint.txt`` exists in the save directory."""
+        return self._read_latest_checkpoint_file() is not None
+
+    def latest_checkpoint_name(self) -> str | None:
+        """The checkpoint directory name the pointer under ``save_dirname`` currently names, or ``None``.
+
+        The public form of the pointer read for callbacks (retention protects the pointer's target).
+        """
+        latest = self._read_latest_checkpoint_file()
+        return latest.strip() or None if latest else None
+
+    #: The directory name (``iter_N`` or ``epoch_N``) of the last save this checkpointer confirmed, synchronous or
+    #: through the background writer's receipt; callbacks archive or prune the directory that was actually written.
+    last_saved_checkpoint_name: str | None = None
+    _pending_checkpoint_name: str | None = None
+
+    def _write_latest_checkpoint_file(self, checkpoint_file: str) -> None:
+        """Track the file name of the latest saved checkpoint.
+
+        Args:
+            checkpoint_file (str): file name of the latest saved checkpoint.
+        """
+        content = f"{checkpoint_file}\n"
+        checkpoint_path = os.path.join(self.save_dirname, "latest_checkpoint.txt")
+        easy_io.dump(
+            content,
+            checkpoint_path,
+            backend_key=self.save_s3_backend_key,
+        )
+
+    def _check_checkpoint_exists(self, source: CheckpointLoadSource) -> None:
+        """If the checkpoint at ``source.path`` does not exist, raise an error."""
+        if not easy_io.exists(source.path, backend_key=source.backend_key):
+            raise FileNotFoundError(f"File not found (object store): {source.path}")
+
+
+class DummyCheckpointer(AbstractCheckpointer):
+    """
+    A dummy checkpointer that does not save or load anything. This is useful for debugging jobs or share workload with collobrators.
+    """
+
+    def save(
+        self,
+        model: ModelStatePort,
+        optimizer: torch.optim.Optimizer,
+        scheduler: torch.optim.lr_scheduler.LRScheduler,
+        grad_scaler: torch.amp.GradScaler,
+        iteration: int,
+        epoch: int | None = None,
+    ) -> None:
+        pass
+
+    def load(
+        self,
+        model: ModelStatePort,
+        optimizer: Optional[torch.optim.Optimizer] = None,
+        scheduler: Optional[torch.optim.lr_scheduler.LRScheduler] = None,
+        grad_scaler: Optional[torch.amp.GradScaler] = None,
+    ) -> int:
+        return 0
 
 
 class ModelWrapper(Stateful):
@@ -146,19 +448,30 @@ class _DataloaderWrapper:
     Note: only the first callback tagged ``checkpoint_component=="dataloader"``
     is considered; if it does not currently want its state checkpointed,
     no further callbacks are searched.  In practice there is at most one
-    such callback (see ``DataLoaderStateCallback``).
+    such callback (see ``DataLoaderStateCallback``). Callbacks that also set
+    ``checkpoint_state_optional = True`` (``LanceReplayResumeCallback``) are
+    skipped while inert and bound instead when active.
     """
 
-    def __init__(self, callbacks: callback.CallBackGroup | None) -> None:
+    def __init__(self, callbacks: CallBackGroup | None) -> None:
         self._callback: _DataloaderStateHandler | None = None
         if callbacks is None:
             return
-        for current_callback in callbacks._callbacks:
-            if getattr(current_callback, "checkpoint_component", None) != "dataloader":
-                continue
-            if current_callback.has_checkpoint_state():
-                self._callback = current_callback
-            return
+        handlers = [
+            current_callback
+            for current_callback in callbacks._callbacks
+            if getattr(current_callback, "checkpoint_component", None) == "dataloader"
+        ]
+        # Callbacks marked ``checkpoint_state_optional`` (LanceReplayResumeCallback) take part only while active, so an
+        # inert one never hides the first callback below; when active it is bound, and two active ones are an error.
+        optional = [handler for handler in handlers if getattr(handler, "checkpoint_state_optional", False)]
+        required = [handler for handler in handlers if not getattr(handler, "checkpoint_state_optional", False)]
+        active_optional = [handler for handler in optional if handler.has_checkpoint_state()]
+        first_required = required[0] if required and required[0].has_checkpoint_state() else None
+        if len(active_optional) > 1 or (active_optional and first_required is not None):
+            names = [type(handler).__name__ for handler in [*active_optional, first_required] if handler is not None]
+            raise RuntimeError(f"More than one callback wants to checkpoint the dataloader state: {names}")
+        self._callback = active_optional[0] if active_optional else first_required
 
     def has_state(self) -> bool:
         return self._callback is not None
@@ -174,44 +487,46 @@ class _DataloaderWrapper:
         self._callback.load_state_dict(state_dict)
 
 
+def checkpoint_structure_mismatch(source: Any, companion: Any, *, path: str = "root") -> str | None:
+    """Return the first container mismatch that prevents reusing a pinned staging buffer for ``source``, or ``None``.
+
+    Dictionaries must have the same keys and sequences the same length, recursively; leaves are not compared (the
+    copier handles tensor values). Shared by the async checkpointers so a changed state structure rebuilds the
+    staging template instead of failing the save.
+    """
+    if isinstance(source, dict):
+        if not isinstance(companion, dict):
+            return f"{path}: expected dictionary companion, got {type(companion).__name__}"
+        source_keys = set(source)
+        companion_keys = set(companion)
+        if source_keys != companion_keys:
+            source_only = sorted((repr(key) for key in source_keys - companion_keys))[:5]
+            companion_only = sorted((repr(key) for key in companion_keys - source_keys))[:5]
+            return (
+                f"{path}: dictionary keys differ; source-only sample={source_only}, "
+                f"companion-only sample={companion_only}"
+            )
+        for key, value in source.items():
+            mismatch = checkpoint_structure_mismatch(value, companion[key], path=f"{path}[{key!r}]")
+            if mismatch is not None:
+                return mismatch
+        return None
+    if isinstance(source, (list, tuple)):
+        if not isinstance(companion, (list, tuple)):
+            return f"{path}: expected sequence companion, got {type(companion).__name__}"
+        if len(source) != len(companion):
+            return f"{path}: sequence lengths differ; source={len(source)}, companion={len(companion)}"
+        for index, value in enumerate(source):
+            mismatch = checkpoint_structure_mismatch(value, companion[index], path=f"{path}[{index}]")
+            if mismatch is not None:
+                return mismatch
+    return None
+
+
 class AsyncMode(str, enum.Enum):
     DISABLED = "disabled"
     ASYNC_WITH_PINNED_MEM = "async_with_pinned_mem"
-
-
-# Ceiling on a single async save, enforced by the background process group. This is a budget for the
-# whole write phase rather than for any one rank: ranks that own no unique shard finish in ~1s and
-# then block in DCP's post-write gather, so their timeout starts almost as soon as the write begins
-# and expires while the ranks holding real shards are still uploading. On a 768-node 235B run a
-# healthy save takes 2-3 minutes end to end, but object-store slowdowns have stretched the model
-# shards alone past 40 minutes, so the ceiling is sized for a degraded store, not the expected case.
-BACKGROUND_SAVE_TIMEOUT = timedelta(minutes=60)
-
-# Ceiling on the main process waiting for a result from the background process. Must stay above
-# BACKGROUND_SAVE_TIMEOUT so that a stuck save is reported by the background process (which knows
-# why it failed) instead of surfacing here as an opaque queue timeout.
-SAVE_RESULT_TIMEOUT = timedelta(minutes=70)
-
-
-def _staging_shared_memory_bytes(value: Any, page_size: int) -> int:
-    """Count local tensor allocations, rounded to shared-memory pages.
-
-    CPU staging creates a separate contiguous tensor for every leaf, even when
-    source leaves alias. Count local shards rather than a DTensor's global shape.
-    Scalar tensors also enter shared memory when sent to the background writer.
-    """
-    if isinstance(value, DTensor):
-        return _staging_shared_memory_bytes(value.to_local(), page_size)
-    if isinstance(value, ShardedTensor):
-        return sum(_staging_shared_memory_bytes(shard.tensor, page_size) for shard in value.local_shards())
-    if isinstance(value, torch.Tensor):
-        size = value.numel() * value.element_size()
-        return ((size + page_size - 1) // page_size) * page_size
-    if isinstance(value, dict):
-        return sum(_staging_shared_memory_bytes(item, page_size) for item in value.values())
-    if isinstance(value, (list, tuple)):
-        return sum(_staging_shared_memory_bytes(item, page_size) for item in value)
-    return 0
+    ASYNC_WITH_SSD = "async_with_ssd"
 
 
 def _check_staging_shared_memory(state_dict: dict[str, Any]) -> None:
@@ -249,8 +564,58 @@ def _check_staging_shared_memory(state_dict: dict[str, Any]) -> None:
             )
 
 
+def _staging_shared_memory_bytes(value: Any, page_size: int) -> int:
+    """Count local tensor allocations, rounded to shared-memory pages.
+
+    CPU staging creates a separate contiguous tensor for every leaf, even when
+    source leaves alias. Count local shards rather than a DTensor's global shape.
+    Scalar tensors also enter shared memory when sent to the background writer.
+    """
+    if isinstance(value, DTensor):
+        return _staging_shared_memory_bytes(value.to_local(), page_size)
+    if isinstance(value, ShardedTensor):
+        return sum(_staging_shared_memory_bytes(shard.tensor, page_size) for shard in value.local_shards())
+    if isinstance(value, torch.Tensor):
+        size = value.numel() * value.element_size()
+        return ((size + page_size - 1) // page_size) * page_size
+    if isinstance(value, dict):
+        return sum(_staging_shared_memory_bytes(item, page_size) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return sum(_staging_shared_memory_bytes(item, page_size) for item in value)
+    return 0
+
+
+# Ceiling on a single async save, enforced by the background process group. This is a budget for the
+# whole write phase rather than for any one rank: ranks that own no unique shard finish in ~1s and
+# then block in DCP's post-write gather, so their timeout starts almost as soon as the write begins
+# and expires while the ranks holding real shards are still uploading. On a 768-node 235B run a
+# healthy save takes 2-3 minutes end to end, but object-store slowdowns have stretched the model
+# shards alone past 40 minutes, so the ceiling is sized for a degraded store, not the expected case.
+BACKGROUND_SAVE_TIMEOUT = timedelta(minutes=60)
+
+# Ceiling on the main process waiting for a result from the background process. Must stay above
+# BACKGROUND_SAVE_TIMEOUT so that a stuck save is reported by the background process (which knows
+# why it failed) instead of surfacing here as an opaque queue timeout.
+SAVE_RESULT_TIMEOUT = timedelta(minutes=70)
+
+
 class Terminate:
     pass
+
+
+# Checkpoint directory names written by DistributedCheckpointer.save().
+_CHECKPOINT_DIR_RE = re.compile(r"^(?P<kind>iter|epoch)_(?P<number>\d+)$")
+# Written by rank 0 into a checkpoint directory once every component of the save is in, before
+# latest_checkpoint.txt moves to it. Lists the DCP components the save wrote.
+COMPLETION_MARKER = "checkpoint_complete.json"
+# Written by rank 0 before a save writes anything and removed after the completion marker: a directory that
+# still has it holds a save that was killed part-way (possibly over an older checkpoint's files).
+SAVING_MARKER = "checkpoint_saving.json"
+# Concurrent shard size lookups when checking a checkpoint (object-store HEAD requests).
+_SIZE_CHECK_WORKERS = 16
+# Written by the wall-clock retention callback before it deletes a checkpoint
+# (cosmos_framework/callbacks/wall_clock_checkpoint.py DELETING_MARKER; a test keeps the two equal).
+DELETING_MARKER = "wall_clock_deleting.json"
 
 
 class SaveDone:
@@ -261,6 +626,46 @@ class SaveDone:
 
     def __str__(self):
         return f"SaveDone(iteration={self.iteration}, elapsed_time={self.elapsed_time}, succeeded={self.succeeded})"
+
+
+@dataclass(frozen=True)
+class ComponentSaveJob:
+    """A background-writer job for :meth:`DistributedCheckpointer.save_components`.
+
+    The trainer's own :meth:`DistributedCheckpointer.save` hands the writer a bare ``(state_dict, checkpoint_file)``
+    tuple and lets it read the iteration out of the ``trainer`` component; a component-level caller has no such
+    component, so its job names the iteration the completion receipt should carry and whether the writer may move
+    ``latest_checkpoint.txt`` once the save is in. ``state_dict`` is the staged ``{name: (state, directory)}`` mapping
+    (or the SSD snapshot of it).
+    """
+
+    state_dict: Any
+    checkpoint_file: str
+    iteration: int
+    update_latest: bool
+    pickled_keys: tuple[str, ...] = ()
+
+
+def _resolve_save_job(received: Any) -> tuple[Any, str, int, bool, tuple[str, ...]]:
+    """``(state_dict, checkpoint_file, iteration, update_latest, pickled_keys)`` for either background-queue payload
+    shape.
+
+    The legacy tuple keeps its contract exactly: the iteration comes from the staged ``trainer`` component, the latest
+    pointer moves and the ``dataloader`` component is pickled per rank. A :class:`ComponentSaveJob` carries all of it
+    explicitly (its pickles were written before the hand-over, so it names none).
+    """
+    if isinstance(received, ComponentSaveJob):
+        return (
+            received.state_dict,
+            received.checkpoint_file,
+            received.iteration,
+            received.update_latest,
+            tuple(received.pickled_keys),
+        )
+    assert isinstance(received, tuple), "Received data must be a tuple of (state_dict, checkpoint_path)"
+    state_dict, checkpoint_file = received
+    staged = state_dict.state if isinstance(state_dict, SSDSnapshot) else state_dict
+    return state_dict, checkpoint_file, staged["trainer"][0]["iteration"], True, ("dataloader",)
 
 
 def save_checkpoint_in_background(
@@ -326,17 +731,22 @@ def save_checkpoint_in_background(
             log.info(f"Checkpoint background process received termination signal, closing sender queue")
             break
 
-        assert isinstance(received_data, tuple), "Received data must be a tuple of (state_dict, checkpoint_path)"
-        state_dict, checkpoint_path = received_data
+        state_dict, checkpoint_path, iteration, update_latest, pickled_keys = _resolve_save_job(received_data)
+        snapshot = state_dict if isinstance(state_dict, SSDSnapshot) else None
 
         # Save checkpoint and measure time taken.
         start_time = time.monotonic()
-        iteration = state_dict["trainer"][0]["iteration"]
         succeeded = False
 
         try:
+            if snapshot is not None:
+                checkpoint_handler.mapped_snapshot = MappedSnapshot(snapshot)
+                checkpoint_handler.ssd_snapshot = snapshot
+                state_dict = checkpoint_handler.mapped_snapshot.state
             log.info(f"Saving checkpoint to {checkpoint_path}")
-            checkpoint_handler.save_state_dict_worker(state_dict, checkpoint_path)
+            checkpoint_handler.save_state_dict_worker(
+                state_dict, checkpoint_path, update_latest=update_latest, pickled_keys=pickled_keys
+            )
             succeeded = True
         except Exception as e:
             # Logged from every rank: the ranks that own no unique shard are usually the first to
@@ -350,7 +760,18 @@ def save_checkpoint_in_background(
             # and collect in this background process before allowing the next staging
             # allocation; automatic GC is driven by object count, not storage bytes.
             del state_dict, received_data
-            gc.collect(2)
+            if checkpoint_handler.mapped_snapshot is not None:
+                try:
+                    # close() clears mapped tensor references before its full GC.
+                    # Do not scan the same heap once more while those tensors are live.
+                    checkpoint_handler.mapped_snapshot.close()
+                except Exception as error:
+                    succeeded = False
+                    log.error(f"Error closing SSD checkpoint snapshot: {error}", rank0_only=False)
+                checkpoint_handler.mapped_snapshot = None
+                checkpoint_handler.ssd_snapshot = None
+            else:
+                gc.collect(2)
             elapsed_time = time.monotonic() - start_time
             log.info(
                 f"Checkpoint save completed in background process. "
@@ -363,24 +784,62 @@ def save_checkpoint_in_background(
     dist.destroy_process_group()
 
 
+# State-dict namespaces of the network (``net.*``) and of its EMA copy (``net_ema.*``), as written by
+# ``OmniMoTModel.state_dict`` and the checkpoints it produces.
+_REG_PREFIX = "net."
+_EMA_PREFIX = "net_ema."
+
+
+def _to_ema_key(key: str) -> str:
+    """``net.<name>`` -> ``net_ema.<name>``; other keys unchanged.
+
+    The one ``net.`` -> ``net_ema.`` renamer used by every EMA path in this module (the trainer's
+    EMA->reg copy and direct EMA read, the inference loader's planner and its EMA cache writer).
+    Only the leading prefix is replaced, so a ``net.`` deeper in a name (``net.net.weight``, a child
+    module called ``subnet``) is kept.
+    """
+    return _EMA_PREFIX + key.removeprefix(_REG_PREFIX) if key.startswith(_REG_PREFIX) else key
+
+
+def _to_reg_key(key: str) -> str:
+    """Inverse of :func:`_to_ema_key`: ``net_ema.<name>`` -> ``net.<name>``; other keys unchanged."""
+    return _REG_PREFIX + key.removeprefix(_EMA_PREFIX) if key.startswith(_EMA_PREFIX) else key
+
+
 def _replace_keys_with_ema_keys(state_dict: STATE_DICT_TYPE) -> STATE_DICT_TYPE:
     """
     Renames model parameters from "net." to "net_ema.".
+
+    Used by the inference loader (:class:`CustomLoadPlanner` with ``load_ema_to_reg``) and its EMA cache
+    writer (:class:`CustomSavePlanner` with ``save_reg_to_ema``), whose state dicts hold only ``net.*``.
     """
-    if not all(k.startswith("net.") for k in state_dict.keys()):
+    if not all(k.startswith(_REG_PREFIX) for k in state_dict.keys()):
         raise ValueError("State dict must start with net. keys when load_ema_to_reg is True")
-    return {k.replace("net.", "net_ema."): v for k, v in state_dict.items()}
+    return {_to_ema_key(k): v for k, v in state_dict.items()}
 
 
-class CustomLoadPlanner(SafeLoadPlanner):
+def _prepare_optimizer_state_dict_for_load(
+    optimizer: Any,
+    state_dict: dict[str, Any],
+    checkpoint_keys: Collection[str],
+) -> None:
+    """Let inner optimizers remove load-template leaves absent from legacy checkpoints."""
+    for inner_optimizer in getattr(optimizer, "optimizers", (optimizer,)):
+        prepare = getattr(inner_optimizer, "prepare_state_dict_for_checkpoint_load", None)
+        if callable(prepare):
+            prepare(state_dict, checkpoint_keys)
+
+
+class CustomLoadPlanner(ExpertLayoutLoadPlanner, SafeLoadPlanner):
     """
     CustomLoadPlanner that supports ignoring keys during checkpoint load.
+    It also loads legacy-layout MoE expert weights (see :class:`ExpertLayoutLoadPlanner`).
     This is useful when the checkpoint is saved with a different component
     architecture, e.g. different RoPE embeddings than the current model.
 
     Setting ``keys_to_skip_loading``: do not construct this planner directly. Set the experiment's
     checkpoint config field ``checkpoint.keys_to_skip_loading`` (a ``list[str]``; see
-    :class:`cosmos_framework.utils.config.CheckpointConfig`) and the checkpointer forwards it here. Each entry is
+    :class:`cosmos_framework.configs.core.config.CheckpointConfig`) and the checkpointer forwards it here. Each entry is
     matched as a *substring* against every flattened fully-qualified name in the model/optimizer state
     dict, and any leaf whose fqn contains one of the entries is skipped. The list is only honored on a
     warm start (loading from a *different* run via ``checkpoint.load_path``); when resuming the latest
@@ -472,6 +931,18 @@ class CustomLoadPlanner(SafeLoadPlanner):
     ) -> None:
         if self.load_ema_to_reg:
             state_dict = _replace_keys_with_ema_keys(state_dict)
+            if metadata is not None:
+                # Inference EMA read (loading._load_model): refuse a checkpoint without EMA or a skip list that
+                # drops every net_ema.* entry, either of which would leave every weight at its initial value.
+                # A missing source for a single weight is left to the planner's strict missing-key check.
+                checkpoint_id = getattr(metadata.storage_meta, "checkpoint_id", None)
+                _check_ema_read_sources(
+                    state_dict,
+                    metadata,
+                    self.keys_to_skip_loading,
+                    str(checkpoint_id) if checkpoint_id is not None else "",
+                    require_every_source=False,
+                )
 
         super().set_up_planner(
             state_dict=state_dict,
@@ -620,9 +1091,26 @@ def _broadcast_tensor_leaf(value: torch.Tensor) -> None:
         local = value.to_local()
         for dim in dims:
             group = value.device_mesh.get_group(dim)
-            dist.broadcast(local, group=group, group_src=0)
+            _broadcast_local_tensor(local, group=group)
     else:
-        dist.broadcast(value, src=0)
+        _broadcast_local_tensor(value)
+
+
+@torch.no_grad()
+def _broadcast_local_tensor(value: torch.Tensor, *, group: Any = None) -> None:
+    """Stage one leaf on CUDA or into a contiguous buffer when NCCL/broadcast requires it.
+
+    CPU-streamed optimizer moments stay on the host; NCCL cannot broadcast them directly, so
+    only this leaf's transport buffer lives on the current CUDA device.
+    """
+    needs_cuda = value.device.type == "cpu" and dist.get_backend(group) == "nccl"
+    if needs_cuda or not value.is_contiguous():
+        target = torch.device("cuda", torch.cuda.current_device()) if needs_cuda else value.device
+        staging = value.to(device=target).contiguous()
+        dist.broadcast(staging, group=group, group_src=0)
+        value.copy_(staging)
+    else:
+        dist.broadcast(value, group=group, group_src=0)
 
 
 def _broadcast_state_dict(
@@ -715,11 +1203,236 @@ def _broadcast_state_dict(
     )
 
 
+def save_dcp_state_dict(
+    state_dict: STATE_DICT_TYPE,
+    *,
+    storage_writer: Any,
+    planner: CustomSavePlanner | None = None,
+    dedup_save_to_lowest_rank: bool = True,
+    enable_plan_caching: bool = False,
+    cache_plans_key: str | None = None,
+    no_dist: bool = False,
+) -> Any:
+    """Save a component using the framework's deduplicated DCP save planner.
+
+    Defaults to ``dedup_save_to_lowest_rank=True`` so replicated leaves (HSDP
+    replicas and world-replicated optimizer scalars) are written once by their
+    lowest-rank owner, matching :class:`CustomLoadPlanner` reader election.
+    Plan caching is opt-in and must be scoped with a distinct ``cache_plans_key``
+    because PyTorch caches plans in a process-wide class dict.
+    """
+    if planner is None:
+        if enable_plan_caching and not cache_plans_key:
+            raise ValueError("cache_plans_key must be non-empty when enable_plan_caching=True")
+        planner = CustomSavePlanner(
+            dedup_save_to_lowest_rank=dedup_save_to_lowest_rank,
+            enable_plan_caching=enable_plan_caching,
+            cache_plans_key=cache_plans_key,
+        )
+    return dcp.save(
+        state_dict,
+        storage_writer=storage_writer,
+        planner=planner,
+        no_dist=no_dist,
+    )
+
+
+def load_dcp_state_dict(
+    state_dict: STATE_DICT_TYPE,
+    *,
+    storage_reader: Any,
+    planner: CustomLoadPlanner | None = None,
+    allow_partial_load: bool = False,
+    dedup: bool = False,
+    no_dist: bool = False,
+) -> None:
+    """Load a component using the framework's reader election and replica broadcast.
+
+    The caller owns checkpoint transactions and control state. Deduplication is
+    valid for world-replicated plain leaves and DTensor-defined replica groups;
+    rank-unique RNG/data state must use the ordinary path. All readers finish
+    (or converge their failures) before any replica broadcast.
+    """
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    if planner is None:
+        planner = CustomLoadPlanner(allow_partial_load=allow_partial_load, dedup=dedup, global_rank=rank)
+    elif planner.dedup != dedup:
+        raise ValueError("DCP planner and load dedup settings must agree")
+    if not dedup:
+        dcp.load(state_dict, storage_reader=storage_reader, planner=planner, no_dist=no_dist)
+        return
+
+    # Independent read plans intentionally omit non-reader leaves. PyTorch's
+    # global plan coordination must therefore remain disabled for these reads.
+    failure: BaseException | None = None
+    try:
+        dcp.load(state_dict, storage_reader=storage_reader, planner=planner, no_dist=True)
+    except (Exception, dcp.CheckpointException) as error:
+        failure = error
+    summary = f"{type(failure).__name__}: {failure}"[:512] if failure is not None else None
+    if dist.is_initialized():
+        failures: list[str | None] = [None] * dist.get_world_size()
+        dist.all_gather_object(failures, summary)
+    else:
+        failures = [summary]
+    failed = [(r, msg) for r, msg in enumerate(failures) if msg is not None]
+    if failed:
+        details = "; ".join(f"rank {r}: {msg}" for r, msg in failed)
+        raise RuntimeError(f"DCP deduplicated read failed before replica broadcast: {details}") from failure
+    if dist.is_initialized():
+        _broadcast_state_dict(state_dict, rank)
+
+
+def _expand_loaded_kv_heads(state_dict: STATE_DICT_TYPE, n_rep_by_fqn: dict[str, int], model: nn.Module) -> None:
+    """Repeat the KV heads loaded by :func:`_swap_in_checkpoint_kv_head_shapes` up to the model shape."""
+    if not n_rep_by_fqn:
+        return
+    head_dim = find_gen_attention_head_dim(model)
+    # Sorted so every rank issues the DTensor gathers in the same order.
+    for fqn in sorted(n_rep_by_fqn):
+        n_rep = n_rep_by_fqn[fqn]
+        state_dict[fqn] = repeat_kv_heads(state_dict[fqn], head_dim, n_rep)
+        log.warning(f"Expanded {fqn} from checkpoint by repeating each KV head {n_rep}x (GQA -> more KV heads).")
+
+
+def _swap_in_checkpoint_kv_head_shapes(
+    state_dict: STATE_DICT_TYPE, metadata: Metadata, keys_to_skip_loading: list[str]
+) -> dict[str, int]:
+    """Prepare a warm start from a checkpoint whose gen-tower K/V projections have fewer KV heads.
+
+    For every generation-pathway K/V projection (see ``GEN_KV_PROJECTION_SUFFIXES``) whose
+    checkpoint leading dim evenly divides the model's, the entry in ``state_dict`` is replaced by
+    an empty tensor of the checkpoint shape (same mesh and placements for ``DTensor``) so DCP can
+    load it. :func:`_expand_loaded_kv_heads` then grows it back to the model shape. Every other
+    shape mismatch is left for DCP's own size check to report.
+
+    Entries matching ``keys_to_skip_loading`` (same substring rule as :class:`CustomLoadPlanner`)
+    are left untouched: DCP does not read them, so they must keep their initialized values.
+
+    Returns ``{fqn: n_rep}`` for the swapped entries.
+    """
+    n_rep_by_fqn: dict[str, int] = {}
+    for fqn, value in state_dict.items():
+        if not isinstance(value, torch.Tensor) or not fqn.endswith(GEN_KV_PROJECTION_SUFFIXES):
+            continue
+        if any(skip_key in fqn for skip_key in keys_to_skip_loading):
+            continue
+        checkpoint_meta = metadata.state_dict_metadata.get(fqn)
+        if not isinstance(checkpoint_meta, TensorStorageMetadata):
+            continue
+        checkpoint_shape = tuple(checkpoint_meta.size)
+        model_shape = tuple(value.shape)
+        if (
+            checkpoint_shape == model_shape
+            or checkpoint_shape[1:] != model_shape[1:]
+            or model_shape[0] % checkpoint_shape[0] != 0
+        ):
+            continue
+        if isinstance(value, DTensor):
+            state_dict[fqn] = torch.distributed.tensor.empty(
+                checkpoint_shape, dtype=value.dtype, device_mesh=value.device_mesh, placements=value.placements
+            )
+        else:
+            state_dict[fqn] = torch.empty(checkpoint_shape, dtype=value.dtype, device=value.device)
+        n_rep_by_fqn[fqn] = model_shape[0] // checkpoint_shape[0]
+    return n_rep_by_fqn
+
+
+def _ema_read_targets(state_dict: STATE_DICT_TYPE) -> STATE_DICT_TYPE:
+    """Re-key a model state dict that has no ``net_ema.*`` entries so DCP reads EMA weights into it.
+
+    Used for a ``load_ema_to_reg`` warm start of a model built without an EMA copy
+    (``model.config.ema.enabled=False``): every ``net.<name>`` entry is re-keyed to the checkpoint's
+    ``net_ema.<name>``, keeping the *same* tensor object, so ``dcp.load`` copies the checkpoint's EMA
+    weights straight into the regular parameters (``Tensor.copy_`` casts to the parameter dtype, the
+    same cast the EMA->reg copy applies when the model does hold ``net_ema``). No fp32 EMA module is
+    ever built, which is what keeps EMA reads of large models (Ultra) within GPU memory.
+
+    Only the leading ``net.`` prefix is replaced, so names that contain ``net.`` deeper down are kept.
+    ``keys_to_skip_loading`` patterns therefore apply to the ``net_ema.*`` names, exactly as in the
+    copy path, where the ``net.*`` value is overwritten from ``net_ema.*``. Entries outside ``net.*``
+    keep their names and load as they are, as in the copy path, which only touches ``net.*``.
+    """
+    return {_to_ema_key(key): value for key, value in state_dict.items()}
+
+
+def _reg_keys_from_ema_read(state_dict: STATE_DICT_TYPE) -> STATE_DICT_TYPE:
+    """Inverse of :func:`_ema_read_targets`: give the loaded ``net_ema.*`` entries back their ``net.*`` names."""
+    return {_to_reg_key(key): value for key, value in state_dict.items()}
+
+
+def _check_ema_read_sources(
+    state_dict: STATE_DICT_TYPE,
+    metadata: Metadata,
+    keys_to_skip_loading: list[str],
+    checkpoint_path: str,
+    *,
+    require_every_source: bool,
+) -> None:
+    """Fail loudly before a ``load_ema_to_reg`` warm start that would leave regular weights at initial values.
+
+    ``state_dict`` holds the ``net_ema.*`` read targets: the model state dict after
+    :func:`_ema_read_targets` on the direct route, or the model's own ``net_ema.*`` entries on the
+    EMA-module route. Whatever ``strict_resume`` says, raise when:
+
+    * the checkpoint has no ``net_ema.*`` entries (saved without EMA);
+    * ``keys_to_skip_loading`` skips every ``net_ema.*`` target, so no EMA weight is read;
+    * none of the non-skipped ``net_ema.*`` targets exists in the checkpoint, so again no EMA weight is
+      read (a partial match, where only some targets are new, is allowed).
+
+    On both routes either case gives every regular weight an initial value: the direct route keeps the
+    model's initialization, and the EMA-module route copies its unread (initial) ``net_ema`` into ``net``.
+
+    With ``require_every_source`` (the direct route), also raise when a non-skipped ``net_ema.*`` target
+    is absent from the checkpoint: the direct read renames the loaded entries back to ``net.*`` before
+    ``load_state_dict``, so a regular weight DCP did not read is never reported as missing. Targets
+    matching ``keys_to_skip_loading`` (same substring rule as :class:`CustomLoadPlanner`) are
+    deliberately not read and keep their initial values, as on the EMA-module route.
+    """
+    hint = "Use a checkpoint saved with EMA, or set load_ema_to_reg=False to load its regular weights."
+    checkpoint = f"the checkpoint {checkpoint_path}" if checkpoint_path else "the checkpoint"
+    checkpoint_keys = metadata.state_dict_metadata
+    if not any(key.startswith(_EMA_PREFIX) for key in checkpoint_keys):
+        raise ValueError(
+            f"load_ema_to_reg=True, but {checkpoint} has no {_EMA_PREFIX}* entries "
+            f"(it was saved without EMA), so the regular weights would end up at their initial values. {hint}"
+        )
+    targets = [key for key in state_dict if key.startswith(_EMA_PREFIX)]
+    kept = [key for key in targets if not any(skip_key in key for skip_key in keys_to_skip_loading)]
+    if targets and not kept:
+        raise ValueError(
+            f"load_ema_to_reg=True with keys_to_skip_loading={keys_to_skip_loading} skips every "
+            f"{_EMA_PREFIX}* entry, so no EMA weight would be loaded from {checkpoint} and every regular "
+            "weight would end up at its initial value. Narrow keys_to_skip_loading, or set "
+            "load_ema_to_reg=False to load the regular weights."
+        )
+    missing = [key for key in kept if key not in checkpoint_keys]
+    if kept and len(missing) == len(kept):
+        # None of the non-skipped targets exists in the checkpoint (e.g. its only EMA layers are skipped and
+        # the remaining targets are new modules). With strict_resume=False DCP would read nothing, and the
+        # EMA-module route would then copy its initial net_ema over net. A partial match is still accepted.
+        raise ValueError(
+            f"load_ema_to_reg=True, but none of the {len(kept)} {_EMA_PREFIX}* targets left after "
+            f"keys_to_skip_loading={keys_to_skip_loading} exists in {checkpoint}, so no EMA weight would be "
+            "loaded and every regular weight would end up at its initial value. Narrow keys_to_skip_loading "
+            f"so at least one EMA weight is read. {hint}"
+        )
+    if not require_every_source:
+        return
+    if missing:
+        shown = ", ".join(missing[:10]) + (f", ... ({len(missing)} in total)" if len(missing) > 10 else "")
+        raise ValueError(
+            f"load_ema_to_reg=True, but {checkpoint} has no EMA source for these regular "
+            f"weights, which would keep their initial values: {shown}. Add them to keys_to_skip_loading if "
+            f"that is intended. {hint}"
+        )
+
+
 def _copy_ema_weights_to_reg(state_dict: STATE_DICT_TYPE) -> None:
     """Copy EMA weights to regular weights."""
     for sd_key in list(state_dict.keys()):
-        if sd_key.startswith("net."):
-            key_ema = "net_ema." + sd_key.removeprefix("net.")
+        if sd_key.startswith(_REG_PREFIX):
+            key_ema = _to_ema_key(sd_key)
             assert key_ema in state_dict, (
                 f"EMA key {key_ema} not found in state_dict. Ensure the model has net_ema submodule."
             )
@@ -772,17 +1485,32 @@ class CustomSavePlanner(dcp.DefaultSavePlanner):
 
 
 class DistributedCheckpointer(AbstractCheckpointer):
+    @property
+    def supports_data_loading_overlap(self) -> bool:
+        # Specialized loaders (e.g. distillation) override load and must opt in
+        # separately instead of inheriting a capability their signature lacks.
+        return type(self).load is DistributedCheckpointer.load
+
     CHECKPOINT_KEYS = ["model", "optim", "scheduler", "trainer", "dataloader"]
 
     def __init__(
         self,
         config_checkpoint: CheckpointConfig,
         config_job: JobConfig,
-        callbacks: Optional[callback.CallBackGroup] = None,
+        callbacks: Optional[CallBackGroup] = None,
         disable_async: bool = False,
     ):
         super().__init__(config_checkpoint, config_job, callbacks)
         self.config_checkpoint = config_checkpoint
+        # Completion notification for callers without a CallBackGroup: receives every finished save's receipt
+        # (synchronous saves and background saves alike, failures included) after the callbacks have seen it. An
+        # attribute, not a constructor argument: the constructor is the serialized `checkpoint.type` LazyCall and its
+        # signature is part of the six-YAML config oracle.
+        self.on_save_complete: Callable[[SaveDone], None] | None = None
+        self._reader_backend_keys: set[str] = set()
+        # Set by save_components() around the hand-over to the background writer, so the enqueued job carries the
+        # caller's iteration and latest-pointer decision instead of the trainer-component defaults.
+        self._component_save_hints: tuple[int, bool, tuple[str, ...]] | None = None
         if config_checkpoint.load_ema_to_reg and config_checkpoint.load_training_state:
             raise ValueError(
                 "load_ema_to_reg=True requires load_training_state=False. "
@@ -790,12 +1518,21 @@ class DistributedCheckpointer(AbstractCheckpointer):
                 "inconsistent checkpoint: the optimizer moments would track the original "
                 "reg-weight trajectory, not the EMA weights just copied in."
             )
+        self.ssd_stager: SSDStager | None = None
+        self.ssd_snapshot: SSDSnapshot | None = None
+        self.mapped_snapshot: MappedSnapshot | None = None
+        if config_checkpoint.dcp_staging_dir is not None and not config_checkpoint.dcp_async_mode_enabled:
+            raise ValueError("dcp_staging_dir requires dcp_async_mode_enabled=True.")
         if config_checkpoint.dcp_async_mode_enabled and not disable_async:
-            self.async_mode = AsyncMode.ASYNC_WITH_PINNED_MEM
+            self.async_mode = (
+                AsyncMode.ASYNC_WITH_SSD
+                if config_checkpoint.dcp_staging_dir is not None
+                else AsyncMode.ASYNC_WITH_PINNED_MEM
+            )
         else:
             self.async_mode = AsyncMode.DISABLED
 
-        if self.async_mode == AsyncMode.ASYNC_WITH_PINNED_MEM:
+        if self.async_mode != AsyncMode.DISABLED:
             # The background process group's TCPStore server lives on rank 0's node. Rank 0
             # reserves the port here and keeps it bound until its background process adopts the
             # socket, so nothing on the node can take the port in between; the port number is
@@ -852,7 +1589,7 @@ class DistributedCheckpointer(AbstractCheckpointer):
             # 1. Resume training from the latest checkpoint of the same model.
             # Use save_dirname (not load_dirname): latest_checkpoint.txt is written to the
             # save bucket, which may differ from the load bucket used only for warm-start.
-            source = self._same_job_load_source(os.path.join(self.save_dirname, latest_checkpoint_file))
+            source = self._complete_same_job_source(latest_checkpoint_file)
             resume_keys.extend(self.CHECKPOINT_KEYS)
 
         elif self.load_path and not str(self.load_path).endswith(".pt"):
@@ -889,19 +1626,334 @@ class DistributedCheckpointer(AbstractCheckpointer):
         resume_keys = self._filter_resume_keys(set(resume_keys), self.CHECKPOINT_KEYS, source)
         return resume_keys, source
 
-    @misc.timer("checkpoint loading")
+    def _checkpoint_location(self, checkpoint_file: str) -> str:
+        """The directory a save writes into: a name under ``save_dirname`` (the trainer's ``iter_*``/``epoch_*``), or a
+        complete location a component-level caller chose itself -- on this checkpointer's save store. The shard
+        writer, the per-rank pickles and the markers all come from that store (its credentials, its backend), so a
+        complete location must match it: ``s3://`` only with ``save_to_object_store`` enabled, a local absolute path
+        only without it."""
+        if checkpoint_file.startswith("s3://"):
+            if not self.save_to_object_store:
+                raise ValueError(
+                    f"{checkpoint_file!r} is an object-store location, but this checkpointer saves to the local "
+                    "filesystem; enable save_to_object_store or pass a local location"
+                )
+            return checkpoint_file
+        if os.path.isabs(checkpoint_file):
+            if self.save_to_object_store:
+                raise ValueError(
+                    f"{checkpoint_file!r} is a local location, but this checkpointer saves to the object store "
+                    f"(bucket {self.config_checkpoint.save_to_object_store.bucket}); pass an s3:// location"
+                )
+            return checkpoint_file
+        return os.path.join(self.save_dirname, checkpoint_file)
+
+    def _marker_backend_key(self, location: str) -> str | None:
+        return self.save_s3_backend_key if location.startswith("s3://") else None
+
+    def _write_checkpoint_marker(self, checkpoint_file: str, name: str, content: dict[str, Any]) -> None:
+        location = self._checkpoint_location(checkpoint_file)
+        path = os.path.join(location, name)
+        backend_key = self._marker_backend_key(location)
+        if backend_key is None:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+        easy_io.dump(content, path, file_format="json", backend_key=backend_key)
+
+    def _remove_checkpoint_marker(self, checkpoint_file: str, name: str) -> None:
+        location = self._checkpoint_location(checkpoint_file)
+        path = os.path.join(location, name)
+        backend_key = self._marker_backend_key(location)
+        if easy_io.exists(path, backend_key=backend_key):
+            easy_io.remove(path, backend_key=backend_key)
+
+    def _reader_backend_key(self, location: str, object_store: "ObjectStoreConfig | None") -> str | None:
+        """The easy_io backend for reading small files of ``location``: this checkpointer's save store, or a backend
+        registered for another store's credentials when a reader names one (``object_store``)."""
+        if not location.startswith("s3://"):
+            return None
+        if object_store is None:
+            return self.save_s3_backend_key
+        key = f"_ckpt_s3_reader_{hashlib.md5(f'{object_store.bucket}|{object_store.credentials}'.encode()).hexdigest()[:12]}"
+        if key not in self._reader_backend_keys:
+            easy_io.set_s3_backend(
+                key=key, backend_args={"backend": "s3", "s3_credential_path": object_store.credentials}
+            )
+            self._reader_backend_keys.add(key)
+        return key
+
+    def _read_location(self, location: str, object_store: "ObjectStoreConfig | None") -> str:
+        """A location to read from: a name under ``save_dirname``, or any complete location (reads may address another
+        store when they name its credentials; the save-store rule of ``_checkpoint_location`` is for writes)."""
+        if location.startswith("s3://") or os.path.isabs(location):
+            return location
+        return os.path.join(self.save_dirname, location)
+
+    def _read_checkpoint_marker(
+        self, checkpoint_file: str, name: str, *, object_store: "ObjectStoreConfig | None" = None
+    ) -> dict[str, Any] | None:
+        location = self._read_location(checkpoint_file, object_store)
+        path = os.path.join(location, name)
+        backend_key = self._reader_backend_key(location, object_store)
+        if not easy_io.exists(path, backend_key=backend_key):
+            return None
+        content = easy_io.load(path, file_format="json", backend_key=backend_key)
+        return content if isinstance(content, dict) else None
+
+    def _recorded_components(self, source: CheckpointLoadSource) -> list[str] | None:
+        """The components a checkpoint's completion marker records, or None when it has no marker.
+
+        Raises ValueError for a damaged marker (not a non-empty list of component directory names), so the
+        checkpoint counts as unusable instead of skipping the per-component checks.
+        """
+        marker = os.path.join(source.path, COMPLETION_MARKER)
+        if not easy_io.exists(marker, backend_key=source.backend_key):
+            return None
+        content = easy_io.load(marker, file_format="json", backend_key=source.backend_key)
+        components = content.get("components") if isinstance(content, dict) else None
+        if (
+            not isinstance(components, list)
+            or not components
+            or not all(isinstance(c, str) and c and "/" not in c for c in components)
+        ):
+            raise ValueError(f"{COMPLETION_MARKER} does not list the checkpoint's components: {content!r}")
+        return sorted(components)
+
+    def _dataloader_pickle_to_load(self, dataloader_dir: str, source: CheckpointLoadSource) -> str | None:
+        """This rank's dataloader pickle in ``dataloader_dir``, or None when it has none to load.
+
+        A rank at or above the world size the completion marker records did not write this save: a ``rank_<rank>.pkl``
+        there is an older, larger run's leftover (the resume check ignores it too), so it is never loaded.
+        """
+        rank = dist.get_rank()
+        saved_ranks = self._recorded_world_size(source)
+        if saved_ranks is not None and rank >= saved_ranks:
+            log.info(
+                f"No dataloader checkpoint for rank {rank}: the save at {source.path} had {saved_ranks} ranks",
+                rank0_only=False,
+            )
+            return None
+        path = os.path.join(dataloader_dir, f"rank_{rank}.pkl")
+        if not easy_io.exists(path, backend_key=source.backend_key):
+            log.info(f"No dataloader checkpoint found at {path}", rank0_only=False)
+            return None
+        return path
+
+    def _recorded_world_size(self, source: CheckpointLoadSource) -> int | None:
+        """The number of ranks that wrote the checkpoint, from its completion marker (None: not recorded)."""
+        marker = os.path.join(source.path, COMPLETION_MARKER)
+        if not easy_io.exists(marker, backend_key=source.backend_key):
+            return None
+        value = easy_io.load(marker, file_format="json", backend_key=source.backend_key).get("world_size")
+        return int(value) if isinstance(value, int) and value > 0 else None
+
+    def _checkpoint_problem(self, source: CheckpointLoadSource, layout: list[str] | None = None) -> str | None:
+        """Why the checkpoint at ``source`` cannot be resumed from, or None when it can.
+
+        * A checkpoint the wall-clock retention started deleting (``wall_clock_deleting.json``) is never used.
+        * Its components are the ones its completion marker records. Without a marker (a save that did not
+          finish, or one written before the marker existed) they are ``layout`` when the caller knows the run's
+          layout from another checkpoint's marker, else the standard ``model / optim / scheduler / trainer``
+          (distillation: ``model``, ``trainer`` and at least one ``optim_*`` and ``scheduler_*``).
+        * Every component needs its DCP ``.metadata`` (written only after all ranks wrote their shards), and every
+          shard file that ``.metadata`` references must exist and reach the furthest byte it references.
+        * A missing path or an unreadable marker / ``.metadata`` makes the checkpoint unusable; any other error
+          (credentials, network) is raised.
+        """
+        key = source.backend_key
+        try:
+            if easy_io.exists(os.path.join(source.path, DELETING_MARKER), backend_key=key):
+                return f"deletion in progress ({DELETING_MARKER})"
+            if easy_io.exists(os.path.join(source.path, SAVING_MARKER), backend_key=key):
+                return f"a save into this directory did not finish ({SAVING_MARKER})"
+            components = self._recorded_components(source)
+            if components is None:
+                present = {str(n).strip("/").rsplit("/", 1)[-1] for n in easy_io.list_dir(source.path, backend_key=key)}
+                present.discard("dataloader")
+                if layout is not None:
+                    components = list(layout)
+                elif any(n.startswith(("optim_", "scheduler_")) for n in present):
+                    # Distillation saves one optimizer and one scheduler per network, under the same key
+                    # (optim_net + scheduler_net, optim_fake_score + scheduler_fake_score, ...), after model and
+                    # trainer, optimizers first. A save killed part-way leaves an unpaired or missing key.
+                    components = sorted(present)
+                    optims = {n.removeprefix("optim_") for n in present if n.startswith("optim_")}
+                    scheds = {n.removeprefix("scheduler_") for n in present if n.startswith("scheduler_")}
+                    if not optims or optims != scheds:
+                        return f"optimizer / scheduler components do not pair up (found {components})"
+                    for required in ("model", "trainer"):
+                        if required not in present:
+                            return f"no {required} component (found {components})"
+                else:
+                    components = ["model", "optim", "scheduler", "trainer"]
+            missing = [
+                c for c in components if not easy_io.exists(os.path.join(source.path, c, ".metadata"), backend_key=key)
+            ]
+            if missing:
+                return f"no .metadata for {missing}"
+            saved_rng_ranks: set[int] = set()
+            for component in components:
+                part = os.path.join(source.path, component)
+                metadata = self.get_storage_reader(part, source).read_metadata()
+                if component == "trainer":
+                    for fqn in metadata.state_dict_metadata or {}:
+                        match = re.match(r"rng_state_(\d+)(?:\.|$)", str(fqn))
+                        if match:
+                            saved_rng_ranks.add(int(match[1]))
+                needed: dict[str, int] = {}  # shard file -> furthest byte .metadata places in it
+                for info in (metadata.storage_data or {}).values():
+                    needed[info.relative_path] = max(needed.get(info.relative_path, 0), info.offset + info.length)
+                files = {
+                    str(n).rsplit("/", 1)[-1] for n in easy_io.list_dir_or_file(part, list_dir=False, backend_key=key)
+                }
+                lost = sorted(set(needed) - files)
+                if lost:
+                    return f"{component}: {len(lost)} of {len(needed)} shard files missing"
+                names = sorted(needed)
+                with ThreadPoolExecutor(max_workers=_SIZE_CHECK_WORKERS) as pool:
+                    sizes = pool.map(lambda n: easy_io.size(os.path.join(part, n), backend_key=key), names)
+                    for name, have in zip(names, sizes):
+                        if have < needed[name]:
+                            return f"{component}/{name}: {have} bytes, .metadata needs {needed[name]}"
+            # Optional per-rank dataloader state: resume unpickles every file present, so a cut-short one is fatal.
+            dataloader = os.path.join(source.path, "dataloader")
+            try:
+                pickles = [
+                    str(n).rsplit("/", 1)[-1]
+                    for n in easy_io.list_dir_or_file(dataloader, list_dir=False, backend_key=key)
+                ]
+            except FileNotFoundError:
+                pickles = []
+            if pickles:
+                # Per-rank state must be there for every rank that saved: the world size the completion marker
+                # records, else (older checkpoints) the ranks whose RNG state the trainer component holds.
+                ranks = sorted(int(m[1]) for m in (re.fullmatch(r"rank_(\d+)\.pkl", n) for n in pickles) if m)
+                recorded = self._recorded_world_size(source)
+                expected = (
+                    recorded
+                    or len(saved_rng_ranks)  # every rank saves rng_state_<rank> into trainer/
+                    or (max(ranks) + 1 if ranks else 0)
+                )
+                lost = sorted(set(range(expected)) - set(ranks))
+                if lost:
+                    return f"dataloader: no rank_*.pkl for ranks {lost[:8]} of {expected}"
+                if recorded:
+                    # A save with fewer ranks into a directory that held a larger run's checkpoint (replay after a
+                    # fallback) leaves the higher ranks' old pickles behind. Resume never reads them, so only the
+                    # ranks that wrote this save are checked.
+                    pickles = [
+                        n for n in pickles if not (m := re.fullmatch(r"rank_(\d+)\.pkl", n)) or int(m[1]) < recorded
+                    ]
+            for name in pickles:
+                data = easy_io.get(os.path.join(dataloader, name), backend_key=key)
+                try:  # walk the opcode stream without building any object; a cut-short stream never reaches STOP
+                    for _ in pickletools.genops(data):
+                        pass
+                except ValueError:
+                    return f"dataloader/{name} is cut short"
+        except (FileNotFoundError, NotADirectoryError, KeyError, ValueError, EOFError, pickle.UnpicklingError) as error:
+            return f"unreadable ({type(error).__name__}: {error})"
+        return None
+
+    def _extra_checkpoint_problem(self, source: CheckpointLoadSource) -> str | None:
+        """Extra requirement a subclass places on any checkpoint (pointer target or fallback) before resuming from
+        it (None: no objection)."""
+        del source
+        return None
+
+    def _complete_same_job_source(self, latest_checkpoint_file: str) -> CheckpointLoadSource:
+        """Pick the same-job resume checkpoint on rank 0 only and share the choice (or the error) with every rank, so
+        a large job checks the checkpoint once instead of once per rank."""
+        if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() == 1:
+            source = self._select_complete_same_job_source(latest_checkpoint_file)
+            self.resumed_checkpoint_path = source.path
+            return source
+        choice: list[Any] = [None]
+        if dist.get_rank() == 0:
+            try:
+                choice[0] = self._select_complete_same_job_source(latest_checkpoint_file)
+            except Exception as error:  # noqa: BLE001 - re-raised on every rank below
+                choice[0] = RuntimeError(f"{type(error).__name__}: {error}")
+        dist.broadcast_object_list(choice, src=0)
+        if isinstance(choice[0], Exception):
+            raise choice[0]
+        # Retention (wall_clock_checkpoint._safe_to_delete) never deletes the checkpoint this run resumed from,
+        # which after a fallback is not the one latest_checkpoint.txt names.
+        self.resumed_checkpoint_path = choice[0].path
+        return choice[0]
+
+    def _select_complete_same_job_source(self, latest_checkpoint_file: str) -> CheckpointLoadSource:
+        """Load source for same-job resume: the checkpoint ``latest_checkpoint.txt`` names if it can be resumed
+        from, else the newest complete checkpoint of the same kind (``iter_*`` / ``epoch_*``) before it.
+
+        ``latest_checkpoint.txt`` is only rewritten after a save has finished, so it normally names a complete
+        checkpoint. It can still name an unusable one when that checkpoint lost files afterwards (a partial copy,
+        a retention or cleanup job, an interrupted delete). Loading it would then fail deep inside DCP on every
+        restart; falling back keeps an automatic resubmit making progress and says so in the log.
+        """
+        source = self._same_job_load_source(os.path.join(self.save_dirname, latest_checkpoint_file))
+        try:
+            layout = self._recorded_components(source)
+        except (FileNotFoundError, KeyError, ValueError):
+            layout = None
+        problem = self._checkpoint_problem(source, layout) or self._extra_checkpoint_problem(source)
+        if problem is None:
+            return source
+        log.warning(
+            f"Checkpoint {source.path} named by latest_checkpoint.txt cannot be resumed from: {problem}. "
+            "Looking for the newest complete checkpoint before it.",
+            rank0_only=False,
+        )
+        match = _CHECKPOINT_DIR_RE.match(latest_checkpoint_file.strip("/"))
+        if match is None:
+            raise RuntimeError(
+                f"Checkpoint {source.path} is unusable ({problem}) and its name does not allow a fallback."
+            )
+        kind, number = match["kind"], int(match["number"])
+        candidates = []
+        try:
+            names = list(easy_io.list_dir(self.save_dirname, backend_key=source.backend_key))
+        except FileNotFoundError:
+            names = []
+        for name in names:
+            other = _CHECKPOINT_DIR_RE.match(str(name).strip("/").rsplit("/", 1)[-1])
+            if other is not None and other["kind"] == kind and int(other["number"]) < number:
+                candidates.append((int(other["number"]), other.group(0)))
+        for _, name in sorted(candidates, reverse=True):
+            candidate = self._same_job_load_source(os.path.join(self.save_dirname, name))
+            reason = self._checkpoint_problem(candidate, layout) or self._extra_checkpoint_problem(candidate)
+            if reason is None:
+                log.critical(f"Resuming from {candidate.path} instead of {source.path}.", rank0_only=False)
+                return candidate
+            log.warning(f"Skipping {candidate.path}: {reason}.", rank0_only=False)
+        raise RuntimeError(
+            f"Checkpoint {source.path} named by latest_checkpoint.txt is unusable ({problem}) and none of the "
+            f"{len(candidates)} earlier {kind}_* checkpoints in {self.save_dirname} is complete."
+        )
+
+    @timer("checkpoint loading")
     def load(
         self,
-        model: ImaginaireModel,
+        model: ModelStatePort,
         optimizer: torch.optim.Optimizer | None = None,
         scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
         grad_scaler: torch.amp.GradScaler | None = None,
+        *,
+        on_data_state_loaded: Callable[[int], None] | None = None,
     ) -> int:
         if self.callbacks is not None:
             self.callbacks.on_load_checkpoint_start(model)
 
         resume_keys, source = self.keys_to_resume_during_load()
-        resume_keys = sorted(resume_keys)
+        # Opt-in overlap restores the real resume position and sampler cursor
+        # before starting workers. Never infer an iteration from a checkpoint path.
+        resume_keys = sorted(
+            resume_keys,
+            key=lambda key: (
+                (key not in {"trainer", "dataloader"}, key) if on_data_state_loaded is not None else (False, key)
+            ),
+        )
+        data_startup_pending = on_data_state_loaded
+        loaded_trainer_state: dict[str, Any] = {}
         log.critical(f"Resuming ckpt {source} with keys: {resume_keys}")
 
         iteration = 0
@@ -911,6 +1963,10 @@ class DistributedCheckpointer(AbstractCheckpointer):
             self._check_checkpoint_exists(source)
 
             for key in resume_keys:
+                if key not in {"trainer", "dataloader"} and data_startup_pending is not None:
+                    log.info(f"Checkpoint data state restored at iteration {iteration}; starting batch prefetch.")
+                    data_startup_pending(iteration)
+                    data_startup_pending = None
                 dist.barrier()
 
                 cur_key_ckpt_full_path = os.path.join(source.path, key)
@@ -943,17 +1999,49 @@ class DistributedCheckpointer(AbstractCheckpointer):
                     log.info("- Loading the model...")
                     _model_wrapper = ModelWrapper(model)
                     _state_dict = _model_wrapper.state_dict()
-                    dcp.load(
+                    # EMA weights requested for a model built without the EMA module (ema.enabled=False,
+                    # e.g. a sample-only / evaluation read): read the checkpoint's net_ema.* straight into
+                    # the regular parameters instead of building an fp32 EMA copy just to copy from it.
+                    # Warm start only, for the same reason as the EMA->reg copy below.
+                    read_ema_into_reg = (
+                        self.config_checkpoint.load_ema_to_reg
+                        and source.warm_start
+                        and not any(k.startswith(_EMA_PREFIX) for k in _state_dict)
+                    )
+                    checkpoint_metadata = storage_reader.read_metadata() if source.warm_start else None
+                    if read_ema_into_reg:
+                        log.info("load_ema_to_reg: model has no net_ema; reading net_ema.* into net.* directly.")
+                        _state_dict = _ema_read_targets(_state_dict)
+                    if self.config_checkpoint.load_ema_to_reg and checkpoint_metadata is not None:
+                        # Refuse an EMA read that would leave every regular weight at an initial value
+                        # (checkpoint without EMA, or every net_ema.* skipped), on both routes. The direct
+                        # route also needs every non-skipped source: a net.* weight it does not read is
+                        # never reported missing below, because its key is renamed back first.
+                        _check_ema_read_sources(
+                            _state_dict,
+                            checkpoint_metadata,
+                            keys_to_skip_loading,
+                            cur_key_ckpt_full_path,
+                            require_every_source=read_ema_into_reg,
+                        )
+                    # Warm-starting a model whose gen-tower attention has more KV heads than the
+                    # checkpoint's (e.g. GQA -> MHA): load the old shapes, expand them below.
+                    kv_n_rep_by_fqn = (
+                        _swap_in_checkpoint_kv_head_shapes(_state_dict, checkpoint_metadata, keys_to_skip_loading)
+                        if checkpoint_metadata is not None
+                        else {}
+                    )
+                    load_dcp_state_dict(
                         _state_dict,
                         storage_reader=storage_reader,
                         planner=load_planner,
                         no_dist=True,
+                        dedup=self.config_checkpoint.dcp_load_dedup,
                     )
-                    if self.config_checkpoint.dcp_load_dedup:
-                        # Fill in the reads the planner dropped by broadcasting from each leaf's
-                        # single reader. Must run before the EMA copy and load_state_dict below.
-                        _broadcast_state_dict(_state_dict, global_rank)
-                    if self.config_checkpoint.load_ema_to_reg and source.warm_start:
+                    _expand_loaded_kv_heads(_state_dict, kv_n_rep_by_fqn, model)
+                    if read_ema_into_reg:
+                        _state_dict = _reg_keys_from_ema_read(_state_dict)
+                    elif self.config_checkpoint.load_ema_to_reg and source.warm_start:
                         # The model has both net.* and net_ema.* submodules, so _state_dict
                         # contains both sets of keys after dcp.load(). Copy EMA weights into
                         # regular model weights so we can warm-start from EMA (and reset EMA
@@ -978,16 +2066,18 @@ class DistributedCheckpointer(AbstractCheckpointer):
                 elif key == "optim":
                     log.info("- Loading the optimizer...")
                     _state_dict = optimizer.state_dict()
-                    dcp.load(
+                    _prepare_optimizer_state_dict_for_load(
+                        optimizer,
+                        _state_dict,
+                        storage_reader.read_metadata().state_dict_metadata.keys(),
+                    )
+                    load_dcp_state_dict(
                         _state_dict,
                         storage_reader=storage_reader,
                         planner=load_planner,
                         no_dist=True,
+                        dedup=self.config_checkpoint.dcp_load_dedup,
                     )
-                    if self.config_checkpoint.dcp_load_dedup:
-                        # Fill in the reads the planner dropped by broadcasting from each leaf's
-                        # single reader. Must run before load_state_dict below.
-                        _broadcast_state_dict(_state_dict, global_rank)
                     optimizer.load_state_dict(_state_dict)
 
                 elif key == "scheduler":
@@ -1017,6 +2107,8 @@ class DistributedCheckpointer(AbstractCheckpointer):
                     )
                     if rng_key_exists:
                         _state_dict[rng_key] = get_rand_state_dict()
+                    if "dataset_exposure" in metadata.state_dict_metadata:
+                        _state_dict["dataset_exposure"] = ""
 
                     dcp.load(
                         _state_dict,
@@ -1026,6 +2118,7 @@ class DistributedCheckpointer(AbstractCheckpointer):
                     )
                     grad_scaler.load_state_dict(_state_dict["grad_scaler"])
                     iteration = _state_dict["iteration"]
+                    loaded_trainer_state = _state_dict
                     if rng_key_exists:
                         restore_rand_state(_state_dict[rng_key], cur_key_ckpt_full_path, rng_key)
 
@@ -1037,11 +2130,15 @@ class DistributedCheckpointer(AbstractCheckpointer):
                         )
                         continue
 
-                    rank = dist.get_rank()
-                    dataloader_pkl_path = os.path.join(cur_key_ckpt_full_path, f"rank_{rank}.pkl")
-                    if not easy_io.exists(dataloader_pkl_path, backend_key=source.backend_key):
-                        log.info(f"No dataloader checkpoint found at {dataloader_pkl_path}", rank0_only=False)
-                        continue
+                    dataloader_pkl_path = self._dataloader_pickle_to_load(cur_key_ckpt_full_path, source)
+                    if dataloader_pkl_path is None:
+                        # A rank this save did not write (more ranks now): a saved rank's state, when the handler
+                        # accepts one (``accepts_other_rank_state``); any other handler starts the rank from scratch.
+                        rank = dist.get_rank()
+                        dataloader_pkl_path = self._other_rank_dataloader_state(cur_key_ckpt_full_path, rank, source)
+                        if dataloader_pkl_path is None:
+                            log.info(f"No dataloader checkpoint found for rank {rank}", rank0_only=False)
+                            continue
 
                     log.info(f"- Loading the dataloader {cur_key_ckpt_full_path}...", rank0_only=False)
                     _state_dict = self._load_pkl(dataloader_pkl_path, source.backend_key)
@@ -1053,13 +2150,15 @@ class DistributedCheckpointer(AbstractCheckpointer):
                     raise ValueError(f"Invalid key: {key}. not support to resume.")
 
             if self.callbacks is not None and resume_keys:
-                # Note that this callback is never used in the codebase.
-                self.callbacks.on_load_checkpoint(model, state_dict={})
+                # Restore callback-owned trainer state only when the trainer component was resumed.
+                self.callbacks.on_load_checkpoint(model, state_dict=loaded_trainer_state)
             log.info(f"Loaded checkpoint from {source} in iteration {iteration}")
 
         else:
             log.info("Training from scratch.")
 
+        if data_startup_pending is not None:
+            data_startup_pending(iteration)
         torch.cuda.empty_cache()
 
         if self.callbacks is not None:
@@ -1068,6 +2167,53 @@ class DistributedCheckpointer(AbstractCheckpointer):
             )
         return iteration
 
+    def _checkpoint_async(self, checkpoint_file: str, state_dict: dict[str, tuple[Any, str]]) -> None:
+        if self.async_mode == AsyncMode.ASYNC_WITH_PINNED_MEM:
+            self._checkpoint_async_with_pinned_memory(checkpoint_file, state_dict)
+            return
+        assert self.async_mode == AsyncMode.ASYNC_WITH_SSD
+        error: Exception | None = None
+        try:
+            if self.ssd_stager is None:
+                assert self.config_checkpoint.dcp_staging_dir is not None
+                self.ssd_stager = SSDStager(
+                    self.config_checkpoint.dcp_staging_dir,
+                    int(os.environ["LOCAL_RANK"]),
+                    self.config_checkpoint.dcp_staging_chunk_bytes,
+                )
+            # State aliases live model/optimizer buffers. Finish the full disk snapshot
+            # before training can mutate any of them, including updates on a caller stream.
+            self.staging_stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(self.staging_stream):
+                self.ssd_snapshot = self.ssd_stager.stage(state_dict)
+        except Exception as exc:
+            error = exc
+            log.error(f"SSD checkpoint staging failed: {exc}", rank0_only=False)
+        # All ranks reach save together. Do not enqueue a partial distributed snapshot
+        # when one node runs out of disk or fails to copy a tensor.
+        failed = torch.tensor(int(error is not None), device=torch.cuda.current_device())  # []
+        dist.all_reduce(failed, op=dist.ReduceOp.MAX)
+        if failed.item():
+            if self.ssd_snapshot is not None:
+                self.ssd_snapshot.cleanup()
+                self.ssd_snapshot = None
+            raise RuntimeError("SSD checkpoint staging failed on at least one rank.") from error
+        self._enqueue_save(self.ssd_snapshot, checkpoint_file)
+        self.checkpoint_in_progress = True
+        log.info(f"Staged immutable SSD checkpoint and submitted background upload: {checkpoint_file}")
+
+    def _enqueue_save(self, staged: Any, checkpoint_file: str) -> None:
+        """Hand a staged save to the background writer: the trainer's bare tuple, or a :class:`ComponentSaveJob` when
+        :meth:`save_components` set the iteration and latest-pointer hints for this save."""
+        hints = getattr(self, "_component_save_hints", None)
+        if hints is None:
+            self.mp_queue_send.put_nowait((staged, checkpoint_file))
+            return
+        iteration, update_latest, pickled_keys = hints
+        self.mp_queue_send.put_nowait(
+            ComponentSaveJob(staged, checkpoint_file, iteration, update_latest, tuple(pickled_keys))
+        )
+
     def _checkpoint_async_with_pinned_memory(
         self, checkpoint_file: str, state_dict: Dict[str, Tuple[Any, str]]
     ) -> None:
@@ -1075,6 +2221,18 @@ class DistributedCheckpointer(AbstractCheckpointer):
 
         from torch.distributed._state_dict_utils import _copy_state_dict, _create_cpu_state_dict
 
+        if self.cpu_offload_state_dict is not None:
+            # The pinned template is allocated from the first save and reused; PyTorch's copier requires an identical
+            # container structure. A component-level caller can change it between saves (a model-only cadence save
+            # followed by a full emergency save, lazily created optimizer state), so rebuild rather than fail the
+            # save that matters most. The previous async save has been joined by the caller, so nothing in flight
+            # references the old buffer.
+            mismatch = checkpoint_structure_mismatch(state_dict, self.cpu_offload_state_dict)
+            if mismatch is not None:
+                log.warning(
+                    f"Rebuilding the async checkpoint staging memory because its state structure changed: {mismatch}"
+                )
+                self.cpu_offload_state_dict = None
         if self.cpu_offload_state_dict is None:
             _check_staging_shared_memory(state_dict)
             log.info(f"Preparing the CPU memory for staging")
@@ -1095,7 +2253,7 @@ class DistributedCheckpointer(AbstractCheckpointer):
         self.staging_stream.synchronize()
         log.info(f"Staging the state_dict in CPU memory completed")
 
-        self.mp_queue_send.put_nowait((self.cpu_offload_state_dict, self.staging_ckpt_file))
+        self._enqueue_save(self.cpu_offload_state_dict, self.staging_ckpt_file)
         self.checkpoint_in_progress = True
         log.info(f"Submitted checkpoint to background process")
 
@@ -1108,13 +2266,25 @@ class DistributedCheckpointer(AbstractCheckpointer):
         result and dispatches it, and the other then has nothing left to do.
         """
         log.info(f"Received checkpoint save result: {save_done}")
+        if self.ssd_snapshot is not None:
+            self.ssd_snapshot.cleanup()
+            self.ssd_snapshot = None
 
+        if save_done.succeeded and self._pending_checkpoint_name is not None:
+            self.last_saved_checkpoint_name = self._pending_checkpoint_name
         if self.callbacks is not None and save_done.succeeded:
             self.callbacks.on_save_checkpoint_success(
                 iteration=save_done.iteration, elapsed_time=save_done.elapsed_time
             )
+        self._notify_save_complete(save_done)
         self.checkpoint_in_progress = False
         return save_done.succeeded
+
+    def _notify_save_complete(self, save_done: SaveDone) -> None:
+        """Deliver a finished save's receipt to ``on_save_complete``, when a caller installed one."""
+        notify = getattr(self, "on_save_complete", None)
+        if notify is not None:
+            notify(save_done)
 
     def poll_async_save(self) -> None:
         """Confirm a background save that has already finished, without waiting for one that has not.
@@ -1150,7 +2320,7 @@ class DistributedCheckpointer(AbstractCheckpointer):
         place, and the same iteration, as before this poll existed.
         """
         if (
-            self.async_mode != AsyncMode.ASYNC_WITH_PINNED_MEM
+            self.async_mode == AsyncMode.DISABLED
             or not self.checkpoint_in_progress
             or self.deferred_save_failure is not None
         ):
@@ -1186,7 +2356,7 @@ class DistributedCheckpointer(AbstractCheckpointer):
         arrives here at the same iteration; :meth:`poll_async_save` defers failures it
         picked up mid-step rather than raising off-step.
         """
-        assert self.async_mode == AsyncMode.ASYNC_WITH_PINNED_MEM, "Async mode must be AsyncMode.ASYNC_WITH_PINNED_MEM"
+        assert self.async_mode != AsyncMode.DISABLED, "Async checkpointing must be enabled"
 
         if not self.checkpoint_in_progress:
             return
@@ -1228,18 +2398,52 @@ class DistributedCheckpointer(AbstractCheckpointer):
         self,
         checkpoint_path: str,
         source: CheckpointLoadSource,
-    ) -> Union[S3StorageReader, SafeFileSystemReader]:
+    ) -> Union[S3StorageReader, FileSystemReader]:
         if source.uses_object_store:
             return S3StorageReader(
                 credential_path=source.object_store.credentials,
                 path=checkpoint_path,
                 enable_gcs_patch_in_boto3=self.config_checkpoint.enable_gcs_patch_in_boto3,
             )
-        return SafeFileSystemReader(checkpoint_path)
+        return FileSystemReader(checkpoint_path)
+
+    def _other_rank_dataloader_state(self, directory: str, rank: int, source: CheckpointLoadSource) -> str | None:
+        """For a rank added since the checkpoint (more ranks now): a saved rank's state, if the handler accepts one.
+
+        Only a handler with ``accepts_other_rank_state`` (one that can resume approximately from
+        that rank's progress) gets one; any other handler starts the new rank from scratch as before.
+        """
+        handler = getattr(_DataloaderWrapper(self.callbacks), "_callback", None)
+        if not getattr(handler, "accepts_other_rank_state", False):
+            return None
+        first = os.path.join(directory, "rank_0.pkl")
+        if not easy_io.exists(first, backend_key=source.backend_key):
+            return None
+        saved_world_size = int(self._load_pkl(first, source.backend_key).get("world_size", 1))
+        path = os.path.join(directory, f"rank_{rank % max(saved_world_size, 1)}.pkl")
+        log.info(f"Dataloader state of a new rank {rank}: resuming approximately from {path}", rank0_only=False)
+        return path if easy_io.exists(path, backend_key=source.backend_key) else None
+
+    @staticmethod
+    def _raise_if_any_rank_failed(error: Exception | None, context: str) -> None:
+        """Agree across ranks on a rank-local outcome; raise on every rank when any rank failed.
+
+        Mirrors the SSD staging check: the flag travels on the process group's device (a NCCL group needs a CUDA
+        tensor), and a single process just re-raises its own error.
+        """
+        if dist.is_initialized():
+            device = torch.cuda.current_device() if torch.cuda.is_available() else "cpu"
+            failed = torch.tensor(int(error is not None), device=device)  # []
+            dist.all_reduce(failed, op=dist.ReduceOp.MAX)
+            if failed.item():
+                raise RuntimeError(f"{context} failed on at least one rank") from error
+            return
+        if error is not None:
+            raise RuntimeError(f"{context} failed") from error
 
     def _save_as_pkl(self, obj: Any, output_dir: str) -> None:
         """Save per-rank Python checkpoint state such as no-replace dataloader progress."""
-        rank = dist.get_rank()
+        rank = dist.get_rank() if dist.is_initialized() else 0
         path = os.path.join(output_dir, f"rank_{rank}.pkl")
         easy_io.dump(
             obj,
@@ -1252,44 +2456,92 @@ class DistributedCheckpointer(AbstractCheckpointer):
     def _load_pkl(self, path: str, backend_key: str | None) -> Any:
         """Load per-rank Python checkpoint state written by :meth:`_save_as_pkl`.
 
-        The file is unpickled without resolving any globals, so only builtin containers and scalars load,
-        which is all that dataloader progress state holds.
+        The file is unpickled without resolving any globals, so only builtin containers and scalars load, which is
+        all that dataloader progress state holds.
         """
-        data = easy_io.load(path, file_format="byte", backend_key=backend_key)
+        data = easy_io.get(path, backend_key=backend_key)
         try:
-            return safe_loads(data)
+            return safe_loads(bytes(data))
         except Exception as e:
             raise ValueError(f"Refusing to load checkpoint state 'dataloader' from '{path}': {e}") from e
 
-    def save_state_dict_worker(self, to_save_dict: Dict[str, Tuple[Any, str]], checkpoint_file: str) -> None:
+    def _mark_save_started(self, checkpoint_file: str, components: list[str]) -> None:
+        """Rank 0 marks the directory as being written; every rank waits for the mark before writing anything.
+
+        A save into a directory that already holds a checkpoint (e.g. after a fallback resume) overwrites files
+        in place while the old .metadata and completion marker are still there. The mark stays until the whole
+        save is in, so resume never takes a half-replaced checkpoint.
+        """
+        error: Exception | None = None
+        if distributed.is_rank0():
+            try:
+                self._write_checkpoint_marker(checkpoint_file, SAVING_MARKER, {"components": components})
+            except Exception as exc:
+                error = exc
+                log.error(f"saving marker for {checkpoint_file} could not be written: {exc}", rank0_only=False)
+        # The agreement is the wait for the mark (a collective): a failed write raises on every rank instead of
+        # leaving the peers in a barrier rank 0 never reaches.
+        self._raise_if_any_rank_failed(error, f"saving marker for {checkpoint_file}")
+
+    def save_state_dict_worker(
+        self,
+        to_save_dict: Dict[str, Tuple[Any, str]],
+        checkpoint_file: str,
+        *,
+        update_latest: bool = True,
+        pickled_keys: Collection[str] = ("dataloader",),
+    ) -> None:
+        """Write every component of one save, then commit it: completion marker, saving marker removed, and -- unless
+        the caller keeps the pointer to itself (``update_latest=False``, a component-level save whose own transaction
+        decides what is latest) -- ``latest_checkpoint.txt``. ``pickled_keys`` are written as per-rank pickles instead
+        of DCP components and left out of the completion record: the trainer's ``dataloader`` by default, nothing for a
+        component-level save (its pickles were written before the hand-over, and a DCP component may carry any name)."""
+        self._mark_save_started(checkpoint_file, sorted(to_save_dict))
         for key, (v, full_checkpoint_path) in to_save_dict.items():
-            if key == "dataloader":
+            if key in pickled_keys:
                 self._save_as_pkl(v, full_checkpoint_path)
             else:
                 storage_writer = self.get_storage_writer(full_checkpoint_path)
+                if self.mapped_snapshot is not None:
+                    assert self.ssd_snapshot is not None
+                    storage_writer = SSDStreamingWriter(
+                        storage_writer,
+                        self.mapped_snapshot,
+                        self.ssd_snapshot.directory,
+                        self.config_checkpoint.dcp_staging_chunk_bytes,
+                    )
                 # Note that it is ok to create a new CustomSavePlanner object
                 # for each checkpoint save since the save plans are cached in a
                 # class dictionary.
-                save_planner = CustomSavePlanner(
+                save_dcp_state_dict(
+                    v,
+                    storage_writer=storage_writer,
                     dedup_save_to_lowest_rank=True,
                     enable_plan_caching=True,
                     cache_plans_key=f"custom_planner_{key}",
                 )
-                dcp.save(
-                    v,
-                    storage_writer=storage_writer,
-                    planner=save_planner,
-                )
 
+        if dist.is_initialized():
+            dist.barrier()  # every rank's component writes (DCP shards and per-rank dataloader pickles) are done
         if distributed.is_rank0():
-            log.info(f"Saving last checkpoint file {checkpoint_file}")
-            self._write_latest_checkpoint_file(checkpoint_file)
+            # Every component is in (dcp.save returns on rank 0 only after its .metadata is written): record which
+            # components this save wrote, then advance the pointer. Resume uses the record to tell a finished save
+            # from one that was killed part-way (see _checkpoint_problem).
+            components = sorted(key for key in to_save_dict if key not in pickled_keys)
+            world_size = dist.get_world_size() if dist.is_initialized() else 1
+            self._write_checkpoint_marker(
+                checkpoint_file, COMPLETION_MARKER, {"components": components, "world_size": world_size}
+            )
+            self._remove_checkpoint_marker(checkpoint_file, SAVING_MARKER)
+            if update_latest:
+                log.info(f"Saving last checkpoint file {checkpoint_file}")
+                self._write_latest_checkpoint_file(checkpoint_file)
 
-        log.info(f"Saved checkpoint to {os.path.join(self.save_dirname, checkpoint_file)}")
+        log.info(f"Saved checkpoint to {self._checkpoint_location(checkpoint_file)}")
 
     def save(
         self,
-        model: ImaginaireModel,
+        model: ModelStatePort,
         optimizer: torch.optim.Optimizer,
         scheduler: torch.optim.lr_scheduler.LRScheduler,
         grad_scaler: torch.amp.GradScaler,
@@ -1299,19 +2551,22 @@ class DistributedCheckpointer(AbstractCheckpointer):
         """Save network weights, optimizer parameters, scheduler parameters to a checkpoint.
 
         Args:
-            model (ImaginaireModel): The PyTorch model.
+            model (ModelStatePort): The PyTorch model.
             optimizer (torch.optim.Optimizer): The model optimizer.
             scheduler (torch.optim.lr_scheduler.LRScheduler): The optimization scheduler.
             grad_scaler (torch.amp.GradScaler): The gradient scaler (for mixed precision training).
             iteration (int): Current iteration number.
         """
-        if self.async_mode == AsyncMode.ASYNC_WITH_PINNED_MEM:
+        if self.async_mode != AsyncMode.DISABLED:
             self._wait_for_previous_async_checkpoint()
+
+        checkpoint_file = f"epoch_{epoch}" if epoch is not None else f"iter_{iteration:09}"
+        # Named before the start callback, which may act on the directory about to be (re)written; confirmed into
+        # `last_saved_checkpoint_name` on success.
+        self._pending_checkpoint_name = checkpoint_file
 
         if self.callbacks is not None:
             self.callbacks.on_save_checkpoint_start(model, iteration)
-
-        checkpoint_file = f"epoch_{epoch}" if epoch is not None else f"iter_{iteration:09}"
 
         # Use rank-specific key for RNG state to ensure each rank saves its own state
         rng_key = f"rng_state_{dist.get_rank()}"
@@ -1337,35 +2592,226 @@ class DistributedCheckpointer(AbstractCheckpointer):
             output_dirname = os.path.join(self.save_dirname, checkpoint_file, k)
             to_save_dict[k] = (to_save_dict[k], output_dirname)
 
-        if self.async_mode == AsyncMode.ASYNC_WITH_PINNED_MEM:
+        if self.async_mode != AsyncMode.DISABLED:
             dataloader_entry = to_save_dict.pop("dataloader", None)
             if dataloader_entry is not None:
+                # The per-rank pickles are written here, before the background save starts: mark the directory
+                # first, so a kill during this write (possibly over an older checkpoint's pickles) is never
+                # mistaken for a complete checkpoint.
+                self._mark_save_started(checkpoint_file, sorted([*to_save_dict, "dataloader"]))
                 dataloader_state, dataloader_save_dir = dataloader_entry
                 self._save_as_pkl(dataloader_state, dataloader_save_dir)
-            self._checkpoint_async_with_pinned_memory(checkpoint_file, to_save_dict)
+            self._checkpoint_async(checkpoint_file, to_save_dict)
         else:
             start_time = time.monotonic()
             self.save_state_dict_worker(to_save_dict, checkpoint_file)
             elapsed_time = time.monotonic() - start_time
             log.info(f"Checkpoint save completed: Time taken: {elapsed_time:.2f} seconds")
+            self.last_saved_checkpoint_name = checkpoint_file
 
             if self.callbacks is not None:
                 self.callbacks.on_save_checkpoint_success(iteration=iteration, elapsed_time=elapsed_time)
+            self._notify_save_complete(SaveDone(iteration, elapsed_time, True))
 
         # This measures exposed (synchronous) checkpoint time, on_save_checkpoint_success()
         # is instead called to measure the entire duration for asynchronous checkpoint for the async case too.
         if self.callbacks is not None:
             self.callbacks.on_save_checkpoint_end(model=None, iteration=iteration)
 
+    # ------------------------------------------------------------------ component-level API ----------------------
+    # The trainer's save()/load() above are one consumer of these primitives: a caller that owns its own checkpoint
+    # transaction (which components, which directory, when the pointer moves) uses them directly and keeps every
+    # mechanism below -- DCP shard writes with the save planner, the background writer with pinned-memory or SSD
+    # staging, object-store writers and readers, the saving/completion markers -- without the trainer's layout.
+
+    def save_components(
+        self,
+        location: str,
+        components: Mapping[str, Any],
+        *,
+        iteration: int,
+        update_latest: bool = False,
+        pickled_components: Collection[str] = ("dataloader",),
+    ) -> None:
+        """Write named state dicts as the components of one checkpoint directory, synchronously or in the background.
+
+        ``location`` is a complete directory on this checkpointer's save store (local path, or ``s3://`` with
+        ``save_to_object_store``), or a name under ``save_dirname``. Each entry of
+        ``components`` becomes ``<location>/<name>``: a DCP component (sharded, collective, written through the
+        configured writer), or for the names in ``pickled_components`` one ``rank_<r>.pkl`` per rank written before the
+        hand-over, as the trainer does for its dataloader state. The directory is marked as being written first, and
+        the completion marker lists the DCP components once every rank's writes are in. With asynchronous mode on, the
+        DCP components are staged and written by the background writer; the completion receipt (``on_save_complete``,
+        the callbacks' ``on_save_checkpoint_success``) carries ``iteration``. ``update_latest`` moves this
+        checkpointer's ``latest_checkpoint.txt`` to the save and is only meaningful for a name under ``save_dirname``.
+        A caller that keeps a pointer of its own leaves it off and commits after the receipt.
+        """
+        if update_latest and (location.startswith("s3://") or os.path.isabs(location)):
+            raise ValueError(
+                "update_latest applies to a checkpoint name under save_dirname; a complete location is committed by "
+                "its caller's own pointer"
+            )
+        if not components:
+            raise ValueError("save_components needs at least one component")
+        if self.async_mode != AsyncMode.DISABLED:
+            self._wait_for_previous_async_checkpoint()
+
+        checkpoint_dir = self._checkpoint_location(location)
+        pickled = {name: state for name, state in components.items() if name in pickled_components}
+        sharded = {
+            name: (state, os.path.join(checkpoint_dir, name))
+            for name, state in components.items()
+            if name not in pickled_components
+        }
+        if pickled:
+            # Per-rank pickles are written up front on every path, under the saving mark, as the trainer's async save
+            # does for its dataloader state: a kill during this write is never mistaken for a complete checkpoint.
+            self._mark_save_started(location, sorted(components))
+            pickle_error: Exception | None = None
+            try:
+                for name, state in pickled.items():
+                    self._save_as_pkl(state, os.path.join(checkpoint_dir, name))
+            except Exception as exc:
+                pickle_error = exc
+                log.error(f"per-rank pickle write failed for {location}: {exc}", rank0_only=False)
+            # A pickle is rank-local, so its failure is too: agree on the outcome before any rank commits or goes on
+            # (rank 0 alone writes the completion marker below; the DCP path meets again in the writer's barrier). A
+            # failure anywhere raises everywhere and leaves the saving mark, so resume never takes the directory.
+            self._raise_if_any_rank_failed(pickle_error, f"per-rank pickle write for {location}")
+        if not sharded:
+            # Nothing for DCP: commit here. The completion marker lists no DCP components, as the worker would record.
+            commit_error: Exception | None = None
+            if distributed.is_rank0():
+                try:
+                    world_size = dist.get_world_size() if dist.is_initialized() else 1
+                    self._write_checkpoint_marker(
+                        location, COMPLETION_MARKER, {"components": [], "world_size": world_size}
+                    )
+                    self._remove_checkpoint_marker(location, SAVING_MARKER)
+                    if update_latest:
+                        self._write_latest_checkpoint_file(location)
+                except Exception as exc:
+                    commit_error = exc
+                    log.error(f"pickle-only save commit failed for {location}: {exc}", rank0_only=False)
+            # Rank 0's marker and pointer writes are the commit: agree on them too, so no peer reports success (and
+            # goes on to its next collective) while rank 0 is failing the commit.
+            self._raise_if_any_rank_failed(commit_error, f"pickle-only save commit for {location}")
+            self._notify_save_complete(SaveDone(iteration, 0.0, True))
+            return
+
+        if self.async_mode != AsyncMode.DISABLED:
+            self._component_save_hints = (iteration, update_latest, ())
+            try:
+                self._checkpoint_async(location, sharded)
+            finally:
+                self._component_save_hints = None
+            return
+
+        start_time = time.monotonic()
+        commit_error: Exception | None = None
+        try:
+            self.save_state_dict_worker(sharded, location, update_latest=update_latest, pickled_keys=())
+        except Exception as exc:
+            commit_error = exc
+            log.error(f"component save for {location} failed: {exc}", rank0_only=False)
+        # The worker's barrier precedes rank 0's commit (completion marker, saving mark, pointer): agree on the
+        # outcome as the pickle-only path does, so no peer reports success and goes on to its next collective while
+        # rank 0 is failing the commit.
+        self._raise_if_any_rank_failed(commit_error, f"component save commit for {location}")
+        elapsed_time = time.monotonic() - start_time
+        if self.callbacks is not None:
+            self.callbacks.on_save_checkpoint_success(iteration=iteration, elapsed_time=elapsed_time)
+        self._notify_save_complete(SaveDone(iteration, elapsed_time, True))
+
+    def wait_for_async_save(self) -> None:
+        """Block until the background writer has reported the save in flight, raising if it failed; a no-op when
+        asynchronous mode is off or nothing is in flight. :meth:`poll_async_save` is the non-blocking counterpart."""
+        if self.async_mode != AsyncMode.DISABLED:
+            self._wait_for_previous_async_checkpoint()
+
+    def _component_reader(
+        self, location: str, name: str, object_store: ObjectStoreConfig | None
+    ) -> Union[S3StorageReader, FileSystemReader]:
+        path = os.path.join(self._read_location(location, object_store), name)
+        if path.startswith("s3://"):
+            store = object_store if object_store is not None else self.config_checkpoint.save_to_object_store
+            return S3StorageReader(
+                credential_path=store.credentials,
+                path=path,
+                enable_gcs_patch_in_boto3=self.config_checkpoint.enable_gcs_patch_in_boto3,
+            )
+        return FileSystemReader(path)
+
+    def load_component(
+        self,
+        location: str,
+        name: str,
+        state_dict: dict[str, Any],
+        *,
+        allow_partial: bool = False,
+        object_store: ObjectStoreConfig | None = None,
+    ) -> dict[str, Any]:
+        """Read one DCP component of ``location`` into ``state_dict`` in place (the caller's shapes and placements
+        decide what each rank reads) and return it. ``object_store`` names the credentials for an ``s3://`` location
+        other than this checkpointer's save store. ``allow_partial`` tolerates a component that lacks some of the
+        requested keys, as a non-strict resume does."""
+        reader = self._component_reader(location, name, object_store)
+        load_dcp_state_dict(
+            state_dict,
+            storage_reader=reader,
+            allow_partial_load=allow_partial,
+            dedup=bool(getattr(self.config_checkpoint, "dcp_load_dedup", False)) and name in ("model", "optim"),
+            no_dist=True,
+        )
+        return state_dict
+
+    def load_pickled_component(
+        self, location: str, name: str, *, rank: int | None = None, object_store: ObjectStoreConfig | None = None
+    ) -> Any | None:
+        """This rank's (or ``rank``'s) ``rank_<r>.pkl`` of a pickled component of ``location``, or ``None`` if absent.
+        ``object_store`` names the credentials for an ``s3://`` location other than this checkpointer's save store."""
+        if rank is None:
+            rank = dist.get_rank() if dist.is_initialized() else 0
+        read_location = self._read_location(location, object_store)
+        path = os.path.join(read_location, name, f"rank_{rank}.pkl")
+        backend_key = self._reader_backend_key(read_location, object_store)
+        if not easy_io.exists(path, backend_key=backend_key):
+            return None
+        return easy_io.load(path, file_format="pkl", backend_key=backend_key)
+
+    def completed_components(self, location: str, *, object_store: ObjectStoreConfig | None = None) -> list[str] | None:
+        """The DCP components the completion marker of ``location`` records, or ``None`` when the save never completed
+        (no marker, or the saving marker is still present). ``object_store`` names the credentials for an ``s3://``
+        location other than this checkpointer's save store."""
+        if self._read_checkpoint_marker(location, SAVING_MARKER, object_store=object_store) is not None:
+            return None
+        marker = self._read_checkpoint_marker(location, COMPLETION_MARKER, object_store=object_store)
+        if marker is None:
+            return None
+        components = marker.get("components")
+        return [str(name) for name in components] if isinstance(components, list) else None
+
     def finalize(self) -> None:
         super().finalize()
-        if self.async_mode == AsyncMode.ASYNC_WITH_PINNED_MEM:
+        if self.async_mode != AsyncMode.DISABLED:
             if self.mp and self.mp.is_alive():
                 # Wait for the previous checkpoint to complete.
                 self._wait_for_previous_async_checkpoint()
 
                 self.mp_queue_send.put(Terminate())
                 self.mp.join()
+            elif self.mp is not None and self.checkpoint_in_progress:
+                # The writer died (OOM-killed, crashed) with a save handed over and never acknowledged. With
+                # `save_every=0`, or a run shortened by a termination signal, that save can be the only resumable
+                # checkpoint, so finishing quietly would report success without one: surface it instead.
+                raise RuntimeError(
+                    "checkpoint background writer exited with a save still outstanding "
+                    f"(exit code {self.mp.exitcode}); the last checkpoint was not confirmed and may be incomplete"
+                )
+
+            if self.ssd_stager is not None:
+                self.ssd_stager.close()
+                self.ssd_stager = None
 
             # Release rank 0's copy of the store socket; the background process owns the fd it
             # adopted, so this only drops the parent's now-unused reference.

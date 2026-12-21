@@ -1,0 +1,25 @@
+{
+  "failure_type": "pickup_miss",
+  "donor_episode": 40,
+  "donor_start_seconds": 7.2,
+  "host_episode": 43,
+  "host_start_seconds": 4.4,
+  "videos": [
+    {
+      "role": "donor",
+      "title": "Recorded failure donor",
+      "file": "donor.mp4",
+      "sha256": "05d0cb3a449e7db8a0b57d3d71dda53ba79892ab0d8b5ebb94b30fd6c35beef1",
+      "bytes": 565139
+    },
+    {
+      "role": "host",
+      "title": "Recorded successful host",
+      "file": "host.mp4",
+      "sha256": "1cb9511ffcfdfcd5cf0a8eb5a87908b153b30274c0ef046e7fd74d7f0ddd68ad",
+      "bytes": 639702
+    }
+  ],
+  "media": "Recorded donor and host windows. Run the recipe to generate the candidate continuation and inspect its actual outcome.",
+  "description": "Source previews for one fixed motion-transfer demonstration. The example name describes the intended failure transfer; the collection-wide episode outcome annotations are not distributed."
+}

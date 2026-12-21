@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 
 """
-Attention Subpackage:
+the internal repository Attention Subpackage:
 Unified implementation for all Attention implementations.
 
 NATTEN Backend
@@ -10,8 +10,8 @@ NATTEN Backend
 
 import torch
 
-from cosmos_framework.model.attention.utils.safe_ops import log
-from cosmos_framework.model.attention.utils.version import version_at_least
+from cosmos_framework.model.attention.support.safe_ops import log
+from cosmos_framework.model.attention.support.version import version_at_least
 
 # 0.21.5.dev1 patches some varlen issues
 # 0.21.5.dev2 adds torch compile support

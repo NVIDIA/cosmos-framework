@@ -53,7 +53,7 @@ python -m cosmos_framework.scripts.export_model \
     --checkpoint-path "$CKPT" --config-file "$RUN_DIR/config.yaml" -o "$RUN_DIR/model"
 ```
 
-Use the exported `$RUN_DIR/model` with the [reasoner inference cookbook](../README.md).
+Use the exported `$RUN_DIR/model` as `--checkpoint-path` with the [Reasoner inference guide](../../../../../../docs/inference.md#reasoner).
 
 ## Advanced configuration
 

@@ -355,7 +355,7 @@ class ObjectStoreCheckpointStore(CheckpointStore):
     @cached_property
     def _io(self) -> Any:
         """Reuse EasyIO for the small control plane."""
-        from cosmos_framework.utils.easy_io import easy_io
+        from cosmos_framework.runtime.io import easy_io
 
         return easy_io.get_file_backend(
             backend_args={
@@ -466,7 +466,7 @@ class ObjectStoreCheckpointStore(CheckpointStore):
             raise RuntimeError(f"object-store checkpoint artifact manifest verification failed: {location!r}")
 
     def _new_reader(self, iter_location: str, name: str) -> Any:
-        from cosmos_framework.checkpoint.s3_filesystem import S3StorageReader
+        from cosmos_framework.checkpoint.storage.s3_filesystem import S3StorageReader
 
         return S3StorageReader(
             credential_path=self.credentials,
@@ -658,7 +658,7 @@ class ObjectStoreCheckpointStore(CheckpointStore):
         name = _component_name(name, kind="DCP")
 
         def _writer() -> Any:
-            from cosmos_framework.checkpoint.s3_filesystem import S3StorageWriter
+            from cosmos_framework.checkpoint.storage.s3_filesystem import S3StorageWriter
 
             explicit = iter_hint.rstrip("/")
             location = (

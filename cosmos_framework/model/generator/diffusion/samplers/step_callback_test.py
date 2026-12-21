@@ -6,9 +6,9 @@ import torch
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
-from cosmos_framework.model.generator.diffusion.samplers.edm import EDMSampler
-from cosmos_framework.model.generator.diffusion.samplers.fixed_step import FixedStepSampler
-from cosmos_framework.model.generator.diffusion.samplers.unipc import UniPCSampler
+from cosmos_framework.inference.sampling.diffusion_policy import EDMSampler
+from cosmos_framework.generation.diffusion.solvers.fixed_step import FixedStepSampler
+from cosmos_framework.inference.sampling.diffusion_policy import UniPCSampler
 
 
 def test_fixed_step_invokes_callback_per_step() -> None:

@@ -27,7 +27,10 @@ pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
 def test_dispatch_import_stays_torch_free() -> None:
     """Driver routing must not import the torch-backed trainer implementation."""
-    repo_root = Path(__file__).resolve().parents[4]
+    repo_root = next(
+        (p for p in Path(__file__).resolve().parents if (p / ".git").exists()),
+        Path(__file__).resolve().parents[4 if Path(__file__).resolve().parents[2].name == "cosmos3" else 3],
+    )
     code = (
         "import sys;"
         "import cosmos_framework.posttrain.roles.core.dispatch;"

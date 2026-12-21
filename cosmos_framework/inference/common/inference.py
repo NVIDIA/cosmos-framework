@@ -17,10 +17,10 @@ import torch.profiler
 from cosmos_framework.inference.common.args import GuardrailArgs, SampleArgs, SampleOutputs, SetupArgs
 from cosmos_framework.inference.common.init import is_rank0
 from cosmos_framework.utils import log
-from cosmos_framework.utils.misc import TrainingTimer
+from cosmos_framework.runtime.profiling.timers import TrainingTimer
 
 if TYPE_CHECKING:
-    from cosmos_framework.auxiliary.guardrail.common.core import GuardrailRunner
+    from cosmos_framework.inference.services.guardrails.core import GuardrailRunner
 
 
 PreparedBatch = tuple[list[SampleArgs], dict[str, Any]] | SampleOutputs
@@ -91,7 +91,7 @@ class GuardrailRunners:
         weights are ~109 MB of otherwise idle GPU memory). Reasoner-only runs use
         it because they never produce frames; every other caller keeps the default.
         """
-        from cosmos_framework.auxiliary.guardrail.common import presets
+        from cosmos_framework.inference.services.guardrails import presets
 
         return cls(
             text=presets.create_text_guardrail_runner(offload_model_to_cpu=args.offload_guardrail_models),
@@ -293,7 +293,7 @@ class Inference(ABC):
         if self.guardrails is None:
             return
 
-        from cosmos_framework.auxiliary.guardrail.common import presets
+        from cosmos_framework.inference.services.guardrails import presets
 
         if not presets.run_text_guardrail(prompt, self.guardrails.text):
             raise ValueError(f"Guardrail blocked prompt '{name}': '{prompt}'")
@@ -311,6 +311,29 @@ class Inference(ABC):
         if processed_video_cthw is None:
             raise ValueError(f"Guardrail blocked video '{name}': {message}")
         return processed_video_cthw
+
+
+@contextmanager
+def _cudnn_autotune_disabled() -> Iterator[None]:
+    """Run the enclosed guardrail post-processing with ``torch.backends.cudnn.benchmark`` off.
+
+    Inference turns cuDNN autotuning on process-wide for the generator. The face-blur detector
+    would then benchmark every convolution the first time it sees a frame size in the process,
+    which costs seconds once per process and frame size, and the algorithm it picks can differ
+    between runs, so the detected face boxes, and the blurred areas, vary from run to run. With
+    autotuning off, cuDNN uses its heuristic algorithm choice. The generator keeps the
+    algorithms it already tuned.
+
+    The flag is process-wide: two overlapping uses of this context could leave it off, and any
+    other thread running cuDNN convolutions inside it runs untuned. The guardrail is not run
+    from two threads at once.
+    """
+    previous = torch.backends.cudnn.benchmark
+    torch.backends.cudnn.benchmark = False
+    try:
+        yield
+    finally:
+        torch.backends.cudnn.benchmark = previous
 
 
 def _run_video_guardrail(
@@ -335,7 +358,8 @@ def _run_video_guardrail(
         log.critical(f"GUARDRAIL BLOCKED: {message}")
         return None, message
 
-    frames_thwc = video_guardrail_runner.postprocess(frames_thwc)
+    with _cudnn_autotune_disabled():
+        frames_thwc = video_guardrail_runner.postprocess(frames_thwc)
     video_cthw = (torch.from_numpy(frames_thwc).float().permute(3, 0, 1, 2) / 255.0).to(  # [C,T,H,W]
         video_cthw.device, dtype=video_cthw.dtype
     )

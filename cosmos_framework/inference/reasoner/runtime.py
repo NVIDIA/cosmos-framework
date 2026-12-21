@@ -167,8 +167,8 @@ class CosmosFrameworkRuntime:
 
         if self.model_type == "cosmos3_edge":
             # Registers the native Edge config/model with Transformers Auto classes.
-            import cosmos_framework.model.generator.reasoner.cosmos3_edge  # noqa: F401
-            from cosmos_framework.data.generator.processors.cosmos3_edge_processing import (
+            import cosmos_framework.model.reasoner.edge  # noqa: F401
+            from cosmos_framework.data.reasoner.processors.cosmos3_edge_processing import (
                 build_cosmos3_edge_processor,
             )
 

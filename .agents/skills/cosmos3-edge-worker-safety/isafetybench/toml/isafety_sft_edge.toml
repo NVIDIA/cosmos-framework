@@ -1,0 +1,119 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
+# isafety_sft_edge — full fine-tune of the Cosmos3-Edge reasoner for
+# eight-way industrial-hazard video classification.
+#
+# [job].experiment points at the SHIPPED videophy2_sft_edge SKU. That SKU
+# contributes only the dataflow (a LocalSFTDataset over $VIDEOPHYSICS_ROOT, the
+# VideoPhy2Processor, pool packing, the VLM collator) and the Edge-specific
+# freeze config — none of which is VideoPhy-2-specific. Everything that makes
+# this the industrial-hazard recipe lives in the data (built by prepare.py) and in
+# this file. Same pattern the framework's own LoRA recipes use: a shared
+# experiment SKU, switched over from the TOML.
+#
+# Data prep:
+#   python -c "from isafety import prepare; prepare.build(<src>, <out>)"
+# Required env at launch:
+#   VIDEOPHYSICS_ROOT  the prepare.py out_root (holds videophy2_train/ + videophy2_val/)
+#
+# Launch:
+#   bash launch/launch_sft_isafety_edge.sh
+
+[job]
+task       = "vlm"
+experiment = "videophy2_sft_edge"
+project    = "cosmos3"
+group      = "isafety"
+name       = "isafety_sft_edge"
+wandb_mode = "disabled"
+
+[model]
+# The "cosmos" attention adapter is Qwen3-VL-only and rejects the Edge
+# reasoner's mask. On a node without a usable flash-attn wheel, override with
+#   EXTRA_TAIL_OVERRIDES='model.config.policy.attn_implementation=sdpa'
+attn_implementation = "flash_attention_2"
+precision           = "bfloat16"
+
+# A local snapshot directory is accepted here in place of the hub id
+# "nvidia/Cosmos3-Edge"; the launcher points it at the pinned local download so
+# a training run never depends on a live hub fetch. This supplies the
+# architecture, tokenizer/processor AND the reasoner weights — the loader walks
+# the snapshot's root safetensors index, so there is no converter step.
+[model.backbone]
+model_name = "${oc.env:EDGE_MODEL_PATH}"
+
+[model.ema]
+enabled         = false
+rate            = 0.1
+iteration_shift = 0
+
+[model.parallelism]
+# -1 auto-infers to WORLD_SIZE. On the single-GPU box this resolves to 1, which
+# is a valid FSDP2 mesh: the wrap still installs the mixed-precision policy and
+# is what enables activation checkpointing.
+data_parallel_shard_degree     = -1
+data_parallel_replicate_degree = 1
+context_parallel_shard_degree  = 1
+cfg_parallel_shard_degree      = 1
+
+[model.compile]
+enabled         = false
+compile_dynamic = true
+
+[model.activation_checkpointing]
+# "full" is what makes a 3.9B full fine-tune fit alongside AdamW fp32 optimizer
+# state on one 96 GB card. Drop to "none" only if you have headroom to spare.
+mode               = "full"
+save_ops_regex     = ["fmha"]
+preserve_rng_state = true
+determinism_check  = "default"
+
+[optimizer]
+betas        = [0.9, 0.95]
+eps          = 1.0e-8
+fused        = true
+lr           = 1.0e-6
+weight_decay = 0.1
+
+[scheduler]
+cycle_lengths      = [200]      # tracks max_iter
+f_max              = [1.0]
+f_min              = [0.1]
+f_start            = [0.05]
+verbosity_interval = 0
+warm_up_steps      = [10]
+
+[trainer]
+distributed_parallelism = "fsdp"
+# 452 training clips. With one sample per micro-batch on one GPU, an effective
+# batch of 8 makes an epoch ~56 optimizer steps, so 200 iterations is ~3.5
+# epochs — enough to learn a short fixed-format target without memorising a
+# corpus this small.
+grad_accum_iter = 8
+logging_iter    = 5
+max_iter        = 200
+
+[trainer.callbacks.compile_tokenizer]
+compile_after_iterations = 3
+enabled                  = false
+
+[trainer.callbacks.grad_clip]
+clip_norm    = 1.0
+force_finite = false
+
+[checkpoint]
+keys_to_skip_loading = []
+# "???" is the OmegaConf MISSING sentinel. It is stripped before the Hydra
+# compose, leaving load_path="" from the `local` checkpoint group, which is
+# what tells the VLM path to load pretrained weights from model_name rather
+# than resume from a DCP checkpoint.
+load_path = "???"
+# The HF export runs from the save callback, so save once at the final step.
+save_iter = 200
+
+[dataloader_train]
+max_samples_per_batch = 1
+# Remapped onto the pool-packing batcher's max_tokens. Measured inputs stay
+# below 6.8k tokens at 2 FPS, leaving ample headroom at 16k.
+max_sequence_length = 16000

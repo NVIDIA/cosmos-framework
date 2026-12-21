@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-FileCopyrightText: Copyright 2025 The RLinf Authors.
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: OpenMDW-1.1 AND Apache-2.0
 """Selected OpenPI Flow-SDE transition and the shared trainable public forward.
 
 Adapted from RLinf ce4d821780d0e431d90f43d028fc93cac61f8fe0 openpi_action_model.py.

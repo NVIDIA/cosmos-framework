@@ -178,6 +178,38 @@ def test_export_unregistered_hf_repository_uses_explicit_source():
     assert spec.include == ()
 
 
+def _exercise_edge_inventory(exporter, spec, snapshot, output):
+    """Only materialize files the export actually downloads into an empty cache."""
+    import fnmatch
+
+    import torch
+    from safetensors.torch import save_file
+
+    from cosmos_framework.checkpoint.formats.checkpoint_readers import SafetensorsCheckpoint
+
+    weights = {
+        "model.visual.weight": "vision_encoder/model.safetensors",
+        "model.layers.0.weight": "transformer/diffusion_pytorch_model-00001-of-00002.safetensors",
+        "model.layers.1.weight": "transformer/diffusion_pytorch_model-00002-of-00002.safetensors",
+    }
+
+    def included(name):
+        return not spec.include or any(fnmatch.fnmatch(name, pattern) for pattern in spec.include)
+
+    for name in exporter._EDGE_REASONER_METADATA_FILES:
+        if included(name):
+            (snapshot / name).write_text("{}")
+    if included("model.safetensors.index.json"):
+        (snapshot / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weights}))
+    for key, name in weights.items():
+        if included(name):
+            (snapshot / name).parent.mkdir(exist_ok=True)
+            save_file({key: torch.ones(1)}, str(snapshot / name))
+    assert SafetensorsCheckpoint(snapshot).tensor_names == sorted(weights)
+    exporter._copy_edge_reasoner_assets(snapshot, output)
+    assert SafetensorsCheckpoint(output / "edge_reasoner").tensor_names == sorted(weights)
+
+
 @pytest.mark.parametrize("tier", ["nano", "super", "edge"])
 @pytest.mark.parametrize("local_override", [False, True])
 @pytest.mark.parametrize("source", ["sft", "inference"])
@@ -185,9 +217,17 @@ def test_export_entry_resolves_vision_source(tier, local_override, source, tmp_p
     import copy
     import importlib
     from types import SimpleNamespace
+    from unittest.mock import patch
 
-    from cosmos_framework.scripts import export_model as exporter
-    from cosmos_framework.utils.checkpoint_db import CheckpointDirHf
+    import torch
+
+    from cosmos_framework.checkpoint.loading import CheckpointDirHf
+
+    # Importing the CLI sets training defaults and disables autograd. Keep those changes local to this test.
+    with patch.dict(os.environ), torch.no_grad():
+        from cosmos_framework.scripts import export_model as entry
+        from cosmos_framework.tools.export import export_model as exporter
+    assert entry.main is exporter.main
 
     if source == "sft":
         module = importlib.import_module(f"cosmos_framework.configs.base.experiment.sft.models.{tier}_model_config")
@@ -199,13 +239,17 @@ def test_export_entry_resolves_vision_source(tier, local_override, source, tmp_p
         config = OmegaConf.to_container(OmegaConf.load(path))["model"]["config"]
     config["action_gen"] = False
     model_dict = {"config": config}
-    checkpoint_args = SimpleNamespace(load_model_config_dict=lambda: model_dict)
+    checkpoint_args = SimpleNamespace(checkpoint_type=exporter.CheckpointType.DCP)
+    monkeypatch.setattr(exporter.CheckpointOverrides, "build_checkpoint", lambda self, **_: checkpoint_args)
+    monkeypatch.setattr(exporter, "_load_export_config", lambda _: SimpleNamespace(model=model_dict))
     snapshot = tmp_path / "vision"
     snapshot.mkdir()
     downloads = []
 
     def download(spec):
         downloads.append(spec)
+        if tier == "edge" and source == "sft":
+            _exercise_edge_inventory(exporter, spec, snapshot, tmp_path / "bundle")
         return str(snapshot)
 
     class BeforeModelConstruction(Exception):
@@ -216,8 +260,7 @@ def test_export_entry_resolves_vision_source(tier, local_override, source, tmp_p
 
     monkeypatch.setattr(CheckpointDirHf, "download", download)
     monkeypatch.setattr(exporter, "_coerce_to_base_model", stop_before_model_construction)
-    args = SimpleNamespace(
-        checkpoint=SimpleNamespace(build_checkpoint=lambda **_: checkpoint_args),
+    args = exporter.Args(
         output_dir=tmp_path / "exported",
         config_only=False,
         bundle_lidar_vae=False,
@@ -235,14 +278,85 @@ def test_export_entry_resolves_vision_source(tier, local_override, source, tmp_p
         expected = helpers.resolve_backbone_download(config["vlm_config"]["pretrained_weights"]["backbone_path"])
         assert downloads[0].repository == expected.repository
         assert downloads[0].revision == expected.revision
-        assert downloads[0].include == (helpers.EDGE_VIT_BUNDLE_HF_INCLUDE if tier == "edge" else expected.include)
+        if tier == "edge":
+            assert downloads[0].include == helpers.EDGE_VIT_BUNDLE_HF_INCLUDE
+            from cosmos_framework.checkpoint.loading import CheckpointConfig as RuntimeCheckpoint
+
+            assert RuntimeCheckpoint.from_uri("hf://nvidia/Cosmos3-Edge").hf.include == ()
+        else:
+            assert downloads[0].include == (expected.include + ("*.safetensors",) if expected.include else ())
+
+
+@pytest.mark.parametrize(
+    "preset_name",
+    [
+        "Qwen3VLMoT_VLM_4b_Instruct_Config",
+        "Qwen3VLMoT_VLM_8b_Instruct_Config",
+        "Qwen3VLMoT_VLM_30b_a3b_Instruct_Config",
+        "Qwen3VLMoT_VLM_235b_a22b_Instruct_GCP_Config",
+        "CosmosReason2_VLM_2b_GCP_Config",
+    ],
+)
+def test_public_reasoner_cli_downloads_registered_backbone(preset_name, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import torch
+
+    from cosmos_framework.checkpoint.loading import CheckpointDirHf
+    from cosmos_framework.configs.base.defaults import reasoner
+
+    with patch.dict(os.environ), torch.no_grad():
+        from cosmos_framework.scripts import export_model as entry
+        from cosmos_framework.tools.export import export_model as exporter
+
+    preset = getattr(reasoner, preset_name)
+    uri = preset.pretrained_weights.backbone_path
+    from copy import deepcopy
+
+    from cosmos_framework.configs.base.experiment.sft.models.nano_model_config import NANO_MODEL_CONFIG
+
+    config = deepcopy(NANO_MODEL_CONFIG)
+    config["action_gen"] = False
+    config["vlm_config"]["model_name"] = preset.model_name
+    config["vlm_config"]["pretrained_weights"]["backbone_path"] = uri
+    checkpoint = SimpleNamespace(checkpoint_type=exporter.CheckpointType.DCP)
+    monkeypatch.setattr(exporter.CheckpointOverrides, "build_checkpoint", lambda self, **_: checkpoint)
+    monkeypatch.setattr(exporter, "_load_export_config", lambda _: SimpleNamespace(model={"config": config}))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "export_model",
+            "--checkpoint-path",
+            str(tmp_path),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--vit",
+            "--no-bundle-lidar-vae",
+        ],
+    )
+
+    class DownloadReached(Exception):
+        pass
+
+    def download(spec):
+        assert spec.repository == preset.model_name == uri.removeprefix("hf://")
+        assert re.fullmatch("[0-9a-f]{40}", spec.revision)
+        assert spec.revision == helpers.resolve_backbone_download(uri).revision
+        assert not spec.include or "*.safetensors" in spec.include
+        raise DownloadReached
+
+    monkeypatch.setattr(CheckpointDirHf, "download", download)
+    with pytest.raises(DownloadReached):
+        entry.main()
 
 
 def test_public_preset_backbones_agree_between_training_and_export(monkeypatch, tmp_path):
     import huggingface_hub
 
+    from cosmos_framework.checkpoint.formats.huggingface import download_hf_safetensors_snapshot
     from cosmos_framework.configs.base.defaults import reasoner
-    from cosmos_framework.model.generator.utils.safetensors_loader import _download_hf_checkpoint
 
     register_checkpoints()
     calls = []
@@ -259,7 +373,7 @@ def test_public_preset_backbones_agree_between_training_and_export(monkeypatch, 
         if not uri or uri == "???":
             continue
         assert uri.startswith("hf://")
-        assert _download_hf_checkpoint(uri) == str(tmp_path)
+        assert download_hf_safetensors_snapshot(uri) == str(tmp_path)
         exported = helpers.resolve_backbone_download(uri)
         assert exported.repository == calls[-1]["repo_id"]
         assert exported.revision == calls[-1].get("revision", "main")
@@ -951,7 +1065,7 @@ def test_bundle_lidar_vae_copies_a_local_safetensors_verbatim(tmp_path):
 def test_bundle_lidar_vae_reserializes_a_torch_checkpoint_loadably(tmp_path):
     import torch
 
-    from cosmos_framework.model.generator.tokenizers.lidar.checkpoint import (
+    from cosmos_framework.checkpoint.tokenizer_lidar import (
         load_artifact,
         parse_lidar_checkpoint_stats,
         remap_checkpoint_state,
@@ -1203,3 +1317,16 @@ class TestResolvePerViewCaptionFields:
         assert helpers.resolve_per_view_caption_fields("off", None, must_not_load) == {"per_view_captions": False}
         with pytest.raises(ValueError, match="cannot be combined"):
             helpers.resolve_per_view_caption_fields("off", self._JOINT, must_not_load)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_export_config_store_forwards_to_installed_implementation(monkeypatch):
+    from cosmos_framework.runtime.launch import script_init
+
+    monkeypatch.setattr(script_init, "init_script", lambda **kwargs: None)
+    from cosmos_framework.scripts import export_config_store as legacy
+    from cosmos_framework.tools.export import export_config_store as current
+
+    assert legacy.main is current.main
+    assert legacy.Args.model_fields["config_file"].default == "cosmos_framework/configs/base/config.py"

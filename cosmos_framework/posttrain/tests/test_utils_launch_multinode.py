@@ -44,8 +44,14 @@ timestamp = resolve_run_ts(sys.argv[2], 'auto')
 assert len(timestamp) == 14 and timestamp.isdigit()
 assert 'torch' not in sys.modules
 """
+    repo_root = next(
+        (p for p in pathlib.Path(__file__).resolve().parents if (p / ".git").exists()),
+        pathlib.Path(__file__)
+        .resolve()
+        .parents[4 if pathlib.Path(__file__).resolve().parents[2].name == "cosmos3" else 3],
+    )
     result = subprocess.run(
-        [sys.executable, "-S", "-c", script, str(pathlib.Path(__file__).resolve().parents[4]), str(tmp_path)],
+        [sys.executable, "-S", "-c", script, str(repo_root), str(tmp_path)],
         capture_output=True,
         text=True,
         timeout=30,

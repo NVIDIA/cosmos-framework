@@ -1,0 +1,2 @@
+# Keep this small regression oracle usable without fetching model assets from LFS.
+inference_mr_head.json.gz -filter -text -diff -merge

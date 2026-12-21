@@ -74,7 +74,7 @@ else
     )"
 fi
 
-QWEN3_VL_CONFIG="$FRAMEWORK_ROOT/cosmos_framework/model/generator/reasoner/qwen3_vl/configs/Qwen3-VL-8B-Instruct.json"
+QWEN3_VL_CONFIG="$FRAMEWORK_ROOT/cosmos_framework/model/reasoner/qwen3_vl/configs/Qwen3-VL-8B-Instruct.json"
 [[ -f "$QWEN3_VL_CONFIG" ]] || {
     cat >&2 <<EOF
 ERROR: cannot resolve cosmos-framework model configs under:

@@ -20,13 +20,13 @@ import torch
 import yaml
 from typing_extensions import assert_never
 
+from cosmos_framework.configs.core.registry import convert_target_to_string, locate
 from cosmos_framework.inference.common.init import is_rank0
 from cosmos_framework.utils import log
 from cosmos_framework.utils.flags import TRAINING
-from cosmos_framework.utils.lazy_config.registry import convert_target_to_string, locate
 
 if TYPE_CHECKING:
-    from cosmos_framework.utils.config import Config
+    from cosmos_framework.configs.base.config import Config
 
 ROOT_DIR = Path(__file__).parents[2].absolute()
 PACKAGE_DIR = ROOT_DIR / "inference"
@@ -41,7 +41,7 @@ def load_config(
 ) -> "Config":
     """Load config from config store."""
     assert TRAINING
-    from cosmos_framework.utils import config_helper
+    from cosmos_framework.configs.base import config as config_helper
 
     config_module = importlib.import_module(config_helper.get_config_module(config_file))
     config = config_module.make_config()
@@ -163,6 +163,15 @@ def fix_config_dict(config_dict: Any, *, invalid: _InvalidMode = "error", add_de
     )
 
 
+# Only rewrite during construction. The old public aliases still round-trip on disk.
+_INTERACTIVE_TARGETS = {
+    "cosmos_framework.model.generator.omni_mot_causal_model.OmniMoTCausalModel": "cosmos_framework.trainer.pipelines.interactive.pipeline.InteractiveMoTPipeline",
+    "cosmos_framework.model.generator.omni_mot_causal_model.OmniMoTCausalModelConfig": "cosmos_framework.trainer.pipelines.interactive.config.OmniMoTCausalModelConfig",
+    "cosmos_framework.configs.base.defaults.causal_flex_attention.CausalFlexAttentionConfig": "cosmos_framework.configs.base.defaults.interactive_flex_attention.CausalFlexAttentionConfig",
+    "cosmos_framework.configs.base.defaults.causal_flex_attention.CausalFlexAttentionMaskConfig": "cosmos_framework.configs.base.defaults.interactive_flex_attention.CausalFlexAttentionMaskConfig",
+    "cosmos_framework.configs.base.defaults.replay_attention.TeacherForcingReplayPolicyConfig": "cosmos_framework.configs.base.defaults.interactive_replay_attention.TeacherForcingReplayPolicyConfig",
+}
+
 _TYPE_KEY = "_type"
 _TARGET_KEY = "_target_"
 
@@ -172,7 +181,7 @@ def _join_prefix(prefix: tuple[Any, ...]) -> str:
 
 
 def get_default_params(tp: type) -> dict:
-    from cosmos_framework.utils.lazy_config.lazy_call import get_default_params
+    from cosmos_framework.configs.core.lazy_call import get_default_params
 
     return {k: v for k, v in get_default_params(tp).items() if v is not attrs.NOTHING}
 
@@ -194,6 +203,33 @@ def _fix(obj: Any, prefix: tuple[Any, ...], options: _FixOptions) -> Any:
             tp_str = None
         if tp_str is not None:
             obj[_TYPE_KEY] = tp_str
+
+        # Restore saved masks before recursing into window types removed from the schema.
+        if options.add_defaults:
+            if (
+                obj.get(_TARGET_KEY)
+                in (
+                    "cosmos_framework.model.generator.omni_mot_model.OmniMoTModel",
+                    "cosmos_framework.model.generator.omni_mot_causal_model.OmniMoTCausalModel",
+                )
+                and isinstance(obj.get("config"), dict)
+                and ("multiview_attention" in obj["config"] or "flex_attention" in obj["config"])
+            ):
+                from cosmos_framework.configs.base.defaults.interactive_flex_attention import (
+                    upgrade_saved_model_flex_attention,
+                )
+                from cosmos_framework.configs.base.defaults.multiview_attention import (
+                    upgrade_saved_model_multiview_attention,
+                )
+
+                obj = upgrade_saved_model_flex_attention(upgrade_saved_model_multiview_attention(obj))
+            for key in (_TARGET_KEY, _TYPE_KEY):
+                if isinstance(obj.get(key), str) and obj[key] in _INTERACTIVE_TARGETS:
+                    obj[key] = _INTERACTIVE_TARGETS[obj[key]]
+
+        # Older snapshots store the processor factory as a fully qualified target.
+        if obj.get(_TARGET_KEY) == "cosmos_framework.data.generator.processors.build_processor_lazy":
+            obj[_TARGET_KEY] = "cosmos_framework.data.reasoner.processors.factory.build_processor_lazy"
 
         # Recurse.
         data = {k: _fix(v, prefix=(*prefix, k), options=options) for k, v in obj.items()}
@@ -221,6 +257,21 @@ def _unstructure(obj: Any, prefix: tuple[Any, ...], options: _UnstructureOptions
         return [_unstructure(item, prefix=(*prefix, i), options=options) for i, item in enumerate(obj)]
     if isinstance(obj, dict):
         return {k: _unstructure(v, prefix=(*prefix, k), options=options) for k, v in obj.items()}
+
+    # Persist the live padding provider using the same lazy binding as YAML training configs.
+    # Leave custom providers subject to strict validation and keep debug output unchanged.
+    if (
+        options.invalid == "error"
+        and prefix[-2:] == ("sequence_packing_padding", "get_padding_stats")
+        and callable(obj)
+    ):
+        from cosmos_framework.runtime.manifests.mot import get_padding_stats
+
+        if obj is get_padding_stats:
+            return {
+                _TARGET_KEY: "cosmos_framework.configs.core.registry.locate",
+                "name": "cosmos_framework.runtime.manifests.mot.get_padding_stats",
+            }
 
     # Handle objects.
     try:
@@ -456,7 +507,8 @@ try:
         # so the specific vlm→reasoner subtree isn't shadowed by them.
         (r"(?<!/)\bcosmos3/_src/vfm/configs/base/defaults/vlm/", r"cosmos_framework/configs/base/defaults/reasoner/"),
         (r"(?<!/)\bcosmos3/_src/vfm/configs/base/vlm/", r"cosmos_framework/configs/base/reasoner/"),
-        (r"(?<!/)\bcosmos3/_src/vfm/models/vlm/", r"cosmos_framework/model/generator/reasoner/"),
+        (r"(?<!/)\bcosmos3/_src/vfm/models/vlm/", r"cosmos_framework/model/reasoner/"),
+        (r"(?<!/)\bcosmos_framework/model/generator/reasoner/", r"cosmos_framework/model/reasoner/"),
         (r"(?<!/)\bcosmos3/_src/vfm/datasets/vlm/", r"cosmos_framework/data/generator/reasoner/"),
         (r"(?<!/)\bcosmos3/_src/vfm/datasets/augmentors/vlm/", r"cosmos_framework/data/generator/augmentors/reasoner/"),
         (r"(?<!/)\bcosmos3/_src/vfm/utils/vlm/", r"cosmos_framework/utils/generator/reasoner/"),

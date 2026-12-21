@@ -17,19 +17,20 @@ import torch
 # layout. Slots without semantics for a row's domain must remain exactly zero;
 # otherwise the model receives conditioning that no training sample could have
 # produced. This applies equally to uniform and mixed-domain sidecars.
+# Released checkpoints use the GEAR names and local exports use the
+# embodiment-c names. All five share domain 15 and the same ego-pose slots.
+_AGIBOT_DOMAIN_NAMES = (
+    "agibotworld",
+    "agibot_gear_gripper",
+    "agibot_gear_gripper_ext",
+    "embodiment_c_gripper",
+    "embodiment_c_gripper_ext",
+)
 _AGIBOT_VALID_ACTION_RANGES: tuple[tuple[int, int], ...] = ((0, 18), (33, 34), (34, 43), (58, 59))
 _DOMAIN_VALID_ACTION_RANGES: dict[str, tuple[tuple[int, int], ...]] = {
     "camera_pose": ((0, 9),),
     "hand_pose": ((0, 33), (34, 58)),
-    # Released checkpoints retain the AgiBot GEAR names. Framework-local
-    # exports use the embodiment-c aliases. Training routes all five names to
-    # domain 15 with the same head/right-wrist/right-gripper/left-wrist/
-    # left-gripper unified-v1 semantics.
-    "agibotworld": _AGIBOT_VALID_ACTION_RANGES,
-    "agibot_gear_gripper": _AGIBOT_VALID_ACTION_RANGES,
-    "agibot_gear_gripper_ext": _AGIBOT_VALID_ACTION_RANGES,
-    "embodiment_c_gripper": _AGIBOT_VALID_ACTION_RANGES,
-    "embodiment_c_gripper_ext": _AGIBOT_VALID_ACTION_RANGES,
+    **dict.fromkeys(_AGIBOT_DOMAIN_NAMES, _AGIBOT_VALID_ACTION_RANGES),
     "behavior1k_lerobot": ((0, 18), (33, 34), (34, 43), (58, 59)),
     "abc_yam": ((9, 18), (33, 34), (34, 43), (58, 59)),
     "molmoact2_yam": ((9, 18), (33, 34), (34, 43), (58, 59)),
@@ -51,14 +52,16 @@ def _invalid_action_slots(domain_name: str, action_dim: int) -> tuple[int, ...]:
 
 
 def _expand_domain_names(names: Any, *, action_count: int, fallback: str | None) -> list[str]:
-    """Resolve scalar or framewise domain routing."""
+    """Expand a scalar or singleton list to one domain name per action row."""
     if names is None:
         names = fallback
     if isinstance(names, str):
-        names = [names] * action_count
+        names = [names]
     if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
         raise ValueError("domain_names must contain strings")
-    if len(names) != action_count:
+    if len(names) == 1:
+        return names * action_count
+    if not names or len(names) != action_count:
         raise ValueError("domain_names must be one name or contain one name per action row")
     return names
 
@@ -176,8 +179,8 @@ def recover_bimanual_camera_poses(action_path: Path) -> torch.Tensor:
     valid across AgiBot robot rows and inserted camera rows, so the full
     trajectory must be reconstructed without restarting at domain boundaries.
     """
-    from cosmos_framework.data.generator.action.utils.action_processing import make_camera_global_asinh_normalizer
-    from cosmos_framework.data.generator.action.utils.pose_utils import pose_rel_to_abs
+    from cosmos_framework.datasets.generator.action.utils.action_processing import make_camera_global_asinh_normalizer
+    from cosmos_framework.datasets.generator.action.utils.pose_utils import pose_rel_to_abs
 
     payload = json.loads(Path(action_path).read_text())
     if not isinstance(payload, dict) or payload.get("action_space") != "normalized_unified_v1":
@@ -189,7 +192,7 @@ def recover_bimanual_camera_poses(action_path: Path) -> torch.Tensor:
     if actions.ndim != 2 or actions.shape[1] != 59 or not bool(torch.isfinite(actions).all()):
         raise ValueError("Camera recovery requires finite [T,59] actions")
     names = _expand_domain_names(payload.get("domain_names"), action_count=len(rows), fallback=None)
-    if not set(names) <= {"agibotworld", "camera_pose"}:
+    if not set(names) <= {*_AGIBOT_DOMAIN_NAMES, "camera_pose"}:
         raise ValueError("Camera recovery supports only AgiBot/camera domains with valid ego-pose slots")
 
     normalizer = make_camera_global_asinh_normalizer(pose_convention="backward_chunk_anchored_16f")
@@ -211,8 +214,10 @@ def load_bimanual_frustum_geometry(path: Path, action_path: Path | None) -> dict
         return geometry
     if "c2w" in geometry:
         raise ValueError("Specify explicit c2w or pose_source, not both")
-    if geometry["pose_source"] != "bimanual_unified_v1_chunk16":
-        raise ValueError("Unsupported frustum pose_source; expected bimanual_unified_v1_chunk16")
+    if geometry["pose_source"] not in ("bimanual_unified_v1_chunk16", "agibot_unified_v1_chunk16"):
+        raise ValueError(
+            "Unsupported frustum pose_source; expected bimanual_unified_v1_chunk16 or agibot_unified_v1_chunk16"
+        )
     if action_path is None:
         raise ValueError("Action-derived frustum poses require action_path")
     geometry["c2w"] = recover_bimanual_camera_poses(Path(action_path))

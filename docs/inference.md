@@ -42,7 +42,7 @@ ______________________________________________________________________
 
 Prerequisites:
 
-- [Setup](../README.md#setup)
+- [Setup](./setup.md)
 - [Environment Variables](./environment_variables.md)
 - [FAQ](./faq.md) — troubleshooting (OOM, NCCL hangs), defaults, common pitfalls.
 
@@ -64,6 +64,18 @@ Outputs:
   - `sample_args.json`: Sample arguments.
   - `sample_outputs.json`: Generation status, action (if enabled).
   - `vision.jpg`, `vision.mp4`: Vision output (if enabled).
+
+With `num_outputs` greater than one, each output has a numbered directory
+such as `<sample_name>/0/vision.mp4` or `<sample_name>/1/vision.mp4`.
+Use a fresh output directory for each comparison and set `--seed` explicitly.
+Changing the output path can change the default seed.
+
+Before [scoring pre-generated videos](./evaluation.md#scoring-pre-generated-videos),
+check the status in `sample_outputs.json`. Exclude samples marked `skip` or
+`error` even if an earlier run left a video in the same directory. If the
+scorer requires a numeric index for a single output, follow the
+[Quickstart scoring example](./get_started/quickstart.md#score-the-video-with-a-reference).
+Write evaluation results to a separate, fresh directory.
 
 To see all available arguments:
 
@@ -191,7 +203,7 @@ Set `enable_sound: true` on a `text2video` sample (see [`inputs/omni/t2vs.json`]
 
 By default the model weights are sharded (FSDP) across **all** visible GPUs (`dp_shard_size = WORLD_SIZE`, `dp_replicate_size = 1`). Sharding reduces per-GPU weight storage but does not guarantee that the complete workload fits. Override any axis with the `--dp-shard-size` / `--dp-replicate-size` / `--cp-size` / `--cfgp-size` flags.
 
-Increasing context parallelism can reduce per-GPU activation memory and speed up large requests, but communication overhead can offset the benefit. Compare latency on the same workload; more GPUs or a higher CP degree do not guarantee faster inference. For Transfer-Auto and Sim-Auto, follow the model-specific commands and [Auto memory guidance](../.agents/skills/cosmos3-inference-simulation-auto/references/input-and-execution.md#gpu-memory-and-parallelism).
+Increasing context parallelism can reduce per-GPU activation memory and speed up large requests, but communication overhead can offset the benefit. Compare latency on the same workload; more GPUs or a higher CP degree do not guarantee faster inference. For Transfer-Auto and Sim-Auto, follow the model-specific commands and [Auto memory guidance](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/input-and-execution.md#gpu-memory-and-parallelism).
 
 - `--parallelism-preset`
   - `latency`: Minimize wall-clock per sample by splitting each sample across GPUs with **context parallelism**. On multiple GPUs, also pass `--dp-shard-size=1` so the ranks are used for context/CFG parallelism instead of weight sharding. Used for real-time jobs.
@@ -227,7 +239,7 @@ For debugging, the full set of sample arguments is saved to `<output_dir>/<sampl
 Common arguments:
 
 - `model_mode`: Generation modality. See [Modes](#modes) above for all options.
-- `seed`: Random seed for reproducibility.
+- `seed`: Random seed for reproducibility, from 0 to 2**32 - 1. Without a seed, one is derived from the sample name and output directory. With `num_outputs` > 1, output `i` uses `seed + i`, so `seed + num_outputs - 1` must also be at most 2**32 - 1. Multiview and Transfer chunks use `seed + chunk_index`, wrapped modulo 2**32, so a seed near the top of the range stays valid for later chunks; a wrapped chunk seed can equal the seed of another sample.
 
 **Note:** Condition file paths are relative to the input file.
 
@@ -249,7 +261,7 @@ Common arguments:
   Omitted, output FPS follows `fps`. Joint RGB/LiDAR currently requires the same
   model and output rate; this option is unsupported for other models and
   LiDAR-only generation. See the
-  [Auto timing guide](../.agents/skills/cosmos3-inference-simulation-auto/references/input-and-execution.md#source-timing-model-fps-and-playback-fps)
+  [Auto timing guide](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/input-and-execution.md#source-timing-model-fps-and-playback-fps)
   for timestamped captions and synchronization constraints.
 - `resolution` (`"256"`, `"480"`, `"720"`, `"768"`): Condition and output resolution **tier**, not a
   pixel dimension. The output width and height are looked up from the tier *and* the
@@ -273,7 +285,7 @@ suggests.
 So `resolution: "256"` with the default `16,9` produces a 320x192 output, not 256 pixels
 tall. Use `aspect_ratio: "1,1"` or `"4,3"` if you need a 256-pixel short edge at that tier.
 The authoritative tables are `IMAGE_RES_SIZE_INFO` and `VIDEO_RES_SIZE_INFO` in
-`cosmos_framework/data/generator/utils.py`.
+`cosmos_framework/inference/preprocessing/resolution_presets.py`.
 
 Condition arguments:
 

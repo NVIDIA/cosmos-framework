@@ -1111,7 +1111,7 @@ def _real_one_logger_utils(monkeypatch: pytest.MonkeyPatch) -> Any:
     package.core = core  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "one_logger", package)
     monkeypatch.setitem(sys.modules, "one_logger.core", core)
-    from cosmos_framework.utils.one_logger import one_logger_utils
+    from cosmos_framework.runtime.launch.one_logger import one_logger_utils
 
     assert not one_logger_utils.one_logger_is_initialized(), "no earlier test left the global wrapper behind"
     return one_logger_utils

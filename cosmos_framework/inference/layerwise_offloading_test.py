@@ -8,20 +8,28 @@ import pytest
 import torch
 
 from cosmos_framework.configs.base.defaults.compile import CompileConfig
-from cosmos_framework.data.generator.sequence_packing.runtime import get_gen_seq
 from cosmos_framework.inference.component_offloading import Cosmos3CPUOffload
 from cosmos_framework.inference.layerwise_offloading import Cosmos3LayerwiseOffload
 from cosmos_framework.inference.offloading_storage import _LayerWeights
 from cosmos_framework.inference.offloading_test import _net
-from cosmos_framework.model.generator.mot.inference_text_kv_memory import (
+from cosmos_framework.model.generator.mot.text_prefill_test import _model, _pack
+from cosmos_framework.model.mot.inference_text_kv_memory import (
     InferenceTextKVMemoryState,
     InferenceTextKVPrefill,
     install_inference_memory_attention_dispatch,
     make_inference_text_kv_cache,
     prefill_inference_text_kv,
 )
-from cosmos_framework.model.generator.mot.parallelize_unified_mot import apply_compile
-from cosmos_framework.model.generator.mot.text_prefill_test import _model, _pack
+from cosmos_framework.model.mot.sequence_pack import get_gen_seq
+
+# Public releases before the strategy split ship the same helper under model.mot.
+try:
+    from cosmos_framework.parallelism.strategies.mot import apply_compile
+except ModuleNotFoundError as exc:
+    if exc.name != "cosmos_framework.parallelism.strategies.mot":
+        raise
+    from cosmos_framework.model.mot.parallelize import apply_compile
+
 
 pytestmark = [pytest.mark.L0, pytest.mark.GPU, pytest.mark.gpus(1)]
 
@@ -54,7 +62,7 @@ def test_layerwise_first_forward_prefill_on_nondefault_stream(layer_count, compi
         torch._dynamo.reset()
         apply_compile(
             net.language_model,
-            CompileConfig(enabled=True, use_cuda_graphs=False, mark_unbacked=False, compile_dynamic=False),
+            CompileConfig(enabled=True, use_cuda_graphs=False, compile_dynamic=False),
         )
     net.cpu()
     keys = tuple(net.state_dict())

@@ -69,7 +69,7 @@ def build_env(rl: Any) -> Any:
 
 def build_trainer(config: Any, rl: Any, world_size: int, resume_checkpoint: str | None = None) -> Any:
     """Assemble the DPO policy model, objective, optimizer, and trainer."""
-    from cosmos_framework.utils import misc
+    from cosmos_framework.runtime.launch import process as misc
     from cosmos_framework.posttrain.algorithm.dpo import make_objective
     from cosmos_framework.posttrain.callbacks.dpo import DPOMetricLogger, DPORewardTrendCallback
     from cosmos_framework.posttrain.config.build import build_backbone, build_optimizer
@@ -148,7 +148,7 @@ def make_setup(config_path: str, opts: list[str], roles: Sequence[str]) -> Calla
     """Build the requested roles in-process or inside a Ray actor."""
 
     def _setup() -> dict:
-        from cosmos_framework.utils.config import load_config
+        from cosmos_framework.configs.base.config import load_config
         from cosmos_framework.utils.lazy_config import instantiate
         from cosmos_framework.posttrain.control.checkpointing import CheckpointLifecycle
         from cosmos_framework.posttrain.utils.dist import (
@@ -463,7 +463,7 @@ def main() -> None:
     if validate:
         _validate_and_exit()  # before load_config: the manifest is config-independent, so keep torch out
 
-    from cosmos_framework.utils.config import load_config
+    from cosmos_framework.configs.base.config import load_config
 
     config = load_config(config_path, ["--", *opts])
     out_dir = _out_dir(config)

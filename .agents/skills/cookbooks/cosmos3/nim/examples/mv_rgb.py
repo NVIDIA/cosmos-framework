@@ -12,8 +12,9 @@ import requests
 from common import decode_video, media_to_data_url, raise_for_http_error, require_generator_profile
 
 NIM_URL = os.environ.get("NIM_URL", "http://localhost:8000").rstrip("/")
-SKILLS_ROOT = Path(__file__).resolve().parents[4]
-AUTO_SKILL = SKILLS_ROOT / "cosmos3-inference-simulation-auto"
+# The Auto helpers and assets live in NVIDIA/cosmos, alongside this Framework checkout by default.
+COSMOS_DIR = Path(os.environ.get("COSMOS_DIR") or Path(__file__).resolve().parents[6].parent / "cosmos")
+AUTO_SKILL = COSMOS_DIR.expanduser().resolve() / "skills" / "cosmos3-inference-simulation-auto"
 AUTO_ROOT = AUTO_SKILL / "scripts"
 NEGATIVE_PROMPT_PATH = AUTO_SKILL / "assets" / "negative-prompt.txt"
 OUTPUTS = Path(__file__).parent / "outputs"
@@ -22,6 +23,11 @@ NUM_FRAMES = 201
 DEFAULT_TIMEOUT_SECONDS = 7200
 
 # Reuse the Auto skill's sample download, checksum check, and caption windows.
+if not (AUTO_ROOT / "helpers" / "daytime_sample.py").is_file() or not NEGATIVE_PROMPT_PATH.is_file():
+    raise SystemExit(
+        f"Cannot find the Cosmos Auto skill at {AUTO_SKILL}. Set COSMOS_DIR to an NVIDIA/cosmos "
+        "checkout containing skills/cosmos3-inference-simulation-auto (see multiview.md, Prepare inputs)."
+    )
 sys.path.insert(0, str(AUTO_ROOT))
 from helpers.daytime_sample import (  # noqa: E402
     CAPTION_FOLDERS,

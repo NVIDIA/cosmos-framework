@@ -1,7 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
+import gc
 import json
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -160,7 +162,7 @@ class LightweightDcpModel(Cosmos3OmniModel):
     model: Any
 
     def __init__(self, config: Cosmos3OmniConfig, *args: object, **kwargs: object) -> None:
-        object.__setattr__(self, "model", SimpleNamespace(net=object()))
+        object.__setattr__(self, "model", SimpleNamespace(config=SimpleNamespace(), net=object()))
 
 
 def test_from_pretrained_dcp_matches_i4_cudnn_runtime(tmp_path: Path) -> None:
@@ -179,6 +181,31 @@ def test_from_pretrained_dcp_matches_i4_cudnn_runtime(tmp_path: Path) -> None:
 
         assert not torch.backends.cudnn.deterministic
         assert torch.backends.cudnn.benchmark
+    finally:
+        torch.backends.cudnn.deterministic = original_deterministic
+        torch.backends.cudnn.benchmark = original_benchmark
+
+
+def test_from_pretrained_dcp_honors_cudnn_deterministic(tmp_path: Path) -> None:
+    original_deterministic = torch.backends.cudnn.deterministic
+    original_benchmark = torch.backends.cudnn.benchmark
+    torch.backends.cudnn.deterministic = False
+    torch.backends.cudnn.benchmark = True
+    try:
+        with (
+            patch.object(CheckpointType, "from_path", return_value=CheckpointType.HF),
+            patch("cosmos_framework.inference.model._is_diffusers_checkpoint", return_value=False),
+            patch("cosmos_framework.inference.model.get_model_state_dict", return_value={}),
+            patch("cosmos_framework.inference.model.dcp.load"),
+        ):
+            LightweightDcpModel.from_pretrained_dcp(
+                checkpoint_path=tmp_path,
+                config=Cosmos3OmniConfig(),
+                cudnn_deterministic=True,
+            )
+
+        assert torch.backends.cudnn.deterministic
+        assert not torch.backends.cudnn.benchmark
     finally:
         torch.backends.cudnn.deterministic = original_deterministic
         torch.backends.cudnn.benchmark = original_benchmark
@@ -372,3 +399,115 @@ def test_bundled_lidar_vae_is_resolved_before_model_construction(
         }
     else:
         assert captured["lidar_tokenizer"] == original
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    ("checkpoint_type", "diffusers_layout"),
+    [
+        (CheckpointType.DCP, False),
+        (CheckpointType.HF, False),
+        (CheckpointType.HF, True),
+    ],
+)
+def test_from_pretrained_dcp_applies_runtime_quantization(
+    tmp_path: Path, checkpoint_type: CheckpointType, diffusers_layout: bool
+) -> None:
+    quantization_config = QuantizationConfig(method="fp8")
+    with (
+        patch.object(CheckpointType, "from_path", return_value=checkpoint_type),
+        patch("cosmos_framework.inference.model._is_diffusers_checkpoint", return_value=diffusers_layout),
+        patch("cosmos_framework.inference.model._diffusers_weight_map", return_value={}),
+        patch("cosmos_framework.inference.model.get_model_state_dict", return_value={}),
+        patch("cosmos_framework.inference.model.dcp.load"),
+        patch("cosmos_framework.inference.model.apply_quantization_inplace", create=True) as apply_mock,
+    ):
+        model = LightweightDcpModel.from_pretrained_dcp(
+            checkpoint_path=tmp_path,
+            config=Cosmos3OmniConfig(),
+            quantization_config=quantization_config,
+        )
+
+    apply_mock.assert_called_once_with(model.model, quantization_config)
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    ("checkpoint_type", "diffusers_layout"),
+    [
+        (CheckpointType.DCP, False),
+        (CheckpointType.HF, False),
+        (CheckpointType.HF, True),
+    ],
+)
+def test_from_pretrained_dcp_skips_runtime_quantization_without_method(
+    tmp_path: Path, checkpoint_type: CheckpointType, diffusers_layout: bool
+) -> None:
+    with (
+        patch.object(CheckpointType, "from_path", return_value=checkpoint_type),
+        patch("cosmos_framework.inference.model._is_diffusers_checkpoint", return_value=diffusers_layout),
+        patch("cosmos_framework.inference.model._diffusers_weight_map", return_value={}),
+        patch("cosmos_framework.inference.model.get_model_state_dict", return_value={}),
+        patch("cosmos_framework.inference.model.dcp.load"),
+        patch("cosmos_framework.inference.model.apply_quantization_inplace", create=True) as apply_mock,
+    ):
+        LightweightDcpModel.from_pretrained_dcp(checkpoint_path=tmp_path, config=Cosmos3OmniConfig())
+
+    apply_mock.assert_not_called()
+
+
+@pytest.mark.L0
+def test_from_pretrained_dcp_rejects_runtime_quantization_on_dp_shard(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="not supported for DP sharded models"):
+        LightweightDcpModel.from_pretrained_dcp(
+            checkpoint_path=tmp_path,
+            config=Cosmos3OmniConfig(),
+            parallelism_config=ParallelismConfig(data_parallel_shard_degree=2),
+            quantization_config=QuantizationConfig(method="fp8"),
+        )
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize(
+    ("checkpoint_type", "diffusers_layout"),
+    [
+        (CheckpointType.DCP, False),
+        (CheckpointType.HF, False),
+        (CheckpointType.HF, True),
+    ],
+)
+def test_from_pretrained_dcp_releases_state_dict_before_quantization(
+    tmp_path: Path, checkpoint_type: CheckpointType, diffusers_layout: bool
+) -> None:
+    # Quantization replaces each weight and frees the original; a state dict the
+    # loader still holds would keep every original weight alive until it returns.
+    weight_refs: list[weakref.ref[torch.Tensor]] = []
+    retained: list[bool] = []
+
+    def fake_state_dict(_module: object) -> dict[str, torch.Tensor]:
+        weight = torch.zeros(4)
+        weight_refs.append(weakref.ref(weight))
+        return {"weight": weight}
+
+    def fake_quantize(_model: object, _config: QuantizationConfig) -> list[str]:
+        gc.collect()
+        retained.extend(ref() is not None for ref in weight_refs)
+        return []
+
+    # Plain functions instead of mocks: a mock records its call arguments and
+    # would itself keep the state dict alive.
+    with (
+        patch.object(CheckpointType, "from_path", return_value=checkpoint_type),
+        patch("cosmos_framework.inference.model._is_diffusers_checkpoint", return_value=diffusers_layout),
+        patch("cosmos_framework.inference.model._diffusers_weight_map", return_value={}),
+        patch("cosmos_framework.inference.model.get_model_state_dict", new=fake_state_dict),
+        patch("cosmos_framework.inference.model.dcp.load", new=lambda **_kwargs: None),
+        patch("cosmos_framework.inference.model.apply_quantization_inplace", new=fake_quantize),
+    ):
+        LightweightDcpModel.from_pretrained_dcp(
+            checkpoint_path=tmp_path,
+            config=Cosmos3OmniConfig(),
+            quantization_config=QuantizationConfig(method="fp8"),
+        )
+
+    assert retained == [False]

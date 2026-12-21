@@ -1,0 +1,160 @@
+{
+  "_fixture": "Bimanual multiview Stage-1 TF recipe (configs/simulation/common/bimanual_multiview_stage1_tf_profiles.py enable_robot_multiview_teacher_forcing + stage0 v006 multiview_action_conditioning, at T f29a23915ed) on the Bimanual Stage-1 fixture's trimmed shape (fpc 2, action_gen, max_action_dim 64)",
+  "architectures": [
+    "Cosmos3ForConditionalGeneration"
+  ],
+  "model": {
+    "_target": "cosmos_framework.trainer.pipelines.interactive.pipeline.InteractiveMoTPipeline",
+    "config": {
+      "_type": "omni_mot_causal_model_config",
+      "action_gen": true,
+      "attention_sink_size": 0,
+      "causal_training_strategy": "teacher_forcing",
+      "diffusion_expert_config": {
+        "base_fps": 24,
+        "enable_fps_modulation": true,
+        "num_view_embeddings": 0,
+        "patch_spatial": 2,
+        "timestep_range": 1.0
+      },
+      "ema": {
+        "enabled": false
+      },
+      "fixed_step_sampler_config": null,
+      "input_caption_key": "ai_caption",
+      "joint_attn_implementation": "three_way",
+      "kv_cache_dtype": null,
+      "kv_cache_inference_size": null,
+      "latent_downsample_factor": 16,
+      "max_action_dim": 64,
+      "multiview_attention": {
+        "backend": "auto",
+        "geometry_position_encoding": "baseline",
+        "mask": {
+          "attention_scope": "all_views",
+          "control_attends_sensor": false,
+          "cross_view_temporal_window": {
+            "bounds": null,
+            "includes_first_frame": false
+          },
+          "lidar_attends_captions": true,
+          "radar_attends_captions": true,
+          "same_view_temporal_window": {
+            "control_to_control_bounds": null,
+            "control_to_sensor_bounds": null,
+            "sensor_to_control_bounds": null,
+            "sensor_to_sensor_bounds": null
+          }
+        },
+        "maskless_cross_view_band_keys": "other_views",
+        "maskless_cross_view_band_radius": 0,
+        "maskless_cross_view_include_frame_zero": false,
+        "prope_intrinsics": false,
+        "rigrope_canonical_frame": false,
+        "rigrope_channels": "all",
+        "rigrope_head_fraction": 1.0,
+        "rigrope_include_time": false,
+        "rigrope_max_freq_exponent": 3.0,
+        "rigrope_min_freq_exponent": 0.0,
+        "rigrope_missing_geometry": "error",
+        "rigrope_moment_normalization": "fixed",
+        "rigrope_moment_scale_floor_m": 0.05,
+        "rigrope_moment_scale_m": 25.0,
+        "rigrope_pose_world_frame": "scene",
+        "rigrope_time_scale_s": 1.0
+      },
+      "parallelism": {
+        "cfg_parallel_shard_degree": 1,
+        "context_parallel_shard_degree": 4,
+        "data_parallel_replicate_degree": -1,
+        "data_parallel_shard_degree": 8,
+        "enable_inference_mode": false,
+        "fsdp_cpu_offload": false,
+        "fsdp_master_dtype": "float32",
+        "fsdp_reduce_dtype": null,
+        "vae_load_balance_group_size": 1
+      },
+      "precision": "bfloat16",
+      "rectified_flow_inference_config": {
+        "num_train_timesteps": 1000,
+        "scheduler_type": "unipc",
+        "shift": 1.0,
+        "use_dynamic_shifting": false
+      },
+      "resolution": "480",
+      "sound_gen": false,
+      "state_ch": 48,
+      "state_t": 300,
+      "teacher_forcing_frames_per_chunk": 2,
+      "teacher_forcing_kv_implementation": "multiview_threeway_kv",
+      "teacher_forcing_replay_policy": {
+        "control_visibility": "causal",
+        "controls_read_strict_past_clean_rgb": true,
+        "clean_pass_causality": "frame",
+        "multiview_attention_scope": "decomposed",
+        "decomposed_temporal_window_seconds": null
+      },
+      "tokenizer": {
+        "causal": true,
+        "chunk_duration": 93,
+        "spatial_compression_factor": 16,
+        "temporal_compression_factor": 4
+      },
+      "video_temporal_causal": true,
+      "vlm_config": {
+        "model_name": "nvidia/Cosmos3-Nano-Reasoner",
+        "use_system_prompt": false
+      },
+      "multiview_action_conditioning": {
+        "_type": "multiview_action_conditioning_config",
+        "view_code_start": 59,
+        "view_codes": [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            1.0,
+            0.0
+          ],
+          [
+            0.0,
+            1.0
+          ]
+        ]
+      },
+      "input_video_key": "video"
+    }
+  },
+  "model_type": "cosmos3_omni",
+  "text_config": {
+    "attention_bias": false,
+    "attention_dropout": 0.0,
+    "bos_token_id": 151643,
+    "dtype": "bfloat16",
+    "eos_token_id": 151645,
+    "head_dim": 128,
+    "hidden_act": "silu",
+    "hidden_size": 4096,
+    "initializer_range": 0.02,
+    "intermediate_size": 12288,
+    "max_position_embeddings": 262144,
+    "model_type": "qwen3_vl_text",
+    "num_attention_heads": 32,
+    "num_hidden_layers": 36,
+    "num_key_value_heads": 8,
+    "rms_norm_eps": 1e-06,
+    "rope_scaling": {
+      "mrope_interleaved": true,
+      "mrope_section": [
+        24,
+        20,
+        20
+      ],
+      "rope_type": "default"
+    },
+    "rope_theta": 5000000,
+    "use_cache": true,
+    "vocab_size": 151936
+  }
+}
