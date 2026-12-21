@@ -315,3 +315,17 @@ def test_quantization_args_round_trip_mixed_precision_fields():
     assert args.mixed_precision_last_steps == 3
     assert args.mixed_precision_reasoner_policy == "base_precision"
     assert args.mixed_precision_w8a16_cache == "none"
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_build_checkpoint_accepts_http_dcp_url():
+    args = CheckpointOverrides(
+        checkpoint_path="http://127.0.0.1:8081/checkpoint/model",
+        config_file="cosmos_framework/configs/base/config.py",
+        experiment="470bm235b_v1p7_midtrain",
+    ).build_checkpoint(checkpoints={})
+
+    assert args.checkpoint_type == "dcp"
+    assert args.checkpoint_path == "http://127.0.0.1:8081/checkpoint/model"
+    assert args.experiment == "470bm235b_v1p7_midtrain"

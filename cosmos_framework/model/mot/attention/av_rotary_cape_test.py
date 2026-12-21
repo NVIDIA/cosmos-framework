@@ -245,6 +245,7 @@ def test_native_packing_and_control_cfg_preserve_geometry() -> None:
         config=SimpleNamespace(multiview_attention_config=attention),
     )
     network._multiview_sensor_mask_items = MethodType(Cosmos3VFMNetwork._multiview_sensor_mask_items, network)
+    network._multiview_mask_is_replaced = MethodType(Cosmos3VFMNetwork._multiview_mask_is_replaced, network)
     meta = SplitInfo(packed.split_lens, packed.attn_modes, packed.sample_lens, packed.sequence_length)
     Cosmos3VFMNetwork._prepare_multiview_attention(network, packed, layout, meta)
     assert meta.multiview_maskless is not None and meta.rotary_cape_payload is not None

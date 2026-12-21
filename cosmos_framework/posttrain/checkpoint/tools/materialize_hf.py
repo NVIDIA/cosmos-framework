@@ -2,14 +2,21 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 """Identity-bound, idempotent materialization of a consolidated checkpoint into a Hugging Face teacher directory.
 
-``python -m cosmos_framework.posttrain.checkpoint.tools.materialize_hf (--ckpt-dir D | --artifact-uri s3://...) --base B
+``python -m cosmos_framework.posttrain.checkpoint.tools.materialize_hf (--ckpt-dir D | --artifact-uri s3://bucket/.../checkpoint_artifacts/iter_*) --base B
 --out O [--stage-dir S --force --min-tensors N --expect-tensors N --keep-staged --no-verify --unified-chat-template
---credentials C]``
+--dtype {bfloat16,float16,float32} --credentials C]``
 
 The conversion itself is ``conversion.hf.overlay_consolidated_onto_hf`` (CPU, needs torch + transformers + safetensors;
 run inside the training container). This module owns everything around it:
 
-* Source. ``--ckpt-dir`` holds a local ``model.pt`` (trainer or merge artifact), hashed (sha256 + bytes) once before the output
+* Source. ``--ckpt-dir`` names one checkpoint directory, which the caller chooses (nothing picks the latest): a DCP save's
+  ``model/`` component (no ``model.pt``) is identified by every file's sha256 and size (``dcp_source_digest``), hashed again
+  under the lock, and converted in this process into a consolidated ``model.pt`` under ``--stage-dir``
+  (``stage_dcp_source``: torch's DCP reader, the model component only, never the optimizer; the host needs the model's size
+  in memory and the stage as much on disk) that the path below then reads exactly like a trainer's; the training run's save
+  format, resume, weight sync and evaluation do not change. Keys that are not the base's names (a diffusion ``net.`` prefix,
+  a padded expert axis) are refused by the overlay's strict accounting. Otherwise ``--ckpt-dir`` holds a local ``model.pt``
+  (trainer or merge artifact), hashed (sha256 + bytes) once before the output
   lock as validation, then OPENED ONCE under the lock: the identity of record is hashed through that open file object, the
   skip / mismatch decision, the source record and the marker use it, and the overlay memory-maps the SAME open file (through
   ``/proc/self/fd``; ``conversion.hf.load_consolidated_state_dict``) and the default verification (``verify_with_torch``) compares
@@ -96,6 +103,13 @@ run inside the training container). This module owns everything around it:
   helper the preflight and ``verify_sidecars`` share (``conversion.hf.unified_template_directory_conflict``); the option is part of
   the IDENTITY (present only when on), so an output built with it is refused by a request without it, and the reverse,
   until ``--force``. The default output is byte-identical to one built before the option existed (no contract bump).
+* Output dtype (``--dtype``, default: the source's dtypes). Every floating-point tensor of the source is cast with
+  ``Tensor.to`` before the overlay (``conversion.hf.cast_state_dict``) and the torch verification holds each shard tensor to
+  ``source.to(dtype)``, bitwise. An agent recipe's DCP checkpoint holds fp32 master weights (``rl.master_dtype``), so
+  ``--dtype bfloat16`` halves the export and gives the values the trainer's weight sync sends to the engines
+  (``rl.transfer_dtype``). The dtype is part of the IDENTITY, recorded only when given (a marker or stamp without it means
+  the source's dtypes, so every marker written before the option keeps its identity and the default output is unchanged):
+  an export of one dtype is refused by a request for another, and the reverse, until ``--force``.
 * Stage-dir ownership. Only files and directories this invocation created under ``--stage-dir`` are removed after
   success (``--keep-staged`` keeps them); anything that was already there survives, including a copy a caller keeps.
 * Staged construction and the swap (previously an existing ``--out`` was removed BEFORE
@@ -183,6 +197,7 @@ from cosmos_framework.posttrain.checkpoint.artifact import CHECKPOINT_ARTIFACT_M
 from cosmos_framework.posttrain.checkpoint.conversion import hf
 from cosmos_framework.posttrain.checkpoint.conversion.hf import (
     INDEX_FILE,
+    OUTPUT_DTYPES,
     REQUIRED_FILES,
     SIDECAR_DIRS,
     SIDECAR_FILES,
@@ -201,10 +216,10 @@ from cosmos_framework.posttrain.utils.log import logger
 
 MATERIALIZED_MARKER = ".materialized"
 MARKER_PROTOCOL = "posttrain.materialized-hf.v1"
-# Contract of the bytes this module produces (overlay with strict accounting, experts in the checkpoint layout on
+# Contract of the bytes this module produces (overlay with strict accounting, experts in the base-header layout on
 # disk, base sidecars verbatim, source proven by sha256 + bytes for archived artifacts too). Bump whenever any of that
 # changes: outputs built under the old contract then stop satisfying the idempotent skip and are refused until --force.
-CONVERSION_VERSION = "materialize_model_pt_to_hf/4"  # /4: config.json = the base's; every tensor verified bitwise with digests
+CONVERSION_VERSION = "materialize_model_pt_to_hf/5"  # /5: base-header expert layout; /4: base config and per-tensor bitwise digests
 SOURCE_STAMP = ".overlay_source.json"  # written into <out>.tmp right after the overlay: the identity that built it
 STAGING_SUFFIX = ".tmp"  # <out>.tmp: the staging directory the whole build happens in, beside an existing output
 PREVIOUS_SUFFIX = ".previous"  # <out>.previous: the old output during the swap; a leftover is refused unless --force
@@ -215,6 +230,10 @@ LOCK_WAIT_SECONDS = (
 LOCK_POLL_SECONDS = 0.2  # the polling interval of that wait
 DEFAULT_MIN_TENSORS = 800
 PAYLOAD = "model.pt"
+# A DCP checkpoint's model component (``checkpoint/io.py::save_component_dcp``): its own DCP directory, whose
+# ``.metadata`` DCP writes after every shard.
+DCP_MODEL_COMPONENT = "model"
+DCP_METADATA = ".metadata"
 
 
 class MaterializeRefusedError(RuntimeError):
@@ -266,6 +285,21 @@ def source_digest(path: str) -> dict[str, Any]:
     return {"sha256": object_store.file_sha256(path), "bytes": os.path.getsize(path)}
 
 
+def dcp_source_digest(component: str) -> dict[str, Any]:
+    """``{"sha256", "bytes", "files"}`` of a DCP model component: the sha256 over every file's name, sha256 and size
+    (sorted by name), the total bytes and the file count. A DCP save is many files, so no single file names it."""
+    entries = []
+    for name in sorted(os.listdir(component)):
+        path = os.path.join(component, name)
+        if not os.path.isfile(path):
+            raise ValueError(
+                f"{component} holds {name!r}, which is not a regular file; a DCP component holds files only"
+            )
+        entries.append([name, *source_digest(path).values()])
+    digest = hashlib.sha256(json.dumps(entries).encode()).hexdigest()
+    return {"sha256": digest, "bytes": sum(size for _name, _sha, size in entries), "files": len(entries)}
+
+
 def base_identity(base: str) -> dict[str, Any]:
     """Content-defined, torch-free identity of the HF base.
 
@@ -303,13 +337,14 @@ def base_identity(base: str) -> dict[str, Any]:
 
 
 def make_identity(
-    source: dict[str, Any], base_id: dict[str, Any], *, unified_chat_template: bool = False
+    source: dict[str, Any], base_id: dict[str, Any], *, unified_chat_template: bool = False, dtype: str | None = None
 ) -> dict[str, Any]:
     """The fields a reuse (final output or ``<out>.tmp``) must reproduce exactly.
 
     Verification thresholds are NOT identity: they are re-enforced on every skip with the current invocation's values.
     ``unified_chat_template`` IS identity (the bytes of ``tokenizer_config.json`` differ) and is recorded only when on, so
-    every marker written before the option existed keeps its identity.
+    every marker written before the option existed keeps its identity. ``dtype`` (``--dtype``) IS identity (the shard
+    bytes differ) and is recorded only when given; absent means the source's dtypes.
     """
     identity = {
         "conversion": CONVERSION_VERSION,
@@ -319,6 +354,8 @@ def make_identity(
     }
     if unified_chat_template:
         identity["unified_chat_template"] = True
+    if dtype is not None:
+        identity["dtype"] = dtype
     return identity
 
 
@@ -332,6 +369,7 @@ def _short(identity: dict[str, Any]) -> str:
         f"{identity.get('conversion')} source sha256 {str(identity.get('source_sha256'))[:12]} "
         f"({identity.get('source_bytes')} bytes) base {str(identity.get('base_digest'))[:12]}"
         f"{' unified-chat-template' if identity.get('unified_chat_template') else ''}"
+        f"{' dtype ' + str(identity['dtype']) if identity.get('dtype') else ''}"
     )
 
 
@@ -347,12 +385,19 @@ def parse_artifact_uri(uri: str) -> tuple[str, str]:
 
 
 def probe_local_source(ckpt_dir: str) -> dict[str, Any]:
-    """Identify a local consolidated checkpoint by hashing ``<ckpt_dir>/model.pt`` once."""
+    """Identify a local checkpoint: its consolidated ``model.pt`` by hashing it once, or else its DCP model component
+    (``model/`` with ``.metadata``) by hashing every file of it (``dcp_source_digest``)."""
     path = os.path.join(ckpt_dir, PAYLOAD)
-    if not os.path.isfile(path):
-        raise FileNotFoundError(f"{path} does not exist")
-    _log(f"hashing {path} ({os.path.getsize(path) / 2**30:.1f} GiB)")
-    return {"kind": "local", "path": os.path.abspath(path), **source_digest(path)}
+    if os.path.isfile(path):
+        _log(f"hashing {path} ({os.path.getsize(path) / 2**30:.1f} GiB)")
+        return {"kind": "local", "path": os.path.abspath(path), **source_digest(path)}
+    component = os.path.join(ckpt_dir, DCP_MODEL_COMPONENT)
+    if not os.path.isfile(os.path.join(component, DCP_METADATA)):
+        raise FileNotFoundError(
+            f"{path} does not exist, and {ckpt_dir} holds no DCP model component ({DCP_MODEL_COMPONENT}/{DCP_METADATA})"
+        )
+    _log(f"hashing the DCP model component {component}")
+    return {"kind": "dcp", "path": os.path.abspath(component), **dcp_source_digest(component)}
 
 
 def probe_archived_source(artifact_uri: str, credentials: str | None = None) -> dict[str, Any]:
@@ -457,6 +502,58 @@ def fetch_archived_source(probe: dict[str, Any], stage_dir: str, credentials: st
     return staged
 
 
+def stage_dcp_source(probe: dict[str, Any], stage_dir: str) -> StagedSource:
+    """Read the probed DCP model component in this one process and write it as the consolidated ``model.pt`` the
+    overlay reads (``{"net": {name: tensor}}``, the trainer's consolidated layout) under ``stage_dir``.
+
+    Only the model component is read, never the optimizer. Torch's own reader assembles every full tensor in memory
+    (``dcp_to_torch_save``'s planner), so the host needs the model's size in memory and ``stage_dir`` as much on disk.
+    Records exactly which files and directories it created (the ownership ``cleanup_staged`` honours).
+    """
+    import torch
+    from torch.distributed.checkpoint import CheckpointException, FileSystemReader
+    from torch.distributed.checkpoint.default_planner import _EmptyStateDictLoadPlanner
+
+    # torch's own DCP-to-file conversion (format_utils.dcp_to_torch_save) fills an empty dict through these two; the
+    # public load() keeps only keys its caller already holds.
+    from torch.distributed.checkpoint.state_dict_loader import _load_state_dict
+
+    files_before, dirs_before = _tree_snapshot(stage_dir)
+    artifact_dir = os.path.join(stage_dir, f"dcp-{probe['sha256'][:16]}")
+    model_pt = os.path.join(artifact_dir, PAYLOAD)
+
+    def created() -> StagedSource:
+        files_after, dirs_after = _tree_snapshot(stage_dir)
+        return StagedSource(
+            stage_dir=stage_dir,
+            artifact_dir=artifact_dir,
+            created_files=sorted(files_after - files_before),
+            created_dirs=sorted(dirs_after - dirs_before, key=len, reverse=True),
+        )
+
+    _log(f"reading the DCP model component {probe['path']} ({probe['bytes'] / 2**30:.1f} GiB) -> {model_pt}")
+    started = time.time()
+    try:
+        os.makedirs(artifact_dir, exist_ok=True)
+        state: dict[str, Any] = {}
+        _load_state_dict(
+            state, storage_reader=FileSystemReader(probe["path"]), planner=_EmptyStateDictLoadPlanner(), no_dist=True
+        )
+        partial = model_pt + ".partial"
+        torch.save({"net": state}, partial)
+        os.replace(partial, model_pt)
+    except (Exception, CheckpointException) as error:  # torch's DCP reader raises a BaseException subclass
+        cleanup_staged(created())
+        raise ConversionError(
+            f"the DCP model component {probe['path']} could not be staged as {model_pt}: {type(error).__name__}: {error}"
+        ) from error
+    except BaseException:
+        cleanup_staged(created())
+        raise
+    _log(f"staged {len(state)} tensors in {time.time() - started:.0f}s")
+    return created()
+
+
 def cleanup_staged(staged: StagedSource) -> list[str]:
     """Remove exactly what the fetch created: its files, then its directories bottom-up while they are empty."""
     removed: list[str] = []
@@ -504,8 +601,9 @@ def inventory_mismatch(out: str, want: list[dict[str, Any]]) -> str | None:
 def marker_status(out: str, want: dict[str, Any], probe: dict[str, Any]) -> tuple[str, str]:
     """Early-skip decision on a final output directory: ``("absent"|"match"|"mismatch"|"damaged", reason)``.
 
-    ``want`` = ``{"conversion", "base_digest"[, "base_path", "unified_chat_template"]}``; ``probe`` = the requested
-    source's ``sha256`` + ``bytes``. A marker without the ``unified_chat_template`` key was built without the option.
+    ``want`` = ``{"conversion", "base_digest"[, "base_path", "unified_chat_template", "dtype"]}``; ``probe`` = the
+    requested source's ``sha256`` + ``bytes``. A marker without the ``unified_chat_template`` key was built without the
+    option; one without ``dtype`` (and a ``want`` without it) means the source's dtypes.
       absent   -> no marker (partial output): rebuilt.
       match    -> conversion, base digest and source sha256 + bytes agree AND the recorded shards are on disk unchanged.
       mismatch -> a DIFFERENT or UNPROVABLE materialization (other source / base / conversion, a marker without an
@@ -541,6 +639,15 @@ def marker_status(out: str, want: dict[str, Any], probe: dict[str, Any]) -> tupl
         return "mismatch", (
             f"{marker_path} was built {built} --unified-chat-template, this request is {asked} it; tokenizer_config.json's "
             f"chat_template differs between the two"
+        )
+    if identity.get("dtype") != want.get("dtype"):
+
+        def named(dtype: Any) -> str:
+            return f"--dtype {dtype}" if dtype is not None else "the source's dtypes (no --dtype)"
+
+        return "mismatch", (
+            f"{marker_path} was built in {named(identity.get('dtype'))}, this request asks for "
+            f"{named(want.get('dtype'))}; the shards differ between the two"
         )
     source = marker.get("source") if isinstance(marker.get("source"), dict) else {}
     if identity.get("source_sha256") != probe["sha256"] or identity.get("source_bytes") != probe["bytes"]:
@@ -629,6 +736,9 @@ def validate_args(a: argparse.Namespace) -> str | None:
         return "--expect-tensors must be >= 0 (0 = skip the exact count)"
     if os.path.abspath(a.out.rstrip("/")) == os.path.abspath(a.base.rstrip("/")):
         return "--out must not be the base model dir"
+    dtype = getattr(a, "dtype", None)
+    if dtype is not None and dtype not in OUTPUT_DTYPES:
+        return f"--dtype must be one of {', '.join(OUTPUT_DTYPES)}, got {dtype!r}"
     wait = getattr(a, "lock_wait_seconds", LOCK_WAIT_SECONDS)
     if not math.isfinite(wait) or wait < 0:
         # argparse's float accepts "inf" (an unbounded wait) and "nan" (which max() turns into 0): both refused by name
@@ -1097,6 +1207,7 @@ def run_request(
     credentials: str | None = None,
     unified_chat_template: bool = False,
     lock_wait_seconds: float | None = None,
+    dtype: str | None = None,
 ) -> str:
     """Idempotent entry point: ``"skipped"`` (``out`` provably holds this request) or ``"built"``.
 
@@ -1111,10 +1222,13 @@ def run_request(
     kept: its shards and marker untouched, its sidecars possibly repaired from the base) or when the swap
     fails, ``RuntimeError``
     when the archive fetch refuses (a foreign staged copy, an unprovable payload), ``FileNotFoundError`` / ``ValueError``
-    for an invalid request (no ``model.pt`` in ``ckpt_dir``, a malformed ``artifact_uri``).
+    for an invalid request (no ``model.pt`` in ``ckpt_dir``, a malformed ``artifact_uri``, a ``dtype`` outside
+    ``OUTPUT_DTYPES``).
     """
     if bool(ckpt_dir) == bool(artifact_uri):
         raise ValueError("pass exactly one of ckpt_dir or artifact_uri")
+    if dtype is not None and dtype not in OUTPUT_DTYPES:
+        raise ValueError(f"dtype must be one of {', '.join(OUTPUT_DTYPES)}, got {dtype!r}")
     if lock_wait_seconds is not None and not (math.isfinite(lock_wait_seconds) and lock_wait_seconds >= 0):
         raise ValueError(f"lock_wait_seconds must be a finite number >= 0, got {lock_wait_seconds!r}")
     out = os.path.abspath(out.rstrip("/"))
@@ -1134,6 +1248,7 @@ def run_request(
         "base_digest": base_id["digest"],
         "base_path": base_id["path"],
         "unified_chat_template": unified_chat_template,
+        "dtype": dtype,
     }
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
     with (
@@ -1146,9 +1261,12 @@ def run_request(
         # hashed the same way after the fetch and must match the manifest identity.
         payload: BinaryIO | None = None
         opened: os.stat_result | None = None
-        if ckpt_dir:
+        if probe_before["kind"] == "local":
             payload = held.enter_context(open(os.path.join(ckpt_dir, PAYLOAD), "rb"))
             probe, opened = probe_opened_source(payload, os.path.join(ckpt_dir, PAYLOAD))
+        elif probe_before["kind"] == "dcp":
+            # A completed DCP component is never rewritten; hashed again under the lock, it is staged from below.
+            probe = probe_local_source(str(ckpt_dir))
         else:
             probe = probe_archived_source(str(artifact_uri), credentials)
         if (probe["sha256"], probe["bytes"]) != (probe_before["sha256"], probe_before["bytes"]):
@@ -1203,32 +1321,37 @@ def run_request(
             _log(f"building beside the {replaces}; it is kept until the staged build is verified and swapped in")
 
         staged: StagedSource | None = None
-        if ckpt_dir:
-            source_dir = ckpt_dir
+        if probe["kind"] == "local":
+            source_dir = str(ckpt_dir)
+        elif probe["kind"] == "dcp":
+            staged = stage_dcp_source(probe, stage_dir or out + ".stage")
+            source_dir = staged.artifact_dir
         else:
             staged = fetch_archived_source(probe, stage_dir or out + ".stage", credentials)
             source_dir = staged.artifact_dir
         model_pt = os.path.join(source_dir, PAYLOAD)
-        if (
-            payload is None
-        ):  # an archived artifact: open the fetched copy once; its bytes must be the manifest's identity
+        if payload is None:  # a staged model.pt, opened once
             payload = held.enter_context(open(model_pt, "rb"))
-            fetched, opened = probe_opened_source(payload, model_pt)
-            if (fetched["sha256"], fetched["bytes"]) != (probe["sha256"], probe["bytes"]):
-                raise ConversionError(
-                    f"the fetched copy {model_pt} (sha256 {fetched['sha256'][:12]}, {fetched['bytes']} bytes) is not the artifact the "
-                    f"manifest identifies (sha256 {probe['sha256'][:12]}, {probe['bytes']} bytes); not materialized"
-                )
+            if probe["kind"] == "artifact":  # the fetched copy's bytes must be the manifest's identity
+                fetched, opened = probe_opened_source(payload, model_pt)
+                if (fetched["sha256"], fetched["bytes"]) != (probe["sha256"], probe["bytes"]):
+                    raise ConversionError(
+                        f"the fetched copy {model_pt} (sha256 {fetched['sha256'][:12]}, {fetched['bytes']} bytes) is not the "
+                        f"artifact the manifest identifies (sha256 {probe['sha256'][:12]}, {probe['bytes']} bytes); not "
+                        "materialized"
+                    )
+            else:  # written from the DCP component the identity hashed
+                opened = os.fstat(payload.fileno())
         assert opened is not None
         source = {
             "kind": probe["kind"],
-            "path": os.path.abspath(model_pt),
+            "path": probe["path"] if probe["kind"] == "dcp" else os.path.abspath(model_pt),
             "sha256": probe["sha256"],
             "bytes": probe["bytes"],
             "artifact_uri": probe.get("artifact_uri"),
             "manifest_sha256": probe.get("manifest_sha256"),
         }
-        identity = make_identity(source, base_id, unified_chat_template=unified_chat_template)
+        identity = make_identity(source, base_id, unified_chat_template=unified_chat_template, dtype=dtype)
         _log(f"identity {identity_digest(identity)[:12]}: {_short(identity)}")
         tmp_out = out + STAGING_SUFFIX
 
@@ -1292,8 +1415,11 @@ def run_request(
                 stage = "overlay"
                 _log(
                     f"materialize {model_pt} ({probe['bytes'] / 2**30:.1f} GiB, inode {opened.st_ino}) onto {base} -> {tmp_out}"
+                    f"{f' in {dtype}' if dtype else ''}"
                 )
-                hf.overlay_consolidated_onto_hf(source_dir, base, tmp_out, payload=payload)
+                # The dtype is passed only when given: the default request calls the overlay exactly as before the option.
+                cast = {"dtype": dtype} if dtype is not None else {}
+                hf.overlay_consolidated_onto_hf(source_dir, base, tmp_out, payload=payload, **cast)
                 stage = "source identity after the overlay"
                 _refuse_if_opened_inode_changed(payload, opened, model_pt, probe)
                 transformers = sys.modules.get("transformers")
@@ -1342,6 +1468,8 @@ def run_request(
                     "min_tensors": min_tensors,
                     "no_verify": not verify,
                     "unified_chat_template": unified_chat_template,
+                    # recorded only when given, as in the identity: absent = the source's dtypes
+                    **({"dtype": dtype} if dtype is not None else {}),
                 },
                 "materialized_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             }
@@ -1354,7 +1482,12 @@ def run_request(
                 stage = "verification (torch)"
                 report["verify"].update(
                     verify_with_torch(
-                        tmp_out, base, model_pt, unified_chat_template=unified_chat_template, payload=payload
+                        tmp_out,
+                        base,
+                        model_pt,
+                        unified_chat_template=unified_chat_template,
+                        payload=payload,
+                        **({"dtype": dtype} if dtype is not None else {}),
                     )
                 )
             stage = "shard inventory"
@@ -1401,7 +1534,8 @@ def run_request(
         if staged is not None and not keep_staged:
             removed = cleanup_staged(staged)
             _log(
-                f"removed staged {removed} (the archive is the copy of record); nothing else under {staged.stage_dir} was touched"
+                f"removed staged {removed} (the archive or the DCP checkpoint is the copy of record); nothing else under "
+                f"{staged.stage_dir} was touched"
             )
         return "built"
 
@@ -1413,7 +1547,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         description="Identity-bound, idempotent materialization of a consolidated model.pt into a Hugging Face teacher dir.",
     )
     parser.add_argument(
-        "--ckpt-dir", help="local directory holding a consolidated model.pt (trainer or merge artifact)"
+        "--ckpt-dir",
+        help="one local checkpoint directory: a consolidated model.pt (trainer or merge artifact), or else a DCP "
+        "checkpoint's model/ component, converted into --stage-dir first",
     )
     parser.add_argument(
         "--artifact-uri",
@@ -1428,8 +1564,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--stage-dir",
-        help="where an archived artifact is fetched (default <out>.stage); only files this invocation creates there are "
-        "removed afterwards",
+        help="where an archived artifact is fetched or a DCP model component is converted (default <out>.stage); only "
+        "files this invocation creates there are removed afterwards",
     )
     parser.add_argument(
         "--force",
@@ -1463,6 +1599,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         "verbatim)",
     )
     parser.add_argument(
+        "--dtype",
+        help=f"write every floating-point tensor as this dtype ({', '.join(OUTPUT_DTYPES)}): source.to(dtype), verified "
+        "bitwise; part of the output's identity, recorded only when given (default: the source's dtypes, as before the "
+        "option existed)",
+    )
+    parser.add_argument(
         "--credentials", help="object-store credentials JSON for --artifact-uri (default: the framework's)"
     )
     parser.add_argument(
@@ -1493,6 +1635,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             credentials=a.credentials,
             unified_chat_template=a.unified_chat_template,
             lock_wait_seconds=a.lock_wait_seconds,
+            dtype=a.dtype,
         )
     except (ConversionError, OSError, RuntimeError, ValueError) as error:
         # OSError covers FileNotFoundError and, after the preflight, any unreadable path met later: a named FATAL line,

@@ -15,7 +15,7 @@ pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
 
 def test_pi05_recipe_uses_complete_fixed_episodes_and_native_model_geometry() -> None:
-    from cosmos_framework.utils.lazy_config import instantiate
+    from cosmos_framework.configs.core import instantiate
 
     config = resolve_joint_config(make_config())
     model = instantiate(config.model)
@@ -29,7 +29,7 @@ def test_pi05_recipe_uses_complete_fixed_episodes_and_native_model_geometry() ->
 
 
 def test_pi05_recipe_rejects_unmasked_reduction_before_loading_checkpoint() -> None:
-    from cosmos_framework.utils.lazy_config import instantiate
+    from cosmos_framework.configs.core import instantiate
 
     config = resolve_joint_config(make_config())
     config.rl.loss_reduction = "decision_mean"
@@ -38,7 +38,7 @@ def test_pi05_recipe_rejects_unmasked_reduction_before_loading_checkpoint() -> N
 
 
 def test_pi05_recipe_check_rejects_partial_episode_even_with_divisible_minibatches() -> None:
-    from cosmos_framework.utils.lazy_config import instantiate
+    from cosmos_framework.configs.core import instantiate
 
     config = make_config()
     config.rl.num_envs = 64
@@ -62,7 +62,7 @@ def test_pi05_preflight_rejects_missing_simulator_before_sources(monkeypatch, si
 
 
 def test_pi05_recipe_rejects_singleton_episode_before_loading_checkpoint():
-    from cosmos_framework.utils.lazy_config import instantiate
+    from cosmos_framework.configs.core import instantiate
 
     config = make_config()
     config.rl.num_envs = 8

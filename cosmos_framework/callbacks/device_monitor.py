@@ -11,7 +11,11 @@ import pandas as pd
 import psutil
 import pynvml
 import torch
-import wandb
+
+try:
+    import wandb
+except ImportError:
+    wandb = None  # type: ignore[assignment]
 
 from cosmos_framework.callbacks.every_n import EveryN
 from cosmos_framework.trainer.pipelines.base import PipelineBase

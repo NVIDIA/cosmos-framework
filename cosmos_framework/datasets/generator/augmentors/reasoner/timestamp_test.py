@@ -173,7 +173,10 @@ def test_overlay_only_augmentor_uses_framewise_clock(monkeypatch: pytest.MonkeyP
     ],
 )
 @pytest.mark.parametrize(
-    "reasoning_kind", ["separate", "structured", "embedded", "empty_default", "empty_prefix", "orphan_prefix"]
+    # An empty reasoning_content is no reasoning, with or without a template override, so that row is kept and
+    # is not a case here.
+    "reasoning_kind",
+    ["separate", "structured", "embedded", "empty_prefix", "orphan_prefix"],
 )
 def test_json_target_rewriters_reject_reasoning_before_mutation(
     family: str, module_name: str, class_name: str, reasoning_kind: str
@@ -184,11 +187,7 @@ def test_json_target_rewriters_reject_reasoning_before_mutation(
         options["processor"] = SimpleNamespace(name="example/Qwen3-VL-8B", merge_size=2)
     augmentor = getattr(module, class_name)(**options)
     assistant: dict[str, Any] = {"role": "assistant", "content": '[{"start":0.4,"end":0.6,"caption":"Walk"}]'}
-    if reasoning_kind == "empty_default":
-        formatted = PromptFormat()({"texts": [assistant | {"reasoning_content": ""}]})
-        assert formatted is not None
-        assistant = formatted["conversation"][0]
-    elif reasoning_kind == "empty_prefix":
+    if reasoning_kind == "empty_prefix":
         assistant["content"] = "<think></think>\\n<think>Reasoning</think>" + assistant["content"]
     elif reasoning_kind == "orphan_prefix":
         assistant["content"] = "</think>\\n" + assistant["content"]

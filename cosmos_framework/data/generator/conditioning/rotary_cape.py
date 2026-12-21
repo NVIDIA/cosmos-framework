@@ -12,6 +12,14 @@ from cosmos_framework.data.generator.conditioning.pose_availability import warn_
 from cosmos_framework.datasets.generator.multiview.camera_geometry import static_sensor_rig_poses
 
 
+def selected_sensor_poses(record: Mapping[str, Any] | None, *, has_lidar: bool, has_radar: bool) -> Any:
+    """Use a finalized pose selection, including a rejection, before consulting raw calibration."""
+    if record is not None and "sample_cape_poses" in record:
+        # The optional production gate has already selected/validated every participating sensor.
+        return record["sample_cape_poses"]  # [V+has_lidar+R,4,4] or None
+    return static_sensor_rig_poses(record, has_lidar=has_lidar, has_radar=has_radar)
+
+
 def prepare_rotary_cape_poses(
     records: Sequence[Mapping[str, Any] | None] | None,
     *,
@@ -66,11 +74,7 @@ def prepare_rotary_cape_poses(
         if record and len(record["camera_keys"]) != views[0]:
             raise ValueError(f"Sample {sample}: camera geometry does not match sampled view order/count")
         has_radar = bool(radar_counts[sample])
-        if record is not None and "sample_cape_poses" in record:
-            # The optional production gate has already selected/validated every participating sensor.
-            matrices = record["sample_cape_poses"]  # [V+has_lidar+R,4,4] or None
-        else:
-            matrices = static_sensor_rig_poses(record, has_lidar=bool(lc), has_radar=has_radar)
+        matrices = selected_sensor_poses(record, has_lidar=bool(lc), has_radar=has_radar)
         if availability is not None:
             availability.append(matrices is not None)
         if matrices is None:

@@ -158,6 +158,7 @@ class NFTVelocityPredictions:
     v_policy: torch.Tensor  # [B,...]
     v_old: torch.Tensor  # [B,...]
     v_ref: torch.Tensor | None  # [B,...] | None
+    target_velocity: torch.Tensor | None = None  # [B,...] actual RF target, without arithmetic reconstruction
 
 
 @dataclass(frozen=True)
@@ -192,6 +193,41 @@ class VLMPolicy(Protocol):
 
     def forward_policy_batch(self, batch: dict[str, Any]) -> VLMPolicyOutput:
         """Run one shaped policy batch and return logits aligned to ``input_ids``."""
+        ...
+
+
+@runtime_checkable
+class SelectedTokenLogprobPolicy(Protocol):
+    """Score already shifted targets without exposing vocabulary-sized outputs to the objective.
+
+    The model owns projection tiling and its FSDP lifecycle; callers own token selection and loss
+    normalization. Batch preparation follows ``VLMPolicy`` and preserves any routing replay pin.
+    """
+
+    def validate_token_logprobs(self, batch: dict[str, Any], targets: torch.Tensor) -> None:
+        """Validate local selection and target geometry before any rank enters the FSDP forward."""
+        ...
+
+    def forward_token_logprobs(
+        self, batch: dict[str, Any], targets: torch.Tensor, temperature: float = 1.0
+    ) -> torch.Tensor:
+        """Return FP32 [B,K] log-probabilities at ``temperature`` for targets [B,K] at batch['logits_to_keep'] [K]."""
+        ...
+
+
+@runtime_checkable
+class ContextParallelRowPolicy(SelectedTokenLogprobPolicy, Protocol):
+    """Optional capability of a ``SelectedTokenLogprobPolicy`` whose model is bound to a context-parallel group.
+
+    The ranks of a group hold the same one-row batches. Each forwards its slice of the row, and
+    ``forward_token_logprobs`` returns every kept position's log-probability on every rank of the group; in backward
+    each rank takes the gradient of its own positions only. A caller that computes the same loss on every rank of the
+    group therefore applies the row's gradient once, and counts the row's mass ``1 / context_parallel_size()`` per rank
+    so that the group adds up to one row.
+    """
+
+    def context_parallel_size(self) -> int:
+        """The ranks of the model's context-parallel group, 1 without context parallelism."""
         ...
 
 
@@ -263,6 +299,21 @@ class LoadBalancingPolicy(Protocol):
     def collect_lbl_metadata(self) -> list[Any]:
         """Pop the per-layer routing metadata of the last forward, in module order (popping releases the router
         graph the mean probabilities carry)."""
+        ...
+
+
+@runtime_checkable
+class FusedCrossEntropyPolicy(Protocol):
+    """Optional capability: the model computes per-row cross-entropy sums without returning logits.
+
+    The model owns only the projection and unnormalized CE (``model/fused_ce.py``, bound per instance by
+    ``enable_fused_ce``); masking, row weighting, normalization and metrics stay with the objective
+    (``algorithm/sft.py``), which refuses a policy without the capability before any forward.
+    """
+
+    def forward_row_ce(self, batch: dict[str, Any], targets: torch.Tensor, *, chunk_size: int) -> torch.Tensor:
+        """``targets`` [B,L-1] are shifted next-token ids with -100 at unsupervised positions; returns [B] FP32
+        sums of token CE, graph-connected to every parameter the logits forward would reach."""
         ...
 
 

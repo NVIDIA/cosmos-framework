@@ -11,8 +11,8 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass, field, replace
 from itertools import chain
 from multiprocessing.process import BaseProcess
 from pathlib import Path
@@ -27,7 +27,10 @@ from webdataset.compat import WebLoader
 
 from cosmos_framework.configs.core import instantiate
 from cosmos_framework.data.generator.conditioning.data_and_condition import SPATIAL_PRESENCE_KEY
-from cosmos_framework.data.generator.conditioning.pose_availability import CAMERA_POSE_METADATA_KEY
+from cosmos_framework.data.generator.conditioning.pose_availability import (
+    CAMERA_POSE_AVAILABLE_KEY,
+    CAMERA_POSE_METADATA_KEY,
+)
 from cosmos_framework.data.generator.cost_model.budget import (
     IterationTimeBudget,
     IterationTimeBudgetConfig,
@@ -37,7 +40,15 @@ from cosmos_framework.datasets.generator.drop_sample_contract import (
     DROP_SAMPLE_REASON_KEY,
 )
 from cosmos_framework.datasets.generator.exposure import exposure_record
+from cosmos_framework.datasets.generator.length_buckets import (
+    BUCKET_NAMES,
+    LONG_BUCKET,
+    SHORT_BUCKET,
+    LengthBucketConfig,
+    LongQueueReadiness,
+)
 
+# isort: split
 from cosmos_framework.datasets.generator.sample_token_counter import SampleTokenCounter
 from cosmos_framework.datasets.generator.ssd_cache import (
     SSDSampleBufferSpiller,
@@ -78,6 +89,8 @@ RADAR_ITEM_OPTIONAL_ROW_KEYS = (
     "radar_item_ego_speed",
     "radar_item_ego_velocity",
 )
+# Consecutive long fresh draws after which a short payload gives up: its sources produce no short samples.
+_MAX_CONSECUTIVE_LONG_DRAWS = 4096
 
 
 def _untimed_radar_item_rows(sample: Mapping[str, Any]) -> list[None]:
@@ -131,6 +144,17 @@ def _set_forkserver_preload(modules: Sequence[str], *, owner: str) -> None:
     preload_modules = list(dict.fromkeys(["__main__", *modules]))
     multiprocessing.set_forkserver_preload(preload_modules)
     log.info(f"{owner}: configured forkserver preload modules: {preload_modules}", rank0_only=False)
+
+
+# Marks the daemon thread on which a selective ``HybridJointDataLoader`` starts one child's workers.
+_child_startup_thread_state: threading.local = threading.local()
+
+
+def _may_start_child_workers_here() -> bool:
+    """Return whether this thread may start selected child workers: the main thread or a hybrid's startup thread."""
+    return threading.current_thread() is threading.main_thread() or getattr(
+        _child_startup_thread_state, "active", False
+    )
 
 
 def _sleep_for_rank_stagger(max_delay_s: float, min_world_size: int, *, owner: str) -> None:
@@ -364,6 +388,7 @@ def custom_collate_fn(batch: list[dict[str, Any]] | dict[str, Any]) -> dict[str,
     """
     list_collate_keys = {
         "_exposure_selection",
+        CAMERA_POSE_AVAILABLE_KEY,
         "text_token_ids",
         "text_token_lengths",
         "images",
@@ -380,7 +405,15 @@ def custom_collate_fn(batch: list[dict[str, Any]] | dict[str, Any]) -> dict[str,
         "image_size",
         "action_processing_record",
         "camera_geometry",
+        "action_stream_view_index",
+        "action_stream_type",
         CAMERA_POSE_METADATA_KEY,
+        "caption_pose_se3",
+        "camera_start_pose_se3",
+        "action_stream_camera_pose_se3",
+        "lidar_start_pose_se3",
+        "radar_start_pose_se3",
+        "camera_pose_available",
         SR_SAMPLE_TYPE_KEY,
         *SR_SAMPLE_METADATA_KEYS,
         "sr_degradation_record",
@@ -416,12 +449,27 @@ def custom_collate_fn(batch: list[dict[str, Any]] | dict[str, Any]) -> dict[str,
     # remaining sound tensors mis-aligned with the plans whose ``has_sound``
     # flag was set BEFORE collation, causing ``sequence_packing`` to index
     # past the end of ``x0_tokens_sound``.
-    sparse_data_keys = {"sound", "camera_geometry", CAMERA_POSE_METADATA_KEY}
+    sparse_data_keys = {
+        "sound",
+        "camera_geometry",
+        CAMERA_POSE_METADATA_KEY,
+        "caption_pose_se3",
+        "camera_start_pose_se3",
+        "action_stream_camera_pose_se3",
+        "lidar_start_pose_se3",
+        "radar_start_pose_se3",
+        "camera_pose_available",
+        "action_stream_view_index",
+        "action_stream_type",
+    }
     sr_metadata_keys = {
         SR_SAMPLE_TYPE_KEY,
         *SR_SAMPLE_METADATA_KEYS,
         "sr_degradation_record",
     }
+
+    # A missing marker must not erase another sample's explicit pose rejection.
+    sparse_data_keys.add(CAMERA_POSE_AVAILABLE_KEY)
 
     # Handle the case where the batch is already a dictionary (e.g. column-wise batching)
     if isinstance(batch, dict):
@@ -515,6 +563,8 @@ class _PackingMetrics:
     # Sum of per-sample cost-model seconds over the batch. Stays 0 when no
     # iteration-time budget is configured, since the cost model is not consulted.
     sample_seconds: float = 0.0
+    # Drawn samples queued for the other length bucket (length-bucketed mixed packers only).
+    rerouted_count: int = 0
 
     STATS_SPEC: ClassVar[list[tuple[str, str, str]]] = [
         # (batch_key, wandb_suffix, aggregation_type)
@@ -715,12 +765,23 @@ class _SynchronizedTokenMix:
     its result and before requesting another batch, while the producer is idle.
     One collective covers the whole hybrid tree, since different CP slots can
     select different children and cannot enter child-specific collectives.
+    ``refresh``, when given, runs right before each collective to record state
+    that must be reported on every fetch, whether or not its loader packed.
+    ``queued``, when given, counts the drawn samples its loader still holds for
+    later payloads; ending iteration would drop them.
     """
 
-    def __init__(self, controller: TokenMixController | None) -> None:
-        self.controller: TokenMixController | None = controller
+    def __init__(
+        self,
+        controller: TokenMixController | LongQueueReadiness | None,
+        refresh: Callable[[], None] | None = None,
+        queued: Callable[[], int] | None = None,
+    ) -> None:
+        self.controller: TokenMixController | LongQueueReadiness | None = controller
         self.pending: np.ndarray = np.zeros((len(controller.names) if controller else 0, 2), dtype=np.int64)
         self.children: list[_SynchronizedTokenMix] = []
+        self.refresh: Callable[[], None] | None = refresh
+        self.queued: Callable[[], int] | None = queued
 
     def record(self, index: int, tokens: int) -> None:
         if self.controller is not None and tokens > 0:
@@ -733,13 +794,22 @@ class _SynchronizedTokenMix:
             yield from child._controllers()
 
     def synchronize(self, has_batch: bool) -> bool:
-        """Update delivered counts only if every rank fetched a batch."""
+        """Update delivered counts only if every rank fetched a batch.
+
+        Raises:
+            RuntimeError: On every rank, if some rank's selected child is exhausted while any
+                rank's loaders still hold queued samples, which ending iteration would drop.
+        """
         controls = list(self._controllers())
         if not controls:
             return has_batch
-        # The final row counts exhausted ranks in the same collective as token
+        for control in controls:
+            if control.refresh is not None:
+                control.refresh()
+        # The final row counts exhausted ranks and queued samples in the same collective as token
         # observations. Even an exhausted rank must participate before returning.
-        exhausted = np.array([[int(not has_batch), 0]], dtype=np.int64)
+        queued = sum(control.queued() for control in controls if control.queued is not None)
+        exhausted = np.array([[int(not has_batch), queued]], dtype=np.int64)
         counts = np.concatenate([control.pending for control in controls] + [exhausted])
         if torch.distributed.is_initialized():
             device = (
@@ -751,6 +821,14 @@ class _SynchronizedTokenMix:
             torch.distributed.all_reduce(totals)  # [N_sources+1,2]
             counts = totals.cpu().numpy()  # [N_sources+1,2]
         has_batch = bool(counts[-1, 0] == 0)
+        if not has_batch and counts[-1, 1] > 0:
+            # Every rank decides from the same reduced row, so all of them raise together.
+            raise RuntimeError(
+                f"A rank of a HybridJointDataLoader ran out of input while {int(counts[-1, 1])} drawn samples are "
+                "still queued in length-bucketed loaders across ranks; ending iteration would drop them. Finite "
+                "sources are not supported with length buckets under a hybrid; use repeating sources, or a "
+                "standalone loader, which drains its queues."
+            )
         offset = 0
         for control in controls:
             assert control.controller is not None
@@ -762,6 +840,17 @@ class _SynchronizedTokenMix:
             # another rank exhausted its selected child, including nested counts.
             control.pending.fill(0)
         return has_batch
+
+    def apply_locally(self) -> None:
+        """Fold this rank's pending counts into its controllers without a collective.
+
+        For a loader that no hybrid owns: its state is then rank-local.
+        """
+        for control in self._controllers():
+            assert control.controller is not None
+            for index, (tokens, batch_count) in enumerate(control.pending):
+                control.controller.observe(index, int(tokens), batch_count=int(batch_count))
+            control.pending.fill(0)
 
 
 def _try_cleanup(action: Callable[[], Any], errors: list[Exception]) -> None:
@@ -1039,7 +1128,8 @@ class JointDataLoader(SampleTokenCounter, webdataset.WebLoader):
         """Create child iterators and optionally prewarm them once.
 
         A selective parent has already prepared collective metadata. It starts
-        workers here on the main thread and leaves decoding/packing to its producer.
+        workers here, on the main thread or on its dedicated startup thread, and
+        leaves decoding/packing to its producer.
         """
         if self._closed:
             raise RuntimeError("JointDataLoader is closed.")
@@ -1062,8 +1152,10 @@ class JointDataLoader(SampleTokenCounter, webdataset.WebLoader):
         self._configure_worker_spilling()
         self.buffers = [deque() for _ in self.dataloader_list]
         if selective_startup:
-            if threading.current_thread() is not threading.main_thread():
-                raise RuntimeError("Selective worker startup must run on the main thread.")
+            if not _may_start_child_workers_here():
+                raise RuntimeError(
+                    "Selective worker startup must run on the main thread or a hybrid loader's startup thread."
+                )
             # A plain WebLoader delegates to its DataLoader through a generator;
             # iter(WebLoader) alone does not actually start any workers.
             fallback_prewarm: list[int] = []
@@ -1292,6 +1384,7 @@ class JointDataLoader(SampleTokenCounter, webdataset.WebLoader):
         packed_sample_seconds: float,
         batch_started: bool,
         max_sequence_length: int | None = None,
+        iteration_time_budget: IterationTimeBudget | None = None,
     ) -> bool:
         """
         Whether one more sample may join the batch under both packing ceilings.
@@ -1308,6 +1401,9 @@ class JointDataLoader(SampleTokenCounter, webdataset.WebLoader):
             packed_tokens: Tokens already in the batch.
             packed_sample_seconds: Projected seconds already in the batch.
             batch_started: Whether the batch already holds at least one sample.
+            max_sequence_length: Token ceiling for this check; ``None`` uses the loader's.
+            iteration_time_budget: Time budget for this check, sharing the loader's cost
+                model; ``None`` uses the loader's.
 
         Returns:
             True when the candidate fits.
@@ -1315,8 +1411,9 @@ class JointDataLoader(SampleTokenCounter, webdataset.WebLoader):
         token_limit = self.max_sequence_length if max_sequence_length is None else max_sequence_length
         if token_limit is not None and packed_tokens + num_tokens >= token_limit:
             return False
-        if self.iteration_time_budget is not None and batch_started:
-            if not self.iteration_time_budget.has_room_for(packed_sample_seconds, sample_seconds):
+        budget = self.iteration_time_budget if iteration_time_budget is None else iteration_time_budget
+        if budget is not None and batch_started:
+            if not budget.has_room_for(packed_sample_seconds, sample_seconds):
                 return False
         return True
 
@@ -2120,7 +2217,9 @@ class RandomJointDataLoader(JointDataLoader):
     Ratios target token shares by default, with or without ``iteration_time_budget``:
     whatever makes tokens per batch differ by source -- typically a
     time ceiling, but not necessarily -- would otherwise hand an expensive source's
-    share to a cheap one. The default correction is unclipped. Set
+    share to a cheap one. The default correction is unclipped and includes cumulative-share
+    feedback (``feedback=True``), so a source that ran ahead of its share is drawn less
+    until the mix recovers. Set
     ``token_mix_control=TokenMixControlConfig(enabled=False)`` for fixed draw
     probabilities. See ``token_mix_control`` for what adapts the draw, and
     :mod:`cosmos_framework.datasets.generator.token_mix_control` for how the hybrid
@@ -2288,11 +2387,27 @@ class SampleTokenMixConfig:
     ``half_life_samples`` controls only the token-length estimate; feedback counts
     tokens since the loader was created. Both loaders use the shared
     ``TokenMixController`` estimator.
+
+    ``synchronize_across_ranks`` (the default) folds each rank's observations into the
+    owning ``HybridJointDataLoader``'s all-reduce: the controller is updated once per
+    fetch with every rank's observations and its state is identical on all ranks, so
+    warmup ends after the first fetch. A rank-local estimate (``False``) sees only its
+    own rank's samples; under context parallelism a rank packs one batch of this loader
+    per CP window, so a rank-local controller can stay in warmup for a whole run and draw
+    by raw ratios. A loader no hybrid owns, or one with async batch building, keeps the
+    rank-local estimate.
+
+    ``warmup_samples_per_source`` is the number of samples every source must have been
+    observed before the estimate replaces the raw ratios. The default of one leaves warmup
+    as soon as each source has been seen once: raw ratios ignore how many tokens a sample
+    carries, which differs by up to ~70x between sources, so even a one-sample estimate is
+    far closer to the configured token shares than warmup's draws are.
     """
 
     enabled: bool = True
     half_life_samples: float = 50.0
-    warmup_samples_per_source: int = 8
+    warmup_samples_per_source: int = 1
+    synchronize_across_ranks: bool = True
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.half_life_samples) or self.half_life_samples <= 0:
@@ -2356,24 +2471,19 @@ class HybridJointDataLoader:
     A size of one synchronizes child selection across every rank, so this
     loader is useful with or without context parallelism.
 
-    ``independent_replica_selection=True`` also seeds each draw with the
-    replica group (``global_rank // context_parallel_size``), so the replica
-    groups training one optimizer step draw their children independently and a
-    step can mix children. The step then waits for its most expensive payload,
-    so give the children comparable payload costs (for example an
-    iteration-time budget on each). The selection probabilities, token-mix
-    control and resume replay are unchanged; only the random stream differs.
-
     ``enable_async_batch_building=True`` selects and builds the next payload
     on one background thread. Keep child batch building synchronous to retain
     only one future packed batch across the entire hybrid loader. Child worker
-    initialization and prewarming still happen on the calling thread.
+    initialization and prewarming still happen on the calling thread, except
+    for the background child startup described below.
 
     Ratios target each child's token share by default, using its ``_num_tokens``
     packing metric. The consumer synchronizes observations for this loader and
     all nested hybrid children before requesting another payload. Set
     ``token_mix_control.enabled=False`` for fixed payload probabilities or for
-    children without token counts. The default correction is unclipped. When
+    children without token counts. The default correction is unclipped and includes
+    cumulative-share feedback (``feedback=True``), so a child that ran ahead of its share
+    (during warmup, for example) is drawn less until the mix recovers. When
     synchronizing, iteration ends on every rank if any selected child runs out.
 
     By default each ``JointDataLoader`` in the tree starts up on its own: it
@@ -2398,6 +2508,24 @@ class HybridJointDataLoader:
     CPU and CUDA media workers follow the same lazy startup path.
     ``overlap_checkpoint_loading`` asks a supported trainer/checkpointer to start
     the first complete packed batch after data-state restoration, before weights.
+
+    With selective startup, ``background_child_startup`` (the default) starts the
+    workers of a ``JointDataLoader`` child that is first selected during training
+    on a dedicated daemon thread, instead of on the consumer. The consumer reserves
+    each selection when it receives the previous payload, and the producer waits
+    for the start only before it builds that child's payload. The consumer stalls
+    only if starting and building outlast its next request; with a context-parallel
+    data window that request comes a whole window of steps later. Spawning one
+    child's workers can take minutes, and every rank otherwise waits for it at the
+    next collective. A start, like one on the consumer, has no time limit:
+    ``async_batch_building_timeout_s`` bounds only the build. The first child,
+    started by ``start_prefetch``, and custom children's ``start_worker_iterator()``
+    still start on the main thread, and nested hybrids follow the outermost loader's
+    setting. Set it to ``False`` to start every selected child on the consumer. With
+    deterministic algorithms enabled (``--deterministic``), children start on the
+    consumer as well: a loader without its own generator draws its worker base seed
+    from the global CPU generator, and only the consumer keeps that draw in a fixed
+    order with the training step's draws.
     """
 
     def __init__(
@@ -2414,7 +2542,7 @@ class HybridJointDataLoader:
         prewarm_stagger_min_world_size: int | None = None,
         selective_child_startup: bool = False,
         overlap_checkpoint_loading: bool = False,
-        independent_replica_selection: bool = False,
+        background_child_startup: bool = True,
     ) -> None:
         if isinstance(context_parallel_size, bool) or not isinstance(context_parallel_size, int):
             raise TypeError("context_parallel_size must be an integer.")
@@ -2436,6 +2564,10 @@ class HybridJointDataLoader:
             raise ValueError("overlap_checkpoint_loading requires selective_child_startup.")
         self.selective_child_startup: bool = selective_child_startup
         self.overlap_checkpoint_loading: bool = overlap_checkpoint_loading
+        self.background_child_startup: bool = background_child_startup
+        # Children whose workers are starting, or failed to start, on a startup thread, by child index.
+        self._child_starts: dict[int, Future[Iterator[dict[str, Any]]]] = {}
+        self._child_start_lock: threading.Lock = threading.Lock()
         self._prepared_child_index: int | None = None
         self._prefetch_started_at: float | None = None
         self.coordinate_child_startup: bool = bool(coordinate_child_startup or selective_child_startup)
@@ -2480,9 +2612,6 @@ class HybridJointDataLoader:
         # ParallelDims puts overlay axes last, so modulo maps a global rank to
         # its rank-local owner slot for CP and to slot zero when the size is one.
         self.context_parallel_rank: int = global_rank % context_parallel_size
-        # The same layout makes the quotient the replica group shared by a CP group's ranks.
-        self.replica_index: int = global_rank // context_parallel_size
-        self.independent_replica_selection: bool = independent_replica_selection
         self.global_id: int = 0
         self._child_iterators: list[Iterator[dict[str, Any]] | None] = []
         self.enable_async_batch_building: bool = enable_async_batch_building
@@ -2496,12 +2625,34 @@ class HybridJointDataLoader:
                 if child.enable_async_batch_building:
                     raise ValueError("Nested hybrid children must keep enable_async_batch_building=False.")
                 self._token_mix_sync.children.append(child._token_mix_sync)
+            elif isinstance(child, RandomMixedJointDataLoader):
+                # A length-bucketed child's long-queue readiness joins this hybrid's collective, one row per
+                # CP slot: the replica ranks sharing a slot build the same payload and must all be ready for
+                # it to go long.
+                if child.length_buckets is not None:
+                    world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
+                    # A single process (tests, debugging) holds one replica of a slot whatever the CP size.
+                    if world_size >= context_parallel_size and world_size % context_parallel_size:
+                        raise ValueError(
+                            f"world_size={world_size} must be a multiple of "
+                            f"context_parallel_size={context_parallel_size}."
+                        )
+                    bucket_sync = child.adopt_length_bucket_owner(
+                        slot=self.context_parallel_rank,
+                        num_slots=context_parallel_size,
+                        num_replicas=max(1, world_size // context_parallel_size),
+                    )
+                    assert bucket_sync is not None
+                    self._token_mix_sync.children.append(bucket_sync)
+                # So do its source token-mix counts, when it synchronizes them across ranks.
+                source_sync = child.adopt_token_mix_owner()
+                if source_sync is not None:
+                    self._token_mix_sync.children.append(source_sync)
 
         lines = [
             "HybridJointDataLoader: "
             f"CP slot {self.context_parallel_rank}/{self.context_parallel_size}, "
             f"{len(self.dataset_name_list)} children"
-            + (f", independent draws for replica {self.replica_index}" if self.independent_replica_selection else "")
         ]
         for name, probability in zip(self.dataset_name_list, self.data_probs, strict=True):
             lines.append(f"  {name}: {probability:.1%}")
@@ -2510,11 +2661,7 @@ class HybridJointDataLoader:
     def _selected_child_index(self, fetch_index: int) -> int:
         """Return this rank slot's child for one raw fetch."""
         owner_slot = fetch_index * self.context_parallel_size + self.context_parallel_rank
-        if self.independent_replica_selection:
-            # A separate stream per replica group; the CP ranks of one group share it.
-            rng = np.random.RandomState([self.seed, self.replica_index, owner_slot])
-        else:
-            rng = np.random.RandomState(self.seed + owner_slot)
+        rng = np.random.RandomState(self.seed + owner_slot)
         probs = self.data_probs if self.token_mix is None else self.token_mix.sampling_probs
         return int(rng.choice(len(self.dataloader_list), p=probs))
 
@@ -2654,39 +2801,124 @@ class HybridJointDataLoader:
             elif not isinstance(child, JointDataLoader):
                 child.prepare_distributed_startup()
 
-    def _initialize_selected_child(self, index: int) -> None:
-        if self._child_iterators[index] is not None:
-            return
+    def _initialize_selected_child(self, index: int, *, background: bool = False) -> None:
+        """Start a selected child once, on a startup thread when ``background`` allows it."""
+        with self._child_start_lock:
+            if self._child_iterators[index] is not None or index in self._child_starts:
+                return
         child = self.dataloader_list[index]
         if isinstance(child, HybridJointDataLoader):
             child.selective_child_startup = True
             # The outer coordinator already prepared all descendant metadata.
             child._child_iterators = [None] * len(child.dataloader_list)
             self._child_iterators[index] = child._iter_synchronous()
+        elif background and isinstance(child, JointDataLoader):
+            self._start_child_in_background(index)
         else:
+            started = time.monotonic()
             if isinstance(child, JointDataLoader):
                 child._initialize_child_iterators_once(selective_startup=True)
             else:
                 child.start_worker_iterator()
             self._child_iterators[index] = iter(child)
+            log.info(
+                f"HybridJointDataLoader: started {self.dataset_name_list[index]!r} on the consumer thread "
+                f"in {time.monotonic() - started:.1f}s.",
+                rank0_only=False,
+            )
 
-    def _prepare_next_child(self) -> None:
-        """Reserve the selection after token-mix synchronization, before the producer runs."""
+    def _start_child_in_background(self, index: int) -> None:
+        """Start one ``JointDataLoader`` child's workers on a daemon thread; see ``background_child_startup``.
+
+        The producer adopts the resulting iterator in ``_adopt_started_child`` and
+        receives any startup error there.
+        """
+        child = self.dataloader_list[index]
+        name = self.dataset_name_list[index]
+        start: Future[Iterator[dict[str, Any]]] = Future()
+        # The current CUDA device is per thread. Give the startup thread the consumer's
+        # device, which a DataLoader's pin-memory thread inherits.
+        device = torch.cuda.current_device() if torch.cuda.is_available() and torch.cuda.is_initialized() else None
+
+        def run() -> None:
+            _child_startup_thread_state.active = True
+            started = time.monotonic()
+            try:
+                if self._closed:
+                    raise RuntimeError("HybridJointDataLoader is closed.")
+                if device is not None:
+                    torch.cuda.set_device(device)
+                child._initialize_child_iterators_once(selective_startup=True)
+                iterator = iter(child)
+            except BaseException as error:
+                start.set_exception(error)
+                return
+            log.info(
+                f"HybridJointDataLoader: started {name!r} on a background thread in {time.monotonic() - started:.1f}s.",
+                rank0_only=False,
+            )
+            start.set_result(iterator)
+
+        # Record the start before its thread runs, so a concurrent close() defers to it.
+        with self._child_start_lock:
+            self._child_starts[index] = start
+        try:
+            threading.Thread(target=run, name=f"hybrid-child-startup-{name}", daemon=True).start()
+        except BaseException:
+            with self._child_start_lock:
+                del self._child_starts[index]
+            raise
+
+    def _adopt_started_child(self, index: int) -> None:
+        """On the producer, take over a background-started child, first waiting for its workers if needed."""
+        with self._child_start_lock:
+            start = self._child_starts.get(index)
+        if start is None:
+            return
+        waiting_since = time.monotonic()
+        # A failed start re-raises here and stays recorded, so it is never retried.
+        iterator = start.result()
+        waited_s = time.monotonic() - waiting_since
+        if waited_s >= 1.0:
+            log.info(
+                f"HybridJointDataLoader: waited {waited_s:.1f}s for {self.dataset_name_list[index]!r} to finish "
+                "starting before building its payload.",
+                rank0_only=False,
+            )
+        with self._child_start_lock:
+            self._child_iterators[index] = iterator
+            del self._child_starts[index]
+
+    def _running_child_starts(self) -> list[Future[Iterator[dict[str, Any]]]]:
+        """Return the background child starts in this subtree that have not finished yet."""
+        with self._child_start_lock:
+            running = [start for start in self._child_starts.values() if not start.done()]
+        for child in self.dataloader_list:
+            if isinstance(child, HybridJointDataLoader):
+                running.extend(child._running_child_starts())
+        return running
+
+    def _prepare_next_child(self, *, background: bool = False) -> None:
+        """Reserve the selection after token-mix synchronization, before the producer runs.
+
+        ``background`` lets a newly selected ``JointDataLoader`` leaf, here or in a
+        nested hybrid, start its workers on a startup thread.
+        """
         if self._prepared_child_index is not None:
             return
         index = self._selected_child_index(self.global_id)
-        self._initialize_selected_child(index)
+        self._initialize_selected_child(index, background=background)
         child = self.dataloader_list[index]
         if isinstance(child, HybridJointDataLoader):
-            child._prepare_next_child()
+            child._prepare_next_child(background=background)
         self._prepared_child_index = index
 
     def start_prefetch(self) -> None:
         """Prepare the first complete batch without consuming it or synchronizing token mixes.
 
         The trainer may call this after restoring data state, while checkpoint
-        weights are still loading. All collectives and worker spawning stay here
-        on the main thread; only packing runs in the background.
+        weights are still loading. All collectives and the first child's worker
+        spawning stay here on the main thread; only packing runs in the background.
         """
         if not self.selective_child_startup:
             raise RuntimeError("start_prefetch requires selective_child_startup.")
@@ -2736,6 +2968,7 @@ class HybridJointDataLoader:
         if child_index is None:
             raise RuntimeError("The consumer must prepare the next child before requesting a batch.")
         self._prepared_child_index = None
+        self._adopt_started_child(child_index)
         child_iterator = self._child_iterators[child_index]
         assert child_iterator is not None
         try:
@@ -2770,6 +3003,9 @@ class HybridJointDataLoader:
         async_batch_builder = self._async_batch_builder
 
         while True:
+            # A child start has no time limit, as when it ran on the consumer. Wait here for one
+            # that is still running, so ``async_batch_building_timeout_s`` bounds only the build.
+            wait(self._running_child_starts())
             try:
                 batch = async_batch_builder.get_batch()
             except StopIteration:
@@ -2778,7 +3014,10 @@ class HybridJointDataLoader:
                 return
             assert batch is not None
             if self.selective_child_startup:
-                self._prepare_next_child()
+                # As the trainer's checkpoint-load overlap, keep worker seeding in order under ``--deterministic``.
+                self._prepare_next_child(
+                    background=self.background_child_startup and not torch.are_deterministic_algorithms_enabled()
+                )
             async_batch_builder.request_batch(self.global_id)
             yield batch
 
@@ -2825,7 +3064,12 @@ class HybridJointDataLoader:
                 # Retain the closed builder so another iterator cannot restart it.
                 builder = self._async_batch_builder
                 _try_cleanup(lambda: builder.close(on_stopped=self.close), errors)
-            if self._async_batch_builder is None or not self._async_batch_builder.is_alive:
+            running_starts = self._running_child_starts()
+            if running_starts:
+                # Closing a child while its startup thread is spawning workers would race that
+                # thread, so finish the cleanup once the start returns.
+                running_starts[0].add_done_callback(lambda _start: self.close())
+            elif self._async_batch_builder is None or not self._async_batch_builder.is_alive:
                 for dataloader in self.dataloader_list:
                     close = getattr(dataloader, "close", None)
                     if callable(close):
@@ -2868,6 +3112,25 @@ class RandomMixedJointDataLoader(JointDataLoader):
     background thread, preparing one future CPU batch while training consumes
     the current batch. Source selection, deferred samples and token-mix state
     stay on that single producer thread.
+
+    ``length_buckets`` (see ``cosmos_framework.datasets.generator.length_buckets``)
+    builds each batch from one sequence-length bucket. Each bucket keeps one FIFO
+    queue over all sources, holding rerouted and deferred candidates. Only short
+    batches draw fresh samples: a short batch packs the short queue first, then
+    draws with the token-mix probabilities, and a fresh long sample joins the long
+    queue. A long batch packs only from the long queue, and is built only once that
+    queue holds more than one long batch can take. Each bucket has its own token
+    ceiling and time target. Token-mix control observes samples when they are drawn
+    and routed rather than when they are packed, so each source keeps its configured
+    share of the drawn tokens. As a ``HybridJointDataLoader`` child, every rank
+    reports its long-queue readiness in its CP slot's row of the hybrid's per-fetch
+    collective, and a batch goes long only when every replica rank of that slot
+    is ready; such a child must
+    keep ``enable_async_batch_building=False``. Standalone, the loader decides from
+    its own queue. With finite sources, a long queue that is not full becomes ready
+    once every source is exhausted, so it is drained. Under a hybrid, whose replicas
+    build long payloads only together, a rank running out of input while any rank
+    still holds queued samples raises on every rank rather than dropping them.
     """
 
     def __init__(
@@ -2899,9 +3162,20 @@ class RandomMixedJointDataLoader(JointDataLoader):
         distributed_row_index_cache: bool = True,
         lidar_patch_spatial_hw: int | tuple[int, int] | None = None,
         ssd_cache_dir: str | Path | None = None,
+        source_max_sequence_lengths: dict[str, int] | None = None,
+        length_buckets: LengthBucketConfig | Mapping[str, Any] | None = None,
     ) -> None:
         if default_lookahead_limit < 1 or any(value < 1 for value in (lookahead_limits or {}).values()):
             raise ValueError("Lookahead limits must be positive.")
+        # Sources moved from smaller packers retain their single-sample admission ceiling.
+        self.source_max_sequence_lengths = dict(source_max_sequence_lengths or {})
+        for name, limit in self.source_max_sequence_lengths.items():
+            if (
+                name not in dataloaders
+                or limit < 1
+                or (max_sequence_length is not None and limit > max_sequence_length)
+            ):
+                raise ValueError(f"Invalid single-sample token ceiling for {name!r}: {limit}")
         ratios = [entry["ratio"] for entry in dataloaders.values() if entry is not None]
         if not ratios or not all(math.isfinite(ratio) and ratio >= 0 for ratio in ratios) or not any(ratios):
             raise ValueError("Source ratios must be finite and nonnegative, with at least one positive ratio.")
@@ -2948,9 +3222,263 @@ class RandomMixedJointDataLoader(JointDataLoader):
                 feedback=True,
             ),
         )
+        # Observations go straight into ``token_mix`` unless a hybrid adopts this synchronizer
+        # (``adopt_token_mix_owner``); then they wait for the hybrid's all-reduce.
+        self._synchronize_token_mix: bool = config.synchronize_across_ranks
+        self.token_mix_sync: _SynchronizedTokenMix = _SynchronizedTokenMix(self.token_mix)
+        self._token_mix_owned: bool = False
         self.accepted_tokens: np.ndarray = np.zeros(len(self.dataset_name_list), dtype=np.int64)
         self._active: np.ndarray = np.ones(len(self.dataset_name_list), dtype=bool)
         self._pending: list[deque[_Candidate]] = [deque() for _ in self.dataloader_list]
+
+        # Length buckets; ``_pending`` stays empty when they are enabled.
+        self.length_buckets: LengthBucketConfig | None = None
+        # Long-queue readiness across ranks, set when a hybrid adopts this loader.
+        self.length_bucket_sync: _SynchronizedTokenMix | None = None
+        self._length_bucket_slot: int = 0
+        # One FIFO per bucket of candidates waiting for a batch of that bucket, over all sources.
+        self._bucket_queues: list[deque[_Candidate]] = []
+        self._bucket_token_limits: list[int | None] = []
+        self._bucket_time_budgets: list[IterationTimeBudget | None] = []
+        if length_buckets is not None:
+            self._configure_length_buckets(length_buckets)
+
+    def _configure_length_buckets(self, length_buckets: LengthBucketConfig | Mapping[str, Any]) -> None:
+        """Resolve per-bucket ceilings against this loader's."""
+        config = (
+            length_buckets if isinstance(length_buckets, LengthBucketConfig) else LengthBucketConfig(**length_buckets)
+        )
+        token_limits: list[int | None] = []
+        for name, override in (
+            ("short_max_sequence_length", config.short_max_sequence_length),
+            ("long_max_sequence_length", config.long_max_sequence_length),
+        ):
+            limit = self.max_sequence_length if override is None else int(override)
+            if limit is not None and self.max_sequence_length is not None and limit > self.max_sequence_length:
+                raise ValueError(
+                    f"length_buckets.{name}={limit} exceeds the loader's max_sequence_length={self.max_sequence_length}."
+                )
+            token_limits.append(limit)
+        short_limit, long_limit = token_limits
+        # A sample fits an empty batch when its token count is below the ceiling.
+        if short_limit is not None and short_limit < config.crossover_tokens:
+            raise ValueError(
+                f"The short token ceiling {short_limit} is below crossover_tokens={config.crossover_tokens}, "
+                "so some short samples could never be packed."
+            )
+        if long_limit is not None and long_limit <= config.crossover_tokens:
+            raise ValueError(
+                f"The long token ceiling {long_limit} must exceed crossover_tokens={config.crossover_tokens}."
+            )
+        time_budgets: list[IterationTimeBudget | None] = []
+        for name, target in (
+            ("short_iteration_time_target", config.short_iteration_time_target),
+            ("long_iteration_time_target", config.long_iteration_time_target),
+        ):
+            if target is None:
+                time_budgets.append(self.iteration_time_budget)
+            elif self.iteration_time_budget is None:
+                raise ValueError(f"length_buckets.{name} needs the loader's iteration_time_budget and its cost model.")
+            else:
+                time_budgets.append(replace(self.iteration_time_budget, iteration_time_target=float(target)))
+
+        self.length_buckets = config
+        self._bucket_queues = [deque() for _ in BUCKET_NAMES]
+        self._bucket_token_limits = token_limits
+        self._bucket_time_budgets = time_budgets
+        log.info(
+            "RandomMixedJointDataLoader: length buckets at "
+            f"{config.crossover_tokens} tokens; token ceilings short={short_limit}, long={long_limit}; "
+            "time targets "
+            + ", ".join(
+                f"{bucket}={None if budget is None else budget.iteration_time_target}"
+                for bucket, budget in zip(BUCKET_NAMES, time_budgets, strict=True)
+            ),
+            rank0_only=True,
+        )
+
+    def adopt_length_bucket_owner(
+        self, *, slot: int, num_slots: int, num_replicas: int
+    ) -> _SynchronizedTokenMix | None:
+        """Hand the long-or-short decision to a parent hybrid; return the readiness it must all-reduce.
+
+        Args:
+            slot: This rank's CP slot, its row in the readiness counts.
+            num_slots: Number of CP slots, the hybrid's ``context_parallel_size``.
+            num_replicas: Ranks per slot, one per replica group. They build the same payloads, and a
+                payload goes long only when all of their long queues are ready.
+
+        Returns:
+            The readiness synchronizer, or ``None`` when this loader has no length buckets.
+
+        Raises:
+            ValueError: If async batch building would pack ahead of the hybrid's collective.
+        """
+        if self.length_buckets is None:
+            return None
+        if self.enable_async_batch_building:
+            raise ValueError(
+                "A length-bucketed child of a HybridJointDataLoader must keep enable_async_batch_building=False, "
+                "so it decides each payload's bucket from the readiness of the hybrid's latest collective."
+            )
+        if not 0 <= slot < num_slots or num_replicas < 1:
+            raise ValueError(f"Invalid CP slot {slot} of {num_slots} with {num_replicas} replicas.")
+        self._length_bucket_slot = slot
+        self.length_bucket_sync = _SynchronizedTokenMix(
+            LongQueueReadiness(num_slots, num_replicas),
+            refresh=self._record_long_queue_readiness,
+            queued=self._pending_sample_count,
+        )
+        return self.length_bucket_sync
+
+    def adopt_token_mix_owner(self) -> _SynchronizedTokenMix | None:
+        """Hand source token-mix updates to a parent hybrid's all-reduce, when configured.
+
+        Returns:
+            The token-mix synchronizer, or ``None`` when ``synchronize_across_ranks`` is off or
+            async batch building could pack while the hybrid applies the synchronized counts.
+        """
+        if not self._synchronize_token_mix:
+            return None
+        if self.enable_async_batch_building:
+            log.warning(
+                "RandomMixedJointDataLoader: synchronize_across_ranks needs enable_async_batch_building=False; "
+                "keeping the rank-local token-mix estimate.",
+                rank0_only=True,
+            )
+            return None
+        self._token_mix_owned = True
+        return self.token_mix_sync
+
+    def _observe_token_mix(self, source: int, tokens: int) -> None:
+        """Count one sample toward its source's token share, now or at the hybrid's next all-reduce."""
+        if self._token_mix_owned:
+            self.token_mix_sync.record(source, tokens)
+        else:
+            self.token_mix.observe(source, tokens)
+
+    def _long_queue_ready(self) -> bool:
+        """Whether the long queue holds more than one long payload can take, or is the last of the data.
+
+        Ready once the queued samples together exceed the long token ceiling, time target or
+        sample cap, so a long payload packed from the queue alone is full. With every source
+        exhausted, any queued sample makes it ready, so finite sources are drained.
+        """
+        queue = self._bucket_queues[LONG_BUCKET]
+        if not queue:
+            return False
+        if not np.any(self._active):
+            return True
+        if self.max_samples_per_batch is not None and len(queue) > self.max_samples_per_batch:
+            return True
+        token_limit = self._bucket_token_limits[LONG_BUCKET]
+        # A payload takes samples while its token count stays below the ceiling.
+        if token_limit is not None and sum(candidate.tokens for candidate in queue) >= token_limit:
+            return True
+        time_budget = self._bucket_time_budgets[LONG_BUCKET]
+        return time_budget is not None and not time_budget.has_room_for(
+            0.0, sum(candidate.seconds for candidate in queue)
+        )
+
+    def _long_queue_over_cap(self) -> bool:
+        """Whether the queued long tokens exceed ``long_queue_cap_payloads`` long token ceilings."""
+        assert self.length_buckets is not None
+        cap = self.length_buckets.long_queue_cap_payloads
+        token_limit = self._bucket_token_limits[LONG_BUCKET]
+        if cap is None or token_limit is None:
+            return False
+        return sum(candidate.tokens for candidate in self._bucket_queues[LONG_BUCKET]) > cap * token_limit
+
+    def _record_long_queue_readiness(self) -> None:
+        """Report this rank's long-queue readiness and cap state in the owning hybrid's next collective."""
+        assert self.length_bucket_sync is not None
+        if self._long_queue_ready():
+            self.length_bucket_sync.record(self._length_bucket_slot, 1)
+        if self._long_queue_over_cap():
+            readiness = self.length_bucket_sync.controller
+            assert isinstance(readiness, LongQueueReadiness)
+            self.length_bucket_sync.record(readiness.num_slots + self._length_bucket_slot, 1)
+
+    def _next_length_bucket(self) -> int:
+        """Bucket of the next payload, the same on every rank building the same step.
+
+        Under a hybrid the slot goes long when every replica's long queue is ready, or when any
+        replica's queue is over its cap; this rank then tops its long payload up with fresh draws
+        if its own queue cannot fill it.
+
+        Raises:
+            RuntimeError: If every replica reported a ready long queue while this rank's queue is empty.
+        """
+        if self.length_bucket_sync is None:
+            return LONG_BUCKET if self._long_queue_ready() else SHORT_BUCKET
+        readiness = self.length_bucket_sync.controller
+        assert isinstance(readiness, LongQueueReadiness)
+        if readiness.all_ready(self._length_bucket_slot):
+            if not self._bucket_queues[LONG_BUCKET]:
+                # The queue is only changed by this loader's own packing, after the collective.
+                raise RuntimeError("Every peer reported a ready long queue, but this rank's long queue is empty.")
+            return LONG_BUCKET
+        # A replica over its cap drains a payload; the others top theirs up with fresh draws.
+        return LONG_BUCKET if readiness.any_over_cap(self._length_bucket_slot) else SHORT_BUCKET
+
+    def _pending_sample_count(self) -> int:
+        """Deferred or queued candidates across every bucket."""
+        return sum(len(pending) for pending in self._pending) + sum(len(queue) for queue in self._bucket_queues)
+
+    def _fetch_fresh_sample(
+        self, source: int, metrics: _PackingMetrics, worker_timings: list[dict[str, Any]]
+    ) -> tuple[dict[str, Any], int, float] | None:
+        """Fetch one sample from ``source`` with its packing cost, or ``None`` if it is marked for drop.
+
+        Raises:
+            StopIteration: If the source is exhausted.
+        """
+        from_buffer = bool(self.buffers[source])
+        sample = self._get_next_sample(source, restore=False)
+        metrics.from_buffer += int(from_buffer)
+        metrics.from_workers += int(not from_buffer)
+        if not from_buffer:
+            worker_timings.append(
+                {
+                    "dataset_name": sample.get("task_family", self.dataset_name_list[source]),
+                    **{key: sample[key] for key in _BATCH_TIMING_KEYS if key in sample},
+                }
+            )
+        if _sample_should_drop(sample):
+            self._log_drop_sample(sample, sample.get("task_family", self.dataset_name_list[source]))
+            metrics.dropped_count += 1
+            _extend_action_sampler_draw_counts(metrics.dropped_action_sampler_draw_counts, sample)
+            self._discard_sample_from_ssd(sample)
+            return None
+
+        sample, tokens, seconds = self._admission_cost(sample)
+        if tokens <= 0:
+            raise ValueError("A packable sample must contain at least one token.")
+        return sample, tokens, seconds
+
+    def _fits_empty_batch_or_drop(
+        self, sample: dict[str, Any], tokens: int, seconds: float, token_limit: int | None, metrics: _PackingMetrics
+    ) -> bool:
+        """Whether a fresh sample fits an empty batch; otherwise drop it as permanently unpackable."""
+        # Check whether this sample can fit even in an empty batch. Unlike a
+        # temporary overflow in the packing loop, exceeding the hard token
+        # ceiling makes it permanently unpackable, so drop rather than defer it.
+        # batch_started=False ignores the time target, allowing costly singletons.
+        # Exclude these drops from token-mix observations, but retain their sampler
+        # draw counts so checkpoint resume can account for discarded draws.
+        if self._sample_fits(
+            num_tokens=tokens,
+            sample_seconds=seconds,
+            packed_tokens=0,
+            packed_sample_seconds=0.0,
+            batch_started=False,
+            max_sequence_length=token_limit,
+        ):
+            return True
+        metrics.dropped_count += 1
+        _extend_action_sampler_draw_counts(metrics.dropped_action_sampler_draw_counts, sample)
+        self._discard_sample_from_ssd(sample)
+        return False
 
     def _fresh_candidate(
         self, metrics: _PackingMetrics, worker_timings: list[dict[str, Any]], eligible_sources: np.ndarray
@@ -2977,51 +3505,124 @@ class RandomMixedJointDataLoader(JointDataLoader):
                 metrics.from_buffer += 1
                 return pending.popleft()
 
-            from_buffer = bool(self.buffers[source])
             try:
-                sample = self._get_next_sample(source, restore=False)
+                fetched = self._fetch_fresh_sample(source, metrics, worker_timings)
             except StopIteration:
                 self._active[source] = False
                 continue
-            metrics.from_buffer += int(from_buffer)
-            metrics.from_workers += int(not from_buffer)
-            if not from_buffer:
-                worker_timings.append(
-                    {
-                        "dataset_name": sample.get("task_family", self.dataset_name_list[source]),
-                        **{key: sample[key] for key in _BATCH_TIMING_KEYS if key in sample},
-                    }
-                )
-            if _sample_should_drop(sample):
-                self._log_drop_sample(sample, sample.get("task_family", self.dataset_name_list[source]))
-                metrics.dropped_count += 1
-                _extend_action_sampler_draw_counts(metrics.dropped_action_sampler_draw_counts, sample)
-                self._discard_sample_from_ssd(sample)
+            if fetched is None:
                 continue
-
-            sample, tokens, seconds = self._admission_cost(sample)
-            if tokens <= 0:
-                raise ValueError("A packable sample must contain at least one token.")
-
-            # Check whether this sample can fit even in an empty batch. Unlike a
-            # temporary overflow in the packing loop, exceeding the hard token
-            # ceiling makes it permanently unpackable, so drop rather than defer it.
-            # batch_started=False ignores the time target, allowing costly singletons.
-            # Exclude these drops from token-mix observations, but retain their sampler
-            # draw counts so checkpoint resume can account for discarded draws.
-            if not self._sample_fits(
-                num_tokens=tokens,
-                sample_seconds=seconds,
-                packed_tokens=0,
-                packed_sample_seconds=0.0,
-                batch_started=False,
-            ):
-                metrics.dropped_count += 1
-                _extend_action_sampler_draw_counts(metrics.dropped_action_sampler_draw_counts, sample)
-                self._discard_sample_from_ssd(sample)
+            sample, tokens, seconds = fetched
+            token_limit = self.source_max_sequence_lengths.get(self.dataset_name_list[source])
+            if not self._fits_empty_batch_or_drop(sample, tokens, seconds, token_limit, metrics):
                 continue
-
             return _Candidate(source, sample, tokens, seconds)
+
+    def _bucketed_candidate(
+        self,
+        bucket: int,
+        metrics: _PackingMetrics,
+        worker_timings: list[dict[str, Any]],
+        eligible_sources: np.ndarray,
+        *,
+        held: list[_Candidate] | None = None,
+        miss_limit: int | None = None,
+        top_up: bool = False,
+    ) -> _Candidate | None:
+        """Take the bucket's oldest queued candidate; a short payload then routes fresh draws until one is short.
+
+        Queued candidates of sources at their lookahead limit stay queued, and while any remain
+        the batch draws nothing fresh: it is full for them, and fresh draws would mostly feed the
+        long queue. A long payload packs only from the long queue, so its search ends (``None``)
+        with the queue. Fresh draws use the token-mix probabilities; a long draw joins the long
+        queue.
+
+        With ``held`` (the payload's tail under ``LengthBucketConfig.tail_miss_limit``), fresh
+        draws use the probabilities over every active source rather than renormalizing over the
+        eligible ones; a short draw of an ineligible source is appended to ``held`` for a later
+        payload, and the search also ends once ``held`` holds ``miss_limit`` candidates.
+
+        With ``top_up`` (a long payload whose queue cannot fill it, built because a peer's long
+        queue is over its cap), the long queue is packed first, then the short queue (every short
+        sample fits under the long limits), and fresh draws of either length then fill the
+        payload. Taking queued short samples before fresh ones keeps repeated top-ups from
+        growing the short queue with fresh short draws that do not fit.
+
+        Raises:
+            RuntimeError: If ``_MAX_CONSECUTIVE_LONG_DRAWS`` fresh draws in a row are long, so the
+                sources produce no short samples for the payload to pack.
+        """
+        assert self.length_buckets is not None
+        queue = self._bucket_queues[bucket]
+        for index, candidate in enumerate(queue):
+            if eligible_sources[candidate.source]:
+                del queue[index]
+                metrics.from_buffer += 1
+                return candidate
+        if queue or (bucket == LONG_BUCKET and not top_up):
+            return None
+        if top_up:
+            # As for the long queue, fresh draws wait until no queued short sample remains.
+            short_queue = self._bucket_queues[SHORT_BUCKET]
+            for index, candidate in enumerate(short_queue):
+                if eligible_sources[candidate.source]:
+                    del short_queue[index]
+                    metrics.from_buffer += 1
+                    return candidate
+            if short_queue:
+                return None
+
+        full_mix = held is not None
+        long_draws = 0
+        while True:
+            if full_mix:
+                assert held is not None and miss_limit is not None
+                if len(held) >= miss_limit:
+                    return None
+                # Draw every source at its controlled probability; ineligible ones are held below.
+                available_sources = self._active.copy()
+            else:
+                available_sources = self._active & eligible_sources
+            if not np.any(available_sources):
+                return None
+            source = int(self.rng.choice(len(self.dataloader_list), p=self.token_mix.probabilities(available_sources)))
+            try:
+                fetched = self._fetch_fresh_sample(source, metrics, worker_timings)
+            except StopIteration:
+                self._active[source] = False
+                continue
+            if fetched is None:
+                continue
+            sample, tokens, seconds = fetched
+            route = self.length_buckets.bucket_of(tokens)
+            # The ceiling of a sample is also that of its bucket.
+            token_limit = self.source_max_sequence_lengths.get(self.dataset_name_list[source])
+            bucket_limit = self._bucket_token_limits[route]
+            if bucket_limit is not None:
+                token_limit = bucket_limit if token_limit is None else min(token_limit, bucket_limit)
+            if not self._fits_empty_batch_or_drop(sample, tokens, seconds, token_limit, metrics):
+                continue
+
+            # Every routed sample is packed in its bucket eventually, so count it toward the
+            # source's token share now, once.
+            self._observe_token_mix(source, tokens)
+            candidate = _Candidate(source, sample, tokens, seconds)
+            if route == bucket or top_up:
+                if full_mix and not eligible_sources[source]:
+                    assert held is not None
+                    held.append(candidate)
+                    long_draws = 0
+                    continue
+                return candidate
+            metrics.rerouted_count += 1
+            self._bucket_queues[route].append(_Candidate(source, self._spill_sample_to_ssd(sample), tokens, seconds))
+            long_draws += 1
+            if long_draws >= _MAX_CONSECUTIVE_LONG_DRAWS:
+                raise RuntimeError(
+                    f"{long_draws} fresh draws in a row were long (at least {self.length_buckets.crossover_tokens} "
+                    "tokens), so a short payload finds nothing to pack. Check that the sources produce samples "
+                    "below length_buckets.crossover_tokens."
+                )
 
     def _iter_synchronous(self) -> Iterator[dict[str, Any]]:
         """Pack source-weighted draws on the caller or the sole async producer thread."""
@@ -3029,21 +3630,65 @@ class RandomMixedJointDataLoader(JointDataLoader):
 
     def _pack_next_batch(self) -> dict[str, Any] | None:
         """Pack the next batch, or return ``None`` once every source is exhausted."""
-        if not (any(self._pending) or np.any(self._active)):
-            return None
+        bucket: int | None = None
+        token_limit = self.max_sequence_length
+        time_budget = self.iteration_time_budget
+        if self.length_buckets is None:
+            if not (any(self._pending) or np.any(self._active)):
+                return None
+        else:
+            if not (self._pending_sample_count() or np.any(self._active)):
+                return None
+            bucket = self._next_length_bucket()
+            token_limit = self._bucket_token_limits[bucket]
+            time_budget = self._bucket_time_budgets[bucket]
+        # A long payload whose queue cannot fill it (the slot went long because a peer's queue is over
+        # its cap) tops up with queued short samples, then fresh draws of either length, under the long limits.
+        top_up = bucket == LONG_BUCKET and not self._long_queue_ready()
+        top_up_samples = 0
         metrics = _PackingMetrics()
         samples: list[dict[str, Any]] = []
         deferred: list[deque[_Candidate]] = [deque() for _ in self.dataloader_list]
         source_stats: dict[str, dict[str, int | float]] = {}
         worker_timings: list[dict[str, Any]] = []
+        # Bucketed batches return skipped candidates to the front of their queue in visiting order.
+        deferred_in_order: list[_Candidate] = []
+        # The unbiased tail applies to the payloads that draw fresh samples: short ones and topped-up long ones.
+        tail_miss_limit = (
+            self.length_buckets.tail_miss_limit
+            if self.length_buckets is not None and (bucket == SHORT_BUCKET or top_up)
+            else None
+        )
         eligible_sources = np.ones(len(self.dataloader_list), dtype=bool)
         stop_reason = "sample_limit"
 
         while self.max_samples_per_batch is None or len(samples) < self.max_samples_per_batch:
-            candidate = self._fresh_candidate(metrics, worker_timings, eligible_sources)
+            if bucket is None:
+                candidate = self._fresh_candidate(metrics, worker_timings, eligible_sources)
+                fresh = candidate is not None
+            else:
+                # After the first deferral, an unbiased tail keeps drawing the full source mix and
+                # holds excluded sources' samples with the deferred ones, which return to the queue.
+                tail = tail_miss_limit is not None and bool(deferred_in_order)
+                from_buffer = metrics.from_buffer
+                candidate = self._bucketed_candidate(
+                    bucket,
+                    metrics,
+                    worker_timings,
+                    eligible_sources,
+                    held=deferred_in_order if tail else None,
+                    miss_limit=tail_miss_limit if tail else None,
+                    top_up=top_up,
+                )
+                fresh = candidate is not None and metrics.from_buffer == from_buffer
 
             if candidate is None:
-                stop_reason = "lookahead" if np.any(~eligible_sources) else "source_exhausted"
+                if tail_miss_limit is not None and len(deferred_in_order) >= tail_miss_limit:
+                    stop_reason = "tail_miss_limit"
+                elif bucket == LONG_BUCKET and not top_up:
+                    stop_reason = "long_queue"
+                else:
+                    stop_reason = "lookahead" if np.any(~eligible_sources) else "source_exhausted"
                 break
 
             if not self._sample_fits(
@@ -3052,9 +3697,15 @@ class RandomMixedJointDataLoader(JointDataLoader):
                 packed_tokens=metrics.current_sequence_length,
                 packed_sample_seconds=metrics.sample_seconds,
                 batch_started=bool(samples),
+                max_sequence_length=token_limit,
+                iteration_time_budget=time_budget,
             ):
                 deferred[candidate.source].append(candidate)
-                if len(deferred[candidate.source]) >= self.lookahead_limits[candidate.source]:
+                deferred_in_order.append(candidate)
+                # A long payload scans its whole queue, which holds only samples already drawn, unless it tops up.
+                if (bucket != LONG_BUCKET or top_up) and len(deferred[candidate.source]) >= self.lookahead_limits[
+                    candidate.source
+                ]:
                     eligible_sources[candidate.source] = False
                 continue
 
@@ -3070,7 +3721,14 @@ class RandomMixedJointDataLoader(JointDataLoader):
             metrics.current_sequence_length += candidate.tokens
             metrics.sample_seconds += candidate.seconds
             self.accepted_tokens[candidate.source] += candidate.tokens
-            self.token_mix.observe(candidate.source, candidate.tokens)
+            if top_up and (
+                fresh or (self.length_buckets is not None and candidate.tokens < self.length_buckets.crossover_tokens)
+            ):
+                # Samples beyond the long queue: queued short ones and fresh draws.
+                top_up_samples += 1
+            if self.length_buckets is None:
+                # Length-bucketed loaders observed this sample when it was drawn and routed.
+                self._observe_token_mix(candidate.source, candidate.tokens)
             stats = source_stats.setdefault(name, {"_num_tokens": 0, "_num_samples": 0, "_sample_seconds": 0.0})
             stats["_num_tokens"] += candidate.tokens
             stats["_num_samples"] += 1
@@ -3082,15 +3740,10 @@ class RandomMixedJointDataLoader(JointDataLoader):
         # observed candidate that still fits under the other budget.
         time_limited = False
         token_limited = False
-        if (
-            samples
-            and stop_reason != "sample_limit"
-            and self.max_sequence_length is not None
-            and self.iteration_time_budget is not None
-        ):
+        if samples and stop_reason != "sample_limit" and token_limit is not None and time_budget is not None:
             for rejected in chain.from_iterable(deferred):
-                tokens_fit = metrics.current_sequence_length + rejected.tokens < self.max_sequence_length
-                time_fits = self.iteration_time_budget.has_room_for(metrics.sample_seconds, rejected.seconds)
+                tokens_fit = metrics.current_sequence_length + rejected.tokens < token_limit
+                time_fits = time_budget.has_room_for(metrics.sample_seconds, rejected.seconds)
                 if tokens_fit and not time_fits:
                     time_limited = True
                 if not tokens_fit and time_fits:
@@ -3100,7 +3753,22 @@ class RandomMixedJointDataLoader(JointDataLoader):
 
         # Within each source, pending candidates preceded fresh draws. Put
         # candidates skipped this batch ahead of those we have not visited yet.
-        for source, deferred_candidates in enumerate(deferred):
+        # A bucket's queue is one FIFO over all sources, which keeps the same rule. Each candidate
+        # returns to its own bucket's queue: a topped-up long payload can skip short ones.
+        if bucket is not None:
+            assert self.length_buckets is not None
+            for queue_bucket, queue in enumerate(self._bucket_queues):
+                queue.extendleft(
+                    _Candidate(
+                        candidate.source,
+                        self._spill_sample_to_ssd(candidate.sample),
+                        candidate.tokens,
+                        candidate.seconds,
+                    )
+                    for candidate in reversed(deferred_in_order)
+                    if self.length_buckets.bucket_of(candidate.tokens) == queue_bucket
+                )
+        for source, deferred_candidates in enumerate(deferred if bucket is None else ()):
             self._pending[source].extendleft(
                 _Candidate(
                     candidate.source,
@@ -3111,6 +3779,11 @@ class RandomMixedJointDataLoader(JointDataLoader):
                 for candidate in reversed(deferred_candidates)
             )
         if not samples:
+            if bucket == SHORT_BUCKET and self.length_bucket_sync is None and self._long_queue_ready():
+                # Every source ran out with no short sample left; a standalone loader drains the long
+                # queue, which is ready now. Under a hybrid, the ranks would have to agree first.
+                return self._pack_next_batch()
+            # Under a hybrid, its collective raises on every rank if any rank still holds queued samples.
             return None
 
         batch = collate_mixed_samples(samples)
@@ -3123,18 +3796,33 @@ class RandomMixedJointDataLoader(JointDataLoader):
         # monitor. This metadata describes the whole packed batch, not any
         # one source's share of it, and does not change admission decisions.
         batch["_packing_budget"] = {
-            "token_limit": self.max_sequence_length,
-            "time_target_sec": (
-                self.iteration_time_budget.iteration_time_target if self.iteration_time_budget is not None else None
-            ),
+            "token_limit": token_limit,
+            "time_target_sec": time_budget.iteration_time_target if time_budget is not None else None,
             "projected_sec": projected_iteration_sec,
             "stop_reason": stop_reason,
             "time_limited": time_limited,
             "token_limited": token_limited,
         }
+        if bucket is not None:
+            long_queue = self._bucket_queues[LONG_BUCKET]
+            batch["_packing_budget"]["length_bucket"] = {
+                "bucket": BUCKET_NAMES[bucket],
+                "rerouted_samples": metrics.rerouted_count,
+                # Whether this long payload topped up beyond its long queue, and how many queued short or
+                # fresh samples it packed.
+                "topped_up": top_up,
+                "top_up_samples": top_up_samples,
+                **{
+                    f"{name}_pending_samples": len(self._bucket_queues[index])
+                    for index, name in enumerate(BUCKET_NAMES)
+                },
+                # Long-queue depth after this payload, in tokens and summed per-sample projected seconds.
+                "long_queued_tokens": sum(candidate.tokens for candidate in long_queue),
+                "long_queued_sec": sum(candidate.seconds for candidate in long_queue),
+            }
         metrics.attach_to(
             batch,
-            buffer_size=sum(len(pending) for pending in self._pending) + sum(len(buffer) for buffer in self.buffers),
+            buffer_size=self._pending_sample_count() + sum(len(buffer) for buffer in self.buffers),
             projected_iteration_sec=projected_iteration_sec,
         )
         self.global_id += 1
@@ -3146,5 +3834,5 @@ class RandomMixedJointDataLoader(JointDataLoader):
             super().close()
         finally:
             if self._async_batch_builder is None or not self._async_batch_builder.is_alive:
-                for pending in self._pending:
+                for pending in chain(self._pending, self._bucket_queues):
                     pending.clear()

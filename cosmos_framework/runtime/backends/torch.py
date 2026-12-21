@@ -39,7 +39,7 @@ def clear_triton_ptxas_probe_cache() -> None:
     _PTXAS_PROBE_CACHE.clear()
 
 
-def _resolve_cuda_device(device: torch.device | str | None) -> torch.device | None:
+def _resolve_cuda_device(device: torch.device | str | int | None) -> torch.device | None:
     """Return the concrete CUDA device to check, or ``None`` for CPU / non-NVIDIA execution."""
     if not (torch.cuda.is_available() and torch.version.cuda):
         return None
@@ -50,7 +50,7 @@ def _resolve_cuda_device(device: torch.device | str | None) -> torch.device | No
 
 
 def check_triton_ptxas_support(
-    device: torch.device | str | None = None,
+    device: torch.device | str | int | None = None,
     *,
     timeout_s: float = _PTXAS_PROBE_TIMEOUT_S,
 ) -> TritonPtxasCheckResult:
@@ -116,7 +116,7 @@ def check_triton_ptxas_support(
 
 
 def warn_if_triton_ptxas_unsupported(
-    device: torch.device | str | None = None,
+    device: torch.device | str | int | None = None,
     *,
     scope: str,
 ) -> bool:

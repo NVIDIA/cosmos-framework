@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from cosmos_framework.posttrain.comm.weight_pairing import full_tensor_actor_targets
 from cosmos_framework.posttrain.comm.weight_transfer import WeightPushTiming
 from cosmos_framework.posttrain.control.loop.weight_sync import (
     WEIGHT_SYNC_TIMING_ENV,
@@ -19,6 +20,7 @@ from cosmos_framework.posttrain.control.loop.weight_sync import (
 from cosmos_framework.posttrain.roles.trainer.diffusion import DiffusionTrainer
 from cosmos_framework.posttrain.roles.trainer.llm import LLMTrainer
 from cosmos_framework.posttrain.utils.log import logger
+from cosmos_framework.posttrain.workers.worker_group import CollectiveHandle
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
@@ -65,6 +67,7 @@ def test_weight_push_timing_summary_preserves_buckets_and_slowest_cell() -> None
         "min_s": 20.0,
         "p50_s": 25.0,
         "p90_s": 30.0,
+        "p95_s": 30.0,
         "p99_s": 30.0,
         "max_s": 30.0,
     }
@@ -76,9 +79,48 @@ def test_weight_push_timing_summary_preserves_buckets_and_slowest_cell() -> None
         "min_s": 4.0,
         "p50_s": 4.0,
         "p90_s": 4.0,
+        "p95_s": 4.0,
         "p99_s": 4.0,
         "max_s": 4.0,
     }
+
+
+def test_weight_push_timing_summary_labels_overlapping_phases() -> None:
+    records = [
+        {**record, "overlap": True, "slots": 3, "stage_s": (0.1, 0.2), "delivery_wait_s": (0.3, 0.4)}
+        for record in _records()
+    ]
+    summary = summarize_weight_push_timings(records)
+
+    assert summary["overlap"] and not summary["phases_additive"] and summary["slots"] == 3
+    assert summary["total"]["max_s"] == max(record["total_s"] for record in records)
+    assert summary["bucket"][0]["stage"]["max_s"] == 0.1
+    assert summary["bucket"][1]["delivery_wait"]["max_s"] == 0.4
+
+
+def test_ipc_pack_uses_complete_rank_totals_and_rejects_mixed_transports() -> None:
+    records = _records()
+    for record, pack in zip(records, [(1.0, 4.0), (3.0, 1.0)], strict=True):
+        record.update(
+            replica=0,
+            active=True,
+            sharded=True,
+            transport="ipc",
+            ipc_pack_s=pack,
+            published_bytes=(32, 64),
+            fsdp_gather_gpu_s=record["gather_gpu_s"],
+            tp_projection_gpu_s=(0.1, 0.2),
+        )
+    summary = summarize_weight_push_timings(records)
+    assert summary["transport"] == "ipc"
+    assert [bucket["ipc_pack"]["max_s"] for bucket in summary["bucket"]] == [3.0, 4.0]
+    assert summary["ipc_pack_total"]["n"] == 2 and summary["ipc_pack_total"]["max_s"] == 5.0
+    records[0]["ipc_pack_s"] = (1.0, None)
+    partial = summarize_weight_push_timings(records)["ipc_pack_total"]
+    assert partial["n"] == 1 and partial["max_s"] == 4.0
+    records[0]["transport"] = "nixl"
+    with pytest.raises(ValueError, match="disagree on transport"):
+        summarize_weight_push_timings(records)
 
 
 def test_trainer_exposes_its_last_weight_push_timing() -> None:
@@ -141,7 +183,7 @@ def test_weight_push_timing_summary_rejects_non_finite_durations() -> None:
 
 
 class _Handle:
-    def __init__(self, records: list[dict[str, Any] | None]) -> None:
+    def __init__(self, records: Sequence[dict[str, Any] | None]) -> None:
         self._records = records
 
     def all(self) -> dict[tuple[int, int], dict[str, Any] | None]:
@@ -184,6 +226,7 @@ def test_weight_push_timing_emission_is_opt_in_json(monkeypatch: pytest.MonkeyPa
     calls: list[tuple[Any, ...]] = []
     monkeypatch.setattr(logger, "info", lambda *args: calls.append(args))
 
+    monkeypatch.delenv(WEIGHT_SYNC_TIMING_ENV, raising=False)
     _emit_weight_push_timings(_Policy())
     assert calls == []
 
@@ -236,3 +279,73 @@ def test_trainers_without_a_recorded_weight_stream_report_no_push_timing(
     trainer_cls: type[LLMTrainer] | type[DiffusionTrainer],
 ) -> None:
     assert trainer_cls.__new__(trainer_cls).weight_push_timing() is None
+
+
+def test_p95_uses_nearest_rank_not_the_maximum() -> None:
+    records = [{**_records()[0], "rank": rank, "total_s": rank + 1} for rank in range(20)]
+    summary = summarize_weight_push_timings(records)
+    assert summary["total"]["p95_s"] == 19
+
+
+@pytest.mark.parametrize("shape", [(2, 2), (1, 1)], ids=["fanout", "idle"])
+def test_weight_sync_counts_receives_once_and_checks_each_routed_bucket(
+    monkeypatch: pytest.MonkeyPatch, shape: tuple[int, int]
+) -> None:
+    monkeypatch.setenv(WEIGHT_SYNC_TIMING_ENV, "1")
+    reports: list[dict] = []
+    warnings: list[str] = []
+    monkeypatch.setattr(logger, "info", lambda message, body: reports.append(json.loads(body)))
+    monkeypatch.setattr(logger, "warning", lambda *args: warnings.append(str(args[-1])))
+    routes = full_tensor_actor_targets((1, 2), shape)
+    producers = _records()
+    receipts: dict[tuple[int, int], list[dict[str, Any]]] = {}
+    for (replica, rank), targets in routes.items():
+        sizes = (16, 32) if rank == 0 else (48, 16)
+        producers[rank].update(
+            replica=replica,
+            active=bool(targets),
+            sharded=bool(targets),
+            published_bytes=sizes if targets else (0, 0),
+            fsdp_gather_gpu_s=producers[rank]["gather_gpu_s"],
+            tp_projection_gpu_s=(0.25, 0.5) if targets else (None, None),
+        )
+        for target in targets:
+            receipts[target] = [
+                dict(
+                    replica=target[0],
+                    rank=target[1],
+                    version=7,
+                    bucket=index,
+                    received_bytes=size,
+                    nixl_fetch_s=0.125,
+                    fetch_s=0.25,
+                    sink_s=0.5,
+                )
+                for index, size in enumerate(sizes)
+            ]
+    policy = SimpleNamespace(
+        _backend=SimpleNamespace(weight_routes=routes), weight_push_timing=lambda: _Handle(producers)
+    )
+    rollout = SimpleNamespace(weight_apply_timing=lambda: CollectiveHandle(receipts, shape))
+    _emit_weight_push_timings(policy, rollout)
+    assert not warnings
+    report = reports.pop()
+    assert report["planned_bytes"] == (1024 + 2048) * len(receipts)
+    assert report["published_bytes"] == (112 if shape == (2, 2) else 48)
+    assert report["wire_bytes"] == (224 if shape == (2, 2) else 48)
+    assert [row["fanout"] for row in report["producer"]] == ([2, 2] if shape == (2, 2) else [1, 0])
+    assert report["bucket"][0]["wire_bytes"] == (128 if shape == (2, 2) else 16)
+    assert report["transport"] == "nixl" and "ipc_pack_total" not in report
+    assert report["receiver"]["nixl_fetch_total"]["n"] == len(receipts)
+    assert report["fsdp_gather_gpu_total"]["n"] == 1  # The other cell has one incomplete event.
+    assert report["tp_projection_gpu_total"]["n"] == sum(bool(targets) for targets in routes.values())
+
+    # Same total bytes, wrong bucket. Do not publish an apparently valid aggregate or lose producer timings.
+    first, second = receipts[(0, 0)]
+    first["received_bytes"], second["received_bytes"] = second["received_bytes"], first["received_bytes"]
+    _emit_weight_push_timings(policy, rollout)
+    assert "bucket 0" in warnings.pop() and "wire_bytes" not in reports[-1]
+    assert reports[-1]["total"] == report["total"]
+    first["version"] += 1
+    _emit_weight_push_timings(policy, rollout)
+    assert "version" in warnings.pop() and "wire_bytes" not in reports[-1]

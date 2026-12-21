@@ -1,92 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-"""The inherited experiment catalog must survive an absent optional third-party dependency.
+"""Every algorithm root can opt out of experiment-catalog registration.
 
-`build_root` imports the whole cosmos3 experiment catalog so posttrain experiments can inherit upstream
-experiments through `defaults`. One action experiment imports a robotics dataset library that is
-not part of the posttrain runtime, and a module-scope `ModuleNotFoundError` there used to abort the
-config load of every recipe - including text DPO and OPD, which have nothing to do with it.
+`build_root` imports the whole framework experiment catalog so posttrain experiments can inherit
+framework experiments through `defaults`. That catalog reaches optional third-party dependencies the
+posttrain runtime does not install; the framework's catalog walk skips only those modules. A concrete recipe that
+fully populates its root needs no catalog at all, so every root builder must let it opt out.
 """
 
 from __future__ import annotations
 
+import importlib
 import inspect
 import sys
-import textwrap
 from pathlib import Path
 
 import pytest
-
-from cosmos_framework.posttrain.config.config import (
-    _import_experiment_catalog,
-    _missing_optional_dependency,
-)
-
-
-def _write_package(root: Path, name: str, modules: dict[str, str]) -> None:
-    """Create an importable package whose modules have the given bodies."""
-    package = root / name
-    package.mkdir(parents=True)
-    (package / "__init__.py").write_text("")
-    for module_name, body in modules.items():
-        (package / f"{module_name}.py").write_text(textwrap.dedent(body))
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_absent_third_party_dependency_is_skippable() -> None:
-    assert _missing_optional_dependency(ModuleNotFoundError("x", name="lerobot")) == "lerobot"
-    assert _missing_optional_dependency(ModuleNotFoundError("x", name="lerobot.datasets")) == "lerobot"
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_missing_in_repo_module_is_not_skippable() -> None:
-    """A broken first-party import is our bug and must not be swallowed."""
-    assert _missing_optional_dependency(ModuleNotFoundError("x", name="cosmos_framework.nope")) is None
-    assert _missing_optional_dependency(ModuleNotFoundError("x", name=None)) is None
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_catalog_import_skips_only_the_module_with_the_absent_dependency(tmp_path: Path) -> None:
-    _write_package(
-        tmp_path,
-        "catalog_ok_and_bad",
-        {
-            "good": "REGISTERED = True\n",
-            "needs_absent_dep": "import a_library_that_is_not_installed  # noqa: F401\n",
-            "also_good": "REGISTERED = True\n",
-        },
-    )
-    sys.path.insert(0, str(tmp_path))
-    try:
-        skipped = _import_experiment_catalog("catalog_ok_and_bad")
-        assert skipped == {"catalog_ok_and_bad.needs_absent_dep": "a_library_that_is_not_installed"}
-        assert sys.modules["catalog_ok_and_bad.good"].REGISTERED is True
-        assert sys.modules["catalog_ok_and_bad.also_good"].REGISTERED is True
-    finally:
-        sys.path.remove(str(tmp_path))
-        for name in [n for n in sys.modules if n.startswith("catalog_ok_and_bad")]:
-            del sys.modules[name]
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_catalog_import_reraises_a_first_party_import_error(tmp_path: Path) -> None:
-    _write_package(
-        tmp_path,
-        "catalog_first_party_bug",
-        {"broken": "import cosmos_framework.posttrain.no_such_module  # noqa: F401\n"},
-    )
-    sys.path.insert(0, str(tmp_path))
-    try:
-        with pytest.raises(ModuleNotFoundError):
-            _import_experiment_catalog("catalog_first_party_bug")
-    finally:
-        sys.path.remove(str(tmp_path))
-        for name in [n for n in sys.modules if n.startswith("catalog_first_party_bug")]:
-            del sys.modules[name]
 
 
 @pytest.mark.L0
@@ -94,8 +23,6 @@ def test_catalog_import_reraises_a_first_party_import_error(tmp_path: Path) -> N
 @pytest.mark.parametrize("module_name", ["config_dpo", "config_opd", "config_nft"])
 def test_every_root_builder_can_disable_experiment_registration(module_name: str) -> None:
     """`config_grpo` already had this; a concrete recipe needs it on every algorithm root."""
-    import importlib
-
     module = importlib.import_module(f"cosmos_framework.posttrain.config.{module_name}")
     parameter = inspect.signature(module.make_config).parameters.get("register_experiment_configs")
     assert parameter is not None, f"{module_name}.make_config must accept register_experiment_configs"
@@ -105,18 +32,53 @@ def test_every_root_builder_can_disable_experiment_registration(module_name: str
 
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_catalog_import_reraises_a_plain_import_error(tmp_path: Path) -> None:
-    """Only an absent *module* is skippable. A missing name in a present module is a real bug."""
-    _write_package(
-        tmp_path,
-        "catalog_bad_name",
-        {"broken": "from cosmos_framework.posttrain import does_not_exist  # noqa: F401\n"},
-    )
-    sys.path.insert(0, str(tmp_path))
+def test_catalog_never_skips_missing_modules_under_its_own_package() -> None:
+    from cosmos_framework.posttrain.config.config import _import_experiment_catalog, _missing_optional_dependency
+
+    # Resolve the package of the installed implementation, even under test runners using a short module name.
+    root = _import_experiment_catalog.__module__.partition(".")[0]
+    assert _missing_optional_dependency(ModuleNotFoundError(name=f"{root}.not_here")) is None
+    assert _missing_optional_dependency(ModuleNotFoundError(name="absent_library.submodule")) == "absent_library"
+    assert _missing_optional_dependency(ModuleNotFoundError(name=None)) is None
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("failure", ["third_party", "first_party", "missing_name"])
+def test_catalog_skips_only_absent_third_party_modules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """Import an actual catalog. First-party errors and invalid symbol imports must propagate."""
+    from cosmos_framework.posttrain.config.config import _import_experiment_catalog
+
+    posttrain = _import_experiment_catalog.__module__.removesuffix(".config.config")
+    package = tmp_path / f"posttrain_catalog_{failure}"
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    for module in ("before", "later"):
+        (package / f"{module}.py").write_text("REGISTERED = True\n", encoding="utf-8")
+    faulty_import = {
+        "third_party": "import absent_catalog_dependency.submodule",
+        "first_party": f"import {posttrain}.no_such_catalog_module",
+        "missing_name": f"from {posttrain} import no_such_catalog_symbol",
+    }[failure]
+    (package / "faulty.py").write_text(faulty_import + "\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
     try:
-        with pytest.raises(ImportError):
-            _import_experiment_catalog("catalog_bad_name")
+        if failure == "third_party":
+            skipped = _import_experiment_catalog(package.name)
+            assert skipped == {f"{package.name}.faulty": "absent_catalog_dependency"}
+            for module in ("before", "later"):
+                assert sys.modules[f"{package.name}.{module}"].REGISTERED is True
+        elif failure == "first_party":
+            with pytest.raises(ModuleNotFoundError) as err:
+                _import_experiment_catalog(package.name)
+            assert err.value.name == f"{posttrain}.no_such_catalog_module"
+        else:
+            with pytest.raises(ImportError, match="no_such_catalog_symbol") as symbol_error:
+                _import_experiment_catalog(package.name)
+            assert not isinstance(symbol_error.value, ModuleNotFoundError)
     finally:
-        sys.path.remove(str(tmp_path))
-        for name in [n for n in sys.modules if n.startswith("catalog_bad_name")]:
-            del sys.modules[name]
+        for name in list(sys.modules):
+            if name == package.name or name.startswith(package.name + "."):
+                del sys.modules[name]

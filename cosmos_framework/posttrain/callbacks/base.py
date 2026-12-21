@@ -6,9 +6,9 @@ Callbacks hang on the control loop's event points and declare a *kind*: **observ
 (async-safe, off-hot-path, must not block / mutate training) or **gate** (sync,
 on-path, rare). v0 implements the observer slice for the single-process loop: the
 `DiffusionTrainer` invokes the registered callbacks synchronously at the event points
-it owns (`on_init`, `on_train_step`, `on_checkpoint`). This is the subscription
-seam; the full async control-plane event bus (designed-not-built) can later
-drive these same hooks without changing callback code.
+it owns (`on_init`, `on_before_optimizer_step`, `on_train_step`, `on_checkpoint`).
+This is the §2.6 subscription seam; the full async control-plane event bus (§11.2,
+designed-not-built) can later drive these same hooks without changing callback code.
 
 Distinct from the typed plugin points (reward / objective / dispatch / filter) — those
 are domain extension seams; callbacks are observability/lifecycle hooks. Keep
@@ -26,6 +26,8 @@ class Callback:
     """No-op observer base — override only the event points you need."""
 
     def on_init(self, trainer: Any) -> None: ...
+
+    def on_before_optimizer_step(self, trainer: Any, metrics: dict) -> None: ...
 
     def on_train_step(self, trainer: Any, metrics: dict) -> None: ...
 
@@ -52,6 +54,9 @@ class CallbackList:
 
     def on_train_step(self, trainer: Any, metrics: dict) -> None:
         self._fan("on_train_step", trainer, metrics)
+
+    def on_before_optimizer_step(self, trainer: Any, metrics: dict) -> None:
+        self._fan("on_before_optimizer_step", trainer, metrics)
 
     def on_checkpoint(self, trainer: Any, path: str) -> None:
         self._fan("on_checkpoint", trainer, path)

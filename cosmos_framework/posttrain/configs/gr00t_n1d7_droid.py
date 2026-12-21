@@ -4,7 +4,7 @@
 
 The trainer and the rollout run in separate processes and cannot share the object, so both build it
 from here and assert ``Gr00tN1d7ModelConfig.identity_hash()`` equality at bind time. See
-``operator GR00T validation documentation``.
+``docs/eval/gr00t.md``.
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ def make_model_config(**overrides) -> Gr00tN1d7ModelConfig:
         action_dim=DROID_ACTION_DIM,
         denoising_steps=4,  # config.json `num_inference_timesteps`
         # LEFT = the checkpoint's modality keys (verified at startup). RIGHT = env observation keys,
-        # not yet confirmed against a running robolab env -- see operator GR00T validation documentation.
+        # not yet confirmed against a running robolab env -- see docs/eval/gr00t.md.
         camera_map={
             "exterior_image_1_left": "observation/exterior_image_1_left",
             "wrist_image_left": "observation/wrist_image_left",

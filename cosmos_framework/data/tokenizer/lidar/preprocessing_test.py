@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import tarfile
 from pathlib import Path
@@ -62,9 +63,15 @@ def _rangemap_tar_bytes(
     frame_ids: list[int],
     *,
     omit: tuple[int, str] | None = None,
+    metadata: dict[str, object] | None = None,
 ) -> bytes:
     output = io.BytesIO()
     with tarfile.open(fileobj=output, mode="w") as archive:
+        if metadata is not None:
+            payload = json.dumps(metadata).encode()
+            member = tarfile.TarInfo(f"{clip_key}.lidar_metadata.json")
+            member.size = len(payload)
+            archive.addfile(member, io.BytesIO(payload))
         for frame_id in frame_ids:
             arrays = {
                 "row": np.asarray([0, 0], dtype=np.uint8),
@@ -270,6 +277,19 @@ def test_validate_lidar_layout_rejects_asymmetric_or_non_divisor_widths() -> Non
         validate_lidar_layout(semantic_width=1799, model_width=1808)
     with pytest.raises(ValueError, match="must be even"):
         validate_lidar_layout(semantic_width=1800, model_width=1807)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("with_intensity", [True, False], ids=["target", "control"])
+def test_cylindrical_reader_rejects_nonperiodic_azimuth(with_intensity: bool) -> None:
+    payload = _rangemap_tar_bytes(
+        "clip-0", [0], metadata={"format_version": 2, "n_rows": 128, "n_columns": 3600, "azimuth_periodic": False}
+    )
+    with pytest.raises(ValueError, match="requires a periodic azimuth axis"):
+        load_prepared_lidar_video_3ch(
+            payload, min_source_frame_id=0, max_source_frame_id=0, with_intensity=with_intensity
+        )
 
 
 @pytest.mark.L0

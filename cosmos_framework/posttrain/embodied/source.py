@@ -2,18 +2,19 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 """The work plane.
 
-Phase 1 ships :class:`StaticUnits`: the driver already holds the whole list, so there is
-nothing to coordinate. The protocol is declared now anyway so that Phase 2's
-``campaign/dirlease.py`` slots in without touching the role body.
+:class:`StaticUnits` serves one process that already holds the whole list.
+``embodied/sources/dirlease.py`` shares one plan between any number of workers through a
+directory; both satisfy :class:`UnitSource`, so the role body does not know which it has.
 """
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import time
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Iterable, Protocol, Sequence
+from typing import Any, Iterable, Mapping, Protocol, Sequence
 
 from cosmos_framework.posttrain.embodied.unit import UnitResult, WorkUnit
 
@@ -26,6 +27,35 @@ class Lease:
     #: delivery stop.
     token: str
     expires_at: float
+
+
+def plan_digest(unit_ids: Iterable[str]) -> str:
+    """The identity of a plan: workers that share a campaign must agree on it."""
+    return hashlib.sha1("\n".join(sorted(unit_ids)).encode()).hexdigest()
+
+
+def check_plan_binding(published: Mapping[str, Any], mine: Mapping[str, Any], where: str) -> None:
+    """Refuse to join a campaign whose published plan binding differs from this worker's.
+
+    A binding is ``{"plan_sha1", "config_sha256", "units", "by"}``. Unit ids are claim keys only
+    while every worker plans identically, so a worker whose plan differs would run episodes twice;
+    one whose content config differs would mix policies or encodings in one corpus.
+    """
+    by = published.get("by")
+    if published.get("plan_sha1") != mine["plan_sha1"]:
+        raise ValueError(
+            f"plan mismatch at {where}: this worker planned {mine['units']} units "
+            f"(sha1 {mine['plan_sha1'][:12]}), the campaign was opened by {by!r} with "
+            f"{published.get('units')} units (sha1 {str(published.get('plan_sha1'))[:12]}). "
+            f"Workers of one campaign must share its plan config."
+        )
+    if published.get("config_sha256", "") != mine["config_sha256"]:
+        raise ValueError(
+            f"plan mismatch at {where}: this worker's content config (sha256 {mine['config_sha256'][:12]}) "
+            f"differs from the one {by!r} opened the campaign with "
+            f"(sha256 {str(published.get('config_sha256'))[:12]}). Workers of one campaign must share "
+            f"every setting that changes what an episode contains."
+        )
 
 
 class RetireDisposition(str, Enum):
@@ -63,24 +93,13 @@ class UnitSource(Protocol):
     def heartbeat(self, leases: Sequence[Lease]) -> list[Lease]:
         """Renew. Returns the leases still held -- a lease may have been revoked."""
 
-    def complete(self, lease: Lease, result: UnitResult) -> RetireDisposition | None:
+    def complete(self, lease: Lease, result: UnitResult) -> RetireDisposition:
         """Retire a finished unit, and say whether the retirement was recorded.
-
-        ``| None`` is in the SIGNATURE, not only in the prose below, because the collector
-        genuinely accepts it today and a type that hides a supported return is a type a static
-        checker will believe. It narrows to ``RetireDisposition`` when the affordance goes.
 
         Returns :attr:`RetireDisposition.COMPLETED` when this source took the result,
         :attr:`RetireDisposition.REVOKED` when it declined because a successor owns the unit,
         or :attr:`RetireDisposition.INCOMPLETE` when it declined because the result does not
         cover the unit's own episode set.
-
-        A source written before this return existed yields ``None``; the collector treats
-        that as "cannot say" and falls back to the counter it used to read, so an
-        out-of-series implementation keeps working rather than being silently reported as
-        completing everything. That fallback is a MIGRATION AFFORDANCE and is expected to go
-        once ``campaign/dirlease.py`` returns the value -- it is not a second supported way
-        to answer.
         """
 
     def abandon(self, lease: Lease, reason: str) -> None:

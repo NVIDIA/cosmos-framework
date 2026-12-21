@@ -12,6 +12,7 @@ from typing import Any
 
 import torch
 
+from cosmos_framework.contracts.representation import SampleCameraPoses
 from cosmos_framework.data.generator.conditioning.pose_availability import CapePoseObservation
 
 INFERENCE_RAW_VISION_RETAINED_ITEMS_KEY = "_inference_raw_vision_retained_items"
@@ -59,6 +60,13 @@ class GenerationDataClean:
 
     # Python metadata rotates with the encoded samples; never inferred from identity poses.
     cape_pose_observations: list[CapePoseObservation] | None = None
+
+    # Per sample, the mount view of each action stream of its action item (data/generator/conditioning/
+    # action_stream_views.py); None for a batch whose actions are not typed streams.
+    action_stream_views: list[tuple[int, ...]] | None = None
+    # Per sample, its camera start poses for pose CaPE (data/generator/conditioning/camera_pose_sets.py), or None for
+    # plain mRoPE; None for the whole batch when pose CaPE is off or no sample has a pose set.
+    camera_pose_sets: list[SampleCameraPoses | None] | None = None
 
     # LiDAR (list of per-item range-view latents, flattened over samples the way
     # x0_tokens_vision is). A range clip is its own modality with its own VAE and its own

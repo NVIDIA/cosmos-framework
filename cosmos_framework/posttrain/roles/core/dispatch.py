@@ -19,6 +19,10 @@ that defines them.
 Its `RankAligned` entries require identical producer/consumer meshes and forward the exact
 `(replica, rank)` reference without a `Dispatched` materialization wrapper.
 
+`CONTEXT_PARALLEL_SHARD_OUTPUTS` names the producer `(kind, method)` pairs whose result is one
+shard per context-parallel group, which is what lets a rank-partitioned edge read only each
+group's first lane while the other lanes drop their bulk at egress.
+
 Precedence, all fail-loud, enforced by callers of this module (not here):
 1. Call-site marker (explicit `RankAligned(...)`, `Sharded(...)`, or `Mirror(...)` wrapper on the arg).
 2. Registry default (`lookup` below) — the normal path; loops stay marker-free.
@@ -42,7 +46,7 @@ from __future__ import annotations
 
 import importlib
 
-from cosmos_framework.posttrain.workers.worker_group import Mirror, RankAligned, Sharded
+from cosmos_framework.posttrain.workers.worker_group import Mirror, Partition, Placement, RankAligned, Sharded
 
 DispatchSpec = RankAligned | Sharded | Mirror
 
@@ -52,73 +56,98 @@ DispatchSpec = RankAligned | Sharded | Mirror
 _SIGNATURES: dict[tuple[str, str], tuple[str, ...]] = {
     ("rollout", "generate"): ("prompts",),
     ("trainer", "train"): ("batch",),
+    ("trainer", "train_window"): ("batch",),
     # The π_old ahead pass. A DISPATCH entry alone is NOT enough: without a name for the positional
     # arg, `bind_param_names` yields None, no spec matches, `take_control_kwargs` strips nothing, and
     # the control kwargs land on the body as `compute_old_logprobs(batch, mini=...) -> TypeError`.
     # This table and DISPATCH must be edited together for any new selected method.
     ("trainer", "compute_old_logprobs"): ("batch",),
+    ("trainer", "compute_reference_logprobs"): ("batch",),
     ("reward", "score_with_provider_report"): ("trajectories",),
     ("buffer", "put_samples"): ("trajectories",),
     ("reference", "score"): ("trajectories",),
+    ("teacher", "score"): ("trajectories",),
+    ("teacher", "score_signals"): ("trajectories",),
     ("critic", "predict"): ("trajectories",),
+    ("critic", "score_values"): ("trajectories",),
     ("trainer", "prepare_batch"): ("trajectories",),
     ("trainer", "prepare_ppo_targets"): ("trajectories",),
     ("critic", "install_targets"): ("targets",),
 }
+
+# The π_old and frozen-reference passes are ordered. Each pass and train must receive the same rows
+# for each (mini, micro, rank). GRPO opts into selection via the control kwargs. DPO shares
+# this role-kind edge and passes none, so take_control_kwargs forwards its full batch (§3.4).
+_TRAIN_BATCH = Sharded(
+    reduce="cosmos_framework.posttrain.workers.dispatch:concat_batches",
+    select="cosmos_framework.posttrain.workers.dispatch:select_chunk",
+    select_params=(
+        "mini",
+        "micro",
+        "n_mini",
+        "n_micro",
+        "ahead_pass",
+        "shuffle",
+        "balance",
+        "balance_train_samples",
+        "train_order",
+        "train_token_budget",
+        "expected_rows",
+    ),
+    partition=Partition(
+        fn="cosmos_framework.posttrain.workers.dispatch:partition_train_rows",
+        slots="cosmos_framework.posttrain.workers.dispatch:train_partition_slots",
+        slot="cosmos_framework.posttrain.workers.dispatch:train_partition_slot",
+        routing_params=("ahead_pass",),
+    ),
+)
 
 # Topology-independent, placement-independent routing defaults. Both entries hold
 # at EVERY topology and degenerate to op="one" (a single forwarded ref, byte-identical to the
 # pre-dispatch path) whenever producer units == consumer replicas — so a symmetric or single-cell
 # loop never pays for them. The string refs are resolved actor-side by `resolve_fn`:
 #   - train/batch  reduce (FanIn): P > R_c routes n contiguous producer units per consumer replica,
-#                  concat_batches merges the trajectory lists (roles/trainer/llm.py).
+#                  concat_batches merges the trajectory lists (workers/dispatch.py).
 #   - generate/prompts split (FanOut): R_c > P shares one producer ref across s replicas, each
 #                  keeping its 1/s slice via split_prompts (roles/env/dataset.py) — the asymmetric
 #                  data-parallel rollout edge (e.g. data (R,1) -> rollout (s·R, K)).
+#                  Passing chunk_size/version opts into spread placement (workers/sample_placement.py).
 DISPATCH: dict[tuple[str, str, str], DispatchSpec] = {
-    ("trainer", "train", "batch"): Sharded(
-        reduce="cosmos_framework.posttrain.roles.trainer.llm:concat_batches",
-        # Selection is OPT-IN on the presence of these sibling kwargs.
-        # GRPO always passes them; DPO never does, and absence means today's behaviour exactly.
-        # This edge is keyed on the role KIND, so DPO shares it — see `take_control_kwargs`.
-        select="cosmos_framework.posttrain.workers.dispatch:select_chunk",
-        select_params=("mini", "micro", "n_mini", "n_micro", "ahead_pass", "shuffle"),
+    ("trainer", "train", "batch"): _TRAIN_BATCH,
+    ("trainer", "compute_old_logprobs", "batch"): _TRAIN_BATCH,
+    ("trainer", "compute_reference_logprobs", "batch"): _TRAIN_BATCH,
+    ("rollout", "generate", "prompts"): Sharded(
+        split="cosmos_framework.posttrain.roles.env.dataset:split_prompts",
+        placement=Placement(
+            realize="cosmos_framework.posttrain.workers.sample_placement:generate_spread",
+            params=("chunk_size", "version"),
+        ),
     ),
-    # π_old ahead pass. MUST mirror the ("trainer","train","batch") entry exactly: the frozen π_old
-    # is keyed by CALL ORDER, so chunk N of this pass has to be the same trajectories as chunk N of
-    # training. A different reduce/select here would silently mis-pair them and the clip would bind
-    # against the wrong tokens — worse than not freezing at all.
-    ("trainer", "compute_old_logprobs", "batch"): Sharded(
-        reduce="cosmos_framework.posttrain.roles.trainer.llm:concat_batches",
-        select="cosmos_framework.posttrain.workers.dispatch:select_chunk",
-        select_params=("mini", "micro", "n_mini", "n_micro", "ahead_pass", "shuffle"),
-    ),
-    ("rollout", "generate", "prompts"): Sharded(split="cosmos_framework.posttrain.roles.env.dataset:split_prompts"),
     ("buffer", "put_samples", "trajectories"): Sharded(
-        reduce="cosmos_framework.posttrain.roles.trainer.llm:concat_batches"
+        reduce="cosmos_framework.posttrain.workers.dispatch:concat_batches"
     ),
     ("reference", "score", "trajectories"): Sharded(
-        reduce="cosmos_framework.posttrain.roles.trainer.llm:concat_batches",
+        reduce="cosmos_framework.posttrain.workers.dispatch:concat_batches",
         select="cosmos_framework.posttrain.workers.dispatch:select_model_dp",
         rank_partitioned=True,
     ),
     ("critic", "predict", "trajectories"): Sharded(
-        reduce="cosmos_framework.posttrain.roles.trainer.llm:concat_batches",
+        reduce="cosmos_framework.posttrain.workers.dispatch:concat_batches",
         select="cosmos_framework.posttrain.workers.dispatch:select_model_dp",
         rank_partitioned=True,
     ),
     ("trainer", "prepare_batch", "trajectories"): Sharded(
-        reduce="cosmos_framework.posttrain.roles.trainer.llm:concat_batches",
+        reduce="cosmos_framework.posttrain.workers.dispatch:concat_batches",
         select="cosmos_framework.posttrain.workers.dispatch:select_model_dp",
         rank_partitioned=True,
     ),
     ("trainer", "prepare_ppo_targets", "trajectories"): Sharded(
-        reduce="cosmos_framework.posttrain.roles.trainer.llm:concat_batches",
+        reduce="cosmos_framework.posttrain.workers.dispatch:concat_batches",
         select="cosmos_framework.posttrain.workers.dispatch:select_model_dp",
         rank_partitioned=True,
     ),
     ("critic", "install_targets", "targets"): Sharded(
-        reduce="cosmos_framework.posttrain.roles.trainer.llm:concat_batches",
+        reduce="cosmos_framework.posttrain.workers.dispatch:concat_batches",
         select="cosmos_framework.posttrain.workers.dispatch:select_model_dp",
         rank_partitioned=True,
     ),
@@ -128,14 +157,91 @@ DISPATCH: dict[tuple[str, str, str], DispatchSpec] = {
 # markers in the control loop. Online WFM currently produces one distinct sample on every model
 # rank, so every data edge is exact-rank SPMD. A future disaggregated NFT layout changes this table
 # and placement declarations; ``online_nft_step`` remains untouched.
+_WHOLE_BATCH = Sharded(reduce="cosmos_framework.posttrain.workers.dispatch:concat_batches", rank_partitioned=True)
+
 PROFILE_DISPATCH: dict[str, dict[tuple[str, str, str], DispatchSpec]] = {
+    # PPO over recorded rows (`algorithm/ppo/rows.py`): every model rank receives the WHOLE row batch --
+    # the producer's rank shares concatenated -- and returns its own `balanced_plan` share, so the next
+    # consumer's concatenation holds each row exactly once. Rows are references to recordings, so the
+    # whole batch is light; targets span rows of one episode, which a model-DP shard would split.
+    "agent_ppo": {
+        ("reference", "score", "trajectories"): _WHOLE_BATCH,
+        ("critic", "predict", "trajectories"): _WHOLE_BATCH,
+        ("critic", "score_values", "trajectories"): _WHOLE_BATCH,
+        ("trainer", "prepare_batch", "trajectories"): _WHOLE_BATCH,
+        ("critic", "install_targets", "targets"): _WHOLE_BATCH,
+    },
+    # MOPD (`control/loop/mopd.py`): every lane receives its group's entire input. Independent vLLM
+    # groups get disjoint slices, then their leaders' rows rejoin in source order. For shared FSDP
+    # teachers, the next teacher or replay concatenates the lanes' partitioned results.
+    "mopd": {
+        ("teacher", "score", "trajectories"): _WHOLE_BATCH,
+        ("teacher", "score_signals", "trajectories"): _WHOLE_BATCH,
+        ("buffer", "put_samples", "trajectories"): _WHOLE_BATCH,
+    },
+    # MOPD over recorded rows: the same teacher pool as above,
+    # then each policy rank selects its token-balanced chunk from the combined result directly.
+    "agent_mopd": {
+        ("teacher", "score", "trajectories"): _WHOLE_BATCH,
+        ("teacher", "score_signals", "trajectories"): _WHOLE_BATCH,
+        ("trainer", "train", "batch"): Sharded(
+            reduce="cosmos_framework.posttrain.workers.dispatch:concat_batches",
+            select="cosmos_framework.posttrain.workers.dispatch:select_chunk",
+            select_params=_TRAIN_BATCH.select_params,
+            rank_partitioned=True,
+        ),
+    },
     "nft": {
         ("rollout", "generate", "prompts"): RankAligned(),
         ("reward", "score_with_provider_report", "trajectories"): RankAligned(),
         ("buffer", "put_samples", "trajectories"): RankAligned(),
         ("trainer", "train", "batch"): RankAligned(),
-    }
+        ("trainer", "train_window", "batch"): RankAligned(),
+    },
 }
+
+# Token-budget plans have data-dependent microstep counts. Their partition function excludes
+# the current mini/micro coordinates and n_micro, so all optimizer windows reuse the prepared slots.
+_TOKEN_TRAIN_BATCH = Sharded(
+    reduce="cosmos_framework.posttrain.workers.dispatch:concat_batches",
+    select="cosmos_framework.posttrain.workers.token_batching:select_token_chunk",
+    select_params=(
+        "mini",
+        "micro",
+        "n_mini",
+        "n_micro",
+        "ahead_pass",
+        "shuffle",
+        "balance",
+        "balance_train_samples",
+        "train_token_budget",
+        "packing_micro_counts",
+    ),
+    partition=Partition(
+        fn="cosmos_framework.posttrain.workers.token_batching:partition_token_rows",
+        slots="cosmos_framework.posttrain.workers.token_batching:token_partition_slots",
+        slot="cosmos_framework.posttrain.workers.token_batching:token_partition_slot",
+        routing_params=("ahead_pass",),
+    ),
+)
+PROFILE_DISPATCH["grpo_token_packing"] = {
+    ("trainer", method, "batch"): _TOKEN_TRAIN_BATCH for method in ("train", "compute_old_logprobs")
+}
+
+# Producer methods whose result is one shard per context-parallel group: every member of a group
+# computes the same value, and a rank-partitioned edge routes only the group's first lane
+# (`GridBackend._dispatch_from_spec`). `GridBackend.submit` therefore has the other lanes drop the
+# bulk they pack at egress, which no reader would ever pull or release; a rank-partitioned edge
+# over a context-parallel producer missing from this set fails at dispatch instead of leaking it.
+# The entries assume text PPO's one-shard-per-group results under any dispatch profile; agent PPO,
+# whose profile routes recorded rows instead, refuses context parallelism (`entrypoints/agent_ppo.py`).
+CONTEXT_PARALLEL_SHARD_OUTPUTS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("reference", "score"),
+        ("critic", "predict"),
+        ("trainer", "prepare_batch"),
+    }
+)
 
 
 def lookup(

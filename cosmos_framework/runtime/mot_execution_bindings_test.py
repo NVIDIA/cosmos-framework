@@ -22,9 +22,9 @@ from cosmos_framework.configs.base.defaults.activation_checkpointing import (
     ActivationCheckpointingConfig,
 )
 from cosmos_framework.configs.base.defaults.compile import CompileConfig
-from cosmos_framework.model.mot import parallelize as family
 from cosmos_framework.model.mot import sequence_pack
 from cosmos_framework.parallelism.mesh import ParallelDims
+from cosmos_framework.parallelism.strategies import mot as family
 from cosmos_framework.runtime import assembly as runtime_assembly
 from cosmos_framework.runtime.manifests import mot as assembly
 

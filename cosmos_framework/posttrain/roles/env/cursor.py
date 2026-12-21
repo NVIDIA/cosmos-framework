@@ -53,7 +53,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from cosmos_framework.posttrain.checkpoint import CheckpointManager
+    from cosmos_framework.posttrain.checkpoint.manager import CheckpointManager
 
 _CURSOR_VERSION = 1
 
@@ -167,7 +167,7 @@ class IndexedCursor:
             random.Random(self._seed + self._epoch).shuffle(idx)
         self._order = idx[self._shard_index :: self._shard_count]
         self._pos = 0
-        self._epoch += 1  # NOTE: incremented AFTER building; restore compensates with epoch - 1
+        self._epoch += 1
 
     def next_index(self) -> int:
         """The next dataset index for this shard, wrapping (and reshuffling) at the epoch boundary.
@@ -257,7 +257,7 @@ class IndexedCursor:
             return None
         save, _ = self._dataset_cursor_hooks()
         dataset_state = save() if save is not None else None
-        if dataset_state is not None and not isinstance(dataset_state, dict):
+        if save is not None and not isinstance(dataset_state, dict):
             raise ValueError(f"{self._label}: dataset.cursor_state_dict() must return a state dictionary")
         return {
             "version": _CURSOR_VERSION,
@@ -350,7 +350,7 @@ def restore_env_cursor(
     checkpoint_manager: CheckpointManager | None = None,
 ) -> None:
     """Restore one rank-local env cursor with stable checkpoint provenance."""
-    from cosmos_framework.posttrain.checkpoint import CheckpointManager
+    from cosmos_framework.posttrain.checkpoint.manager import CheckpointManager
     from cosmos_framework.posttrain.config.rl import CURSOR_RESUME_OFF, CURSOR_RESUME_STRICT
     from cosmos_framework.posttrain.utils.dist import rank_identical, run_rank_converged
     from cosmos_framework.posttrain.utils.log import info0, logger

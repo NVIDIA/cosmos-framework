@@ -80,9 +80,9 @@ def _pin_run_attempt_asymmetry_worker(
 @pytest.mark.parametrize(
     "resume,resolved",
     [
-        ("auto", "s3://direct-checkpoints/run/iter_000007"),
+        ("auto", "s3://example-bucket/run/iter_000007"),
         ("off", None),
-        ("s3://direct-checkpoints/other/iter_000004", "s3://direct-checkpoints/other/iter_000004"),
+        ("s3://example-bucket/other/iter_000004", "s3://example-bucket/other/iter_000004"),
     ],
 )
 def test_pin_run_attempt_resolves_resume_through_checkpoint_lifecycle(

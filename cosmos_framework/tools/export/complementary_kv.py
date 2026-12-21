@@ -6,11 +6,17 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator, Sequence
 from dataclasses import replace
+from time import perf_counter
 
 import torch
 
-from cosmos_framework.checkpoint.formats.checkpoint_readers import MappedCheckpointSource
+from cosmos_framework.checkpoint.formats.checkpoint_readers import (
+    MappedCheckpointSource,
+    TensorFragment,
+)
+from cosmos_framework.runtime.logging import log
 
 
 def fold_complementary_kv(
@@ -20,7 +26,7 @@ def fold_complementary_kv(
 
     Cast factors before multiplying, as BF16 inference does. Do not compute a
     higher-precision merge and then cast: that changes the rounding contract.
-    Load one projection's factors at a time, outside the normal streaming window.
+    Read the factors with the base weights in the current streaming window.
     """
     factors = {name for name in source.tensor_names if name.endswith((".delta_a.weight", ".delta_b.weight"))}
     if rank is None:
@@ -55,33 +61,60 @@ def fold_complementary_kv(
         ):
             raise ValueError(f"Invalid complementary K/V factor shapes for {prefix}")
 
-    def merge(name: str, weight: torch.Tensor) -> torch.Tensor:
-        prefix = name.removesuffix("weight")
-        if prefix not in projections:
-            return weight
-        a = source.load(prefix + "delta_a.weight").to(dtype=dtype)
-        b = source.load(prefix + "delta_b.weight").to(dtype=dtype)
-        # A is dense across heads; a per-head product would change the model.
-        # Use FP32 GEMM to avoid the slow BF16 CPU fallback.
-        # Round the delta to BF16 before scaling and adding the base weight.
-        delta = (a.float() @ b.float()).to(dtype=dtype)
-        effective_weight = weight.to(dtype=dtype) + scale * delta
-        return effective_weight
+    def load_many(names: list[str]) -> dict[str, torch.Tensor]:
+        factor_names = {
+            name: (prefix + "delta_a.weight", prefix + "delta_b.weight")
+            for name in names
+            if (prefix := name.removesuffix("weight")) in projections
+        }
+        read_names = [*names, *(factor for pair in factor_names.values() for factor in pair)]
+        load_start = perf_counter()
+        values = (
+            source.load_many(read_names)
+            if source.load_many is not None
+            else {name: source.load(name) for name in read_names}
+        )
+        fold_start = perf_counter()
+        for name, (a_name, b_name) in factor_names.items():
+            weight = values[name]
+            a = values.pop(a_name).to(dtype=dtype)
+            b = values.pop(b_name).to(dtype=dtype)
+            # A is dense across heads; a per-head product would change the model.
+            # Use FP32 GEMM to avoid the slow BF16 CPU fallback.
+            # Round the delta to BF16 before scaling and adding the base weight.
+            delta = (a.float() @ b.float()).to(device=weight.device, dtype=dtype)
+            values[name] = weight.to(dtype=dtype) + scale * delta
+        if factor_names:
+            fold_seconds = perf_counter() - fold_start
+            log.info(
+                f"Loaded {len(read_names)} tensors in {fold_start - load_start:.2f}s "
+                f"and folded {len(factor_names)} complementary K/V projections in {fold_seconds:.2f}s "
+                f"with {torch.get_num_threads()} torch CPU threads",
+                rank0_only=False,
+            )
+        return values
 
     def load(name: str) -> torch.Tensor:
-        return merge(name, source.load(name))
+        return load_many([name])[name]
 
-    def load_many(names: list[str]) -> dict[str, torch.Tensor]:
-        values = (
-            source.load_many(names) if source.load_many is not None else {name: source.load(name) for name in names}
-        )
+    def load_fragments_with_folded_kv(names: Sequence[str]) -> Iterator[TensorFragment]:
+        assert source.load_fragments is not None
+        names_to_read = []
+        names_to_fold = []
         for name in names:
-            values[name] = merge(name, values[name])
-        return values
+            if name.removesuffix("weight") in projections:
+                names_to_fold.append(name)
+            else:
+                names_to_read.append(name)
+
+        yield from source.load_fragments(names_to_read)
+        for name in names_to_fold:
+            yield TensorFragment(name, load(name))
 
     return replace(
         source,
         tensor_names=[name for name in source.tensor_names if name not in factors],
         load=load,
         load_many=load_many,
+        load_fragments=load_fragments_with_folded_kv if source.load_fragments is not None else None,
     )

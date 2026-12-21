@@ -17,13 +17,19 @@ pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
 @pytest.fixture
 def apex_present(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Make ``importlib.util.find_spec("apex")`` succeed so fusedadam acceptance does not depend on the test runtime."""
+    """Stub ``transformer_engine`` / ``apex`` availability so fusedadam acceptance does not depend on the test runtime."""
+    import sys
+
     real = importlib.util.find_spec
 
     def find_spec(name: str, *args: Any, **kwargs: Any) -> Any:
-        return types.SimpleNamespace(name="apex") if name == "apex" else real(name, *args, **kwargs)
+        if name in ("apex", "transformer_engine", "transformer_engine_torch"):
+            return types.SimpleNamespace(name=name)
+        return real(name, *args, **kwargs)
 
     monkeypatch.setattr(importlib.util, "find_spec", find_spec)
+    monkeypatch.setitem(sys.modules, "transformer_engine", types.ModuleType("transformer_engine"))
+    monkeypatch.setitem(sys.modules, "transformer_engine_torch", types.ModuleType("transformer_engine_torch"))
 
 
 @pytest.fixture

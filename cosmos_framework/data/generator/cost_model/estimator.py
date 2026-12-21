@@ -114,9 +114,14 @@ from cosmos_framework.runtime.profiling.flops import (
 SECONDS_PER_HOUR = 3600.0
 
 # Dense BF16 peak per GPU, no sparsity. Used only to express MFU; cost itself is
-# derived from measured throughput and never from peak.
+# derived from measured throughput and never from peak. Device names are matched by
+# substring in this order, so each Grace superchip precedes the board name it contains
+# ("GB300" before "B300"). The Blackwell Ultra values follow the dense BF16 table of the
+# flex-attention benchmark.
 PEAK_TFLOPS_BY_DEVICE: dict[str, float] = {
-    "GB200": 2250.0,
+    "GB300": 2500.0,
+    "B300": 2250.0,
+    "GB200": 2500.0,
     "B200": 2250.0,
     "H200": 989.0,
     "H100": 989.0,
@@ -313,6 +318,10 @@ def flops_per_sample(
         spec: The sample being priced.
         flags: Which FLOP terms to count. Defaults to :class:`FlopFlags`.
 
+    A paired super-resolution sample (``spec.lr_resolution``) prices its LR condition as
+    generation tokens in the same full-attention split as the HR target -- ``spec.gen_tokens``
+    already includes them -- and, with ``flags.include_vae_encoder``, its LR encode too.
+
     Returns:
         Total FLOPs for this sample, including the frozen VAE encoder forward
         pass when ``flags.include_vae_encoder`` is set.
@@ -339,14 +348,15 @@ def flops_per_sample(
     )
 
     if flags.include_vae_encoder:
-        height, width = spec.pixel_shape
-        total += compute_wan_vae_encoder_flops(
-            B=1,
-            T=spec.num_pixel_frames,
-            H=height,
-            W=width,
-            z_dim=flags.vae_latent_channels,
-        )
+        # A paired SR sample encodes its LR condition as well as its HR target.
+        for height, width in (spec.pixel_shape, *([spec.lr_pixel_shape] if spec.lr_pixel_shape else [])):
+            total += compute_wan_vae_encoder_flops(
+                B=1,
+                T=spec.num_pixel_frames,
+                H=height,
+                W=width,
+                z_dim=flags.vae_latent_channels,
+            )
 
     return float(total)
 

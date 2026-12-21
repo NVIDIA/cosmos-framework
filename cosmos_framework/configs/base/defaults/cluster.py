@@ -35,8 +35,8 @@ DefaultClusterConfig: ClusterConfig = ClusterConfig(
     object_store_bucket_checkpoint="bucket",
     object_store_bucket_pretrained="bucket",
     object_store_credential_data="credentials/gcp_training.secret",
-    object_store_credential_checkpoint="credentials/gcp_checkpoint.secret",
-    object_store_credential_pretrained="credentials/gcp_checkpoint.secret",
+    object_store_credential_checkpoint="credentials/<credential>.secret",
+    object_store_credential_pretrained="credentials/<credential>.secret",
 )
 
 

@@ -5,8 +5,8 @@
 The GR00T half of ``roles/rollout/vllm_omni.py::OmniPolicyBody``: the engine plumbing, the
 weight-version gate and the ``infer``/``infer_batch`` contract live in the base class, and this module
 supplies the model contract -- engine kwargs, the ``robot_obs`` request, the action chunk, and the
-startup checks. Same ``infer``/``infer_batch`` shape as ``the external native policy rollout body``, so
-``the external policy-evaluation entrypoint`` and ``the external simulator environment body`` drive it unchanged. Eval is
+startup checks. ``embodied/rollouts/gr00t.py`` exposes the native service through
+``act()`` with the model's 17D action contract. Eval is
 outcome-only, so there is no ``Rollout.generate()`` / per-step ``Trajectory`` here.
 
 The full Omni engine (model in a same-card worker subprocess) is used rather than an in-process

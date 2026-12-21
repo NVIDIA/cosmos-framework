@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
-"""Training-local readers for sparse MADS poses and native F-theta intrinsics.
+"""Training-local readers for sparse rig poses and native F-theta intrinsics.
 
 Copied from ``pipelines/sila/multiview/ingestion/av/camera_geometry.py`` at
 ``44167c4f26a``, retaining only the pose and F-theta readers used by WebDataset.

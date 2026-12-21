@@ -3,9 +3,6 @@
 
 """Tests for the Qwen3-Omni Thinking audio frontend."""
 
-import copy
-from contextlib import nullcontext
-from types import MethodType
 from unittest.mock import patch
 
 import pytest
@@ -13,6 +10,7 @@ import torch
 from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
     Qwen3OmniMoeAudioEncoderConfig,
 )
+from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import Qwen3OmniMoeAudioEncoder
 
 from cosmos_framework.model.reasoner.qwen3_omni_audio.configuration_qwen3_omni_audio import (
     Qwen3OmniAudioConfig,
@@ -126,114 +124,95 @@ def test_meta_materialization_rebuilds_positions_and_projector() -> None:
     assert torch.isfinite(model.projector.linear_fc2.bias).all()
 
 
-def test_pre_projection_skips_unused_projection_and_preserves_gradients() -> None:
-    """Compare the bypass against the original Linear forward with matched weights."""
-    torch.manual_seed(731)
-    config = Qwen3OmniAudioConfig(
-        encoder_config=_get_tiny_encoder_config(),
-        encoder_output_mode="pre_projection",
-        projection_hidden_size=24,
-        out_hidden_size=10,
-    )
-    candidate = Qwen3OmniAudioModel(config).train()
-    candidate.configure_encoder_trainability(train_encoder=True)
-    baseline = copy.deepcopy(candidate)
-    native = Qwen3OmniAudioModel(_get_tiny_audio_config())
-    state_dict = candidate.state_dict()
-    assert "encoder.encoder.proj2.weight" in state_dict
-    assert "encoder.encoder.proj2.bias" in state_dict
-    assert state_dict.keys() == native.state_dict().keys()
-    candidate.load_state_dict(baseline.state_dict(), strict=True)
+def _stock_encode(
+    encoder: Qwen3OmniMoeAudioEncoder,
+    features: torch.Tensor,  # [B,T,128]
+    lengths: list[int],
+) -> tuple[torch.Tensor, torch.Tensor]:  # [N,d_model], [N,output_dim]
+    """Run the stock transformers forward on packed log-mels, as the wrapper called it before.
 
-    input_a = torch.randn(2, 17, 128, requires_grad=True)  # [2,17,128]
-    input_b = input_a.detach().clone().requires_grad_(True)  # [2,17,128]
-    feature_lengths = torch.tensor([17, 9])  # [2]
-    token_lengths = torch.tensor([3, 2])  # [2]
-    outputs: list[torch.Tensor] = []
-    feature_inputs: list[torch.Tensor] = []
-    losses: list[torch.Tensor] = []
-    rng_states: list[torch.Tensor] = []
-    projection_calls: list[int] = []
+    Returns the native projection's input and the native output.
+    """
+    packed = torch.cat([features[index, :length].transpose(0, 1) for index, length in enumerate(lengths)], dim=1)
+    projection_inputs: list[torch.Tensor] = []
 
-    def capture_features(_module: torch.nn.Module, args: tuple[torch.Tensor, ...]) -> None:  # args[0]: [B,T,D]
-        feature_inputs.append(args[0].detach().clone())  # [2,3,8]
+    def capture(_module: torch.nn.Module, args: tuple[torch.Tensor, ...]) -> None:  # args[0]: [N,d_model]
+        projection_inputs.append(args[0])
 
-    for model, features in [(baseline, input_a), (candidate, input_b)]:
-        handle = model.projector.register_forward_pre_hook(capture_features)
-        projection = model.encoder.encoder.proj2
-        assert not any(parameter.requires_grad for parameter in projection.parameters())
-        assert not list(projection.buffers())
-        torch.manual_seed(991)
-        native_projection = (
-            patch(
-                "cosmos_framework.model.reasoner.qwen3_omni_audio.qwen3_omni_audio."
-                "_bypass_unused_native_projection",
-                torch.nn.Linear.forward,
-            )
-            if model is baseline
-            else nullcontext()
-        )
-        with native_projection, patch("torch.nn.functional.linear", wraps=torch.nn.functional.linear) as linear:
-            projected, actual_lengths = model(features, feature_lengths, token_lengths)  # [2,3,10], [2]
-            loss = projected.square().sum()  # []
-            loss.backward()
+    handle = encoder.proj1.register_forward_pre_hook(capture)
+    try:
+        native = encoder(input_features=packed.contiguous(), feature_lens=torch.tensor(lengths)).last_hidden_state
+    finally:
         handle.remove()
-        assert torch.equal(actual_lengths, token_lengths)
-        outputs.append(projected.detach().clone())  # [2,3,10]
-        losses.append(loss.detach().clone())  # []
-        rng_states.append(torch.get_rng_state().clone())  # [rng_state_bytes]
-        projection_calls.append(sum(call.args[1] is projection.weight for call in linear.call_args_list))
-    assert projection_calls == [1, 0]
-    assert torch.equal(feature_inputs[0], feature_inputs[1])
-    assert torch.equal(outputs[0], outputs[1])
-    assert torch.equal(losses[0], losses[1])
-    assert input_a.grad is not None and input_b.grad is not None
-    assert torch.equal(input_a.grad, input_b.grad)
-    assert torch.equal(rng_states[0], rng_states[1])
-    baseline_parameters = dict(baseline.named_parameters())
-    candidate_parameters = dict(candidate.named_parameters())
-    assert baseline_parameters.keys() == candidate_parameters.keys()
-    gradient_count = 0
-    for name, parameter in baseline_parameters.items():
-        other = candidate_parameters[name]
-        assert parameter.requires_grad == other.requires_grad
-        actual_grad, expected_grad = other.grad, parameter.grad  # parameter-shaped tensors or None
-        if expected_grad is None:
-            assert actual_grad is None, name
-        else:
-            assert actual_grad is not None, name
-            assert torch.equal(expected_grad, actual_grad), name
-            gradient_count += 1
-    assert gradient_count > 0
+    return projection_inputs[0], native
 
 
-@pytest.mark.parametrize("fail", [False, True])
-@pytest.mark.parametrize("has_forward_override", [False, True])
-def test_pre_projection_restores_shared_encoder_after_call(fail: bool, has_forward_override: bool) -> None:
-    encoder = Qwen3OmniThinkingAudioEncoder(_get_tiny_encoder_config(), output_mode="pre_projection").eval()
-    if has_forward_override:
-        encoder.encoder.proj2.forward = MethodType(torch.nn.Linear.forward, encoder.encoder.proj2)
-    native = Qwen3OmniThinkingAudioEncoder(encoder.config, encoder=encoder.encoder).eval()
-    features = torch.randn(2, 17, 128)  # [2,17,128]
-    feature_lengths = torch.tensor([17, 9])  # [2]
-    expected, _ = native(features, feature_lengths)  # [2,3,12], [2]
-    original_forward = encoder.encoder.proj2.forward
-    original_projection_attributes = vars(encoder.encoder.proj2).copy()
-    original_hook_count = len(encoder.encoder.proj1._forward_pre_hooks)
+@pytest.mark.parametrize("output_mode", ["native", "pre_projection"])
+@pytest.mark.parametrize(
+    "lengths",
+    [
+        [17, 9],  # one short chunk per clip
+        [100, 1, 250],  # a full chunk, a one-frame clip, and full chunks plus a tail
+        [399, 100, 101, 7],  # several attention windows in one clip
+        [850],  # several convolution splits and two full attention windows
+    ],
+)
+def test_encoder_matches_stock_transformers_forward(output_mode: str, lengths: list[int]) -> None:
+    """Outputs, attention windows and gradients equal those of the stock forward exactly."""
+    torch.manual_seed(2027)
+    config = _get_tiny_encoder_config()
+    config.n_window_infer = 400  # attention windows of four 100-frame chunks
+    wrapper = Qwen3OmniThinkingAudioEncoder(config, output_mode=output_mode).train()
+    encoder = wrapper.encoder
+    features = torch.randn(len(lengths), max(lengths) + 3, 128)  # [B,T,128]
+    expected_input = features.clone().requires_grad_(True)  # [B,T,128]
+    actual_input = features.clone().requires_grad_(True)  # [B,T,128]
+    windows: list[torch.Tensor] = []
 
-    if fail:
-        with patch.object(encoder.encoder.proj1, "forward", side_effect=RuntimeError("projection failed")):
-            with pytest.raises(RuntimeError, match="projection failed"):
-                encoder(features, feature_lengths)
-    else:
-        actual, _ = encoder(features, feature_lengths)  # [2,3,8], [2]
-        assert actual.shape == (2, 3, 8)
+    def capture_windows(_module: torch.nn.Module, args: tuple[torch.Tensor, ...]) -> None:  # args[1]: [S+1]
+        windows.append(args[1])
 
-    assert encoder.encoder.proj2.forward == original_forward
-    assert vars(encoder.encoder.proj2) == original_projection_attributes
-    assert len(encoder.encoder.proj1._forward_pre_hooks) == original_hook_count
-    actual_native, _ = native(features, feature_lengths)  # [2,3,12], [2]
-    assert torch.equal(actual_native, expected)
-    encoder.output_mode = "native"
-    switched, _ = encoder(features, feature_lengths)  # [2,3,12], [2]
-    assert torch.equal(switched, expected)
+    handle = encoder.layers[0].register_forward_pre_hook(capture_windows)
+    projection_input, native = _stock_encode(encoder, expected_input, lengths)  # [N,d_model], [N,output_dim]
+    clip_tokens = get_qwen3_omni_audio_output_lengths(torch.tensor(lengths))  # [B]
+    expected = torch.nn.utils.rnn.pad_sequence(
+        list((projection_input if output_mode == "pre_projection" else native).split(clip_tokens.tolist())),
+        batch_first=True,
+    )  # [B,T',D]
+    weights = torch.randn_like(expected)  # [B,T',D]
+    (expected * weights).sum().backward()
+    expected_grads = {name: param.grad.clone() for name, param in encoder.named_parameters() if param.grad is not None}
+    encoder.zero_grad(set_to_none=True)
+
+    with patch.object(encoder.proj1, "forward", wraps=encoder.proj1.forward) as projection:
+        actual, output_lengths = wrapper(actual_input, torch.tensor(lengths))  # [B,T',D], [B]
+    (actual * weights).sum().backward()
+    handle.remove()
+
+    assert projection.call_count == (0 if output_mode == "pre_projection" else 1)
+    assert torch.equal(output_lengths, clip_tokens)
+    assert torch.equal(actual, expected)
+    assert len(windows) == 2 and torch.equal(windows[1], windows[0])
+    assert actual_input.grad is not None and expected_input.grad is not None
+    assert torch.equal(actual_input.grad, expected_input.grad)
+    actual_grads = {name: param.grad for name, param in encoder.named_parameters() if param.grad is not None}
+    assert actual_grads.keys() == expected_grads.keys()
+    for name, grad in expected_grads.items():
+        assert torch.equal(actual_grads[name], grad), name
+
+
+@pytest.mark.parametrize("lengths", [[17, 0], [18, 9], [17]])
+def test_encoder_rejects_lengths_outside_the_padded_input(lengths: list[int]) -> None:
+    encoder = Qwen3OmniThinkingAudioEncoder(_get_tiny_encoder_config())
+
+    with pytest.raises(ValueError, match="audio lengths"):
+        encoder(torch.randn(2, 17, 128), torch.tensor(lengths))
+
+
+def test_composed_audio_model_rejects_mismatched_token_lengths_before_encoding() -> None:
+    model = Qwen3OmniAudioModel(_get_tiny_audio_config())
+
+    with patch.object(model.encoder, "forward") as encoder_forward:
+        with pytest.raises(ValueError, match=r"processor=\[3, 3\], encoder=\[3, 2\]"):
+            model(torch.randn(2, 17, 128), torch.tensor([17, 9]), torch.tensor([3, 3]))
+    encoder_forward.assert_not_called()

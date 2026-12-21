@@ -4,25 +4,39 @@
 """Four-GPU DTensor parity and regression tests for DION2."""
 
 import datetime
+import math
 import os
 from pathlib import Path
 
 import pytest
 import torch
 import torch.distributed as dist
+import torch.distributed.checkpoint as dcp
 import torch.multiprocessing as mp
 import torch.nn as nn
-from torch.distributed.checkpoint.state_dict import StateDictOptions, get_optimizer_state_dict
+from torch.distributed.checkpoint.state_dict import (
+    StateDictOptions,
+    get_model_state_dict,
+    get_optimizer_state_dict,
+    set_model_state_dict,
+    set_optimizer_state_dict,
+)
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
-from torch.distributed.tensor import DTensor, Shard, distribute_tensor
+from torch.distributed.fsdp import fully_shard
+from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
 
 pytest.importorskip("transformer_engine")
 
+from cosmos_framework.checkpoint.expert_layout import ExpertLayoutLoadPlanner
+from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.expert_layout import is_expert_weight
+from cosmos_framework.parallelism.mesh import ParallelDims, fsdp_mesh
+from cosmos_framework.parallelism.strategies.mot import _expert_shard_placement_fn
 from cosmos_framework.runtime.launch import set_torch_compile_options
 from cosmos_framework.trainer.optimization.dion2_with_aux_adamw import (
     Dion2WithAuxAdamW,
     LogicalRowSplit,
 )
+from cosmos_framework.trainer.optimization.muon_with_aux_adamw import MuonWithAuxAdamW
 
 WORLD_SIZE = 4
 BF16_RTOL = 1.5e-2
@@ -240,6 +254,61 @@ def _run_parity_case(
         assert torch.count_nonzero(inert_momentum).item() == 0
 
 
+@torch.no_grad()
+def _run_dense_mlp_block_case(mesh: DeviceMesh, shard_dim: int, *, refresh: bool, fp32_return: bool) -> None:
+    """Check the projected weights after returning each logical update to uneven shards."""
+    torch.manual_seed(17)
+    net = nn.Module()
+    gate_up = nn.Linear(8, 30, bias=False, device="cuda")
+    down = nn.Linear(15, 8, bias=False, device="cuda")
+    net.mlp = nn.ModuleDict({"gate_up_proj": gate_up, "down_proj": down})
+    # Four shards split 30 gate/up rows as 8/8/8/6 and 15 down columns as 4/4/4/3, cutting five-neuron blocks.
+    initial = [proj.weight.detach().clone() for proj in (gate_up, down)]  # [30,8], [8,15]
+    for proj in (gate_up, down):
+        proj.weight = nn.Parameter(distribute_tensor(proj.weight.detach(), mesh, [Shard(shard_dim)]))
+    lr = 0.05
+    opt = Dion2WithAuxAdamW(
+        net.parameters(),
+        lr=lr,
+        weight_decay=0,
+        split_expert_gate_up=True,
+        dense_mlp_block_neurons=5,
+        dion2_hyperball=True,
+        hyperball_current_radius=refresh,
+        hyperball_fp32_return=fp32_return,
+        muon_momentum=0,
+        nesterov=False,
+        ns_steps=5,
+        ns_coefficients="quintic",
+    )
+    opt.categorize_params(net)
+    for scale in (1.0, 1.5):  # Separate current and initial radii on step two, including on the update owner.
+        expected = []
+        for p, axis, start in zip(net.parameters(), (0, 1), initial, strict=True):
+            assert isinstance(p, DTensor)
+            p.mul_(scale)
+            weight = p.full_tensor()  # [30,8] or [8,15]
+            grad = torch.zeros_like(weight)
+            parts = []
+            target = weight if refresh else start  # [30,8] or [8,15]
+            for block, g, source in zip(
+                weight.split(5, dim=axis), grad.split(5, dim=axis), target.split(5, dim=axis), strict=True
+            ):
+                # Newton-Schulz preserves a one-hot direction after normalization, giving an independent oracle.
+                g[-1, -1] = 1
+                radius = source.norm()  # []
+                # Only the nonzero update entry is rounded on return. Projection still uses the FP32 radius.
+                magnitude = radius if fp32_return else radius.bfloat16().float()  # []
+                trial = block - lr * magnitude * g  # [5,8] or [8,5]
+                parts.append(trial * (radius / trial.norm()))
+            p.grad = distribute_tensor(grad, mesh, [Shard(shard_dim)])
+            expected.append(torch.cat(parts, dim=axis))
+        opt.step()
+        for p, ref in zip(net.parameters(), expected, strict=True):
+            assert isinstance(p, DTensor)
+            torch.testing.assert_close(p.full_tensor(), ref, rtol=0, atol=2e-6)
+
+
 def _run_empty_shard_case(
     mesh: DeviceMesh,
     *,
@@ -375,6 +444,381 @@ def _run_stacked_hyperball_radius_state_case(mesh: DeviceMesh) -> None:
     assert radius_leaves[0].placements == param.placements
 
 
+def _expert_parallel_model(
+    values: list[torch.Tensor],
+    dense: torch.Tensor,
+    parallel_dims: ParallelDims | None,
+) -> nn.Module:
+    """MoE-style model: per-layer stacked gen experts plus one dense Linear.
+
+    With ``parallel_dims``, experts are sharded like production expert parallelism
+    (``ExpertParallel`` Shard(0) on the EP axis, then ``apply_fsdp``'s block unit puts
+    them in an expert param group, Shard(2) on the expert-FSDP axis) and the dense
+    Linear is FSDP-sharded on the dense mesh.
+    """
+    model = nn.Module()
+    model.layers = nn.ModuleList()
+    for layer in range(len(values) // 2):
+        block = nn.Module()
+        block.mlp = nn.Module()
+        block.mlp.experts = nn.Module()  # the reasoner experts are not part of this model
+        block.mlp_moe_gen = nn.Module()
+        experts = nn.Module()
+        for name, value in (("gate_up_proj", values[2 * layer]), ("down_proj", values[2 * layer + 1])):
+            if parallel_dims is None:
+                param = nn.Parameter(value.clone())  # [E,M,N]
+            else:
+                param = nn.Parameter(
+                    distribute_tensor(value.clone(), parallel_dims.moe_mesh["ep"], [Shard(0)])
+                )  # [E,M,N], local [E/ep,M,N]
+            experts.register_parameter(name, param)
+        block.mlp_moe_gen.experts = experts
+        if parallel_dims is not None:
+            fully_shard(
+                block,
+                mesh=fsdp_mesh(parallel_dims),
+                shard_placement_fn=_expert_shard_placement_fn(block, parallel_dims.moe_mesh["dp_shard"]),
+                reshard_after_forward=True,
+            )
+        model.layers.append(block)
+    model.proj = nn.Linear(dense.shape[1], dense.shape[0], bias=False, device=dense.device)
+    with torch.no_grad():
+        model.proj.weight.copy_(dense)  # [M,N]
+    if parallel_dims is not None:
+        fully_shard(model.proj, mesh=parallel_dims.dp_shard_mesh, reshard_after_forward=True)
+    return model
+
+
+def _expert_parallel_optimizer(model: nn.Module, *, dion2_hyperball: bool = False) -> Dion2WithAuxAdamW:
+    # The production 470B recipe's DION2 expert settings, with a small matrix budget.
+    optimizer = Dion2WithAuxAdamW(
+        list(model.parameters()),
+        lr=1e-2,
+        muon_momentum=0.9,
+        muon_lr_scale=0.2,
+        ns_steps=3,
+        weight_decay=0.1,
+        use_distributed=True,
+        expert_param_keywords=("gate_up_proj", "down_proj"),
+        split_expert_gate_up=True,
+        batch_split_expert_ns=True,
+        max_moe_expert_ns_matrices=9,
+        dion2_allgather_redistribute=True,
+        dion2_allgather_intra_group_size=32,
+        dion2_hyperball=dion2_hyperball,
+    )
+    optimizer.categorize_params(model)
+    return optimizer
+
+
+def _run_expert_parallel_case(rank: int) -> None:
+    """Row-sharded experts (EP=2 x expert FSDP=2) must match the unsharded DION2 update."""
+    device = torch.device("cuda", rank)
+    parallel_dims = ParallelDims(world_size=WORLD_SIZE, dp_shard=WORLD_SIZE, ep=2)
+    parallel_dims.build_meshes(device_type="cuda")
+    generator = torch.Generator(device=device).manual_seed(90)
+    # E=6 gives three local experts per EP rank (odd matrix counts are padded); FSDP2
+    # requires even dim-2 shards, so H=6 and I=4 split evenly over the expert-FSDP group.
+    num_layers, num_experts, hidden, intermediate = 3, 6, 6, 4
+    values: list[torch.Tensor] = []
+    for _ in range(num_layers):
+        values.append(
+            torch.randn((num_experts, 2 * intermediate, hidden), generator=generator, device=device)
+        )  # [E,2I,H]
+        values.append(torch.randn((num_experts, hidden, intermediate), generator=generator, device=device))  # [E,H,I]
+    dense = torch.randn((8, 4), generator=generator, device=device)  # [M,N]
+
+    distributed_model = _expert_parallel_model(values, dense, parallel_dims)
+    reference_model = _expert_parallel_model(values, dense, None)
+    distributed_optimizer = _expert_parallel_optimizer(distributed_model)
+    reference_optimizer = _expert_parallel_optimizer(reference_model)
+    # E_local=3 redistributed over 2 ranks is 4.5 whole matrices per pair, so a budget of
+    # 9 groups two layers per NS round.
+    assert [len(batch) for batch in distributed_optimizer._moe_megabatches] == [2, 1]
+
+    distributed_params = list(distributed_model.parameters())
+    reference_params = list(reference_model.parameters())
+    after_first: list[torch.Tensor] = []
+    for step in range(2):
+        for d_param, r_param in zip(distributed_params, reference_params, strict=True):
+            grad = torch.randn(r_param.shape, generator=generator, device=device)  # [*parameter_shape]
+            if step >= 1 and grad.ndim == 3:
+                # Expert 1 gets no tokens; expert 0's gate_up gradient is zero only on the
+                # first expert-FSDP input-feature chunk, so that expert remains active globally.
+                grad[1].zero_()  # [M,N]
+                if grad.shape[-2] == 2 * intermediate:
+                    grad[0, :, : math.ceil(hidden / 2)].zero_()  # [2I,H/2]
+            d_param.grad = distribute_tensor(
+                grad.clone(), d_param.device_mesh, d_param.placements
+            )  # [*parameter_shape]
+            r_param.grad = grad.clone()  # [*parameter_shape]
+        distributed_optimizer.step()
+        reference_optimizer.step()
+        if step == 0:
+            after_first = [param.full_tensor().clone() for param in distributed_params]  # list of [*parameter_shape]
+
+    initial = [*values, dense]
+    names = [name for name, _ in reference_model.named_parameters()]
+    for idx, (d_param, r_param) in enumerate(zip(distributed_params, reference_params, strict=True)):
+        actual = d_param.full_tensor()  # [*parameter_shape]
+        torch.testing.assert_close(
+            actual - initial[idx], r_param.detach() - initial[idx], rtol=BF16_RTOL, atol=BF16_ATOL, msg=names[idx]
+        )
+        actual_momentum = distributed_optimizer.state[d_param]["momentum_buffer"]  # [*parameter_shape]
+        assert isinstance(actual_momentum, DTensor) and actual_momentum.placements == d_param.placements
+        torch.testing.assert_close(
+            actual_momentum.full_tensor(),
+            reference_optimizer.state[r_param]["momentum_buffer"],
+            # Element-wise FP32 on both paths; only kernel fusion (FMA) may differ. A
+            # frozen-instead-of-decayed row slice would be off by 10%.
+            rtol=1e-5,
+            atol=1e-6,
+            msg=names[idx],
+        )
+        if actual.ndim == 3:
+            assert torch.equal(actual[1], after_first[idx][1]), names[idx]
+
+    # Muon orthogonalizes whole local expert matrices only: it rejects row-sharded experts at setup.
+    with pytest.raises(NotImplementedError, match="Use Dion2WithAuxAdamW"):
+        muon_model = _expert_parallel_model(values, dense, parallel_dims)
+        MuonWithAuxAdamW(
+            list(muon_model.parameters()), expert_param_keywords=("gate_up_proj", "down_proj")
+        ).categorize_params(muon_model)
+
+    # Hyperball's per-expert radii use local matrix norms, which row slices break.
+    with pytest.raises(NotImplementedError, match="Hyperball does not support row-sharded"):
+        _expert_parallel_optimizer(_expert_parallel_model(values, dense, parallel_dims), dion2_hyperball=True)
+
+
+def _full_state(model: nn.Module, optimizer: Dion2WithAuxAdamW) -> dict[str, object]:
+    """Model and flattened optimizer state, every tensor gathered whole (DTensors via ``full_tensor``)."""
+    flat = StateDictOptions(flatten_optimizer_state_dict=True)
+    state: dict[str, object] = {f"model.{k}": v for k, v in get_model_state_dict(model).items()}
+    state.update({f"optim.{k}": v for k, v in get_optimizer_state_dict(model, optimizer, options=flat).items()})
+    return {
+        key: (value.full_tensor() if isinstance(value, DTensor) else value).clone()
+        if isinstance(value, torch.Tensor)
+        else value
+        for key, value in state.items()
+    }
+
+
+def _run_expert_parallel_reshard_case(rank: int, checkpoint_dir: Path) -> None:
+    """A DCP checkpoint written at one EP degree restores exactly at another, DION2 momentum included.
+
+    Saved at EP=2 x expert FSDP=2 (input-feature-sharded experts), then loaded at EP=4 (whole local experts) and
+    without expert parallelism (unsharded). Each target's own initial weights and optimizer state
+    are different, so only a correct reshard reproduces the saved values.
+    """
+    device = torch.device("cuda", rank)
+    flat = StateDictOptions(flatten_optimizer_state_dict=True)
+    generator = torch.Generator(device=device).manual_seed(91)
+    num_layers, num_experts, hidden, intermediate = 2, 8, 6, 4  # E=8 divides EP=2 and EP=4
+
+    def values(seed: int) -> tuple[list[torch.Tensor], torch.Tensor]:
+        gen = torch.Generator(device=device).manual_seed(seed)
+        experts: list[torch.Tensor] = []
+        for _ in range(num_layers):
+            experts.append(
+                torch.randn((num_experts, 2 * intermediate, hidden), generator=gen, device=device)
+            )  # [E,2I,H]
+            experts.append(torch.randn((num_experts, hidden, intermediate), generator=gen, device=device))  # [E,H,I]
+        return experts, torch.randn((8, 4), generator=gen, device=device)  # [M,N] dense
+
+    def train_one_step(model: nn.Module, optimizer: Dion2WithAuxAdamW) -> None:
+        for param in model.parameters():
+            grad = torch.randn(param.shape, generator=generator, device=device)  # [*parameter_shape], same on all ranks
+            param.grad = (
+                distribute_tensor(grad, param.device_mesh, param.placements) if isinstance(param, DTensor) else grad
+            )
+        optimizer.step()
+
+    source_dims = ParallelDims(world_size=WORLD_SIZE, dp_shard=WORLD_SIZE, ep=2)
+    source_dims.build_meshes(device_type="cuda")
+    source = _expert_parallel_model(*values(seed=1), source_dims)
+    source_optimizer = _expert_parallel_optimizer(source)
+    train_one_step(source, source_optimizer)
+    expected = _full_state(source, source_optimizer)
+    assert any(key.endswith("momentum_buffer") for key in expected)
+    dcp.save(
+        {
+            "model": get_model_state_dict(source),
+            "optim": get_optimizer_state_dict(source, source_optimizer, options=flat),
+        },
+        checkpoint_id=str(checkpoint_dir),
+    )
+
+    target_dims = ParallelDims(world_size=WORLD_SIZE, dp_shard=WORLD_SIZE, ep=4)
+    target_dims.build_meshes(device_type="cuda")
+    for dims in (target_dims, None):
+        target = _expert_parallel_model(*values(seed=2), dims)
+        target_optimizer = _expert_parallel_optimizer(target)
+        train_one_step(target, target_optimizer)  # different state, to be overwritten by the load
+        state = {
+            "model": get_model_state_dict(target),
+            "optim": get_optimizer_state_dict(target, target_optimizer, options=flat),
+        }
+        dcp.load(state, checkpoint_id=str(checkpoint_dir))
+        set_model_state_dict(target, state["model"])
+        set_optimizer_state_dict(target, target_optimizer, state["optim"], options=flat)
+        restored = _full_state(target, target_optimizer)
+        assert restored.keys() == expected.keys()
+        for key, value in expected.items():
+            if isinstance(value, torch.Tensor):
+                torch.testing.assert_close(restored[key], value, rtol=0, atol=0, msg=f"ep={dims and dims.ep}: {key}")
+            else:
+                assert restored[key] == value, key
+    dist.barrier()
+
+
+def _run_legacy_layout_expert_parallel_case(rank: int, checkpoint_dir: Path) -> None:
+    """A legacy-layout DCP checkpoint restores exactly into expert-parallel weights, DION2 momentum included.
+
+    Saved without expert parallelism with every expert weight and its optimizer state transposed into the
+    legacy ``[E,H,2I]`` / ``[E,I,H]`` layout, then loaded through ``ExpertLayoutLoadPlanner`` at EP=2 x
+    expert FSDP=2 and without expert parallelism. The targets start from different values, so only a
+    correct transposed read reproduces the source.
+    """
+    device = torch.device("cuda", rank)
+    flat = StateDictOptions(flatten_optimizer_state_dict=True)
+    generator = torch.Generator(device=device).manual_seed(93)
+    num_layers, num_experts, hidden, intermediate = 2, 8, 6, 4  # 2I != H, so the two layouts differ
+
+    def values(seed: int) -> tuple[list[torch.Tensor], torch.Tensor]:
+        gen = torch.Generator(device=device).manual_seed(seed)
+        experts: list[torch.Tensor] = []
+        for _ in range(num_layers):
+            experts.append(
+                torch.randn((num_experts, 2 * intermediate, hidden), generator=gen, device=device)
+            )  # [E,2I,H]
+            experts.append(torch.randn((num_experts, hidden, intermediate), generator=gen, device=device))  # [E,H,I]
+        return experts, torch.randn((8, 4), generator=gen, device=device)  # [M,N] dense
+
+    def train_one_step(model: nn.Module, optimizer: Dion2WithAuxAdamW) -> None:
+        for param in model.parameters():
+            grad = torch.randn(param.shape, generator=generator, device=device)  # [*parameter_shape], same on all ranks
+            param.grad = (
+                distribute_tensor(grad, param.device_mesh, param.placements) if isinstance(param, DTensor) else grad
+            )
+        optimizer.step()
+
+    def to_legacy_layout(state: dict[str, object]) -> dict[str, object]:
+        return {
+            key: value.mT.contiguous() if isinstance(value, torch.Tensor) and is_expert_weight(key, value) else value
+            for key, value in state.items()
+        }
+
+    source = _expert_parallel_model(*values(seed=1), None)
+    source_optimizer = _expert_parallel_optimizer(source)
+    train_one_step(source, source_optimizer)
+    expected = _full_state(source, source_optimizer)
+    legacy = {
+        "model": to_legacy_layout(dict(get_model_state_dict(source))),
+        "optim": to_legacy_layout(dict(get_optimizer_state_dict(source, source_optimizer, options=flat))),
+    }
+    transposed = [key for key, value in legacy["optim"].items() if isinstance(value, torch.Tensor) and value.ndim == 3]
+    assert any(key.endswith("momentum_buffer") for key in transposed)
+    assert legacy["model"]["layers.0.mlp_moe_gen.experts.gate_up_proj"].shape == (num_experts, hidden, 2 * intermediate)
+    dcp.save(legacy, checkpoint_id=str(checkpoint_dir))
+
+    target_dims = ParallelDims(world_size=WORLD_SIZE, dp_shard=WORLD_SIZE, ep=2)
+    target_dims.build_meshes(device_type="cuda")
+    for dims in (target_dims, None):
+        target = _expert_parallel_model(*values(seed=2), dims)
+        target_optimizer = _expert_parallel_optimizer(target)
+        train_one_step(target, target_optimizer)  # different state, to be overwritten by the load
+        state = {
+            "model": get_model_state_dict(target),
+            "optim": get_optimizer_state_dict(target, target_optimizer, options=flat),
+        }
+        dcp.load(state, checkpoint_id=str(checkpoint_dir), planner=ExpertLayoutLoadPlanner())
+        set_model_state_dict(target, state["model"])
+        set_optimizer_state_dict(target, target_optimizer, state["optim"], options=flat)
+        restored = _full_state(target, target_optimizer)
+        assert restored.keys() == expected.keys()
+        for key, value in expected.items():
+            if isinstance(value, torch.Tensor):
+                torch.testing.assert_close(restored[key], value, rtol=0, atol=0, msg=f"ep={dims and dims.ep}: {key}")
+            else:
+                assert restored[key] == value, key
+    dist.barrier()
+
+
+def _run_expert_parallel_hyperball_checkpoint_case(rank: int, checkpoint_dir: Path) -> None:
+    """With EP == world size, Hyperball's expert radii are valid DTensors and survive a DCP round trip.
+
+    The expert-FSDP axis then has one rank, so every local expert matrix is whole and Hyperball runs,
+    but the weights still carry its Shard(2). The ``[E]`` (down_proj) and split ``[E,2]`` (gate_up_proj)
+    radii must keep only the expert-axis shard and replicate the rest: a Shard(2) on them would fail DCP
+    save planning. A target with different weights and radii must restore the saved radii exactly.
+    """
+    device = torch.device("cuda", rank)
+    flat = StateDictOptions(flatten_optimizer_state_dict=True)
+    num_experts, hidden, intermediate = 8, 6, 4  # E=8 divides EP=4
+    dims = ParallelDims(world_size=WORLD_SIZE, dp_shard=WORLD_SIZE, ep=WORLD_SIZE)
+    dims.build_meshes(device_type="cuda")
+
+    def trained(seed: int) -> tuple[nn.Module, Dion2WithAuxAdamW]:
+        gen = torch.Generator(device=device).manual_seed(seed)
+        experts = [
+            torch.randn((num_experts, 2 * intermediate, hidden), generator=gen, device=device),  # [E,2I,H]
+            torch.randn((num_experts, hidden, intermediate), generator=gen, device=device),  # [E,H,I]
+        ]
+        model = _expert_parallel_model(experts, torch.randn((8, 4), generator=gen, device=device), dims)
+        optimizer = _expert_parallel_optimizer(model, dion2_hyperball=True)
+        for param in model.parameters():
+            grad = torch.randn(param.shape, generator=gen, device=device)  # [*parameter_shape], same on all ranks
+            param.grad = distribute_tensor(grad, param.device_mesh, param.placements)
+        optimizer.step()  # initializes the radii
+        return model, optimizer
+
+    def expert_radii(model: nn.Module, optimizer: Dion2WithAuxAdamW) -> dict[str, DTensor]:
+        radii: dict[str, DTensor] = {}
+        for name, param in model.named_parameters():
+            if param.ndim == 3:
+                radius = optimizer.state[param]["hyperball_radius"]
+                assert isinstance(radius, DTensor), name
+                radii[name] = radius
+        return radii
+
+    source, source_optimizer = trained(seed=1)
+    source_params = dict(source.named_parameters())
+    saved = expert_radii(source, source_optimizer)
+    assert {name.rsplit(".", 1)[-1]: tuple(radius.shape) for name, radius in saved.items()} == {
+        "gate_up_proj": (num_experts, 2),
+        "down_proj": (num_experts,),
+    }
+    for name, radius in saved.items():
+        placements = source_params[name].placements
+        assert Shard(2) in placements, name  # the one-rank expert-FSDP shard the radii must not copy
+        assert radius.placements == tuple(
+            placement if placement == Shard(0) else Replicate() for placement in placements
+        ), name
+    expected = {name: radius.full_tensor().clone() for name, radius in saved.items()}  # [E] or [E,2]
+    dcp.save(
+        {
+            "model": get_model_state_dict(source),
+            "optim": get_optimizer_state_dict(source, source_optimizer, options=flat),
+        },
+        checkpoint_id=str(checkpoint_dir),
+    )
+
+    target, target_optimizer = trained(seed=2)  # different weights, so different radii until the load
+    state = {
+        "model": get_model_state_dict(target),
+        "optim": get_optimizer_state_dict(target, target_optimizer, options=flat),
+    }
+    dcp.load(state, checkpoint_id=str(checkpoint_dir))
+    set_model_state_dict(target, state["model"])
+    set_optimizer_state_dict(target, target_optimizer, state["optim"], options=flat)
+    restored = expert_radii(target, target_optimizer)
+    assert restored.keys() == expected.keys()
+    for name, radius in restored.items():
+        assert radius.placements == saved[name].placements, name
+        torch.testing.assert_close(radius.full_tensor(), expected[name], rtol=0, atol=0, msg=name)
+    dist.barrier()
+
+
 def _distributed_worker(rank: int, world_size: int, rendezvous_uri: str, cache_root: str) -> None:
     # Uneven DTensor shards have different local shapes on different ranks. Isolate
     # persistent compiler artifacts so a cached rank-0 graph cannot be loaded by a
@@ -476,6 +920,11 @@ def _distributed_worker(rank: int, world_size: int, rendezvous_uri: str, cache_r
                 dion2_hyperball=hyperball,
                 qkv_layout=qkv_layout,
             )
+
+        for shard_dim in (0, 1):
+            _run_dense_mlp_block_case(mesh, shard_dim, refresh=True, fp32_return=True)
+        _run_dense_mlp_block_case(mesh, 0, refresh=True, fp32_return=False)
+        _run_dense_mlp_block_case(mesh, 0, refresh=False, fp32_return=True)
 
         # A distributed optimizer restored from code predating Hyperball lacks
         # the new feature flags and caches but must retain vanilla-DION2 parity.
@@ -590,6 +1039,14 @@ def _distributed_worker(rank: int, world_size: int, rendezvous_uri: str, cache_r
                 dion2_allgather_redistribute=True,
                 dion2_allgather_intra_group_size=3,
             )
+        # Row-sharded EP experts must follow the full optimizer update and state contract.
+        _run_expert_parallel_case(rank)
+        # With EP == world size, Hyperball runs on whole local experts; its radii must checkpoint.
+        _run_expert_parallel_hyperball_checkpoint_case(rank, Path(cache_root).parent / "ep_hyperball_checkpoint")
+        # ... and their checkpoints must restore at another EP degree.
+        _run_expert_parallel_reshard_case(rank, Path(cache_root).parent / "ep_reshard_checkpoint")
+        # ... and legacy-layout checkpoints must restore into expert-parallel weights.
+        _run_legacy_layout_expert_parallel_case(rank, Path(cache_root).parent / "ep_legacy_layout_checkpoint")
     finally:
         dist.destroy_process_group()
 

@@ -97,6 +97,10 @@ class EntryConfig:
     # framework's, normative on the GPU axis: it says whether policy and rollout
     # occupy the SAME physical GPUs, not how the processes are packed.
     placement: GpuPlacement = "colocated"
+    # Which causal-policy execution engine drives the learner: posttrain's own (default) or the embedded
+    # cosmos_framework Trainer (`roles/trainer/factory.py::causal_trainer_type`). Everything else about the
+    # learner -- model, optimizer, objective, checkpoint layout, weight sync -- is the same either way.
+    trainer_backend: str = "posttrain"
 
 
 def declare_wgs(gpus: int, placement: str = "colocated") -> dict[str, WorkerGroup]:
@@ -277,7 +281,11 @@ class EpisodeScorer:
 
 
 def make_setup(
-    resolved_config_path: str, project_root: str, roles: tuple[str, ...], updates_per_step: int = 1
+    resolved_config_path: str,
+    project_root: str,
+    roles: tuple[str, ...],
+    updates_per_step: int = 1,
+    trainer_backend: str = "posttrain",
 ) -> Callable[[], dict]:
     """Build a closure that constructs ONLY `roles`, inside whichever actor it lands in.
 
@@ -381,17 +389,18 @@ def make_setup(
         if "replay" in roles:
             out["replay"] = ExperienceBuffer()
         if "policy" in roles:
-            out["policy"] = _build_trainer(run_config, updates_per_step)
+            out["policy"] = _build_trainer(run_config, updates_per_step, trainer_backend)
         return out
 
     return _setup
 
 
-def _build_trainer(run_config: Any, updates_per_step: int) -> Any:
+def _build_trainer(run_config: Any, updates_per_step: int, trainer_backend: str = "posttrain") -> Any:
     """Assemble the learner: AlpaGym's policy model + RL optimizer + AlpaGym's replay objective,
-    driven by posttrain's `LLMTrainer` engine.
+    driven by the selected causal-policy engine (posttrain's `LLMTrainer`, or the embedded
+    cosmos_framework Trainer behind the same role surface; `causal_trainer_type`).
 
-    `LLMTrainer` is model-agnostic — it calls `objective(model, batch)` and never inspects the
+    Both engines are model-agnostic — they call `objective(model, batch)` and never inspect the
     result — which is exactly why AlpaGym's forward contract can live in the objective and the
     ~450 lines of cosmos-rl trainer plumbing are replaced rather than ported.
     """
@@ -403,7 +412,7 @@ def _build_trainer(run_config: Any, updates_per_step: int) -> Any:
     from alpagym_runtime.posttrain.objective import make_alpagym_objective
 
     from cosmos_framework.posttrain.config.build import build_lr_scheduler
-    from cosmos_framework.posttrain.roles.trainer import LLMTrainer
+    from cosmos_framework.posttrain.roles.trainer.factory import causal_trainer_type
 
     grpo = run_config.cosmos.train.train_policy
     bundle = get_policy_bundle(run_config.policy.model.kind)
@@ -417,7 +426,7 @@ def _build_trainer(run_config: Any, updates_per_step: int) -> Any:
     # FSDP width comes from the RANK mesh, not the replica count. This policy is declared
     # (replicas=1, ranks=gpus): `replica_coords()` would report (0, 1) and silently skip the FSDP
     # wrap entirely, loading the whole 54.62 GiB model on one card. The per-replica rendezvous
-    # group the grid stands up is the right source -- the same one `grpo.py::build_rollout` reads
+    # group the grid stands up is the right source -- the same one `online_rollout.py::build_inprocess_rollout` reads
     # for its TP width.
     world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
     model.setup(world_size=world_size)
@@ -461,7 +470,7 @@ def _build_trainer(run_config: Any, updates_per_step: int) -> Any:
         kl_beta=float(grpo.kl_beta),
         reference_reset_interval=int(grpo.reference_reset_interval),
     )
-    return LLMTrainer(
+    return causal_trainer_type(trainer_backend)(
         model=model,
         objective=objective,
         optimizer=optimizer,
@@ -647,10 +656,10 @@ def loop(units: dict, config: EntryConfig) -> dict:
                         # This loop's advantage is ONE value broadcast across an episode's 22
                         # steps, so the canonical sort would hand the optimizer eleven consecutive
                         # updates that all push it the same way. cosmos-rl reshuffles its pool
-                        # before every pass; `select_chunk` does it here on request. Off by
-                        # default there because an entry whose items each carry their own
-                        # advantage has no such run to break up.
-                        shuffle=True,
+                        # before every pass; `select_chunk` does it here on request
+                        # (`train_order="episode_shuffle"`). Not the default there because an entry
+                        # whose items each carry their own advantage has no such run to break up.
+                        train_order="episode_shuffle",
                     )
                 )
             )
@@ -750,8 +759,10 @@ def run(config: EntryConfig) -> dict:
         bind_device_groups,
         trainer_experience_device_groups,
     )
+    from cosmos_framework.posttrain.roles.trainer.factory import causal_trainer_type
 
     gpu_placement = normalize_gpu_placement(config.placement, field_name="placement")
+    causal_trainer_type(config.trainer_backend)  # refuse an unknown engine before any actor is placed
     wgs = declare_wgs(config.gpus, gpu_placement)
     disaggregated = gpu_placement == "disaggregated"
     updates_per_step = _updates_per_step(config)
@@ -769,6 +780,7 @@ def run(config: EntryConfig) -> dict:
             # The SAME expression the loop draws with, so the trainer's collected-batch
             # clock and the loop's chunking cannot disagree about how long a batch is.
             updates_per_step=updates_per_step,
+            trainer_backend=config.trainer_backend,
         ),
         name="alpagym_learner",
     )
@@ -794,8 +806,8 @@ def run(config: EntryConfig) -> dict:
     return loop(wgs, config)
 
 
-def main() -> None:
-    """CLI. AlpaGym's host CLI invokes this in place of `cosmos_rl.launcher.launch_all`."""
+def build_parser() -> argparse.ArgumentParser:
+    """The entry's CLI, kept separate from `main` so its surface can be tested without a run."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--resolved-config", required=True, help="AlpaGym's resolved_config.yaml")
     parser.add_argument("--gpus", type=int, required=True, help="GPUs for the cosmos half")
@@ -809,7 +821,19 @@ def main() -> None:
         "disaggregated: trainer and rollout split the GPUs in half (NIXL weight edge), the layout "
         "cosmos-rl ran.",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--trainer-backend",
+        choices=("posttrain", "framework"),
+        default="posttrain",
+        help="learner execution engine: posttrain's own trainer (default) or the embedded cosmos_framework "
+        "Trainer; same model, optimizer, objective, checkpoints and weight sync either way.",
+    )
+    return parser
+
+
+def main() -> None:
+    """CLI. AlpaGym's host CLI invokes this in place of `cosmos_rl.launcher.launch_all`."""
+    args = build_parser().parse_args()
 
     # Configure logging FIRST. Without a handler every `logger.info` in this entry, in the AlpaGym
     # bodies and in the model wrapper is silently dropped, leaving stack traces as the only
@@ -872,6 +896,7 @@ def main() -> None:
             group_size=args.group_size,
             ticks_per_episode=ticks_per_episode,
             placement=normalize_gpu_placement(args.placement, field_name="--placement"),
+            trainer_backend=args.trainer_backend,
         )
     )
 

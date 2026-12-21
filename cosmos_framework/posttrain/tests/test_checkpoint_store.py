@@ -81,7 +81,7 @@ def _manager(
         checkpoint_format="dcp",
         checkpoint_store={
             "backend": "object_store",
-            "bucket": "checkpoints",
+            "bucket": "bucket",
             "prefix": prefix,
             "credentials": str(credentials),
         },
@@ -133,6 +133,11 @@ def _save(manager: CheckpointManager, tmp_path: Path, iteration: int) -> str:
             ValueError,
             "credentials must be non-empty",
         ),
+        (
+            {"backend": "object_store", "bucket": "primary", "credentials": "cred.json", "dcp_load_dedup": "false"},
+            TypeError,
+            "dcp_load_dedup must be a bool",
+        ),
     ],
 )
 def test_store_builder_owns_backend_boundary_validation(
@@ -153,7 +158,7 @@ def test_direct_save_commits_control_before_latest_and_uses_no_local_copy(
     manager, backend = _manager(tmp_path, monkeypatch)
     remote = _save(manager, tmp_path, 7)
 
-    assert remote == "s3://checkpoints/project/group/run/checkpoints/iter_000007"
+    assert remote == "s3://bucket/project/group/run/checkpoints/iter_000007"
     assert not (tmp_path / "local").exists()
     assert manager.resolve_resume("auto", str(tmp_path)) == remote
     assert manager.load_component(remote, "trainer") == {"iter": 7}
@@ -161,7 +166,7 @@ def test_direct_save_commits_control_before_latest_and_uses_no_local_copy(
     assert manager.has_dcp_component(remote, "optim")
     puts = [uri for operation, uri in backend.events if operation == "put"]
     assert puts.index(f"{remote}/{POSTTRAIN_MANIFEST}") < puts.index(
-        "s3://checkpoints/project/group/run/checkpoints/latest_checkpoint.txt"
+        "s3://bucket/project/group/run/checkpoints/latest_checkpoint.txt"
     )
 
 
@@ -188,11 +193,11 @@ def test_direct_model_only_dcp_commits_to_sibling_artifact_without_training_visi
         component_plan=plan,
     )
 
-    assert remote == "s3://checkpoints/project/group/run/checkpoint_artifacts/iter_000007"
+    assert remote == "s3://bucket/project/group/run/checkpoint_artifacts/iter_000007"
     assert backend.exists(f"{remote}/model/.metadata")
     assert not any(backend.exists(f"{remote}/{path}") for path in ("optim/.metadata", "trainer.pt"))
     assert backend.exists(f"{remote}/{CHECKPOINT_ARTIFACT_MANIFEST}")
-    assert not backend.exists("s3://checkpoints/project/group/run/custom_checkpoint_root/latest_checkpoint.txt")
+    assert not backend.exists("s3://bucket/project/group/run/custom_checkpoint_root/latest_checkpoint.txt")
     manifest = json.loads(backend.get(f"{remote}/{CHECKPOINT_ARTIFACT_MANIFEST}"))
     assert manifest["checkpoint_components"] == ["model"]
     assert manifest["components"] == {"model": {"kind": "dcp", "path": "model"}}
@@ -267,7 +272,7 @@ def test_partial_bulk_or_control_save_leaves_objects_but_does_not_advance_latest
     with pytest.raises(OSError, match="optimizer upload failure"):
         _save(manager, tmp_path, 8)
 
-    partial = "s3://checkpoints/project/group/run/checkpoints/iter_000008"
+    partial = "s3://bucket/project/group/run/checkpoints/iter_000008"
     assert backend.exists(f"{partial}/model/.metadata")
     assert not backend.exists(f"{partial}/{POSTTRAIN_MANIFEST}")
     assert manager.resolve_resume("auto", str(tmp_path)) == previous
@@ -288,7 +293,7 @@ def test_partial_bulk_or_control_save_leaves_objects_but_does_not_advance_latest
     with pytest.raises(OSError, match="injected put failure"):
         _save(manager, tmp_path, 9)
 
-    control_partial = "s3://checkpoints/project/group/run/checkpoints/iter_000009"
+    control_partial = "s3://bucket/project/group/run/checkpoints/iter_000009"
     assert backend.exists(f"{control_partial}/optim/.metadata")
     assert not backend.exists(f"{control_partial}/{POSTTRAIN_MANIFEST}")
     assert manager.resolve_resume("auto", str(tmp_path)) == previous
@@ -302,13 +307,13 @@ def test_latest_failure_allows_same_iteration_retry(
 ) -> None:
     manager, backend = _manager(tmp_path, monkeypatch)
     previous = _save(manager, tmp_path, 8)
-    latest = "s3://checkpoints/project/group/run/checkpoints/latest_checkpoint.txt"
+    latest = "s3://bucket/project/group/run/checkpoints/latest_checkpoint.txt"
     backend.fail_put_uri_once = latest
 
     with pytest.raises(OSError, match="injected put failure"):
         _save(manager, tmp_path, 9)
 
-    remote = "s3://checkpoints/project/group/run/checkpoints/iter_000009"
+    remote = "s3://bucket/project/group/run/checkpoints/iter_000009"
     assert backend.exists(f"{remote}/{POSTTRAIN_MANIFEST}")
     assert manager.resolve_resume("auto", str(tmp_path)) == previous
 
@@ -350,13 +355,13 @@ def test_ambiguous_latest_success_retry_never_reenters_committed_dcp_writers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     manager, backend = _manager(tmp_path, monkeypatch)
-    latest = "s3://checkpoints/project/group/run/checkpoints/latest_checkpoint.txt"
+    latest = "s3://bucket/project/group/run/checkpoints/latest_checkpoint.txt"
     backend.put_then_fail_uri_once = latest
 
     with pytest.raises(OSError, match="ambiguous put success"):
         _save(manager, tmp_path, 9)
 
-    remote = "s3://checkpoints/project/group/run/checkpoints/iter_000009"
+    remote = "s3://bucket/project/group/run/checkpoints/iter_000009"
     assert manager.resolve_resume("auto", str(tmp_path)) == remote
     committed = {uri: payload for uri, payload in backend.objects.items() if uri.startswith(remote + "/")}
 
@@ -391,7 +396,7 @@ def test_complete_checkpoint_copy_is_an_explicit_resume_source(
 ) -> None:
     manager, backend = _manager(tmp_path, monkeypatch)
     original = _save(manager, tmp_path, 11)
-    copied = "s3://archive/copied/checkpoints/iter_000011"
+    copied = "s3://example-bucket/copied/checkpoints/iter_000011"
     backend.copy_prefix(original, copied)
 
     assert manager.resolve_resume(copied, str(tmp_path)) == copied
@@ -530,7 +535,7 @@ def test_copied_pending_publication_rebinds_to_the_configured_direct_root(
                 publication_record=source_record,
             )
 
-    copied = "s3://checkpoints/copied/checkpoints/iter_000010"
+    copied = "s3://bucket/copied/checkpoints/iter_000010"
     backend.copy_prefix(source, copied)
     copied_manager, _ = _manager(
         tmp_path,
@@ -574,3 +579,122 @@ def test_copied_pending_publication_rebinds_to_the_configured_direct_root(
     assert rebound["id"] != source_record["id"]
     assert backend.exists(f"{copied}/{rebound['manifest']}")
     assert callbacks == [copied]
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("dedup", [False, True])
+def test_object_store_load_uses_framework_component_loader(tmp_path, monkeypatch, dedup):
+    from types import SimpleNamespace
+
+    import torch
+    import torch.distributed.checkpoint as dcp
+
+    source = {"moment": torch.arange(12).reshape(3, 4), "lr": 1e-6}
+    dcp.save(source, checkpoint_id=str(tmp_path / "component"), no_dist=True)
+    store = build_checkpoint_store(
+        {
+            "backend": "object_store",
+            "bucket": "test-bucket",
+            "prefix": "run",
+            "credentials": "private.secret",
+            "dcp_load_dedup": dedup,
+        }
+    )
+    monkeypatch.setattr(store, "_artifact_component_descriptor", lambda *args: (False, None))
+    monkeypatch.setattr(store, "_read_manifest", lambda *args: SimpleNamespace(value={"bulk_components": ["optim"]}))
+    monkeypatch.setattr(store, "_new_reader", lambda *args: dcp.FileSystemReader(str(tmp_path / "component")))
+    target = {"moment": torch.zeros((3, 4), dtype=torch.int64), "lr": 0.0}
+    assert store.load_dcp_component("iter_000001", "optim", target)
+    assert torch.equal(target["moment"], source["moment"])
+    assert target["lr"] == source["lr"]
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_object_store_save_reuses_framework_dedup_save_planner(tmp_path, monkeypatch):
+    import torch.distributed.checkpoint as dcp
+
+    from cosmos_framework.checkpoint import dcp as framework_dcp
+    from cosmos_framework.checkpoint.storage import s3_filesystem
+
+    calls: list[dict[str, Any]] = []
+    real_save = framework_dcp.save_dcp_state_dict
+
+    def _spy_save(*args, **kwargs):
+        calls.append(dict(kwargs))
+        return real_save(*args, **kwargs)
+
+    def _local_writer(*, credential_path: str, path: str, enable_gcs_patch_in_boto3: bool = False):
+        del credential_path, enable_gcs_patch_in_boto3
+        iter_name, component = path.rstrip("/").rsplit("/", 2)[-2:]
+        return dcp.FileSystemWriter(str(tmp_path / iter_name / component))
+
+    monkeypatch.setattr(framework_dcp, "save_dcp_state_dict", _spy_save)
+    monkeypatch.setattr(s3_filesystem, "S3StorageWriter", _local_writer)
+    store = build_checkpoint_store(
+        {
+            "backend": "object_store",
+            "bucket": "test-bucket",
+            "prefix": "run/checkpoints",
+            "credentials": "private.secret",
+        }
+    )
+    assert isinstance(store, ObjectStoreCheckpointStore)
+
+    step0 = {"state": {}, "param_groups": [{"lr": 1e-6}]}
+    step1 = {"state": {"0": {"exp_avg": torch.arange(6, dtype=torch.float32)}}, "param_groups": [{"lr": 1e-6}]}
+    store.save_dcp_component("iter_000001", "optim", step0)
+    store.save_dcp_component("iter_000002", "optim", step1)
+
+    assert len(calls) == 2
+    assert all(call["dedup_save_to_lowest_rank"] is True for call in calls)
+    assert all(call["enable_plan_caching"] is True for call in calls)
+    assert calls[0]["cache_plans_key"] == calls[1]["cache_plans_key"]
+    assert calls[0]["cache_plans_key"].endswith("_optim")
+
+    restored = {"state": {"0": {"exp_avg": torch.zeros(6, dtype=torch.float32)}}, "param_groups": [{"lr": 0.0}]}
+    dcp.load(restored, storage_reader=dcp.FileSystemReader(str(tmp_path / "iter_000002" / "optim")), no_dist=True)
+    assert torch.equal(restored["state"]["0"]["exp_avg"], step1["state"]["0"]["exp_avg"])
+    assert restored["param_groups"] == step1["param_groups"]
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_object_store_dedup_is_restricted_to_replicated_weight_components(tmp_path, monkeypatch):
+    import torch.distributed.checkpoint as dcp
+
+    from cosmos_framework.checkpoint import dcp as framework_dcp
+
+    seen: list[tuple[str, bool]] = []
+
+    def _spy_load(state_dict, *, storage_reader, allow_partial_load=False, dedup=False, **kwargs):
+        del state_dict, storage_reader, allow_partial_load, kwargs
+        seen.append((current_component[0], dedup))
+
+    monkeypatch.setattr(framework_dcp, "load_dcp_state_dict", _spy_load)
+    store = build_checkpoint_store(
+        {
+            "backend": "object_store",
+            "bucket": "test-bucket",
+            "prefix": "run/checkpoints",
+            "credentials": "private.secret",
+            "dcp_load_dedup": True,
+        }
+    )
+    assert isinstance(store, ObjectStoreCheckpointStore)
+    dcp.save({"w": torch.ones(2)}, checkpoint_id=str(tmp_path / "component"), no_dist=True)
+    monkeypatch.setattr(store, "_artifact_component_descriptor", lambda *args: (False, None))
+    monkeypatch.setattr(
+        store,
+        "_read_manifest",
+        lambda *args: SimpleNamespace(value={"bulk_components": ["model", "optim", "old", "ref", "rng"]}),
+    )
+    monkeypatch.setattr(store, "_new_reader", lambda *args: dcp.FileSystemReader(str(tmp_path / "component")))
+
+    current_component = [""]
+    for name in ("model", "optim", "old", "ref", "rng"):
+        current_component[0] = name
+        assert store.load_dcp_component("iter_000001", name, {"w": torch.zeros(2)})
+
+    assert seen == [("model", True), ("optim", True), ("old", True), ("ref", True), ("rng", False)]

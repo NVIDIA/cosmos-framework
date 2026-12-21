@@ -41,17 +41,23 @@ def resolve_hr_sr_loss_multiplier(
     *,
     batch_size: int,
     configured_scale: float,
-) -> float:
-    """Return the HR/SR vision-loss multiplier for one homogeneous packed batch."""
+    vision_item_counts: list[int] | None = None,
+) -> float | list[float]:
+    """Scale SR vision items, preserving the scalar ABI of the original homogeneous loaders."""
     sample_types = aligned_optional_batch_values(data_batch, SR_SAMPLE_TYPE_KEY, batch_size)
-    explicit_types = [sample_type is not None for sample_type in sample_types]
-    if any(explicit_types) and not all(explicit_types):
-        raise ValueError("A packed batch must not mix legacy and explicit HR/SR sample types.")
-    if not any(explicit_types):
-        return 1.0
-    if any(sample_type != SR_PAIRED_SAMPLE_TYPE for sample_type in sample_types):
+    if any(kind not in (None, SR_PAIRED_SAMPLE_TYPE) for kind in sample_types):
         raise ValueError(f"Unsupported {SR_SAMPLE_TYPE_KEY}: {sample_types!r}.")
-    return configured_scale
+    if not any(sample_types) or configured_scale == 1.0:
+        return 1.0
+    if all(sample_types) and "sample_is_image" not in data_batch:
+        return configured_scale
+    if vision_item_counts is None:
+        raise ValueError("A packed batch must not mix SR and ordinary samples without vision item counts.")
+    return [
+        configured_scale if kind == SR_PAIRED_SAMPLE_TYPE else 1.0
+        for kind, count in zip(sample_types, vision_item_counts, strict=True)
+        for _ in range(count)
+    ]
 
 
 SEQUENCE_LR_CONDITIONING_WORKFLOW = "sequence_lr_conditioning"

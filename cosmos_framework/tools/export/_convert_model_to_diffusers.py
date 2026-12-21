@@ -12,7 +12,11 @@ import pathlib
 import re
 import shutil
 import struct
-from collections.abc import Iterator
+import zipfile
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from time import perf_counter
 from typing import Any, Literal
 
 import pydantic
@@ -25,7 +29,6 @@ from diffusers import (
     FlowMatchEulerDiscreteScheduler,
     UniPCMultistepScheduler,
 )
-from torch.distributed.checkpoint import FileSystemReader
 from transformers import AutoConfig, AutoTokenizer
 
 try:
@@ -35,12 +38,21 @@ except ImportError:
     from diffusers import Cosmos3OmniDiffusersPipeline as Cosmos3OmniPipeline
 
 from cosmos_framework.checkpoint.formats.checkpoint_readers import (
+    GEN_EXPERT_BIAS_SUFFIX,
     DcpCheckpoint,
+    ExportDcpFileSystemReader,
     MappedCheckpointSource,
+    OutputShard,
     SafetensorsCheckpoint,
+    TensorFragment,
+    TensorSource,
     build_mapped_tensor_sources,
     key_mapping,
     stream_safetensors_checkpoint,
+)
+from cosmos_framework.checkpoint.formats.diffusers_export import (
+    reasoner_weight_sources,
+    select_visual_checkpoint_tensors,
 )
 from cosmos_framework.model.reasoner.default_rope import default_rope_in_registry
 from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.expert_layout import (
@@ -63,7 +75,7 @@ from cosmos_framework.tools.export.multiview_export import (
     SHARED_SLOT_ACTION_PROJECTOR,
     shared_slot_action_export_config,
 )
-from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline as OmniMoTModel
+from cosmos_framework.tools.export.safetensors_copy import copy_safetensors_shard
 
 DEFAULT_SOUND_TOKENIZER_CONFIG = {
     "model_type": "autoencoder_v2",
@@ -165,7 +177,7 @@ VISION_ENCODER_CHECKPOINT_SUBFOLDER = "vision_encoder"
 COSMOS3_EDGE_REASONER = "nvidia/Cosmos3-Edge"
 COSMOS3_EDGE_REASONER_REVISION = "be935d6931e4e176d7353abad41ca529d7b33b12"
 
-COSMOS3_EDGE_VAE = "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+WAN_VIDEO_VAE_REPO = "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
 
 
 # Keep the Edge metadata and vision sidecar, but do not copy the source
@@ -314,6 +326,48 @@ def _reasoner_to_diffusers_key(name: str) -> str | None:
     return _remap_language_model_key("model." + name.removeprefix(prefix))
 
 
+def _copy_und_shards(
+    reasoner: SafetensorsCheckpoint,
+    sources: dict[str, TensorSource],
+    output_dir: pathlib.Path,
+    *,
+    max_shard_size: int,
+    rank: int,
+    world_size: int,
+) -> list[OutputShard]:
+    tensors_by_file: dict[str, dict[str, str]] = {}
+    for name, source in sources.items():
+        source_spec = reasoner.metadata(source.name)
+        if source_spec.shape == source.metadata.shape and source_spec.dtype == source.metadata.dtype:
+            filename = reasoner.weight_map[source.name]
+            # A tied LM head can reference the same source as the embedding.
+            # Leave any second consumer to the regular writer.
+            tensors_by_file.setdefault(filename, {}).setdefault(source.name, name)
+
+    shards = []
+    copied_bytes = 0
+    copied_count = 0
+    started = perf_counter()
+    for filename, names in sorted(tensors_by_file.items()):
+        size_bytes = sum(sources[name].metadata.nbytes for name in names.values())
+        if size_bytes > max_shard_size and len(names) > 1:
+            continue
+        index = len(shards)
+        output_name = f"diffusion_pytorch_model-und-{index + 1:05d}.safetensors"
+        shards.append(OutputShard(index, output_name, tuple(names.values()), size_bytes))
+        if index % world_size == rank:
+            copy_safetensors_shard(reasoner.path / filename, output_dir / output_name, names)
+            copied_bytes += size_bytes
+            copied_count += 1
+    if copied_count:
+        log.info(
+            f"[RANK {rank}] Copied {copied_count} UND shards "
+            f"({copied_bytes / 1024**3:.2f} GiB) in {perf_counter() - started:.2f}s",
+            rank0_only=world_size == 1,
+        )
+    return shards
+
+
 def _stream_transformer_weights(
     *,
     checkpoint_path: pathlib.Path,
@@ -326,6 +380,9 @@ def _stream_transformer_weights(
     max_load_size: int,
     gen_kv_delta_rank: int | None = None,
     gen_kv_delta_lambda: float = 1.0,
+    use_stage1_reasoner_mapping: bool = False,
+    stream_fragments: bool = False,
+    pipeline_exports: Sequence[Callable[[], None]] = (),
     rank: int = 0,
     world_size: int = 1,
 ) -> None:
@@ -337,25 +394,30 @@ def _stream_transformer_weights(
         dist.barrier()
     checkpoint_sources: list[MappedCheckpointSource] = []
     is_dcp = (checkpoint_path / ".metadata").is_file()
+    reasoner = None
     if reasoner_path is not None and is_dcp:
         reasoner = SafetensorsCheckpoint(reasoner_path)
         log.info(f"Streaming UND weights from {reasoner_path} …")
-        checkpoint_sources.append(
-            MappedCheckpointSource(
-                reasoner.tensor_names,
-                reasoner.metadata,
-                reasoner.load,
-                key_mapping(_reasoner_to_diffusers_key),
-                reasoner.load_many,
+        if use_stage1_reasoner_mapping:
+            checkpoint_sources.extend(reasoner_weight_sources(reasoner, _remap_language_model_key))
+        else:
+            checkpoint_sources.append(
+                MappedCheckpointSource(
+                    reasoner.tensor_names,
+                    reasoner.metadata,
+                    reasoner.load,
+                    key_mapping(_reasoner_to_diffusers_key),
+                    reasoner.load_many,
+                )
             )
-        )
 
     checkpoint: DcpCheckpoint | SafetensorsCheckpoint
     if is_dcp:
         dcp_checkpoint = DcpCheckpoint(
-            FileSystemReader(checkpoint_path),
+            ExportDcpFileSystemReader(checkpoint_path),
             use_ema_weights=use_ema_weights,
             output_dtype=dtype if gen_kv_delta_rank is not None else torch.bfloat16,
+            preserve_dtype_for_suffixes=(GEN_EXPERT_BIAS_SUFFIX,),
         )
         checkpoint = dcp_checkpoint
         map_checkpoint_tensor = key_mapping(
@@ -374,6 +436,7 @@ def _stream_transformer_weights(
                 checkpoint.load,
                 map_checkpoint_tensor,
                 checkpoint.load_many,
+                load_fragments=checkpoint.load_fragments if stream_fragments else None,
             ),
             rank=gen_kv_delta_rank,
             scale=gen_kv_delta_lambda,
@@ -385,10 +448,16 @@ def _stream_transformer_weights(
         name: tensor.to(dtype=dtype) if tensor.is_floating_point() else tensor
         for name, tensor in target_state_dict.items()
     }
+    und_sources: dict[str, TensorSource] = {}
+    if stream_fragments and reasoner is not None:
+        und_sources = build_mapped_tensor_sources(checkpoint_sources[:-1], target_metadata=output_metadata)
+        checkpoint_sources = checkpoint_sources[-1:]
     sources = build_mapped_tensor_sources(
         checkpoint_sources,
         target_metadata=output_metadata,
+        preserve_dtype_for_suffixes=(GEN_EXPERT_BIAS_SUFFIX,),
     )
+    sources.update(und_sources)
 
     missing = sorted(set(target_state_dict) - sources.keys())
     if missing:
@@ -396,27 +465,74 @@ def _stream_transformer_weights(
             f"Transformer conversion is missing {len(missing)} configured tensors, starting with {missing[:16]}."
         )
 
-    def prepare_tensor(source_name: str, target_name: str, tensor: torch.Tensor) -> torch.Tensor:
+    def prepare_tensor(
+        source_name: str, target_name: str, tensor: torch.Tensor, *, row_start: int | None = None
+    ) -> torch.Tensor:
         target = target_state_dict[target_name]
-        tensor = match_expert_layout(target_name, tensor, target)  # output-first experts -> [E,D,2I] / [E,I,D]
+        if row_start is not None:
+            target = target.narrow(0, row_start, tensor.shape[0])
+        tensor = match_expert_layout(target_name, tensor, target)
         if tensor.shape != target.shape:
             raise ValueError(
                 f"Shape mismatch for {source_name!r} -> {target_name!r}: "
                 f"source={tuple(tensor.shape)}, target={tuple(target.shape)}."
             )
-        return tensor.to(dtype=dtype) if tensor.is_floating_point() else tensor
+        return tensor.to(dtype=sources[target_name].metadata.dtype) if tensor.is_floating_point() else tensor
 
-    # Diffusers shards in state_dict order; DCP storage enumeration can differ.
+    def prepare_fragment(target_name: str, fragment: TensorFragment) -> torch.Tensor:
+        return prepare_tensor(fragment.name, target_name, fragment.tensor, row_start=fragment.row_start)
+
+    copied_und_shards: list[OutputShard] = []
+    if stream_fragments and reasoner is not None:
+        copy_reasoner = partial(
+            _copy_und_shards,
+            reasoner,
+            und_sources,
+            output_dir,
+            max_shard_size=max_shard_size,
+            rank=rank,
+            world_size=world_size,
+        )
+        local_exports = pipeline_exports[rank::world_size]
+        if local_exports:
+            log.info(f"[RANK {rank}] Saving pipeline components while copying UND weights.", rank0_only=False)
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                copy_future = executor.submit(copy_reasoner)
+                started = perf_counter()
+                for export_component in local_exports:
+                    export_component()
+                    gc.collect()
+                log.info(
+                    f"[RANK {rank}] Pipeline components ready in {perf_counter() - started:.2f}s.",
+                    rank0_only=False,
+                )
+                copied_und_shards.extend(copy_future.result())
+        else:
+            copied_und_shards.extend(copy_reasoner())
+        # Ranks without pipeline components also wait before writing GEN.
+        if pipeline_exports and world_size > 1:
+            dist.barrier()
+    for shard in copied_und_shards:
+        for name in shard.tensor_names:
+            del sources[name]
+
+    use_fragments = is_dcp and stream_fragments
+    if use_fragments:
+        log.info(f"Writing transformer weights in fragments to {output_dir}")
+    # Diffusers shards follow state_dict order after excluding already copied UND tensors.
     stream_safetensors_checkpoint(
-        {name: sources[name] for name in target_state_dict},
+        {name: sources[name] for name in target_state_dict if name in sources},
         output_dir=output_dir,
         filename_pattern="diffusion_pytorch_model{suffix}.safetensors",
+        already_written_shards=copied_und_shards,
         index_filename="diffusion_pytorch_model.safetensors.index.json",
         max_shard_size=max_shard_size,
         max_load_size=max_load_size,
         rank=rank,
         world_size=world_size,
         prepare_tensor=prepare_tensor,
+        prepare_fragment=prepare_fragment if use_fragments else None,
+        log_timings=use_fragments,
         shard_written=lambda filename, count: log.info(
             f"[RANK {rank}] Wrote transformer shard {filename} with {count} tensors.",
             rank0_only=world_size == 1,
@@ -667,6 +783,33 @@ def _build_sound_tokenizer(
     return sound_tokenizer
 
 
+def _load_native_video_vae(checkpoint_path: pathlib.Path) -> AutoencoderKLWan:
+    from cosmos_framework.inference.codecs.wan import native_wan_weight_name
+
+    checkpoint_path = checkpoint_path.expanduser()
+    if not checkpoint_path.is_file():
+        raise FileNotFoundError(f"Wan 2.2 VAE checkpoint not found: {checkpoint_path}")
+
+    config = AutoencoderKLWan.load_config(WAN_VIDEO_VAE_REPO, subfolder="vae")
+    with init_empty_weights():
+        vae = AutoencoderKLWan.from_config(config)
+    name_map = {name: native_wan_weight_name(name, vae.config.num_res_blocks) for name in vae.state_dict()}
+    source_names = set(name_map.values())
+    log.info(f"Loading native Wan 2.2 VAE weights from {checkpoint_path} …")
+    native_weights = torch.load(
+        checkpoint_path, map_location="cpu", weights_only=True, mmap=zipfile.is_zipfile(checkpoint_path)
+    )
+    missing = sorted(source_names - native_weights.keys())
+    unexpected = sorted(native_weights.keys() - source_names)
+    if missing or unexpected or len(source_names) != len(name_map):
+        raise ValueError(f"Wan 2.2 VAE weight names do not match: missing={missing}, unexpected={unexpected}.")
+    weights = {target: native_weights[source] for target, source in name_map.items()}
+    vae.load_state_dict(weights, strict=True, assign=True)
+    del native_weights, weights
+    vae.register_to_config(_name_or_path=WAN_VIDEO_VAE_REPO)
+    return vae.to(dtype=torch.bfloat16).eval()
+
+
 def _checkpoint_weight_map(checkpoint_path: pathlib.Path) -> dict[str, str]:
     index_path = checkpoint_path / "model.safetensors.index.json"
     if not index_path.exists():
@@ -816,14 +959,26 @@ def _load_vision_subfolder_state_dict(checkpoint_path: pathlib.Path) -> dict[str
     return state_dict
 
 
+def _load_reasoner_vision_state_dict(reasoner_path: pathlib.Path) -> dict[str, torch.Tensor]:
+    reasoner = SafetensorsCheckpoint(reasoner_path)
+    prefix, names = select_visual_checkpoint_tensors(reasoner.tensor_names)
+    if not names:
+        raise ValueError(f"No vision weights found in {reasoner_path}.")
+    return {name.removeprefix(prefix): tensor for name, tensor in reasoner.load_many(names).items()}
+
+
 def _load_vision_encoder(
     checkpoint_path: pathlib.Path,
     source_model: Any | None,
     model_name_or_path: str,
     dtype: torch.dtype,
+    *,
+    reasoner_snapshot: bool = False,
 ) -> Any:
     state_dict = _get_source_vision_state_dict(source_model) if source_model is not None else None
-    if state_dict is not None:
+    if reasoner_snapshot:
+        state_dict = _load_reasoner_vision_state_dict(checkpoint_path)
+    elif state_dict is not None:
         log.info("Extracting Qwen3-VL vision encoder weights from loaded source model …")
     else:
         checkpoint_prefix = next(
@@ -904,6 +1059,10 @@ class _MetadataVideoTokenizer(VideoTokenizerInterface):
 
 @contextlib.contextmanager
 def _skip_source_tokenizer_load() -> Iterator[None]:
+    # Metadata-only streaming export does not construct the training pipeline
+    # or need its dataset dependencies in the inference image.
+    from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline as OmniMoTModel
+
     original_set_up_tokenizers = OmniMoTModel.set_up_tokenizers
 
     def set_up_tokenizers_without_source_checkpoints(self: OmniMoTModel) -> None:
@@ -1376,8 +1535,8 @@ class Args(pydantic.BaseModel):
     """Optional AVAE config JSON describing the sound tokenizer architecture."""
     include_sound_tokenizer: bool = False
     """Require saving sound_tokenizer/ even if the source transformer is video-only."""
-    vision_encoder_model: str = DEFAULT_VISION_ENCODER_MODEL
-    """Qwen3-VL model/config to instantiate model.visual.* weights."""
+    vision_encoder_model: str | None = None
+    """Optional override for the model used to instantiate model.visual.* weights."""
     skip_vision_encoder: bool = False
     """Do not save vision_encoder/ when saving a full pipeline."""
     distilled_scheduler: Literal["auto", "on", "off"] = "auto"
@@ -1409,7 +1568,7 @@ class Args(pydantic.BaseModel):
     """Maximum transformer safetensors shard size in GiB."""
 
     max_load_size_gib: pydantic.PositiveFloat = 480.0
-    """Maximum CPU-memory window loaded by one DCP plan while streaming weights."""
+    """Per-worker staging budget in GiB for whole tensors. Fragment streaming ignores this setting."""
 
 
 def convert_model_to_diffusers(
@@ -1418,7 +1577,13 @@ def convert_model_to_diffusers(
     *,
     rank: int = 0,
     world_size: int = 1,
-) -> None:
+    use_ema_weights: bool = True,
+    video_vae_path: pathlib.Path | None = None,
+    prepare_tokenizers: Callable[[], tuple[pathlib.Path | None, pathlib.Path | None, pathlib.Path | None]]
+    | None = None,
+    sensor_vae_exports: Sequence[Callable[[], None]] = (),
+    exclude_reasoner_weights_from_checkpoint: bool | None = None,
+) -> dict | None:
     dtype = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}[args.dtype]
 
     if args.copy_edge_reasoner:
@@ -1433,12 +1598,23 @@ def convert_model_to_diffusers(
         if args.sound_tokenizer_config_path
         else None
     )
-    if args.include_sound_tokenizer and sound_tokenizer_path is None:
-        raise ValueError("Sound tokenizer output was requested, but --sound-tokenizer-path was not provided.")
-    if sound_tokenizer_path is not None and not sound_tokenizer_path.exists():
-        raise FileNotFoundError(f"Sound tokenizer checkpoint not found: {sound_tokenizer_path}")
-    if sound_tokenizer_config_path is not None and not sound_tokenizer_config_path.exists():
-        raise FileNotFoundError(f"Sound tokenizer config not found: {sound_tokenizer_config_path}")
+
+    def validate_sound_paths(path: pathlib.Path | None, config_path: pathlib.Path | None) -> None:
+        if args.include_sound_tokenizer and path is None:
+            raise ValueError("Sound tokenizer output was requested, but --sound-tokenizer-path was not provided.")
+        if path is not None and not path.exists():
+            raise FileNotFoundError(f"Sound tokenizer checkpoint not found: {path}")
+        if config_path is not None and not config_path.exists():
+            raise FileNotFoundError(f"Sound tokenizer config not found: {config_path}")
+
+    deployment_only_source = exclude_reasoner_weights_from_checkpoint is not None
+    if deployment_only_source:
+        assert args.save_pipeline
+        if rank == 0:
+            # Validate the paths after downloading the tokenizers during the UND copy.
+            assert prepare_tokenizers is not None
+    else:
+        validate_sound_paths(sound_tokenizer_path, sound_tokenizer_config_path)
 
     checkpoint_path = args.checkpoint_path
     manifest_path = find_causal_manifest(checkpoint_path)
@@ -1462,6 +1638,8 @@ def convert_model_to_diffusers(
     )
     if stream_reasoner_path is not None and not stream_reasoner_path.is_dir():
         raise FileNotFoundError(f"Reasoner checkpoint directory not found: {stream_reasoner_path}")
+    if deployment_only_source and stream_reasoner_path is None:
+        raise ValueError("Direct deployment export requires the original reasoner checkpoint for vision weights.")
 
     # G2b (RF-032-4 section 41.4): the retired HF wrapper's meta-device instantiation goes through tools/export/source_model --
     # the same facts derived from the configuration document, nothing instantiated. Legacy: Cosmos3OmniConfig.from_pretrained /
@@ -1487,9 +1665,11 @@ def convert_model_to_diffusers(
     model_cfg = _tmp.config
     gen_kv_delta_rank = getattr(net_cfg.vlm_config, "gen_kv_delta_rank", None)
     gen_kv_delta_lambda = getattr(net_cfg.vlm_config, "gen_kv_delta_lambda", 1.0)
-    excludes_reasoner_weights = bool(
-        _get_config_value(model_cfg, name="exclude_reasoner_weights_from_checkpoint", default=False)
-    )
+    excludes_reasoner_weights = exclude_reasoner_weights_from_checkpoint
+    if excludes_reasoner_weights is None:
+        excludes_reasoner_weights = bool(
+            _get_config_value(model_cfg, name="exclude_reasoner_weights_from_checkpoint", default=False)
+        )
     if is_dcp and excludes_reasoner_weights and stream_reasoner_path is None:
         raise ValueError("The DCP excludes reasoner weights; provide --reasoner-path with the matching checkpoint.")
     # External reasoner assets may still supply vision weights, but only supply
@@ -1639,24 +1819,36 @@ def convert_model_to_diffusers(
                 f"action projection weights: {missing_action_modules}."
             )
 
+    vlm_config = source_document["config"]["vlm_config"]
+    tokenizer_config = vlm_config.get("tokenizer") or {}
+    tokenizer_model = tokenizer_config.get("pretrained_model_name") or tokenizer_config.get("tokenizer_type")
     vision_checkpoint_path = stream_reasoner_path or checkpoint_path
-    has_vision_encoder_weights = any(
-        _checkpoint_has_weight_prefix(vision_checkpoint_path, prefix) for prefix in VISION_ENCODER_CHECKPOINT_PREFIXES
-    ) or bool(_checkpoint_vision_subfolder_files(vision_checkpoint_path))
+    has_vision_encoder_weights = (
+        deployment_only_source
+        or any(
+            _checkpoint_has_weight_prefix(vision_checkpoint_path, prefix)
+            for prefix in VISION_ENCODER_CHECKPOINT_PREFIXES
+        )
+        or bool(_checkpoint_vision_subfolder_files(vision_checkpoint_path))
+    )
     vision_gen = bool(
         _get_config_value(net_cfg, model_cfg, name="vision_gen", default=False) or has_vision_encoder_weights
     )
     include_vision_encoder = bool(
         args.save_pipeline and vision_gen and not args.skip_vision_encoder and not is_edge_model
     )
+    overlap_und = args.save_pipeline and deployment_only_source and transformer_reasoner_path is not None
+    load_vision_encoder = partial(
+        _load_vision_encoder,
+        vision_checkpoint_path,
+        None,
+        args.vision_encoder_model or tokenizer_model or vlm_config.get("model_name") or DEFAULT_VISION_ENCODER_MODEL,
+        dtype,
+        reasoner_snapshot=deployment_only_source,
+    )
     vision_encoder = None
-    if include_vision_encoder and rank == 0:
-        vision_encoder = _load_vision_encoder(
-            vision_checkpoint_path,
-            None,
-            args.vision_encoder_model,
-            dtype,
-        )
+    if include_vision_encoder and rank == 0 and not overlap_und:
+        vision_encoder = load_vision_encoder()
     elif args.save_pipeline and vision_gen and args.skip_vision_encoder:
         log.info("Skipping vision_encoder/ save because --skip-vision-encoder was set.")
     source_vlm_config = _get_config_value(model_cfg, name="vlm_config", default=None)
@@ -1792,14 +1984,6 @@ def convert_model_to_diffusers(
         write_expected_diffusers_inventory(output_dir, transformer.state_dict())
     if world_size > 1:
         dist.barrier()
-    include_sound_tokenizer = (
-        args.include_sound_tokenizer or sound_tokenizer_path is not None or (sound_gen and args.save_pipeline)
-    )
-    if include_sound_tokenizer and sound_tokenizer_path is None:
-        raise ValueError(
-            "The source checkpoint is configured for sound generation, so --sound-tokenizer-path "
-            "is required when saving a full pipeline."
-        )
 
     if is_edge_model and args.save_pipeline and args.skip_vision_encoder:
         log.info("Skipping standalone vision_encoder/ construction; the embedded Edge reasoner owns those weights.")
@@ -1830,8 +2014,22 @@ def convert_model_to_diffusers(
             f"sample_type={fixed_step_sampler_cfg['sample_type']}, t_list={fixed_step_sampler_cfg['t_list']}"
         )
 
-    if args.save_pipeline and rank == 0:
-        tokenizer_source = str(edge_reasoner_path) if is_edge_model else "Qwen/Qwen3-VL-8B-Instruct"
+    def save_pipeline_components() -> None:
+        if prepare_tokenizers is None:
+            video_path, sound_path, sound_config = video_vae_path, sound_tokenizer_path, sound_tokenizer_config_path
+        else:
+            started = perf_counter()
+            video_path, sound_path, sound_config = prepare_tokenizers()
+            log.info(f"[RANK {rank}] Prepared tokenizers in {perf_counter() - started:.2f}s.")
+            validate_sound_paths(sound_path, sound_config)
+        if sound_gen and sound_path is None:
+            raise ValueError(
+                "The source checkpoint is configured for sound generation, so --sound-tokenizer-path "
+                "is required when saving a full pipeline."
+            )
+
+        # Match the training prompts even when the Reasoner ships a different chat template.
+        tokenizer_source = str(edge_reasoner_path) if is_edge_model else tokenizer_model or DEFAULT_VISION_ENCODER_MODEL
         text_tokenizer = AutoTokenizer.from_pretrained(tokenizer_source)
         if is_edge_model:
             for token in ("<|vision_start|>", "<|vision_end|>"):
@@ -1842,13 +2040,14 @@ def convert_model_to_diffusers(
                         f"vocab_size={transformer.config.vocab_size}."
                     )
 
-        diffusers_vae = AutoencoderKLWan.from_pretrained(
-            "Wan-AI/Wan2.2-TI2V-5B-Diffusers", subfolder="vae", torch_dtype=torch.bfloat16
-        )
+        if video_path is not None and not is_edge_model:
+            diffusers_vae = _load_native_video_vae(video_path)
+        else:
+            diffusers_vae = AutoencoderKLWan.from_pretrained(
+                WAN_VIDEO_VAE_REPO, subfolder="vae", torch_dtype=torch.bfloat16
+            )
 
-        sound_tokenizer = None
-        if include_sound_tokenizer:
-            sound_tokenizer = _build_sound_tokenizer(sound_tokenizer_path, sound_tokenizer_config_path)
+        sound_tokenizer = _build_sound_tokenizer(sound_path, sound_config) if sound_path is not None else None
 
         if use_distilled_scheduler:
             assert fixed_step_sampler_cfg is not None
@@ -1924,15 +2123,31 @@ def convert_model_to_diffusers(
                 str(output_dir / "sound_tokenizer"),
                 safe_serialization=True,
             )
-        if vision_encoder is not None:
-            # Not a Cosmos3OmniPipeline component — saved as a sidecar folder for
-            # the transformers/vLLM consumers of the exported repository.
-            log.info(f"Saving Qwen3-VL vision encoder to {output_dir / 'vision_encoder'} …")
-            vision_encoder.save_pretrained(str(output_dir / "vision_encoder"), safe_serialization=True)
-        del pipeline, text_tokenizer, diffusers_vae, scheduler, sound_tokenizer, vision_encoder
-        gc.collect()
-    if world_size > 1:
-        dist.barrier()
+
+    def save_vision_encoder() -> None:
+        nonlocal vision_encoder
+        if overlap_und:
+            vision_encoder = load_vision_encoder()
+        assert vision_encoder is not None
+        # Not a Cosmos3OmniPipeline component — saved as a sidecar folder for
+        # the transformers/vLLM consumers of the exported repository.
+        log.info(f"Saving Qwen3-VL vision encoder to {output_dir / 'vision_encoder'} …", rank0_only=False)
+        vision_encoder.save_pretrained(str(output_dir / "vision_encoder"), safe_serialization=True)
+        vision_encoder = None
+
+    # Keep model_index.json and its registered components together on rank 0.
+    pipeline_exports = [save_pipeline_components]
+    if include_vision_encoder:
+        pipeline_exports.append(save_vision_encoder)
+    pipeline_exports.extend(sensor_vae_exports)
+
+    if not overlap_und:
+        if args.save_pipeline and rank == 0:
+            for export_component in pipeline_exports:
+                export_component()
+                gc.collect()
+        if world_size > 1:
+            dist.barrier()
 
     if args.save_pipeline:
         transformer_dir = output_dir / "transformer"
@@ -1942,11 +2157,14 @@ def convert_model_to_diffusers(
             target_state_dict=target_state_dict,
             dtype=dtype,
             reasoner_path=transformer_reasoner_path,
-            use_ema_weights=True,
+            use_ema_weights=use_ema_weights,
             max_shard_size=int(args.max_shard_size_gib * 1024**3),
             max_load_size=int(args.max_load_size_gib * 1024**3),
             gen_kv_delta_rank=gen_kv_delta_rank,
             gen_kv_delta_lambda=gen_kv_delta_lambda,
+            use_stage1_reasoner_mapping=deployment_only_source,
+            stream_fragments=deployment_only_source,
+            pipeline_exports=pipeline_exports if overlap_und else (),
             rank=rank,
             world_size=world_size,
         )
@@ -1977,7 +2195,7 @@ def convert_model_to_diffusers(
             rank=rank,
             world_size=world_size,
         )
-        if include_sound_tokenizer and rank == 0:
+        if sound_tokenizer_path is not None and rank == 0:
             log.info("Skipping sound_tokenizer/ save because --save-pipeline was not set.")
         if vision_gen and not args.skip_vision_encoder and rank == 0:
             log.info("Skipping vision_encoder/ save because --save-pipeline was not set.")
@@ -1986,3 +2204,11 @@ def convert_model_to_diffusers(
         dist.barrier()
     if rank == 0:
         log.info("Done.")
+    return {
+        "complementary_kv": {
+            "folded": gen_kv_delta_rank is not None,
+            "rank": gen_kv_delta_rank,
+            "scale": gen_kv_delta_lambda,
+            "dtype": str(dtype).removeprefix("torch."),
+        }
+    }

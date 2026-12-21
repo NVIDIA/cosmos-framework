@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 import torch.nn as nn
+from torch.distributed.fsdp import MixedPrecisionPolicy
 
 from cosmos_framework.parallelism.strategies.fsdp import shard_blocks_then_root
 
@@ -146,6 +147,24 @@ def test_one_mixed_precision_policy_is_threaded_to_every_unit_including_no_cast(
         kwargs["mp_policy"].param_dtype is torch.bfloat16 and kwargs["mp_policy"].reduce_dtype is None  # type: ignore[attr-defined]
         for _, kwargs in cast
     )
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_block_precision_override_preserves_side_inputs_without_changing_root_cast() -> None:
+    root = _Root(2)
+    calls = _wrap(
+        root,
+        _parallel_dims(dp_shard=2, dp_replicate=1),
+        param_dtype=torch.bfloat16,
+        reduce_dtype=torch.float32,
+        cast_block_forward_inputs=False,
+    )
+    for module, kwargs in calls:
+        policy = kwargs["mp_policy"]
+        assert isinstance(policy, MixedPrecisionPolicy)
+        assert policy.param_dtype is torch.bfloat16 and policy.reduce_dtype is torch.float32
+        assert policy.cast_forward_inputs is (module is root)
 
 
 @pytest.mark.L0

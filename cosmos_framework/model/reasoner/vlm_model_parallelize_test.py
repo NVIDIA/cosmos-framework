@@ -15,6 +15,7 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.nn as nn
+from omegaconf import OmegaConf
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointImpl, CheckpointWrapper
 
 from cosmos_framework.configs.base.defaults.activation_checkpointing import (
@@ -23,6 +24,7 @@ from cosmos_framework.configs.base.defaults.activation_checkpointing import (
 from cosmos_framework.configs.base.defaults.compile import CompileConfig
 from cosmos_framework.configs.base.defaults.parallelism import ParallelismConfig
 from cosmos_framework.model.reasoner.parallelize import (
+    _compile_kwargs,
     _qwen_decoder_checkpoint_forward,
     _qwen_vision_checkpoint_forward,
     _resolve_reduce_dtype,
@@ -57,6 +59,8 @@ def test_reduce_dtype_override_is_independent_of_master_dtype() -> None:
 def test_reduce_dtype_rejects_unknown_precision_name() -> None:
     with pytest.raises(KeyError):
         _resolve_reduce_dtype(ParallelismConfig(fsdp_reduce_dtype="fp8"))
+
+
 
 
 class _FakeBlock(nn.Module):
@@ -533,6 +537,17 @@ def test_compile_without_ac_wraps_the_raw_blocks() -> None:
 
     assert [type(m).__name__ for m in compiled] == ["OptimizedModule"] * 2
     assert [m._orig_mod for m in compiled] == original
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_compile_preserves_options_from_saved_configs_without_precision_casts() -> None:
+    saved = OmegaConf.create({"compile": vars(CompileConfig(enabled=True, max_autotune_pointwise=True))})
+    del saved.compile.emulate_precision_casts
+
+    assert _compile_kwargs(saved.compile)["options"] == {"max_autotune_pointwise": True}
+    saved.compile.emulate_precision_casts = True
+    assert _compile_kwargs(saved.compile)["options"]["emulate_precision_casts"] is True
 
 
 @pytest.mark.L0

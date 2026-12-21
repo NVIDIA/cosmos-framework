@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 
 import ast
+import subprocess
+import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, Literal
@@ -204,27 +206,32 @@ def test_load_conditioning_media_range_decodes_and_aligns_late_audio(monkeypatch
     assert media.info == {"video_fps": 24.0, "audio_fps": 48}
 
 
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_probe_media_hw_matches_full_decode_shape(tmp_path: Path) -> None:
-    """The geometry probe agrees with the full video decode and with PIL for images."""
-    pytest.importorskip("torch")
+def _write_lossless_clip(path: Path, pixels: np.ndarray, rate: int) -> None:
+    """Write ``pixels`` (uint8 ``[T,H,W,3]``) as a lossless FFV1 clip that decodes back to the same RGB values."""
     av = pytest.importorskip("av")
-
-    from cosmos_framework.inference.preprocessing import images as vision
-
-    path = tmp_path / "lossless.mkv"
-    pixels = np.zeros((3, 8, 10, 3), dtype=np.uint8)  # [T,H,W,C]
     with av.open(str(path), mode="w") as container:
-        stream = container.add_stream("ffv1", rate=12)
-        stream.width = 10
-        stream.height = 8
+        stream = container.add_stream("ffv1", rate=rate)
+        stream.width = pixels.shape[2]
+        stream.height = pixels.shape[1]
         stream.pix_fmt = "bgr0"
         for frame_pixels in pixels:
             for packet in stream.encode(av.VideoFrame.from_ndarray(frame_pixels, format="rgb24")):
                 container.mux(packet)
         for packet in stream.encode():
             container.mux(packet)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_probe_media_hw_matches_full_decode_shape(tmp_path: Path) -> None:
+    """The geometry probe agrees with the full video decode and with PIL for images."""
+    pytest.importorskip("torch")
+    pytest.importorskip("torchcodec")
+
+    from cosmos_framework.inference.preprocessing import images as vision
+
+    path = tmp_path / "lossless.mkv"
+    _write_lossless_clip(path, np.zeros((3, 8, 10, 3), dtype=np.uint8), rate=12)  # [T,H,W,C]
 
     full, _ = vision.read_media_frames(path, max_frames=3)  # [C,T,H,W]
     assert vision.probe_media_hw(path) == (full.shape[2], full.shape[3]) == (8, 10)
@@ -234,6 +241,171 @@ def test_probe_media_hw_matches_full_decode_shape(tmp_path: Path) -> None:
     assert vision.probe_media_hw(image_path) == (6, 9)
     with pytest.raises(ValueError, match="Unsupported media extension"):
         vision.probe_media_hw(tmp_path / "clip.txt")
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_read_video_frames_decodes_every_rgb_frame_with_the_rate(tmp_path: Path) -> None:
+    """Every RGB frame with ``video_fps``; a file TorchCodec cannot open, here a missing one, yields no frames and no
+    rate."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("torchcodec")
+
+    from cosmos_framework.inference.preprocessing import images as vision
+
+    path = tmp_path / "lossless.mkv"
+    pixels = np.random.default_rng(0).integers(0, 256, (3, 8, 10, 3), dtype=np.uint8)  # [T,H,W,C]
+    _write_lossless_clip(path, pixels, rate=12)
+
+    frames, info = vision.read_video_frames(str(path))  # [T,H,W,C]
+    assert frames.dtype == torch.uint8 and torch.equal(frames, torch.from_numpy(pixels))
+    # TorchCodec's scanned rate on Matroska rests on millisecond timestamps.
+    assert set(info) == {"video_fps"} and info["video_fps"] == pytest.approx(12.0, rel=0.01)
+
+    frames, info = vision.read_video_frames(str(tmp_path / "missing.mp4"))
+    assert frames.dtype == torch.uint8 and tuple(frames.shape) == (0, 1, 1, 3) and info == {}
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize(("rotation", "average_fps"), [("absent", 12.5), (None, 12.5), (90.0, None)])
+def test_read_video_frames_decodes_the_whole_clip_in_its_stored_orientation(
+    monkeypatch: pytest.MonkeyPatch, rotation: float | Literal["absent"] | None, average_fps: float | None
+) -> None:
+    """The first video stream on this rank's host threads, TorchCodec 0.10 metadata without ``rotation``, a 0.11+
+    display rotation undone, and no ``video_fps`` without a rate."""
+    torch = pytest.importorskip("torch")
+
+    from cosmos_framework.inference.preprocessing import images as vision
+
+    host_threads = 3
+    first_video_stream = 1
+    monkeypatch.setattr(vision, "host_threads_per_local_rank", lambda: host_threads)
+    monkeypatch.setattr(
+        vision, "_first_video_stream_index", lambda path: first_video_stream if path == Path("clip.mp4") else None
+    )
+    stored = torch.arange(2 * 3 * 4 * 3, dtype=torch.uint8).reshape(2, 3, 4, 3)  # [T,H,W,3]
+    # TorchCodec 0.11+ returns a clip with a 90-degree display rotation turned this way (measured on a real clip);
+    # TorchCodec 0.10 omits ``rotation`` and returns the stored orientation directly.
+    displayed = torch.rot90(stored, 1, dims=(1, 2)) if isinstance(rotation, float) else stored  # [T,H,W,3] or [T,W,H,3]
+    decoded_ranges: list[tuple[int, int]] = []
+    meta_fields: dict[str, Any] = {"average_fps": average_fps}
+    if rotation != "absent":
+        meta_fields["rotation"] = rotation
+
+    class FakeVideoDecoder:
+        metadata = SimpleNamespace(**meta_fields)
+
+        def __init__(
+            self,
+            source: Path,
+            *,
+            stream_index: int,
+            device: str,
+            dimension_order: str,
+            num_ffmpeg_threads: int,
+        ) -> None:
+            assert source == Path("clip.mp4") and stream_index == first_video_stream
+            assert device == "cpu" and dimension_order == "NHWC" and num_ffmpeg_threads == host_threads
+
+        def __len__(self) -> int:
+            return len(displayed)
+
+        def get_frames_in_range(self, start: int, stop: int) -> SimpleNamespace:
+            decoded_ranges.append((start, stop))
+            return SimpleNamespace(data=displayed[start:stop])
+
+    monkeypatch.setattr(vision, "_video_decoder_class", lambda: FakeVideoDecoder)
+
+    frames, info = vision.read_video_frames("clip.mp4")  # [T,H,W,3]
+    assert decoded_ranges == [(0, 2)] and torch.equal(frames, stored)
+    assert info == ({} if average_fps is None else {"video_fps": 12.5})
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_read_video_frames_selects_the_first_video_stream_like_probe_media_hw(tmp_path: Path) -> None:
+    """On a multi-track MKV where audio precedes video and the second video track is marked default,
+    ``read_video_frames`` still decodes the first video stream so it matches ``probe_media_hw``."""
+    torch = pytest.importorskip("torch")
+    av = pytest.importorskip("av")
+    pytest.importorskip("torchcodec")
+
+    from cosmos_framework.inference.preprocessing import images as vision
+
+    path = tmp_path / "two_tracks.mkv"
+    with av.open(str(path), mode="w") as container:
+        audio = container.add_stream("pcm_s16le", rate=16000)
+        audio.layout = "mono"
+        first_video = container.add_stream("ffv1", rate=12)
+        first_video.width, first_video.height, first_video.pix_fmt = 64, 48, "bgr0"
+        first_video.disposition = 0
+        default_video = container.add_stream("ffv1", rate=12)
+        default_video.width, default_video.height, default_video.pix_fmt = 48, 64, "bgr0"
+        default_video.disposition = av.stream.Disposition.default
+
+        audio_frame = av.AudioFrame.from_ndarray(np.zeros((1, 1600), dtype=np.int16), format="s16", layout="mono")
+        audio_frame.sample_rate = 16000
+        for packet in audio.encode(audio_frame):
+            container.mux(packet)
+        for _ in range(2):
+            for packet in first_video.encode(
+                av.VideoFrame.from_ndarray(np.full((48, 64, 3), 50, dtype=np.uint8), format="rgb24")
+            ):
+                container.mux(packet)
+            for packet in default_video.encode(
+                av.VideoFrame.from_ndarray(np.full((64, 48, 3), 200, dtype=np.uint8), format="rgb24")
+            ):
+                container.mux(packet)
+        for stream in (audio, first_video, default_video):
+            for packet in stream.encode():
+                container.mux(packet)
+
+    assert vision.probe_media_hw(path) == (48, 64)
+    frames, _ = vision.read_video_frames(str(path))  # [T,H,W,3]
+    assert tuple(frames.shape) == (2, 48, 64, 3) and torch.equal(frames, torch.full_like(frames, 50))
+    media, _ = vision.read_media_frames(path, max_frames=2)  # [C,T,H,W]
+    assert (media.shape[2], media.shape[3]) == vision.probe_media_hw(path) == (48, 64)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_read_video_frames_handles_loader_and_no_stream_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A broken TorchCodec native load propagates, an audio-only container yields no frames, and other ``ValueError``s
+    still raise."""
+    torch = pytest.importorskip("torch")
+
+    from cosmos_framework.inference.preprocessing import images as vision
+
+    def broken_loader() -> Any:
+        raise RuntimeError("Could not load libtorchcodec")
+
+    monkeypatch.setattr(vision, "_video_decoder_class", broken_loader)
+    with pytest.raises(RuntimeError, match="Could not load libtorchcodec"):
+        vision.read_video_frames("clip.mp4")
+
+    monkeypatch.setattr(vision, "_first_video_stream_index", lambda _path: None)
+    monkeypatch.setattr(
+        vision, "_video_decoder_class", lambda: lambda *_a, **_kw: pytest.fail("VideoDecoder should not open")
+    )
+    frames, info = vision.read_video_frames("audio_only.mp4")
+    assert frames.dtype == torch.uint8 and tuple(frames.shape) == (0, 1, 1, 3) and info == {}
+
+    monkeypatch.setattr(vision, "_first_video_stream_index", lambda _path: 0)
+
+    def no_video_stream(*_args: Any, **_kwargs: Any) -> Any:
+        raise ValueError("The best video stream is unknown and there is no specified stream.")
+
+    monkeypatch.setattr(vision, "_video_decoder_class", lambda: no_video_stream)
+    frames, info = vision.read_video_frames("audio_only.mp4")
+    assert frames.dtype == torch.uint8 and tuple(frames.shape) == (0, 1, 1, 3) and info == {}
+
+    def bad_argument(*_args: Any, **_kwargs: Any) -> Any:
+        raise ValueError("Invalid dimension order")
+
+    monkeypatch.setattr(vision, "_video_decoder_class", lambda: bad_argument)
+    with pytest.raises(ValueError, match="Invalid dimension order"):
+        vision.read_video_frames("clip.mp4")
 
 
 # ---- RF-032 follow-up 2: the video-loader nodes of the retired videos.py (86d7 copies) now exercise images.py's T bodies ----
@@ -405,3 +577,70 @@ def test_load_conditioning_media_opens_a_fresh_audio_decoder_per_call(monkeypatc
         media = vision.load_conditioning_media(Path("source.mp4"), target_h=4, target_w=8, max_frames=5)
         assert tuple(media.audio.shape) == (2, 10000)
     assert len(instances) == 2 and all(len(instance.range_calls) == 1 for instance in instances)
+
+
+_IMPORT_WITHOUT_VIDEO_LIBRARIES = """
+import sys
+from pathlib import Path
+
+
+class WithoutVideoLibraries:
+    def __init__(self, finder):
+        self.finder = finder
+
+    def find_spec(self, name, path=None, target=None):
+        if name.partition(".")[0] in {"av", "torchcodec"}:
+            return None
+        return self.finder.find_spec(name, path, target)
+
+    def __getattr__(self, name):
+        return getattr(self.finder, name)
+
+
+sys.meta_path[:] = [WithoutVideoLibraries(finder) for finder in sys.meta_path]
+
+import cosmos_framework.inference.pipelines.interactive.session
+import cosmos_framework.inference.runner
+from cosmos_framework.inference.preprocessing import images, transfer_geometry
+
+geometry = transfer_geometry.TransferGeometry((4, 8), (4, 8), "16:9", 0.0)
+readers = {
+    "load_conditioning_video": ("torchcodec", lambda: images.load_conditioning_video(Path("clip.mp4"), 4, 8, 2)),
+    "load_conditioning_media": ("torchcodec", lambda: images.load_conditioning_media(Path("clip.mp4"), 4, 8, 2)),
+    "probe_media_hw": ("av", lambda: images.probe_media_hw(Path("clip.mp4"))),
+    "read_media_frames": ("torchcodec", lambda: images.read_media_frames(Path("clip.mp4"), 2)),
+    "read_direct_transfer_media": (
+        "av",
+        lambda: transfer_geometry.read_direct_transfer_media(
+            Path("clip.mp4"), geometry=geometry, modality="rgb", max_frames=2
+        ),
+    ),
+}
+for name, (library, read) in readers.items():
+    try:
+        read()
+    except ModuleNotFoundError as error:
+        if error.name != library:
+            raise SystemExit(f"{name} raised {error!r}, not the missing {library}")
+    else:
+        raise SystemExit(f"{name} read a video without {library}")
+"""
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_inference_entry_points_import_without_pyav_and_torchcodec() -> None:
+    """A deployment that decodes no video (the Cosmos-for-Sim worker image) omits PyAV and TorchCodec with their
+    FFmpeg libraries. The inference runner and the interactive session still import; reading a video raises the
+    missing import."""
+    pytest.importorskip("torchvision")
+
+    from cosmos_framework.inference.preprocessing import images
+
+    # The directory the framework's package path starts in. The exported framework drops the two leading
+    # packages, so count the levels from the module's own name instead of fixing them.
+    root = Path(images.__file__).resolve().parents[images.__name__.count(".")]
+    result = subprocess.run(
+        [sys.executable, "-c", _IMPORT_WITHOUT_VIDEO_LIBRARIES], cwd=root, capture_output=True, text=True, timeout=600
+    )
+    assert result.returncode == 0, result.stderr[-4000:]

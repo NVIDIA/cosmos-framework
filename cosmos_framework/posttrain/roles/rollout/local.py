@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """Local (reference) rollout body (the contract body=(a) local compute).
 
 `LocalRollout` wraps a shared model instance and generates completions for a batch
@@ -88,9 +87,9 @@ class LocalRollout(WeightReceiverBase):
     def generate(self, prompts: list[ObsBundle], **knobs: Any) -> list[Trajectory]:
         """sim → policy is degenerate here: source is a prompt batch (1-step Env). Accepts the
         shared `**knobs` surface (roles/rollout/base.py); v0 ignores group/seed (one completion
-        per prompt, no group sampling) — a real inference engine will honor them."""
-        # TODO: set eval()/no_grad on the shared model; real batched generate via the
-        # inference engine (SGLang/vLLM). v0: a placeholder single-turn generate.
+        per prompt, no group sampling) — a real inference engine (#6) will honor them."""
+
+        # inference engine (SGLang/vLLM, #6). v0: a placeholder single-turn generate.
         trajs: list[Trajectory] = []
         for i, obs in enumerate(prompts):
             completion, rollout_logprobs = self._generate_one(obs)

@@ -22,7 +22,7 @@ Usage (the entry loop, where ``step`` is the public committed model step):
     finally: [r.finish() for r in reporters]
 
 Channel selection: the console reporter is always on; W&B is added unless
-`job.wandb_mode == "disabled"` (the default; "offline" is passed through
+`job.wandb_mode == "disabled"` (i4 field, default "online"; "offline" is passed through
 to `wandb.init` for air-gapped runs) or wandb is not importable.
 """
 
@@ -38,7 +38,7 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Any
 
-from cosmos_framework.utils.launch_defaults import get_wandb_entity, get_wandb_project
+from cosmos_framework.runtime.launch.defaults import get_wandb_entity, get_wandb_project
 from cosmos_framework.posttrain.schema.metrics import MetricScalar, validate_public_metric_keys
 from cosmos_framework.posttrain.utils.batch_stats import RewardSamplePreview
 from cosmos_framework.posttrain.utils.dist import raise_if_any_rank_failed
@@ -227,7 +227,7 @@ def merge_training_metric_window(
         key
         for report in reports
         for key, value in report.items()
-        if key.startswith("train/") and (isinstance(value, (int, float)) or hasattr(value, "item"))
+        if key.startswith(("train/", "timer-train/")) and (isinstance(value, (int, float)) or hasattr(value, "item"))
     }
     for key in numeric_keys:
         raw_values = [report[key] for report in reports if key in report]
@@ -236,7 +236,7 @@ def merge_training_metric_window(
         if key in max_keys:
             largest = max(values)
             merged[key] = int(largest) if integer_valued else largest
-        elif key in effective_sum_keys:
+        elif key in effective_sum_keys or key.startswith("timer-train/"):
             total = sum(values)
             merged[key] = int(total) if integer_valued else total
         elif key in weighted_mean_by:
@@ -480,6 +480,18 @@ class WandbReporter(Reporter):
         self._out_dir = out_dir
         self._run = None
         self._run_metadata = dict(run_metadata) if run_metadata is not None else None
+        self._image_previews: dict[int, tuple[Any, ...]] = {}
+
+    def stage_image_previews(self, previews: tuple[Any, ...], step: int) -> None:
+        """Stage one bounded media panel for the next scalar commit at ``step``."""
+        self._validate_step(step)
+        if not previews:
+            return
+        if step in self._image_previews:
+            raise ValueError(f"image previews are already staged for step {step}")
+        if any(getattr(preview, "model_step", None) != step for preview in previews):
+            raise ValueError(f"image preview model steps must all equal report step {step}")
+        self._image_previews[step] = previews
 
     def _persistent_run_id(self) -> str:
         # upstream convention first: when the out_dir IS a run-attempt dir (<name>/<RUN_TS>/),
@@ -574,6 +586,7 @@ class WandbReporter(Reporter):
         # a failing SDK (e.g. network gone in online mode) would otherwise warn on every
         # remaining step — warn once, drop the run, degrade to console-only.
         if self._run is None:
+            self._image_previews.pop(step, None)
             return
         try:
             # Preserve schema types at the transport boundary: counts remain integers and status
@@ -586,8 +599,31 @@ class WandbReporter(Reporter):
                 # Canonical schema-v2 keys pass through byte-for-byte; aliases are forbidden at
                 # ``stage`` rather than silently creating a second historical series here.
                 scalars[k] = value
-            self._run.log(scalars, step=step)
+            payload: dict[str, Any] = dict(scalars)
+            previews = self._image_previews.pop(step, ())
+            if previews:
+                import io
+
+                import wandb
+                from PIL import Image
+
+                payload["visualization/pickscore_rollouts"] = [
+                    wandb.Image(
+                        Image.open(io.BytesIO(preview.jpeg)).copy(),
+                        caption=(
+                            f"step={preview.model_step} prompt_group={preview.prompt_group} "
+                            f"rank={preview.rank} selection={preview.selection} "
+                            f"pickscore={preview.raw_score:.4f}\n{preview.prompt}"
+                        ),
+                    )
+                    for preview in sorted(
+                        previews,
+                        key=lambda item: (item.prompt_group, item.selection, item.sample_id),
+                    )
+                ]
+            self._run.log(payload, step=step)
         except Exception as e:  # noqa: BLE001 — reporting must never kill training
+            self._image_previews.pop(step, None)
             logger.warning(f"wandb log failed at step {step} ({e}); disabling wandb for this run")
             self._run = None
 

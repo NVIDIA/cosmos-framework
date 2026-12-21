@@ -1,16 +1,15 @@
-# Shared CaPE and pose availability for Cosmos 3.5 multiview
+# Shared CaPE and pose availability for Cosmos multiview
 
 `model/attention/rotary_cape.py` owns the parameter-free CaPE tensor operations:
 affine `cape_last_half`, rotary translation/rotation payloads, and their Q/K
-transforms. Robotics and AV import these functions; the framework never imports
-`cam_uva`. The operations keep the original rotate-half layout, fp32 arithmetic
+transforms. The framework uses these functions for both robotics and AV. The operations keep the original rotate-half layout, fp32 arithmetic
 and output casts. V, attention masks and the existing mRoPE operation are unchanged.
 
 The domain adapters remain separate:
 
 | Adapter                                      | Responsibility                                                                                                                                                                       |
 | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `cam_uva/model/camera_pose.py`               | Existing robotics pose sources, action/observation/caption token binding, configuration and dispatch hooks. `CameraPoseConfig` keeps its original qualified class name and defaults. |
+| `data/generator/conditioning/camera_pose_sets.py` and `model/mot/attention/pose_rotary_cape.py` | Resolve sampled poses and bind camera, caption and action tokens for `camera_pose.method="rotary_cape"`. |
 | `data/generator/conditioning/rotary_cape.py` | Static AV sensor-to-rig calibration, in sampled camera order followed by LiDAR.                                                                                                      |
 | `model/mot/attention/av_rotary_cape.py`      | Native AV caption/control/target/padding token binding and application after mRoPE and context-parallel all-to-all.                                                                  |
 

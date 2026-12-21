@@ -16,8 +16,8 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch import nn
 
-from cosmos_framework.model.mot.parallelize import apply_fsdp
 from cosmos_framework.parallelism.mesh import ParallelDims
+from cosmos_framework.parallelism.strategies.mot import apply_fsdp
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 

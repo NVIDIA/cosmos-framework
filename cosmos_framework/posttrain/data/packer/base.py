@@ -19,9 +19,10 @@ The packer owns batch assembly; the objective consumes the resulting model input
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from cosmos_framework.posttrain.schema import ObsBundle, SFTTarget
+from cosmos_framework.posttrain.schema import ObsBundle, RecordedSFTTarget, SFTTarget
 
 if TYPE_CHECKING:
     from cosmos_framework.posttrain.data.packer.sft import SFTPolicyInput
@@ -160,7 +161,7 @@ class BaseDataPacker(ABC):
     def policy_collate_fn(self, processed_samples: list, computed_max_len: int) -> dict: ...
 
     # --- SFT side (implemented by data.packer.sft; optional for other packers) ---
-    def sft_process_sample(self, sample: SFTTarget) -> SFTPolicyInput:
+    def sft_process_sample(self, sample: SFTTarget | RecordedSFTTarget) -> SFTPolicyInput:
         raise NotImplementedError(_FUTURE)
 
     def sft_compute_max_len(self, processed_samples: list[SFTPolicyInput]) -> int:
@@ -204,6 +205,14 @@ class DataPacker(BaseDataPacker, ABC):
         self.tokenizer = AutoTokenizer.from_pretrained(name_or_path, trust_remote_code=trust_remote_code)
         if getattr(self.tokenizer, "pad_token_id", None) is None:
             self.tokenizer.pad_token_id = self.tokenizer.eos_token_id
+
+    def configure_chat_template_kwargs(self, kwargs: Mapping[str, Any]) -> None:
+        """Bind extra ``apply_chat_template`` keywords (e.g. ``enable_thinking``) to every render.
+
+        Packers that render through a chat template override this; the default refuses, so a configured
+        ``data_packer.chat_template_kwargs`` is never silently ignored by a packer that cannot apply it.
+        """
+        raise ValueError(f"{type(self).__name__} does not support data_packer.chat_template_kwargs")
 
     @property
     def pad_token_id(self) -> int:

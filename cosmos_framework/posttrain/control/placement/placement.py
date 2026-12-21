@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """Placement  — logical/physical decoupling.
 
 Final form: produce a mapping (WG, replica, rank) → (node, bundle, process-slot);
@@ -28,6 +27,6 @@ class Placement:
         # Shape comes from the WG so the scheduler is the future swap point —
         # replace resolve's internals there to honor heterogeneous profiles + memory
         # arbitration; callers need no change.
-        # TODO: real mapping + memory arbitration + heterogeneous profiles.
-        # TODO: honor place-fix constraints (pin_to/colocate_with/...) from wg.placement.
+
+
         return {"node": "local", "process": "main", "replicas": wg.replicas, "ranks": wg.ranks}

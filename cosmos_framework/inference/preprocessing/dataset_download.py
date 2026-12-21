@@ -23,7 +23,7 @@ from urllib.parse import urlparse
 from loguru import logger
 from tqdm import tqdm
 
-DEFAULT_GCS_CREDENTIALS = "credentials/gcp_checkpoint.secret"
+DEFAULT_GCS_CREDENTIALS = "credentials/<credential>.secret"
 GCS_CREDS_ENV_VAR = "COSMOS_GCP_CHECKPOINT_CREDS"
 
 

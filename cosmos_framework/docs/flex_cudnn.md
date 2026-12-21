@@ -56,8 +56,86 @@ flags and geometry encodings retain their existing errors. Like the other multiv
 Flex backends, this backend requires
 `attention_io_layout="sequence_sharded"`, which uses Ulysses when context parallelism
 is enabled. Context parallelism may be disabled. Replicated attention I/O is rejected
-before parallelization setup. Replay/KV-cache inference is also unsupported. An arbitrary
-user-defined PyTorch `mask_mod` or `score_mod` is not accepted by this adapter.
+before parallelization setup. An arbitrary user-defined PyTorch `mask_mod` or
+`score_mod` is not accepted by this adapter.
+
+## Causal teacher-forcing replay
+
+`teacher_forcing_kv_implementation="multiview_flex_kv"` selects multiview replay:
+teacher-forcing replay and the multiview KV-cache attention of rolling, AR,
+transfer-AR and persistent joint caches. Saved and published configs may name it
+`multiview_maskless_kv`, its former name; loading maps that name to
+`multiview_flex_kv`. There is one replay implementation, with the same
+visibility on every Flex backend. The gapped FlashAttention-4 maskless replay
+and the earlier frame-index Flex replay mask have both been removed.
+
+`model/mot/causal/cudnn_replay.py` evaluates one replay predicate: the shared
+role and causality rule intersected with the union of the same-view, decomposed
+cross-view (same camera-anchored instant, or a past capture-time window) and
+caption partitions. The original maskless partition excludes control tokens
+from cross-view attention. In full two-pass TF with a physical time window,
+`controls_read_strict_past_clean_rgb` lets controls read visible clean targets
+from strictly earlier chunks within that window. This applies even when a pack
+contains no radar. Setting `radar_visible_cameras=null` removes only the physical
+camera restriction. Other views cannot read control keys.
+Every visible key is counted once. The predicate is evaluated per
+metadata run for the cuDNN key intervals over the global
+`[UND | GEN | clean memory]` stream and for block classification, and per token
+in the PyTorch FlexAttention `mask_mod`. That `mask_mod` captures only
+stream-length tensors, so FlashAttention-4 accepts it under dynamic shapes.
+
+The removed maskless implementation merged the partitions by log-sum-exp and,
+unless `deduplicate_cross_view=True`, counted same-view keys that also matched
+the cross-view rule twice. That flag has been removed. When a saved config is
+loaded, `upgrade_saved_replay_policy` checks the original selector before
+mapping aliases. A decomposed `multiview_maskless_kv` snapshot must explicitly
+set the flag to `true`. An omitted flag defaulted to `false`, which would change
+the weighting on reload. Old Flex snapshots and other scopes ignore the flag. Replay also refuses
+`multiview_attention.mask.cross_view.attends_first_frame=True`, which its
+predicate does not implement (neither did the maskless replay), and the
+cross-view action rules.
+
+`resolve_replay_backend` picks the replay backend when the network is built, for
+training and for Hugging Face inference loading alike. An explicit `flex_triton`
+or `flex_flash` is kept, and an explicit `flex_cudnn` must have kernels on the
+device. Any other `multiview_attention.backend` (`auto`, or `maskless`, which
+published Sim-Auto configs name) takes cuDNN Flex on SM90, SM100 and SM103, and
+Triton on other CUDA GPUs from SM80, such as the Ada SM89 GPUs Sim-Auto replay
+inference runs on. On a GPU cuDNN Flex covers, a missing cuDNN package still
+raises. Weight conversion and export construct with Triton geometry and never run
+attention. The network skips the base bidirectional plan for replay packs and
+builds one replay plan per pack in its language-model pre-hook: a cuDNN plan with
+post-Ulysses head counts on `flex_cudnn`, or a block mask on `flex_triton` or
+`flex_flash`. The post-saturation static-compile mode requires `flex_cudnn`; use
+`--ar-post-saturation-mode default` on the other backends. Replay supports the
+`same_view`, `decomposed` and `all_views` scopes on every backend. The loader
+selects the backend for the device requested for inference.
+
+The block-mask backends run inside the compiled decoder layers
+(`fullgraph=True`, `dynamic=compile_dynamic`) with either
+`trainer.compile_config.use_duck_shape` setting. `flex_attention` compares the
+mask's block size with its `FlexBackend`'s only in eager mode: under dynamic
+compilation the backend's block size is a symbol of its own, and that comparison
+let Inductor return an unbound symbol to the backward pass
+(`NameError: name 's..' is not defined`). Compiled callers build the mask and
+take the backend together, outside the layers.
+
+On one GB200 (BF16, head dimension 128, 7 cameras, 480p, eight or 16 latent
+frames per camera, controls, `frames_per_chunk=4`, decomposed scope with
+deduplicated cross view), the per-pack plan build took 4–8 ms (60 ms at 16
+frames) for both implementations:
+
+| Pass, window, heads (Q/KV) | Q / KV tokens | Maskless F+B ms | cuDNN F+B ms | Maskless peak GiB | cuDNN peak GiB |
+|---|---|---:|---:|---:|---:|
+| clean, 0.4 s, 1/1 | 174,720 / 175,616 | 15.47 | 7.83 | 2.78 | 0.13 |
+| noisy, 0.4 s, 1/1 | 174,720 / 252,056 | 15.81 | 7.66 | 2.86 | 0.13 |
+| noisy, 0.4 s, 4/4 | 174,720 / 252,056 | 47.56 | 32.22 | 11.21 | 0.51 |
+| noisy, instant, 1/1 | 174,720 / 252,056 | 9.17 | 4.73 | 1.12 | 0.13 |
+| noisy, 0.4 s, 1/1, 16 frames | 349,440 / 514,136 | 39.80 | 22.65 | 3.93 | 0.26 |
+
+Before removal, deduplicated maskless edges matched the cuDNN intervals exactly
+in 144 small configurations, with matching outputs and gradients; production-size
+outputs differed by at most 0.002.
 
 Validation on allocation 2745930 included BF16 rectangular GQA against an FP32
 reference, changing plans, compiled full/selective checkpoint backward, plan

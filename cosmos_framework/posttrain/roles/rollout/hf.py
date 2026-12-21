@@ -359,6 +359,11 @@ class HFRollout(WeightReceiverBase):
                         "prompt_ids": enc["input_ids"][0].detach().cpu(),  # [P]
                         "completion_text": comp_text,
                         "completion_token_count": len(comp_ids),
+                        "completion_boundary": {
+                            "prompt_token_count": plen,
+                            "completion_token_count": len(comp_ids),
+                            "full_sequence_token_count": plen + len(comp_ids),
+                        },
                         "weight_version": self._weight_version,
                     }
                     if capture_logprobs:

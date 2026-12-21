@@ -52,10 +52,11 @@ def test_bad_product_raises():
 
 @pytest.mark.L0
 @pytest.mark.CPU
-@pytest.mark.parametrize("axis", ["tp", "ep", "pp", "cp", "cfgp"])
+@pytest.mark.parametrize("axis", ["tp", "ep", "pp", "cfgp"])
 def test_non_dp_axis_fails_loud(axis):
-    """The adapter's guard: the RL FSDP path implements only dp_replicate × dp_shard, so any non-dp
-    axis > 1 (incl. cosmos3-native cp/cfgp) must fail loud until it's wired in model/parallelize.py."""
+    """The adapter's guard: the RL FSDP path implements only dp_replicate × dp_shard (plus the cp
+    overlay, see test_workers_context_parallel.py), so any other axis > 1 (incl. cosmos3-native
+    cfgp) must fail loud until it's wired in model/parallelize.py."""
     with pytest.raises(ValueError):
         ParallelDims(world_size=8, dp_shard=8, **{axis: 2})
 

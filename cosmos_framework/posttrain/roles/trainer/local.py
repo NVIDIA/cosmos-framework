@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """Local (reference) trainer body + adapter contract.
 
 Adapter contract: the inner may wrap an existing trainer (delegate train_step) or
@@ -87,6 +86,14 @@ class LocalTrainer:
     def finalize_checkpoints(self) -> None:
         """The local placeholder owns no asynchronous checkpoint work."""
         return None
+
+    def commit_pending_checkpoint(self) -> None:
+        """Nothing is ever pending: the placeholder's saves return durable."""
+        return None
+
+    def checkpoint_commit_status(self, location: str) -> str:
+        del location
+        return "committed"
 
     def set_loaded_checkpoint_provenance(self, provenance: dict[str, int | str]) -> None:
         del provenance

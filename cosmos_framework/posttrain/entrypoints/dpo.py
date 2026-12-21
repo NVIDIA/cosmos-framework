@@ -69,10 +69,10 @@ def build_env(rl: Any) -> Any:
 
 def build_trainer(config: Any, rl: Any, world_size: int, resume_checkpoint: str | None = None) -> Any:
     """Assemble the DPO policy model, objective, optimizer, and trainer."""
-    from cosmos_framework.runtime.launch import process as misc
+    from cosmos_framework.runtime.launch import process as launch_process
     from cosmos_framework.posttrain.algorithm.dpo import make_objective
     from cosmos_framework.posttrain.callbacks.dpo import DPOMetricLogger, DPORewardTrendCallback
-    from cosmos_framework.posttrain.config.build import build_backbone, build_optimizer
+    from cosmos_framework.posttrain.config.build import build_backbone, build_mot_executor, build_optimizer
     from cosmos_framework.posttrain.control.checkpointing import CheckpointLifecycle
     from cosmos_framework.posttrain.model.cosmos3 import Cosmos3FlowPolicy
     from cosmos_framework.posttrain.roles.env import build_preference_env
@@ -101,9 +101,9 @@ def build_trainer(config: Any, rl: Any, world_size: int, resume_checkpoint: str 
     uses_frozen_reference = bool(rl.ref.build_ref) and int(rl.ref.update_every) <= 0
 
     # Build every rank from the same RNG stream so a random-init frozen reference has one identity.
-    misc.set_random_seed(seed=int(rl.seed), by_rank=False)
+    launch_process.set_random_seed(seed=int(rl.seed), by_rank=False)
     model = build_backbone(config, world_size)
-    policy_model = Cosmos3FlowPolicy(model, build_ref=rl.ref.build_ref)
+    policy_model = Cosmos3FlowPolicy(build_mot_executor(config, model), build_ref=rl.ref.build_ref)
     opt = build_optimizer(model, rl.optimizer)
     objective = make_objective(rl.beta)  # <- objective is selected here (later: a small registry by name)
     trainer = DiffusionTrainer(
@@ -129,15 +129,15 @@ def build_trainer(config: Any, rl: Any, world_size: int, resume_checkpoint: str 
     # Both loads are required because frozen references are deliberately absent from checkpoints.
     ckpt = checkpoint_lifecycle.resume_checkpoint
     if localized_init_from is not None:
-        trainer.load(
-            localized_init_from,
-            copy_mode=True,
-            copy_inventory_policy=CopyInventoryPolicy(source_only_keys=tuple(rl.init_keys_to_skip_loading)),
-        )
+        skip_keys = tuple(getattr(rl, "init_keys_to_skip_loading", ()) or ())
+        load_kwargs: dict[str, Any] = {"copy_mode": True}
+        if skip_keys:
+            load_kwargs["copy_inventory_policy"] = CopyInventoryPolicy(source_only_keys=skip_keys)
+        trainer.load(localized_init_from, **load_kwargs)
         info0(f"initialized net+ref from base {rl.init_from}")
 
     # Training uses rank-local randomness; exact resume replaces it with checkpointed RNG state.
-    misc.set_random_seed(seed=int(rl.seed), by_rank=True)
+    launch_process.set_random_seed(seed=int(rl.seed), by_rank=True)
     if ckpt:
         it = checkpoint_lifecycle.load_trainer(trainer, ckpt)
         info0(f"resumed from {ckpt} (iter {it})")
@@ -149,7 +149,7 @@ def make_setup(config_path: str, opts: list[str], roles: Sequence[str]) -> Calla
 
     def _setup() -> dict:
         from cosmos_framework.configs.base.config import load_config
-        from cosmos_framework.utils.lazy_config import instantiate
+        from cosmos_framework.configs.core import instantiate
         from cosmos_framework.posttrain.control.checkpointing import CheckpointLifecycle
         from cosmos_framework.posttrain.utils.dist import (
             run_rank_converged,
@@ -217,7 +217,7 @@ def _log_validation_report(report: ValidationReport, model_step: int) -> None:
 
 
 def loop(units: dict[str, Any], config: Any, out_dir: str) -> dict[str, Any]:
-    from cosmos_framework.utils.lazy_config import instantiate
+    from cosmos_framework.configs.core import instantiate
     from cosmos_framework.posttrain.control.checkpointing import CheckpointLifecycle
     from cosmos_framework.posttrain.control.termination import TerminationWatch
     from cosmos_framework.posttrain.control.validation import ValidationSchedule
@@ -362,7 +362,8 @@ def loop(units: dict[str, Any], config: Any, out_dir: str) -> dict[str, Any]:
 # --------------------------------------------------------------------------- launch
 def run(config: Any, config_path: str, opts: list[str], out_dir: str) -> None:
     """Bind local or Ray role groups and drive the DPO loop."""
-    from cosmos_framework.utils.lazy_config import instantiate
+    from cosmos_framework.configs.core import instantiate
+    from cosmos_framework.posttrain.config.build import require_no_context_parallel
     from cosmos_framework.posttrain.control.bind import bind_check
     from cosmos_framework.posttrain.control.placement import ActorGroup, DeviceGroup, bind_device_groups
     from cosmos_framework.posttrain.control.recipe import dpo_manifest
@@ -383,6 +384,7 @@ def run(config: Any, config_path: str, opts: list[str], out_dir: str) -> None:
             "grid.grouping=per_role requires grid.backend=ray — the local backend hosts all "
             "roles in this one process, so there are no separate processes to split roles into."
         )
+    require_no_context_parallel(config, "DPO")
     rl = instantiate(config.rl)
     _validate_dataset_factories(rl)
     if bool(getattr(rl, "deterministic", False)):

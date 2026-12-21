@@ -66,10 +66,8 @@ if _OK:  # import only when the stack exists, so collection succeeds without ray
             write-after-read window never opens. This therefore demonstrates correct reuse;
             it does NOT falsify the ordering invariant.
 
-            What actually guards that invariant is
-            `test_workers_nixl.py::test_stage_waits_before_reassigning_views`, which is
-            structural and does fail when `_wait_free()` is removed. Keep both: this one
-            catches a broken round trip, that one catches a removed barrier."""
+            Concurrent reuse and the synchronization barrier need separate behavioral
+            coverage; this sequential round trip does not establish that invariant."""
             from cosmos_framework.posttrain.workers.nixl import NixlWeightMover
 
             m = NixlWeightMover()

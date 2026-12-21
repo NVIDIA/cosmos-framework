@@ -20,6 +20,7 @@ from pynvml import nvmlDeviceGetHandleByUUID, nvmlDeviceGetMemoryInfo, nvmlInit
 from ray._private.internal_api import free as free_ray_objects
 
 from cosmos_framework.posttrain.utils.profile import ProfileRecord
+from cosmos_framework.posttrain.utils.scalar import is_plain_scalar_sequence
 from cosmos_framework.posttrain.workers.nixl import NixlTransport
 
 PoolKind = Literal["cuda", "cpu"]
@@ -278,6 +279,8 @@ def iter_pool_slices(payload: Any) -> Iterable[PoolSlice]:
         for value in payload.values():
             yield from iter_pool_slices(value)
     elif isinstance(payload, (list, tuple)):
+        if is_plain_scalar_sequence(payload):
+            return  # a plain scalar list (completion ids, logprobs) holds no pool slice
         for value in payload:
             yield from iter_pool_slices(value)
     elif hasattr(payload, "__dataclass_fields__"):

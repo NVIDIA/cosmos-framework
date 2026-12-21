@@ -112,6 +112,7 @@ class ProfileRecord:
 
     With ``progress``, each checkpoint is also logged as it ends, so a build that never reaches
     ``emit`` (stalled, cancelled or killed) still shows how far every process got.
+    Set ``memory=False`` for inner timings that must not poll NVML or the CUDA allocator.
     """
 
     def __init__(
@@ -120,6 +121,7 @@ class ProfileRecord:
         *,
         enabled: bool | None = None,
         progress: bool = False,
+        memory: bool = True,
         clock: Callable[[], float] = time.perf_counter,
     ) -> None:
         if not component or any(char.isspace() for char in component):
@@ -127,6 +129,7 @@ class ProfileRecord:
         self.component = component
         self.enabled = profiling_enabled() if enabled is None else enabled
         self._progress = progress
+        self._sample_memory = memory
         self._clock = clock
         self._phases: dict[str, float] = {}
         self._memory: dict[str, float] = {}
@@ -136,6 +139,8 @@ class ProfileRecord:
             self._record_memory("start")
 
     def _record_memory(self, name: str) -> None:
+        if not self._sample_memory:
+            return
         used = gpu_memory_used_mib()
         if used is not None:
             self._memory[name] = used

@@ -46,7 +46,7 @@ from cosmos_framework.inference.preprocessing import (
     multiview_completion,
 )
 from cosmos_framework.inference.preprocessing import multiview as multiview_inputs
-from cosmos_framework.inference.preprocessing.omni_requests import OmniSampleArgs
+from cosmos_framework.inference.preprocessing.omni_requests import OmniSampleArgs, TransferHintKey
 from cosmos_framework.inference.preprocessing.prompts import get_prompt_sample_data
 
 # The exported checkpoint's caption layout (legacy common/multiview_captions.py:44, read off the HF wrapper config at
@@ -56,6 +56,22 @@ from cosmos_framework.inference.preprocessing.prompts import get_prompt_sample_d
 # The hint-less target item rides in the ``multiview=`` entry under this key (``multiview_generation.MULTIVIEW_TARGET_KEY``; a
 # string here so the inference layer imports nothing from the trainer layer for it).
 MULTIVIEW_TARGET_KEY = "target"
+
+
+def _camera_transfer_system_prompt(sample: OmniSampleArgs) -> str | None:
+    hints = set(sample.transfer_hints)
+    if not hints:
+        return sample.system_prompt
+    if hints == {TransferHintKey.WSM}:
+        return multiview_captions._SYSTEM_PROMPT_AV_MULTIVIEW_TRANSFER
+    if len(hints) == 1 and hints <= {
+        TransferHintKey.EDGE,
+        TransferHintKey.DEPTH,
+        TransferHintKey.SEG,
+        TransferHintKey.BLUR,
+    }:
+        return sample.system_prompt or _SYSTEM_PROMPT_TRANSFER
+    raise ValueError("Multiview camera transfer requires one supported control modality")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -76,6 +92,7 @@ class CaptionChunkPlan:
     num_view_embeddings: int
     causal: bool
     camera_action_dim: int | None = None
+    use_rotary_cape: bool = False
     control_frame_range: tuple[int, int] | None = None
     # An explicit recorded-control window can differ from the retained caption's source bounds.
 
@@ -167,6 +184,7 @@ def multiview_generation_entries(
     causal: bool = False,
     model_config: Any = None,
     rolling_prompt_policy: str | None = None,
+    sample_rig_captions: bool = False,
 ) -> MultiviewEntries:
     """Chunk 0 of the caption-chunk path as the executor's entries (see the module docstring); ``entries.plan`` carries what
     the loop (``pipelines/multiview_chunking``) needs for the chunks after it (A2). A causal student with the segmented
@@ -198,7 +216,14 @@ def multiview_generation_entries(
     # :3818-3835 -- legacy's order: the files read and the kept chunks sliced (:3818-3823, inside load_caption_chunks), THEN the
     # view-completion rule on the kept chunks' first chunk (:3824-3828, A1), then the shared frame count (:3830-3835)
     rolling = causal and rolling_prompt_policy == "segmented"
-    chunks = multiview_captions.load_caption_chunks(sample, causal=causal, rolling=rolling)
+    if sample_rig_captions:
+        sample = sample.model_copy(
+            update={"multiview": sample.multiview.model_copy(update={"add_camera_pose_info_to_caption": True})}
+        )
+        assert sample.multiview is not None
+    chunks = multiview_captions.load_caption_chunks(
+        sample, causal=causal, rolling=rolling, sample_rig_captions=sample_rig_captions
+    )
     multiview_completion.check_first_chunk_starts_at_zero(sample, chunks)
     if rolling and not sample.multiview.use_first_chunk_only:
         # legacy inference_simulation.py:287 -- a segmented student runs ONE rolling sample over every kept chunk, with either
@@ -253,6 +278,11 @@ def multiview_generation_entries(
     plan = CaptionChunkPlan(
         chunks=tuple(chunks),
         camera_action_dim=camera_action_dim,
+        use_rotary_cape=(
+            getattr(getattr(model_config, "multiview_attention", None), "geometry_position_encoding", None)
+            == "rotary_cape"
+            or getattr(getattr(model_config, "camera_pose", None), "method", None) == "rotary_cape"
+        ),
         control_source_frames=None if control_source_frames is None else tuple(control_source_frames),
         frames_per_view=frames_per_view,
         # :1803 -- the frames a later chunk opens on: the request's num_conditional_frames, else one
@@ -298,10 +328,22 @@ def caption_chunk_entries(
     chunk_sample = multiview_captions.chunk_sample_args(
         sample, chunk, chunk_frame_count=frames_per_view, condition_frame_indexes=condition_frame_indexes
     )
+    assert chunk_sample.multiview is not None
+    camera_action = camera_geometry = None
+    pose_available = None
     if plan.camera_action_dim is not None:
         chunk_sample.multiview.camera_pose_frame_indices = camera_pose.chunk_frame_indices(
             sample, chunk, num_frames=frames_per_view, feedback_frames=plan.num_feedback_frames
         )
+        camera_action, camera_geometry = camera_pose.conditioning(
+            chunk_sample, max_action_dim=plan.camera_action_dim, use_cape=plan.use_rotary_cape
+        )
+        pose_available = camera_geometry is not None and camera_geometry["sample_cape_poses"] is not None
+    elif chunk_sample.multiview.sensor_rig is not None:
+        camera_geometry = {
+            "camera_keys": chunk_sample.multiview.camera_keys,
+            "rig_geometry": chunk_sample.multiview.sensor_rig,
+        }
     # :1904-2142 (the camera-major items), :2050-2054 (the system prompt), :2126-2141 (the prompts)
     joint = bool(causal and chunk_sample.is_joint_cam_lidar_transfer)  # T4d J4: the causal joint camera + LiDAR sample
     # T4d J4: legacy prepare_joint_batch hands only the camera controls to _build_joint_camera_items and carries the LiDAR control
@@ -321,11 +363,7 @@ def caption_chunk_entries(
         # build_joint_cam_lidar_batch :3068-3070: the joint system prompt with per-view captions; inference.py:2050-2054 otherwise
         # (the AV prompt is a transfer-request key: a hint-less sample leaves the batch without one, G1)
         system_prompt = (
-            causal_view_captions.JOINT_CAMERA_LIDAR_SYSTEM_PROMPT
-            if joint
-            else multiview_captions._SYSTEM_PROMPT_AV_MULTIVIEW_TRANSFER
-            if sample.transfer_hints
-            else sample.system_prompt
+            causal_view_captions.JOINT_CAMERA_LIDAR_SYSTEM_PROMPT if joint else _camera_transfer_system_prompt(sample)
         )
         # F14 (2026-10-30, A): a recognised causal multiview student (``causal``: legacy's SIM dispatch predicate
         # ``is_causal_multiview_config``, inference.py:2811-2817) formats each camera caption as ``per_view_prompt_data`` does
@@ -333,7 +371,12 @@ def caption_chunk_entries(
         # the bidirectional students keep ``multiview_captions.per_view_captions`` (inference.py:1355-1407 + :2134-2141).
         per_view = causal_view_captions.per_view_captions if causal else multiview_captions.per_view_captions
         captions = per_view(
-            chunk_sample, chunk.view_prompts, h=inputs.height, w=inputs.width, system_prompt=system_prompt
+            chunk_sample,
+            chunk.view_prompts,
+            h=inputs.height,
+            w=inputs.width,
+            system_prompt=system_prompt,
+            pose_available=pose_available,
         )
         # The executor tokenizes the per-view captions; the sample prompt it receives is the chunk's merged prompt,
         # not tokenized on this layout (multiview_generation.text_tokens).
@@ -354,19 +397,21 @@ def caption_chunk_entries(
             ]
     control = control_entry(inputs, chunk_sample)
     multiview = multiview_entry(inputs, frames_per_view=frames_per_view, captions=captions)
-    if plan.camera_action_dim is not None:
-        multiview["camera_action"] = camera_pose.action_metadata(chunk_sample, max_action_dim=plan.camera_action_dim)
-    if chunk_sample.multiview.sensor_rig is not None:
-        multiview["camera_geometry"] = {
-            "camera_keys": inputs.camera_keys,
-            "rig_geometry": chunk_sample.multiview.sensor_rig,
-        }
+    if camera_action is not None:
+        multiview["camera_action"] = camera_action
+    if camera_geometry is not None:
+        multiview["camera_geometry"] = camera_geometry
     manifest = multiview_captions.caption_chunk_manifest_entry(
         chunk,
         condition_frame_indexes=condition_frame_indexes,
         chunk_frame_count=frames_per_view,
         per_view_captions=per_view_captions,
     )
+    if pose_available is not None and plan.use_rotary_cape:
+        manifest["camera_pose_conditioning"] = {
+            "camera_pose_available": pose_available,
+            "reference": "camera_to_rig" if chunk_sample.multiview.sensor_rig is not None else "mean_start_pose",
+        }
     if plan.control_frame_range is not None:
         manifest["control_frame_range"] = list(plan.control_frame_range)
     return MultiviewEntries(

@@ -9,8 +9,6 @@ from dataclasses import FrozenInstanceError
 import pytest
 
 from cosmos_framework.posttrain.comm.transfer.mover import (
-    COLLECTIVE,
-    STAGED,
     BulkRef,
     MoveHandle,
 )
@@ -32,9 +30,3 @@ def test_bulkref_is_movehandle_subtype_with_accessors():
     assert isinstance(ref, MoveHandle)
     assert ref.kind == "copy"
     assert ref.store_id == "s0" and ref.key == 7 and ref.nbytes == 2048 and ref.dtype == "float32"
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_lifetime_constants():
-    assert STAGED == "staged" and COLLECTIVE == "collective"

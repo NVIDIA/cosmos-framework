@@ -9,6 +9,7 @@ The algorithm is NOT baked into the trainer (that's the point of the refactor)."
 from __future__ import annotations
 
 import threading
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
@@ -19,6 +20,7 @@ transformers = pytest.importorskip("transformers")
 
 from transformers import GPT2Config, GPT2LMHeadModel, GPT2TokenizerFast
 
+from cosmos_framework.posttrain.algorithm.agent_grpo import make_recorded_objective
 from cosmos_framework.posttrain.algorithm.grpo import make_clipped_objective, make_objective
 from cosmos_framework.posttrain.algorithm.primitives.objective import MetricAdapter, Objective, Reduction
 from cosmos_framework.posttrain.data.packer import init_data_packer
@@ -357,6 +359,49 @@ def test_weight_sync_preparation_parks_only_update_state_and_full_offload_moves_
 
 @pytest.mark.L0
 @pytest.mark.CPU
+def test_onload_policy_restores_a_trainer_with_auxiliary_models_whole() -> None:
+    """Auxiliary models run in the forward and park with the update state, so onload_policy brings both back."""
+    import torch.nn as nn
+
+    moves: list[tuple[str, str]] = []
+
+    class _Mover:
+        def __init__(self, name: str) -> None:
+            self.name, self.offloaded = name, False
+
+        def offload(self, modules: Any = (), *, optimizer: Any = None, grads_of: Any = ()) -> float:
+            del modules, optimizer, grads_of
+            self.offloaded = True
+            moves.append((self.name, "offload"))
+            return 1.0
+
+        def onload(self) -> float:
+            if not self.offloaded:
+                return 0.0
+            self.offloaded = False
+            moves.append((self.name, "onload"))
+            return 1.0
+
+    for auxiliary, expected in (
+        ([nn.Linear(4, 4)], [("policy", "onload"), ("update", "onload")]),
+        ([], [("policy", "onload")]),  # without one, the optimizer state stays parked until the window's step
+    ):
+        policy = nn.Linear(4, 4)
+        trainer = LLMTrainer(
+            policy,
+            Objective(_zero_grad_objective, reduction=Reduction.MEAN),
+            torch.optim.AdamW(policy.parameters(), lr=0.1),
+            auxiliary_models=auxiliary,
+        )
+        trainer._offload, trainer._update_offload = _Mover("policy"), _Mover("update")
+        trainer.offload()
+        moves.clear()
+        assert trainer.onload_policy() == float(len(expected))
+        assert moves == expected
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
 def test_full_offload_preserves_an_open_accumulation_window_for_nft() -> None:
     """NFT can yield the shared card mid-window without invoking boundary-only selective parking."""
     import torch.nn as nn
@@ -481,6 +526,45 @@ def test_two_stage_residency_round_trip_keeps_policy_live_and_restores_training_
     optimizer.step()
 
 
+@pytest.mark.L1
+@pytest.mark.GPU
+def test_policy_only_onload_keeps_the_optimizer_parked_until_its_step() -> None:
+    """A window restored with onload_policy trains with the moments on the host; the step brings them back."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA device")
+    import os
+
+    import torch.nn as nn
+
+    from cosmos_framework.posttrain.algorithm.primitives.objective import OBJECTIVE_WEIGHT_SUM
+
+    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK") or os.environ.get("SLURM_LOCALID", "0")))
+    policy = nn.Linear(32, 16).cuda()
+    optimizer = torch.optim.AdamW(policy.parameters(), lr=0.01)
+    policy(torch.ones(4, 32, device="cuda")).sum().backward()
+    optimizer.step()
+    inputs = torch.ones(4, 32, device="cuda")  # [B,32]
+    seen: list[str] = []
+
+    def objective(model, batch):
+        # The first moment's device: Adam's `step` counter stays a host tensor either way.
+        seen.append(optimizer.state[policy.weight]["exp_avg"].device.type)
+        loss = model(inputs).sum()  # []
+        return loss, {"loss": float(loss.detach()), OBJECTIVE_WEIGHT_SUM: 1.0}
+
+    trainer = LLMTrainer(policy, Objective(objective, reduction=Reduction.TOKEN_SUM), optimizer)
+    trainer.offload()
+    assert trainer.onload_policy() > 0.0
+    assert all(parameter.device.type == "cuda" for parameter in policy.parameters())
+    trainer.set_accumulation_window(2)
+    before = policy.weight.detach().clone()
+    assert trainer.train([None])["optim/update_outcome"] == "accumulating"
+    assert trainer.train([None])["optim/update_outcome"] == "applied"
+    assert seen == ["cpu", "cpu"]  # both forwards ran with the moments parked
+    assert optimizer.state[policy.weight]["exp_avg"].device.type == "cuda"
+    assert not torch.equal(policy.weight.detach(), before)
+
+
 @pytest.mark.L0
 @pytest.mark.CPU
 def test_checkpoint_policy_is_owned_by_the_shared_manager() -> None:
@@ -530,7 +614,7 @@ def test_direct_primary_store_is_owned_by_the_shared_manager_and_keeps_dcp_forma
         checkpoint_format="dcp",
         checkpoint_store={
             "backend": "object_store",
-            "bucket": "primary",
+            "bucket": "example-bucket",
             "prefix": "run/checkpoints",
             "credentials": "unused-remote-credentials.json",
         },
@@ -544,7 +628,7 @@ def test_direct_primary_store_is_owned_by_the_shared_manager_and_keeps_dcp_forma
     )
 
     assert trainer.checkpoint_manager is manager
-    expected = "s3://primary/run/checkpoints/iter_000000"
+    expected = "s3://example-bucket/run/checkpoints/iter_000000"
     monkeypatch.setattr(trainer.checkpoint_manager, "save_dcp", lambda *_args, **_kwargs: expected)
     trainer.save("/local/run/checkpoints/iter_000000")
     assert published == [expected]
@@ -964,7 +1048,7 @@ def test_ensure_resumable_upgrades_a_model_only_recipe_without_gathering_the_opt
 
 
 def _write_legacy_consolidated_layout(trainer: LLMTrainer, model: torch.nn.Module, checkpoint: Any) -> None:
-    """Turn a sharded trainer's save into the legacy layout: `optim/` shards -> gathered `optim.pt`."""
+    """Turn a sharded trainer's save into the pre-tracked change layout: `optim/` shards -> gathered `optim.pt`."""
     import shutil
 
     from torch.distributed.checkpoint.state_dict import StateDictOptions, get_optimizer_state_dict
@@ -1084,7 +1168,7 @@ def test_load_routes_each_checkpoint_layout_to_its_restore_path(
 ) -> None:
     """Each checkpoint layout a sharded trainer can meet takes exactly one restore route.
 
-    all-.pt (legacy emergency saves): chunk copy for the model AND the optimizer;
+    all-.pt (pre-tracked change emergency saves): chunk copy for the model AND the optimizer;
     model.pt + optim/ (what `save` writes now): chunk copy for the model, DCP restore for the optimizer;
     all-DCP (`checkpoint_format="dcp"`): `_load_dcp`;
     pristine all-.pt (never-stepped optimizer): chunk copy for the model, group options only, no fill.
@@ -1678,6 +1762,64 @@ def test_objective_identity_is_durable_and_rejects_changed_loss_semantics() -> N
 
 @pytest.mark.L0
 @pytest.mark.CPU
+def test_objective_identity_folds_the_fusedadam_implementation_spelling_of_a_learner_checkpoint() -> None:
+    """The joint PPO learner embeds the recipe's optimizer record in its objective identity. A checkpoint written
+    with an explicit `impl="apex"` restores into a learner that records the folded default (and the other way
+    round); a changed learning rate inside the same record, or any other objective field, is still refused."""
+    from dataclasses import asdict
+
+    from cosmos_framework.posttrain.config.rl import OptimizerConfig, continuation_optimizer_identity
+
+    def learner(optimizer_record: dict, **overrides):
+        model, _ = _tiny()
+        objective = make_objective()
+        objective.identity = {"algorithm": "joint-ppo-v3", "optimizer": optimizer_record, "microbatch": 1, **overrides}
+        return LLMTrainer(model, objective, torch.optim.SGD(model.parameters(), lr=1.0))
+
+    saved_explicit = learner(asdict(OptimizerConfig(name="fusedadam", impl="apex", lr=1e-5)))._trainer_state()
+    assert saved_explicit["objective_identity"]["optimizer"]["impl"] == "apex"
+    folded = continuation_optimizer_identity(OptimizerConfig(name="fusedadam", lr=1e-5))
+    learner(folded)._restore_trainer_state_local(saved_explicit)
+    learner(asdict(OptimizerConfig(name="fusedadam", impl="te", lr=1e-5)))._restore_trainer_state_local(saved_explicit)
+    # And a checkpoint that already records the folded form restores under an explicit spelling.
+    saved_folded = learner(folded)._trainer_state()
+    learner(asdict(OptimizerConfig(name="fusedadam", impl="apex", lr=1e-5)))._restore_trainer_state_local(saved_folded)
+
+    with pytest.raises(RuntimeError, match=r"identity differs.*optimizer"):
+        learner(
+            continuation_optimizer_identity(OptimizerConfig(name="fusedadam", lr=2e-5))
+        )._restore_trainer_state_local(saved_explicit)
+    with pytest.raises(RuntimeError, match=r"identity differs.*microbatch"):
+        learner(folded, microbatch=2)._restore_trainer_state_local(saved_explicit)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_a_checkpoint_saved_under_sampled_position_routing_replay_is_refused() -> None:
+    """Agent routing replay pins every recorded position and records no row selection; a checkpoint whose identity
+    says ``routing_replay_rows: sampled`` trained under the replay of sampled positions only and is refused."""
+    config = SimpleNamespace(
+        loss_type="prompt-mean-token-mean",
+        kl_beta=0.0,
+        temperature=1.0,
+        use_rollout_logprobs_for_loss=True,
+        epsilon_low=0.2,
+        epsilon_high=0.2,
+        lower_bound_ratio=0.0,
+        routing_replay="rollout",
+    )
+    model, _ = _tiny()
+    trainer = LLMTrainer(model, make_recorded_objective(config), torch.optim.SGD(model.parameters(), lr=1.0))
+    state = trainer._trainer_state()
+    assert "routing_replay_rows" not in state["objective_identity"]
+    trainer._restore_trainer_state_local(state)
+    sampled = {**state, "objective_identity": {**state["objective_identity"], "routing_replay_rows": "sampled"}}
+    with pytest.raises(RuntimeError, match=r"differs from the configured objective in \['routing_replay_rows'\]"):
+        trainer._restore_trainer_state_local(sampled)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
 def test_resume_refuses_a_changed_mini_batch_shape(tmp_path):
     """The driver resumes by dividing the durable OPTIMIZER-step count by `n_mini` to recover its own
     COLLECTED-BATCH step. Under a different `n_mini` that division lands on a silently wrong batch —
@@ -2071,3 +2213,129 @@ def test_trainer_host_memory_lines_come_from_the_shared_reader_and_formatter(mon
         ),
     ], messages
     assert fixed.format() == "rss=2.0GiB cgroup(v2)=880.6/900.0GiB (97.8%) node_available=40.0/920.0GiB"
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_policy_projection_exact_resume(monkeypatch, tmp_path) -> None:
+    from cosmos_framework.posttrain.model.policy_projection import policy_projection_backend
+
+    def trainer(setting: str | None = None, *, seed: int | None = None) -> LLMTrainer:
+        model = torch.nn.Linear(2, 2)
+        if setting is not None:
+            model._posttrain_projection_backend = setting
+        return LLMTrainer(
+            model,
+            make_objective(),
+            torch.optim.SGD(model.parameters(), lr=0.1),
+            continuation_identity={"seed": seed} if seed is not None else None,
+        )
+
+    monkeypatch.delenv("POSTTRAIN_POLICY_PROJECTION", raising=False)
+    dense = trainer()
+    old_path = str(tmp_path / "older_dense")
+    dense.save(old_path)
+    assert "policy_projection_backend" not in dense._trainer_state()["objective_identity"]
+    trainer("dense", seed=42).load(old_path)
+
+    monkeypatch.setenv("POSTTRAIN_POLICY_PROJECTION", "fused")
+    compact = trainer(seed=42)
+    compact_path = str(tmp_path / "fused")
+    compact.save(compact_path)
+    assert compact._trainer_state()["objective_identity"]["policy_projection_backend"] == "fused"
+    assert compact._trainer_state()["continuation_identity"] == {"seed": 42}
+    trainer("fused", seed=42).load(compact_path)
+    with pytest.raises(RuntimeError, match="checkpoint continuation identity differs.*seed"):
+        trainer("fused", seed=43).load(compact_path)
+    with pytest.raises(RuntimeError, match="objective exact-resume identity"):
+        compact.load(old_path)
+
+    monkeypatch.delenv("POSTTRAIN_POLICY_PROJECTION")
+    assert policy_projection_backend(compact.model) == "fused"
+    with pytest.raises(RuntimeError, match="objective exact-resume identity"):
+        trainer().load(compact_path)
+    with pytest.raises(RuntimeError, match="objective exact-resume identity"):
+        trainer("tiled").load(compact_path)
+
+    monkeypatch.setenv("POSTTRAIN_POLICY_PROJECTION", "tiled")
+    explicit = trainer("dense")
+    assert policy_projection_backend(explicit.model) is None
+    explicit.load(old_path)
+
+
+def _policy_projection_rank_worker(rank, world_size, rendezvous_path, output_queue):
+    import os
+
+    import torch.distributed as dist
+
+    from cosmos_framework.posttrain.tests.helpers.distributed import init_gloo_process_group
+
+    init_gloo_process_group(rank, world_size, rendezvous_path, timeout_seconds=20.0)
+    try:
+        model = torch.nn.Linear(2, 2)
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+        os.environ["POSTTRAIN_POLICY_PROJECTION"] = "fused" if rank == 0 else "dense"
+        with pytest.raises(RuntimeError, match="policy projection backend.*differs across ranks"):
+            LLMTrainer(model, make_objective(), optimizer)
+        os.environ["POSTTRAIN_POLICY_PROJECTION"] = "invalid" if rank == 0 else "dense"
+        with pytest.raises(RuntimeError, match="Invalid POSTTRAIN_POLICY_PROJECTION"):
+            LLMTrainer(model, make_objective(), optimizer)
+        os.environ["POSTTRAIN_POLICY_PROJECTION"] = "" if rank == 0 else "dense"
+        trainer = LLMTrainer(model, make_objective(), optimizer)
+        output_queue.put((rank, trainer.objective_identity))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.serial
+def test_policy_projection_rank_disagreement(tmp_path) -> None:
+    from cosmos_framework.posttrain.tests.helpers.distributed import run_spawned_ranks
+
+    results = run_spawned_ranks(
+        _policy_projection_rank_worker,
+        world_size=2,
+        rendezvous_path=tmp_path / "projection.rendezvous",
+        timeout_seconds=90,
+        context="learner projection agreement",
+    )
+    for identity in results.values():
+        assert "policy_projection_backend" not in identity
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize(("moved_mib", "expected_trims"), [(0.0, 1), (12.5, 0)])
+def test_prepare_weight_sync_trims_only_when_offload_moves_nothing(
+    monkeypatch: pytest.MonkeyPatch, moved_mib: float, expected_trims: int
+) -> None:
+    from cosmos_framework.posttrain.roles.trainer import llm as llm_module
+
+    model = torch.nn.Linear(4, 4)
+    optimizer = torch.optim.AdamW(model.parameters())
+    trainer = LLMTrainer(model, Objective(_zero_grad_objective, reduction=Reduction.MEAN), optimizer)
+    trims: list[int] = []
+    monkeypatch.setattr(trainer._update_offload, "offload", lambda *_args, **_kwargs: moved_mib)
+    monkeypatch.setattr(llm_module, "trim_device_memory", lambda: trims.append(1))
+
+    assert trainer.prepare_weight_sync() == moved_mib
+    assert len(trims) == expected_trims
+
+
+@pytest.mark.L1
+@pytest.mark.GPU
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_prepare_weight_sync_reclaims_cache_with_cpu_only_adam():
+    """No update state moves, but dead training workspace must be returned to vLLM."""
+    model = torch.nn.Linear(4, 4, device="cuda")
+    optimizer = torch.optim.AdamW([torch.nn.Parameter(torch.ones(1))])
+    trainer = LLMTrainer(model, Objective(_zero_grad_objective, reduction=Reduction.MEAN), optimizer)
+    torch.cuda.empty_cache()
+    workspace = torch.empty(128 * 1024 * 1024, device="cuda", dtype=torch.uint8)
+    torch.cuda.synchronize()
+    del workspace
+    reserved_before = torch.cuda.memory_reserved()
+    assert trainer.prepare_weight_sync() == 0
+    assert torch.cuda.memory_reserved() <= reserved_before - 64 * 1024 * 1024
+    assert model.weight.device.type == "cuda"

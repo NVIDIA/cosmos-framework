@@ -14,6 +14,10 @@ from torch._inductor.virtualized import V
 
 from cosmos_framework.runtime import compile_indexing
 from cosmos_framework.runtime.compile_indexing import enable_avoid_32bit_indexing_guards
+from cosmos_framework.trainer.pipelines.reasoner.config import (
+    ReasonerExecutorConfig,
+    ReasonerPipelineConfig,
+)
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
@@ -135,22 +139,17 @@ def test_indexing_setting_installed_during_model_construction(monkeypatch: pytes
         raise Installed
 
     monkeypatch.setattr(compile_indexing, "enable_avoid_32bit_indexing_guards", record_install)
-    config = SimpleNamespace(compile=SimpleNamespace(enabled=True, avoid_32bit_indexing_guards=True))
 
     with pytest.raises(Installed):
         if entry == "compatibility":
             from cosmos_framework.compatibility.legacy.models.vlm_model import VLMModel
 
+            config = SimpleNamespace(compile=SimpleNamespace(enabled=True, avoid_32bit_indexing_guards=True))
             VLMModel(config=cast(Any, config), checkpoint=None)
         else:
             from cosmos_framework.trainer.pipelines.reasoner.pipeline import ReasonerPipeline
 
-            policy = SimpleNamespace(
-                use_weighted_ce=False,
-                weighted_ce_exponent=1.0,
-                normalize_weighted_ce_over_accumulation_window=False,
-            )
-            config.policy = policy
-            ReasonerPipeline(
-                config=cast(Any, config), executor_config=cast(Any, SimpleNamespace(policy=policy)), checkpoint=None
-            )
+            pipeline_config = ReasonerPipelineConfig()
+            pipeline_config.compile.enabled = True
+            pipeline_config.compile.avoid_32bit_indexing_guards = True
+            ReasonerPipeline(config=pipeline_config, executor_config=ReasonerExecutorConfig(), checkpoint=None)

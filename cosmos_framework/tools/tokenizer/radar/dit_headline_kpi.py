@@ -85,6 +85,9 @@ from cosmos_framework.evaluation.tokenizer.radar.calibration import (
     CEILING_V1,
     CEILING_V2,
     DEFAULT_CEILING,
+    DOPPLER_GATE_VELOCITY,
+    DOPPLER_GATE_VELOCITY_FIELD,
+    MOTION_ENTRY_FIELD,
     OFFICIAL_METRIC,
     PERSISTENT_FIELDS,
     f1,
@@ -290,13 +293,52 @@ def count_record(data: Mapping[str, Any], gate: str, ceiling: str = DEFAULT_CEIL
     return row
 
 
-def load_counts(directory: Path, gate: str, ceiling: str = DEFAULT_CEILING) -> dict[str, dict[str, float]]:
-    """``{clip key: {counter: value}}`` from every ``*.json`` under ``directory`` (searched recursively)."""
+class MixedDopplerGateError(ValueError):
+    """Count files or arms scored with different Doppler gates: not comparable, whatever the entry point."""
+
+
+class LabelledCounts(dict[str, dict[str, float]]):
+    """One arm's ``{clip key: {counter: value}}`` carrying the Doppler gate its count files were scored with, so the
+    label travels with the counts into :func:`score` whichever way the caller gets there (the CLI or Python)."""
+
+    doppler_gate: str
+    motion_entries: dict[str, str | None]
+
+    def __init__(
+        self,
+        rows: Mapping[str, dict[str, float]],
+        doppler_gate: str,
+        motion_entries: Mapping[str, str | None] | None = None,
+    ) -> None:
+        super().__init__(rows)
+        self.doppler_gate = doppler_gate
+        # clip key -> SHA-256 of the motion cache entry its count file recorded (None: not recorded, e.g. a file
+        # written before the field existed)
+        self.motion_entries = dict(motion_entries or {})
+
+
+def _doppler_gate_of(data: Mapping[str, Any], path: Path) -> str:
+    """The Doppler gate a count file records: ``ego_speed`` when it does not say (written before the field existed)."""
+    value = data.get(DOPPLER_GATE_VELOCITY_FIELD, DOPPLER_GATE_VELOCITY[False])
+    if value not in DOPPLER_GATE_VELOCITY.values():
+        raise ValueError(f"{path}: {DOPPLER_GATE_VELOCITY_FIELD} = {value!r}")
+    return str(value)
+
+
+def load_counts_and_gate(directory: Path, gate: str, ceiling: str = DEFAULT_CEILING) -> tuple[LabelledCounts, str]:
+    """``({clip key: {counter: value}}, Doppler gate)`` from every ``*.json`` under ``directory`` (searched recursively).
+
+    Each file is read once and its counters and Doppler gate come from that same read, so the label always describes
+    the counts it is returned with (two reads of a directory that is being written to could disagree). A
+    ``ValueError`` when the files of one arm record different gates (:func:`doppler_gate_velocity`)."""
     optional = persistent_counter_names(gate, ceiling)
     with_optional: list[bool] = []
     rows: dict[str, dict[str, float]] = {}
+    motion_entries: dict[str, str | None] = {}
+    seen: dict[str, Path] = {}
     for path in sorted(Path(directory).rglob("*.json")):
         data = json.loads(path.read_text())
+        seen.setdefault(_doppler_gate_of(data, path), path)
         key = data.get("key")
         if not isinstance(key, str):
             raise ValueError(f"{path}: no clip 'key'")
@@ -312,12 +354,180 @@ def load_counts(directory: Path, gate: str, ceiling: str = DEFAULT_CEILING) -> d
             raise ValueError(f"{path}: clip {key}: {error}") from None
         with_optional.append(bool(optional) and all(n in row for n in optional))
         rows[key] = row
+        entry = data.get(MOTION_ENTRY_FIELD)
+        motion_entries[key] = entry.get("sha256") if isinstance(entry, dict) else None
     if not rows:
         raise ValueError(f"no count files (*.json) under {directory}")
+    if len(seen) > 1:
+        raise MixedDopplerGateError(
+            f"{directory}: count files scored with different Doppler gates ({', '.join(f'{v}: {p}' for v, p in seen.items())})"
+        )
     if any(with_optional) and not all(with_optional):
         # the secondary read must cover the same clips as the headline: drop it rather than mix clip sets
         rows = {k: {n: v for n, v in r.items() if n not in optional} for k, r in rows.items()}
-    return rows
+    doppler_gate = next(iter(seen))
+    return LabelledCounts(rows, doppler_gate, motion_entries), doppler_gate
+
+
+def load_counts(directory: Path, gate: str, ceiling: str = DEFAULT_CEILING) -> LabelledCounts:
+    """``{clip key: {counter: value}}`` from every ``*.json`` under ``directory`` (searched recursively), labelled with
+    the arm's Doppler gate (``.doppler_gate``): :func:`score` refuses arms whose labels differ.
+
+    Use :func:`load_counts_and_gate` when the label is needed beside the counts: it comes from the same read."""
+    return load_counts_and_gate(directory, gate, ceiling)[0]
+
+
+def doppler_gate_velocity(directory: Path) -> str:
+    """Which sensor motion the gate's Doppler half-width read in an arm's count files (``calibration``'s
+    ``DOPPLER_GATE_VELOCITY``): ``ego_speed`` for a file that does not say (written before the field existed), and a
+    ``ValueError`` when the files of one arm disagree. Reads the directory again: to label counts just loaded, take the
+    gate from :func:`load_counts_and_gate` instead."""
+    seen: dict[str, Path] = {}
+    for path in sorted(Path(directory).rglob("*.json")):
+        seen.setdefault(_doppler_gate_of(json.loads(path.read_text()), path), path)
+    if len(seen) > 1:
+        raise MixedDopplerGateError(
+            f"{directory}: count files scored with different Doppler gates ({', '.join(f'{v}: {p}' for v, p in seen.items())})"
+        )
+    return next(iter(seen), DOPPLER_GATE_VELOCITY[False])
+
+
+def check_same_doppler_gate(arm_gates: Mapping[str, str]) -> str:
+    """The one Doppler gate every arm was scored with; a ``ValueError`` when arms differ (different KPI definitions
+    are not comparable, whatever the entry point)."""
+    if len(set(arm_gates.values())) > 1:
+        raise MixedDopplerGateError(
+            f"arms scored with different Doppler gates ({DOPPLER_GATE_VELOCITY_FIELD}): {dict(arm_gates)}"
+        )
+    return next(iter(arm_gates.values()), DOPPLER_GATE_VELOCITY[False])
+
+
+def arm_doppler_gates(
+    counts: Mapping[str, Mapping[str, Mapping[str, float]]], doppler_gates: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """Arm -> the Doppler gate its counts were scored with, for the arms of :func:`score`.
+
+    From ``doppler_gates`` when given, which must name exactly the arms of ``counts`` (a partial map would let an
+    unlabelled arm pass) and fills in the label of arms that carry none; it never overrides a label recorded with the
+    counts (:class:`LabelledCounts`): a map value that contradicts one is refused. Without a map, from each arm's own
+    label (:class:`LabelledCounts`). Counts that no arm labels (built
+    by hand, not read from count files) give an empty map; a mix of labelled and unlabelled arms is refused, since the
+    unlabelled one cannot be checked."""
+    if doppler_gates is not None:
+        if set(doppler_gates) != set(counts):
+            raise ValueError(
+                f"doppler_gates names {sorted(doppler_gates)} but the arms are {sorted(counts)}: label every arm"
+            )
+        for arm, rows in counts.items():
+            if isinstance(rows, LabelledCounts) and rows.doppler_gate != doppler_gates[arm]:
+                raise MixedDopplerGateError(
+                    f"arm {arm!r}: doppler_gates says {doppler_gates[arm]!r} but its counts were scored with "
+                    f"{rows.doppler_gate!r}; a map cannot override the recorded label"
+                )
+        return dict(doppler_gates)
+    labels = {arm: rows.doppler_gate for arm, rows in counts.items() if isinstance(rows, LabelledCounts)}
+    if labels and len(labels) != len(counts):
+        raise ValueError(
+            f"arms {sorted(set(counts) - set(labels))} carry no Doppler gate label while {sorted(labels)} do: "
+            "load every arm with load_counts (or pass doppler_gates for all of them)"
+        )
+    return labels
+
+
+def motion_entry_mismatches(
+    arms: Mapping[str, Mapping[str, str | None]], clips: Sequence[str] | None = None
+) -> dict[str, Any]:
+    """Clips on which the given arms used different per-clip motion cache entries (``arm -> clip -> entry hash``).
+
+    Only clips scored by at least two of the arms count. ``mismatched`` maps such a clip to ``{arm: entry hash or
+    None}`` when the arms' recorded entries differ, or when some arm recorded none while another did (the motion of
+    that arm cannot be verified); ``unrecorded`` counts the shared clips on which no arm recorded an entry (count
+    files written before the field existed) and ``unrecorded_clips`` lists them: the arms may agree there, but the
+    motion cannot be verified. ``clips`` restricts the check (a pair's shared clips)."""
+    per_clip: dict[str, dict[str, str | None]] = {}
+    for arm, entries in arms.items():
+        for clip, entry in entries.items():
+            if clips is None or clip in clips:
+                per_clip.setdefault(clip, {})[arm] = entry
+    shared = {clip: by_arm for clip, by_arm in per_clip.items() if len(by_arm) > 1}
+    mismatched = {
+        clip: by_arm
+        for clip, by_arm in sorted(shared.items())
+        if len(set(by_arm.values())) > 1 and any(value is not None for value in by_arm.values())
+    }
+    unrecorded_clips = sorted(
+        clip for clip, by_arm in shared.items() if all(value is None for value in by_arm.values())
+    )
+    return {
+        "shared_clips": len(shared),
+        "mismatched": mismatched,
+        "unrecorded": len(unrecorded_clips),
+        "unrecorded_clips": unrecorded_clips,
+    }
+
+
+def motion_entry_check(
+    counts: Mapping[str, Mapping[str, Mapping[str, float]]],
+    pairs: Sequence[tuple[str, str]],
+    shared_clips: Mapping[str, Sequence[str]],
+    ceiling: str,
+    doppler_gates: Mapping[str, str],
+) -> dict[str, Any] | None:
+    """Do the compared arms read one motion per shared clip? ``None`` when the read does not use the fitted motion
+    (``ceiling_v1`` with the ``ego_speed`` Doppler gate), so older count files compare exactly as before.
+
+    Otherwise ``{"side_by_side": ..., "pairs": {pair: ...}}``, each a :func:`motion_entry_mismatches` result: the
+    side-by-side one over all arms, a pair's over the clips the pair shares. A plain arm (not :class:`LabelledCounts`)
+    counts as recording no entry; counts that no arm records are not checked. This is a warning, never a refusal: older files record no entry."""
+    uses_motion = ceiling == CEILING_V2 or DOPPLER_GATE_VELOCITY[True] in set(doppler_gates.values())
+    labelled = {arm: rows.motion_entries for arm, rows in counts.items() if isinstance(rows, LabelledCounts)}
+    # Only when some arm carries recorded provenance: a plain arm (hand-built counts, labelled through
+    # ``doppler_gates``) has no recorded entry, so its motion is unverified beside one that does; counts that no arm
+    # records are not checked, as before.
+    recorded = any(entry is not None for entries in labelled.values() for entry in entries.values())
+    if not uses_motion or not labelled or (len(labelled) != len(counts) and not recorded):
+        return None
+    labelled = {
+        arm: labelled.get(arm) or {clip: None for clip in rows}
+        if not isinstance(rows, LabelledCounts)
+        else labelled[arm]
+        for arm, rows in counts.items()
+    }
+    by_pair = {
+        f"{a}-vs-{b}": motion_entry_mismatches({a: labelled[a], b: labelled[b]}, shared_clips[f"{a}-vs-{b}"])
+        for a, b in pairs
+    }
+    return {"side_by_side": motion_entry_mismatches(labelled), "pairs": by_pair}
+
+
+def format_motion_entry_warnings(check: Mapping[str, Any] | None) -> list[str]:
+    """Loud WARNING lines for :func:`motion_entry_check` (empty when every shared clip agrees or the read is exempt)."""
+    if not check:
+        return []
+    lines: list[str] = []
+    for scope, block in [
+        ("side by side", check["side_by_side"]),
+        *((f"pair {k}", v) for k, v in check["pairs"].items()),
+    ]:
+        mismatched = block["mismatched"]
+        if mismatched:
+            lines.append(
+                f"WARNING: {scope}: the compared arms used different radar-motion cache entries on {len(mismatched)} of "
+                f"{block['shared_clips']} shared clips, so their ceilings and Doppler gates are not on one motion: "
+                "scores of identical predictions can differ. Re-count every arm against one --motion-cache. Clips (arm: "
+                "entry hash, '-' = not recorded):"
+            )
+            for clip, by_arm in mismatched.items():
+                lines.append(f"  {clip}: " + ", ".join(f"{arm}: {(h or '-')[:12]}" for arm, h in by_arm.items()))
+        unverified = block["unrecorded_clips"]
+        if unverified:
+            lines.append(
+                f"WARNING: {scope}: no arm recorded its motion cache entry on {len(unverified)} of "
+                f"{block['shared_clips']} shared clips (count files written before the field existed), so one motion "
+                "per clip cannot be verified there. Clips:"
+            )
+            lines.extend(f"  {clip}" for clip in unverified)
+    return lines
 
 
 def load_history(manifest: Path, field: str = HISTORY_FIELD) -> dict[str, int]:
@@ -501,7 +711,20 @@ def compare(
 
     With ``allow_zero_ceiling``, an arm whose ceiling is zero over ``keys`` keeps its F1, precision and recall
     differences, and its undefined headline difference is ``None`` (see :func:`point_metrics`).
+
+    Counts that record their Doppler gate (:class:`LabelledCounts`, from :func:`load_counts`) must record the same one:
+    different gates are different KPI definitions, so a Python call is refused like :func:`score` and the CLI
+    (:class:`MixedDopplerGateError`). Hand-built counts that no side labels are compared as before.
     """
+    labels = {
+        side: rows.doppler_gate for side, rows in (("A", rows_a), ("B", rows_b)) if isinstance(rows, LabelledCounts)
+    }
+    if len(labels) == 1:
+        raise ValueError(
+            f"side {next(iter(labels))} carries a Doppler gate label ({DOPPLER_GATE_VELOCITY_FIELD}) but the other does "
+            "not, so the pair cannot be checked: load both with load_counts, or label neither"
+        )
+    check_same_doppler_gate(labels)
     weights = bootstrap_weights(keys, reps, seed)
     point_a, point_b = (
         point_metrics(rows, keys, gate, ceiling, allow_zero_ceiling=allow_zero_ceiling) for rows in (rows_a, rows_b)
@@ -538,8 +761,14 @@ def score(
     reps: int = 2000,
     seed: int = 0,
     floor: Floor = Floor(),
+    doppler_gates: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Per-arm and per-pair results, each with the subsets in order ``no_prefix``, ``prefix``, ``all``.
+
+    Arms scored with different Doppler gates are refused (:func:`check_same_doppler_gate`) instead of scored side by
+    side. The gate is read from each arm's counts when they come from :func:`load_counts` (:class:`LabelledCounts`), or
+    given as ``doppler_gates`` (arm -> gate, which must name every arm, from :func:`load_counts_and_gate`); see
+    :func:`arm_doppler_gates`. Hand-built counts that no arm labels are scored as before.
 
     Every value is returned whatever the sample size; ``floor_ok`` says whether it meets ``floor``
     (:func:`withhold_below_floor` moves every number of a subset that does not, and its raw counters, to the
@@ -550,6 +779,14 @@ def score(
     A zero ceiling (no real-vs-real match) is an error in a subset that meets the floor; below the floor the subset's
     headline is ``None`` (undefined) and its other numbers are still computed, for the appendix.
     """
+    labels = arm_doppler_gates(counts, doppler_gates)
+    check_same_doppler_gate(labels)
+    # compare() re-checks the label of each side: hand it the validated labels, so plain counts that ``doppler_gates``
+    # labelled beside a loaded arm are not refused as "unlabelled" (the motion check below keeps the original counts)
+    checked = {
+        arm: rows if isinstance(rows, LabelledCounts) or arm not in labels else LabelledCounts(rows, labels[arm])
+        for arm, rows in counts.items()
+    }
     arms: dict[str, dict] = {}
     for arm, rows in counts.items():
         arms[arm] = {}
@@ -572,6 +809,7 @@ def score(
             if (persistent := persistent_sample_size(rows, keys, gate, floor)) is not None:
                 arms[arm][subset]["persistent_sample_size"] = persistent
     compared: dict[str, dict] = {}
+    pair_clips: dict[str, list[str]] = {}
     for a, b in pairs:
         for arm in (a, b):
             if arm not in counts:
@@ -613,11 +851,18 @@ def score(
             if shared:
                 block["pooled_counts"] = {"a": _plain_counts(counts[a], shared), "b": _plain_counts(counts[b], shared)}
                 block["metrics"] = compare(
-                    counts[a], counts[b], shared, gate, reps, seed, ceiling, allow_zero_ceiling=not block["floor_ok"]
+                    checked[a], checked[b], shared, gate, reps, seed, ceiling, allow_zero_ceiling=not block["floor_ok"]
                 )
                 block["verdict"] = verdict(block["metrics"]["headline"]["ci95"])
             compared[f"{a}-vs-{b}"][subset] = block
-    return {"arms": arms, "pairs": compared}
+            if subset == "all":
+                pair_clips[f"{a}-vs-{b}"] = shared
+    out: dict[str, Any] = {"arms": arms, "pairs": compared}
+    # one motion per shared clip: a warning (never a refusal) when the arms' count files name different cache entries
+    check = motion_entry_check(counts, pairs, pair_clips, ceiling, arm_doppler_gates(counts, doppler_gates))
+    if check is not None:
+        out["motion_entry_check"] = check
+    return out
 
 
 def read_cutoff_manifest(path: Path) -> dict[str, Any]:
@@ -902,8 +1147,15 @@ def format_table(result: Mapping[str, Any]) -> str:
     if meta.get(GATE_METRIC_FIELD) is not None:
         # The gate is part of the metric's identity: a copied table must say which Strict F1 it is.
         lines.append(f"Strict F1 gate: {meta[GATE_METRIC_FIELD]} (prefix {meta['gate']})")
+    if meta.get(DOPPLER_GATE_VELOCITY_FIELD) is not None:
+        # Part of the metric's identity too: the Doppler tolerance read the radar's own velocity ("sensor") or the ego
+        # speed ("ego_speed"), and the two are not comparable.
+        lines.append(f"Doppler gate velocity: {meta[DOPPLER_GATE_VELOCITY_FIELD]}")
     for arm, info in (meta.get("cutoffs") or {}).items():
         lines.append(f"cut-off of {arm}: {info['label']}")
+    # one motion per shared clip (sensor mode): a loud warning when the compared arms' count files name different entries
+    warnings = format_motion_entry_warnings(result.get("motion_entry_check"))
+    lines.extend(warnings)
     if lines:
         lines.append("")
     lines.append(f"{'arm':<36} {'subset':<20} {'clips':>5}  {'headline':>8}  {'F1':>8}  {'ceiling':>8}  floor")
@@ -1152,9 +1404,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
     history = load_history(args.manifest, args.history_field)
-    counts = {label: load_counts(path, args.gate, args.ceiling) for label, path in args.counts}
+    # every arm must be scored with the same gate definition, or the headlines (and their pairs) are not comparable;
+    # each arm's gate comes from the same read as its counts
+    try:
+        loaded = {label: load_counts_and_gate(path, args.gate, args.ceiling) for label, path in args.counts}
+        arm_gates = {label: arm_gate for label, (_, arm_gate) in loaded.items()}
+        check_same_doppler_gate(arm_gates)
+    except MixedDopplerGateError as error:
+        parser.error(str(error))
+    counts = {label: rows for label, (rows, _) in loaded.items()}
     result = score(
-        counts, history, args.pair, gate=args.gate, ceiling=args.ceiling, reps=args.reps, seed=args.seed, floor=floor
+        counts,
+        history,
+        args.pair,
+        gate=args.gate,
+        ceiling=args.ceiling,
+        reps=args.reps,
+        seed=args.seed,
+        floor=floor,
+        doppler_gates=arm_gates,
     )
     manifest_arms = [arm for arm, _ in args.cutoff_manifest]
     if len(set(manifest_arms)) != len(manifest_arms):
@@ -1179,6 +1447,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "gate": args.gate,
             GATE_METRIC_FIELD: GATE_METRICS.get(args.gate),
             "ceiling": args.ceiling,
+            DOPPLER_GATE_VELOCITY_FIELD: next(iter(arm_gates.values())),
             "bootstrap": {"reps": args.reps, "seed": args.seed, "cluster": "drive (clip key up to the first '_')"},
             "floor": asdict(floor),
             "below_floor": f"never in the main blocks; listed under {APPENDIX} (not a result)",

@@ -40,11 +40,15 @@ from cosmos_framework.configs.base.defaults.activation_checkpointing import (
     ActivationCheckpointingConfig,
 )
 from cosmos_framework.configs.base.defaults.compile import CompileConfig
+from cosmos_framework.configs.base.defaults.moe import MoEConfig
 from cosmos_framework.configs.base.defaults.parallelism import (
     PRECISION_TO_TORCH_DTYPE,
     ParallelismConfig,
 )
 from cosmos_framework.model.reasoner.parallel_spec import ContextParallelBatchPolicy
+from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.interface import (
+    configure_moe_grouped_gemm,
+)
 from cosmos_framework.model.reasoner.qwen35_caption.parallel_spec import qwen35_fp32_decay_modules
 from cosmos_framework.parallelism.mesh import ParallelDims, fsdp_mesh
 from cosmos_framework.parallelism.strategies.fsdp import shard_blocks_then_root
@@ -276,6 +280,8 @@ def _compile_kwargs(compile_config: CompileConfig) -> dict[str, Any]:
     options: dict[str, bool] = {}
     if compile_config.max_autotune_pointwise:
         options["max_autotune_pointwise"] = True
+    if getattr(compile_config, "emulate_precision_casts", False):
+        options["emulate_precision_casts"] = True
     if compile_config.coordinate_descent_tuning:
         options["coordinate_descent_tuning"] = True
     return {
@@ -638,7 +644,8 @@ def apply_fsdp(
     # Qwen3.5 can invoke vision zero, one or two times for text/image/video mixtures.
     # Keep its vision parameters in the always-entered root unit so modality choice
     # cannot change the sequence of FSDP collectives across ranks.
-    root_vision_blocks = set(inner.model.visual.blocks) if model.hf_config.model_type == "qwen3_5" else set()
+    model_type = model.hf_config.model_type
+    root_vision_blocks = set(inner.model.visual.blocks) if model_type == "qwen3_5" else set()
 
     # Blocks first, root last: fully_shard groups a module's parameters EXCEPT those an
     # earlier call on a submodule already claimed, so sharding the root first would absorb every
@@ -698,6 +705,7 @@ def parallelize(
     activation_checkpointing: ActivationCheckpointingConfig,
     compile_config: CompileConfig | None = None,
     allow_multimodal_cp: bool = False,
+    moe_config: MoEConfig | None = None,
 ) -> None:
     """Optimize an HFModel in place: activation checkpointing, ``torch.compile``, FSDP2.
 
@@ -742,6 +750,10 @@ def parallelize(
                                   skips compile.
         allow_multimodal_cp:       Enable replicated native media fusion for integrations
                                   with an opt-in multimodal path.
+        moe_config:               Optional ``MoEConfig``; its ``grouped_gemm`` selects the routed
+                                  experts' native grouped GEMM (``quack_dynamic`` falls back to
+                                  ``torch`` with a warning where quack cannot run). ``None`` keeps
+                                  ``torch._grouped_mm``.
     """
     if parallel_dims.cp_enabled:
         apply_cp(
@@ -750,6 +762,10 @@ def parallelize(
             allow_multimodal=allow_multimodal_cp,
             compile_cp_mesh=parallel_dims.cp_mesh if compile_config is not None and compile_config.enabled else None,
         )
+    # Per model: another model in the process keeps its own routed-expert grouped GEMM. Before compile, so the
+    # compiled forward sees the choice. Where quack cannot run, it falls back to torch with a warning.
+    if moe_config is not None:
+        configure_moe_grouped_gemm(model, moe_config.grouped_gemm)
     slots = apply_ac(model, activation_checkpointing)
     slots = apply_compile(slots, compile_config)
     slots = _replace_blocks(slots, model.adapt_block_outputs)

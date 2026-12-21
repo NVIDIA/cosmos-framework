@@ -70,6 +70,7 @@ from safetensors import safe_open
 from torch.distributed.checkpoint import FileSystemReader
 
 from cosmos_framework.checkpoint.formats.checkpoint_readers import (
+    GEN_EXPERT_BIAS_SUFFIX,
     DcpCheckpoint,
     MappedCheckpointSource,
     SafetensorsCheckpoint,
@@ -88,6 +89,10 @@ from cosmos_framework.checkpoint.formats.diffusers_export import (
     document_includes_visual,
     document_tensor_names,
     radar_tensor_shapes,
+)
+from cosmos_framework.inference.config.caption_layout import (
+    CAPTION_METADATA_KEYS,
+    GENERATION_GEOMETRY_CAPTIONS_KEY,
 )
 from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.expert_layout import (
     is_transposed_expert_weight,
@@ -222,7 +227,10 @@ class CheckpointInput:
         if (path / ".metadata").is_file():
             self.kind = "dcp"
             self.reader: Any = DcpCheckpoint(
-                FileSystemReader(str(path)), use_ema_weights=use_ema_weights, output_dtype=dtype
+                FileSystemReader(str(path)),
+                use_ema_weights=use_ema_weights,
+                output_dtype=dtype,
+                preserve_dtype_for_suffixes=(GEN_EXPERT_BIAS_SUFFIX,),
             )
             self.namespace = self.reader.prefix
             self.document: dict[str, Any] | None = None
@@ -390,7 +398,9 @@ def write_transformer_shards(
         name: tensor.to(dtype=dtype) if tensor.is_floating_point() else tensor
         for name, tensor in target_state_dict.items()
     }
-    sources = build_mapped_tensor_sources([source], target_metadata=output_metadata)
+    sources = build_mapped_tensor_sources(
+        [source], target_metadata=output_metadata, preserve_dtype_for_suffixes=(GEN_EXPERT_BIAS_SUFFIX,)
+    )
     missing = sorted(set(target_state_dict) - sources.keys())
     if missing:
         raise RuntimeError(
@@ -405,7 +415,7 @@ def write_transformer_shards(
                 f"Shape mismatch for {source_name!r} -> {target_name!r}: "
                 f"source={tuple(tensor.shape)}, target={tuple(target.shape)}."
             )
-        return tensor.to(dtype=dtype) if tensor.is_floating_point() else tensor
+        return tensor.to(dtype=sources[target_name].metadata.dtype) if tensor.is_floating_point() else tensor
 
     stream_safetensors_checkpoint(
         sources,
@@ -443,9 +453,6 @@ def copy_base_components(base: Path, output: Path, *, exported: tuple[str, ...] 
     return copied
 
 
-ROOT_OVERLAY_KEYS = ("per_view_caption_task", "per_view_captions")
-
-
 def write_root_config(
     base: Path,
     output: Path,
@@ -454,7 +461,7 @@ def write_root_config(
     radar_declarations: dict[str, Any] | None = None,
 ) -> None:
     """The base root config.json (the reasoner's text/vision metadata), with the ``model`` block replaced by the
-    document when one is given, the multiview root keys carried from a flat export's own config.json, and the radar
+    document when one is given, the multiview root keys carried from the flat export or DCP model document, and the radar
     codec declared in ``model.config`` when one is bundled."""
     config = json.loads((base / "config.json").read_text())
     if model_config is not None:
@@ -463,9 +470,13 @@ def write_root_config(
         config["model"] = copy.deepcopy(model_config)
     if radar_declarations is not None:
         config["model"]["config"].update(radar_declarations)
-    for key in ROOT_OVERLAY_KEYS:
-        if input_root is not None and key in input_root:
-            config[key] = input_root[key]
+    # A DCP has no flat root. Only inherit the base's geometry headers when keeping its model document.
+    caption_source = input_root if input_root is not None else model_config
+    if caption_source is not None:
+        config.pop(GENERATION_GEOMETRY_CAPTIONS_KEY, None)
+        for key in CAPTION_METADATA_KEYS:
+            if key in caption_source:
+                config[key] = caption_source[key]
     (output / "config.json").write_text(json.dumps(config, indent=2, sort_keys=True) + "\n")
 
 

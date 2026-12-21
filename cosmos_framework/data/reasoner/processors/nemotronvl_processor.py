@@ -12,6 +12,7 @@ from transformers.video_utils import VideoMetadata
 from cosmos_framework.data.reasoner.processors.base import (
     BaseVLMProcessor,
     convert_string_content_to_list_content,
+    prepend_reasoning_content_unless_named,
 )
 from cosmos_framework.runtime.logging import log
 
@@ -284,6 +285,10 @@ class NemotronVLProcessor(
         assert return_tensors == "pt", "return_tensors must be pt"
         # Note: this tokenizer does not support "content": str, it always expect "content" entry to be a list of dicts
         messages = convert_string_content_to_list_content(messages)
+
+        # The chat template prints content only: reasoning kept apart (reasoning_content) goes in front of the answer
+        # as the thinking block.
+        messages = prepend_reasoning_content_unless_named(messages, self.processor.tokenizer.chat_template)
 
         has_thinking = False
         for message in messages:

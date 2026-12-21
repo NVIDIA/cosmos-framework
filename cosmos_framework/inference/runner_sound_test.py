@@ -452,7 +452,10 @@ def test_prepared_batch_preserves_sound_decode_and_conditioned_prefix(
 
 
 def test_registered_modes_ship_modality_defaults() -> None:
-    from cosmos_framework.inference.preprocessing.omni_requests import ModelMode, _load_modality_defaults
+    from cosmos_framework.inference.preprocessing.omni_requests import (
+        ModelMode,
+        _load_modality_defaults,
+    )
 
     for mode in ModelMode:
         assert _load_modality_defaults(mode.value)
@@ -477,7 +480,9 @@ def test_audio_image2video_cli_uses_the_supplied_image_and_complete_audio_track(
     args = tyro.cli(
         runner.InferenceArgs, args=["-i", str(path), "-o", str(tmp_path / "out"), "--sound-path", str(audio)]
     )
-    (result,) = runner.run_inference(args.input, args.output, pipeline=pipeline, sample_overrides=args.sample, debug=True)
+    (result,) = runner.run_inference(
+        args.input, args.output, pipeline=pipeline, sample_overrides=args.sample, debug=True
+    )
     assert result.status == "success"
     (call,) = pipeline.calls
     assert call["conditioning_images"][0] is not None
