@@ -9307,7 +9307,7 @@
   "projects/cosmos3/cosmos_framework/model/reasoner/qwen3_vl_moe/routed_experts/native_test.py": {
    "destination": "cosmos_framework/model/reasoner/qwen3_vl_moe/routed_experts/native_test.py",
    "executable": false,
-   "sha256": "83a01ab5f011737a7b910ea4abb636e26ea4ce3e99b7bd1a5485f7d7cacb984f"
+   "sha256": "d91da180e658e26204aa2999e4ffcd33bfed33e886b625a073eceff993ef6e99"
   },
   "projects/cosmos3/cosmos_framework/model/reasoner/qwen3_vl_moe/routed_experts/native_test_utils.py": {
    "destination": "cosmos_framework/model/reasoner/qwen3_vl_moe/routed_experts/native_test_utils.py",

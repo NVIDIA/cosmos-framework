@@ -196,10 +196,13 @@ def test_fused_weighted_swiglu_backward_matches_the_compiled_formula() -> None:
         gate, up = gate_up.to(torch.float32).chunk(2, dim=-1)
         weighted_grad = grad * weights.unsqueeze(-1)
         sigmoid = torch.sigmoid(gate)
+        # Pin eager SiLU's evaluation order. Inductor 2.10 lowers F.silu to x * sigmoid(x),
+        # which can round differently from the division used by eager, Inductor 2.11+ and the fused kernel.
+        silu = gate / (1 + torch.exp(-gate))
         gate_up_grad = torch.cat(
-            (weighted_grad * sigmoid * (1 + gate * (1 - sigmoid)) * up, weighted_grad * F.silu(gate)), dim=-1
+            (weighted_grad * sigmoid * (1 + gate * (1 - sigmoid)) * up, weighted_grad * silu), dim=-1
         )
-        return gate_up_grad.to(gate_up.dtype), (F.silu(gate) * up * grad.to(weights.dtype)).sum(dim=-1)
+        return gate_up_grad.to(gate_up.dtype), (silu * up * grad.to(weights.dtype)).sum(dim=-1)
 
     torch.manual_seed(6)
     gate_up = (torch.randn(1003, 2 * 768, device="cuda") * 3).to(torch.bfloat16)  # [M,2I]
