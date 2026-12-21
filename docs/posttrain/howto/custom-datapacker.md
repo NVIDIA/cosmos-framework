@@ -19,7 +19,7 @@ The seam is deliberately narrow:
 - **Weight-free and CPU-side.** The packer never runs a model. It stops at
   model-ready inputs — `DecoderOnlyLLMDataPacker.policy_collate_fn` returns **CPU**
   tensors and the trainer moves them to device. The weight-dependent VAE
-  pixels→latents encode stays in the model's forward (`model/cosmos3.py::encode_and_condition`),
+  pixels→latents encode stays in the model's forward (`model/cosmos3/__init__.py::encode_and_condition`),
   which is why the packer stays parallelizable off the GPU.
 - **It does not own heavy-payload transport.** `comm/codec.py`'s metadata/bulk split
   already externalizes big tensors; `get_rollout_output` is an
