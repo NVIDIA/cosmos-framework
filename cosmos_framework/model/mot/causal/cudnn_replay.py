@@ -30,6 +30,7 @@ Sim-Auto inference), the same run table is lowered to a Triton FlexAttention blo
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from dataclasses import dataclass, fields
 
@@ -496,8 +497,8 @@ def resolve_replay_backend(preference: str, device: torch.device | None) -> str:
     block mask on Triton or FlashAttention-4. An explicit ``flex_triton`` or ``flex_flash`` is kept, and an
     explicit ``flex_cudnn`` must have kernels on ``device``. Any other preference -- ``auto``, or the
     bidirectional ``maskless`` folds that published configs name -- takes cuDNN Flex where it ships kernels
-    (SM90/SM100/SM103) and Triton on other CUDA GPUs from SM80 (Ada SM89 runs Sim-Auto). On a GPU cuDNN Flex
-    covers, a missing cuDNN package still raises rather than silently switching kernels.
+    (SM90/SM100/SM103) and the optional dependencies are available. Otherwise these preferences use
+    Triton on CUDA GPUs from SM80. Errors executing a selected kernel still propagate.
 
     ``device=None`` is architecture-only construction (weight conversion and export): it runs no attention
     and may have no CUDA device, so it takes the device-independent Triton geometry. Every backend builds
@@ -507,18 +508,18 @@ def resolve_replay_backend(preference: str, device: torch.device | None) -> str:
         return "flex_triton"
     if preference in ("flex_triton", "flex_flash"):
         return preference
-    if preference != "flex_cudnn" and _lacks_cudnn_flex_kernels(device):
-        return "flex_triton"
+    if preference != "flex_cudnn" and device.type == "cuda" and torch.cuda.is_available() and torch.version.hip is None:
+        capability = torch.cuda.get_device_capability(device)
+        if capability >= (8, 0) and capability not in FLEX_CUDNN_CAPABILITIES:
+            return "flex_triton"
+        if preference in ("auto", "maskless") and capability in FLEX_CUDNN_CAPABILITIES:
+            reason = flex_cudnn_unavailable_reason(device)
+            if reason is None:
+                return "flex_cudnn"
+            logging.getLogger(__name__).warning("Selecting flex_triton for multiview replay because %s", reason)
+            return "flex_triton"
     require_replay_cudnn(device)
     return "flex_cudnn"
-
-
-def _lacks_cudnn_flex_kernels(device: torch.device) -> bool:
-    """Whether ``device`` is a CUDA GPU from SM80 that cuDNN Flex ships no kernel for."""
-    if device.type != "cuda" or not torch.cuda.is_available() or torch.version.hip is not None:
-        return False
-    capability = torch.cuda.get_device_capability(device)
-    return capability >= (8, 0) and capability not in FLEX_CUDNN_CAPABILITIES
 
 
 def require_replay_cross_view_supported(cross_view: CrossViewAttentionMaskConfig) -> None:
