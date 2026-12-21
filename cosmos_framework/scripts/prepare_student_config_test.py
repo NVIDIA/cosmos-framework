@@ -112,8 +112,8 @@ def test_preparation_projects_migrates_and_reports_defaults_without_mutating_inp
     # The report records the final replay policy and identifies each inserted default separately.
     policy = config["teacher_forcing_replay_policy"]
     assert report["projection_changes"]["config.teacher_forcing_replay_policy"]["after"] == policy
-    assert policy["deduplicate_cross_view"] is False
-    assert report["added_defaults"]["teacher_forcing_replay_policy.deduplicate_cross_view"] is False
+    assert "deduplicate_cross_view" not in policy
+    assert "teacher_forcing_replay_policy.deduplicate_cross_view" not in report["added_defaults"]
     assert "teacher_forcing_replay_policy" not in report["added_defaults"]
     assert report["added_defaults"]["parallelism.vae_load_balance_group_size"] == 1
     assert "private-teacher" not in json.dumps(report)
