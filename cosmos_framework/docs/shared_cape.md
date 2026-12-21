@@ -7,11 +7,11 @@ and output casts. V, attention masks and the existing mRoPE operation are unchan
 
 The domain adapters remain separate:
 
-| Adapter                                      | Responsibility                                                                                                                                                                       |
-| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `data/generator/conditioning/camera_pose_sets.py` and `model/mot/attention/pose_rotary_cape.py` | Resolve sampled poses and bind camera, caption and action tokens for `camera_pose.method="rotary_cape"`. |
-| `data/generator/conditioning/rotary_cape.py` | Static AV sensor-to-rig calibration, in sampled camera order followed by LiDAR.                                                                                                      |
-| `model/mot/attention/av_rotary_cape.py`      | Native AV caption/control/target/padding token binding and application after mRoPE and context-parallel all-to-all.                                                                  |
+| Adapter                                                                                         | Responsibility                                                                                                      |
+| ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `data/generator/conditioning/camera_pose_sets.py` and `model/mot/attention/pose_rotary_cape.py` | Resolve sampled poses and bind camera, caption and action tokens for `camera_pose.method="rotary_cape"`.            |
+| `data/generator/conditioning/rotary_cape.py`                                                    | Static AV sensor-to-rig calibration, in sampled camera order followed by LiDAR.                                     |
+| `model/mot/attention/av_rotary_cape.py`                                                         | Native AV caption/control/target/padding token binding and application after mRoPE and context-parallel all-to-all. |
 
 This does not make the AV model inherit `CamUVAModel`. The AV integration uses the shared tensor functions. It is opt-in through
 `geometry_position_encoding="rotary_cape"`, with 128-dimensional heads and decomposed multiview attention.

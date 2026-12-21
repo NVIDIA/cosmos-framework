@@ -125,13 +125,13 @@ frames per camera, controls, `frames_per_chunk=4`, decomposed scope with
 deduplicated cross view), the per-pack plan build took 4–8 ms (60 ms at 16
 frames) for both implementations:
 
-| Pass, window, heads (Q/KV) | Q / KV tokens | Maskless F+B ms | cuDNN F+B ms | Maskless peak GiB | cuDNN peak GiB |
-|---|---|---:|---:|---:|---:|
-| clean, 0.4 s, 1/1 | 174,720 / 175,616 | 15.47 | 7.83 | 2.78 | 0.13 |
-| noisy, 0.4 s, 1/1 | 174,720 / 252,056 | 15.81 | 7.66 | 2.86 | 0.13 |
-| noisy, 0.4 s, 4/4 | 174,720 / 252,056 | 47.56 | 32.22 | 11.21 | 0.51 |
-| noisy, instant, 1/1 | 174,720 / 252,056 | 9.17 | 4.73 | 1.12 | 0.13 |
-| noisy, 0.4 s, 1/1, 16 frames | 349,440 / 514,136 | 39.80 | 22.65 | 3.93 | 0.26 |
+| Pass, window, heads (Q/KV)   | Q / KV tokens     | Maskless F+B ms | cuDNN F+B ms | Maskless peak GiB | cuDNN peak GiB |
+| ---------------------------- | ----------------- | --------------: | -----------: | ----------------: | -------------: |
+| clean, 0.4 s, 1/1            | 174,720 / 175,616 |           15.47 |         7.83 |              2.78 |           0.13 |
+| noisy, 0.4 s, 1/1            | 174,720 / 252,056 |           15.81 |         7.66 |              2.86 |           0.13 |
+| noisy, 0.4 s, 4/4            | 174,720 / 252,056 |           47.56 |        32.22 |             11.21 |           0.51 |
+| noisy, instant, 1/1          | 174,720 / 252,056 |            9.17 |         4.73 |              1.12 |           0.13 |
+| noisy, 0.4 s, 1/1, 16 frames | 349,440 / 514,136 |           39.80 |        22.65 |              3.93 |           0.26 |
 
 Before removal, deduplicated maskless edges matched the cuDNN intervals exactly
 in 144 small configurations, with matching outputs and gradients; production-size
