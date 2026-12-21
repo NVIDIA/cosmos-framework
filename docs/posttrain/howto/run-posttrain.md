@@ -130,7 +130,11 @@ and fixes for the errors first runs hit.
 ## 3. GRPO
 
 This uses Qwen2.5-3B and GSM8K directly from Hugging Face. Policy FSDP and
-rollout TP are colocated across all four GPUs.
+rollout TP are colocated across all four GPUs. The public recipe sets
+`inprocess_rollout=True` and runs the locked vLLM 0.23.0 inside the Ray
+rollout workers. It uses one synchronous replica and needs no separate
+router or service image. Install the Posttrain runtime in step 2 before
+running either command. Other GRPO recipes retain their served runtime checks.
 
 ```bash
 "$POSTTRAIN_PY" -m cosmos_framework.posttrain.entrypoints.grpo \

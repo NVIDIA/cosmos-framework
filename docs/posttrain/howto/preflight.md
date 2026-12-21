@@ -19,7 +19,11 @@ Run it explicitly with:
 ```
 
 This is the public GRPO recipe from the [run guide](run-posttrain.md#3-grpo); a successful check
-prints `bind_check: ok`. Overrides for your own data or reward go after a `--`, as in a training
+prints `bind_check: ok`. Use the Posttrain environment from the run guide,
+including its absolute output directory. The public recipe runs vLLM inside
+its Ray workers. Preflight checks the locked runtime and colocated, synchronous
+topology. Recipes using a separate rollout service still require the service
+image and router. Overrides for your own data or reward go after a `--`, as in a training
 command, and are validated the same way.
 
 `--validate` remains a deprecated alias. Normal `run()` performs the same check before Ray

@@ -85,6 +85,49 @@ def _require_grpo_entry(config: Any) -> None:
         raise ValueError(f"the GRPO entry requires one of {GRPO_ALGORITHMS}, got {algorithm!r}; use its own entrypoint")
 
 
+def _uses_served_rollout(config: Any, rl: Any, teachers: Any) -> bool:
+    """Select and validate the rollout runtime identically for preflight and launch."""
+    algorithm = getattr(config, "algorithm", "grpo")
+    if not getattr(config, "inprocess_rollout", False):
+        return algorithm in GRPO_ALGORITHMS or teachers is not None
+
+    from importlib.metadata import PackageNotFoundError, version
+
+    from cosmos_framework.configs.core import instantiate
+    from cosmos_framework.posttrain.config.build import _refuse_served_only_engine_knobs
+
+    if algorithm != "grpo" or teachers is not None or config.model_backend != "hf":
+        raise ValueError("in-process GRPO requires a Hugging Face policy without teachers")
+    grid = config.grid
+    rollout = instantiate(config.rollout)
+    if (
+        grid.backend != "ray"
+        or grid.gpu_placement != "colocated"
+        or grid.num_replicas != 1
+        or grid.shapes
+        or grid.ranks != rollout.tensor_parallel_size
+        or rl.max_weight_staleness
+    ):
+        raise ValueError(
+            "in-process GRPO requires synchronous colocated Ray with one replica and grid.ranks equal to TP"
+        )
+    if (
+        rollout.service_config is not None
+        or rollout.weight_transfer_backend is not None
+        or rollout.suffix_first_speculation
+    ):
+        raise ValueError("in-process GRPO cannot use a rollout service, native IPC or suffix-first speculation")
+    _refuse_served_only_engine_knobs(rollout)
+    try:
+        version("ray")
+        runtime = version("vllm")
+    except PackageNotFoundError as exc:
+        raise ValueError("in-process GRPO requires the Posttrain Ray and vLLM runtime") from exc
+    if runtime.split("+")[0] != "0.23.0":
+        raise ValueError(f"in-process GRPO requires the locked vLLM 0.23.0 runtime, got {runtime}")
+    return False
+
+
 def _sleep_rollout_before_trainer_finalization(rollout: Any) -> None:
     """Release rollout memory without replacing an active training/setup failure."""
     if isinstance(rollout, WorkerGroup) and rollout.body is None and rollout._backend is None:
@@ -839,7 +882,7 @@ def make_setup(
     algorithm_hooks: OnlineAlgorithmHooks | None = None,
     service_path: str | None = None,
 ) -> Any:
-    """Build the GRPO sampling roles from this run's resolved proxy deployment."""
+    """Build GRPO sampling roles for the selected runtime."""
 
     def generation(config: Any, rl: Any) -> dict[str, Any]:
         from cosmos_framework.configs.core import instantiate
@@ -847,6 +890,17 @@ def make_setup(
         from cosmos_framework.posttrain.roles.rollout.agent import AgentRolloutRole
         from cosmos_framework.posttrain.roles.rollout.serving.single_turn_producer import SingleTurnProducer
 
+        if getattr(config, "inprocess_rollout", False):
+            from cosmos_framework.posttrain.entrypoints.online_rollout import (
+                build_inprocess_rollout,
+                park_inprocess_for_resume,
+            )
+
+            if service_path is not None or "producer" in roles:
+                raise ValueError("in-process GRPO cannot bind a service or async producer")
+            rollout = build_inprocess_rollout(config)
+            park_inprocess_for_resume(config, rl, rollout)
+            return {"rollout": rollout}
         if service_path is None:
             raise ValueError("GRPO rollout setup requires its resolved service configuration")
         packer = policy_data_packer_build_spec(config, instantiate(config.data_packer)).build()
@@ -898,7 +952,6 @@ def _make_online_setup(
         from cosmos_framework.posttrain.roles.reward import RewardWorker
         from cosmos_framework.posttrain.utils.determinism import enable_determinism
         from cosmos_framework.posttrain.utils.dist import run_rank_converged
-        from cosmos_framework.configs.base.config import load_config
         from cosmos_framework.utils.lazy_config import instantiate
 
         config = load_config(config_path, ["--", *opts])
@@ -2117,7 +2170,7 @@ def run(
     build_objective_fn: Callable[[Any, Any, Any], Any],
     algorithm_hooks: OnlineAlgorithmHooks | None = None,
 ) -> None:
-    """Launch a GRPO-family recipe through its owned rollout service."""
+    """Launch a GRPO-family recipe with its selected rollout runtime."""
     _require_grpo_entry(config)
     _run_online(
         config,
@@ -2176,8 +2229,8 @@ def _run_online(
     rl = instantiate(config.rl)
     catalog = resolve_reward_provider_catalog(str(getattr(rl, "reward_provider_catalog", "")))
     algorithm = getattr(config, "algorithm", "grpo")
-    served = algorithm in GRPO_ALGORITHMS or teachers is not None
-    if not served and algorithm != "language_nft":
+    served = _uses_served_rollout(config, rl, teachers)
+    if not served and algorithm not in {"language_nft", "grpo"}:
         raise ValueError(f"unsupported online training entry {algorithm!r}")
     _validate_online_backend(config, rl, algorithm_hooks)
     if served:
@@ -2569,7 +2622,8 @@ def _validate_online_and_exit(
         elif teachers is None and getattr(config, "algorithm", None) != "language_nft":
             raise ValueError("the language NFT entry requires its own recipe")
         catalog = resolve_reward_provider_catalog(str(getattr(rl, "reward_provider_catalog", "")))
-        if teachers is not None or getattr(config, "algorithm", "grpo") in GRPO_ALGORITHMS:
+        served = _uses_served_rollout(config, rl, teachers)
+        if served:
             from cosmos_framework.posttrain.config.grpo_serving import validate_served_grpo
 
             validate_served_grpo(config, instantiate(config.rollout), rl, out_dir=_out_dir(config))
@@ -2590,7 +2644,7 @@ def _validate_online_and_exit(
                 pair_placement.gpu_placement,
             )
             validate_online_weight_transport(weight_relationship, rl.weight_sync_transport)
-            _require_disaggregated_overlap(rl, _gpu_placement, served=grpo_entry or teachers is not None)
+            _require_disaggregated_overlap(rl, _gpu_placement, served=served)
             if weight_relationship != manifest_relationship:
                 raise RuntimeError(
                     f"manifest/runtime placement drifted: manifest={manifest_relationship!r}, "
