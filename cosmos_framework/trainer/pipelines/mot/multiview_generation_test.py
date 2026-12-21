@@ -402,7 +402,7 @@ def test_batched_cfg_repeats_the_view_and_pose_fields_on_the_doubled_forward(
     batch for the one doubled forward of ``use_batched_cfg``; a hint-less multiview sample takes that fast path (no control
     postprocess), so the doubled data keeps its view counts, rig view ids and the pose action's view count, and the result
     is the sequential one."""
-    pose = _pose()
+    pose = {**_pose(), "action_stream_view_index": [1, 1]}
     (sequential,) = _generate(_pose_executor(tmp_path), multiview=[_pose_entry(pose)])
     (tmp_path / "batched").mkdir()
     executor = _pose_executor(tmp_path / "batched")
@@ -421,6 +421,7 @@ def test_batched_cfg_repeats_the_view_and_pose_fields_on_the_doubled_forward(
         assert data.num_views_per_vision_item == [V, V]
         assert [ids.tolist() for ids in data.vision_view_ids] == [CAMERA_IDS, CAMERA_IDS]
         assert data.num_views_per_action_item == [V, V]
+        assert data.action_stream_views == [(1, 1), (1, 1)]
     assert torch.equal(batched, sequential)
     # helper level: the lists repeat (also the rotary CaPE poses of a sensor-rig sample), an absent one stays absent
     assert mg.doubled_multiview_data_fields(forwards[0][1])["num_views_per_action_item"] == [V] * 4
@@ -435,7 +436,9 @@ def test_batched_cfg_repeats_the_view_and_pose_fields_on_the_doubled_forward(
         "num_views_per_vision_item": None,
         "vision_view_ids": None,
         "num_views_per_action_item": None,
+        "action_stream_views": None,
         "rotary_cape_poses_per_sample": None,
+        "camera_pose_sets": None,
         "sample_has_sensor_layout": None,
     }
 
@@ -472,3 +475,56 @@ def test_latent_frames_and_request_helpers() -> None:
         mg.multiview_requests([_multiview(), None], count=2, controls=None)
     with pytest.raises(ValueError, match="must be positive"):
         mg.multiview_requests([_multiview(num_views=0)], count=1, controls=None)
+
+
+def test_stream_count_and_mount_order_survive_cfg_with_ordinary_camera_actions() -> None:
+    wrist = {**_pose(rows=3 * (F - 1)), "action_stream_view_index": [0, 1, 1]}
+    requests = [mg._request(_pose_entry(pose)) for pose in (wrist, _pose())]
+    data = GenerationDataClean(
+        batch_size=2, is_image_batch=False, fps_vision=[24.0, 24.0], x0_tokens_vision=[torch.zeros(1), torch.zeros(1)]
+    )
+    data = mg.with_multiview_data(data, requests, num_view_embeddings=0)
+    fields = mg.doubled_multiview_data_fields(data)
+    assert fields["num_views_per_action_item"] == [3, 2, 3, 2]
+    assert fields["action_stream_views"] == [(0, 1, 1), (), (0, 1, 1), ()]
+
+
+@pytest.mark.parametrize("mounts", [None, (1, 0, 1)])
+def test_pose_cape_survives_generate_latents_and_batched_cfg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mounts: tuple[int, ...] | None
+) -> None:
+    from cosmos_framework.data.generator.conditioning.camera_pose_sets import CameraPoseConfig
+
+    executor = _pose_executor(tmp_path)
+    executor.pipeline.config.camera_pose = CameraPoseConfig(method="rotary_cape")
+    poses = torch.eye(4).repeat(V, 1, 1)
+    poses[1, 0, 3] = 1.75
+    blocks = V if mounts is None else len(mounts)
+    rows = blocks * (F - 1)
+    action = _pose(rows=rows)
+    if mounts is not None:
+        action["action_stream_view_index"] = mounts
+    entry = _pose_entry(action, camera_geometry={"camera_keys": ["front", "wrist"], "sample_cape_poses": poses})
+    velocity = executor.pipeline._velocity
+    forwards = []
+
+    def recording(items: Any, timestep: Any, tokens: Any, plans: Any, data: Any, *args: Any, **kwargs: Any) -> Any:
+        assert data.num_views_per_action_item == [blocks, blocks]
+        assert all(plan.condition_frame_indexes_action == list(range(rows)) for plan in plans)
+        forwards.append(data.camera_pose_sets)
+        return velocity(items, timestep, tokens, plans, data, *args, **kwargs)
+
+    monkeypatch.setattr(executor.pipeline, "_velocity", recording)
+    _generate(executor, multiview=[entry], use_batched_cfg=True)
+    assert len(forwards) == COMMON["num_steps"]
+    for pair in forwards:
+        assert len(pair) == 2
+        for pose in pair:
+            torch.testing.assert_close(pose.views, poses)
+            torch.testing.assert_close(pose.streams, poses if mounts is None else poses[list(mounts)])
+    if mounts is not None:
+        action["action"] = _pose()["action"]
+        with pytest.raises(ValueError, match=f"need {rows}"):
+            _generate(executor, multiview=[entry], use_batched_cfg=True)
+    with pytest.raises(ValueError, match="require camera_geometry"):
+        _generate(executor, multiview=[_pose_entry(_pose())], use_batched_cfg=True)

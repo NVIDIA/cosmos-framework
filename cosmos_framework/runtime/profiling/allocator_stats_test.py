@@ -12,9 +12,13 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-import wandb
 
 from cosmos_framework.runtime.profiling import allocator_stats
+
+try:
+    import wandb
+except ImportError:
+    wandb = SimpleNamespace(run=None, log=Mock(), define_metric=Mock())  # type: ignore[assignment]
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
@@ -40,6 +44,7 @@ def cuda_stats(monkeypatch: pytest.MonkeyPatch) -> Generator[dict[str, int], Non
 
     monkeypatch.setattr(torch.cuda, "current_device", Mock(return_value=0))
     monkeypatch.setattr(torch.cuda, "memory_stats", snapshot)
+    monkeypatch.setattr(allocator_stats, "wandb", wandb)
     monkeypatch.setattr(wandb, "run", None)
     monkeypatch.delenv("SLURM_JOB_ID", raising=False)
     perf_counter = Mock(side_effect=AssertionError("Allocator diagnostics must reuse TrainingTimer readings"))

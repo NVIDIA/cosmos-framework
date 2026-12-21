@@ -35,6 +35,16 @@ DEFAULT_CAPTION_PREFIXES: Final[dict[str, str]] = {
 _TIMESTAMP: re.Pattern[str] = re.compile(r"\[\s*\d+(?:\.\d+)?\s*s?\s*[-–—]\s*\d+(?:\.\d+)?\s*s?\s*\]", re.IGNORECASE)
 
 
+def format_sample_rig_caption(caption: Caption, camera_keys: Sequence[str], *, view_key: str | None = None) -> str:
+    """Describe sampled cameras without inventing a domain, mount type or calibration."""
+    if view_key is not None and view_key not in camera_keys:
+        raise ValueError("A per-view caption must name one of the sampled cameras")
+    header = f"Synchronized camera views ({len(camera_keys)}): " + ", ".join(camera_keys) + "."
+    scope = "" if view_key is None else f"Caption for camera {view_key}:\n"
+    text = caption if isinstance(caption, str) else json.dumps(caption)
+    return f"{header}\n{scope}{text}"
+
+
 def format_camera_pose_caption(caption: Caption, *, available: bool) -> str:
     """Describe usable pose conditioning without changing the original caption body."""
     status = "available" if available else "unavailable"

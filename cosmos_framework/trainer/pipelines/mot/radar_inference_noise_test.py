@@ -14,6 +14,7 @@ import torch
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
+from cosmos_framework.configs.base.defaults.multiview_attention import MultiviewAttentionConfig
 from cosmos_framework.data.generator.conditioning.data_and_condition import GenerationDataClean
 from cosmos_framework.data.sequence_packing import SequencePlan
 from cosmos_framework.runtime.device import arch_invariant_rand
@@ -65,7 +66,12 @@ def _noise(
             input_video_key="video",
             input_image_key="images",
             input_caption_key="ai_caption",
-            config=SimpleNamespace(action_gen=False, sound_gen=False, radar_independent_inference_noise=independent),
+            config=SimpleNamespace(
+                action_gen=False,
+                sound_gen=False,
+                radar_independent_inference_noise=independent,
+                multiview_attention=MultiviewAttentionConfig(),
+            ),
             tensor_kwargs_fp32={"dtype": torch.float32, "device": "cpu"},
             get_data_and_condition=MagicMock(return_value=clean),
             _release_inference_raw_vision=MagicMock(),

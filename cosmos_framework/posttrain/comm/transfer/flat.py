@@ -67,12 +67,12 @@ def flat_nbytes(plan: list) -> int:
     return off + _aligned(nbytes)
 
 
-def flat_nbytes_for_manifest(entries: list) -> int:
-    """Bytes a bucket will occupy, computed from METADATA ONLY — no tensors required.
+def flat_plan_for_manifest(entries: list) -> list[tuple[str, tuple, str, int, int]]:
+    """`flat_plan` computed from METADATA ONLY — no tensors required.
 
-    Used at bind to size the staging buffer before any bucket has been materialized. Shares
-    `_aligned` with `flat_plan`, so the sizing and the packing cannot drift: an over-tight
-    size here would surface later as a `pack` "buffer too small" mid-sync.
+    Lets a producer lay out a bucket before it exists, so a collective can write straight into
+    the buffer `pack` would have filled. Shares `_aligned` with `flat_plan`, so the layout a
+    receiver carves with is the one the producer wrote.
 
     Derives each element size from the dtype itself rather than reusing
     `weight_transfer._dtype_bytes`, which is a 2/4/8 heuristic on the dtype string — and
@@ -82,16 +82,33 @@ def flat_nbytes_for_manifest(entries: list) -> int:
         entries: `[(name, shape, dtype_str), ...]` — one `bucket_plan` bucket.
 
     Returns:
-        Byte length the staging buffer needs for this bucket, including alignment padding.
+        `[(name, shape, dtype_str, byte_offset, nbytes), ...]` in sorted name order.
     """
-    total = 0
-    for _name, shape, dtype_str in entries:
+    plan, off = [], 0
+    for name, shape, dtype_str in sorted(entries, key=lambda entry: entry[0]):
         n = 1
         for d in shape:
             n *= d
         esize = torch.empty(0, dtype=getattr(torch, str(dtype_str).split(".")[-1])).element_size()
-        total += _aligned(n * esize)
-    return total
+        plan.append((name, tuple(shape), str(dtype_str), off, n * esize))
+        off += _aligned(n * esize)
+    return plan
+
+
+def flat_nbytes_for_manifest(entries: list) -> int:
+    """Bytes a bucket will occupy, computed from METADATA ONLY — no tensors required.
+
+    Used at bind to size the staging buffer before any bucket has been materialized. Shares its
+    layout with `flat_plan`, so the sizing and the packing cannot drift: an over-tight size here
+    would surface later as a `pack` "buffer too small" mid-sync.
+
+    Args:
+        entries: `[(name, shape, dtype_str), ...]` — one `bucket_plan` bucket.
+
+    Returns:
+        Byte length the staging buffer needs for this bucket, including alignment padding.
+    """
+    return flat_nbytes(flat_plan_for_manifest(entries))
 
 
 def pack(state: dict, plan: list, buf: Any) -> Any:

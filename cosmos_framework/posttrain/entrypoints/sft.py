@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 import time
 from dataclasses import asdict
 from functools import partial
@@ -24,7 +25,7 @@ from cosmos_framework.posttrain.utils.log import info0
 
 # Which native families seat SFT is declared by the family beside its builder (``model/sft_source.py``):
 # today ``model/qwen3_vl.py`` registers Qwen3-VL / Qwen3-VL-MoE, built through the same
-# policy adapter the online algorithms train. The HF backend keeps refusing MoE VLMs (``model/hf.py::_is_moe_vlm``), so
+# policy adapter the online algorithms train. The HF backend keeps refusing MoE VLMs (``model/hf.py::HFModel.__init__``), so
 # a Qwen3-VL-MoE base reaches the SFT objective only through a registered native builder.
 
 
@@ -96,13 +97,15 @@ def validate_config_structure(config: Any) -> SFTConfig:
     The row validator (``scripts/validate_sft_rows.py``) runs this alone and reports each selected source's
     availability as that split's load refusal instead of raising, so one unavailable split never hides the other.
     """
-    from cosmos_framework.utils.lazy_config import instantiate
+    from cosmos_framework.configs.core import instantiate
+    from cosmos_framework.posttrain.config.build import require_no_context_parallel
 
     if getattr(config.grid, "gpu_node_domains", None):
         raise ValueError("SFT local/torchrun placement does not support grid.gpu_node_domains")
     if config.grid.backend != "local" or config.grid.grouping != "single":
         raise ValueError("SFT currently supports local/torchrun with grid.grouping='single' only")
     sft_policy_source(config)
+    require_no_context_parallel(config, "SFT")
     rl = instantiate(config.rl)
     # ``SFTConfig.__post_init__`` judges ``mask_think_opener=True`` by the typed ``serve_contract`` field for every source
     # of the value (the recipe variant, a YAML, a ``--`` override).
@@ -136,12 +139,21 @@ def validate_config(config: Any) -> SFTConfig:
 
     rl = validate_config_structure(config)
     refuse_rounding_or_unavailable_optimizer(config, rl.optimizer)
+    if rl.chat_template:
+        from pathlib import Path
+
+        tpath = Path(rl.chat_template).expanduser()
+        if not tpath.is_file():
+            raise FileNotFoundError(f"SFT chat_template file does not exist: {rl.chat_template}")
+        if not tpath.read_text(encoding="utf-8").strip():
+            raise ValueError(f"SFT chat_template file is empty: {rl.chat_template}")
     for data in enabled_sources(rl):
         require_source_available(data)
     return rl
 
 
 def build_trainer(config: Any, rl: SFTConfig, data: Any, validation: Any | None, checkpoint: Any) -> Any:
+    from cosmos_framework.runtime.launch import process as launch_process
     from cosmos_framework.posttrain.algorithm.sft import make_objective
     from cosmos_framework.posttrain.config.build import (
         build_backbone,
@@ -149,8 +161,9 @@ def build_trainer(config: Any, rl: SFTConfig, data: Any, validation: Any | None,
         build_sft_lr_scheduler,
         resolve_precision,
     )
+    from cosmos_framework.posttrain.control.continuation import preflight_resume_identity, sft_continuation_identity
     from cosmos_framework.posttrain.data.packer.sft import build_sft_packer
-    from cosmos_framework.posttrain.roles.trainer.llm import LLMTrainer
+    from cosmos_framework.posttrain.roles.trainer.factory import backend_objective_identity, causal_trainer_type
     from cosmos_framework.posttrain.roles.trainer.validation.sft import evaluate_sft_batch
     from cosmos_framework.posttrain.roles.trainer.validation.state import ValidationState
     from cosmos_framework.posttrain.utils.dist import run_rank_converged, world_size_or_1
@@ -164,6 +177,8 @@ def build_trainer(config: Any, rl: SFTConfig, data: Any, validation: Any | None,
             processor_kwargs=rl.processor_kwargs,
             trust_remote_code=trust_remote_code,
             mask_think_opener=rl.mask_think_opener,
+            mask_inserted_reasoning_prefix=rl.mask_inserted_reasoning_prefix,
+            chat_template=rl.chat_template,
         ),
         "SFT tokenizer/processor setup",
     )
@@ -173,7 +188,16 @@ def build_trainer(config: Any, rl: SFTConfig, data: Any, validation: Any | None,
         moe_lbl_coeff=rl.moe_lbl_coeff,
         moe_lbl_method=rl.moe_lbl_method,
         serve_contract=rl.serve_contract,
+        ce_backend=rl.ce_backend,
+        fused_ce_chunk_size=rl.fused_ce_chunk_size,
     )
+    if rl.ce_backend == "fused":
+        from cosmos_framework.posttrain.model.fused_ce import enable_fused_ce, require_fused_ce_runtime
+
+        # Refuse a missing Liger before the model loads. Its version is logged, not bound: a patch-level image
+        # update must not block exact resume.
+        liger = require_fused_ce_runtime()
+        info0(f"SFT fused CE: chunk_size={rl.fused_ce_chunk_size} liger-kernel={liger}")
     objective.identity = {
         **objective.identity,
         "training_source": data.source_fingerprint,
@@ -181,46 +205,15 @@ def build_trainer(config: Any, rl: SFTConfig, data: Any, validation: Any | None,
         "grad_accum": rl.grad_accum,
         "dp_world": world_size_or_1(),
         "precision": asdict(resolve_precision(config)),
+        **({"single_epoch": True} if rl.single_epoch else {}),
     }
-    misc.set_random_seed(seed=rl.seed, by_rank=False)
-    model = build_backbone(config)
-    optimizer = build_optimizer(model.net, rl.optimizer)
-    groups = []
-    for index, group in enumerate(optimizer.param_groups):
-        lr = group["lr"]
-        lr = float(lr.item()) if hasattr(lr, "item") else float(lr)
-        groups.append(
-            f"{group.get('name', f'group{index}')}: n={len(group['params'])} "
-            f"wd={group.get('weight_decay', rl.optimizer.weight_decay):g} lr={lr:.3e}"
-        )
-    info0(
-        f"SFT optimizer {type(optimizer).__name__}: {len(groups)} group(s) [{'; '.join(groups)}]; "
-        f"decay_groups={rl.optimizer.decay_groups!r} lr_multipliers={rl.optimizer.lr_multipliers}"
+    continuation = sft_continuation_identity(
+        config,
+        rl,
+        training_source=data.source_fingerprint,
+        validation_source=None if validation is None else validation.source_fingerprint,
+        world_size=world_size_or_1(),
     )
-    trainer = LLMTrainer(
-        model,
-        objective,
-        optimizer,
-        grad_accum=rl.grad_accum,
-        n_mini=1,
-        max_grad_norm=rl.optimizer.grad_clip_norm,
-        lr_scheduler=build_sft_lr_scheduler(optimizer, rl.optimizer, rl.lr_schedule, rl.max_steps),
-        force_finite_grads=rl.optimizer.force_finite_grads,
-        require_gradients=True,
-        checkpoint_manager=checkpoint.manager,
-        validation_state=ValidationState(),
-        objective_evaluator=evaluate_sft_batch,
-    )
-    # Exact resume replaces this rank-local stream with the checkpoint's RNG state.
-    misc.set_random_seed(seed=rl.seed, by_rank=True)
-    if checkpoint.resume_checkpoint:
-        restored = checkpoint.load_trainer_and_component(trainer, "data")
-        if restored is None or restored[1] is None:
-            raise ValueError("exact SFT resume requires a data cursor component")
-        run_rank_converged(lambda: data.load_state_dict(restored[1]), "SFT cursor restore")
-        provenance = trainer.loaded_checkpoint_provenance()
-        if provenance is not None:
-            data.set_loaded_checkpoint_provenance(provenance)
     validation_identity: dict[str, Any] = {"enabled": False}
     if validation is not None:
         validation_identity = {
@@ -236,6 +229,60 @@ def build_trainer(config: Any, rl: SFTConfig, data: Any, validation: Any | None,
                 "train_total_steps": rl.max_steps,
             },
         }
+    if checkpoint.resume_checkpoint:
+        # Refuse a checkpoint this run cannot continue before the policy is allocated; the trainer's own
+        # restore repeats every check (objective, continuation, validation journal) and stays authoritative.
+        run_rank_converged(
+            lambda: preflight_resume_identity(
+                checkpoint.resume_checkpoint,
+                objective_identity={**objective.identity, **backend_objective_identity(rl.trainer_backend)},
+                continuation_identity=continuation,
+                validation_identity=validation_identity,
+            ),
+            "SFT resume identity preflight",
+        )
+    launch_process.set_random_seed(seed=rl.seed, by_rank=False)
+    model = build_backbone(config)
+    if rl.ce_backend == "fused":
+        enable_fused_ce(model)
+    optimizer = build_optimizer(model.net, rl.optimizer)
+    groups = []
+    for index, group in enumerate(optimizer.param_groups):
+        lr = group["lr"]
+        lr = float(lr.item()) if hasattr(lr, "item") else float(lr)
+        groups.append(
+            f"{group.get('name', f'group{index}')}: n={len(group['params'])} "
+            f"wd={group.get('weight_decay', rl.optimizer.weight_decay):g} lr={lr:.3e}"
+        )
+    info0(
+        f"SFT optimizer {type(optimizer).__name__}: {len(groups)} group(s) [{'; '.join(groups)}]; "
+        f"decay_groups={rl.optimizer.decay_groups!r} lr_multipliers={rl.optimizer.lr_multipliers}"
+    )
+    trainer = causal_trainer_type(rl.trainer_backend)(
+        model,
+        objective,
+        optimizer,
+        grad_accum=rl.grad_accum,
+        n_mini=1,
+        max_grad_norm=rl.optimizer.grad_clip_norm,
+        lr_scheduler=build_sft_lr_scheduler(optimizer, rl.optimizer, rl.lr_schedule, rl.max_steps),
+        force_finite_grads=rl.optimizer.force_finite_grads,
+        require_gradients=True,
+        checkpoint_manager=checkpoint.manager,
+        validation_state=ValidationState(),
+        objective_evaluator=evaluate_sft_batch,
+        continuation_identity=continuation,
+    )
+    # Exact resume replaces this rank-local stream with the checkpoint's RNG state.
+    launch_process.set_random_seed(seed=rl.seed, by_rank=True)
+    if checkpoint.resume_checkpoint:
+        restored = checkpoint.load_trainer_and_component(trainer, "data")
+        if restored is None or restored[1] is None:
+            raise ValueError("exact SFT resume requires a data cursor component")
+        run_rank_converged(lambda: data.load_state_dict(restored[1]), "SFT cursor restore")
+        provenance = trainer.loaded_checkpoint_provenance()
+        if provenance is not None:
+            data.set_loaded_checkpoint_provenance(provenance)
     trainer.configure_validation(validation_identity)
     return trainer
 
@@ -262,6 +309,7 @@ def held_out_census(data: Any, validation: Any) -> dict[str, Any]:
 
 def make_setup(config_path: str, opts: list[str]) -> Any:
     def setup() -> dict[str, Any]:
+        from cosmos_framework.configs.base.config import load_config
         from cosmos_framework.posttrain.control.checkpointing import CheckpointLifecycle
         from cosmos_framework.posttrain.roles.env.sft import build_sft_env
         from cosmos_framework.posttrain.utils.dist import rank_identical, rank_or_0, run_rank_converged, world_size_or_1
@@ -277,6 +325,20 @@ def make_setup(config_path: str, opts: list[str]) -> Any:
         coordinates = {"rank": rank_or_0(), "world_size": world_size_or_1()}
         data = run_rank_converged(lambda: build_sft_env(rl.data, rl.seed, **coordinates), "SFT training source")
         rank_identical(data.source_fingerprint, "SFT training source identity")
+        if getattr(rl, "single_epoch", False):
+
+            def _check_single_epoch() -> int:
+                total_micros = data.remaining_single_epoch_microbatches(rl.micro_batch_size)
+                available_steps = math.ceil(total_micros / rl.grad_accum)
+                if rl.max_steps > available_steps:
+                    raise ValueError(
+                        f"SFT single_epoch source provides {available_steps} update(s) "
+                        f"({total_micros} microbatches at grad_accum={rl.grad_accum}), less than rl.max_steps={rl.max_steps}"
+                    )
+                return total_micros
+
+            total_micros = run_rank_converged(_check_single_epoch, "SFT single_epoch horizon preflight")
+            rank_identical(total_micros, "SFT single_epoch microbatch count")
         validation = None
         if rl.validation.enabled:
             validation = run_rank_converged(
@@ -303,12 +365,23 @@ def make_setup(config_path: str, opts: list[str]) -> Any:
 
 def train_step(data: Any, policy: Any, rl: SFTConfig) -> dict[str, Any]:
     from cosmos_framework.posttrain.schema.metrics import SUMMED_TRAIN_COUNT_KEYS
+    from cosmos_framework.posttrain.utils.dist import rank_identical
     from cosmos_framework.posttrain.utils.report import merge_training_metric_window
 
+    if rl.single_epoch:
+        remaining = int(resolve(data.remaining_single_epoch_microbatches(rl.micro_batch_size)))
+        if remaining < 1:
+            raise RuntimeError("SFT single_epoch has no remaining microbatches to train")
+        n_micro = min(rl.grad_accum, remaining)
+        rank_identical(n_micro, "SFT accumulation window")
+        resolve(policy.set_accumulation_window(n_micro))
+    else:
+        n_micro = rl.grad_accum
+
     reports: list[dict[str, Any]] = []
-    for micro in range(rl.grad_accum):
+    for micro in range(n_micro):
         metrics = resolve(policy.train(data.get_samples(rl.micro_batch_size)))
-        expected = "applied" if micro == rl.grad_accum - 1 else "accumulating"
+        expected = "applied" if micro == n_micro - 1 else "accumulating"
         if metrics.get("optim/update_outcome") != expected:
             raise RuntimeError(
                 f"SFT rejected update at microbatch {micro}: {metrics.get('optim/skip_reason', metrics)}"
@@ -392,6 +465,7 @@ def _evaluate(
 
 
 def loop(units: dict[str, Any], config: Any, run_out_dir: str) -> dict[str, Any]:
+    from cosmos_framework.configs.core import instantiate
     from cosmos_framework.posttrain.control.checkpointing import CheckpointLifecycle
     from cosmos_framework.posttrain.control.termination import TerminationWatch
     from cosmos_framework.posttrain.control.validation import ValidationSchedule
@@ -455,6 +529,9 @@ def loop(units: dict[str, Any], config: Any, run_out_dir: str) -> dict[str, Any]
             final_loss = float(metrics["train/loss_avg"])
             if not math.isfinite(final_loss):
                 raise RuntimeError("SFT applied a non-finite update")
+            # The trainer ranks commit a save whose shards the background writer finished at the top of this
+            # step's `train`; the coordinator credits it only now that they have (`rl.save_async`, framework store).
+            checkpoints.poll_commits()
             metrics["timer/e2e_step_s"] = time.monotonic() - began
             if "train/grad_clipped" in metrics:
                 # The share of this run's updates the clip has set the step size of, so far, across attempts.
@@ -481,7 +558,15 @@ def loop(units: dict[str, Any], config: Any, run_out_dir: str) -> dict[str, Any]
                     info0(f"termination trigger ({stopped}) — already checkpointed, exiting")
                 return {"final_step": final_step, "preempted": stopped}
     finally:
-        finish_best_effort(reporters, failed_reporters=failures)
+        try:
+            if sys.exc_info()[1] is None:
+                # The last save (horizon, emergency, or a validation checkpoint deferred by the termination trigger)
+                # may still be in the background writer: make it durable and credit it while the trainer is resident,
+                # before the reporters close (the teardown drain in `run` would commit it unobserved). Its failure is
+                # the run's failure; the reporters still close.
+                checkpoints.commit_pending()
+        finally:
+            finish_best_effort(reporters, failed_reporters=failures)
     return {"start": start, "final_step": final_step, "final_loss": final_loss}
 
 

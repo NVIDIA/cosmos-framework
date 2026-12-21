@@ -14,42 +14,8 @@ from cosmos_framework.posttrain.config.rl import (
     DatasetConfig,
     DPOConfig,
     GRPOConfig,
-    OptimizerConfig,
-    PreferenceEnvConfig,
-    RolloutConfig,
     RunConfig,
 )
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_objective_knobs_are_flat_beside_group_size() -> None:
-    # FLAT, not nested under an "algo" object. An earlier draft had a GRPOAlgoConfig holding these,
-    # which was incoherent twice over: it contained no GRPO-specific field (epsilon/kl_beta/
-    # mu_iterations are the PPO-family surrogate that GRPO inherits), while `group_size` — the one
-    # parameter that makes GRPO group-relative — sat OUTSIDE it. cosmos-rl keeps them flat under
-    # [train.train_policy] for the same reason.
-    c = GRPOConfig()
-    assert (c.epsilon_low, c.epsilon_high) == (0.2, 0.2)
-    assert c.kl_beta == 0.0 and c.mu_iterations == 1
-    # min_filter_prefix_tokens defaults to None = shared-prefix filtering OFF (cosmos-rl default)
-    assert c.temperature == 1.0 and c.min_filter_prefix_tokens is None
-    assert c.group_size == 8 and c.batch_per_replica == 32  # main's loop knobs, same level
-    assert not hasattr(c, "algo"), "objective knobs must stay flat, not nested under `algo`"
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_data_source_slot_matches_dpo() -> None:
-    d = DatasetConfig()
-    assert d.shuffle is False  # nothing set ⇒ v0 built-in source
-    assert d.name == "" and d.subset == "" and d.split == "train"
-    assert d.path == "" and d.prompt_column == "" and d.response_column == ""
-    # Same slot name as DPOConfig.data, so both algorithms expose their source at rl.data
-    # (types differ per algorithm: DatasetConfig here, PreferenceEnvConfig for DPO).
-    assert isinstance(GRPOConfig().data, DatasetConfig)
-    assert isinstance(DPOConfig().data, PreferenceEnvConfig)
-    assert not hasattr(GRPOConfig(), "dataset"), "slot is `data`, aligned with DPO"
 
 
 @pytest.mark.L0
@@ -95,13 +61,6 @@ def test_prompt_source_guards() -> None:
 
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_additive_fields() -> None:
-    assert OptimizerConfig().warmup_steps == 0
-    assert HFModelConfig().fsdp_reduce_dtype == "float32"
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
 def test_export_fields_live_on_runconfig_not_the_model_spec() -> None:
     # Exporting is an OUTPUT concern with the run's lifetime, so it sits beside save_every /
     # checkpoint_format on RunConfig — not on HFModelConfig, which specifies how weights are LOADED.
@@ -140,19 +99,6 @@ def test_grpo_guards() -> None:
     assert GRPOConfig(mu_iterations=1).mu_iterations == 1
     with pytest.raises(ValueError, match="kl_beta must be >= 0"):
         GRPOConfig(kl_beta=-0.1)
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_dual_temperature_is_not_auto_synced() -> None:
-    # Two distinct temperatures: rollout SAMPLING (RolloutConfig, top-level `config.rollout`) vs
-    # policy-loss LOGIT (here). They remain independently configured; bind-time validation rejects
-    # a mismatch for on-policy GRPO instead of silently coupling the fields (the reference uses 0.9
-    # for each). Pinned so a future alias cannot hide which semantic field a recipe selected.
-    assert RolloutConfig().temperature == 1.0
-    assert GRPOConfig().temperature == 1.0
-    c = GRPOConfig(temperature=0.9)
-    assert RolloutConfig().temperature == 1.0  # unchanged — no hidden coupling
 
 
 @pytest.mark.L0

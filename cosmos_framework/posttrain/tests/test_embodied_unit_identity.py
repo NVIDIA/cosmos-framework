@@ -128,13 +128,13 @@ def test_the_refusal_names_where_the_bad_value_is():
         identity.digest({"outer": [{}, {"inner": float("nan")}]})
 
 
-def test_the_identity_module_needs_nothing_but_the_standard_library():
+def test_the_identity_module_needs_nothing_but_the_standard_library() -> None:
     """The reason it is a separate module from ``utils/identity.py``, asserted not asserted-in-prose.
 
-    ``utils.identity`` implements the same rule but imports torch, attrs and omegaconf, none of
-    which exist in the BEHAVIOR-1K container. If this module ever grows one of those imports the
-    simulator surface stops loading -- in the sim venv, not here -- so the check has to be an
-    import-closure measurement rather than a source grep.
+    ``utils.identity`` implements the same rule but eagerly imports attrs and omegaconf, neither
+    of which exists in the BEHAVIOR-1K container; torch is deferred to training-config projection.
+    If this module ever grows one of those imports the simulator surface stops loading -- in the
+    sim venv, not here -- so the check has to be an import-closure measurement rather than a source grep.
     """
     code = (
         "import sys, json;"
@@ -151,8 +151,8 @@ def test_the_identity_module_needs_nothing_but_the_standard_library():
     assert third_party == ["projects"], f"schema.identity pulled in {third_party}"
 
 
-def test_that_dependency_check_can_actually_fail():
-    """The positive control. Same measurement against a module that DOES import torch."""
+def test_that_dependency_check_can_actually_fail() -> None:
+    """The positive control. Same measurement against a module that eagerly imports attrs and omegaconf."""
     code = (
         "import sys, json;"
         "before = set(sys.modules);"
@@ -162,4 +162,6 @@ def test_that_dependency_check_can_actually_fail():
     )
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     third_party = json.loads(out.stdout.strip().splitlines()[-1])
-    assert "torch" in third_party, f"utils.identity was expected to be heavy; got {third_party}"
+    assert {"attrs", "omegaconf"} <= set(third_party), (
+        f"utils.identity was expected to import attrs and omegaconf; got {third_party}"
+    )

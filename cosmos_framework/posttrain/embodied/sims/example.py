@@ -7,7 +7,7 @@ implement two Protocols -- :class:`sim.Simulator` and :class:`sim.SimSession` --
 class under a name, and :func:`driver.run_unit` drives it. Nothing else about the framework
 has to change, and nothing here imports Ray, torch or a config system.
 
-`the external simulator backend` is the same two Protocols over Isaac Sim 5.1 + OmniGibson.
+`the Behavior1K runtime` is the same two Protocols over Isaac Sim 5.1 + OmniGibson.
 
 Run it::
 
@@ -37,6 +37,7 @@ from cosmos_framework.posttrain.embodied.embodiment import (
     to_sim_obs,
 )
 from cosmos_framework.posttrain.embodied.registry import register_sim
+from cosmos_framework.posttrain.embodied.rollouts.zero import ZeroRollout
 from cosmos_framework.posttrain.embodied.sim import SimCapabilities, SimProtocolError, StepOut
 from cosmos_framework.posttrain.embodied.unit import EpisodeKey, Outcome, WorkUnit
 
@@ -267,30 +268,6 @@ class ExampleSimulator:
 register_sim("example", ExampleSimulator)
 
 
-class ZeroRollout:
-    """The smallest thing that satisfies :class:`rollout.Rollout`.
-
-    A real one loads a checkpoint and returns an action CHUNK per observation; the driver
-    consumes ``horizon`` actions per query, which is why the seam is a chunk and not a step.
-    """
-
-    def __init__(self, action_dim: int, horizon: int = 1) -> None:
-        self._dim, self._horizon = action_dim, horizon
-
-    def act(self, obs_batch):
-        return [np.zeros((self._horizon, self._dim), dtype=np.float32) for _ in obs_batch]
-
-    def describe(self):
-        from cosmos_framework.posttrain.embodied.rollout import RolloutInfo
-
-        return RolloutInfo(
-            name="zero",
-            action_dim=self._dim,
-            horizon=self._horizon,
-            embodiment=EXAMPLE_EMBODIMENT.name,
-        )
-
-
 def _main(argv=None) -> int:
     """Bring a simulator up, run a unit through the real loop, print what came back.
 
@@ -342,7 +319,7 @@ def _main(argv=None) -> int:
         est_minutes=0.1,
     )
 
-    result = run_unit(unit, sim, ZeroRollout(emb.action_dim), build_sink("null"), emb)
+    result = run_unit(unit, sim, ZeroRollout(emb.action_dim, embodiment=emb.name), build_sink("null"), emb)
 
     print(f"[example] unit={result.unit_id} wall={result.wall_s:.2f}s boot={result.boot_s:.2f}s")
     for ep in result.episodes:

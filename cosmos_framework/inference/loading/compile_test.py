@@ -61,6 +61,19 @@ def test_multi_rank_mesh_drops_requested_graphs_with_one_warning_naming_the_degr
     assert "as the original setup did silently" in warnings[0]
 
 
+@pytest.mark.parametrize("supported", [True, False])
+def test_expert_parallel_graph_mask_survives_device_probe(monkeypatch: pytest.MonkeyPatch, supported: bool) -> None:
+    def probe(device: str, *, scope: str) -> bool:
+        assert device == "cuda:1"
+        return supported
+
+    monkeypatch.setattr(compile_module, "warn_if_triton_ptxas_unsupported", probe)
+    config, warnings = _translate(monkeypatch, use_cuda_graphs=True, ep_size=2, device="cuda:1")
+    assert config.enabled is supported
+    assert not config.use_cuda_graphs
+    assert len(warnings) == 1 and "ep_size=2" in warnings[0]
+
+
 def test_compile_config_carries_cuda_graph_scope(monkeypatch: pytest.MonkeyPatch) -> None:
     """The original translation's own test (packages/cosmos3/cosmos3/inference_test.py:389-408 at 06f0163425b):
     the CLI's cuda_graph_scope reaches CompileConfig unchanged; the setup_args namespace became keywords."""
@@ -187,6 +200,7 @@ def test_triton_ptxas_fallback_disables_compile_graphs_and_ar_mode(
         use_torch_compile=use_torch_compile,
         use_cuda_graphs=True,
         ar_post_saturation_mode=ar_mode,
+        device="cuda:0",
     )
     assert (config.enabled, config.use_cuda_graphs, config.ar_post_saturation_mode) == (False, False, "default")
 
@@ -198,6 +212,36 @@ def test_triton_ptxas_fallback_skips_probe_when_compilation_not_requested(monkey
         lambda *args, **kwargs: pytest.fail("must not probe when compilation is not requested"),
     )
     config, _ = _translate(
-        monkeypatch, use_torch_compile=False, use_cuda_graphs=True, ar_post_saturation_mode="default"
+        monkeypatch,
+        use_torch_compile=False,
+        use_cuda_graphs=True,
+        ar_post_saturation_mode="default",
+        device="cuda:0",
     )
     assert (config.enabled, config.use_cuda_graphs, config.ar_post_saturation_mode) == (False, True, "default")
+
+
+def test_compile_config_from_switches_probes_selected_device_not_ambient_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probed_devices: list[Any] = []
+
+    def fake_warn(device: Any = None, *, scope: str) -> bool:
+        probed_devices.append(device)
+        return device == "cuda:1"
+
+    monkeypatch.setattr(compile_module, "warn_if_triton_ptxas_unsupported", fake_warn)
+    # Without an explicit device, compile_config_from_switches defers the probe to the receiver (load_mot_inference)
+    # rather than disabling compilation based on an unrelated current CUDA device.
+    deferred, _ = _translate(monkeypatch, use_torch_compile=True, use_cuda_graphs=True)
+    assert probed_devices == []
+    assert (deferred.enabled, deferred.use_cuda_graphs) == (True, True)
+    resolved = compile_module.apply_triton_ptxas_compile_fallback(deferred, device="cuda:1")
+    assert probed_devices == ["cuda:1"]
+    assert (resolved.enabled, resolved.use_cuda_graphs) == (True, True)
+
+    # When the caller supplies the target device directly (e.g. Inferencer.device="cuda:1"), only that device is probed.
+    probed_devices.clear()
+    direct, _ = _translate(monkeypatch, use_torch_compile=True, use_cuda_graphs=True, device="cuda:1")
+    assert probed_devices == ["cuda:1"]
+    assert (direct.enabled, direct.use_cuda_graphs) == (True, True)

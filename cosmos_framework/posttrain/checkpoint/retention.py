@@ -9,7 +9,8 @@ import shutil
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from cosmos_framework.posttrain.checkpoint.archive.marker import marker_covers
+from cosmos_framework.checkpoint import retention as framework_retention
+from cosmos_framework.posttrain.checkpoint.archive.marker import marker_covers, read_marker
 from cosmos_framework.posttrain.checkpoint.archive.reader import (
     ArchiveNotVerifiedError,
     bound_marker,
@@ -35,22 +36,42 @@ def _rank() -> int:
     return dist.get_rank() if dist.is_initialized() else 0
 
 
-def prune_local_iterations(ckpt_root: str, keep_last: int, *, require_uploaded: bool = False) -> None:
-    """Delete old iteration directories without removing latest or the only archive copy."""
-    import shutil
+def _archived(path: str, upload: Mapping[str, Any] | None) -> bool:
+    """Whether ``path`` may lose local bytes: nothing is archived, or its marker is the completion marker
+    ``archive_checkpoint`` writes last for this run's own destination. A legacy marker, or one naming another
+    destination (a run that shared its prefix), proves nothing about this checkpoint's remote copy."""
+    if upload is None:
+        return True
+    marker = read_marker(path)
+    destination = object_store.upload_destination_identity(dict(upload), os.path.basename(path))
+    return marker is not None and not marker.legacy and marker.destination == destination
 
+
+def _archive_gate(upload: Mapping[str, Any] | None) -> Callable[[str], bool] | None:
+    """The per-directory archive gate the framework pruners take: posttrain's marker rule, or none without an upload."""
+    if upload is None:
+        return None
+    return lambda path: _archived(path, upload)
+
+
+def _latest_name(ckpt_root: str) -> str | None:
+    latest = latest_dir(ckpt_root)
+    return os.path.basename(latest) if latest else None
+
+
+def prune_local_iterations(ckpt_root: str, keep_last: int, *, upload: Mapping[str, Any] | None = None) -> None:
+    """Delete old iteration directories without removing latest or the only archive copy (``upload``).
+
+    A thin adapter over the framework's :func:`~cosmos_framework.checkpoint.retention.prune_iterations`
+    (rank 0 only, newest ``keep_last`` kept, the pointer's target protected); the archive gate stays posttrain's
+    destination-bound marker rule (:func:`_archived`). Like the posttrain pruner before it, every rank but 0 returns
+    without listing the directory.
+    """
     if _rank() != 0 or keep_last <= 0 or not os.path.isdir(ckpt_root):
         return
-    iterations = sorted(name for name in os.listdir(ckpt_root) if name.startswith("iter_"))
-    latest = latest_dir(ckpt_root)
-    latest_name = os.path.basename(latest) if latest else None
-    for name in iterations[:-keep_last]:
-        if name == latest_name:
-            continue
-        path = os.path.join(ckpt_root, name)
-        if require_uploaded and not os.path.isfile(os.path.join(path, ".uploaded")):
-            continue
-        shutil.rmtree(path)
+    framework_retention.prune_iterations(
+        ckpt_root, keep_last, latest=_latest_name(ckpt_root), archived=_archive_gate(upload)
+    )
 
 
 def keep_newest_iterations(keep_last: int) -> Callable[[list[str]], set[str]]:
@@ -67,37 +88,36 @@ def prune_local_optimizer_state(
     keep_last: int,
     keep_fn: Callable[[list[str]], set[str]] | None = None,
     *,
-    require_uploaded: bool = False,
+    upload: Mapping[str, Any] | None = None,
     optimizer_subdirs: tuple[str, ...] = ("",),
 ) -> None:
-    """Remove root-level or named-role optimizer components outside the retained set."""
-    import shutil
+    """Remove root-level or named-role optimizer components outside the retained set, archived first (``upload``).
 
+    A thin adapter over the framework's
+    :func:`~cosmos_framework.checkpoint.retention.prune_optimizer_state` (rank 0 only, ``optim.pt``
+    and ``optim/`` under each ``optimizer_subdirs`` entry, the pointer's target protected). A custom ``keep_fn``
+    (the seam for a score-based policy) names the iterations whose optimizer state is kept: they are passed as
+    protected names, with the newest iteration kept as well (the pointer's target, normally that same iteration, was
+    always kept; the newest differs from it only after a fallback resume). Every rank but 0 returns without listing
+    the directory or calling ``keep_fn``.
+    """
     if _rank() != 0 or not os.path.isdir(ckpt_root):
         return
-    if keep_fn is None:
-        if keep_last <= 0:
-            return
-        keep_fn = keep_newest_iterations(keep_last)
-    iterations = sorted(name for name in os.listdir(ckpt_root) if name.startswith("iter_"))
-    keep = set(keep_fn(list(iterations)))
-    latest = latest_dir(ckpt_root)
-    latest_name = os.path.basename(latest) if latest else None
-    for name in iterations:
-        # The authoritative resume target is protected even from a custom policy and from a newer
-        # DCP directory appearing while older async archive/retention work is finishing.
-        if name in keep or name == latest_name:
-            continue
-        if require_uploaded and not os.path.isfile(os.path.join(ckpt_root, name, ".uploaded")):
-            continue
-        for subdir in optimizer_subdirs:
-            component_root = os.path.join(ckpt_root, name, subdir) if subdir else os.path.join(ckpt_root, name)
-            consolidated = os.path.join(component_root, "optim.pt")
-            if os.path.isfile(consolidated):
-                os.remove(consolidated)
-            dcp_dir = os.path.join(component_root, "optim")
-            if os.path.isdir(dcp_dir):
-                shutil.rmtree(dcp_dir)
+    protected: set[str] = set()
+    if keep_fn is not None:
+        iterations = framework_retention.list_iterations(ckpt_root)
+        protected = set(keep_fn(list(iterations)))
+        keep_last = 1
+    elif keep_last <= 0:
+        return
+    framework_retention.prune_optimizer_state(
+        ckpt_root,
+        keep_last,
+        latest=_latest_name(ckpt_root),
+        archived=_archive_gate(upload),
+        protected=protected,
+        subdirs=optimizer_subdirs,
+    )
 
 
 def _payload_paths(manifest: Mapping[str, Any]) -> list[str]:

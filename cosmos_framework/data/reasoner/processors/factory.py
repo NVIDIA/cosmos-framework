@@ -7,8 +7,6 @@ import sys
 from types import SimpleNamespace
 from typing import Optional
 
-from transformers import PreTrainedTokenizerFast
-
 from cosmos_framework.data.reasoner.processors.base import BaseVLMProcessor
 from cosmos_framework.data.reasoner.processors.cosmos3_edge_processing import (
     is_cosmos3_edge_native_snapshot,
@@ -29,7 +27,7 @@ from cosmos_framework.data.reasoner.processors.tokenization_qwen2 import Qwen2To
 
 _VARIANT_TO_CREDENTIALS = {
     "s3": ("credentials/s3_training.secret", "bucket"),
-    "gcp": ("credentials/gcp_checkpoint.secret", "bucket"),
+    "gcp": ("credentials/<credential>.secret", "bucket"),
     # "hf" => no S3 backing store: pass empty credentials/bucket so the downloader
     # falls back to a direct HuggingFace Hub download (matches the legacy
     # ``download_tokenizer_files(model_name, "hf")`` behavior on origin/main, which
@@ -173,10 +171,6 @@ def build_processor(
     elif "Qwen/Qwen3-0.6B" in tokenizer_type:
         local_path = _download_llm_tokenizer(tokenizer_type, credentials, bucket, cache_dir)
         return LLMTokenizerProcessor(Qwen2Tokenizer.from_pretrained(local_path))
-    elif "Nemotron/NVIDIA-Nemotron-3-2B-BF16" in tokenizer_type:
-        local_path = _download_llm_tokenizer(tokenizer_type, credentials, bucket, cache_dir)
-        _patch_nemotron_llm_tokenizer_vision_tokens(local_path)
-        return LLMTokenizerProcessor(PreTrainedTokenizerFast.from_pretrained(local_path, trust_remote_code=True))
     else:
         raise ValueError(f"Tokenizer type {tokenizer_type} not supported")
 

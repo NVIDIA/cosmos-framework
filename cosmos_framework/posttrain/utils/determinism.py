@@ -1,15 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-"""The one determinism recipe for posttrain, so cross-run equivalence gates are provable.
+"""Best-effort deterministic-kernel settings for qualified posttrain equivalence gates.
 
 Hoisted verbatim from `tests/parity_cli._enable_determinism`, which `test_parity_cosmos3.py`
 already relies on for a bit-identical 8B loss on GB200 — this is the single source of truth;
 `parity_cli` now delegates here instead of carrying a second copy of the recipe.
 
-No `torch.compile` gate here because nothing on the GRPO path compiles today: the HF backend
-(`model.hf.HFModel`) has no compile toggle and the vLLM rollout defaults `enforce_eager=True`.
-(`parity_cli`'s `compile.enabled = False` targets the DPO diffusion backbone, which GRPO never
-builds.) A future compiled GRPO backend should gate on `RunConfig.deterministic`, as DPO does.
+The native policy's optimizer can compile its own kernels even when the model is eager.
+`rl.selective_determinism` is separate: the optimizer and attention plans own their local
+settings, so the global controls below remain untouched.
 """
 
 from __future__ import annotations
@@ -20,9 +19,10 @@ from cosmos_framework.posttrain.utils.log import info0
 
 
 def enable_determinism() -> None:
-    """Set PyTorch's determinism knobs so the loss is bit-exact across reruns on the same GPU and
-    torch build. Lifted from `tests/parity_cli._enable_determinism`, which `test_parity_cosmos3.py`
-    already relies on for a bit-identical 8B loss.
+    """Request PyTorch's deterministic kernels on the qualified GPU/runtime path.
+
+    Lifted from `tests/parity_cli._enable_determinism`. Warning-only operation and independent
+    rollout/reward state mean these settings alone do not guarantee bitwise loss or exact resume.
 
     MUST run before any CUDA / flash-attn init, in EVERY process that touches CUDA — the driver AND
     each Ray actor (separate processes that do not inherit the driver's `os.environ`). cuBLAS reads
@@ -43,7 +43,7 @@ def enable_determinism() -> None:
     if "PYTHONHASHSEED" not in os.environ:
         # Python fixes the hash seed at interpreter startup, so it must come from the launch env.
         # `info0` (not `print`) tags the line — this runs in every Ray actor process.
-        info0("[determinism] PYTHONHASHSEED unset — prepend PYTHONHASHSEED=42 for a fully bit-exact run")
+        info0("[determinism] PYTHONHASHSEED unset — prepend PYTHONHASHSEED=42 for deterministic hash ordering")
     if "CUBLAS_WORKSPACE_CONFIG" not in os.environ and torch.cuda.is_initialized():
         raise RuntimeError(
             "CUBLAS_WORKSPACE_CONFIG is unset and CUDA is already initialized: cuBLAS reads this "

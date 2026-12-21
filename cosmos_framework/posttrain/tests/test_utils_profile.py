@@ -7,7 +7,42 @@ from __future__ import annotations
 import pytest
 import torch
 
-from cosmos_framework.posttrain.utils.profile import GpuSpan
+from cosmos_framework.posttrain.utils import profile
+from cosmos_framework.posttrain.utils.profile import GpuSpan, ProfileRecord
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_timing_only_record_skips_memory_queries(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unexpected_memory_query() -> None:
+        pytest.fail("timing-only records must not query GPU memory")
+
+    monkeypatch.setattr(profile, "gpu_memory_used_mib", unexpected_memory_query)
+    monkeypatch.setattr(profile, "torch_memory_mib", unexpected_memory_query)
+    ticks = iter([10.0, 11.0, 12.0, 13.0, 14.0])
+    record = ProfileRecord("copy", enabled=True, memory=False, clock=lambda: next(ticks))
+    with record.phase("allocate"):
+        pass
+    record.checkpoint("submit")
+    message = record.emit(moved_mib=8.0)
+    assert message is not None
+    assert "allocate_s=1.000000" in message
+    assert "submit_s=3.000000" in message
+    assert "total_s=4.000000" in message
+    assert "moved_mib=8.000000" in message
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_disabled_record_never_reads_clock() -> None:
+    def unexpected_clock() -> float:
+        pytest.fail("disabled profiling must not read the clock")
+
+    record = ProfileRecord("copy", enabled=False, memory=False, clock=unexpected_clock)
+    with record.phase("allocate"):
+        pass
+    record.checkpoint("submit")
+    assert record.emit() is None
 
 
 @pytest.mark.L0

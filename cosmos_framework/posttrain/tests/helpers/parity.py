@@ -22,6 +22,7 @@ from __future__ import annotations
 import math
 import os
 import random
+import subprocess
 from collections.abc import Sequence
 from typing import Any, Callable
 
@@ -144,6 +145,25 @@ def assert_loss_parity(
     for i, (a, b) in enumerate(zip(losses, reference)):
         if not math.isclose(a, b, rel_tol=rtol, abs_tol=atol):
             raise AssertionError(f"loss parity: step {i} diverged: {a!r} vs reference {b!r} (rtol={rtol} atol={atol})")
+
+
+def run_launch(command: str, *, check: bool = True) -> subprocess.CompletedProcess[str]:
+    """Run a parity launch command once in a shell, capturing its text output.
+
+    Args:
+        command: Shell command line, normally a ``torchrun`` launch of a parity CLI.
+        check: Raise when the command exits nonzero.
+
+    Returns:
+        The completed process; its ``stdout``/``stderr`` carry the printed losses or verdict.
+
+    Raises:
+        RuntimeError: ``check`` is set and the command failed; the message carries its stderr.
+    """
+    result = subprocess.run(command, shell=True, capture_output=True, text=True, check=False)
+    if check and result.returncode != 0:
+        raise RuntimeError(f"{command!r} exited {result.returncode}: {result.stderr.strip()}")
+    return result
 
 
 def parse_printed_losses(output: str, expected_len: int) -> list[float]:

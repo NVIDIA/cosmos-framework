@@ -21,22 +21,24 @@ import json
 import math
 import os
 import statistics
+import time
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
+from cosmos_framework.posttrain.comm.weight_transfer import WEIGHT_SYNC_TIMING_ENV
 from cosmos_framework.posttrain.utils.entry import resolve_all, resolve_identical
 from cosmos_framework.posttrain.utils.log import logger
 
 if TYPE_CHECKING:
+    from cosmos_framework.posttrain.comm.weight_pairing import Cell
     from cosmos_framework.posttrain.roles.rollout.base import Rollout
     from cosmos_framework.posttrain.roles.trainer.base import TrainerProtocol
     from cosmos_framework.posttrain.workers.worker_group import WorkerGroup
 
-WEIGHT_SYNC_TIMING_ENV = "POSTTRAIN_PROFILE_WEIGHT_SYNC"
-
 
 def _distribution(values: list[float]) -> dict[str, float | int]:
     """Return latency statistics for one sample: ``p50_s`` is the median (the mean of the two middle
-    values of an even-sized sample); ``p90_s`` and ``p99_s`` are nearest-rank sample values."""
+    values of an even-sized sample); ``p90_s``, ``p95_s`` and ``p99_s`` are nearest-rank sample values."""
     if not values:
         return {"n": 0}
     ordered = sorted(float(value) for value in values)
@@ -52,12 +54,21 @@ def _distribution(values: list[float]) -> dict[str, float | int]:
         "min_s": ordered[0],
         "p50_s": statistics.median(ordered),
         "p90_s": percentile(0.90),
+        "p95_s": percentile(0.95),
         "p99_s": percentile(0.99),
         "max_s": ordered[-1],
     }
 
 
-def summarize_weight_push_timings(records: list[dict[str, Any] | None]) -> dict[str, Any]:
+def _bucket_phase(summary: dict[str, Any], rows: list[dict[str, Any]], phase: str) -> None:
+    """Aggregate complete rank totals, never sums of per-bucket percentiles or partial CUDA spans."""
+    samples = [row[f"{phase}_s"] for row in rows]
+    summary[f"{phase}_total"] = _distribution([sum(values) for values in samples if None not in values])
+    for index, bucket in enumerate(summary["bucket"]):
+        bucket[phase] = _distribution([values[index] for values in samples if values[index] is not None])
+
+
+def summarize_weight_push_timings(records: Sequence[dict[str, Any] | None]) -> dict[str, Any]:
     """Aggregate actor-local ``WeightPushTiming`` values without hiding the slowest rank."""
     materialized = [record for record in records if record is not None]
     if not materialized:
@@ -76,15 +87,39 @@ def summarize_weight_push_timings(records: list[dict[str, Any] | None]) -> dict[
         | {len(record["deliver_s"]) for record in materialized}
         | {len(record["bucket_meta"]) for record in materialized}
     )
+    transports = {record.get("transport") for record in materialized if record.get("active", True)}
+    if len(transports) > 1:
+        raise ValueError("weight-push timing records disagree on transport")
+    transport = next(iter(transports), None)
+    measurements: tuple[str, ...] = ("fsdp_gather_gpu_s", "tp_projection_gpu_s", "published_bytes")
+    if transport == "ipc":
+        measurements += ("ipc_pack_s",)
+    detail = any(record.get("published_bytes") for record in materialized)
+    if detail:
+        bucket_counts.update(len(record.get(key, ())) for record in materialized for key in measurements)
     if len(bucket_counts) != 1:
         raise ValueError(f"weight-push timing records disagree on bucket count: {sorted(bucket_counts)}")
     bucket_count = bucket_counts.pop()
+    modes = {bool(record.get("overlap", False)) for record in materialized}
+    if len(modes) != 1:
+        raise ValueError("weight-push timing records disagree on overlap mode")
+    overlap = modes.pop()
+    depths = {int(record.get("slots", 1)) for record in materialized}
+    if len(depths) != 1:
+        raise ValueError(f"weight-push timing records disagree on slot depth: {sorted(depths)}")
+    if overlap and any(
+        len(record.get(key, ())) != bucket_count for record in materialized for key in ("stage_s", "delivery_wait_s")
+    ):
+        raise ValueError("overlapped weight-push timing records have incomplete stage/wait timings")
     bucket_meta = list(materialized[0]["bucket_meta"])
     if any(list(record["bucket_meta"]) != bucket_meta for record in materialized[1:]):
         raise ValueError("weight-push timing records disagree on bucket metadata")
     slowest = max(materialized, key=lambda record: float(record["total_s"]))
     summary: dict[str, Any] = {
         "version": versions.pop(),
+        "overlap": overlap,
+        "slots": depths.pop(),
+        "phases_additive": not overlap,
         "cells": len(materialized),
         "buckets": bucket_count,
         "plan": _distribution([record["plan_s"] for record in materialized]),
@@ -98,6 +133,10 @@ def summarize_weight_push_timings(records: list[dict[str, Any] | None]) -> dict[
         },
         "bucket": [],
     }
+    if any(record.get("tp_negotiation_s") is not None for record in materialized):
+        if any(record.get("tp_negotiation_s") is None for record in materialized):
+            raise ValueError("incomplete TP shard negotiation timings")
+        summary["tp_negotiation"] = _distribution([record["tp_negotiation_s"] for record in materialized])
     for index in range(bucket_count):
         gather = [
             float(record["gather_gpu_s"][index]) for record in materialized if record["gather_gpu_s"][index] is not None
@@ -111,10 +150,127 @@ def summarize_weight_push_timings(records: list[dict[str, Any] | None]) -> dict[
                 "deliver": _distribution([record["deliver_s"][index] for record in materialized]),
             }
         )
+    if overlap:
+        for index, bucket in enumerate(summary["bucket"]):
+            bucket["stage"] = _distribution([record["stage_s"][index] for record in materialized])
+            bucket["delivery_wait"] = _distribution([record["delivery_wait_s"][index] for record in materialized])
+    if detail:
+        # Compact arrays indexed by bucket; the full plan metadata remains shared across all ranks.
+        fields = ("replica", "rank", "host", "active", "sharded", *measurements)
+        summary["producer"] = [{key: record[key] for key in fields} for record in materialized]
+        _bucket_phase(summary, materialized, "fsdp_gather_gpu")
+        _bucket_phase(summary, materialized, "tp_projection_gpu")
+        active = [record for record in materialized if record["active"]]
+        if transport is not None:
+            summary["transport"] = transport
+        if transport == "ipc":
+            _bucket_phase(summary, active, "ipc_pack")
+        if any(size is not None for record in active for size in record["published_bytes"]):
+            for index, bucket in enumerate(summary["bucket"]):
+                sizes = [record["published_bytes"][index] for record in active]
+                if None in sizes:
+                    raise ValueError(f"weight bucket {index} has incomplete publication byte measurements")
+                bucket["published_bytes"] = sum(sizes)
+            summary["published_bytes"] = sum(bucket["published_bytes"] for bucket in summary["bucket"])
     return summary
 
 
-def _emit_weight_push_timings(policy: Any) -> None:
+def summarize_weight_apply_timings(records: list[list[dict[str, Any]] | None]) -> dict[str, Any] | None:
+    """Aggregate receiver-local ``BucketApplyTiming`` lists per bucket; lanes that loaded nothing are skipped."""
+    lanes = [record for record in records if record]
+    if not lanes:
+        return None
+    bucket_count = len(lanes[0])
+    if any([int(bucket["bucket"]) for bucket in lane] != list(range(bucket_count)) for lane in lanes):
+        raise ValueError("weight-apply timing records disagree on bucket order or count")
+    summary: dict[str, Any] = {"lanes": len(lanes), "bucket": [{"index": index} for index in range(bucket_count)]}
+    for phase in ("fetch", "sink"):
+        key = f"{phase}_s"
+        _bucket_phase(summary, [{key: [row[key] for row in lane]} for lane in lanes], phase)
+    if any(row.get("received_bytes") is not None for lane in lanes for row in lane):
+        versions = {row["version"] for lane in lanes for row in lane}
+        if len(versions) != 1 or None in versions:
+            raise ValueError("weight-apply timing records disagree on version")
+        summary["version"] = versions.pop()
+        transports = {
+            row.get("transport", "nixl" if row.get("nixl_fetch_s") is not None else None)
+            for lane in lanes
+            for row in lane
+        }
+        if transports not in ({"ipc"}, {"nixl"}):
+            raise ValueError("weight-apply timing records disagree on transport")
+        transport = summary["transport"] = transports.pop()
+        fields = ("received_bytes", "nixl_fetch_s") if transport == "nixl" else ("received_bytes", "fetch_s", "sink_s")
+        summary["lane"] = []
+        for lane in lanes:
+            cells = {(row["replica"], row["rank"]) for row in lane}
+            if len(cells) != 1 or any(
+                row.get("received_bytes") is None or (row.get("nixl_fetch_s") is not None) != (transport == "nixl")
+                for row in lane
+            ):
+                raise ValueError(f"inconsistent or incomplete {transport} measurements for rollout cells {cells}")
+            replica, rank = cells.pop()
+            summary["lane"].append(
+                {
+                    "replica": replica,
+                    "rank": rank,
+                    **{key: tuple(row[key] for row in lane) for key in fields},
+                }
+            )
+        if transport == "nixl":
+            _bucket_phase(summary, summary["lane"], "nixl_fetch")
+    return summary
+
+
+def _reconcile_wire_bytes(summary: dict[str, Any], routes: dict[Cell, tuple[Cell, ...]] | None) -> None:
+    """Match each accepted payload to its publication using bind's actual route, not a TP estimate."""
+    receiver = summary.get("receiver", {})
+    lanes = receiver.get("lane", [])
+    if "published_bytes" not in summary and not lanes:
+        return
+    if receiver.get("version") != summary["version"] or "published_bytes" not in summary:
+        raise ValueError("missing or stale weight byte measurements")
+    transport = receiver["transport"]
+    if summary.get("transport", transport) != transport:
+        raise ValueError("weight producer and receiver disagree on transport")
+    summary["transport"] = transport
+    senders = {(row["replica"], row["rank"]): row for row in summary["producer"]}
+    pending = {(row["replica"], row["rank"]): row for row in lanes}
+    if len(senders) != summary["cells"] or len(pending) != len(lanes):
+        raise ValueError("duplicate weight timing coordinates")
+    if routes is not None and routes.keys() != senders.keys():
+        raise ValueError("weight timing coordinates disagree with policy routes")
+    for cell, sender in senders.items():
+        targets = routes[cell] if routes is not None else (cell,)
+        if bool(targets) != sender["active"] or (not targets and any(sender["published_bytes"])):
+            raise ValueError(f"{transport} activity disagrees with policy cell {cell} targets {targets}")
+        for target in targets:
+            lane = pending.pop(target, None)
+            if lane is None:
+                raise ValueError(f"missing or duplicate {transport} receipt for rollout cell {target}")
+            for index, (sent, received) in enumerate(
+                zip(sender["published_bytes"], lane["received_bytes"], strict=True)
+            ):
+                if sent != received:
+                    raise ValueError(
+                        f"{transport} {cell} -> {target} bucket {index}: published {sent}, received {received} bytes"
+                    )
+    if pending:
+        raise ValueError(f"unexpected {transport} receipts for rollout cells {sorted(pending)}")
+    for cell, sender in senders.items():
+        sender["fanout"] = len(routes[cell]) if routes is not None else 1
+    # A NIXL ObjectRef can fan out. Count accepted payloads once per lane; IPC shares a mapping,
+    # so wire_bytes is a logical payload size, not measured NIC or GPU-link traffic.
+    for index, bucket in enumerate(summary["bucket"]):
+        bucket["wire_bytes"] = sum(lane["received_bytes"][index] for lane in lanes)
+        bucket["planned_bytes"] = bucket["meta"]["staged_bytes"] * len(lanes)
+    for key in ("wire_bytes", "planned_bytes"):
+        summary[key] = sum(bucket[key] for bucket in summary["bucket"])
+
+
+def _emit_weight_push_timings(
+    policy: Any, rollout: Any = None, *, controller_wall_s: float | None = None, expected_version: int | None = None
+) -> None:
     if os.environ.get(WEIGHT_SYNC_TIMING_ENV) != "1":
         return
     try:
@@ -126,9 +282,25 @@ def _emit_weight_push_timings(policy: Any) -> None:
         if all(record is None for record in records):
             return
         summary = summarize_weight_push_timings(records)
+        if expected_version is not None and summary["version"] != expected_version:
+            raise ValueError(
+                f"weight-push timing version {summary['version']} differs from committed {expected_version}"
+            )
+        if controller_wall_s is not None:
+            summary["controller_wall_s"] = controller_wall_s
     except Exception as error:  # noqa: BLE001 -- opt-in diagnostics run after publication; never end the step
         logger.warning("%s=1, but the weight-sync timing summary was skipped: %r", WEIGHT_SYNC_TIMING_ENV, error)
         return
+    weight_apply_timing = getattr(rollout, "weight_apply_timing", None)
+    if callable(weight_apply_timing):
+        try:
+            receiver = summarize_weight_apply_timings(resolve_all(weight_apply_timing()))
+            if receiver is not None:
+                summary["receiver"] = receiver
+            routes = getattr(_instance_attribute(policy, "_backend"), "weight_routes", None)
+            _reconcile_wire_bytes(summary, routes)
+        except Exception as error:  # noqa: BLE001 -- a receiver-side gap must not drop the producer summary
+            logger.warning("%s=1, but receiver timing or byte reconciliation failed: %r", WEIGHT_SYNC_TIMING_ENV, error)
     logger.info("benchmark weight_sync_detail %s", json.dumps(summary, sort_keys=True, separators=(",", ":")))
 
 
@@ -174,6 +346,7 @@ def weight_sync(
             source and every rollout replica after broadcast. Intended for the initial sync only;
             the default keeps steady-state sync free of the extra device-to-host digest pass.
     """
+    started = time.perf_counter() if os.environ.get(WEIGHT_SYNC_TIMING_ENV) == "1" else None
     if not isinstance(verify_replica_values, bool):
         raise TypeError(f"verify_replica_values must be bool, got {verify_replica_values!r}")
     uses_replica_broadcast = _uses_replica_broadcast(rollout)
@@ -212,7 +385,33 @@ def weight_sync(
     except BaseException as error:  # noqa: BLE001 -- local ranks must advance together
         confirmation_error = error
     raise_if_any_rank_failed(confirmation_error, "rollout weight-version publication")
-    _emit_weight_push_timings(policy)
+    if started is not None:
+        # End after prepare + commit, before diagnostic RPCs, aggregation and logging.
+        _emit_weight_push_timings(
+            policy, rollout, controller_wall_s=time.perf_counter() - started, expected_version=producer_version
+        )
+
+
+def suspend_generation(rollout: "WorkerGroup | Rollout") -> None:
+    """Close generation before a weight stream (on a shared card, before ``sleep_rollout``).
+
+    A rollout whose service runs outside its actor's RPC thread (agent serving) must fence its active sessions or generation requests
+    before the first weight bucket; in-process rollouts treat this as a no-op. Two phases: admission
+    closes and the configured drain completes on every lane before any engine pauses, so a refused
+    suspend leaves every engine serving the sessions still running, under closed admission.
+    """
+    resolve_all(rollout.close_admission())
+    resolve_all(rollout.pause_engines())
+
+
+def resume_generation(rollout: "WorkerGroup | Rollout") -> int | None:
+    """Serve the committed weights on every lane, then reopen admission (after ``wake_rollout`` on a
+    shared card). Returns the one version every lane serves; ``None`` for in-process rollouts."""
+    versions = set(resolve_all(rollout.resume_engines()))
+    if len(versions) != 1:
+        raise RuntimeError(f"rollout lanes resumed different weight versions: {sorted(versions, key=str)}")
+    resolve_all(rollout.open_admission())
+    return versions.pop()
 
 
 def confirm_weight_version(rollout: Any, policy: Any, model_step: int) -> None:

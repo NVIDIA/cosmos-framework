@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """Online Cosmos3 DiffusionNFT experiment registrations."""
 
 from __future__ import annotations
@@ -128,3 +127,18 @@ NFT_T2I_PROFILES: Mapping[str, NFTT2IRecipeContract] = MappingProxyType(
         NFT_T2I_PUBLIC_TOY_4GPU_CONTRACT.profile: NFT_T2I_PUBLIC_TOY_4GPU_CONTRACT,
     }
 )
+
+
+def nft_8b_model_reference_recipe_overrides() -> dict[str, object]:
+    """Return intentional model overrides for the 8B reference-recipe adaptation.
+
+    The posttrain recipe inherits a midtraining model tree whose defaults are
+    intentionally different. The runnable native path keeps 93 decoded frames
+    (24 latent frames); the draft comparator alone owns the historical 29/8 shape.
+    """
+    return {
+        "rectified_flow_training_config": {"shift": 1},
+        "compile": {"enabled": False},
+        "diffusion_expert_config": {"max_vae_latent_side_after_patchify": 45},
+        "ema": {"enabled": True, "rate": 0.1, "iteration_shift": 0},
+    }

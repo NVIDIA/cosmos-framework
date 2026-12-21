@@ -39,8 +39,13 @@ from cosmos_framework.contracts.inference import (
 )
 from cosmos_framework.contracts.state import MemoryStatePort as MemoryState
 from cosmos_framework.contracts.tokenizer import VideoTokenizerPort
+from cosmos_framework.data.generator.conditioning.action_stream_views import stream_views_from_batch
 from cosmos_framework.data.generator.conditioning.batch_normalization import (
     normalize_vision_batch_inplace,
+)
+from cosmos_framework.data.generator.conditioning.camera_pose_sets import (
+    batch_carries_camera_poses,
+    sample_camera_poses_from_batch,
 )
 from cosmos_framework.data.generator.conditioning.data_and_condition import (
     INFERENCE_RAW_VISION_RETAINED_ITEMS_KEY,
@@ -93,6 +98,7 @@ from cosmos_framework.inference.optimization.component_offload import (
     materialize_inference_net_on_cpu,
 )
 from cosmos_framework.parallelism.mesh import ParallelDims
+from cosmos_framework.parallelism.strategies.ep_backends import ExpertParallelBackendConfig
 from cosmos_framework.parallelism.strategies.fsdp_opaque_input import (
     FSDPOpaqueInput,
     holds_grad_tensors,
@@ -265,7 +271,7 @@ def _densify_action_family(
     return result if len(result) == expected_rows else None
 
 
-def _per_view_caption_groups(captions: Any) -> list[list[str]] | None:
+def _per_view_caption_groups(captions: Any, *, allow_mixed_samples: bool = False) -> list[list[str]] | None:
     """Return one caption list per sample when a batch carries per-view captions.
 
     Under ``separate_view_text_tokenization`` the multiview dataset keeps its captions as a
@@ -279,12 +285,12 @@ def _per_view_caption_groups(captions: Any) -> list[list[str]] | None:
     nested = [isinstance(sample_captions, (list, tuple)) for sample_captions in captions]
     if not any(nested):
         return None
-    if not all(nested):
+    if not all(nested) and not allow_mixed_samples:
         raise ValueError(
             "Captions mix per-view lists with single strings across the batch; the packer "
             "needs one caption layout for the whole pack."
         )
-    return [list(sample_captions) for sample_captions in captions]
+    return [list(value) if isinstance(value, (list, tuple)) else [value] for value in captions]
 
 
 def _expand_negative_captions(negative_captions: Any, caption_groups: list[list[str]] | None) -> list[str]:
@@ -297,14 +303,15 @@ def _expand_negative_captions(negative_captions: Any, caption_groups: list[list[
     """
     if caption_groups is None:
         return list(negative_captions)
-    negative_groups = _per_view_caption_groups(negative_captions)
-    if negative_groups is None:
-        if len(negative_captions) != len(caption_groups):
-            raise ValueError(
-                f"The batch carries {len(negative_captions)} negative prompts but "
-                f"{len(caption_groups)} samples of per-view captions."
-            )
-        return [caption for caption, group in zip(negative_captions, caption_groups) for _ in group]
+    if len(negative_captions) != len(caption_groups):
+        raise ValueError(
+            f"The batch carries {len(negative_captions)} negative prompts but "
+            f"{len(caption_groups)} samples of per-view captions."
+        )
+    negative_groups = [
+        list(value) if isinstance(value, (list, tuple)) else [value] * len(group)
+        for value, group in zip(negative_captions, caption_groups, strict=True)
+    ]
     if [len(group) for group in negative_groups] != [len(group) for group in caption_groups]:
         raise ValueError(
             f"Per-view negative prompts count {[len(g) for g in negative_groups]} per sample but the "
@@ -397,7 +404,9 @@ class MoTPipeline(PipelineBase):
     @property
     def cape_pose_stats_enabled(self) -> bool:
         """Rank-independent participation in CaPE statistics, even on empty CP replicas."""
-        return self.config.multiview_attention.geometry_position_encoding == "rotary_cape"
+        return self.config.multiview_attention.geometry_position_encoding == "rotary_cape" or (
+            getattr(getattr(self.config, "camera_pose", None), "method", "none") == "rotary_cape"
+        )
 
     def __init__(
         self,
@@ -911,6 +920,9 @@ class MoTPipeline(PipelineBase):
         """
         # Build model network and parallelize it.
         lora_enabled = self.config.lora_enabled if lora_enabled is None else lora_enabled
+        from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.interface import (
+            configure_moe_grouped_gemm,
+        )
         from cosmos_framework.runtime.assembly import build_from_manifest, parallelize_model
 
         with torch.device("meta"):
@@ -975,6 +987,24 @@ class MoTPipeline(PipelineBase):
             # checkpoint load populates every parameter.
             net.init_weights(buffer_device=DEVICE)
 
+        # The routed experts' grouped GEMM (``config.moe.grouped_gemm``), set on this network's experts only, before
+        # compile so the compiled forward sees the choice. Where quack cannot run, it falls back to torch with a
+        # warning.
+        configure_moe_grouped_gemm(net, self.config.moe.grouped_gemm)
+
+        parallelism = self.config.parallelism
+        # The EP backend settings apply only with EP on (a HybridEP recipe run at EP1 keeps them unvalidated);
+        # configs saved before they existed read the defaults.
+        ep_backend_config = (
+            ExpertParallelBackendConfig(
+                backend=getattr(parallelism, "expert_parallel_backend", "all_to_all"),
+                max_tokens_per_rank=getattr(parallelism, "expert_parallel_max_tokens_per_rank", 0),
+                sync_free=getattr(parallelism, "expert_parallel_sync_free", True),
+                capacity_factor=getattr(parallelism, "expert_parallel_capacity_factor", None),
+            )
+            if self.parallel_dims is not None and self.parallel_dims.ep_enabled
+            else None
+        )
         net = parallelize_model(
             net,
             parallel_dims=self.parallel_dims,
@@ -982,6 +1012,7 @@ class MoTPipeline(PipelineBase):
             ac_config=self.config.activation_checkpointing,
             attention_io_layout=getattr(self.config, "attention_io_layout", "sequence_sharded"),
             mp_policy=mp_policy,
+            ep_backend_config=ep_backend_config,
         )
 
         with timer("meta to cuda and broadcast model states"):
@@ -1175,6 +1206,7 @@ class MoTPipeline(PipelineBase):
     def set_up_parallelism(self) -> None:
         """Set up the fsdp for the model."""
         self.parallel_dims = ParallelDims(
+            ep=self.config.parallelism.expert_parallel_shard_degree,
             enable_inference_mode=self.config.parallelism.enable_inference_mode,
             fsdp_cpu_offload=self.config.parallelism.fsdp_cpu_offload,
             fsdp_cpu_offload_blocks=getattr(self.config.parallelism, "fsdp_cpu_offload_blocks", None),
@@ -1201,8 +1233,13 @@ class MoTPipeline(PipelineBase):
         frame ``r + 1`` whatever the plan says, so every plan must start its action rows there
         (:func:`validate_multiview_action_start_frame_offset`). A pipeline whose network times some packs' action
         rows from another frame, with mask items of its own, overrides this to check those packs against that timing.
+        A/B (``mask.action_pattern`` ``cross_view`` / ``own_view``) instead consume the physical timestamps retained by
+        the packer, including the plan's actual offset.
         """
-        validate_multiview_action_start_frame_offset(sequence_plans)
+        if self.config.multiview_attention.mask.action_pattern == "legacy":
+            validate_multiview_action_start_frame_offset(sequence_plans)
+        elif any(plan.has_action and plan.action_start_frame_offset < 0 for plan in sequence_plans):
+            raise ValueError("Action timestamps require a nonnegative start frame offset")
 
     def pack_input_sequence(
         self,
@@ -1642,7 +1679,7 @@ class MoTPipeline(PipelineBase):
         num_vision_items_per_sample: list[int] | None,
         vision_condition_indexes: list[list[int]] | None,
         num_views_per_vision_item: list[int] | None,
-        vision_tokenizer_resolutions: list[str] | None,
+        vision_tokenizer_resolutions: list[str | None] | None,
         balance_vae_encode: bool,
         item_seed: Callable[[int, int], int],
     ) -> list[torch.Tensor]:  # each [1,C_latent,T_latent,H_latent,W_latent]
@@ -1727,7 +1764,7 @@ class MoTPipeline(PipelineBase):
         num_vision_items_per_sample: list[int] | None,
         vision_condition_indexes: list[list[int]] | None,
         num_views_per_vision_item: list[int] | None = None,
-        vision_tokenizer_resolutions: list[str] | None = None,
+        vision_tokenizer_resolutions: list[str | None] | None = None,
         balance_vae_encode: bool = False,
     ) -> list[torch.Tensor]:  # list[[...,C_latent,T_latent,H_latent,W_latent]]
         """Encode vision items into x0 latent tokens, optionally splitting camera views.
@@ -1823,7 +1860,7 @@ class MoTPipeline(PipelineBase):
         num_vision_items_per_sample: list[int] | None,
         vision_condition_indexes: list[list[int]] | None,
         num_views_per_vision_item: list[int] | None,
-        vision_tokenizer_resolutions: list[str] | None = None,
+        vision_tokenizer_resolutions: list[str | None] | None = None,
     ) -> bool:
         """Whether :meth:`_encode_vision_x0_tokens` takes the causal prefix-encode path.
 
@@ -1856,7 +1893,7 @@ class MoTPipeline(PipelineBase):
         num_views_per_vision_item: list[int] | None,
         raw_state_lidar: list[torch.Tensor] | None,
         balance_vae_encode: bool = False,
-        vision_tokenizer_resolutions: list[str] | None = None,
+        vision_tokenizer_resolutions: list[str | None] | None = None,
     ) -> tuple[list[torch.Tensor], list[torch.Tensor] | None]:
         """Encode the vision items of one batch into x0 latent tokens, and its LiDAR items when shared.
 
@@ -1911,7 +1948,7 @@ class MoTPipeline(PipelineBase):
         self,
         raw_state_vision: list[torch.Tensor],  # list[[...,C,T,H,W]]
         vision_condition_indexes: list[list[int] | None],
-        vision_tokenizer_resolutions: list[str] | None = None,
+        vision_tokenizer_resolutions: list[str | None] | None = None,
     ) -> list[torch.Tensor]:  # list[[...,C_latent,T_latent,H_latent,W_latent]]
         """Encode only the pixel prefix each item's conditioning latents need.
 
@@ -2226,11 +2263,14 @@ class MoTPipeline(PipelineBase):
 
         route_metadata = data_batch.get("vision_tokenizer_resolution")
         if route_metadata is None:
-            vision_tokenizer_resolutions: list[str] | None = None
+            vision_tokenizer_resolutions: list[str | None] | None = None
         elif (
             not isinstance(route_metadata, (list, tuple))
             or len(route_metadata) != len(raw_state_vision)
-            or any(not isinstance(route, str) or not route for route in route_metadata)
+            or any(
+                (not isinstance(route, str) or not route) and not (route is None and "sample_is_image" in data_batch)
+                for route in route_metadata
+            )
         ):
             raise ValueError("vision_tokenizer_resolution must contain one non-empty route per vision item.")
         else:
@@ -2268,6 +2308,10 @@ class MoTPipeline(PipelineBase):
         )
 
         geometry_mode = self.config.multiview_attention.geometry_position_encoding
+        camera_pose_config = getattr(self.config, "camera_pose", None)
+        pose_cape = getattr(camera_pose_config, "method", "none") == "rotary_cape"
+        if pose_cape and geometry_mode == "rotary_cape":
+            raise ValueError("camera_pose rotary_cape and the AV geometry_position_encoding rotary_cape are exclusive")
         rotary_cape_poses = None
         cape_availability: list[bool] = []
         if raw_state_lidar is not None and x0_tokens_lidar is None:
@@ -2299,6 +2343,19 @@ class MoTPipeline(PipelineBase):
                 radar_counts=num_radar_items_per_sample,
                 sample_has_sensor_layout=sample_has_sensor_layout,
             )
+        # Resolve one set of first-frame poses per sample for all of its token types.
+        camera_pose_sets = None
+        if pose_cape:
+            pose_sets = sample_camera_poses_from_batch(
+                data_batch,
+                batch_size,
+                single_view_mrope=bool(camera_pose_config.single_view_mrope),
+                lidar_counts=num_lidar_items_per_sample,
+                radar_counts=num_radar_items_per_sample,
+            )
+            if batch_carries_camera_poses(data_batch):
+                cape_availability = [pose is not None for pose in pose_sets]
+            camera_pose_sets = pose_sets if any(pose is not None for pose in pose_sets) else None
 
         output_raw_state_vision = raw_state_vision
         if retain_raw_state_vision:
@@ -2440,8 +2497,10 @@ class MoTPipeline(PipelineBase):
             num_vision_items_per_sample=num_vision_items_per_sample,
             num_views_per_vision_item=num_views_per_vision_item,
             rotary_cape_poses_per_sample=rotary_cape_poses,
+            action_stream_views=stream_views_from_batch(data_batch, batch_size),
+            camera_pose_sets=camera_pose_sets,
             cape_pose_observations=cape_pose_observations(data_batch, cape_availability)
-            if rotary_cape_poses is not None
+            if rotary_cape_poses is not None or cape_availability
             else None,
             # Embeddings and visibility use the same physical IDs, including for reordered camera subsets.
             vision_view_ids=physical_view_ids,
@@ -3758,6 +3817,8 @@ class MoTPipeline(PipelineBase):
             raw_action_dim=gen_data_clean.raw_action_dim if has_action else None,
             action_valid_mask=gen_data_clean.action_valid_mask if has_action else None,
             num_views_per_action_item=gen_data_clean.num_views_per_action_item if has_action else None,
+            action_stream_views=gen_data_clean.action_stream_views if has_action else None,
+            camera_pose_sets=gen_data_clean.camera_pose_sets,
             # Sound fields
             raw_state_sound=gen_data_clean.raw_state_sound if has_sound else None,
             x0_tokens_sound=noise_x_sound if has_sound else None,
@@ -4089,8 +4150,15 @@ class MoTPipeline(PipelineBase):
         # Read the caption layout off the captions this call actually packs, and record it on
         # the plans before packing, so a per-view batch keeps one caption per camera here the
         # way training does instead of collapsing to a single sample-level prompt.
-        caption_groups = _per_view_caption_groups(data_batch[self.input_caption_key])
+        captions = data_batch[self.input_caption_key]
+        caption_groups = _per_view_caption_groups(
+            captions, allow_mixed_samples=self.config.multiview_attention.mask.action_pattern != "legacy"
+        )
         self._apply_inference_caption_plan(sequence_plans, caption_groups)
+        if caption_groups is not None:
+            for caption, plan in zip(captions, sequence_plans, strict=True):
+                if isinstance(caption, str):
+                    plan.text_view_ids = None
         cond_text_tokens, uncond_text_tokens = self._get_inference_text_tokens(
             data_batch, has_negative_prompt, caption_groups
         )

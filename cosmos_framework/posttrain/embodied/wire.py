@@ -78,7 +78,9 @@ import numpy as np
 #: :func:`group_alive`.
 #: 9 adds decision contexts on ``act`` frames and ``feedback`` callbacks for chunk collection windows.
 #: 10 preserves per-control ending facts separately from physical episode completion.
-WIRE_VERSION = 10
+#: 11 adds ``store`` to the child config: the campaign store the simulator's process builds.
+#: 12 carries optional per-chunk policy diagnostics in ``act_reply`` (e.g. dense captions).
+WIRE_VERSION = 12
 
 #: Frame header: one unsigned big-endian length. The payload is always UTF-8 JSON -- arrays never
 #: travel here, only their descriptors, so a frame is a few hundred bytes and the encoding choice
@@ -95,7 +97,7 @@ MAX_FRAME_BYTES = 4 << 20
 #: requested. Derived from the measured observation (3,917,128 B) plus the same slack, so the
 #: fallback covers the real embodiment rather than a guess. Costs ~6 MB of /dev/shm per gateway.
 #:
-#: The RGBA number: ``the external simulator backend::detach_frames`` copies the frame out WITHOUT
+#: The RGBA number: ``the Behavior1K runtime::detach_frames`` copies the frame out WITHOUT
 #: narrowing, so the fourth plane crosses. The floor, not the arithmetic, decides the b1k
 #: segment: 3 channels at 720/480 is 4,406,766 B with slack, under this 5,875,692.
 MIN_OBS_BYTES = int(3_917_128 * 1.5)
@@ -177,7 +179,7 @@ class WireTimeout(WireError):
 
 
 #: The supervisor's two handles on a simulator's identity, read by the CHILD and reported in
-#: ``hello``. Both are absent today, which is the correct reading of "no supervisor yet".
+#: ``hello``. ``roles/env/sim_supervisor.py`` sets both; an unsupervised simulator has neither.
 SESSION_ID_ENV = "B1K_SIM_SESSION_ID"
 GENERATION_ENV = "B1K_SIM_GENERATION"
 
@@ -194,11 +196,11 @@ def session_identity() -> tuple[str, int]:
     those children -- it increments per restart, which is exactly the rule
     *"every backend restart increments generation"*.
 
-    With no supervisor -- today -- the id is minted per process and the generation is 0. That is
-    not a placeholder: one process IS the whole session when nothing restarts it.
+    Without a supervisor the id is minted per process and the generation is 0: one process IS
+    the whole session when nothing restarts it.
 
     **This generation is the TRANSPORT's, and it must never gate unit ownership.** The claim
-    plane (``campaign/dirlease.py``) has its own generation, and the two answer different
+    plane (``embodied/sources/dirlease.py``) has its own generation, and the two answer different
     questions: this one asks *"am I talking to the same simulator?"*, the claim plane asks
     *"who owns this work unit?"*. Two counters that both arbitrate ownership is precisely the
     coupling the sim-primary argument objects to in the framework-primary design, and it has
@@ -379,14 +381,16 @@ class ArrayDescriptor:
             raise WireError(f"malformed array descriptor {payload!r}: {exc}") from exc
 
 
-def segment_bytes(camera_shapes: Mapping[str, tuple[int, int]], proprio_width: int, *, channels: int = 3) -> int:
+def segment_bytes(
+    camera_shapes: Mapping[str, tuple[int, int]], proprio_width: int, *, channels: int = 3, lanes: int = 1
+) -> int:
     """Size the segment from the capabilities handshake, with a floor that is not optional.
 
         ``SimCapabilities`` carries ``camera_shapes`` and ``proprio_width``, which is what that
         handshake was for -- so in the normal case the segment needs no negotiation round and no
         configured constant that drifts from the embodiment.
 
-        **But ``camera_shapes`` is legitimately EMPTY.** ``the external simulator backend::capabilities`` omits a
+        **But ``camera_shapes`` is legitimately EMPTY.** ``the Behavior1K runtime::capabilities`` omits a
         camera whose resolution was never explicitly requested, deliberately: absence there means
         "unrequested", not "zero", and the alternative -- naming the wrapper's default -- is how
         "512/256" became a fact about this system without ever having been one. Sizing the segment
@@ -396,7 +400,7 @@ def segment_bytes(camera_shapes: Mapping[str, tuple[int, int]], proprio_width: i
 
     **The default is 3 and an ``ObsBundle`` carries 4** -- that is deliberate, and it is the one
         thing to understand before changing it. The renderer emits RGBA (measured 2026-08-27,
-        3,917,128 B) and ``the external simulator backend::detach_frames`` does not narrow it, so the fourth
+        3,917,128 B) and ``the Behavior1K runtime::detach_frames`` does not narrow it, so the fourth
         plane does reach a segment.
 
         A segment sized at 3 admits it anyway because :data:`SEGMENT_SLACK` is 1.5 and 4/3 is 1.33.
@@ -406,10 +410,14 @@ def segment_bytes(camera_shapes: Mapping[str, tuple[int, int]], proprio_width: i
         /dev/shm per gateway -- pages that are virtual until touched. It is left at 3 because
         nothing has measured a reason to spend them, and an under-size RAISES with both numbers
         rather than truncating.
+
+        One policy query carries up to ``lanes`` observations, so the region holds that many; at
+        ``lanes=1`` the size is unchanged.
     """
     total = sum(int(h) * int(w) * int(channels) for h, w in camera_shapes.values())
     total += int(proprio_width) * 4
-    return max(int(total * SEGMENT_SLACK), MIN_OBS_BYTES)
+    lanes = max(1, int(lanes))
+    return max(int(total * SEGMENT_SLACK), MIN_OBS_BYTES) * lanes
 
 
 class Segment:
@@ -861,6 +869,8 @@ def send_frame(sock: socket.socket, kind: str, payload: Mapping[str, Any] | None
         )
     try:
         sock.sendall(_HEADER.pack(len(blob)) + blob)
+    except (BrokenPipeError, ConnectionResetError) as exc:
+        raise PeerGone(f"sending {kind!r}: the peer closed the connection ({exc})") from exc
     except OSError as exc:
         raise WireError(f"sending {kind!r}: {exc}") from exc
 

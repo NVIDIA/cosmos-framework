@@ -10,7 +10,11 @@ from urllib.parse import quote
 
 import torch
 import torch.distributed as dist
-import wandb
+
+try:
+    import wandb
+except ImportError:
+    wandb = None  # type: ignore[assignment]
 
 from cosmos_framework.callbacks.base import Callback
 from cosmos_framework.datasets.generator.exposure import merge_counts

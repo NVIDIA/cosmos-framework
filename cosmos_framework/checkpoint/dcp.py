@@ -53,9 +53,11 @@ import queue
 import re
 import socket
 import time
+import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from multiprocessing import get_context
@@ -70,6 +72,7 @@ from torch.distributed.checkpoint.default_planner import create_default_local_lo
 from torch.distributed.checkpoint.filesystem import FileSystemWriter
 from torch.distributed.checkpoint.metadata import (
     STATE_DICT_TYPE,
+    BytesStorageMetadata,
     Metadata,
     StorageMeta,
     TensorStorageMetadata,
@@ -100,9 +103,17 @@ from cosmos_framework.checkpoint.storage.filesystem import FileSystemReader
 from cosmos_framework.checkpoint.storage.s3_filesystem import S3StorageReader, S3StorageWriter
 from cosmos_framework.configs.core.flags import INTERNAL
 from cosmos_framework.contracts.state import ModelStatePort
+from cosmos_framework.model.mot.complementary_kv import (
+    complementary_basis_for_target,
+    delta_seed,
+    like_target,
+    pool_kv_heads,
+    split_kv_delta_name,
+)
 from cosmos_framework.model.mot.kv_head_expansion import (
     GEN_KV_PROJECTION_SUFFIXES,
     find_gen_attention_head_dim,
+    is_gen_kv_projection_key,
     repeat_kv_heads,
 )
 from cosmos_framework.parallelism import context as distributed
@@ -357,11 +368,37 @@ class AbstractCheckpointer(ABC):
     def _write_latest_checkpoint_file(self, checkpoint_file: str) -> None:
         """Track the file name of the latest saved checkpoint.
 
+        Filesystem updates replace the pointer atomically after syncing its contents,
+        so an interrupted write preserves the previous checkpoint name for recovery.
+
         Args:
             checkpoint_file (str): file name of the latest saved checkpoint.
         """
         content = f"{checkpoint_file}\n"
         checkpoint_path = os.path.join(self.save_dirname, "latest_checkpoint.txt")
+        if not self.save_to_object_store:
+            os.makedirs(self.save_dirname, exist_ok=True)
+            # Keep the temporary file on the same filesystem so replacement is atomic.
+            # A trainer killed before replacement leaves the previous pointer intact.
+            temporary_path = f"{checkpoint_path}.{uuid.uuid4().hex}.tmp"
+            try:
+                with open(temporary_path, "x", encoding="utf-8") as stream:
+                    stream.write(content)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary_path, checkpoint_path)
+                # The replacement above is already atomic: readers see the old or new pointer.
+                # Sync the parent directory to persist the rename across a machine crash;
+                # opening and syncing this directory does not modify the pointer itself.
+                directory_fd = os.open(self.save_dirname, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            finally:
+                if os.path.exists(temporary_path):
+                    os.unlink(temporary_path)
+            return
         easy_io.dump(
             content,
             checkpoint_path,
@@ -703,8 +740,7 @@ def save_checkpoint_in_background(
         - Serves its store on a port reserved by the parent, so it never competes for one
         - Automatically cleans up distributed process group on exit
     """
-    # Set up GPU device and distributed processing
-    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+    # The writer receives staged CPU tensors and uses Gloo. Keep it off the training GPU.
     store = build_background_store(listen_socket, port)
     dist.init_process_group(
         backend="gloo",
@@ -830,6 +866,62 @@ def _prepare_optimizer_state_dict_for_load(
             prepare(state_dict, checkpoint_keys)
 
 
+_LEGACY_GEN_KV_DELTA_SUFFIXES: tuple[str, ...] = tuple(
+    f"{suffix.removesuffix('.weight')}.delta_{kind}"
+    for suffix in GEN_KV_PROJECTION_SUFFIXES
+    if suffix.endswith(".weight")
+    for kind in ("a", "b")
+)
+
+
+def _is_legacy_gen_kv_delta_key(key: str) -> bool:
+    """Return True iff ``key`` is a legacy raw ``.delta_a`` / ``.delta_b`` parameter on a gen K/V projection."""
+    return any(key == suffix or key.endswith("." + suffix) for suffix in _LEGACY_GEN_KV_DELTA_SUFFIXES)
+
+
+def _validate_saved_kv_factor_targets(
+    state_dict: STATE_DICT_TYPE, metadata: Metadata, keys_to_skip_loading: Collection[str] = ()
+) -> None:
+    """Reject legacy or discarded residuals only in the branches selected by the load target."""
+    branches = {key.partition(".")[0] for key in state_dict}
+    legacy_factors = sorted(
+        key
+        for key in metadata.state_dict_metadata
+        if key.partition(".")[0] in branches and _is_legacy_gen_kv_delta_key(key)
+    )
+    if legacy_factors:
+        raise ValueError(f"Legacy raw concatenated KV factors require checkpoint conversion: {legacy_factors}")
+    saved_prefixes = sorted(
+        {
+            delta[0]
+            for key in metadata.state_dict_metadata
+            if key.partition(".")[0] in branches and (delta := split_kv_delta_name(key)) is not None
+        }
+    )
+    partial_prefixes = [
+        prefix
+        for prefix in saved_prefixes
+        if not (
+            (prefix + "delta_a.weight") in metadata.state_dict_metadata
+            and (prefix + "delta_b.weight") in metadata.state_dict_metadata
+        )
+    ]
+    if partial_prefixes:
+        raise ValueError(f"Partial checkpoint KV factors for {partial_prefixes}")
+    missing_targets = sorted(
+        key
+        for key in metadata.state_dict_metadata
+        if key.partition(".")[0] in branches
+        and split_kv_delta_name(key) is not None
+        and (key not in state_dict or any(pattern in key for pattern in keys_to_skip_loading))
+    )
+    if missing_targets:
+        raise ValueError(
+            f"Checkpoint KV factors have no matching target parameters: {missing_targets}; "
+            "use a matching residual graph without factor skips or explicitly merge the residual before loading"
+        )
+
+
 class CustomLoadPlanner(ExpertLayoutLoadPlanner, SafeLoadPlanner):
     """
     CustomLoadPlanner that supports ignoring keys during checkpoint load.
@@ -903,6 +995,7 @@ class CustomLoadPlanner(ExpertLayoutLoadPlanner, SafeLoadPlanner):
         load_ema_to_reg: bool = False,
         dedup: bool = False,
         global_rank: int = 0,
+        require_kv_deltas: bool = False,
     ) -> None:
         super().__init__(
             flatten_state_dict=flatten_state_dict,
@@ -916,6 +1009,9 @@ class CustomLoadPlanner(ExpertLayoutLoadPlanner, SafeLoadPlanner):
         # When set, prune non-reader leaves so each replicated leaf is read by exactly one rank.
         self.dedup = dedup
         self._global_rank = global_rank
+        # On same-job model resumes (warm_start=False), every KV delta factor in the target state
+        # dict must come from the checkpoint even when allow_partial_load=True (strict_resume=False).
+        self.require_kv_deltas = require_kv_deltas
 
         if self.keys_to_skip_loading:
             log.warning(
@@ -959,6 +1055,19 @@ class CustomLoadPlanner(ExpertLayoutLoadPlanner, SafeLoadPlanner):
         if self.metadata is None:
             raise AssertionError("metadata must be set (via set_up_planner) before create_local_plan")
 
+        # EMA remapping and flattening have already selected the source branch.
+        _validate_saved_kv_factor_targets(self.state_dict, self.metadata, self.keys_to_skip_loading)
+        if self.require_kv_deltas:
+            missing_factors = sorted(
+                key
+                for key in self.state_dict
+                if split_kv_delta_name(key) is not None and key not in self.metadata.state_dict_metadata
+            )
+            if missing_factors:
+                raise ValueError(
+                    f"Same-job resume requires saved KV factors in checkpoint: {missing_factors}; "
+                    "use a warm start with kv_init to initialize new factors from a factor-free checkpoint"
+                )
         plan = create_default_local_load_plan(
             state_dict=self._skip_keys_if_found(self.state_dict),
             metadata=self.metadata,
@@ -1283,6 +1392,293 @@ def load_dcp_state_dict(
         _broadcast_state_dict(state_dict, rank)
 
 
+def _validate_kv_init(
+    state_dict: STATE_DICT_TYPE,
+    metadata: Metadata,
+    options: Mapping[str, Any] | None,
+    model: nn.Module,
+    keys_to_skip_loading: list[str],
+) -> None:
+    """Validate the explicit warm-start contract against source and target, before loading.
+
+    Existing complete delta checkpoints restore their learned factors and base verbatim;
+    their original conversion policy is not reapplied. Same-job resume bypasses this helper.
+    """
+    if options is None:
+        return
+    unknown = options.keys() - {"source_attention", "base_init", "delta_init", "pooled_num_kv_heads"}
+    if unknown:
+        raise ValueError(f"Unknown kv_init options: {sorted(unknown)}")
+    expected = options.get("source_attention", "auto")
+    base = options.get("base_init")
+    delta = options.get("delta_init")
+    pooled = options.get("pooled_num_kv_heads")
+    if expected not in ("auto", "gqa", "mha"):
+        raise ValueError("source_attention must be auto, gqa or mha")
+    if base not in ("preserve", "replicate", "pool_replicate"):
+        raise ValueError("base_init must be preserve, replicate or pool_replicate")
+    if delta not in (None, "orthogonal_residual"):
+        raise ValueError("delta_init must be None or orthogonal_residual")
+    head_dim = find_gen_attention_head_dim(model)
+    query_heads = {
+        head_count
+        for module in model.modules()
+        if hasattr(module, "k_proj_moe_gen")
+        and isinstance(head_count := getattr(module, "num_attention_heads", None), int)
+    }
+    if len(query_heads) != 1:
+        raise ValueError("Expected one generation attention query-head count")
+    num_query_heads = query_heads.pop()
+    layouts: set[tuple[int, int, bool]] = set()
+    source_factor_presence: set[bool] = set()
+    for key, target in state_dict.items():
+        if not is_gen_kv_projection_key(key, weight_only=True):
+            continue
+        if any(pattern in key for pattern in keys_to_skip_loading):
+            raise ValueError(f"Cannot apply kv_init to a skipped K/V weight: {key}")
+        stored = metadata.state_dict_metadata.get(key)
+        if not isinstance(stored, TensorStorageMetadata) or len(stored.size) != 2:
+            raise ValueError(f"Missing or invalid source K/V weight: {key}")
+        if stored.size[1] != target.shape[1] or stored.size[0] % head_dim or target.shape[0] % head_dim:
+            raise ValueError(f"Incompatible K/V dimensions: {key}")
+        source_heads, target_heads = stored.size[0] // head_dim, target.shape[0] // head_dim
+        if not 0 < source_heads <= num_query_heads or num_query_heads % source_heads:
+            raise ValueError(f"Invalid source K/V head count: {source_heads}")
+        prefix = key.removesuffix("weight")
+        factors = [prefix + "delta_a.weight", prefix + "delta_b.weight"]
+        target_presence = [name in state_dict for name in factors]
+        source_presence = [name in metadata.state_dict_metadata for name in factors]
+        if any(target_presence) != all(target_presence) or any(source_presence) != all(source_presence):
+            raise ValueError(f"Partial K/V factors: {prefix}")
+        has_factors = all(target_presence)
+        if has_factors != (delta == "orthogonal_residual"):
+            raise ValueError("delta_init must agree with the target model's gen_kv_delta_rank")
+        layouts.add((source_heads, target_heads, has_factors))
+        source_factor_presence.add(all(source_presence))
+        if all(source_presence):
+            if not has_factors or source_heads != target_heads:
+                raise ValueError("Existing delta checkpoint requires a matching target model")
+            continue
+        source_type = "mha" if source_heads == num_query_heads else "gqa"
+        if expected != "auto" and expected != source_type:
+            raise ValueError(f"source_attention={expected} disagrees with {source_type} checkpoint: {key}")
+        if base == "preserve" and source_heads != target_heads:
+            raise ValueError("base_init=preserve requires unchanged K/V head count")
+        if base == "replicate" and not (source_type == "gqa" and target_heads == num_query_heads):
+            raise ValueError("base_init=replicate requires GQA to MHA")
+        if has_factors and target_heads != num_query_heads:
+            raise ValueError("Orthogonal residuals require an MHA target")
+        needs_pool = source_type == "mha" and has_factors
+        if needs_pool:
+            if base not in ("preserve", "pool_replicate"):
+                raise ValueError("MHA residual initialization requires preserve or pool_replicate")
+            if (
+                isinstance(pooled, bool)
+                or not isinstance(pooled, int)
+                or not 0 < pooled < source_heads
+                or source_heads % pooled
+            ):
+                raise ValueError("pooled_num_kv_heads must be a proper divisor of the MHA head count")
+        elif pooled is not None or base == "pool_replicate":
+            raise ValueError("Pooling is only supported for MHA orthogonal residual initialization")
+    if not layouts or len(layouts) != 1 or len(source_factor_presence) != 1:
+        raise ValueError("Inconsistent or missing generator K/V layouts across layers/EMA")
+
+
+def _pop_new_kv_deltas(
+    state_dict: STATE_DICT_TYPE,
+    metadata: Metadata,
+    n_rep_by_fqn: dict[str, int],
+    init_options: Mapping[str, Any] | None = None,
+    head_dim: int | None = None,
+    keys_to_skip_loading: list[str] | None = None,
+) -> dict[str, torch.Tensor]:
+    """Plan new factors only for GQA expansion or an explicit MHA warm start.
+
+    Saved factors always load unchanged. Validate all projections before removing any
+    entries, so partial factors and source-type mismatches cannot silently initialize.
+    """
+    _validate_saved_kv_factor_targets(state_dict, metadata)
+    options = dict(init_options or {})
+    unknown = options.keys() - {"source_attention", "base_init", "delta_init", "pooled_num_kv_heads"}
+    if unknown:
+        raise ValueError(f"Unknown kv_init options: {sorted(unknown)}")
+    expected_source = options.get("source_attention", "auto")
+    if expected_source not in ("auto", "gqa", "mha"):
+        raise ValueError("source_attention must be auto, gqa or mha")
+    prefixes = sorted({delta[0] for key in state_dict if (delta := split_kv_delta_name(key)) is not None})
+    if init_options is not None and prefixes and options.get("delta_init") != "orthogonal_residual":
+        raise ValueError("Target KV factors require delta_init=orthogonal_residual")
+    targets: dict[str, torch.Tensor] = {}
+    source_types: set[str] = set()
+    source_shapes: set[tuple[int, ...]] = set()
+    factor_presence: set[bool] = set()
+    for prefix in prefixes:
+        keys = [prefix + "delta_a.weight", prefix + "delta_b.weight"]
+        if not all(key in state_dict for key in keys):
+            raise ValueError(f"Incomplete target KV factors for {prefix}")
+        for key in keys:
+            stored = metadata.state_dict_metadata.get(key)
+            if stored is not None and (
+                not isinstance(stored, TensorStorageMetadata) or tuple(stored.size) != tuple(state_dict[key].shape)
+            ):
+                raise ValueError(f"KV delta shape mismatch for {key}; resume with the same rank")
+        present = [key in metadata.state_dict_metadata for key in keys]
+        if any(present) != all(present):
+            raise ValueError(f"Partial checkpoint KV factors for {prefix}")
+        factor_presence.add(all(present))
+        if all(present):
+            # Warm-start skips also apply to model weights. A skip intended for
+            # newly introduced optimizer state must not erase a learned residual.
+            skipped = [key for key in keys if any(pattern in key for pattern in (keys_to_skip_loading or []))]
+            if skipped:
+                raise ValueError(
+                    f"Checkpoint has saved KV factors {skipped}, but keys_to_skip_loading excludes them; "
+                    "remove the matching skip patterns to preserve the learned residual"
+                )
+            if prefix + "weight" in n_rep_by_fqn:
+                raise ValueError("Cannot expand a checkpoint that already contains complementary KV deltas")
+            continue
+        weight_key = prefix + "weight"
+        if any(pattern in weight_key for pattern in (keys_to_skip_loading or [])):
+            raise ValueError(f"Cannot initialize KV factors from a skipped source weight: {weight_key}")
+        stored_weight = metadata.state_dict_metadata.get(weight_key)
+        if not isinstance(stored_weight, TensorStorageMetadata):
+            raise ValueError(f"Missing source K/V projection {weight_key}")
+        target_a, target_b = (state_dict[key] for key in keys)
+        shape = tuple(stored_weight.size)
+        source_shapes.add(shape)
+        if len(shape) != 2 or shape[1] != target_b.shape[1]:
+            raise ValueError(f"Invalid source K/V shape for {weight_key}: {shape}")
+        source_type = "gqa" if shape[0] < target_a.shape[0] else "mha"
+        source_types.add(source_type)
+        if expected_source != "auto" and expected_source != source_type:
+            raise ValueError(
+                f"source_attention={expected_source} disagrees with {source_type} checkpoint: {weight_key}"
+            )
+        if source_type == "gqa":
+            if weight_key not in n_rep_by_fqn:
+                raise ValueError("New GQA factors require a warm-start head expansion")
+            if options.get("base_init") not in (None, "replicate") or options.get("pooled_num_kv_heads") is not None:
+                raise ValueError("GQA initialization requires base_init=replicate and no pooling count")
+        else:
+            if shape[0] != target_a.shape[0]:
+                raise ValueError("Source MHA head count must match the target")
+            if options.get("base_init") not in ("pool_replicate", "preserve"):
+                raise ValueError("Factor-free MHA requires explicit base_init=pool_replicate or preserve")
+            pooled = options.get("pooled_num_kv_heads")
+            if head_dim is None or head_dim <= 0 or shape[0] % head_dim:
+                raise ValueError("MHA delta initialization requires a valid head_dim")
+            heads = shape[0] // head_dim
+            if isinstance(pooled, bool) or not isinstance(pooled, int) or not 0 < pooled < heads or heads % pooled:
+                raise ValueError("pooled_num_kv_heads must be a proper divisor of the MHA head count")
+        targets.update({key: state_dict[key] for key in keys})
+    if len(source_types) > 1 or len(source_shapes) > 1 or len(factor_presence) > 1:
+        raise ValueError("Inconsistent K/V source attention or factor presence across layers/EMA")
+    for key in targets:
+        state_dict.pop(key)
+    return targets
+
+
+def _initialize_loaded_kv_deltas(
+    state_dict: STATE_DICT_TYPE,
+    targets: dict[str, torch.Tensor],
+    head_dim: int | None = None,
+    init_options: Mapping[str, Any] | None = None,
+    keys_to_skip_loading: Collection[str] | None = None,
+) -> None:
+    """Initialize new factors from loaded GQA or pooled MHA, separately for net/EMA."""
+    options = dict(init_options or {})
+    skip_patterns = tuple(keys_to_skip_loading or ())
+    prefixes = sorted({delta[0] for key in targets if (delta := split_kv_delta_name(key)) is not None})
+    for prefix in prefixes:
+        if head_dim is None or head_dim <= 0:
+            raise ValueError("Concatenated delta initialization requires the attention head_dim")
+        a_key, b_key = prefix + "delta_a.weight", prefix + "delta_b.weight"
+        a, b = targets[a_key], targets[b_key]
+        loaded = state_dict[prefix + "weight"]
+        heads = a.shape[0] // head_dim
+        source = loaded
+        if loaded.shape[0] == a.shape[0]:
+            source = pool_kv_heads(loaded, head_dim, options["pooled_num_kv_heads"])
+            if options["base_init"] == "pool_replicate":
+                replicated = repeat_kv_heads(source, head_dim, heads // options["pooled_num_kv_heads"])
+                state_dict[prefix + "weight"] = like_target(replicated, loaded)
+                bias_key = prefix + "bias"
+                bias = state_dict.get(bias_key)
+                if isinstance(bias, torch.Tensor) and not any(pattern in bias_key for pattern in skip_patterns):
+                    full_bias = bias.full_tensor() if isinstance(bias, DTensor) else bias
+                    pooled_bias = pool_kv_heads(full_bias[:, None], head_dim, options["pooled_num_kv_heads"])
+                    repeated_bias = repeat_kv_heads(pooled_bias, head_dim, heads // options["pooled_num_kv_heads"])
+                    state_dict[bias_key] = like_target(repeated_bias.flatten(), bias)
+        state_dict[a_key] = torch.zeros_like(a)
+        # Match net/EMA random samples while projecting against each copy's own
+        # loaded row space. Layer and K/V identities still determine the seed.
+        seed_name = prefix.removeprefix("net_ema.").removeprefix("net.")
+        state_dict[b_key] = complementary_basis_for_target(
+            source, b, heads, delta_seed(seed_name), intermediate_dtype=loaded.dtype
+        )
+
+
+@contextmanager
+def _checkpoint_precision_kv_conversion(
+    state_dict: STATE_DICT_TYPE,
+    delta_targets: dict[str, torch.Tensor],
+    metadata: Metadata | None,
+    init_options: Mapping[str, Any] | None = None,
+    keys_to_skip_loading: Collection[str] | None = None,
+) -> Iterator[None]:
+    """Read K/V conversion sources in checkpoint precision (when higher) and cast back afterward.
+
+    Without this staging, a lower-precision target (such as a ``bf16`` regular model on the direct
+    ``load_ema_to_reg`` route) rounds an ``fp32`` checkpoint's K/V weights to ``bf16`` *before*
+    ``pool_kv_heads`` and ``complementary_basis_for_target`` run, diverging from the ``fp32`` EMA
+    module route. Only the generation K/V projections undergoing conversion are staged; all other
+    parameters load directly into their target dtypes.
+    """
+    target_dtypes: dict[str, torch.dtype] = {}
+    if delta_targets and metadata is not None:
+        options = dict(init_options or {})
+        skip_patterns = tuple(keys_to_skip_loading or ())
+        prefixes = sorted({delta[0] for key in delta_targets if (delta := split_kv_delta_name(key)) is not None})
+        for prefix in prefixes:
+            candidate_keys = [prefix + "weight"]
+            if options.get("base_init") == "pool_replicate":
+                bias_key = prefix + "bias"
+                if bias_key in state_dict and not any(pattern in bias_key for pattern in skip_patterns):
+                    candidate_keys.append(bias_key)
+            for fqn in candidate_keys:
+                value = state_dict.get(fqn)
+                stored = metadata.state_dict_metadata.get(fqn)
+                if (
+                    isinstance(value, torch.Tensor)
+                    and isinstance(stored, TensorStorageMetadata)
+                    and stored.properties.dtype.is_floating_point
+                    and value.dtype.is_floating_point
+                ):
+                    compute_dtype = torch.promote_types(stored.properties.dtype, value.dtype)
+                    if compute_dtype != value.dtype:
+                        target_dtypes[fqn] = value.dtype
+                        if isinstance(value, DTensor):
+                            state_dict[fqn] = torch.distributed.tensor.empty(
+                                tuple(value.shape),
+                                dtype=compute_dtype,
+                                device_mesh=value.device_mesh,
+                                placements=value.placements,
+                            )
+                        else:
+                            state_dict[fqn] = torch.empty(
+                                tuple(value.shape),
+                                dtype=compute_dtype,
+                                device=value.device,
+                            )
+    yield
+    for fqn, target_dtype in target_dtypes.items():
+        value = state_dict.get(fqn)
+        if isinstance(value, torch.Tensor) and value.dtype != target_dtype:
+            state_dict[fqn] = value.to(dtype=target_dtype)
+
+
 def _expand_loaded_kv_heads(state_dict: STATE_DICT_TYPE, n_rep_by_fqn: dict[str, int], model: nn.Module) -> None:
     """Repeat the KV heads loaded by :func:`_swap_in_checkpoint_kv_head_shapes` up to the model shape."""
     if not n_rep_by_fqn:
@@ -1313,7 +1709,7 @@ def _swap_in_checkpoint_kv_head_shapes(
     """
     n_rep_by_fqn: dict[str, int] = {}
     for fqn, value in state_dict.items():
-        if not isinstance(value, torch.Tensor) or not fqn.endswith(GEN_KV_PROJECTION_SUFFIXES):
+        if not isinstance(value, torch.Tensor) or not is_gen_kv_projection_key(fqn):
             continue
         if any(skip_key in fqn for skip_key in keys_to_skip_loading):
             continue
@@ -1991,6 +2387,7 @@ class DistributedCheckpointer(AbstractCheckpointer):
                         keys_to_skip_loading=keys_to_skip_loading,
                         dedup=self.config_checkpoint.dcp_load_dedup,
                         global_rank=global_rank,
+                        require_kv_deltas=(key == "model" and not source.warm_start),
                     )
                 else:
                     load_planner = SafeLoadPlanner(allow_partial_load=not strict_resume)
@@ -2008,36 +2405,74 @@ class DistributedCheckpointer(AbstractCheckpointer):
                         and source.warm_start
                         and not any(k.startswith(_EMA_PREFIX) for k in _state_dict)
                     )
-                    checkpoint_metadata = storage_reader.read_metadata() if source.warm_start else None
-                    if read_ema_into_reg:
-                        log.info("load_ema_to_reg: model has no net_ema; reading net_ema.* into net.* directly.")
-                        _state_dict = _ema_read_targets(_state_dict)
-                    if self.config_checkpoint.load_ema_to_reg and checkpoint_metadata is not None:
-                        # Refuse an EMA read that would leave every regular weight at an initial value
-                        # (checkpoint without EMA, or every net_ema.* skipped), on both routes. The direct
-                        # route also needs every non-skipped source: a net.* weight it does not read is
-                        # never reported missing below, because its key is renamed back first.
-                        _check_ema_read_sources(
-                            _state_dict,
-                            checkpoint_metadata,
-                            keys_to_skip_loading,
-                            cur_key_ckpt_full_path,
-                            require_every_source=read_ema_into_reg,
+                    # Reuse metadata across warm-start pre-load checks; S3 reads download and deserialize it.
+                    # Keep same-job resumes (warm_start=False) free of pre-reads outside load_dcp_state_dict
+                    # so rank-local metadata read errors stay inside its rank-wide failure exchange.
+                    model_metadata = storage_reader.read_metadata() if source.warm_start else None
+                    delta_init = self.config_checkpoint.kv_init if source.warm_start else None
+                    kv_n_rep_by_fqn: dict[str, int] = {}
+                    delta_targets: dict[str, torch.Tensor] = {}
+                    if model_metadata is not None:
+                        if read_ema_into_reg:
+                            log.info("load_ema_to_reg: model has no net_ema; reading net_ema.* into net.* directly.")
+                            _state_dict = _ema_read_targets(_state_dict)
+                        if self.config_checkpoint.load_ema_to_reg:
+                            # Refuse an EMA read that would leave every regular weight at an initial value
+                            # (checkpoint without EMA, or every net_ema.* skipped), on both routes.
+                            _check_ema_read_sources(
+                                _state_dict,
+                                model_metadata,
+                                keys_to_skip_loading,
+                                cur_key_ckpt_full_path,
+                                require_every_source=False,
+                            )
+                        _validate_kv_init(_state_dict, model_metadata, delta_init, model, keys_to_skip_loading)
+                        # Warm-starting a model whose gen-tower attention has more KV heads than the
+                        # checkpoint's (e.g. GQA -> MHA): load the old shapes, expand them below.
+                        kv_n_rep_by_fqn = _swap_in_checkpoint_kv_head_shapes(
+                            _state_dict, model_metadata, keys_to_skip_loading
                         )
-                    # Warm-starting a model whose gen-tower attention has more KV heads than the
-                    # checkpoint's (e.g. GQA -> MHA): load the old shapes, expand them below.
-                    kv_n_rep_by_fqn = (
-                        _swap_in_checkpoint_kv_head_shapes(_state_dict, checkpoint_metadata, keys_to_skip_loading)
-                        if checkpoint_metadata is not None
-                        else {}
-                    )
-                    load_dcp_state_dict(
+                        delta_targets = _pop_new_kv_deltas(
+                            _state_dict,
+                            model_metadata,
+                            kv_n_rep_by_fqn,
+                            delta_init,
+                            find_gen_attention_head_dim(model) if delta_init is not None else None,
+                            keys_to_skip_loading,
+                        )
+                        if read_ema_into_reg:
+                            # The direct route also needs every non-skipped source that DCP will actually
+                            # read: a net.* weight it does not read is never reported missing below, because
+                            # its key is renamed back first. Run after _pop_new_kv_deltas so conversion-
+                            # initialized K/V factors are already removed from _state_dict.
+                            _check_ema_read_sources(
+                                _state_dict,
+                                model_metadata,
+                                keys_to_skip_loading,
+                                cur_key_ckpt_full_path,
+                                require_every_source=True,
+                            )
+                    with _checkpoint_precision_kv_conversion(
                         _state_dict,
-                        storage_reader=storage_reader,
-                        planner=load_planner,
-                        no_dist=True,
-                        dedup=self.config_checkpoint.dcp_load_dedup,
-                    )
+                        delta_targets,
+                        model_metadata,
+                        delta_init,
+                        keys_to_skip_loading,
+                    ):
+                        load_dcp_state_dict(
+                            _state_dict,
+                            storage_reader=storage_reader,
+                            planner=load_planner,
+                            no_dist=True,
+                            dedup=self.config_checkpoint.dcp_load_dedup,
+                        )
+                        _initialize_loaded_kv_deltas(
+                            _state_dict,
+                            delta_targets,
+                            find_gen_attention_head_dim(model) if delta_targets else None,
+                            delta_init,
+                            keys_to_skip_loading,
+                        )
                     _expand_loaded_kv_heads(_state_dict, kv_n_rep_by_fqn, model)
                     if read_ema_into_reg:
                         _state_dict = _reg_keys_from_ema_read(_state_dict)
@@ -2109,6 +2544,19 @@ class DistributedCheckpointer(AbstractCheckpointer):
                         _state_dict[rng_key] = get_rand_state_dict()
                     if "dataset_exposure" in metadata.state_dict_metadata:
                         _state_dict["dataset_exposure"] = ""
+                    # Callbacks can add their own top-level leaves to the trainer state in on_save_checkpoint (for
+                    # example OfflineKDMetrics saves the KD settings as a JSON string under "offline_kd"). dcp.load only
+                    # reads the keys present in _state_dict, so without this loop such a leaf is never read back and the
+                    # callback's on_load_checkpoint does not get it (the KD resume check would see no saved settings).
+                    # Request every top-level non-tensor leaf in the checkpoint: dotted names belong to the entries
+                    # above, and each rank restores only its own rng_state_<rank> (handled above).
+                    for name, leaf in metadata.state_dict_metadata.items():
+                        if (
+                            isinstance(leaf, BytesStorageMetadata)
+                            and "." not in name
+                            and not name.startswith("rng_state_")
+                        ):
+                            _state_dict.setdefault(name, "")
 
                     dcp.load(
                         _state_dict,
@@ -2386,13 +2834,19 @@ class DistributedCheckpointer(AbstractCheckpointer):
             raise RuntimeError("Previous checkpoint save failed. Exiting...")
 
     def get_storage_writer(self, checkpoint_path: str) -> Union[S3StorageWriter, FileSystemWriter]:
+        # PyTorch's copy-ahead loader otherwise opens a CUDA stream even for staged CPU tensors.
+        cpu_writer = (
+            dist.is_initialized() and dist.get_backend() == dist.Backend.GLOO
+        ) or not torch.cuda.is_initialized()
+        writer_kwargs: dict[str, Any] = {"per_thread_copy_ahead": 0} if cpu_writer else {}
         if self.save_to_object_store:
             return S3StorageWriter(
                 credential_path=self.config_checkpoint.save_to_object_store.credentials,
                 path=checkpoint_path,
                 enable_gcs_patch_in_boto3=self.config_checkpoint.enable_gcs_patch_in_boto3,
+                **writer_kwargs,
             )
-        return FileSystemWriter(path=checkpoint_path)
+        return FileSystemWriter(path=checkpoint_path, **writer_kwargs)
 
     def get_storage_reader(
         self,
@@ -2432,7 +2886,7 @@ class DistributedCheckpointer(AbstractCheckpointer):
         tensor), and a single process just re-raises its own error.
         """
         if dist.is_initialized():
-            device = torch.cuda.current_device() if torch.cuda.is_available() else "cpu"
+            device = torch.cuda.current_device() if dist.get_backend() == dist.Backend.NCCL else "cpu"
             failed = torch.tensor(int(error is not None), device=device)  # []
             dist.all_reduce(failed, op=dist.ReduceOp.MAX)
             if failed.item():

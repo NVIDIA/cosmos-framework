@@ -7,7 +7,7 @@ mean-centred without standard-deviation scaling, and every response loss is norm
 fixed ``rollout.max_tokens`` bound. The shared GRPO entry, trainer, and objective builder consume
 both as resolved config; no algorithm-specific entrypoint is required.
 
-Run from the cosmos-framework repository root:
+Run from the the internal repository repository root:
 
 .. code-block:: bash
 

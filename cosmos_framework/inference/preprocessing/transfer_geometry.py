@@ -7,7 +7,8 @@
 bucket selection with the 3 % aspect-distortion limit, training's per-modality interpolation and dtype (bicubic RGB / blur, bilinear
 float32 depth, nearest seg / edge), the bounded PyAV decode that resizes 16-frame batches before retaining them, and the RGB / control
 geometry and timing alignment checks. Two import spellings are rewritten: ``VIDEO_RES_SIZE_INFO`` is the route's
-``resolution_presets`` table (identical for the trained tiers) and the host-thread helpers are ``runtime.device``'s. ``DirectTransferInputs``
+``resolution_presets`` table (identical for the trained tiers) and the host-thread helpers are ``runtime.device``'s. PyAV is imported
+inside ``read_direct_transfer_media``, not at module level, so the module imports where PyAV is not installed. ``DirectTransferInputs``
 and ``load_direct_transfer_inputs`` are the original ``cosmos3/transfer.py:143-149`` and ``_load_direct_transfer_inputs`` (:1875-1943):
 the media stage of a ``transfer_resize_mode="direct_resize"`` request, decoded before any model collective.
 """
@@ -17,7 +18,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
 
-import av
 import numpy as np
 import torch
 import torchvision.transforms.functional as TF
@@ -34,7 +34,7 @@ from cosmos_framework.inference.preprocessing.resolution_presets import VIDEO_RE
 from cosmos_framework.runtime.device import host_threads_per_local_rank, torch_host_threads
 from cosmos_framework.runtime.logging import log
 
-# ---- packages/cosmos3/cosmos3/transfer_preprocessing.py at T, verbatim -------------------------------------------------
+# ---- packages/cosmos3/cosmos3/transfer_preprocessing.py at T, verbatim except the PyAV import's place ------------------
 
 TransferPixelModality = Literal["rgb", "depth", "seg", "edge", "blur"]
 _TRAINED_ASPECT_RATIOS: tuple[str, ...] = ("1,1", "4,3", "3,4", "16,9", "9,16")
@@ -152,6 +152,8 @@ def read_direct_transfer_media(
         return TransferMedia(resized.permute(1, 0, 2, 3), 1.0, original_hw, (0.0,), False)  # [3,1,H,W]
     if path.suffix.lower() not in _VIDEO_EXTENSIONS:
         raise ValueError(f"Unsupported media extension: {path.suffix}")
+    # PyAV bundles FFmpeg. Import it only to read a video, so that a deployment without PyAV can import this module.
+    import av
 
     batches: list[torch.Tensor] = []  # Each [T,3,H,W]
     pending: list[np.ndarray] = []  # Each [source_h,source_w,3]

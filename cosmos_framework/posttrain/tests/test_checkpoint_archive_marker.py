@@ -127,7 +127,7 @@ def test_marker_covers_known_answers(tmp_path: Path) -> None:
 
 @pytest.mark.L0
 @pytest.mark.CPU
-@pytest.mark.parametrize("text", ["archive\n", "bucket\n", "publication side effect\n", "<checkpoint-bucket>"])
+@pytest.mark.parametrize("text", ["archive\n", "bucket\n", "publication side effect\n", "bucket"])
 def test_legacy_text_marker_reads_existence_only(tmp_path: Path, text: str) -> None:
     iter_dir = _iteration(tmp_path)
     (iter_dir / MARKER_NAME).write_text(text, encoding="utf-8")

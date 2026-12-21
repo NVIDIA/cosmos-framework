@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """vLLM rollout body (the contract body=(a) local compute; §8.2 #6 engine integration).
 
 `VLLMRollout`: a real inference engine (vLLM) dropped in as a sibling to `HFRollout`,
@@ -20,8 +19,8 @@ Contract:
     input position of prompt + completion, the record the sparse-MoE policy replays
     (``data/packer/forward_routing.py`` aligns it; the codec carries it as bulk).
   - MUST carry a correct ``group_id`` with group integrity (GRPO advantage needs the
-    whole group). vLLM ``SamplingParams(n=group)`` returns the G completions for a
-    prompt atomically, so a group is all-or-nothing by construction.
+    whole group, §2.3). Spread generation returns indexed sibling ranges, which the
+    controller assembles into complete groups before scoring.
 
 ``apply_weights`` is REAL: the bound backend's mover receives FULL tensors over the weight
 plane and vLLM's own ``load_weights`` slices each into this rank's TP shard (the recv layout
@@ -34,10 +33,11 @@ from __future__ import annotations
 import functools
 import hashlib
 import math
+import os
+import time
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
 import torch
 
 from cosmos_framework.posttrain.comm.weight_digest import normalize_tensor_digest, tensor_digests_equal
@@ -49,6 +49,9 @@ from cosmos_framework.posttrain.roles.rollout.base import (
     WeightReceiverBase,
     group_ids_for_prompt,
 )
+from cosmos_framework.posttrain.roles.rollout.chunks import SampleChunk
+from cosmos_framework.posttrain.roles.rollout.engine_metrics import EngineMetrics
+from cosmos_framework.posttrain.roles.rollout.routed_experts import routed_experts
 from cosmos_framework.posttrain.roles.rollout.sampler_head import SamplerHeadSpec, parse_ranked_rows
 from cosmos_framework.posttrain.roles.rollout.validation import (
     ValidationRolloutContext,
@@ -60,7 +63,7 @@ from cosmos_framework.posttrain.roles.rollout.validation import (
     validation_generation_seed,
     validation_prompt_seed,
 )
-from cosmos_framework.posttrain.roles.vllm_request import vllm_request_media_identity
+from cosmos_framework.posttrain.roles.vllm_request import pretokenize_validation_request, vllm_request_media_identity
 from cosmos_framework.posttrain.schema import (
     FINISH_REASON_KEY,
     ROLLOUT_TOPK_IDS_KEY,
@@ -71,9 +74,11 @@ from cosmos_framework.posttrain.schema import (
     Transition,
 )
 from cosmos_framework.posttrain.schema.routing import ROLLOUT_ROUTED_EXPERTS_KEY
+from cosmos_framework.posttrain.schema.trajectory import completion_policy_info
 from cosmos_framework.posttrain.utils.dist import world_size_or_1
 from cosmos_framework.posttrain.utils.log import logger
 from cosmos_framework.posttrain.utils.profile import ProfileRecord
+from cosmos_framework.posttrain.utils.provenance import stamp_vllm_config
 
 if TYPE_CHECKING:
     from cosmos_framework.posttrain.data.packer.base import DataPacker
@@ -168,6 +173,7 @@ class VLLMRollout(WeightReceiverBase):
         engine_config: dict[str, Any] | None = None,
         resolved_model_config: dict[str, Any] | None = None,
         record_routed_experts: bool = False,
+        engine_metrics: bool = False,
         sleep_level: int = 1,
         topk_logprobs: int = 0,
     ) -> None:
@@ -239,6 +245,7 @@ class VLLMRollout(WeightReceiverBase):
                 "(or build_vllm_rollout(cfg, packer))"
             )
         self.model = model
+        self._engine_metrics = EngineMetrics() if engine_metrics and _is_replica_leader() else None
         self.sampling = sampling or {"temperature": 1.0, "top_p": 1.0, "max_tokens": 16}
         reserved = {"n", "logprobs"} & set(self.sampling)
         if reserved:  # framework-owned: n = GRPO group size (per generate call), logprobs = π_old
@@ -276,6 +283,34 @@ class VLLMRollout(WeightReceiverBase):
         # publication commits version 0 too.
         self._load_format = "auto" if engine_config is None else str(engine_config.get("load_format", "auto"))
         self._publication_committed = False
+        # A speculative draft has no trainer-side copy, so the weight sync never writes it, and a level-2
+        # sleep discards it with the target's weights; `wake_up` restores it from disk (`_reload_draft_model`).
+        # The engine's resolved config names the draft, including one vLLM infers without a configured
+        # ``model``, so the draft is read from there rather than from ``engine_config``.
+        self._draft_model_path: str | None = None
+        # Set when a weights wake discarded the draft; cleared only by a successful reload, so a
+        # failed reload keeps generation and weight loading blocked and the next `wake_up` retries it.
+        self._draft_reload_pending = False
+        if self._sleep_level == 2:
+            vllm_config = getattr(getattr(model, "llm_engine", None), "vllm_config", None)
+            draft_path = None
+            if vllm_config is not None:
+                draft_path = weight_compat._vllm_reloadable_draft_checkpoint(vllm_config.speculative_config)
+            elif engine_config is not None and engine_config.get("speculative_config"):
+                raise ValueError(
+                    "VLLMRollout: rollout.speculative_config is set with sleep_level=2, but the built engine exposes "
+                    "no llm_engine.vllm_config to resolve its draft model from (not a vllm.LLM?)"
+                )
+            if draft_path is not None:
+                # Checked on the driver; every worker reads the same path, so on multiple nodes it must be
+                # on a shared filesystem.
+                if not os.path.isdir(draft_path):
+                    raise ValueError(
+                        "rollout.speculative_config.model must be a local checkpoint directory with sleep_level=2, "
+                        f"which reloads the draft from disk after every weights wake; got {draft_path!r}"
+                    )
+                weight_compat._draft_checkpoint_files(draft_path)
+                self._draft_model_path = draft_path
         # Per-stream coverage accumulator: engine param names loaded by the current sync stream
         # (reset on bucket 0, verified after the last bucket). None ⇒ the engine's load_weights
         # does not report loaded names, so coverage is unverifiable — the check degrades to a no-op
@@ -286,6 +321,22 @@ class VLLMRollout(WeightReceiverBase):
         # Routed-expert owner module names for the MoE layout, filled lazily ONCE on the first mapped
         # stream (see _routed_expert_owner_names).
         self._moe_owner_names: "frozenset[str] | None" = None
+        # Parity record of the engine this body samples from (best effort, never raises).
+        request, per_call = self._vllm_config_request()
+        stamp_vllm_config(
+            "rollout", model, engine_kwargs=self._validation_engine_config, sampling=request, per_call=per_call
+        )
+
+    def _vllm_config_request(self) -> tuple[dict[str, Any], dict[str, str]]:
+        """The ``SamplingParams`` kwargs a training ``generate`` sends, and the fields it sets per call, for the run's
+        vLLM config record (`utils/provenance.py::stamp_vllm_config`)."""
+        return (
+            {"logprobs": self._topk_logprobs, **self.sampling},
+            {
+                "n": "the prompt group size for static training, the chunk size for chunked training, or 1 for validation",
+                "seed": "engine RNG for grouped training; derived per range for spread training and per sample for validation",
+            },
+        )
 
     def validation_semantics_identity(self) -> dict[str, Any]:
         """Bind explicit vLLM construction plus the live tokenizer/packer generation path."""
@@ -324,6 +375,7 @@ class VLLMRollout(WeightReceiverBase):
 
     def commit_weight_version(self, version: int) -> None:
         """Publish a prepared version; the first commit is what lets a dummy-loaded engine sample."""
+        self._require_native_receiver_usable()
         super().commit_weight_version(version)
         self._publication_committed = True
 
@@ -396,6 +448,7 @@ class VLLMRollout(WeightReceiverBase):
         if self._asleep_tags == set(self._SLEEP_TAGS):
             return
         if self._asleep_tags:
+            self._draft_reload_pending = False  # the sleep below discards the draft again
             self.wake_up()
         self.model.sleep(level=self._sleep_level)
         self._asleep_tags = set(self._SLEEP_TAGS)
@@ -406,26 +459,63 @@ class VLLMRollout(WeightReceiverBase):
         """Restore released engine memory; ``tags`` restores only ``weights`` and/or ``kv_cache``.
 
         Weight sync only needs the weights resident, so the loop wakes ``("weights",)`` before the
-        sync and the KV cache before the next generation. Already-awake regions are skipped.
+        sync and the KV cache before the next generation. Already-awake regions are skipped. A
+        level-2 weights wake also reloads a separate speculative draft; if that reload failed, the
+        next wake that asks for ``weights`` retries it.
         """
         wanted = set(self._SLEEP_TAGS) if tags is None else set(tags)
         unknown = wanted - set(self._SLEEP_TAGS)
         if unknown:
             raise ValueError(f"unknown vLLM wake_up tags {sorted(unknown)}; expected subset of {self._SLEEP_TAGS}")
         pending = [tag for tag in self._SLEEP_TAGS if tag in wanted and tag in self._asleep_tags]
-        if not pending:
+        if pending:
+            self.model.wake_up(tags=pending)
+            self._asleep_tags -= set(pending)
+            # getattr: manual rigs bypass __init__
+            if "weights" in pending and self._sleep_level == 2 and getattr(self, "_draft_model_path", None):
+                self._draft_reload_pending = True
+        if "weights" in wanted and getattr(self, "_draft_reload_pending", False):
+            self._reload_draft_model("level-2 wake")
+        elif not pending:
             return
-        self.model.wake_up(tags=pending)
-        self._asleep_tags -= set(pending)
         if torch.cuda.is_available():
             torch.cuda.synchronize()
 
+    def _reload_draft_model(self, reason: str) -> None:
+        """Load the frozen speculative draft checkpoint on every engine worker; clears the pending flag.
+
+        Must run before the weight sync that follows the wake. vLLM shares the target's embedding and
+        LM head with the draft when the draft's own copies are identical, so this load writes the
+        draft checkpoint's values into those target modules, and only the later sync restores the
+        trained ones. `_require_awake` refuses weight loading while a reload is pending to keep that order.
+        """
+        started = time.perf_counter()
+        loaded = self.model.collective_rpc(weight_compat._vllm_reload_draft_weights)
+        if not any(loaded):
+            raise RuntimeError(
+                f"rollout.speculative_config names draft model {self._draft_model_path!r}, but no vLLM worker "
+                "exposes a draft module to reload"
+            )
+        self._draft_reload_pending = False
+        logger.info(
+            f"reloaded speculative draft model after {reason}: {max(loaded)} tensors on "
+            f"{sum(1 for n in loaded if n)} worker(s) in {time.perf_counter() - started:.2f}s"
+        )
+
     def _require_awake(self, *tags: str) -> None:
         """Fail before touching the engine when any of ``tags`` (default: all) is still released."""
+        self._require_native_receiver_usable()
         asleep = getattr(self, "_asleep_tags", set())  # getattr: manual rigs bypass __init__
         blocked = sorted(asleep & set(tags or self._SLEEP_TAGS))
         if blocked:
             raise RuntimeError(f"vLLM rollout has {blocked} released; call wake_up() first")
+        # Generation needs the speculative draft. Weight loading waits for it too, so a retried reload
+        # cannot run after the sync (see `_reload_draft_model`).
+        if getattr(self, "_draft_reload_pending", False):
+            raise RuntimeError(
+                f"vLLM rollout's speculative draft model {self._draft_model_path!r} is not loaded (its reload "
+                "after the last weights wake failed); call wake_up() first"
+            )
 
     # --- weight-transfer edge target  ---
     def apply_weights(self, source: "Any | None" = None) -> None:
@@ -481,7 +571,12 @@ class VLLMRollout(WeightReceiverBase):
                 self.model,
                 functools.partial(weight_compat._vllm_load_weights, named=named),
             )
-        return None if loaded is None else set(loaded)
+        if loaded is None:
+            return None
+        # vLLM 0.29's MoERunner forwards its child's loaded names without the child prefix.
+        # Resolve only names actually reported by the loader, using the same live layout as the plan.
+        layout = getattr(self, "_weight_moe_layout", None)
+        return set(loaded if layout is None else layout.live_destination_names(loaded))
 
     def set_weight_destination_names(self, names: tuple[str, ...]) -> None:
         """Resolve mapper destinations onto this engine's live routed-expert layout, then install them.
@@ -494,8 +589,10 @@ class VLLMRollout(WeightReceiverBase):
         be = getattr(self, "_weight_backend", None)
         if be is None:
             return
+        self._weight_moe_layout: weight_compat.VllmMoeLayout | None = None
         if names is not None:
             layout = weight_compat.resolve_vllm_moe_layout(self._routed_expert_owner_names(), names)
+            self._weight_moe_layout = layout
             if layout is not None:
                 names = layout.live_destination_names(names)
         be.set_destination_names(names)
@@ -563,6 +660,75 @@ class VLLMRollout(WeightReceiverBase):
             )
 
     # --- streaming weight sync (per-bucket); set_bucket_plan + check_plan_coverage on WeightReceiverBase ---
+    def native_init_weight_transfer(self, init_info: dict[str, Any]) -> None:
+        """Initialize vLLM's native IPC receiver through its public LLM interface."""
+        self._require_awake("weights")
+        self.model.init_weight_transfer_engine({"init_info": init_info})
+
+    def native_start_weight_update(self) -> None:
+        """Let vLLM own the complete reload lifecycle, including dense and expert layers."""
+        self._require_awake("weights")
+        self._coverage_reset(0)
+        self.model.start_weight_update()
+
+    def native_update_weights(self, update_info: dict[str, Any]) -> None:
+        """Pass native IPC handles to the engine; observe actual coverage without an i4 fetch."""
+        from cosmos_framework.posttrain.roles.rollout.vllm_native_weights import update_with_coverage
+
+        self._require_awake("weights")
+        results = self.model.collective_rpc(
+            update_with_coverage,
+            kwargs={"update_info": update_info, "witness": getattr(self, "_weight_witness_spec", None)},
+        )
+        if len(results) != 1:
+            raise RuntimeError("native IPC requires one external-launcher engine worker per rollout actor")
+        loaded, expected_q = results[0]
+        layout = getattr(self, "_weight_moe_layout", None)
+        if loaded is not None and layout is not None:
+            loaded = set(layout.live_destination_names(loaded))
+        if self._loaded_names is not None:
+            self._loaded_names = None if loaded is None else self._loaded_names | loaded
+        if expected_q is not None:
+            self._weight_witness_expected = (normalize_tensor_digest(expected_q),)
+
+    def native_finish_weight_update(self) -> None:
+        """Finish native processing and check coverage before i4's global readiness barrier."""
+        self._require_awake("weights")
+        self.model.finish_weight_update()
+        torch.cuda.synchronize()
+        be = self._weight_backend
+        self._coverage_check(be, be.bucket_count() - 1)
+        witness = getattr(self, "_weight_witness_spec", None)
+        if witness is not None:
+            self.require_weight_witness_verified(witness)
+
+    def _require_native_receiver_usable(self) -> None:
+        if getattr(self, "_native_update_failed", False):
+            raise RuntimeError("vLLM receiver is unusable after a failed native weight update; recreate the rollout")
+
+    def mark_weight_version_ready(self, version: int) -> None:
+        self._require_native_receiver_usable()
+        super().mark_weight_version_ready(version)
+
+    def prepare_weight_version(self, version: int, producer_identity: str | None) -> None:
+        self._require_native_receiver_usable()
+        super().prepare_weight_version(version, producer_identity)
+
+    def native_abort_weight_update(self) -> None:
+        """vLLM 0.30 cannot roll back a partial reload: make failure terminal and stop the engine."""
+        if getattr(self, "_native_update_failed", False):
+            return
+        self._native_update_failed = True
+        self._publication_committed = False
+        self._pending_weight_version = None
+        engine = self.model.llm_engine
+        # EngineCore owns the executor and IPC mappings. Shutdown is idempotent and also stops
+        # engine worker processes; finish_weight_update would wrongly accept partial weights.
+        try:
+            engine.engine_core.shutdown()
+        finally:
+            self.model = None
+
     def apply_bucket(self, payload: Any, i: int) -> None:
         """Consumer side of a streaming round: fetch ONLY bucket i and load it into the running engine
         in place (peak ≈ one bucket). PURE LOAD, fully delegated: all receive mechanics (collective
@@ -589,6 +755,11 @@ class VLLMRollout(WeightReceiverBase):
         """
         be = getattr(self, "_weight_backend", None)
         if be is None:
+            return
+        from cosmos_framework.posttrain.comm.vllm_weight_transfer import NativeIpcMover
+
+        if isinstance(getattr(be, "mover", None), NativeIpcMover):
+            self.native_update_weights(be.fetch_bucket_state(payload, i))
             return
         self._coverage_reset(i)
         if i == 0:
@@ -692,34 +863,72 @@ class VLLMRollout(WeightReceiverBase):
         prompts: list[ObsBundle],
         group: int = 8,
         *,
+        chunks: list[SampleChunk] | None = None,
         validation: ValidationRolloutContext | None = None,
         **knobs: Any,
     ) -> list[Trajectory]:
-        """One batched vLLM call for training or a pinned held-out validation request.
-
-        Returns ``len(prompts) * group`` trajectories, in ``len(prompts)`` complete groups.
-        """
+        """One batched vLLM call for training (grouped or chunked) or a pinned held-out validation request."""
         del knobs  # forward-compatible common rollout surface; this backend has no other knobs
         self._require_awake()
         if validation is not None:
+            if chunks is not None:
+                raise ValueError("validation rollout does not accept chunks")
             return self._generate_validation(prompts, validation)
+        if chunks is not None and len(prompts) != len(chunks):
+            raise ValueError(f"generate received {len(prompts)} prompt(s) for {len(chunks)} chunk(s)")
+        return self._generate_training(prompts, group, chunks)
+
+    def generate_chunks(self, group: int, chunks: list[SampleChunk], *prompts: ObsBundle) -> list[Trajectory]:
+        """Generate all ranges assigned to this engine in one blocking batched call."""
+        self._require_awake()
+        return self._generate_training(list(prompts), group, chunks)
+
+    def _generate_training(
+        self, prompts: list[ObsBundle], group: int, chunks: list[SampleChunk] | None = None
+    ) -> list[Trajectory]:
         if not prompts:
             return []
 
-        def prepare() -> tuple[None, list[Any], Any, dict[str, Any]]:
+        def prepare() -> tuple[list[tuple[str, ...]], list[Any], Any, dict[str, Any]]:
             from vllm import SamplingParams
 
             sampling = dict(self.sampling)
             # No packer check here: __init__ makes it REQUIRED, so self.packer is always set.
             # logprobs=0 returns the sampled token likelihood needed by DPCA and clipped GRPO;
             # logprobs=k (score centering) additionally returns the engine's top-k per position.
-            params: Any = SamplingParams(n=group, logprobs=self._topk_logprobs, **sampling)
             requests = [self.packer.get_rollout_input(obs) for obs in prompts]
             identity = self._training_request_identity(prompts, requests, sampling, group)
-            return None, requests, params, identity
+            if chunks is None:
+                params: Any = SamplingParams(n=group, logprobs=self._topk_logprobs, **sampling)
+            else:
+                params = []
+                spans = []
+                base_seed = int((self._validation_engine_config or {}).get("seed", 0))
+                for obs, chunk in zip(prompts, chunks, strict=True):
+                    if chunk.prompt_id != obs.id or chunk.version != self.weight_version():
+                        raise RuntimeError(f"prompt or weight version mismatch for {chunk}")
+                    seed = chunk.seed(base_seed)
+                    params.append(
+                        SamplingParams(n=chunk.count, logprobs=self._topk_logprobs, **(sampling | {"seed": seed}))
+                    )
+                    spans.append([chunk.start, chunk.count, seed])
+                identity["sample_ranges"] = spans
+            frozen_videos = [
+                tuple(request.get("multi_modal_uuids", {}).get("video", ())) if isinstance(request, Mapping) else ()
+                for request in requests
+            ]
+            return frozen_videos, requests, params, identity
 
-        def parse(_state: None, request_outputs: list[Any]) -> list[Trajectory]:
-            return self._parse_training_requests(prompts, request_outputs, group)
+        def parse(frozen_videos: list[tuple[str, ...]], request_outputs: list[Any]) -> list[Trajectory]:
+            trajectories = self._parse_training_requests(prompts, request_outputs, group, chunks=chunks)
+            offset = 0
+            for i, videos in enumerate(frozen_videos):
+                count = group if chunks is None else chunks[i].count
+                if videos:
+                    for row in trajectories[offset : offset + count]:
+                        row.transitions[0].policy_info["frozen_video_uuids"] = videos
+                offset += count
+            return trajectories
 
         return self._execute_training_generation(
             prepare,
@@ -743,6 +952,8 @@ class VLLMRollout(WeightReceiverBase):
             self._require_published_weights()
             return prepare()
 
+        stats = getattr(self, "_engine_metrics", None)
+        started = time.monotonic() if stats is not None else 0.0
         profile = ProfileRecord("rollout_generate")
         with profile.phase("preflight"):
             state, requests, params, request_identity = run_rank_converged(
@@ -757,10 +968,25 @@ class VLLMRollout(WeightReceiverBase):
                 f"{context} request convergence",
             )
         with profile.phase("generation"):
-            request_outputs = run_rank_converged(
-                lambda: self.model.generate(requests, params),
-                f"{context} model generation",
-            )
+            inference_started = time.monotonic()
+            stat_loggers: list[Any] | None = None
+            if stats is not None:
+                stat_loggers = self._engine_stat_loggers()
+                if stat_loggers is None:
+                    # Engine metrics are diagnostics: an engine without the stat-logger hook disables them.
+                    stats = None
+                else:
+                    stats.prepare_s += inference_started - started
+                    stat_loggers.append(stats)
+            try:
+                request_outputs = run_rank_converged(
+                    lambda: self.model.generate(requests, params),
+                    f"{context} model generation",
+                )
+            finally:
+                if stat_loggers is not None:
+                    stat_loggers.remove(stats)
+            inference_s = time.monotonic() - inference_started
         with profile.phase("parse"):
             trajectories = run_rank_converged(
                 lambda: parse(state, request_outputs),
@@ -779,10 +1005,50 @@ class VLLMRollout(WeightReceiverBase):
                 f"{context} output convergence",
             )
         profile.emit(role="rollout", method="generate")
+        if stats is not None:
+            stats.generation_s += inference_s
+            stats.finalize_s += time.monotonic() - (inference_started + inference_s)
+        leader = _is_replica_leader()
+        if leader:
+            # The driver dispatch is asynchronous. Measure the blocking engine call here without
+            # fetching payloads, querying memory, or introducing another distributed barrier.
+            logger.info(
+                "timing rollout_generate weight_version=%d inference_s=%.6f requests=%d",
+                self._weight_version,
+                inference_s,
+                len(requests),
+            )
         # Grid routing consumes only rollout lane zero. Return no tensor-bearing payload from the
         # other SPMD lanes after the all-lane digest barrier, so their actor stores cannot leak one
         # unreferenced completion batch per step.
-        return trajectories if _is_replica_leader() else []
+        return trajectories if leader else []
+
+    def _engine_stat_loggers(self) -> list[Any] | None:
+        """Return the engine's mutable stat-logger list, or disable engine metrics if it has none.
+
+        ``engine_metrics`` hooks into ``llm_engine.logger_manager.stat_loggers``, which is not a
+        stable vLLM API. When it is missing (stats logging disabled or a different engine layout),
+        warn once and stop collecting instead of failing the rollout.
+        """
+        engine = getattr(self.model, "llm_engine", None)
+        manager = getattr(engine, "logger_manager", None)
+        loggers = getattr(manager, "stat_loggers", None)
+        if isinstance(loggers, list):
+            return loggers
+        logger.warning(
+            "rollout.engine_metrics disabled: the vLLM engine exposes no llm_engine.logger_manager.stat_loggers "
+            "list (is stats logging disabled?); engine metrics will not be reported"
+        )
+        self._engine_metrics = None
+        return None
+
+    def take_engine_metrics(self) -> dict[str, float]:
+        """Drain training draws since the last batch boundary (including any refill draws)."""
+        if self._engine_metrics is None:
+            return {}
+        result = self._engine_metrics.metrics()
+        self._engine_metrics = EngineMetrics()
+        return result
 
     @staticmethod
     def _training_request_identity(
@@ -829,6 +1095,8 @@ class VLLMRollout(WeightReceiverBase):
         prompts: list[ObsBundle],
         request_outputs: list[Any],
         group: int,
+        *,
+        chunks: list[SampleChunk] | None = None,
     ) -> list[Trajectory]:
         """Parse a complete training batch locally before publishing rank success."""
         if len(request_outputs) != len(prompts):
@@ -838,29 +1106,23 @@ class VLLMRollout(WeightReceiverBase):
             prompt_ids = torch.tensor(req.prompt_token_ids, dtype=torch.long)  # [P]
             # group_id = obs.id (per-prompt uuid), NOT pi: batch-local indices collide across replicas
             # at fan-in and merge distinct prompts' GRPO groups (roles/rollout/base.py::group_ids_for_prompt).
-            group_id, traj_ids = group_ids_for_prompt(obs, group)
+            count, start = (group, 0) if chunks is None else (chunks[pi].count, chunks[pi].start)
+            group_id, traj_ids = group_ids_for_prompt(obs, count, start=start)
             # Group integrity: vLLM returns exactly `group` completions for this prompt. A hard raise
             # (not assert) so the check survives python -O.
-            if len(req.outputs) != group:
-                raise RuntimeError(f"vLLM returned {len(req.outputs)} != request group={group} for prompt {pi}")
-            for ki, out in enumerate(req.outputs):
+            if len(req.outputs) != count:
+                raise RuntimeError(f"vLLM returned {len(req.outputs)} != request group={count} for prompt {pi}")
+            outputs = req.outputs
+            if chunks is not None:
+                outputs = sorted(outputs, key=lambda out: out.index)
+                if [out.index for out in outputs] != list(range(count)):
+                    raise RuntimeError(f"invalid sample indices for {chunks[pi]}")
+            for ki, out in enumerate(outputs):
                 completion_ids = [int(token_id) for token_id in out.token_ids]
                 comp_ids = torch.tensor(completion_ids, dtype=torch.long)  # [T]
                 if not isinstance(out.text, str):
                     raise RuntimeError(f"vLLM completion text must be a string, got {type(out.text).__name__}")
-                policy_info: dict[str, Any] = {
-                    "completion_text": out.text,
-                    "completion_token_count": len(completion_ids),
-                    # Exact realized ids stay inline even when `action` is externalized to a BulkRef.
-                    # A text-only cross-token teacher can therefore align the completion without
-                    # materializing the image/video fields carried by the same ObsBundle.
-                    "completion_ids": completion_ids,
-                    "completion_boundary": {
-                        "prompt_token_count": len(req.prompt_token_ids),
-                        "completion_token_count": len(completion_ids),
-                        "full_sequence_token_count": len(req.prompt_token_ids) + len(completion_ids),
-                    },
-                    "prompt_ids": prompt_ids,
+                policy_info = completion_policy_info(prompt_ids, completion_ids, out.text) | {
                     "weight_version": self._weight_version,
                     # π_old, per generated token. Field name matches HFRollout so the
                     # clipped objective reads one key for both.
@@ -915,6 +1177,7 @@ class VLLMRollout(WeightReceiverBase):
                     "rollout_logprobs_hex": [float(value).hex() for value in policy_info["rollout_logprobs"]],
                     "weight_version": policy_info["weight_version"],
                     "finish_reason": policy_info.get(FINISH_REASON_KEY),
+                    "frozen_video_uuids": list(policy_info.get("frozen_video_uuids", ())),
                 }
             )
             routing = policy_info.get(ROLLOUT_ROUTED_EXPERTS_KEY)  # [P+N-1,L,K] | None
@@ -1049,37 +1312,7 @@ class VLLMRollout(WeightReceiverBase):
 
     def _prepare_validation_request(self, obs: ObsBundle) -> dict[str, Any]:
         """Pretokenize one validation prompt while retaining model-owned request side inputs."""
-        shaped = self.packer.get_rollout_input(obs)
-        if isinstance(shaped, str):
-            request: dict[str, Any] = {}
-            prompt: str | None = shaped
-            raw_prompt_token_ids: Any = None
-        elif isinstance(shaped, Mapping):
-            request = dict(shaped)
-            prompt_value = request.get("prompt")
-            raw_prompt_token_ids = request.get("prompt_token_ids")
-            if (prompt_value is None) == (raw_prompt_token_ids is None):
-                raise RuntimeError("vLLM validation request must carry exactly one of prompt or prompt_token_ids")
-            if prompt_value is not None and not isinstance(prompt_value, str):
-                raise TypeError(f"vLLM validation prompt must be a string, got {type(prompt_value).__name__}")
-            prompt = prompt_value
-        else:
-            raise TypeError(f"vLLM validation request must be str or mapping, got {type(shaped).__name__}")
-
-        request.pop("prompt", None)
-        if prompt is not None:
-            encoded = self.packer.tokenizer(prompt, add_special_tokens=True)
-            raw_prompt_token_ids = encoded.input_ids if hasattr(encoded, "input_ids") else encoded["input_ids"]
-        if isinstance(raw_prompt_token_ids, (str, bytes)):
-            raise TypeError("vLLM validation prompt_token_ids must be an integer sequence")
-        try:
-            prompt_token_ids = [int(token_id) for token_id in raw_prompt_token_ids]
-        except (TypeError, ValueError) as error:
-            raise TypeError("vLLM validation prompt_token_ids must be an integer sequence") from error
-        if not prompt_token_ids:
-            raise ValueError("vLLM validation prompt_token_ids must not be empty")
-        request["prompt_token_ids"] = prompt_token_ids
-        return request
+        return pretokenize_validation_request(self.packer.get_rollout_input(obs), self.packer.tokenizer)
 
     def _parse_validation_requests(
         self,
@@ -1106,16 +1339,7 @@ class VLLMRollout(WeightReceiverBase):
             output = request.outputs[0]
             inline_completion_ids = [int(token_id) for token_id in output.token_ids]
             completion_ids = torch.tensor(inline_completion_ids, dtype=torch.long)  # [T]
-            policy_info: dict[str, Any] = {
-                "completion_text": output.text,
-                "completion_token_count": len(inline_completion_ids),
-                "completion_ids": inline_completion_ids,
-                "completion_boundary": {
-                    "prompt_token_count": len(request.prompt_token_ids),
-                    "completion_token_count": len(inline_completion_ids),
-                    "full_sequence_token_count": len(request.prompt_token_ids) + len(inline_completion_ids),
-                },
-                "prompt_ids": prompt_ids,
+            policy_info = completion_policy_info(prompt_ids, inline_completion_ids, output.text) | {
                 "weight_version": self._weight_version,
                 "validation_step": validation.model_step,
                 FINISH_REASON_KEY: self._finish_reason(output),
@@ -1138,40 +1362,9 @@ class VLLMRollout(WeightReceiverBase):
 
     @staticmethod
     def _routed_experts(out: Any, *, prompt_token_count: int) -> torch.Tensor:
-        """The engine's top-k expert ids for every input position of prompt + completion, ``[P+N-1,L,K]``.
-
-        vLLM's ``CompletionOutput.routed_experts`` (``[seq_len, layer, top_k]``) covers the prompt at
-        prefill and each sampled token when it is fed back, so a completion of N tokens yields
-        P + N - 1 rows: the last sampled token is never an input and has no row. The engine sizes the
-        ids by its expert count (uint8 up to 256 experts, uint16 beyond); uint8 is kept and anything
-        wider is narrowed to int16, the two dtypes the packer and the MoE adapter accept.
-
-        Raises:
-            RuntimeError: routing is missing (the engine was not built to return it), the completion
-                is empty, or the row count does not match the sequence.
-        """
-        routed = out.routed_experts
-        if routed is None:
-            raise RuntimeError(
-                "vLLM returned no routed experts; rl.routing_replay='rollout' needs an engine built with "
-                "enable_return_routed_experts=True (build_vllm_rollout(return_routed_experts=True))"
-            )
-        completion_token_count = len(out.token_ids)
-        if completion_token_count == 0:
-            raise RuntimeError("vLLM returned an empty completion, which has no routed experts to replay")
-        array = np.asarray(routed)  # [P+N-1,L,K]
-        expected_rows = prompt_token_count + completion_token_count - 1
-        if array.ndim != 3 or array.shape[0] != expected_rows:
-            raise RuntimeError(
-                f"vLLM returned routed experts of shape {tuple(array.shape)} for a {prompt_token_count}-token "
-                f"prompt and a {completion_token_count}-token completion; expected [{expected_rows}, layers, top_k] "
-                "(one row per input position, the last sampled token is never fed back)"
-            )
-        if array.dtype == np.uint8:
-            return torch.from_numpy(array.copy())
-        if not np.issubdtype(array.dtype, np.integer) or (array.size and (array.min() < 0 or array.max() >= 2**15)):
-            raise RuntimeError(f"vLLM routed experts must be non-negative int16-range ids, got {array.dtype}")
-        return torch.from_numpy(array.astype(np.int16))
+        return routed_experts(
+            out.routed_experts, prompt_token_count=prompt_token_count, completion_token_count=len(out.token_ids)
+        )
 
     @staticmethod
     def _finish_reason(out: Any) -> str | None:

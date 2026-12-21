@@ -146,7 +146,7 @@ def _make_qwen3_vl_moe_block_forward() -> tuple[type[torch.nn.Module], Callable]
             routing_weights, self.top_k, dim=-1
         )  # [num_tokens,top_k], [num_tokens,top_k]
         topk_scores = topk_scores / topk_scores.sum(dim=-1, keepdim=True)  # [num_tokens,top_k]
-        topk_scores = topk_scores.to(hidden_states.dtype)  # [num_tokens,top_k]
+        # The experts weight an fp32 SwiGLU with these, so they stay fp32 rather than rounding to the activation dtype.
         if token_weight is not None:
             # A zero combine weight is the implementation-independent half of making a padding
             # row inert, as it is in the cosmos3 gen-tower block: the row contributes nothing to

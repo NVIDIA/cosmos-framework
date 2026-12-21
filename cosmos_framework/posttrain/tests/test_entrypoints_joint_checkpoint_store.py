@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 import pytest
 from torch.distributed.checkpoint import FileSystemReader, FileSystemWriter
 
-from cosmos_framework.utils.lazy_config import LazyCall as L
+from cosmos_framework.configs.core import LazyCall as L
 from cosmos_framework.posttrain.algorithm.ppo.wire import canonical_digest
 from cosmos_framework.posttrain.checkpoint import POSTTRAIN_MANIFEST, CheckpointManager
 from cosmos_framework.posttrain.config.build import REPLICA_INDEX_ENV
@@ -57,7 +57,7 @@ class FileObjects:
 
 @pytest.fixture
 def file_objects(tmp_path, monkeypatch):
-    from cosmos_framework.checkpoint import s3_filesystem
+    from cosmos_framework.checkpoint.storage import s3_filesystem
     from cosmos_framework.runtime.io import easy_io
 
     objects = FileObjects(tmp_path / "objects")

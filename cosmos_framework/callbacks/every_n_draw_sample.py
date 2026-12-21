@@ -16,7 +16,11 @@ import torch.distributed as dist
 import torch.nn.functional as F
 import torchvision
 import torchvision.transforms.functional as torchvision_F
-import wandb
+
+try:
+    import wandb
+except ImportError:
+    wandb = None  # type: ignore[assignment]
 from einops import rearrange
 from PIL import Image, ImageDraw, ImageFont
 
@@ -57,7 +61,8 @@ class WandbAnimation(NamedTuple):
 # What a clip is previewed as in W&B: one still grid, one panel per sampled
 # frame, an animation of every frame, or direct interactive point-cloud media.
 WandbClipPreview = Literal["grid", "frames", "animation"]
-WandbMedia = str | WandbAnimation | list[wandb.Object3D] | dict[str, "WandbMedia"]
+_WandbObject3D = wandb.Object3D if wandb is not None else Any
+WandbMedia = str | WandbAnimation | list[_WandbObject3D] | dict[str, "WandbMedia"]
 
 
 @contextmanager

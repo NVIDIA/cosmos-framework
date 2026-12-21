@@ -109,6 +109,8 @@ class JointCamRadarGenerationOutput:
     # Surround radar (``radar.surround``): the corner radars, in group order after the front; None for front only.
     surround: list[SurroundRadarOutput] | None = None
     generated_a_hat: torch.Tensor | None = None  # [T] the generated scans' decoded A_hat (phase_plus_a tokenizers)
+    # [T_radar] the front's measured scan times (s from the first camera frame); None when it sits on the radar grid.
+    radar_scan_seconds: torch.Tensor | None = None
 
 
 @dataclass
@@ -137,6 +139,7 @@ class JointCamLidarRadarGenerationOutput:
     radar_latent: torch.Tensor | None = None  # [1,C,T,H,W] on the host, as the camera + radar output's
     surround: list[SurroundRadarOutput] | None = None  # the corner radars, as the camera + radar output's
     generated_a_hat: torch.Tensor | None = None  # [T], as the camera + radar output's
+    radar_scan_seconds: torch.Tensor | None = None  # [T_radar], as the camera + radar output's
 
     def as_cam_lidar(self) -> JointCamLidarGenerationOutput:
         return JointCamLidarGenerationOutput(
@@ -170,6 +173,7 @@ class JointCamLidarRadarGenerationOutput:
             radar_latent=self.radar_latent,
             surround=self.surround,
             generated_a_hat=self.generated_a_hat,
+            radar_scan_seconds=self.radar_scan_seconds,
         )
 
 
@@ -332,6 +336,18 @@ def _surround_clips(sample: OmniSampleArgs, camera: Any, names: list[str]) -> li
         kept_camera_frame_ids=ids,
         camera_fps=camera.camera_fps,
     )
+
+
+def _front_scan_seconds(sample: OmniSampleArgs, camera: Any) -> tuple[torch.Tensor | None, float | None]:
+    """The front's measured scan times ``[T]`` and the source frame they are measured from, for a front + corner request;
+    ``(None, None)`` keeps the front on the radar grid."""
+    if not joint.measured_front_scan_times(sample):
+        return None, None
+    first, span = _source_window(camera)
+    seconds = joint.load_front_scan_seconds(
+        sample.radar.control_path, num_camera_frames=span, first_camera_frame_id=first
+    )
+    return seconds, float(first)
 
 
 def _split_radar_latents(
@@ -641,8 +657,10 @@ def generate_joint_cam_radar_sample(
     )
     log.info(f"[joint cam+radar] final user prompt: {prompt}")
     radar_names = joint.generated_radar_sensors(radar)
-    _check_front_radar_window(camera, radar_frame_ids, radar_names)
+    if not joint.measured_front_scan_times(sample):  # measured times place the scans: no one-frame lag limit
+        _check_front_radar_window(camera, radar_frame_ids, radar_names)
     surround_clips = _surround_clips(sample, camera, radar_names)
+    front_scan_seconds, first_camera_frame_id = _front_scan_seconds(sample, camera)
 
     data_batch = joint.build_joint_cam_radar_batch(
         camera_control=camera.camera_controls,
@@ -655,6 +673,8 @@ def generate_joint_cam_radar_sample(
         radar_attends_captions=radar.attends_captions,
         surround_clips=surround_clips,
         radar_sensors=radar_names if surround_clips else None,
+        front_scan_seconds=front_scan_seconds,
+        first_camera_frame_id=first_camera_frame_id,
         num_camera_frames=camera.num_camera_frames,
         camera_height=camera.camera_height,
         camera_width=camera.camera_width,
@@ -727,6 +747,7 @@ def generate_joint_cam_radar_sample(
         doppler_ambiguity=None if doppler_ambiguity is None else doppler_ambiguity.cpu(),
         radar_latent=_kpi_latent(radar, radar_latent),
         surround=_surround_outputs(pipeline, surround_clips, corner_latents, radar=radar),
+        radar_scan_seconds=None if front_scan_seconds is None else front_scan_seconds.cpu(),
         generated_a_hat=generated_a_hat,
     )
 
@@ -795,8 +816,10 @@ def generate_joint_cam_lidar_radar_sample(
         # Only the source clock pairs sweep and scan ids by frame; legacy requests keep reading each archive from its start.
         joint.check_joint_clip_identity(lidar.control_path, radar)
     radar_names = joint.generated_radar_sensors(radar)
-    _check_front_radar_window(camera, radar_frame_ids, radar_names)
+    if not joint.measured_front_scan_times(sample):  # measured times place the scans: no one-frame lag limit
+        _check_front_radar_window(camera, radar_frame_ids, radar_names)
     surround_clips = _surround_clips(sample, camera, radar_names)
+    front_scan_seconds, first_camera_frame_id = _front_scan_seconds(sample, camera)
 
     data_batch = joint.build_joint_cam_lidar_radar_batch(
         camera_control=camera.camera_controls,
@@ -812,6 +835,8 @@ def generate_joint_cam_lidar_radar_sample(
         radar_attends_captions=radar.attends_captions,
         surround_clips=surround_clips,
         radar_sensors=radar_names if surround_clips else None,
+        front_scan_seconds=front_scan_seconds,
+        first_camera_frame_id=first_camera_frame_id,
         num_camera_frames=camera.num_camera_frames,
         num_lidar_sweeps=num_lidar_sweeps,
         camera_height=camera.camera_height,
@@ -891,6 +916,7 @@ def generate_joint_cam_lidar_radar_sample(
         doppler_ambiguity=None if doppler_ambiguity is None else doppler_ambiguity.cpu(),
         radar_latent=_kpi_latent(radar, radar_latent),
         surround=_surround_outputs(pipeline, surround_clips, corner_latents, radar=radar),
+        radar_scan_seconds=None if front_scan_seconds is None else front_scan_seconds.cpu(),
         generated_a_hat=generated_a_hat,
     )
 

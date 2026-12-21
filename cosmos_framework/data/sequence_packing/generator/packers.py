@@ -909,7 +909,8 @@ def pack_input_sequence(
                 radar_split_len = 0
                 for item_idx in range(num_radar):
                     input_radar_tokens = gen_data_clean.x0_tokens_radar[idx_radar]  # [1,C,T,H,W]
-                    # Surround radar: a corner's scans sit at their measured times; the front (None) keeps the grid.
+                    # Surround radar: each timed item's scans sit at their measured times; an untimed item (None)
+                    # keeps the grid.
                     scan_seconds = (
                         gen_data_clean.temporal_seconds_radar[idx_radar]  # [T]
                         if gen_data_clean.temporal_seconds_radar is not None
@@ -1053,7 +1054,7 @@ def make_teacher_forcing_clean_pack(
 ) -> PackedSequence:
     """Return a clean replay pack with generated modalities treated as conditions."""
     clean_pack = copy.deepcopy(packed_seq)
-    for modality in (clean_pack.vision, clean_pack.lidar, clean_pack.action, clean_pack.sound):
+    for modality in (clean_pack.vision, clean_pack.lidar, clean_pack.radar, clean_pack.action, clean_pack.sound):
         if modality is not None:
             mark_modality_as_clean_condition(modality)
     return clean_pack

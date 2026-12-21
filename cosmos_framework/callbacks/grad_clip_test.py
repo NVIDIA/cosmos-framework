@@ -15,6 +15,7 @@ where the computed norm is non-finite.
 """
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -45,15 +46,16 @@ def _callback(
     clip_norm: float = 1.0,
     force_finite: bool = True,
     error_if_nonfinite: bool = False,
+    release_cuda_cache_before_first_step: bool = False,
 ) -> GradClip:
     callback = GradClip(
         clip_norm=clip_norm,
         force_finite=force_finite,
         error_if_nonfinite=error_if_nonfinite,
+        release_cuda_cache_before_first_step=release_cuda_cache_before_first_step,
     )
     # CallBackGroup normally injects this; on_training_step_end reads
-    # trainer.logging_iter. The tests below drive on_before_optimizer_step only,
-    # so the windowed accumulators stay unflushed for the assertions to read.
+    # trainer.logging_iter to decide when to flush the windowed accumulators.
     callback.config = SimpleNamespace(trainer=SimpleNamespace(logging_iter=100))
     return callback
 
@@ -255,3 +257,59 @@ def test_force_finite_false_leaves_non_finite_grads_alone(monkeypatch: pytest.Mo
 
     monkeypatch.setattr(grad_clip_module, "_fused_nan_to_num", _unexpected)
     _step(_callback(force_finite=False), model)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("enabled", [False, True])
+def test_first_step_cache_release_precedes_norm_and_preserves_clipping(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    model = torch.nn.Linear(4, 4, bias=False)
+    callback = _callback(release_cuda_cache_before_first_step=enabled)
+    events: list[str] = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("cache_release"))
+    original_norm = grad_clip_module._total_norm_by_mesh
+
+    def recorded_norm(
+        parameters_by_mesh: dict[str, list[torch.Tensor]],
+        norm_type: float = 2.0,
+        error_if_nonfinite: bool = False,
+        foreach: bool | None = None,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        events.append("norm")
+        return original_norm(parameters_by_mesh, norm_type, error_if_nonfinite, foreach)
+
+    monkeypatch.setattr(grad_clip_module, "_total_norm_by_mesh", recorded_norm)
+    for iteration in (1, 2):
+        model.weight.grad = torch.ones_like(model.weight)
+        _step(callback, model, iteration=iteration)
+        torch.testing.assert_close(model.weight.grad, torch.full_like(model.weight, 0.25), rtol=1e-5, atol=1e-6)
+    assert events == (["cache_release", "norm", "norm"] if enabled else ["norm", "norm"])
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_logging_window_resets_without_wandb(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(grad_clip_module, "wandb", None)
+    callback = _callback()
+    model = torch.nn.Linear(2, 1, bias=False)
+    model.weight.grad = torch.tensor([[3.0, 4.0]])
+    _step(callback, model, iteration=99)
+    callback.on_training_step_end(model, {}, {}, torch.tensor(0.0), iteration=99)
+    records = callback._states[""]
+    assert set(records) == {"default", "global"}
+    assert all(record.iter_count == 1 for record in records.values())
+
+    callback.on_training_step_end(model, {}, {}, torch.tensor(0.0), iteration=100)
+    assert all(record.iter_count == 0 and record.state is None for record in records.values())
+
+    wandb = Mock(run=object())
+    monkeypatch.setattr(grad_clip_module, "wandb", wandb)
+    model.weight.grad = torch.tensor([[0.0, 2.0]])
+    _step(callback, model, iteration=200)
+    callback.on_training_step_end(model, {}, {}, torch.tensor(0.0), iteration=200)
+    wandb.log.assert_called_once_with(
+        {"iteration": 200, "clip_grad_norm/default": 2.0, "clip_grad_norm/global": 2.0}, step=200
+    )

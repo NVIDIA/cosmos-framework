@@ -4,12 +4,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Tuple
+from typing import Any, Tuple
 
 import torch
 import torch.distributed as dist
 import torch.utils.data
-import wandb
+
+try:
+    import wandb
+except ImportError:
+    wandb = None  # type: ignore[assignment]
 
 from cosmos_framework.callbacks.base import Callback
 from cosmos_framework.parallelism import context as distributed
@@ -138,14 +142,38 @@ def _reduce_batched(
     return stats, host[2 * count :].tolist()
 
 
+# Each stream's flow-matching loss and the modalities whose loss targets it covers.
+_STREAM_LOSS_MODALITIES: dict[str, tuple[str, ...]] = {
+    "flow_matching_loss_vision": ("image", "video"),
+    "flow_matching_loss_action": ("action",),
+    "flow_matching_loss_sound": ("sound",),
+    "flow_matching_loss_lidar": ("lidar",),
+    "flow_matching_loss_radar": ("radar",),
+}
+
+
 class WandbCallback(Callback):
+    """Log training loss and per-dataset metrics to W&B.
+
+    With ``use_outer_row``, ``train_per_data/<row>`` pools the supervised objective
+    across every microbatch and rank by the trained outer row. Token mode uses one
+    token mean, sample mode sums the per-modality sample means, and local mode
+    averages packs. Auxiliary MoE load-balancing loss is excluded. Legacy mixed-pack
+    logging assigned the trainer's total loss (including MoE) to the final microbatch's
+    row at step end and averaged across logged steps and participating ranks.
+    """
+
     def __init__(
         self,
         logging_iter_multipler: int = 1,
         save_logging_iter_multipler: int = 1,
         save_s3: bool = False,
+        *,
+        use_outer_row: bool = False,
     ) -> None:
         super().__init__()
+        self.use_outer_row = use_outer_row
+        self._row_totals: dict[str, torch.Tensor] = {}
         self.final_loss_log = _LossRecord()
         self.final_loss_log_per_dataset = {}
         self.final_all_loss_log = {}
@@ -158,11 +186,15 @@ class WandbCallback(Callback):
         self.unstable_count = torch.zeros(1, device="cuda")
         self._objective_numerator: torch.Tensor | None = None
         self._objective_denominator: torch.Tensor | None = None
+        # Per stream in _STREAM_LOSS_MODALITIES: its loss summed over this rank's microbatches that trained it, and how
+        # many microbatches those were.
+        self._trained_stream_loss_sums = torch.zeros(len(_STREAM_LOSS_MODALITIES), device="cuda")  # [S]
+        self._trained_stream_step_counts = torch.zeros(len(_STREAM_LOSS_MODALITIES), device="cuda")  # [S]
         # Dataset names and loss keys seen by any rank (see _union_names_across_ranks).
         self._union_names: dict[str, set[str]] | None = None
-        self._union_names_sorted: dict[str, list[str]] = {"datasets": [], "loss_keys": []}
+        self._union_names_sorted: dict[str, list[str]] = {"datasets": [], "loss_keys": [], "rows": []}
 
-    def _union_names_across_ranks(self) -> tuple[list[str], list[str]]:
+    def _union_names_across_ranks(self) -> tuple[list[str], list[str], list[str], int]:
         """Dataset names and loss keys seen by any rank, each in an order every rank agrees on.
 
         Every rank packs one slot per name into the same all_reduce, so the ranks must agree
@@ -173,15 +205,22 @@ class WandbCallback(Callback):
         something. Whether to refresh has to be agreed on collectively: if ranks decided locally
         they would disagree about which collectives to run and deadlock.
         """
-        local_names = {"datasets": set(self.final_loss_log_per_dataset), "loss_keys": set(self.final_all_loss_log)}
+        local_names = {
+            "datasets": set(self.final_loss_log_per_dataset),
+            "loss_keys": set(self.final_all_loss_log),
+            "rows": set(self._row_totals),
+        }
         distributed_run = dist.is_available() and dist.is_initialized()
         stale = self._union_names is None or any(
             not names.issubset(self._union_names[kind]) for kind, names in local_names.items()
         )
+        # Include the producer's row width in the existing vote so ranks with no rows can pad correctly.
+        row_width = max((stats.shape[1] for stats in self._row_totals.values()), default=0)
         if distributed_run:
-            vote = torch.tensor([float(stale)], device="cuda")
+            vote = self.unstable_count.new_tensor([float(stale), float(row_width)])
             dist.all_reduce(vote, op=dist.ReduceOp.MAX)
-            stale = bool(vote.item())
+            refresh, width = vote.tolist()
+            stale, row_width = bool(refresh), int(width)
         if stale:
             local_sorted = {kind: sorted(names) for kind, names in local_names.items()}
             if distributed_run:
@@ -192,17 +231,33 @@ class WandbCallback(Callback):
             self._union_names = {kind: {name for names in gathered for name in names[kind]} for kind in local_names}
             # Sorted, so every rank packs the same name into the same slot. This is very important!
             self._union_names_sorted = {kind: sorted(names) for kind, names in self._union_names.items()}
-        return self._union_names_sorted["datasets"], self._union_names_sorted["loss_keys"]
+        return (
+            self._union_names_sorted["datasets"],
+            self._union_names_sorted["loss_keys"],
+            self._union_names_sorted["rows"],
+            row_width,
+        )
 
     def on_training_step_batch_end(
         self,
         model: PipelineBase,
-        data_batch: dict[str, torch.Tensor],
-        output_batch: dict[str, torch.Tensor],
+        data_batch: dict[str, Any],
+        output_batch: dict[str, Any],
         loss: torch.Tensor,
         iteration: int = 0,
     ) -> None:
-        """Accumulate exact VLM objective statistics from every GA microbatch."""
+        """Accumulate supervised MoT row, VLM objective, and trained-stream loss statistics from every microbatch."""
+        row = output_batch.get("_outer_dataloader_row")
+        if self.use_outer_row and row is not None:
+            # The CP owner's whole pack belongs to this row. Its source samples may train different tasks.
+            stats = output_batch["_row_objective_stats"]  # [2, terms] local sums and counts
+            if row not in self._row_totals:
+                self._row_totals[row] = torch.zeros_like(stats, dtype=torch.float64)
+            totals = self._row_totals[row]
+            if totals.shape[1] < stats.shape[1]:
+                totals = self._row_totals[row] = torch.nn.functional.pad(totals, (0, stats.shape[1] - totals.shape[1]))
+            totals[:, : stats.shape[1]].add_(stats.detach())
+
         objective_numerator = output_batch.get("train_objective_numerator")
         objective_denominator = output_batch.get("train_objective_denominator")
         if objective_numerator is not None and objective_denominator is not None:
@@ -214,11 +269,21 @@ class WandbCallback(Callback):
                 assert self._objective_denominator is not None
                 self._objective_denominator.add_(objective_denominator)
 
+        # Counting a microbatch without a stream's loss targets as a zero makes a rare stream's loss read as small as
+        # it is rare. ``<loss>_when_trained`` averages it over only the microbatches that trained the stream, including
+        # earlier gradient-accumulation microbatches whose outputs never reach ``on_training_step_end``.
+        target_presence = output_batch.get("_modality_target_presence")
+        if target_presence is not None:
+            for index, (key, modalities) in enumerate(_STREAM_LOSS_MODALITIES.items()):
+                if key in output_batch and any(target_presence.get(modality, False) for modality in modalities):
+                    self._trained_stream_loss_sums[index] += output_batch[key].detach().float()
+                    self._trained_stream_step_counts[index] += 1
+
     def on_training_step_end(
         self,
         model: PipelineBase,
-        data_batch: dict[str, torch.Tensor],
-        output_batch: dict[str, torch.Tensor],
+        data_batch: dict[str, Any],
+        output_batch: dict[str, Any],
         loss: torch.Tensor,
         iteration: int = 0,
     ) -> None:
@@ -229,19 +294,13 @@ class WandbCallback(Callback):
             )
             self.unstable_count += 1
 
-        dataset_name = data_batch.get("dataset_name", "default")
-
-        # Handle case where dataset_name gets batched into a list
-        if isinstance(dataset_name, list):
-            # For reasoner, dataset_name will be a list of different datasets
-            # For generator, dataset_name is a list of size larger than one,
-            #   assume they are all the same
-            # Dedup using set to extract identical dataset names
-            dataset_name = list(set(dataset_name))
-
-        if dataset_name == "default" and "__url__" in data_batch:
-            # try to get the name from url
-            dataset_name = ["/".join(data_batch["__url__"][0].split("/")[:-1])]
+        dataset_name = []
+        if not self.use_outer_row:
+            dataset_name = data_batch.get("dataset_name", "default")
+            if isinstance(dataset_name, list):
+                dataset_name = list(set(dataset_name))
+            elif dataset_name == "default" and "__url__" in data_batch:
+                dataset_name = ["/".join(data_batch["__url__"][0].split("/")[:-1])]
 
         for single_dataset_name in dataset_name:
             if single_dataset_name not in self.final_loss_log_per_dataset:
@@ -279,14 +338,14 @@ class WandbCallback(Callback):
         if iteration % (self.config.trainer.logging_iter * self.logging_iter_multipler) == 0:
             # Step 1: agree on the dataset names and loss keys, so every rank packs the same
             # entries in the same slots below.
-            union_dataset_names, detail_keys = self._union_names_across_ranks()
+            union_dataset_names, detail_keys, rows, row_width = self._union_names_across_ranks()
             for key in detail_keys:
                 # A key this rank never produced gets an empty record, which reports NaN.
                 self.final_all_loss_log.setdefault(key, _LossRecord())
 
             # Step 2: collect every per-rank average without touching the host. Ranks that
             # never saw a dataset or loss key contribute NaN and are masked out by the reduction.
-            missing = torch.tensor(float("nan"), device="cuda")
+            missing = loss.new_tensor(float("nan"), dtype=torch.float32)
             local_averages = [self.final_loss_log.local_average()]
             local_averages += [self.final_all_loss_log[key].local_average() for key in detail_keys]
             for dataset_name in union_dataset_names:
@@ -294,29 +353,48 @@ class WandbCallback(Callback):
                 local_averages.append(missing if record is None else record.local_average())
 
             # Step 3: the scalars ride along in the same collective rather than paying for
-            # three more of their own.
+            # three more of their own. So do the per-stream loss sums and trained-step counts. Ranks train a
+            # sparse stream on different numbers of steps, so summing both before dividing weighs every step that
+            # trained it equally, where an average of the ranks' means would weigh a rank's single step as
+            # much as another rank's nine.
             has_objective = self._objective_numerator is not None
-            zero = torch.zeros((), device="cuda")
-            extra_sums = torch.stack(
+            zero = loss.new_zeros((), dtype=torch.float32)
+            extra_sums = torch.cat(
                 [
-                    self.unstable_count.reshape(()).to(torch.float32),
-                    self._objective_numerator.sum().to(torch.float32) if has_objective else zero,
-                    self._objective_denominator.sum().to(torch.float32) if has_objective else zero,
+                    torch.stack(
+                        [
+                            self.unstable_count.reshape(()).to(torch.float32),
+                            self._objective_numerator.sum().to(torch.float32) if has_objective else zero,
+                            self._objective_denominator.sum().to(torch.float32) if has_objective else zero,
+                        ]
+                    ),
+                    self._trained_stream_loss_sums,
+                    self._trained_stream_step_counts,
                 ]
             )
 
-            stats, (unstable_count, objective_numerator, objective_denominator) = _reduce_batched(
-                local_averages, extra_sums
-            )
+            stats, reduced_extra_sums = _reduce_batched(local_averages, extra_sums)
+            unstable_count, objective_numerator, objective_denominator = reduced_extra_sums[:3]
+            stream_count = len(_STREAM_LOSS_MODALITIES)
+            trained_stream_loss_sums = reduced_extra_sums[3 : 3 + stream_count]
+            trained_stream_step_counts = reduced_extra_sums[3 + stream_count :]
             self.final_loss_log.reset()
             for key in detail_keys:
                 self.final_all_loss_log[key].reset()
+            self._trained_stream_loss_sums.zero_()
+            self._trained_stream_step_counts.zero_()
 
             avg_final_loss = stats[0][0]
             # A key no rank measured this window is left out rather than logged as 0.
             avg_final_all_loss = {
                 key: stats[1 + offset][0] for offset, key in enumerate(detail_keys) if stats[1 + offset][1] > 0
             }
+            # Likewise a stream no step trained this window.
+            for key, loss_sum, step_count in zip(
+                _STREAM_LOSS_MODALITIES, trained_stream_loss_sums, trained_stream_step_counts, strict=True
+            ):
+                if step_count > 0:
+                    avg_final_all_loss[f"{key}_when_trained"] = loss_sum / step_count
 
             avg_final_loss_per_dataset = {}
             dataset_offset = 1 + len(detail_keys)
@@ -324,6 +402,23 @@ class WandbCallback(Callback):
                 avg_loss, valid_mask_sum = stats[dataset_offset + offset]
                 if valid_mask_sum > 0:
                     avg_final_loss_per_dataset[dataset_name] = avg_loss
+
+            if rows:
+                # Sum before dividing so ranks and microbatches contribute their actual token/sample counts.
+                # A missing row contributes zeros in the same slot on every rank.
+                totals = loss.new_zeros((len(rows), 2, row_width), dtype=torch.float64)
+                for index, name in enumerate(rows):
+                    if name in self._row_totals:
+                        local = self._row_totals[name]
+                        totals[index, :, : local.shape[1]].copy_(local)
+                if dist.is_available() and dist.is_initialized():
+                    dist.all_reduce(totals)
+                numerators, denominators = totals.cpu().unbind(dim=1)
+                row_means = (numerators / denominators.clamp_min(1)).sum(dim=1)
+                for name, mean, count in zip(rows, row_means, denominators.sum(dim=1), strict=True):
+                    if count > 0:
+                        avg_final_loss_per_dataset[name] = mean.item()
+                self._row_totals.clear()
 
             exact_objective: float | None = None
             if has_objective:

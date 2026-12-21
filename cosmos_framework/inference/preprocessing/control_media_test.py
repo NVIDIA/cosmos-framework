@@ -77,7 +77,9 @@ def test_read_and_resize_media_decodes_resizes_and_center_crops_uint8(tmp_path: 
         tmp_path / "control.mkv", resolution="256", aspect_ratio=None, max_frames=3
     )
 
-    assert aspect == "4,3" and original_hw == (48, 64) and fps == 12.0
+    assert aspect == "4,3" and original_hw == (48, 64)
+    # TorchCodec's scanned rate rests on Matroska's millisecond timestamps (12.019 here).
+    assert fps == pytest.approx(12.0, rel=0.01)
     assert frames.dtype == torch.uint8
     width, height = control_media.VIDEO_RES_SIZE_INFO["256"]["4,3"]
     assert tuple(frames.shape) == (3, 3, height, width)

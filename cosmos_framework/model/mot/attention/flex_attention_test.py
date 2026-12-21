@@ -52,12 +52,12 @@ from cosmos_framework.model.mot.attention.multiview_mask import (
     build_multiview_block_mask,
     build_multiview_flex_metadata,
 )
-from cosmos_framework.model.mot.parallelize import _apply_full_ac, _apply_selective_ac
 from cosmos_framework.model.mot.sequence_pack import (
     SequencePack,
     get_causal_seq,
     get_full_only_seq,
 )
+from cosmos_framework.parallelism.strategies.mot import _apply_full_ac, _apply_selective_ac
 from cosmos_framework.runtime.manifests.mot import build_packed_sequence
 
 # The two mask geometries the cases below are held to. Triton's block is square and

@@ -47,18 +47,13 @@ def _result(unit: WorkUnit, *, landed: int | None = None, error: str | None = No
 class _Src:
     """A source that answers however the test says, and records what it was asked."""
 
-    def __init__(self, *, disposition=None, revoked_bump=0, incomplete_bump=0):
-        self._disposition, self._bump = disposition, revoked_bump
-        self._incomplete_bump = incomplete_bump
-        self.revoked = 0
-        self.incomplete = 0
+    def __init__(self, *, disposition=None):
+        self._disposition = disposition
         self.completed: list[str] = []
         self.abandoned: list[tuple[str, str]] = []
 
     def complete(self, lease, result):
         self.completed.append(lease.unit.unit_id)
-        self.revoked += self._bump
-        self.incomplete += self._incomplete_bump
         return self._disposition
 
     def abandon(self, lease, reason):
@@ -86,11 +81,9 @@ def test_a_source_that_records_the_retirement_reads_as_completed():
     assert body._declined == 0
 
 
-def test_a_source_that_declines_reads_as_revoked_without_inspecting_a_counter():
-    """The counter stays at zero: the verdict comes from the RETURN, not from private state."""
+def test_a_source_that_declines_reads_as_revoked():
     unit, body, src = _unit(), _body(), _Src(disposition=RetireDisposition.REVOKED)
     assert body._retire(src, _lease(unit), _result(unit)) == "revoked"
-    assert src.revoked == 0, "the typed answer must not need the counter"
     assert body._declined == 1
 
 
@@ -106,28 +99,7 @@ def test_an_answer_the_protocol_does_not_define_is_refused_not_guessed():
         body._retire(src, _lease(unit), _result(unit))
 
 
-# ── the migration affordance, and the reason it exists ──────────────────────
-
-
-def test_a_source_predating_the_typed_return_still_reports_a_refusal():
-    """A source written before the typed return yields None; its refusals must not read as wins.
-
-    `DirLeaseSource` was the motivating case and now answers in the new shape, so this
-    covers any out-of-series implementation rather than a specific one.
-    """
-    unit, body, src = _unit(), _body(), _Src(disposition=None, revoked_bump=1)
-    assert body._retire(src, _lease(unit), _result(unit)) == "revoked"
-    assert body._declined == 1
-
-
-def test_a_source_predating_the_typed_return_that_did_not_refuse_reads_as_completed():
-    unit, body, src = _unit(), _body(), _Src(disposition=None, revoked_bump=0)
-    assert body._retire(src, _lease(unit), _result(unit)) == "completed"
-    assert body._declined == 0
-
-
-def test_the_shipped_source_answers_in_the_new_shape():
-    """`StaticUnits` is the in-series implementation; it must not need the fallback."""
+def test_the_shipped_source_answers_in_the_typed_shape():
     unit = _unit()
     src = StaticUnits([unit])
     lease = src.claim(budget_minutes=99.0, owner="t")[0]
@@ -233,15 +205,3 @@ def test_a_source_that_refuses_on_coverage_reads_as_incomplete_not_revoked():
 def test_the_incomplete_disposition_survives_a_json_round_trip_too():
     unit, body, src = _unit(), _body(), _Src(disposition="incomplete")
     assert body._retire(src, _lease(unit), _result(unit)) == "incomplete"
-
-
-def test_a_source_predating_the_typed_return_can_still_report_incomplete():
-    """Only because this shape publishes a SECOND counter -- which is the argument for the type.
-
-    The fallback can separate the two refusals here solely because `DirLeaseSource` happens to
-    expose both `revoked` and `incomplete`. Any other implementation has one counter or none,
-    and reads as COMPLETED by default. That default is the failure the return value removes.
-    """
-    unit, body, src = _unit(), _body(), _Src(disposition=None, incomplete_bump=1)
-    assert body._retire(src, _lease(unit), _result(unit)) == "incomplete"
-    assert body._declined == 1

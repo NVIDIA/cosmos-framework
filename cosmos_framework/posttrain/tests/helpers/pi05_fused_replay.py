@@ -18,7 +18,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed.tensor import DTensor
 
-from cosmos_framework.utils.lazy_config import instantiate
+from cosmos_framework.configs.core import instantiate
 from cosmos_framework.posttrain.config.config_joint_ppo import resolve_joint_config
 from cosmos_framework.posttrain.control.checkpointing import CheckpointLifecycle
 from cosmos_framework.posttrain.entrypoints.joint_ppo import setup_policy as ordinary_setup_policy

@@ -5,7 +5,7 @@
 Deliberately **not** the declared ``Env`` Protocol at ``roles/env/base.py`` (``reset()`` /
 ``step()``), which zero simulators in this repo implement -- its own docstring concedes as
 much. The lane-batched, caller-driven shape below is what three independent in-tree
-implementations converged on: ``roles/env/the external simulator backend``'s vec loop, the fork's
+implementations converged on: ``the simulator environment``'s vec loop, the fork's
 ``eval_vec.VecRunner``, and cosmos-rl's B1K rollout. The convergence is the argument.
 """
 
@@ -32,13 +32,26 @@ PROTOCOL_VERSION = 1
 
 # -- errors -------------------------------------------------------------------
 #
-# CLASSIFY, DO NOT RE-ROUTE. Nothing in the driver or the collector changes its behaviour on
-# these classes: nobody knows the transient/fatal split, so the distribution is collected
-# first and the retry policy is written against measured numbers afterwards.
+# Transient/fatal faults are classified, not automatically retried. The separate
+# SimEpisodeRejected signal is a native benchmark sampling decision, never a fault
+# retry: it aborts an uncommitted turn and requests the next scene from the session.
 
 
 class SimError(Exception):
     """Base for everything the simulator raises across this seam."""
+
+
+class SimEpisodeRejected(SimError):
+    """Native benchmark excludes this uncommitted turn from its scored samples.
+
+    The driver aborts its writers and calls advance_turn again. The session owns
+    selection of the replacement scene, bounded by its finite native inventory.
+    This is never a policy failure or a retry of an already committed episode.
+
+    A session may instead raise this from outcome(lane) for a finished excluded
+    lane. The driver aborts only that lane's writer; valid siblings continue and
+    remain committed. The next turn binds replacement scenes for excluded slots.
+    """
 
 
 class SimTransient(SimError):
@@ -226,9 +239,8 @@ class StepOut:
     #: free -- see :meth:`SimSession.observe`, whose invariant 6 says this is the SAME
     #: object that call returns.
     #:
-    #: **This field has zero readers today. Do not delete it.** The driver reads the
-    #: observation through ``observe()``, so a reader looking for uses finds none and
-    #: concludes the field is dead. Under a process split ``observe()`` and ``step()``
+    #: The driver uses this for opt-in episode lifecycle feedback; regular action
+    #: queries read the cache through ``observe()``. Under a process split these calls
     #: collapse into one ``step(request) -> StepResult`` round trip, and this field is the
     #: half that carries the answer back. Deleting it buys one dataclass slot and costs a
     #: second round trip per step, 5,300 times per episode.
@@ -278,7 +290,7 @@ class SimSession(Protocol):
     #: that produced it.
     #:
     #: It is NOT a claim generation and must never be reconciled against one. The fleet's
-    #: work-claim already has a generation counter in ``campaign/dirlease.py``, arbitrated
+    #: work-claim already has a generation counter in ``embodied/sources/dirlease.py``, arbitrated
     #: over NFS across hosts; this one is process-local and counts scene builds. Two
     #: counters in this subsystem have already produced one false double-claim report.
     generation: int

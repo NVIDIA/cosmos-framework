@@ -16,9 +16,9 @@ def resolve_hf_model_path(
     include_model_weights: bool,
     require_s3_exists: bool = False,
 ) -> str:
-    """Use a staged local directory or retain the normal remote download contract."""
+    """Use a local model directory or a config-only JSON file before trying remote storage."""
     local_path = Path(model_name_or_path).expanduser()
-    if local_path.is_dir():
+    if local_path.is_dir() or (not include_model_weights and local_path.suffix == ".json" and local_path.is_file()):
         return str(local_path.resolve())
     return maybe_download_hf_model_from_s3(
         model_name_or_path,

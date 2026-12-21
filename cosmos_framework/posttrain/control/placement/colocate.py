@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """ActorGroup / DeviceGroup placement and binding primitives.
 This is placement/bind, NOT graph construction (§2.2: graph machinery is an async-only
 optimization, skipped under sync). The B.1 train() loop then drives the bound WGs
@@ -15,12 +14,14 @@ from __future__ import annotations
 
 import math
 import os
+import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from cosmos_framework.posttrain.comm.codec import DEFAULT_THRESHOLD
 from cosmos_framework.posttrain.comm.weight_pairing import full_tensor_actor_targets
+from cosmos_framework.posttrain.control.placement.host_affinity import host_capacities
 from cosmos_framework.posttrain.utils.log import logger
 from cosmos_framework.posttrain.workers.worker_group import WorkerGroup
 
@@ -121,12 +122,29 @@ class ActorGroup:
     # Show each actor its node's other GPUs, its own first, before CUDA starts (vLLM custom
     # all-reduce maps tensor-parallel peers' buffers over CUDA IPC). See `_HostImpl.expose_peer_gpus`.
     expose_peer_gpus: bool = False
+    # Require every replica's ranks on one node: a replica that drives one local process across all
+    # its GPUs (a local HTTP vLLM server, CUDA-IPC weight staging) cannot span nodes.
+    node_local_replicas: bool = False
+    # An exact multi-node replica occupies consecutive whole-node STRICT_PACK groups. None leaves
+    # the existing placement (including multiple node-local replicas per node) unconstrained by this axis.
+    nodes_per_replica: int | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if not isinstance(self.members, tuple) or any(not isinstance(member, WorkerGroup) for member in self.members):
             raise TypeError("ActorGroup.members must be a tuple of WorkerGroup values")
         if not isinstance(self.expose_peer_gpus, bool):
             raise TypeError(f"ActorGroup.expose_peer_gpus must be a bool, got {self.expose_peer_gpus!r}")
+        if not isinstance(self.node_local_replicas, bool):
+            raise TypeError(f"ActorGroup.node_local_replicas must be a bool, got {self.node_local_replicas!r}")
+        if self.nodes_per_replica is not None:
+            if type(self.nodes_per_replica) is not int or self.nodes_per_replica < 2:
+                raise ValueError(
+                    f"ActorGroup.nodes_per_replica must be an integer >= 2, got {self.nodes_per_replica!r}"
+                )
+            if self.node_local_replicas or self.expose_peer_gpus:
+                raise ValueError(
+                    "ActorGroup.nodes_per_replica cannot combine with node_local_replicas or expose_peer_gpus"
+                )
         if not self.members:
             raise ValueError("ActorGroup.members must not be empty")
         if not callable(self.setup):
@@ -142,8 +160,17 @@ class DeviceGroup:
     actor_groups: tuple[ActorGroup, ...]
     device: Literal["cpu", "gpu"]
     name: str | None = None
+    # Image/dependency class advertised by eligible GPU raylets; one unit per GPU.
+    worker_resource: str | None = None
 
     def __post_init__(self) -> None:
+        if self.worker_resource is not None:
+            if (
+                self.device != "gpu"
+                or not self.worker_resource.isidentifier()
+                or self.worker_resource in {"CPU", "GPU", "memory", "object_store_memory"}
+            ):
+                raise ValueError("worker_resource must name a custom GPU worker capability")
         if not isinstance(self.actor_groups, tuple) or any(
             not isinstance(actor_group, ActorGroup) for actor_group in self.actor_groups
         ):
@@ -168,6 +195,7 @@ class _ResolvedActorGroup:
     worker_shapes: tuple[tuple[str, int, int], ...]
     model_parallelism: tuple[int, int] | None
     dist_scope: str
+    context_parallel: int = 1
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -191,10 +219,24 @@ class _ResolvedDeviceGroup:
     name: str
     device: Literal["cpu", "gpu"]
     actor_groups: tuple[_ResolvedActorGroup, ...]
+    worker_resource: str | None = None
 
     @property
     def gpu_cells(self) -> int:
         return self.actor_groups[0].cells if self.device == "gpu" else 0
+
+    @property
+    def whole_node_gpus(self) -> int | None:
+        """The exact replica layout sets the shared PG width, irrespective of ActorGroup order."""
+        for actor in self.actor_groups:
+            if (nodes := actor.actor_group.nodes_per_replica) is not None:
+                return actor.ranks // nodes
+        return None
+
+    def eligible_nodes(self, nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not self.worker_resource:
+            return nodes
+        return [node for node in nodes if node["Resources"].get(self.worker_resource, 0) >= 1]
 
 
 @dataclass(frozen=True)
@@ -311,6 +353,63 @@ def _resolve_group_model_parallelism(
     return dp_replicate, dp_shard
 
 
+def _resolve_group_context_parallel(actor_group: ActorGroup, model_parallelism: tuple[int, int] | None) -> int:
+    """Resolve the context-parallel degree of an ActorGroup's one model world.
+
+    CP overlays the model's data-parallel ranks (``WorkerGroup`` requires ``model_parallelism`` with
+    it), every WG of the group shares the degree, and each CP group must sit inside one
+    ``dp_replicate`` row of that world.
+    """
+    declared = {wg.name: int(getattr(wg, "context_parallel", 1)) for wg in actor_group.members}
+    context_parallel = max(declared.values(), default=1)
+    if context_parallel == 1:
+        return 1
+    if model_parallelism is None:
+        raise ValueError(f"context_parallel requires the ActorGroup's model world; declared {declared}")
+    # The actor builds ONE ParallelDims for every body it hosts, and ingress selection reads each body's
+    # data coordinate from it, while dispatch counts readers from the WG's own degree. A member at another
+    # degree would select with coordinates that disagree with its reader counts.
+    if any(degree != context_parallel for degree in declared.values()):
+        raise ValueError(
+            f"every WG in a context-parallel ActorGroup must declare its degree {context_parallel}, got {declared}"
+        )
+    if model_parallelism[1] % context_parallel:
+        raise ValueError(
+            f"context_parallel={context_parallel} must divide the model WG's dp_shard={model_parallelism[1]}: "
+            "a context-parallel group is a run of adjacent ranks inside one dp_replicate row"
+        )
+    return context_parallel
+
+
+def _validate_whole_node_sharing(name: str, actors: list[_ResolvedActorGroup]) -> None:
+    """Only the rollout sets node boundaries. Frozen teachers reuse the trainer's exact flat slots."""
+    owners = [a for a in actors if a.actor_group.nodes_per_replica is not None]
+    if not owners or len(actors) == 1:
+        return
+    trainers = [a for a in actors if any(w.role == "trainer" for w in a.actor_group.members)]
+    if (
+        len(owners) != 1
+        or not any(w.role == "rollout" for w in owners[0].actor_group.members)
+        or len(trainers) != 1
+        or trainers[0] is owners[0]
+    ):
+        raise ValueError(
+            f"GPU DeviceGroup {name!r} requires one multi-node rollout ActorGroup and one trainer ActorGroup"
+        )
+    trainer = trainers[0]
+    for peer in actors:
+        if peer is trainer or peer is owners[0]:
+            continue
+        members = peer.actor_group.members
+        if len(members) != 1 or members[0].role != "teacher":
+            raise ValueError(
+                f"GPU DeviceGroup {name!r} can share nodes_per_replica only between "
+                "one multi-node rollout ActorGroup and one trainer ActorGroup with optional FSDP teachers"
+            )
+        if peer.model_parallelism != trainer.model_parallelism or peer.context_parallel != trainer.context_parallel:
+            raise ValueError(f"FSDP teacher {peer.name!r} must match the trainer mesh on shared whole nodes")
+
+
 def _resolve_device_groups(
     device_groups: list[DeviceGroup],
     place: Any,
@@ -359,8 +458,14 @@ def _resolve_device_groups(
 
             group_shape, worker_shape_map = _resolve_group_shapes(place, actor_group.members)
             model_parallelism = _resolve_group_model_parallelism(actor_group, group_shape, worker_shape_map)
+            context_parallel = _resolve_group_context_parallel(actor_group, model_parallelism)
             replicas = group_shape["replicas"]
             ranks = group_shape["ranks"]
+            if (nodes := actor_group.nodes_per_replica) is not None:
+                if device_group.device != "gpu":
+                    raise ValueError(f"ActorGroup {actor_name!r} nodes_per_replica requires a GPU DeviceGroup")
+                if ranks % nodes:
+                    raise ValueError(f"ActorGroup {actor_name!r} nodes_per_replica={nodes} must divide ranks={ranks}")
             resolved_actors.append(
                 _ResolvedActorGroup(
                     name=actor_name,
@@ -373,6 +478,7 @@ def _resolve_device_groups(
                     ),
                     model_parallelism=model_parallelism,
                     dist_scope=_dist_scope(actor_group.members, replicas=replicas),
+                    context_parallel=context_parallel,
                 )
             )
 
@@ -384,11 +490,13 @@ def _resolve_device_groups(
                     f"R*K for flat-index device alignment, got "
                     f"{[(actor_group.name, actor_group.shape, actor_group.cells) for actor_group in resolved_actors]}"
                 )
+            _validate_whole_node_sharing(device_name, resolved_actors)
         resolved_devices.append(
             _ResolvedDeviceGroup(
                 name=device_name,
                 device=device_group.device,
                 actor_groups=tuple(resolved_actors),
+                worker_resource=device_group.worker_resource,
             )
         )
     return tuple(resolved_devices)
@@ -615,6 +723,7 @@ def _validate_declared_gpu_capacity(required_gpus: float, declared_gpus: float, 
 def _bundles_per_placement_group(nodes: list[dict[str, Any]], device_group: _ResolvedDeviceGroup) -> int:
     """Return a STRICT_PACK size that fits both GPU and per-actor CPU density on a live node."""
     cpus_per_bundle = len(device_group.actor_groups)
+    whole_node = device_group.whole_node_gpus
     capacities: list[int] = []
     diagnostics: list[dict[str, Any]] = []
     for node in nodes:
@@ -622,6 +731,15 @@ def _bundles_per_placement_group(nodes: list[dict[str, Any]], device_group: _Res
         gpu_count = float(resources.get("GPU", 0.0))
         cpu_count = float(resources.get("CPU", 0.0))
         capacity = min(math.floor(gpu_count), math.floor(cpu_count / cpus_per_bundle))
+        if whole_node is not None:
+            if device_group.worker_resource:
+                capacity = min(capacity, math.floor(resources.get(device_group.worker_resource, 0)))
+            # A CPU-limited PG on a larger GPU node would admit another replica on the same node.
+            if gpu_count != whole_node or capacity != whole_node:
+                raise ValueError(
+                    f"GPU DeviceGroup {device_group.name!r} requires whole nodes of {whole_node} GPUs per STRICT_PACK "
+                    f"group; Ray node {node.get('NodeID')!r} has {gpu_count:g} physical GPUs and bundle capacity {capacity}"
+                )
         capacities.append(capacity)
         diagnostics.append(
             {
@@ -672,10 +790,77 @@ def _validate_peer_gpu_exposure(
             )
 
 
+def _validate_node_local_replica_packing(
+    actor_groups: tuple[_ResolvedActorGroup, ...], *, colocate: str, bundles_per_pg: int | None
+) -> None:
+    """Statically prove each multi-rank replica's row-major bundles fall inside one STRICT_PACK group."""
+    for actor_group in actor_groups:
+        if not actor_group.actor_group.node_local_replicas or actor_group.ranks == 1:
+            continue
+        if colocate != "pg" or bundles_per_pg is None:
+            raise ValueError(
+                f"ActorGroup {actor_group.name!r} requires node-local replicas but placement {colocate!r} "
+                "cannot pack a replica's ranks into one node"
+            )
+        ranks = actor_group.ranks
+        for replica in range(actor_group.replicas):
+            if replica * ranks // bundles_per_pg != ((replica + 1) * ranks - 1) // bundles_per_pg:
+                raise ValueError(
+                    f"ActorGroup {actor_group.name!r} requires node-local replicas of ranks={ranks}, but the "
+                    f"node placement capacity is {bundles_per_pg} GPUs, so replica {replica} would straddle nodes"
+                )
+
+
+def _validate_node_local_replicas(
+    resolved_devices: tuple[_ResolvedDeviceGroup, ...],
+    gpu_identities: dict[str, dict[tuple[int, int], dict[str, Any]]],
+) -> None:
+    """Verify, from each actor's reported Ray node, that every rank of a replica landed on one node."""
+    for device_group in resolved_devices:
+        for actor_group in device_group.actor_groups:
+            if not actor_group.actor_group.node_local_replicas or actor_group.ranks == 1:
+                continue
+            identities = gpu_identities[actor_group.name]
+            for replica in range(actor_group.replicas):
+                nodes = {identities[(replica, rank)]["ray_node_id"] for rank in range(actor_group.ranks)}
+                if len(nodes) != 1:
+                    raise RuntimeError(
+                        f"ActorGroup {actor_group.name!r} replica {replica} spans Ray nodes {sorted(nodes)}; "
+                        "node-local replicas must keep every rank on one node"
+                    )
+
+
+def _validate_whole_node_replicas(
+    resolved_devices: tuple[_ResolvedDeviceGroup, ...],
+    gpu_identities: dict[str, dict[tuple[int, int], dict[str, Any]]],
+    nodes: list[dict[str, Any]],
+) -> None:
+    """After UUID proof, check each contiguous rank block owns a distinct preflighted Ray node."""
+    occupied: set[str] = set()
+    for device in resolved_devices:
+        width = device.whole_node_gpus
+        if width is None:
+            continue
+        candidates = {node["NodeID"] for node in device.eligible_nodes(nodes)}
+        # A shared PG counts once. Every actor must report the same node for its UUID-aligned flat slots.
+        for start in range(0, device.gpu_cells, width):
+            node_ids = {
+                gpu_identities[actor.name][divmod(index, actor.ranks)].get("ray_node_id", "")
+                for actor in device.actor_groups
+                for index in range(start, start + width)
+            }
+            if len(node_ids) != 1 or not node_ids <= candidates or node_ids & occupied:
+                raise RuntimeError(
+                    f"GPU DeviceGroup {device.name!r} flat slots [{start}, {start + width}) must occupy "
+                    f"one distinct preflighted Ray node; got {node_ids}, already occupied={occupied}"
+                )
+            occupied.update(node_ids)
+
+
 def _validate_host_affinity_resources(
     nodes: list[dict[str, Any]],
     actor_groups: tuple[_ResolvedActorGroup, ...],
-    gpu_slots_per_host: int,
+    gpu_slots_per_host: int | tuple[int, ...],
 ) -> None:
     """Require one exact full-pool raylet for every ActorGroup slot and pod block."""
     live_nodes = [node for node in nodes if node.get("Alive")]
@@ -683,8 +868,9 @@ def _validate_host_affinity_resources(
         slot = actor_group.actor_group.members[0].placement.get("slot")
         if not isinstance(slot, str) or not slot:
             raise RuntimeError(f"host_affinity ActorGroup {actor_group.name!r} lost its validated slot resource")
-        pod_count = actor_group.cells // gpu_slots_per_host
-        for pod_index in range(pod_count):
+        for pod_index, capacity in enumerate(host_capacities(actor_group.cells, gpu_slots_per_host)):
+            if not capacity:
+                continue
             pod_resource = f"node_{pod_index}"
             candidates = [
                 node
@@ -703,7 +889,7 @@ def _validate_host_affinity_resources(
                 slot: float(resources.get(slot, 0.0)),
                 pod_resource: float(resources.get(pod_resource, 0.0)),
             }
-            if any(capacity != float(gpu_slots_per_host) for capacity in advertised.values()):
+            if any(value != float(capacity) for value in advertised.values()):
                 raise RuntimeError(
                     f"host_affinity ActorGroup {actor_group.name!r} requires a complete physical GPU "
                     f"pool with exact resource capacity gpu_slots_per_host={gpu_slots_per_host}, "
@@ -1080,6 +1266,41 @@ def _run_nixl_probe(
                 add_note(f"NIXL probe cleanup also failed: {cleanup_error!r}")
 
 
+def _wait_worker_capabilities(
+    nodes_fn: Callable[[], list[dict[str, Any]]],
+    resources: set[str],
+    *,
+    timeout_s: float,
+    device_groups: tuple[_ResolvedDeviceGroup, ...] = (),
+) -> list[dict[str, Any]]:
+    """Preflight image capabilities and whole-node pools before reserving any placement group."""
+    whole_node_groups = [group for group in device_groups if group.whole_node_gpus is not None]
+    required_gpus = _required_placement_gpus(device_groups)
+    deadline = time.monotonic() + timeout_s
+    while True:
+        nodes = [node for node in nodes_fn() if node.get("Alive") and node["Resources"].get("GPU", 0)]
+        missing = {
+            resource for resource in resources if not any(node["Resources"].get(resource, 0) >= 1 for node in nodes)
+        }
+        # A joined cluster may still be registering workers. Wait for the entire disjoint demand,
+        # but reject an incompatible candidate immediately, even if other nodes have not joined yet.
+        for group in whole_node_groups:
+            eligible = group.eligible_nodes(nodes)
+            if eligible:
+                width = _bundles_per_placement_group(eligible, group)
+                if len({node["NodeID"] for node in eligible}) * width >= group.gpu_cells:
+                    continue
+            missing.add(f"{group.name}: {group.gpu_cells} GPUs on whole nodes")
+        if whole_node_groups and sum(node["Resources"]["GPU"] for node in nodes) < required_gpus:
+            missing.add(f"{required_gpus:g} disjoint GPUs")
+        if not missing:
+            return nodes
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(f"GPU worker capabilities did not register within {timeout_s:.0f}s: {sorted(missing)}")
+        time.sleep(min(1.0, remaining))
+
+
 def _wait_placement_groups(
     ray_module: Any,
     placement_groups: list[Any],
@@ -1107,29 +1328,55 @@ def bind_device_groups(
     threshold: int = DEFAULT_THRESHOLD,
     weight_sync: bool = False,
     colocate: str = "pg",
-    gpu_slots_per_host: int = 1,
+    gpu_slots_per_host: int | tuple[int, ...] = 1,
     host_single_thread: bool = False,
     weight_sync_transport: str | None = None,
     weight_sync_bucket_bytes: int | None = None,
+    weight_sync_overlap: bool = False,
+    weight_sync_backend: str | None = None,
+    weight_sync_release_staged: bool = False,
     weight_sync_probe_bytes: int = NIXL_PROBE_BYTES,
     weight_sync_min_gbps: float = NIXL_PROBE_MIN_GBPS,
     weight_sync_r2r_broadcast: bool = False,
     data_pool_config: dict[str, int] | None = None,
     gpu_node_domains: Mapping[str, str] | None = None,
+    data_plane: str = "bulk_store",
+    *,
+    pack_to_native_ipc_capacity: bool = False,
+    weight_sync_tp_shards: bool = False,
+    trainer_dist_backend: str | None = None,
 ) -> None:
     """Bind explicit process groups onto explicit CPU/GPU placement domains.
 
     ActorGroup membership is the only process-sharing truth. DeviceGroup membership is the only
     device-sharing truth: one GPU ActorGroup owns an exclusive pool; multiple GPU ActorGroups share
     each card by flat actor index; different GPU DeviceGroups receive disjoint pools. Ray fractional
-    requests are derived privately and never select topology.
+    requests are derived privately and never select topology. ``trainer_dist_backend`` selects
+    the torch.distributed backend for Ray ActorGroups hosting a trainer, not the weight transport.
     """
     groups = _as_device_groups(device_groups)
+    if gpu_node_domains and any(group.worker_resource for group in groups):
+        raise ValueError("worker_resource cannot be combined with explicit fabric topology placement")
+    if any(group.worker_resource for group in groups) and (backend != "ray" or colocate != "pg"):
+        raise ValueError("worker_resource requires Ray placement groups")
+    if type(weight_sync_release_staged) is not bool:
+        raise ValueError("weight_sync_release_staged must be a bool")
     if backend not in ("ray", "local"):
         raise ValueError(f"unknown backend {backend!r}")
+    if data_plane not in ("bulk_store", "ray_nixl_pool", "driver_planned"):
+        raise ValueError(f"data_plane must be 'bulk_store', 'ray_nixl_pool', or 'driver_planned', got {data_plane!r}")
+    if data_plane == "driver_planned":
+        if backend != "ray":
+            raise ValueError(f"data_plane='driver_planned' requires backend='ray', got backend={backend!r}")
+        if data_pool_config is not None:
+            raise ValueError("data_plane='driver_planned' cannot be combined with data_pool_config")
     if colocate not in ("pg", "host_affinity"):
         raise ValueError(f"colocate must be 'pg' or 'host_affinity', got {colocate!r}")
-    if isinstance(gpu_slots_per_host, bool) or not isinstance(gpu_slots_per_host, int) or gpu_slots_per_host < 1:
+    if isinstance(gpu_slots_per_host, tuple) and colocate != "host_affinity":
+        raise ValueError("per-host GPU capacities require colocate='host_affinity'")
+    if not isinstance(gpu_slots_per_host, tuple) and (
+        isinstance(gpu_slots_per_host, bool) or not isinstance(gpu_slots_per_host, int) or gpu_slots_per_host < 1
+    ):
         raise ValueError(f"gpu_slots_per_host must be a positive integer, got {gpu_slots_per_host!r}")
     if weight_sync_bucket_bytes is not None and int(weight_sync_bucket_bytes) < 1:
         raise ValueError(f"weight_sync_bucket_bytes must be positive when set, got {weight_sync_bucket_bytes}")
@@ -1164,6 +1411,9 @@ def bind_device_groups(
     resolved_actors = tuple(
         actor_group for device_group in resolved_devices for actor_group in device_group.actor_groups
     )
+    whole_nodes = any(group.whole_node_gpus is not None for group in resolved_devices)
+    if whole_nodes and (backend != "ray" or colocate != "pg"):
+        raise ValueError("nodes_per_replica requires Ray placement groups")
     topology_shard_degree: int | None = None
     if gpu_node_domains:
         gpu_devices = [group for group in resolved_devices if group.device == "gpu"]
@@ -1182,8 +1432,25 @@ def bind_device_groups(
         raise ValueError("backend='local' does not support host_affinity; it is a Ray GPU placement mechanism")
     if weight_sync_r2r_broadcast and backend != "ray":
         raise ValueError("weight_sync_r2r_broadcast currently requires backend='ray' for NCCL rollout actors")
-    rollout_broadcast = _resolve_rollout_broadcast(resolved_devices) if weight_sync_r2r_broadcast else None
     weight_edge = _resolve_weight_edge(resolved_devices) if weight_sync else None
+    if weight_sync_release_staged and (
+        backend != "ray"
+        or weight_edge is None
+        or weight_edge.relationship != "same_gpu"
+        or weight_sync_backend is not None
+        or weight_sync_transport is not None
+    ):
+        raise ValueError("weight_sync_release_staged requires a Ray same-GPU IPC weight edge")
+    overlap_edge = weight_edge is not None and (
+        (weight_edge.relationship == "same_gpu" and weight_sync_transport is None)
+        or (weight_edge.relationship == "cross_device" and weight_sync_transport == "nixl")
+    )
+    if weight_sync_overlap and (backend != "ray" or not overlap_edge or weight_sync_r2r_broadcast):
+        raise ValueError(
+            "weight_sync_overlap requires a Ray same_gpu IPC or cross_device NIXL weight edge without "
+            "rollout-to-rollout broadcast"
+        )
+    rollout_broadcast = _resolve_rollout_broadcast(resolved_devices) if weight_sync_r2r_broadcast else None
     weight_hint: str | None = None
     if weight_sync and weight_edge is None and weight_sync_transport is not None:
         raise ValueError(
@@ -1210,6 +1477,15 @@ def bind_device_groups(
                 f"relationship={weight_edge.relationship!r}. Transport hints apply to cross_device "
                 "WEIGHT edges only."
             )
+
+    if weight_sync_backend not in (None, "ipc"):
+        raise ValueError(f"unsupported weight_sync_backend={weight_sync_backend!r}")
+    # The configured IPC implementation applies only to IPC edges. Network hints above retain
+    # ownership of cross-device transport selection, regardless of the rollout image's IPC setting.
+    if weight_sync_backend == "ipc" and weight_edge is not None and weight_edge.relationship == "same_gpu":
+        if weight_sync_r2r_broadcast:
+            raise ValueError("native vLLM IPC does not support rollout-to-rollout broadcast")
+        weight_hint = "vllm_ipc"
 
     if backend == "local":
         bodies_by_actor: dict[str, dict[str, Any]] = {}
@@ -1243,7 +1519,7 @@ def bind_device_groups(
 
         if weight_edge is not None:
             from cosmos_framework.posttrain.comm.transfer.movers import resolve_mover
-            from cosmos_framework.posttrain.comm.weight_transfer import WeightSync
+            from cosmos_framework.posttrain.comm.weight_transfer import WeightSync, resolve_weight_mapper
 
             participant_names: dict[str, list[str]] = {}
             participant_names.setdefault(weight_edge.policy_actor_group, []).extend(weight_edge.policy_names)
@@ -1255,6 +1531,9 @@ def bind_device_groups(
                         raise RuntimeError(
                             f"declared weight endpoint body {body_name!r} in ActorGroup {actor_name!r} exposes no model"
                         )
+                    # The model-owned mapper, as the Ray bind uses: an HF policy publishes a tied output
+                    # embedding once, under the input embedding's name. vLLM >= 0.30 refuses a bucket
+                    # carrying the tied alias without the tensor it aliases.
                     body._weight_backend = WeightSync(
                         resolve_mover(
                             relationship=weight_edge.relationship,
@@ -1262,6 +1541,7 @@ def bind_device_groups(
                             capability="tensor",
                             hint=weight_hint,
                         ),
+                        resolve_weight_mapper(body.model),
                         transfer_dtype=getattr(body, "transfer_dtype", None),
                     )
         for actor_group in resolved_actors:
@@ -1298,12 +1578,7 @@ def bind_device_groups(
                 f"its full physical GPU pool, got {actor_slots!r}"
             )
         for actor_group in resolved_actors:
-            if actor_group.cells % gpu_slots_per_host:
-                raise ValueError(
-                    f"host_affinity requires complete per-host GPU pools for deterministic UUID "
-                    f"placement: ActorGroup {actor_group.name!r} has {actor_group.cells} cells, "
-                    f"which is not divisible by gpu_slots_per_host={gpu_slots_per_host}"
-                )
+            host_capacities(actor_group.cells, gpu_slots_per_host)
         _validate_peer_gpu_exposure(
             resolved_actors,
             colocate=colocate,
@@ -1333,15 +1608,22 @@ def bind_device_groups(
         actor_group.name: ([], actor_group.cells, 0.0) for actor_group in resolved_actors
     }
     all_placement_groups: list[Any] = []
+    nodes: list[dict[str, Any]] = []
     if colocate == "pg" and required_placement_gpus:
         from ray.util.placement_group import placement_group
 
-        nodes = [node for node in ray.nodes() if node.get("Alive") and node["Resources"].get("GPU", 0)]
+        nodes = _wait_worker_capabilities(
+            ray.nodes,
+            {group.worker_resource for group in resolved_devices if group.device == "gpu" and group.worker_resource},
+            timeout_s=PLACEMENT_GROUP_READY_TIMEOUT_S,
+            device_groups=resolved_devices,
+        )
         if not nodes and not gpu_node_domains:
             raise RuntimeError("no Ray nodes with GPUs available")
         for device_group in resolved_devices:
             if device_group.device == "cpu":
                 continue
+            eligible_nodes = device_group.eligible_nodes(nodes)
             total_bundles = device_group.gpu_cells
             topology_nodes = ()
             if gpu_node_domains and topology_shard_degree is not None:
@@ -1355,7 +1637,7 @@ def bind_device_groups(
                     cpus_per_gpu=len(device_group.actor_groups),
                     rollout_degree=math.lcm(
                         *(
-                            actor.ranks
+                            actor.ranks // (actor.actor_group.nodes_per_replica or 1)
                             for actor in device_group.actor_groups
                             if any(member.role == "rollout" for member in actor.actor_group.members)
                         )
@@ -1363,19 +1645,31 @@ def bind_device_groups(
                     timeout_s=PLACEMENT_GROUP_READY_TIMEOUT_S,
                 )
                 bundles_per_pg = topology_nodes[0].gpus
+                # Node-local TP still requires a full engine on one host. A multi-node TP group
+                # occupies consecutive complete hosts, all in one declared fabric domain.
+                for actor in device_group.actor_groups:
+                    if width := actor.actor_group.nodes_per_replica:
+                        if bundles_per_pg * width != actor.ranks:
+                            raise ValueError(f"TP replica needs {actor.ranks} GPUs on {width} whole nodes")
+                        for start in range(0, len(topology_nodes), width):
+                            if len({n.domain for n in topology_nodes[start : start + width]}) != 1:
+                                raise ValueError(f"TP replica {start // width} crosses declared fabric domains")
                 logger.info(
                     "Pinned GPU topology (domain, address, GPUs): %s",
                     [(node.domain, node.address, node.gpus) for node in topology_nodes],
                 )
             else:
-                bundles_per_pg = _bundles_per_placement_group(nodes, device_group)
+                bundles_per_pg = _bundles_per_placement_group(eligible_nodes, device_group)
             _validate_peer_gpu_exposure(
                 device_group.actor_groups,
                 colocate=colocate,
                 bundles_per_pg=bundles_per_pg,
                 node_gpu_counts=tuple(int(node.gpus) for node in topology_nodes)
                 if topology_nodes
-                else tuple(int(math.floor(float(node["Resources"].get("GPU", 0.0)))) for node in nodes),
+                else tuple(int(math.floor(float(node["Resources"].get("GPU", 0.0)))) for node in eligible_nodes),
+            )
+            _validate_node_local_replica_packing(
+                device_group.actor_groups, colocate=colocate, bundles_per_pg=bundles_per_pg
             )
             pgs: list[Any] = []
             try:
@@ -1386,6 +1680,8 @@ def bind_device_groups(
                         if topology_nodes
                         else {}
                     )
+                    if device_group.worker_resource:
+                        node_resources[device_group.worker_resource] = 1.0
                     placement = placement_group(
                         # Ray actors that specify any resource (num_gpus here) default to one
                         # lifetime CPU, so every ActorGroup consumes one CPU from its slot bundle.
@@ -1436,11 +1732,13 @@ def bind_device_groups(
                 host_slot=host_slot,
                 cells_per_host=gpu_slots_per_host,
                 dist_scope=actor_group.dist_scope,
+                dist_backend=trainer_dist_backend if any(worker.role == "trainer" for worker in members) else None,
                 host_single_thread=host_single_thread,
                 env_vars=actor_group.actor_group.env_vars,
                 expose_peer_gpus=actor_group.actor_group.expose_peer_gpus,
                 run_setup=False,
                 model_parallelism=actor_group.model_parallelism,
+                context_parallel=actor_group.context_parallel,
                 enable_tensor_transport=(
                     data_pool_config is not None
                     or (
@@ -1451,6 +1749,7 @@ def bind_device_groups(
                     )
                 ),
                 data_pool_config=data_pool_config,
+                data_plane=data_plane,
             )
         except BaseException:  # noqa: BLE001 -- release earlier grids and every placement group
             _cleanup_ray_bind(ray, spawned, all_placement_groups)
@@ -1497,6 +1796,9 @@ def bind_device_groups(
             )
         )
     _guard_bind(lambda: _validate_gpu_identities(resolved_devices, gpu_identities))
+    if whole_nodes:
+        _guard_bind(lambda: _validate_whole_node_replicas(resolved_devices, gpu_identities, nodes))
+    _guard_bind(lambda: _validate_node_local_replicas(resolved_devices, gpu_identities))
     _guard_bind(lambda: ray.get([host.set_peers.remote(peers) for host in all_hosts]))
 
     if weight_edge is not None and weight_edge.relationship == "cross_device" and weight_hint == "nixl":
@@ -1514,10 +1816,13 @@ def bind_device_groups(
             )
         )
 
+    train_layout_matches: dict[str, bool] = {}
+    train_dp_coords: dict[str, dict[tuple[int, int], tuple[int, int]]] = {}
     for spawned_group in spawned:
         actor_group = spawned_group.resolved
-        _guard_bind(
-            lambda actor_group=actor_group, grid=spawned_group.grid: setup_grid(
+        dp_coords: dict[tuple[int, int], tuple[int, int]] = {}
+        train_layout_matches[actor_group.name] = _guard_bind(
+            lambda actor_group=actor_group, grid=spawned_group.grid, dp_coords=dp_coords: setup_grid(
                 grid,
                 actor_group.actor_group.setup,
                 replicas=actor_group.replicas,
@@ -1526,10 +1831,16 @@ def bind_device_groups(
                 materialize_names=tuple(worker.name for worker in actor_group.actor_group.members if worker.needs_bulk),
                 dist_scope=actor_group.dist_scope,
                 model_parallelism=actor_group.model_parallelism,
+                context_parallel=actor_group.context_parallel,
                 expected_names=tuple(worker.name for worker in actor_group.actor_group.members),
+                check_train_layout=any(worker.role == "trainer" for worker in actor_group.actor_group.members),
                 data_pool_config=data_pool_config,
+                data_plane=data_plane,
+                dp_coords_out=dp_coords,
             )
         )
+        if dp_coords:
+            train_dp_coords[actor_group.name] = dp_coords
 
     if rollout_broadcast is not None:
         rollout_spawned = spawned_by_name[rollout_broadcast.actor_group]
@@ -1653,8 +1964,14 @@ def bind_device_groups(
         spec = {
             "relationship": weight_edge.relationship,
             "hint": weight_hint,
+            "overlap": weight_sync_overlap,
+            "tp_shards": weight_sync_tp_shards,
             "bucket_bytes": weight_sync_bucket_bytes,
         }
+        if pack_to_native_ipc_capacity and weight_hint == "vllm_ipc" and weight_sync_bucket_bytes is None:
+            spec["pack_to_native_ipc_capacity"] = True
+        if weight_sync_release_staged:
+            spec["release_after_sync"] = True
         _guard_bind(
             lambda: ray.get(
                 [
@@ -1686,11 +2003,16 @@ def bind_device_groups(
             actor_group.shape,
             dp_reduce_op=dp_reduce_op,
             wg_shapes=worker_shapes,
+            train_layout_matches=train_layout_matches[actor_group.name],
+            wg_context_parallel={worker.name: worker.context_parallel for worker in members},
             weight_routes=routes,
             weight_broadcast_enabled=(
                 rollout_broadcast is not None and actor_group.name == rollout_broadcast.actor_group
             ),
             peers=peers,
+            process_isolated=len(members) == 1,
+            data_plane=data_plane,
+            dp_coords=train_dp_coords.get(actor_group.name),
         )
         for worker in members:
             worker._bind_backend(grid_backend)

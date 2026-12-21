@@ -20,7 +20,7 @@ from cosmos_framework.configs.base.defaults.activation_checkpointing import (
 )
 from cosmos_framework.model.attention.flex import torch_backend as attention_module
 from cosmos_framework.model.attention.flex.torch_backend import FlexBackend, resolve_flex_backend
-from cosmos_framework.model.mot.parallelize import _apply_selective_ac
+from cosmos_framework.parallelism.strategies.mot import _apply_selective_ac
 
 
 def _mask(length: int, backend: FlexBackend) -> BlockMask:

@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """`utils/mesh.py::detect_mesh` — the reader half of the launcher's NNODES/GPUS_PER_NODE contract."""
 
 from __future__ import annotations

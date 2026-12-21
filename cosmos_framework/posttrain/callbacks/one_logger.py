@@ -8,11 +8,12 @@ Lives in `callbacks/` with the other observability implementations. It is import
 asked for OneLogger.
 
 The online controllers (`entrypoints/grpo.py` and the entries that reuse its loop) drive training
-from one Python process over Ray or torchrun worker groups; they never run
-`cosmos_framework.trainer.ImaginaireTrainer`, so the `OneLoggerCallback` that reports every imaginaire
-training job to the goodput dashboards never sees them. `OneLoggerLifecycleObserver` maps the
-controllers' generic lifecycle events onto the repository's
-`cosmos_framework.utils.one_logger.one_logger_utils`, so a GRPO or OPD job is recorded like any other job.
+from one Python process over Ray or torchrun worker groups; they never run the framework
+`cosmos_framework.trainer.trainer.Trainer`, so the `OneLoggerCallback` that reports
+every framework training job to the goodput dashboards never sees them. `OneLoggerLifecycleObserver`
+maps the controllers' generic lifecycle events onto the framework's
+`cosmos_framework.runtime.launch.one_logger.one_logger_utils`, so a GRPO or OPD job is
+recorded like any other job.
 The loop and the checkpoint coordinator emit only generic events and never import this module.
 Joint PPO specializes this observer's counter policy and owns a private wrapper; its initialization
 remains fail-fast while interval delivery and terminal waits use the same observer bus.
@@ -22,31 +23,35 @@ Contract:
 - Reporting is on when ``ENABLE_ONELOGGER=true`` (the ``SlurmExecutor`` default) and the
   ``one_logger`` package imports. The controller is the single reporting process
   (``enable_for_current_rank=True``); no barrier is used.
-- imaginaire's timer semantics: one ``train_iterations`` interval is ONE optimizer update (a
+- The framework trainer's timer semantics: one ``train_iterations`` interval is ONE optimizer update (a
   ``mini`` window of the GRPO loop; ``rl.max_steps * rl.n_mini`` per run) and one ``train_batch``
   interval is ONE forward/backward call (a ``micro`` call). ``global_batch_size`` is therefore the
   trajectories one forward/backward consumes across the policy's data-parallel world,
   ``rl.batch_per_replica / (n_mini * n_micro)``; ``rl.batch_per_replica`` is already the replica-global
-  trajectory batch, so the rollout data replicas never multiply it.
+  trajectory batch, so the rollout data replicas never multiply it. Token-budget batches carry
+  their actual global sample count in the completion event, overriding this fixed-size default.
 - The clocks are the controller's. The bus delivers events asynchronously, so a hook runs on the
   observer worker some time after the loop emitted it, and a slow observer ahead in the queue can
   deliver a batch's start and end back to back. Every event carries the controller thread's wall and
   monotonic clocks from the moment of emission (`LifecycleEvent`);:meth:`OneLoggerLifecycleObserver.observe`
-  makes them the current clock for the hook it runs, and the wrapper's timers read that clock
-  (:class:`EmissionClockTimer`, installed on the wrapper at ``on_app_start``), so every interval
+  makes them the current clock for the hook it runs, and the wrapper's named timer reads that clock
+  (the wrapper is constructed with ``clock=`` :meth:`OneLoggerLifecycleObserver.now` at ``on_app_start``:
+  wall stamps for ``start`` / ``finish``, clamped monotonic deltas for durations), so every interval
   OneLogger derives (``train_batch`` / ``train_iterations`` / ``save_checkpoint`` latest, min, max,
   total, avg, and the ``*_start_time`` / ``*_finish_time`` stamps) measures the controller's timeline.
   The two boundaries the wrapper takes explicit times for, ``app_start_time`` and ``app_finish_time``,
   are passed as such. Neither the installed ``one_logger`` package (1.5.5: ``log_metrics``,
   ``log_app_tag``, ``store_*``, ``finish``) nor the wrapper's train/batch/save hooks accept an explicit
   time, so the timer is the one seam where the emission clock can enter without re-deriving the
-  wrapper's metrics.
+  wrapper's metrics. A global wrapper that some other component initialized before ``on_app_start``
+  would be adopted with its own clock; posttrain controllers never initialize one elsewhere, and
+  ``on_app_end`` destroys the one they create.
 - Saves are reported as ``sync``: save start/end bracket the coordinator's checkpoint write and
   success follows a committed write; the object-store publish behind it is asynchronous and is not
   what OneLogger measures. A save that raised gets its end and no success.
 - Every OneLogger call is best effort. The first failure is logged as a warning and turns the hooks
   into no-ops for the rest of the run; OneLogger never fails or stalls training (the same stance
-  the upstream OneLogger callback takes). ``on_app_end`` still flushes and releases the global
+  the imaginaire OneLogger callback took in 62c44d846f8). ``on_app_end`` still flushes and releases the global
   OneLogger object after such a failure, and the bus delivers it as a non-droppable gate behind every
   earlier event, so it runs whatever the queue held, in order, and never while another hook of this
   observer is still running. The gates carry their emission stamps like every other event, so
@@ -71,8 +76,6 @@ from cosmos_framework.posttrain.utils.log import logger
 ONE_LOGGER_PROJECT = "cosmos-framework"
 APP_TAG_RUN_VERSION = "0.0.0"
 
-Clock = Callable[[], tuple[float, float]]  # (wall seconds since the epoch, monotonic seconds)
-
 
 def one_logger_enabled(environ: Mapping[str, str] | None = None) -> bool:
     """True when ``ENABLE_ONELOGGER`` asks for OneLogger (case-insensitive ``true``)."""
@@ -81,7 +84,7 @@ def one_logger_enabled(environ: Mapping[str, str] | None = None) -> bool:
 
 
 def load_one_logger_utils() -> Any | None:
-    """Return imaginaire's ``one_logger_utils`` module, or None when the ``one_logger`` wheel is absent.
+    """Return the framework's ``one_logger_utils`` module, or None when the ``one_logger`` wheel is absent.
 
     The wheel comes from the hwinf-mlwfo index and is not in every training container; a missing
     package is reported once and the run continues without OneLogger data.
@@ -100,7 +103,7 @@ def load_one_logger_utils() -> Any | None:
 
 
 def job_environment(environ: Mapping[str, str] | None = None) -> str:
-    """``slurm`` / ``ngc`` / the node name, the way imaginaire's initializer classifies the job."""
+    """``slurm`` / ``ngc`` / the node name, the way the framework's initializer classifies the job."""
     env = os.environ if environ is None else environ
     if env.get("SLURM_JOB_ID"):
         return "slurm"
@@ -137,7 +140,7 @@ def controller_one_logger_config(
     gpu: str | None = None,
     app_start_time_ms: int | None = None,
 ) -> dict[str, Any]:
-    """The OneLogger config for one controller run, in the schema imaginaire's trainer sends.
+    """The OneLogger config for one controller run, in the schema the framework trainer sends.
 
     ``batch_per_replica`` is the replica-global trajectory batch one loop step collects; ``n_mini``
     optimizer updates of ``n_micro`` forward/backward calls consume it. ``world_size`` is the GPU
@@ -157,7 +160,7 @@ def controller_one_logger_config(
             f"rl.batch_per_replica={batch_per_replica} is not a multiple of n_mini*n_micro={calls_per_batch}"
         )
     # One forward/backward call consumes this many trajectories across the policy's DP world
-    # (imaginaire's `global_batch_size`); each DP rank sees its share (`batch_size`/`micro_batch_size`).
+    # (the framework trainer's `global_batch_size`); each DP rank sees its share (`batch_size`/`micro_batch_size`).
     global_batch_size = batch_per_replica // calls_per_batch
     per_rank_batch = max(1, global_batch_size // policy_dp_world)
     train_iterations_target = max_steps * n_mini
@@ -199,80 +202,15 @@ def _current_clock() -> tuple[float, float]:
     return time.time(), time.monotonic()
 
 
-class EmissionClockTimer:
-    """The wrapper's named-timer interface (``cosmos_framework.utils.one_logger.one_logger_utils._NamedTimer``:
-    ``start`` / ``stop`` / ``is_active`` / ``active_timers`` / ``reset`` / ``get`` / ``[]`` over a
-    ``timers`` dict of ``start``, ``finish``, ``latest``, ``min``, ``max``, ``total``, ``avg``, ``count``),
-    reading its clock from ``now()`` instead of ``time.time()``.
-
-    ``now()`` returns the controller's ``(wall, monotonic)`` for the event being delivered
-    (:meth:`OneLoggerLifecycleObserver.observe`) and the current clocks otherwise. Timestamps
-    (``start`` / ``finish``) are wall seconds, as the wrapper multiplies them by 1000 for its
-    ``*_time`` metrics; durations (``latest`` and what derives from it) come from the monotonic clock,
-    so a wall-clock step never shows up as a negative or inflated interval. ``set_barrier`` is accepted
-    for signature parity and ignored: the controller configures no barrier.
-    """
-
-    def __init__(self, now: Clock) -> None:
-        self._now = now
-        self.timers: dict[str, dict[str, Any]] = {}
-
-    def __getitem__(self, name: str) -> dict[str, Any]:
-        return self.get(name)
-
-    def reset(self, name: str | None = None) -> None:
-        if name is None:
-            self.timers = {}
-        else:
-            self.timers[name] = {}
-
-    def start(self, name: str, set_barrier: bool = False) -> None:
-        data = self.timers.get(name, {})
-        if "is_active" in data:
-            raise RuntimeError(f"Cannot start timer = '{name}' since it is already active")
-        wall, monotonic = self._now()
-        data["start"] = wall
-        data["_start_monotonic"] = monotonic
-        data["is_active"] = True
-        data["count"] = data.get("count", 0) + 1
-        self.timers[name] = data
-
-    def stop(self, name: str, set_barrier: bool = False) -> None:
-        data = self.timers.get(name)
-        if data is None or "is_active" not in data:
-            raise RuntimeError(f"Cannot end timer = '{name}' since it is not active")
-        wall, monotonic = self._now()
-        data["finish"] = wall
-        data.pop("is_active")
-        data["latest"] = max(0.0, monotonic - data.pop("_start_monotonic"))
-        if data.get("min", float("inf")) > data["latest"]:
-            data["min"] = data["latest"]
-        if data.get("max", 0) < data["latest"]:
-            data["max"] = data["latest"]
-        data["total"] = data.get("total", 0) + data["latest"]
-        data["avg"] = data["total"] / data["count"]
-        self.timers[name] = data
-
-    def is_active(self, name: str = "") -> bool:
-        return "is_active" in self.timers.get(name, {})
-
-    def active_timers(self) -> list[str]:
-        return [name for name, data in self.timers.items() if "is_active" in data]
-
-    def get(self, name: str) -> dict[str, Any]:
-        if name not in self.timers:
-            self.timers[name] = {}
-        return self.timers[name]
-
-
 class OneLoggerLifecycleObserver(ControllerLifecycleObserver):
     """Shared OneLogger lifecycle; only an explicitly required startup may raise.
 
-    Construct through :func:`build_one_logger_observer`. ``utils`` is imaginaire's
-    ``one_logger_utils`` module (or a stand-in exposing the same functions). The hooks read the
-    clock :meth:`observe` sets from the event's emission stamps; called directly (sync dispatch, the
-    tests) they read the current clocks. The base retains the optimizer-step observer's existing
-    completion/failure policy; Joint PPO specializes it without duplicating the lifecycle.
+    Construct through :func:`build_one_logger_observer`. ``utils`` is the framework's
+    ``one_logger_utils`` module (or a stand-in exposing the same functions). The wrapper this observer
+    creates times on :meth:`now` (``clock=self.now``): the clock :meth:`observe` sets from the event's
+    emission stamps; called directly (sync dispatch, the tests) the hooks read the current clocks. The
+    base retains the optimizer-step observer's existing completion/failure policy; Joint PPO
+    specializes it without duplicating the lifecycle.
     """
 
     count_open_intervals_on_train_end: bool = True
@@ -281,6 +219,7 @@ class OneLoggerLifecycleObserver(ControllerLifecycleObserver):
     def __init__(self, utils: Any, config: Mapping[str, Any]) -> None:
         self._utils = utils
         self._config = dict(config)
+        self._batch_samples: int = int(self._config["global_batch_size"])
         self._one_logger: Any | None = None
         # Hooks report between a successful on_app_start and the first failure; the global object
         # lives (and is torn down by on_app_end) independently of that.
@@ -289,7 +228,7 @@ class OneLoggerLifecycleObserver(ControllerLifecycleObserver):
         self._batch_open = False
         self._validation_open = False
         self._event_clock: tuple[float, float] | None = None  # the emission clocks of the event being delivered
-        self._timer: EmissionClockTimer | None = None
+        self._timer: Any | None = None  # the wrapper's named timer (framework `_NamedTimer`)
 
     @property
     def config(self) -> dict[str, Any]:
@@ -306,9 +245,9 @@ class OneLoggerLifecycleObserver(ControllerLifecycleObserver):
         return self._one_logger is not None
 
     @property
-    def timer(self) -> EmissionClockTimer | None:
-        """The emission-clock timer installed on the wrapper at :meth:`on_app_start`, None before it or when the
-        wrapper (a stand-in) has no timer to replace."""
+    def timer(self) -> Any | None:
+        """The wrapper's named timer, attached at :meth:`on_app_start`; None before it, after
+        :meth:`on_app_end`, or when the wrapper (a stand-in) has no timer."""
         return self._timer
 
     def now(self) -> tuple[float, float]:
@@ -320,15 +259,18 @@ class OneLoggerLifecycleObserver(ControllerLifecycleObserver):
         """Run the hook for ``event`` with the controller's emission clocks as the current clock."""
         self._event_clock = (event.emitted_wall, event.emitted_monotonic)
         try:
+            if event.name == "on_train_batch_end":
+                self._batch_samples = int(event.kwargs.get("samples", self._config["global_batch_size"]))
             super().observe(event)
         finally:
             self._event_clock = None
 
     def on_app_start(self) -> None:
-        """Initialize and install emission clocks. Optional failures disable hooks; required startup re-raises."""
+        """Initialize the wrapper on the emission clock. Optional failures disable hooks; required startup re-raises."""
         try:
             self._initialize_one_logger()
-            self._install_timer(self._one_logger)
+            # Attached here rather than in `_initialize_one_logger`, which Joint PPO overrides.
+            self._timer = getattr(self._one_logger, "timer", None)
             self._hooks_enabled = True
             self._one_logger.on_app_start(set_barrier=False, app_start_time=self._config["app_start_time"])
         except Exception as e:
@@ -338,7 +280,9 @@ class OneLoggerLifecycleObserver(ControllerLifecycleObserver):
 
     def _initialize_one_logger(self) -> None:
         if not self._utils.one_logger_is_initialized():
-            self._utils.initialize_one_logger(self._config)
+            # The wrapper evaluates callable counters when it consumes each queued batch event.
+            config = {**self._config, "global_batch_size": lambda: self._batch_samples}
+            self._utils.initialize_one_logger(config, clock=self.now)
         self._one_logger = self._utils.get_one_logger()
 
     def _release_one_logger(self) -> None:
@@ -462,21 +406,6 @@ class OneLoggerLifecycleObserver(ControllerLifecycleObserver):
                 self._release_one_logger()
             except Exception as e:
                 self._warn("destroy_one_logger", e)
-
-    def _install_timer(self, one_logger: Any) -> None:
-        """Put the wrapper's named timer on the emission clock; a stand-in without a timer is left alone."""
-        current = getattr(one_logger, "timer", None)
-        if current is None:
-            return
-        active = getattr(current, "active_timers", None)
-        if callable(active) and active():  # not our object: another component is timing on it
-            logger.warning(
-                f"OneLogger timers {active()} are already running on the shared object; "
-                "keeping its own clock, so the controller's intervals may include observer delivery delay"
-            )
-            return
-        self._timer = EmissionClockTimer(self.now)
-        one_logger.timer = self._timer
 
     def _call(self, name: str, fn: Callable[[Any], None]) -> None:
         if not self._hooks_enabled:

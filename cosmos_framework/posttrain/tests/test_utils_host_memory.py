@@ -14,7 +14,6 @@ from pathlib import Path
 import pytest
 
 from cosmos_framework.posttrain.utils import host_memory as host_memory_module
-from cosmos_framework.posttrain.utils import residency
 from cosmos_framework.posttrain.utils.host_memory import HostMemory, host_memory, log_host_memory
 
 GIB = 2**30
@@ -160,36 +159,3 @@ def test_log_host_memory_emits_one_tagged_record(
     # The live kernel interfaces are readable on the CI host; nothing here may raise.
     live = host_memory()
     assert live.rss_gib is None or live.rss_gib > 0.0
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_host_memory_is_the_single_reader_and_residency_exposes_no_second_one() -> None:
-    """One host-memory mechanism: the checkpoint save/finalize lines (checkpoint/manager.py), the trainer's
-    pre-gather line and its consolidated-resume lines (roles/trainer/llm.py) all read through
-    `utils.host_memory` and are formatted by `HostMemory.format`. Before, `utils.residency.host_memory_gib()`
-    was a second, independent `/proc` reader with its own return type and its own formatting, and the two
-    could drift. Guarded here at the source: no other posttrain module reads the kernel memory interfaces."""
-    assert not hasattr(residency, "host_memory_gib"), "the second host-memory reader is gone"
-    package = Path(host_memory_module.__file__).resolve().parents[1]
-    assert package.name == "posttrain"
-    # Quoted literals: a Python reader of the kernel memory interfaces in this process. (A launcher's embedded
-    # remote shell snippet that awks /proc/meminfo on another node is not one and does not match.)
-    kernel_memory_literals = tuple(
-        f'"{token}"' for token in ("/proc/meminfo", "/proc/self/status", "VmRSS", "MemAvailable", "memory.current")
-    )
-    readers = sorted(
-        str(source.relative_to(package))
-        for source in package.rglob("*.py")
-        if "tests" not in source.relative_to(package).parts
-        and source.name != "host_memory.py"
-        and any(literal in source.read_text(encoding="utf-8", errors="replace") for literal in kernel_memory_literals)
-    )
-    assert readers == [], f"host memory is read outside utils/host_memory.py: {readers}"
-
-    # The two trainer lines and the manager's lines are the same component: same reader, same formatter.
-    from cosmos_framework.posttrain.checkpoint import manager as manager_module
-    from cosmos_framework.posttrain.roles.trainer import llm as llm_module
-
-    assert manager_module.log_host_memory is host_memory_module.log_host_memory
-    assert llm_module.log_host_memory is host_memory_module.log_host_memory

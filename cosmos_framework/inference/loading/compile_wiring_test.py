@@ -150,7 +150,13 @@ def test_load_mot_inference_places_the_compile_config_on_the_pipeline_config(
     )
     # On the pipeline config (model.config.compile in the original), not as a loader keyword.
     assert captured["config"].compile is config
-    assert captured["component_loader"].keywords == {"device": "cpu", "dp_shard_size": 1, "cp_size": 1, "cfgp_size": 1}
+    assert captured["component_loader"].keywords == {
+        "device": "cpu",
+        "dp_shard_size": 1,
+        "cp_size": 1,
+        "cfgp_size": 1,
+        "ep_size": 1,
+    }
     captured.clear()
     loading_pipeline.load_mot_inference(tmp_path, device="cpu", dtype=torch.float32)
     assert captured["config"].compile == CompileConfig()
@@ -174,7 +180,13 @@ def test_the_attention_io_layout_goes_from_the_pipeline_config_to_parallelize_mo
     # On the pipeline config (model.config.attention_io_layout in the original), which the executor reads too; not a
     # component-loader keyword.
     assert captured["config"].attention_io_layout == "replicated"
-    assert captured["component_loader"].keywords == {"device": "cpu", "dp_shard_size": 1, "cp_size": 1, "cfgp_size": 1}
+    assert captured["component_loader"].keywords == {
+        "device": "cpu",
+        "dp_shard_size": 1,
+        "cp_size": 1,
+        "cfgp_size": 1,
+        "ep_size": 1,
+    }
 
     calls: list[dict[str, Any]] = []
     monkeypatch.setattr(mot_manifest, "parallelize_model", lambda model, **kwargs: calls.append(kwargs) or model)
@@ -224,3 +236,58 @@ def test_component_loader_compiles_the_network_through_the_pipelines_config_copy
         "tokenizer",
         snapshot,
     )
+
+
+@pytest.mark.parametrize("moe_backend", [None, "native", "flash_infer_hopper_mega_moe"])
+def test_loader_applies_the_moe_backend_after_loading_canonical_weights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moe_backend: str | None
+) -> None:
+    from cosmos_framework.inference.loading import mot as mot_loading
+
+    expected = write_native_checkpoint(tmp_path)
+    snapshot, config = _config(tmp_path)
+    order: list[tuple[Any, ...]] = []
+    load, reconfigure = mot_loading.load_diffusers_weights, mot_loading.reconfigure_moe_backend
+
+    def record_load(model: torch.nn.Module, source: DiffusersSnapshot) -> frozenset[str]:
+        order.append(("load",))
+        return load(model, source)
+
+    def record_reconfigure(model: torch.nn.Module, compile_config: CompileConfig, backend: str | None) -> None:
+        order.append(("reconfigure", backend))
+        reconfigure(model, compile_config, backend)
+
+    monkeypatch.setattr(mot_loading, "load_diffusers_weights", record_load)
+    monkeypatch.setattr(mot_loading, "reconfigure_moe_backend", record_reconfigure)
+    network = load_mot_network(
+        snapshot, device="cpu", dtype=torch.float32, pipeline_config=config, moe_backend=moe_backend
+    )
+    # The weights load canonically first, then every expert applies the backend (Hopper experts reorder their rows).
+    assert order == [("load",), ("reconfigure", moe_backend)]
+    _assert_loaded_exactly(network, expected)
+
+
+def test_published_loader_forwards_only_an_explicit_moe_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_native_checkpoint(tmp_path)
+    (tmp_path / "scheduler").mkdir()
+    (tmp_path / "scheduler" / "scheduler_config.json").write_text("{}")
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(
+        loading_pipeline,
+        "build_mot_executor_from_hf",
+        lambda snapshot, **kwargs: captured.update(snapshot=snapshot, **kwargs) or "executor",
+    )
+    loading_pipeline.load_mot_inference(tmp_path, device="cpu", dtype=torch.float32, moe_backend="native")
+    assert captured["component_loader"].keywords["moe_backend"] == "native"
+    loaded: dict[str, Any] = {}
+
+    def load_network(snapshot: DiffusersSnapshot, **kwargs: Any) -> torch.nn.Module:
+        loaded.update(kwargs)
+        raise RuntimeError("stop after the network loader")
+
+    monkeypatch.setattr(loading_pipeline, "load_mot_network", load_network)
+    with pytest.raises(RuntimeError, match="stop after the network loader"):
+        captured["component_loader"](captured["config"])
+    assert loaded["moe_backend"] == "native"

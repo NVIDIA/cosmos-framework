@@ -250,6 +250,12 @@ class JITConfig:
 @make_freezable
 @attrs.define(slots=False)
 class CheckpointConfig:
+    # Optional generator K/V warm-start policy. None preserves legacy shape-driven loading.
+    # source_attention: auto/gqa/mha; base_init: preserve/replicate/pool_replicate;
+    # delta_init: None/orthogonal_residual (must agree with the target model).
+    # pooled_num_kv_heads: required only for factor-free MHA sources.
+    kv_init: dict[str, Any] | None = None
+
     # possible checkpoint class
     type: Optional[Dict] = None
 

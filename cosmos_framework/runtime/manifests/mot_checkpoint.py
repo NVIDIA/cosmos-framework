@@ -12,6 +12,7 @@ from typing import Any
 
 import torch
 
+from cosmos_framework.checkpoint.dcp import ModelWrapper, _to_ema_key
 from cosmos_framework.checkpoint.formats.huggingface import load_vfm_model
 from cosmos_framework.checkpoint.loading import (
     _checkpoint_cache_group_lock,
@@ -25,6 +26,8 @@ from cosmos_framework.checkpoint.loading import (
 from cosmos_framework.configs.base.config import get_config_module, override
 from cosmos_framework.configs.base.defaults.quantization import QuantizationConfig
 from cosmos_framework.configs.core import instantiate
+from cosmos_framework.inference.loading.mot import reconfigure_moe_backend
+from cosmos_framework.model.mot.complementary_kv import split_kv_delta_name
 from cosmos_framework.runtime.launch.process import set_random_seed
 from cosmos_framework.runtime.logging import log
 from cosmos_framework.runtime.profiling.timers import timer
@@ -48,6 +51,7 @@ def build_mot_checkpoint_execution(
     keys_to_skip_loading: list[str] | None = None,
     load_lidar_tokenizer: bool = True,
     experiment_module: str | None = None,
+    moe_backend: str | None = None,
 ) -> tuple[torch.nn.Module, Any, Any]:
     """
     Args:
@@ -89,8 +93,9 @@ def build_mot_checkpoint_execution(
         seed: Random seed used for initialization (if applicable).
         experiment_opts: Extra experiment/config override options.
         use_cache_checkpoint: If True, locally save & read remote checkpoints to speed up repeated loads.
-            The default cache path is $HOME/.cache/the internal repository/checkpoints/<regular|ema>/<bucket>/<object key>.
-            Legacy caches without weight-set and bucket identity are left intact but not reused.
+            The default cache path is $HOME/.cache/the internal repository/checkpoints/kv-validated-v2/<regular|ema>/<bucket>/<object key>.
+            Older cache namespaces are left intact but not reused. Cache reads and writes are
+            bypassed when keys_to_skip_loading selects target K/V residual factors.
             Applies to the DCP path only; for safetensors checkpoints a warning is logged
             and caching is skipped (the DCP write cache is not a meaningful round-trip for
             safetensors sources).
@@ -105,6 +110,10 @@ def build_mot_checkpoint_execution(
 
         load_lidar_tokenizer: Keep the configured LiDAR tokenizer by default. RGB-only
             inference disables it after config resolution, before model construction.
+        moe_backend: Inference routed-expert backend (see ``OmniSetupArgs.moe_backend``). ``None`` leaves every
+            expert as configured. An explicit backend puts the model in eval mode after loading and applies it
+            to every routed expert; experts selected for Hopper MegaMoE have their loaded canonical
+            ``gate_up_proj`` rows reordered in place for the kernel before any forward.
 
     Returns:
         The loaded recipe pipeline, its configured executor, and the full root config
@@ -259,6 +268,17 @@ def build_mot_checkpoint_execution(
             )
 
         checkpoint_cache_path = None
+        if use_cache_checkpoint and keys_to_skip_loading:
+            # A target-shaped cache would save initialized factors absent from the
+            # source, then reject these same skips (or a plain target) on reuse.
+            factor_keys = [
+                _to_ema_key(key) if load_ema_to_reg else key
+                for key in ModelWrapper(model).state_dict()
+                if split_kv_delta_name(key) is not None
+            ]
+            if any(pattern in key for key in factor_keys for pattern in keys_to_skip_loading):
+                log.info("Bypassing checkpoint cache because K/V residual factors are skipped.")
+                use_cache_checkpoint = False
         if use_cache_checkpoint:
             checkpoint_cache_path = checkpoint_path_to_cached_path(
                 checkpoint_path, cache_checkpoint_rootdir, load_ema_to_reg=load_ema_to_reg
@@ -285,6 +305,11 @@ def build_mot_checkpoint_execution(
 
         _reload_pretrained_reasoner_after_checkpoint_load(model)
 
+    if moe_backend is not None:
+        # Both formats load canonical expert rows; Hopper MegaMoE selection only takes inference (eval) experts.
+        model.eval()
+        reconfigure_moe_backend(model, config.model.config.compile, moe_backend)
+
     if quantization_method is not None:
         # Replicated path: apply the (config-resident) recipe in place on the
         # unsharded (plain-tensor) params.
@@ -310,6 +335,7 @@ def load_model_from_checkpoint(
     keys_to_skip_loading: list[str] | None = None,
     load_lidar_tokenizer: bool = True,
     experiment_module: str | None = None,
+    moe_backend: str | None = None,
 ) -> tuple[Any, Any]:
     """
     Args:
@@ -351,8 +377,9 @@ def load_model_from_checkpoint(
         seed: Random seed used for initialization (if applicable).
         experiment_opts: Extra experiment/config override options.
         use_cache_checkpoint: If True, locally save & read remote checkpoints to speed up repeated loads.
-            The default cache path is $HOME/.cache/the internal repository/checkpoints/<regular|ema>/<bucket>/<object key>.
-            Legacy caches without weight-set and bucket identity are left intact but not reused.
+            The default cache path is $HOME/.cache/the internal repository/checkpoints/kv-validated-v2/<regular|ema>/<bucket>/<object key>.
+            Older cache namespaces are left intact but not reused. Cache reads and writes are
+            bypassed when keys_to_skip_loading selects target K/V residual factors.
             Applies to the DCP path only; for safetensors checkpoints a warning is logged
             and caching is skipped (the DCP write cache is not a meaningful round-trip for
             safetensors sources).
@@ -367,6 +394,10 @@ def load_model_from_checkpoint(
 
         load_lidar_tokenizer: Keep the configured LiDAR tokenizer by default. RGB-only
             inference disables it after config resolution, before model construction.
+        moe_backend: Inference routed-expert backend (see ``OmniSetupArgs.moe_backend``). ``None`` leaves every
+            expert as configured. An explicit backend puts the model in eval mode after loading and applies it
+            to every routed expert; experts selected for Hopper MegaMoE have their loaded canonical
+            ``gate_up_proj`` rows reordered in place for the kernel before any forward.
 
     Returns:
         The loaded executor and full root config
@@ -388,5 +419,6 @@ def load_model_from_checkpoint(
         keys_to_skip_loading=keys_to_skip_loading,
         load_lidar_tokenizer=load_lidar_tokenizer,
         experiment_module=experiment_module,
+        moe_backend=moe_backend,
     )
     return executor, full_root_config

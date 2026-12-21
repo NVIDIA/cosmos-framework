@@ -7,8 +7,7 @@ from __future__ import annotations
 import pytest
 from omegaconf import OmegaConf
 
-from cosmos_framework.configs.base.config import Config
-from cosmos_framework.configs.base.config import override
+from cosmos_framework.configs.base.config import Config, override
 from cosmos_framework.posttrain.config.config_dpo import PosttrainDPOConfig
 from cosmos_framework.posttrain.config.config_grpo import PosttrainGRPOConfig
 from cosmos_framework.posttrain.config.config_opd import PosttrainOPDConfig
@@ -35,21 +34,6 @@ def test_factory_kwargs_survive_real_root_override(config_type: type[Config]) ->
 
     factory_kwargs = getattr(config.rl, "data").factory_kwargs
     assert type(factory_kwargs) is dict
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_online_dataset_config_accepts_one_custom_factory() -> None:
-    """Removing the factory fields would make custom source selection impossible."""
-    config = DatasetConfig(
-        factory=PROMPT_FACTORY,
-        factory_kwargs={"count": 4},
-        prompt_column="question",
-        response_column="answer",
-    )
-
-    assert config.factory == PROMPT_FACTORY
-    assert config.factory_kwargs == {"count": 4}
 
 
 @pytest.mark.L0

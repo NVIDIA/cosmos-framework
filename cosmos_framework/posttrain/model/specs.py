@@ -32,7 +32,9 @@ class ShardPlan:
 @dataclass(frozen=True)
 class LoadPlan:
     """What `load_weights()` needs. `rename`: ckpt-key -> model-key (None = identity).
-    `skip_patterns`: regex on the resolved model key -> skip-copy AND tolerate-absent."""
+    `skip_patterns`: regex on the resolved model key -> skip-copy AND tolerate-absent.
+    `transform` adapts checkpoint tensors to their global model layout before sharding."""
 
     rename: Callable[[str], str] | None = None
     skip_patterns: tuple[str, ...] = ()
+    transform: Callable[[str, torch.Tensor, torch.Size], torch.Tensor] | None = None

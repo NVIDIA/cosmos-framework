@@ -373,12 +373,7 @@ def iter_rolling_transfer_ar(
             math.prod(shape[1:]) * max(len(chunk.lidar_frames) for chunk in chunks)
             for shape in probe.lidar.token_shapes
         )
-    flex_backend = getattr(pipeline.net, "flex_backend", None)
-    if flex_backend is not None and not getattr(pipeline.net, "teacher_forcing_maskless", False):
-        # Flex appends every reserved history slot to the aligned current stream.
-        # Pad storage only; cache writes and metadata retain the real token counts.
-        kv_alignment = int(flex_backend.block_size[1])
-        token_capacity = ((token_capacity + kv_alignment - 1) // kv_alignment) * kv_alignment
+    # The replay plan pads its own streams to its kernel's blocks, so the history storage needs no alignment.
     del probe
     cache_chunks = pipeline.config.rolling_kv_cache_chunks
     assert cache_chunks is not None

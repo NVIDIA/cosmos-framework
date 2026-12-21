@@ -11,6 +11,7 @@ from cosmos_framework.configs.base.defaults.activation_checkpointing import (
 )
 from cosmos_framework.configs.base.defaults.compile import CompileConfig
 from cosmos_framework.configs.base.defaults.ema import EMAConfig
+from cosmos_framework.configs.base.defaults.moe import MoEConfig
 from cosmos_framework.configs.base.defaults.parallelism import ParallelismConfig
 from cosmos_framework.configs.base.defaults.reasoner_policy import (
     LBLConfig,
@@ -44,6 +45,8 @@ class ReasonerPipelineConfig:
 
     # MoE load-balancing auxiliary loss (Qwen3-VL-MoE only), disabled by default.
     lbl: LBLConfig = attrs.field(factory=LBLConfig)
+    # Routed MoE expert options (the native experts' grouped GEMM). Applied in ``parallelize()``.
+    moe: MoEConfig = attrs.field(factory=MoEConfig)
 
     # Optional audio inputs for standalone Reasoner CE/SFT, disabled by default.
     sound_und: bool = False
@@ -71,6 +74,9 @@ class ReasonerExecutorPolicyConfig:
     # Opt-in objective change: normalize CE once over the full gradient-accumulation window
     # instead of averaging independently normalized microbatch ratios.
     normalize_weighted_ce_over_accumulation_window: bool = False
+    normalize_loss_per_local_microbatch: bool = False
+    # Deprecated override for saved configs and launch commands, including explicit False.
+    production_microbatch_mean: bool | None = None
 
 
 @attrs.define(slots=False)

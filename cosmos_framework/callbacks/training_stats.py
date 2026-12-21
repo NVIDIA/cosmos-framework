@@ -5,7 +5,11 @@ from __future__ import annotations
 
 import torch
 import torch.distributed as dist
-import wandb
+
+try:
+    import wandb
+except ImportError:
+    wandb = None  # type: ignore[assignment]
 
 from cosmos_framework.callbacks.base import Callback
 from cosmos_framework.callbacks.wandb_log import _LossRecord
@@ -26,6 +30,11 @@ DOMAIN_ID_TO_EMBODIMENT: dict[int, str] = {}
 for _k, _v in EMBODIMENT_TO_DOMAIN_ID.items():
     DOMAIN_ID_TO_EMBODIMENT.setdefault(_v, _k)
 NUM_ACTION_DOMAINS = max(DOMAIN_ID_TO_EMBODIMENT) + 1
+
+
+def _sample_domain_id(domain: int | torch.Tensor) -> int:
+    """A typed FDM sample starts with its camera domain, followed by any gripper routing IDs."""
+    return int(domain.reshape(-1)[0]) if isinstance(domain, torch.Tensor) else int(domain)
 
 
 class TrainingStatsCallback(Callback):
@@ -70,7 +79,7 @@ class TrainingStatsCallback(Callback):
         if isinstance(domain_ids, int):
             domain_id_list = [domain_ids]
         elif isinstance(domain_ids, (list, tuple)):
-            domain_id_list = [int(d) for d in domain_ids if d is not None]
+            domain_id_list = [_sample_domain_id(d) for d in domain_ids if d is not None]
         elif isinstance(domain_ids, torch.Tensor):
             # Flatten to handle any shape (scalar, 1D, or 2D with trailing dim)
             domain_id_list = [int(d) for d in domain_ids.detach().cpu().flatten().tolist()]
@@ -173,7 +182,7 @@ class TrainingStatsCallback(Callback):
             first = next((d for d in domain_ids if d is not None), None)
             if first is None:
                 return None
-            domain_id = int(first)
+            domain_id = _sample_domain_id(first)
         else:
             domain_id = int(domain_ids)
         return DOMAIN_ID_TO_EMBODIMENT.get(domain_id, f"unknown_{domain_id}")

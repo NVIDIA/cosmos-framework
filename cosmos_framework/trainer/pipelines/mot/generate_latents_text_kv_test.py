@@ -11,7 +11,8 @@ requests. One two-rank gloo session pins the production collective sequence besi
 CFG-parallel pair at the fixed point after the seed broadcast and before the shard group's step-count MAX. The pinned
 sequence is legacy's minus one reduction legacy issues before it: the uint8 MIN of ``batched_cfg_fast_path`` over the shard
 group (``omni_mot_model.py:4212-4216``), which the shadow has no counterpart of — its ``batched_cfg`` is a process-wide
-setting equal on every rank by construction, so the MIN would always agree (RF-033-2 C, review L1 of MR-B).
+setting equal on every rank by construction, so the MIN would always agree (RF-033-2 C, review L1 of MR-B). A
+four-rank session on a training mesh whose EP group spans two shard groups pins the third MIN, over the EP group.
 """
 
 from __future__ import annotations
@@ -239,38 +240,51 @@ def test_supplied_network_without_a_decoder_stack_warns_once_and_stays_uncached(
 # ``generate_latents_regression_test.py``.
 
 _TWO_PROMPTS: dict[str, Any] = dict(prompts=["a cat", "a dog running"], seed=[7, 11], num_frames=1)
+# Each scenario: its ParallelDims keywords and one request per rank.
+_INFERENCE_2: dict[str, Any] = dict(world_size=2, cp=1, enable_inference_mode=True)
 _SCENARIOS: dict[str, dict[str, Any]] = {
-    "dp_shard2": {"dp_shard": 2, "cfgp": 1, "rank1_request": T2I_REQUEST},
-    "dp_shard2_mixed": {"dp_shard": 2, "cfgp": 1, "rank1_request": _TWO_PROMPTS},
-    "cfgp2": {"dp_shard": 1, "cfgp": 2, "rank1_request": T2I_REQUEST},
+    "dp_shard2": {
+        "dims": dict(_INFERENCE_2, dp_shard=2, dp_replicate=1, cfgp=1),
+        "requests": [T2I_REQUEST, T2I_REQUEST],
+    },
+    "dp_shard2_mixed": {
+        "dims": dict(_INFERENCE_2, dp_shard=2, dp_replicate=1, cfgp=1),
+        "requests": [T2I_REQUEST, _TWO_PROMPTS],
+    },
+    "cfgp2": {"dims": dict(_INFERENCE_2, dp_shard=1, dp_replicate=2, cfgp=2), "requests": [T2I_REQUEST, T2I_REQUEST]},
+}
+# Online sampling on a training mesh whose EP group spans both dense shard groups: shard groups [0, 1] and [2, 3],
+# EP group [0, 1, 2, 3]. ``ep4_mixed`` gives the second shard group two-prompt (ineligible) requests, so only the EP
+# group's MIN tells the first one that its EP peers will run the understanding tower.
+_TRAINING_EP4: dict[str, Any] = dict(world_size=4, dp_shard=2, dp_replicate=2, cp=1, cfgp=1, ep=4)
+_EP_SCENARIOS: dict[str, dict[str, Any]] = {
+    "ep4": {"dims": _TRAINING_EP4, "requests": [T2I_REQUEST] * 4},
+    "ep4_mixed": {"dims": _TRAINING_EP4, "requests": [T2I_REQUEST, T2I_REQUEST, _TWO_PROMPTS, _TWO_PROMPTS]},
 }
 
 
-def _two_rank_worker(rank: int, directory: str) -> None:
+def _worker(rank: int, directory: str, world_size: int, scenarios: dict[str, dict[str, Any]]) -> None:
     root = Path(directory)
-    os.environ.update(RANK=str(rank), WORLD_SIZE="2", LOCAL_RANK=str(rank))
+    os.environ.update(RANK=str(rank), WORLD_SIZE=str(world_size), LOCAL_RANK=str(rank))
     dist.init_process_group(
-        "gloo", init_method=f"file://{root / 'gloo-init'}", rank=rank, world_size=2, timeout=timedelta(seconds=15)
+        "gloo",
+        init_method=f"file://{root / 'gloo-init'}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=15),
     )
     report: dict[str, Any] = {"rank": rank, "scenarios": {}}
     real_all_reduce = torch.distributed.all_reduce
     try:
-        for name, scenario in _SCENARIOS.items():
+        for name, scenario in scenarios.items():
             item: dict[str, Any] = {}
             report["scenarios"][name] = item
             try:
-                request = T2I_REQUEST if rank == 0 else scenario["rank1_request"]
+                request = scenario["requests"][rank]
                 reference = _build(root / f"reference-{name}-{rank}")  # single process, no mesh
                 expected = _run(reference, request)
                 net = _StackedDenoiser()
-                net.parallel_dims = dims = ParallelDims(
-                    world_size=2,
-                    dp_shard=scenario["dp_shard"],
-                    dp_replicate=2 // scenario["dp_shard"],
-                    cp=1,
-                    cfgp=scenario["cfgp"],
-                    enable_inference_mode=True,
-                )
+                net.parallel_dims = dims = ParallelDims(**scenario["dims"])
                 dims.build_meshes(device_type="cpu")
                 executor = _build(root / f"{name}-{rank}", net)
                 reductions: list[dict[str, Any]] = []
@@ -280,6 +294,8 @@ def _two_rank_worker(rank: int, directory: str) -> None:
                         return "dp_shard"
                     if dims.cfgp_enabled and group is dims.cfgp_mesh.get_group():
                         return "cfgp"
+                    if dims.ep_enabled and group is dims.moe_mesh["ep"].get_group():
+                        return "ep"
                     return "world" if group is dist.group.WORLD else "other"
 
                 def spy_all_reduce(
@@ -318,17 +334,15 @@ def _two_rank_worker(rank: int, directory: str) -> None:
         dist.destroy_process_group()
 
 
-@pytest.fixture(scope="module")
-def two_rank_reports(tmp_path_factory: pytest.TempPathFactory) -> tuple[dict[str, Any], dict[str, Any]]:
+def _spawn(root: Path, world_size: int, scenarios: dict[str, dict[str, Any]]) -> tuple[dict[str, Any], ...]:
     if not dist.is_available() or not dist.is_gloo_available():
         pytest.skip("Gloo is unavailable")
-    root = tmp_path_factory.mktemp("two-rank-text-kv")
-    context = mp.spawn(_two_rank_worker, args=(str(root),), nprocs=2, join=False)
+    context = mp.spawn(_worker, args=(str(root), world_size, scenarios), nprocs=world_size, join=False)
     try:
         deadline = time.monotonic() + 180
         while not context.join(timeout=1):
             if time.monotonic() >= deadline:
-                pytest.fail("The two-rank text K/V scenarios did not complete within 180 seconds")
+                pytest.fail(f"The {world_size}-rank text K/V scenarios did not complete within 180 seconds")
     finally:
         for process in context.processes:
             if process.is_alive():
@@ -338,12 +352,22 @@ def two_rank_reports(tmp_path_factory: pytest.TempPathFactory) -> tuple[dict[str
             if process.is_alive():
                 process.kill()
                 process.join(timeout=5)
-    reports = [json.loads((root / f"rank-{rank}.json").read_text()) for rank in range(2)]
-    assert [report["rank"] for report in reports] == [0, 1]
-    return reports[0], reports[1]
+    reports = tuple(json.loads((root / f"rank-{rank}.json").read_text()) for rank in range(world_size))
+    assert [report["rank"] for report in reports] == list(range(world_size))
+    return reports
 
 
-def _scenario(reports: tuple[dict[str, Any], dict[str, Any]], name: str) -> tuple[dict[str, Any], dict[str, Any]]:
+@pytest.fixture(scope="module")
+def two_rank_reports(tmp_path_factory: pytest.TempPathFactory) -> tuple[dict[str, Any], ...]:
+    return _spawn(tmp_path_factory.mktemp("two-rank-text-kv"), 2, _SCENARIOS)
+
+
+@pytest.fixture(scope="module")
+def four_rank_ep_reports(tmp_path_factory: pytest.TempPathFactory) -> tuple[dict[str, Any], ...]:
+    return _spawn(tmp_path_factory.mktemp("four-rank-ep-text-kv"), 4, _EP_SCENARIOS)
+
+
+def _scenario(reports: tuple[dict[str, Any], ...], name: str) -> tuple[dict[str, Any], ...]:
     items = tuple(report["scenarios"][name] for report in reports)
     for item in items:
         assert "error" not in item, item.get("error")
@@ -356,7 +380,7 @@ def _signature(item: dict[str, Any]) -> list[tuple[str, str, str, int]]:
 
 @pytest.mark.timeout(240)
 def test_shard_group_sequence_is_the_pinned_list_plus_the_min_agreement(
-    two_rank_reports: tuple[dict[str, Any], dict[str, Any]],
+    two_rank_reports: tuple[dict[str, Any], ...],
 ) -> None:
     """dp_shard 2, both ranks eligible: MIN first, then today's step-count MAX and per-step guided MAX."""
     for item in _scenario(two_rank_reports, "dp_shard2"):
@@ -376,7 +400,7 @@ def test_shard_group_sequence_is_the_pinned_list_plus_the_min_agreement(
 
 @pytest.mark.timeout(240)
 def test_shard_group_min_turns_both_ranks_off_when_one_is_ineligible(
-    two_rank_reports: tuple[dict[str, Any], dict[str, Any]],
+    two_rank_reports: tuple[dict[str, Any], ...],
 ) -> None:
     """dp_shard 2, rank 1 holds a two-prompt batch: the MIN carries 0 to both ranks; no memory, no install."""
     rank0, rank1 = _scenario(two_rank_reports, "dp_shard2_mixed")
@@ -399,7 +423,7 @@ def test_shard_group_min_turns_both_ranks_off_when_one_is_ineligible(
 
 @pytest.mark.timeout(240)
 def test_cfg_parallel_pair_agrees_once_and_each_rank_fills_its_own_branch(
-    two_rank_reports: tuple[dict[str, Any], dict[str, Any]],
+    two_rank_reports: tuple[dict[str, Any], ...],
 ) -> None:
     """cfgp 2: one MIN on the pair before the solver; rank 0 caches the conditional, rank 1 the unconditional."""
     rank0, rank1 = _scenario(two_rank_reports, "cfgp2")
@@ -410,3 +434,34 @@ def test_cfg_parallel_pair_agrees_once_and_each_rank_fills_its_own_branch(
         assert [record["gen_only"] for record in item["memories"]] == [False] + [True] * (STEPS - 1)
         assert len({record["stack"] for record in item["memories"]}) == 1
     assert rank0["latents"] == rank1["latents"]
+
+
+@pytest.mark.timeout(240)
+def test_ep_group_agrees_after_the_shard_group(four_rank_ep_reports: tuple[dict[str, Any], ...]) -> None:
+    """dp_shard 2 x dp_replicate 2, ep 4, all ranks eligible: the EP MIN follows the shard MIN; every rank caches."""
+    for item in _scenario(four_rank_ep_reports, "ep4"):
+        assert _signature(item) == [
+            ("MIN", "dp_shard", "torch.uint8", 0),
+            ("MIN", "ep", "torch.uint8", 0),
+            ("MAX", "dp_shard", "torch.int32", 0),
+            *[("MAX", "dp_shard", "torch.uint8", 2 * step) for step in range(STEPS)],
+        ]
+        assert item["reductions"][1]["group_size"] == 4 and item["reductions"][1]["value"] == [1]
+        assert item["forwards"] == 2 * STEPS and item["restored"] and item["equal"]
+        assert all(record["present"] for record in item["memories"])
+
+
+@pytest.mark.timeout(240)
+def test_ep_group_min_turns_off_a_shard_group_whose_ep_peers_are_ineligible(
+    four_rank_ep_reports: tuple[dict[str, Any], ...],
+) -> None:
+    """Shard group [0, 1] is eligible and [2, 3] is not: the shard MINs disagree ([1, 1, 0, 0]) and the EP MIN carries
+    0 to all four ranks, so no rank skips the understanding tower its EP peers run."""
+    items = _scenario(four_rank_ep_reports, "ep4_mixed")
+    assert [item["reductions"][0]["value"] for item in items] == [[1], [1], [0], [0]]
+    for item in items:
+        assert [(r["op"], r["group"]) for r in item["reductions"][:2]] == [("MIN", "dp_shard"), ("MIN", "ep")]
+        assert item["reductions"][1]["value"] == [0]
+        assert item["memories"] and all(not record["present"] for record in item["memories"])
+        assert all(record["dispatch"] == "dispatch_attention" for record in item["memories"])
+        assert item["restored"] and item["equal"]

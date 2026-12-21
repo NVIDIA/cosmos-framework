@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """Trainer engine bodies; algorithms arrive through the objective contract."""
 
 from cosmos_framework.posttrain.roles.trainer.base import (

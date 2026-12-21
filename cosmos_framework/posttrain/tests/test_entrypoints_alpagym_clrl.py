@@ -272,3 +272,29 @@ def test_run_lowers_placement_to_explicit_device_groups(
     assert captured["kwargs"]["weight_sync"] is True
     assert captured["kwargs"]["weight_sync_transport"] == expected_transport
     assert "num_gpus_each" not in captured["kwargs"]
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_trainer_backend_defaults_to_posttrain_and_is_a_cli_choice() -> None:
+    """The learner engine is selectable without touching anything else about the entry."""
+    from cosmos_framework.posttrain.entrypoints.alpagym_clrl import build_parser
+
+    config = _entry_config(prompts=1, group_size=6, ticks=1, gpus=4, placement="colocated")
+    assert config.trainer_backend == "posttrain"
+    base = ["--resolved-config", "x.yaml", "--gpus", "4", "--steps", "1", "--group-size", "6"]
+    assert build_parser().parse_args(base).trainer_backend == "posttrain"
+    assert build_parser().parse_args([*base, "--trainer-backend", "framework"]).trainer_backend == "framework"
+    with pytest.raises(SystemExit):
+        build_parser().parse_args([*base, "--trainer-backend", "other"])
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_run_refuses_an_unknown_trainer_backend_before_placing_actors() -> None:
+    """`run` resolves the engine through `causal_trainer_type` first, so a typo fails here, not inside a Ray actor."""
+    from cosmos_framework.posttrain.entrypoints.alpagym_clrl import run
+
+    config = _entry_config(prompts=1, group_size=6, ticks=1, gpus=4, placement="colocated")
+    with pytest.raises(ValueError, match="unsupported trainer backend"):
+        run(EntryConfig(**{**config.__dict__, "trainer_backend": "other"}))

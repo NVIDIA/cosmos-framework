@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import copy
 import io
 import json
 import math
@@ -248,6 +249,7 @@ class PairedVideoEditingToTrainingFormat(Augmentor):
         conversation_key: str = "texts",
         target_fps: float = 16.0,
         max_num_frames: int = 93,
+        native_fps_frame_limits: dict[float, int] | None = None,
         max_pixels: int = 512 * 512,
         padding_divisor: int = 16,
         duration_ratio_tolerance: float = 0.0,
@@ -266,6 +268,14 @@ class PairedVideoEditingToTrainingFormat(Augmentor):
         super().__init__(input_keys or [], None, args)
         if target_fps <= 0 or max_num_frames < 1:
             raise ValueError("target_fps and max_num_frames must be positive")
+        native_limits = dict(native_fps_frame_limits or {})
+        if any(
+            type(fps) not in (int, float) or not math.isfinite(fps) or fps <= 0 or type(limit) is not int or limit < 1
+            for fps, limit in native_limits.items()
+        ):
+            raise ValueError("Native FPS and frame limits must be positive finite rates and positive integers")
+        if native_limits and (bernini_77f_source_sampling or bernini_distilled_77f_prefix_sampling):
+            raise ValueError("Native FPS overrides cannot change a fixed Bernini sampling contract")
         if max_reference_images < 0:
             raise ValueError("max_reference_images must be non-negative")
         if min_reference_image_side <= 0:
@@ -287,6 +297,7 @@ class PairedVideoEditingToTrainingFormat(Augmentor):
         self.conversation_key = conversation_key
         self.target_fps = target_fps
         self.max_num_frames = max_num_frames
+        self.native_fps_frame_limits = native_limits
         self.max_pixels = max_pixels
         self.padding_divisor = padding_divisor
         self.duration_ratio_tolerance = duration_ratio_tolerance
@@ -420,11 +431,18 @@ class PairedVideoEditingToTrainingFormat(Augmentor):
         sampled_frames = 1 + 4 * (source_frames // 4)
         return [int(index) for index in torch.linspace(0, source_frames - 1, sampled_frames).round().tolist()][:77]
 
+    def _probe_pair(self, source_bytes: bytes, target_bytes: bytes) -> tuple[VideoMetadata, VideoMetadata]:
+        return (
+            probe_video(source_bytes, include_dimensions=True, num_threads=self.num_decode_threads),
+            probe_video(target_bytes, include_dimensions=True, num_threads=self.num_decode_threads),
+        )
+
     def _decode_pair(
-        self, source_bytes: bytes, target_bytes: bytes
+        self, source_bytes: bytes, target_bytes: bytes, metadata: tuple[VideoMetadata, VideoMetadata] | None = None
     ) -> tuple[torch.Tensor, torch.Tensor, VideoMetadata, int, int]:
-        source_metadata = probe_video(source_bytes, include_dimensions=True, num_threads=self.num_decode_threads)
-        target_metadata = probe_video(target_bytes, include_dimensions=True, num_threads=self.num_decode_threads)
+        if metadata is None:
+            metadata = self._probe_pair(source_bytes, target_bytes)
+        source_metadata, target_metadata = metadata
         common_duration, width, height = self._validate_pair(source_metadata, target_metadata)
         available_frames = max(1, math.floor(common_duration * self.target_fps))
         # The validated Bernini cohort always contains exactly 77 target frames.
@@ -492,7 +510,23 @@ class PairedVideoEditingToTrainingFormat(Augmentor):
             missing_keys = [key for key in required_keys if key not in media]
             if missing_keys:
                 raise ValueError(f"conversation references media keys absent from the bundle: {missing_keys}")
-            source_cthw, target_cthw, _, width, height = self._decode_pair(media[source_key], media[target_key])
+            decoder = self
+            pair_metadata = None
+            if self.native_fps_frame_limits:
+                pair_metadata = self._probe_pair(media[source_key], media[target_key])
+                for fps, limit in self.native_fps_frame_limits.items():
+                    if all(
+                        math.isclose(metadata.average_fps, fps, rel_tol=0.0, abs_tol=1e-3) for metadata in pair_metadata
+                    ):
+                        # Keep the reusable worker transform unchanged between
+                        # samples, including when native 16/24-FPS rows interleave.
+                        decoder = copy.copy(self)
+                        decoder.target_fps = fps
+                        decoder.max_num_frames = limit
+                        break
+            source_cthw, target_cthw, _, width, height = decoder._decode_pair(
+                media[source_key], media[target_key], pair_metadata
+            )
             references = [self._decode_reference_image(media[key]) for key in reference_keys]
             reference_tensors = [tensor for tensor, _, _ in references]
             num_frames = source_cthw.shape[1]
@@ -504,7 +538,7 @@ class PairedVideoEditingToTrainingFormat(Augmentor):
             data_dict["video"] = [source_cthw, *reference_tensors, target_cthw]
             data_dict["ai_caption"] = instruction
             data_dict["selected_caption_type"] = "editing_instruction"
-            data_dict["fps"] = self.target_fps
+            data_dict["fps"] = decoder.target_fps
             data_dict["num_frames"] = num_frames
             data_dict["image_size"] = [
                 torch.tensor([height, width, height, width], dtype=torch.float),

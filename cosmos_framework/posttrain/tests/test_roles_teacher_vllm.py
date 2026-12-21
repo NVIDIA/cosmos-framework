@@ -14,7 +14,6 @@ convergence. Objective composition is tested independently in `test_algorithm_op
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import math
 import types
 from typing import Any
@@ -27,46 +26,12 @@ from cosmos_framework.posttrain.roles.teacher import TeacherContractError, VLLMT
 from cosmos_framework.posttrain.roles.teacher.base import TeacherRankStatus
 from cosmos_framework.posttrain.roles.teacher.vllm import _ordered_request_digest
 from cosmos_framework.posttrain.schema import ObsBundle, Status, TeacherSignal, Trajectory, Transition
+from cosmos_framework.posttrain.tests.helpers.teacher_sampling import teacher_sampling_params as teacher_sampling_params
 
 TOP_K = 4
 
 
-@pytest.fixture(autouse=True)
-def _vllm_sampling_params(monkeypatch):
-    """Let `score()` build its `SamplingParams` on an image with no vLLM.
-
-    Every test here drives a FAKE engine, so vLLM is needed for exactly one line —
-    `VLLMTeacher._sampling_params`'s `from vllm import SamplingParams`. Requiring the real package
-    for that turned the row-alignment tests into `ModuleNotFoundError` on the CPU CI image, which is
-    where they are most worth running: they are the guard against a teacher that is a token out of
-    step, and that is a pure-Python question.
-
-    Installs a stub ONLY when the real package is absent, and marks it, so
-    `test_the_whole_batch_goes_in_one_engine_call` — the one test that asserts on the real
-    `SamplingParams` contract rather than on alignment — can skip instead of asserting against the
-    stand-in.
-    """
-    import sys
-
-    if "vllm" in sys.modules:
-        return
-    try:
-        # `find_spec` RAISES rather than returning None when an import hook rejects the name or a
-        # parent package is missing, so "absent" has to cover both.
-        present = importlib.util.find_spec("vllm") is not None
-    except (ImportError, ValueError):
-        present = False
-    if present:
-        return
-
-    class _SamplingParams:
-        def __init__(self, **kwargs) -> None:
-            self.__dict__.update(kwargs)
-
-    module = types.ModuleType("vllm")
-    module.SamplingParams = _SamplingParams
-    module.__opd_stub__ = True
-    monkeypatch.setitem(sys.modules, "vllm", module)
+pytestmark = pytest.mark.usefixtures("teacher_sampling_params")
 
 
 class _Logprob:
@@ -649,6 +614,7 @@ def test_same_token_stored_ids_shape_media_request_once(monkeypatch: pytest.Monk
             }
 
     packer = _CountingPacker()
+    monkeypatch.setattr("cosmos_framework.posttrain.roles.teacher.vllm._rank_world", lambda: (0, 2))
     engine = _FakeEngine(tokenizer_vocab=vocab)
     captured: list[dict[str, Any]] = []
 
@@ -821,7 +787,7 @@ def test_the_whole_batch_goes_in_one_engine_call():
     at every position, while `max_tokens=1` bounds the dummy continuation used for prompt scoring.
 
     The one test here that needs the REAL vLLM: asserting these three fields against the stub the
-    autouse fixture installs would assert that the stub stores what it was given."""
+    shared fixture installs would assert that the stub stores what it was given."""
     vllm = pytest.importorskip("vllm")
     if getattr(vllm, "__opd_stub__", False):
         pytest.skip("no vLLM on this image; the SamplingParams contract needs the real package")
@@ -836,7 +802,7 @@ def test_the_whole_batch_goes_in_one_engine_call():
     assert len(engine.calls) == 1
     assert [p["prompt_token_ids"] for p in engine.calls[0]["prompts"]] == [[11, 12, 21], [31, 32, 33, 41, 42]]
     params = engine.calls[0]["sampling_params"]
-    assert params.prompt_logprobs == TOP_K
+    assert params.prompt_logprobs == TOP_K and not params.detokenize
     assert params.max_tokens == 1
     assert params.temperature == 1.0
     assert params.top_p == 1.0 and params.top_k == -1
@@ -911,6 +877,8 @@ def test_rank_digest_mismatch_fails_before_any_engine_lane_enters(
 ) -> None:
     """A rank-local shaping drift converges before the collective-bearing vLLM call."""
     engine = _FakeEngine()
+
+    monkeypatch.setattr("cosmos_framework.posttrain.roles.teacher.vllm._rank_world", lambda: (0, 2))
 
     def _mismatched(digest: str, *, context: str) -> dict[int, str]:
         del context
@@ -1128,6 +1096,7 @@ def test_cross_token_multimodal_dpca_preserves_ordered_images_and_expanded_prefi
         images=[],
         trajectory_id="g1_k0",
     )
+    monkeypatch.setattr("cosmos_framework.posttrain.roles.teacher.vllm._rank_world", lambda: (0, 2))
     captured: list[dict[str, Any]] = []
 
     def _capture(identity: dict[str, Any]) -> str:
@@ -1327,6 +1296,8 @@ def test_dpca_signal_digest_must_match_every_teacher_rank(monkeypatch: pytest.Mo
     teacher, engine = _dpca_teacher(student_tokenizer, teacher_tokenizer, max_attempts=1)
     trajectory = _dpca_traj(student_tokenizer, "answer")
 
+    monkeypatch.setattr("cosmos_framework.posttrain.roles.teacher.vllm._rank_world", lambda: (0, 2))
+
     def _mismatch_signal_only(digest: str, *, context: str) -> dict[int, str]:
         return {0: digest, 1: "different-signal-digest" if "signal digest" in context else digest}
 
@@ -1468,3 +1439,59 @@ def test_empty_completion_is_skipped_and_never_reaches_the_engine():
     assert [p["prompt_token_ids"] for p in engine.calls[0]["prompts"]] == [[31, 32, 41]]
     assert mixed[0].transitions[0].targets is None
     assert mixed[1].transitions[0].targets is not None
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_sampled_only_rejects_a_bad_last_token_before_commit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A later failure must leave no partial scores or report from the previous successful batch."""
+    engine = _RealizedTokenEngine(_CharTokenizer(0))
+    teacher = VLLMTeacher(engine, top_k=1, emit_topk=False, emit_sampled=True, max_attempts=1)
+    row = _traj([11, 12], [20, 21, 22], n_ignore=1)
+    teacher.score([row])
+    params = engine.calls[0]["sampling_params"]
+    assert params.prompt_logprobs == 0 and not params.detokenize
+    signal = row.transitions[0].targets
+    assert signal.topk_ids is None and signal.topk_logprobs is None
+    torch.testing.assert_close(signal.sampled_logprobs, torch.tensor([-0.28, -0.29]))  # positions 3 and 4
+    original = engine.generate
+
+    def corrupt_last(prompts: list[dict[str, list[int]]], sampling_params: Any) -> list[_Output]:
+        outputs = original(prompts, sampling_params)
+        outputs[-1].prompt_logprobs[-1].clear()
+        return outputs
+
+    monkeypatch.setattr(engine, "generate", corrupt_last)
+    rows = [_traj([10], [5], trajectory_id="first"), _traj([11], [3, 1], trajectory_id="last")]
+    with pytest.raises(TeacherContractError, match="realized token 1 is absent from prompt_logprobs"):
+        teacher.score(rows)
+    assert all(row.transitions[0].targets is None for row in rows)
+    with pytest.raises(RuntimeError, match="no completed teacher report"):
+        teacher.batch_stats()
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_signal_digest_includes_sampled_logprobs_outside_the_ranked_head(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Even a one-ULP change outside the ranked head must reach the TP comparison."""
+    monkeypatch.setattr("cosmos_framework.posttrain.roles.teacher.vllm._rank_world", lambda: (1, 2))
+    engine = _FakeEngine(n_candidates=TOP_K + 1)
+    teacher = VLLMTeacher(engine, top_k=TOP_K, emit_sampled=True)
+    token = 100 + TOP_K  # The first candidate outside position 1's ranked head.
+    rows = [_traj([11], [token])]
+    reference = teacher.score(rows)
+    assert isinstance(reference, TeacherRankStatus)
+    original = engine.generate
+
+    def perturb(prompts: list[dict[str, list[int]]], sampling_params: Any) -> list[_Output]:
+        outputs = original(prompts, sampling_params)
+        realized = outputs[0].prompt_logprobs[-1][token]
+        value = torch.tensor(realized.logprob, dtype=torch.float32)
+        realized.logprob = torch.nextafter(value, torch.zeros_like(value)).item()
+        return outputs
+
+    monkeypatch.setattr(engine, "generate", perturb)
+    changed = teacher.score(rows)
+    assert isinstance(changed, TeacherRankStatus)
+    assert changed.request_digest == reference.request_digest
+    assert changed.signal_digest != reference.signal_digest

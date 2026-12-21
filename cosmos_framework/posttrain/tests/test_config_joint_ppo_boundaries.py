@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import pytest
 
-from cosmos_framework.utils.lazy_config import instantiate
+from cosmos_framework.configs.core import instantiate
 from cosmos_framework.posttrain.config.config_joint_ppo import validate_joint_ppo_config
 from cosmos_framework.posttrain.config.rl import JointPPOConfig
 from cosmos_framework.posttrain.configs.gr00t_n1d7_libero10_ppo import make_config as make_libero10_config

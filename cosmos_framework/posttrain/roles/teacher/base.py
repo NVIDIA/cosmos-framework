@@ -57,7 +57,7 @@ TeacherScoreResult = list[Trajectory] | TeacherRankStatus
 class TeacherBody(Protocol):
     """Attaches a `TeacherSignal` to every transition it is given.
 
-    Called once per reward batch, on the same whole-group batch the reward stage sees. The replica
+    OPD submits the reward batch; independent MOPD teachers receive routed microbatches. The replica
     leader returns the same trajectory objects, mutated atomically after whole-batch validation;
     non-leader TP lanes return :class:`TeacherRankStatus`.
     """

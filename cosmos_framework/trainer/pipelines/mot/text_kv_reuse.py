@@ -10,8 +10,9 @@ module transcribes its policy for ``MoTPipelineExecutor.generate_latents``:
 * ``can_reuse_pack_templates`` = ``_can_reuse_inference_pack_templates`` (:3360-3372) and ``can_reuse_text_kv`` =
   ``_can_reuse_inference_text_kv`` (:3374-3406), the rank-local predicates;
 * ``all_group_ranks_allow`` = ``_all_group_ranks_allow`` (:149-159), the uint8 MIN agreement the caller takes over
-  the FSDP shard group and then the CFG-parallel pair (:4296-4305), issued whenever the group exists;
-* ``request_reuse`` = the setup sequence (:4218, :4290-4333): templates predicate, text-KV predicate, the two MIN
+  the FSDP shard group and then the CFG-parallel pair (:4296-4305), issued whenever the group exists; a third MIN over
+  the EP group, which the original at T lacks, follows them;
+* ``request_reuse`` = the setup sequence (:4218, :4290-4333): templates predicate, text-KV predicate, the MIN
   reductions, then one cache stack per guidance branch (conditional always; the shared batched stack under batched
   CFG, else the unconditional stack when ``guidance != 1.0``);
 * ``TextKVReuse.memory_for`` = the per-call selection of ``_single_velocity_fn`` (:4346-4361): keyed by the identity
@@ -88,8 +89,8 @@ def can_reuse_text_kv(
 ) -> bool:
     """Rank-local eligibility for request-local text K/V reuse (``_can_reuse_inference_text_kv``).
 
-    The caller must MIN-reduce this result over every participating FSDP and CFG-parallel group before installing
-    the cache.
+    The caller must MIN-reduce this result over every participating FSDP, CFG-parallel and EP group before
+    installing the cache.
     """
     if has_velocity_postprocess or not reuse_pack_templates:
         return False
@@ -99,6 +100,9 @@ def can_reuse_text_kv(
         return False
     # The ordinary pathway only: "multiview" runs different attention per layer, which this cache has not been
     # validated against, and "three_way" a different pack shape.
+    # Cached text attention bypasses the per-token pose transform.
+    if getattr(getattr(config, "camera_pose", None), "method", "none") != "none":
+        return False
     if config.joint_attn_implementation != "two_way":
         return False
     if config.video_temporal_causal:
@@ -189,12 +193,13 @@ def request_reuse(
     batched_cfg: bool,
     shard_group: torch.distributed.ProcessGroup | None,
     cfgp_group: torch.distributed.ProcessGroup | None,
+    ep_group: torch.distributed.ProcessGroup | None,
 ) -> TextKVReuse:
     """Decide one request's text K/V reuse as the original did and allocate its cache stacks.
 
     Order on every rank: the decoder-stack guard (D-B1, no collective when it fails), the templates and text-KV
-    predicates, the uint8 MIN over ``shard_group`` and then over ``cfgp_group`` (both issued whenever the group
-    exists), then the stacks: conditional always; the shared batched stack under ``batched_cfg``; else the
+    predicates, the uint8 MIN over ``shard_group``, then over ``cfgp_group`` and then over ``ep_group`` (each issued
+    whenever the group exists), then the stacks: conditional always; the shared batched stack under ``batched_cfg``; else the
     unconditional stack when ``guidance != 1.0`` (a later unconditional forward creates it lazily otherwise).
     """
     global _UNBOUND_WARNED
@@ -219,6 +224,10 @@ def request_reuse(
     )
     eligible = all_group_ranks_allow(eligible, shard_group, pipeline.device)
     eligible = all_group_ranks_allow(eligible, cfgp_group, pipeline.device)
+    # A cached rank skips the understanding tower's MoE layers, so their EP dispatch and combine too. An EP group can
+    # span several dense shard groups (e.g. dp_shard 2, ep 4), so its peers must agree as well. Expert FSDP is
+    # unaffected: it gathers the whole block whether or not that tower runs.
+    eligible = all_group_ranks_allow(eligible, ep_group, pipeline.device)
     if not eligible:
         return TextKVReuse(net, None, len(layers), cond_tokens, uncond_tokens)
     bindings = text_kv_memory_bindings()

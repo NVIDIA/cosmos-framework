@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from cosmos_framework.posttrain.data.packer.decoder_only_llm import DecoderOnlyLLMDataPacker, shape_policy_input
+from cosmos_framework.posttrain.data.packer.forward_routing import routing_rows
 from cosmos_framework.posttrain.schema import ObsBundle, Transition
 from cosmos_framework.posttrain.schema.routing import FORWARD_REPLAY_BATCH_KEY, ROLLOUT_ROUTED_EXPERTS_KEY
 
@@ -52,3 +53,12 @@ def test_recorded_routing_is_carried_and_collated_token_aligned() -> None:
     assert FORWARD_REPLAY_BATCH_KEY not in packer.policy_collate_fn([natural], 4)
     with pytest.raises(ValueError, match="every sequence or for none"):
         packer.policy_collate_fn([processed[1], natural], 4)
+
+
+def test_routing_rows_keep_a_uint16_record() -> None:
+    """vLLM records more than 256 experts as uint16; the rows keep it and fill with experts 0..K-1."""
+    record = torch.randint(0, 512, (3, 48, 16), dtype=torch.int32).to(torch.uint16)  # [T-1,L,K]
+    rows = routing_rows(record, 5)
+    assert rows.dtype == torch.uint16 and rows.shape == (5, 48, 16)
+    assert torch.equal(rows[:3].to(torch.int32), record.to(torch.int32))
+    assert torch.equal(rows[3:].to(torch.int32), torch.arange(16, dtype=torch.int32).expand(2, 48, 16))

@@ -29,7 +29,7 @@ ROLE_SPECS = (
 def validation_identity(config: PosttrainJointPPOConfig) -> dict:
     from dataclasses import asdict
 
-    from cosmos_framework.utils.lazy_config import instantiate
+    from cosmos_framework.configs.core import instantiate
     from cosmos_framework.posttrain.utils.identity import canonical_config_value
 
     config = resolve_joint_config(config)
@@ -47,7 +47,7 @@ def setup_policy(config: PosttrainJointPPOConfig, output: str, resume: str | Non
     import numpy as np
     import torch
 
-    from cosmos_framework.utils.lazy_config import instantiate
+    from cosmos_framework.configs.core import instantiate
     from cosmos_framework.posttrain.control.checkpointing import CheckpointLifecycle
     from cosmos_framework.posttrain.roles.trainer.joint_ppo import JointPPOTrainer
     from cosmos_framework.posttrain.workers.ray import current_pdims
@@ -80,7 +80,7 @@ def setup_experience(
     members: tuple[str, ...] = ("sim", "collector", "rollout", "rm", "replay"),
 ) -> dict:
     """Build independently owned bodies; ActorGroup membership controls their placement."""
-    from cosmos_framework.utils.lazy_config import instantiate
+    from cosmos_framework.configs.core import instantiate
     from cosmos_framework.posttrain.config.build import REPLICA_INDEX_ENV
     from cosmos_framework.posttrain.control.buffer import ExperienceBuffer
     from cosmos_framework.posttrain.control.checkpointing import CheckpointLifecycle
@@ -238,7 +238,7 @@ def assemble(
 def run(config: Any, opts: list[str] | None = None) -> dict:
     import ray
 
-    from cosmos_framework.utils.lazy_config import instantiate
+    from cosmos_framework.configs.core import instantiate
     from cosmos_framework.posttrain.control.checkpointing import CheckpointLifecycle
     from cosmos_framework.posttrain.control.lifecycle import build_controller_observers
     from cosmos_framework.posttrain.control.loop.decision_window import collect_decision_window

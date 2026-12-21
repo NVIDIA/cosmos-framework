@@ -51,6 +51,7 @@ _GROUND_TRUTH = FieldSpec(
 )
 _COMPLETION = FieldSpec("completion_text", "completion")
 _FINAL_REWARD = FieldSpec(FINAL_REWARD_KEY, "reward")
+_ROW_ID = FieldSpec("id", "trajectory_id")
 _OBS_FIELDS = {_PROMPT.name: _PROMPT, _GROUND_TRUTH.name: _GROUND_TRUTH}
 _DATA = frozenset({Plane.DATA})
 _DATA_AND_WEIGHT = frozenset({Plane.DATA, Plane.WEIGHT})
@@ -63,7 +64,7 @@ for _key, _produces in (
     # The distinguishing fact was never which dataset it is -- it is whether the source ships a
     # reference answer, which is what lets a verifiable reward pass the compatibility check.
     ("grpo_env_hf", (_PROMPT,)),
-    # NOTE: `grpo_env_hf` (the no-ground-truth variant) is NOT reachable today. `DatasetConfig`
+
     # requires `response_column` whenever `name` is set, so `prompt_source` returns ground_truth=True
     # for every HF source and the `_with_answers` key below always wins. Kept deliberately: a
     # prompt-only HF source is the shape a non-verifiable reward needs. A CHOICE, not an oversight.
@@ -81,6 +82,18 @@ for _key, _produces in (
 register_capability(
     "grpo_rollout",
     CapabilityDescriptor(consumes=(_PROMPT,), produces=(_PROMPT, _COMPLETION), planes=_DATA_AND_WEIGHT),
+)
+register_capability("agent_env", CapabilityDescriptor(planes=frozenset({Plane.CONTROL})))
+# Agent GRPO's Env-side converter: scored episodes become rows carrying their final reward (and the
+# advantage derived from it) for the trainer's DATA edge (`roles/env/agent_episodes.py`).
+register_capability("agent_episodes", CapabilityDescriptor(produces=(_FINAL_REWARD,), planes=_DATA))
+register_capability(
+    "agent_rollout",
+    CapabilityDescriptor(
+        consumes=(_PROMPT,),
+        produces=(_PROMPT, _COMPLETION),
+        planes=frozenset({Plane.DATA, Plane.CONTROL, Plane.WEIGHT}),
+    ),
 )
 register_capability(
     "grpo_rollout_with_answers",
@@ -119,7 +132,7 @@ for _needs, _key in _REWARD_CAPABILITY_KEYS.items():
         _key,
         CapabilityDescriptor(
             consumes=(_COMPLETION, *(tuple(_OBS_FIELDS[name] for name in _OBS_FIELDS if name in _needs))),
-            produces=(_FINAL_REWARD,),
+            produces=(_FINAL_REWARD, _ROW_ID),
             planes=_DATA,
         ),
     )
@@ -151,6 +164,27 @@ register_capability(
         planes=_DATA,
     ),
 )
+# MOPD's frozen FSDP teacher on the student's cards honours the same edge contract.
+register_capability(
+    "mopd_teacher_fsdp",
+    CapabilityDescriptor(consumes=(_FINAL_REWARD,), produces=(_FINAL_REWARD, _TEACHER_SIGNAL), planes=_DATA),
+)
+# Independent MOPD teachers score before reward or group selection. The manifest describes
+# the data-plane join as the logical TeacherPool, not another actor. V1 checks the common
+# identity on both inputs; commit_signals checks the distinct payloads at runtime.
+_RECORDED_ROW = (_ROW_ID, FieldSpec("recorded", "recorded_segment"))
+_SIGNED_ROW = (*_RECORDED_ROW, _TEACHER_SIGNAL)
+for _key, _consumes, _produces, _planes in (
+    ("mopd_teacher_vllm", (_PROMPT, _COMPLETION), (_ROW_ID, _TEACHER_SIGNAL), _DATA),
+    ("mopd_score_join", (_ROW_ID,), (_FINAL_REWARD, _TEACHER_SIGNAL), _DATA),
+    ("mopd_episodes", (), _RECORDED_ROW, _DATA),
+    ("mopd_recorded_teacher_vllm", _RECORDED_ROW, _SIGNED_ROW, _DATA),
+    ("mopd_recorded_teacher_fsdp", _RECORDED_ROW, _SIGNED_ROW, _DATA),
+    ("mopd_recorded_join", _RECORDED_ROW, _SIGNED_ROW, _DATA),
+    ("mopd_recorded_trainer", _SIGNED_ROW, (), _DATA_AND_WEIGHT),
+):
+    register_capability(_key, CapabilityDescriptor(consumes=_consumes, produces=_produces, planes=_planes))
+
 # The buffer and trainer carry the signal through on the OPD path; separate impl_keys from their
 # GRPO namesakes so a manifest cannot claim a GRPO buffer transports a teacher signal it never saw.
 register_capability(

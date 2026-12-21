@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -54,7 +56,7 @@ def test_lifecycle_builds_local_primary_and_archive_without_entrypoint_lowering(
         upload=CheckpointUploadConfig(
             enabled=True,
             bucket="archive",
-            credentials="credentials/<credential>.secret",
+            credentials="credentials/<archive>.secret",
         )
     )
 
@@ -63,7 +65,7 @@ def test_lifecycle_builds_local_primary_and_archive_without_entrypoint_lowering(
     assert isinstance(lifecycle.manager.store, LocalCheckpointStore)
     assert lifecycle.manager.upload == {
         "bucket": "archive",
-        "credentials": "credentials/<credential>.secret",
+        "credentials": "credentials/<archive>.secret",
         "prefix": "project/group/name/20260901120000/checkpoints",
     }
 
@@ -78,8 +80,8 @@ def test_lifecycle_builds_direct_primary_with_the_canonical_default_prefix(
     rl = _rl(
         checkpoint_store=CheckpointStoreConfig(
             backend="object_store",
-            bucket="primary",
-            credentials="credentials/<credential>.secret",
+            bucket="example-bucket",
+            credentials="credentials/<primary>.secret",
         )
     )
 
@@ -87,7 +89,7 @@ def test_lifecycle_builds_direct_primary_with_the_canonical_default_prefix(
 
     store = lifecycle.manager.store
     assert isinstance(store, ObjectStoreCheckpointStore)
-    assert store.root_uri == "s3://primary/project/group/name/20260901120000/checkpoints"
+    assert store.root_uri == "s3://example-bucket/project/group/name/20260901120000/checkpoints"
     assert lifecycle.manager.upload is None
 
 
@@ -111,7 +113,7 @@ def test_lifecycle_does_not_coerce_invalid_store_fields() -> None:
             backend="object_store",
             bucket=1,
             prefix="run/checkpoints",
-            credentials="credentials/<credential>.secret",
+            credentials="credentials/<primary>.secret",
         )
     )
 
@@ -128,7 +130,7 @@ def test_lifecycle_does_not_coerce_invalid_store_fields() -> None:
         pytest.param("auto", id="auto"),
         pytest.param("", id="empty"),
         pytest.param("/runs/name/checkpoints/iter_000000002", id="local-path"),
-        pytest.param("s3://primary/run/checkpoints/iter_000000002/", id="object-store-uri"),
+        pytest.param("s3://example-bucket/run/checkpoints/iter_000000002/", id="object-store-uri"),
     ],
 )
 def test_worker_resume_checkpoint_is_the_checkpoint_the_trainer_restores(
@@ -151,8 +153,8 @@ def test_worker_resume_checkpoint_is_the_checkpoint_the_trainer_restores(
 @pytest.mark.parametrize(
     ("source", "message"),
     [
-        ("s3://primary/run/checkpoints/iter_000007/", None),
-        ("s3://primary/other-run/checkpoints/iter_000007", "cross-prefix object-store resume"),
+        ("s3://example-bucket/run/checkpoints/iter_000007/", None),
+        ("s3://example-bucket/other-run/checkpoints/iter_000007", "cross-prefix object-store resume"),
         ("/other-run/checkpoints/iter_000007", "requires an explicit s3:// source"),
     ],
 )
@@ -160,7 +162,7 @@ def test_pending_validation_mutates_only_the_configured_direct_root(source: str,
     manager = CheckpointManager(
         checkpoint_format="dcp",
         checkpoint_store=ObjectStoreCheckpointStore(
-            bucket="primary",
+            bucket="example-bucket",
             prefix="run/checkpoints",
             credentials="unused-remote-credentials.json",
         ),
@@ -187,18 +189,18 @@ def test_external_pending_copy_takes_the_exclusive_trainer_memory_window(
 ) -> None:
     """The staging write restores trainer state like any save: the colocated engine sleeps first and
     gets the card back (at sleep level 2, through a full republish) only after the copy is promoted."""
-    from cosmos_framework.posttrain import checkpoint
+    from cosmos_framework.posttrain.checkpoint import external_copy, provenance
 
     events: list[str] = []
     source = tmp_path / "old" / "checkpoints" / "iter_000007"
     staging = tmp_path / "new" / "checkpoints" / ".iter_000007.staging"
-    monkeypatch.setattr(checkpoint, "checkpoint_provenance", lambda _target: None)
+    monkeypatch.setattr(provenance, "checkpoint_provenance", lambda _target: None)
     monkeypatch.setattr(
-        checkpoint,
+        external_copy,
         "prepare_external_checkpoint_copy",
         lambda _source, _target, *, expected_provenance: SimpleNamespace(staging_dir=str(staging)),
     )
-    monkeypatch.setattr(checkpoint, "promote_external_checkpoint_copy", lambda _plan: events.append("promote"))
+    monkeypatch.setattr(external_copy, "promote_external_checkpoint_copy", lambda _plan: events.append("promote"))
 
     class _Policy:
         @staticmethod
@@ -221,6 +223,51 @@ def test_external_pending_copy_takes_the_exclusive_trainer_memory_window(
     coordinator.copy_external_pending(7)
 
     assert events == ["before:7", "save", "promote", "after:7"]
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_external_pending_copy_leaves_an_empty_target_to_the_preparation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """An earlier attempt that died before its promotion can leave an empty target directory. It is not a checkpoint:
+    the controller does not probe its provenance (the probe raises on an incomplete directory, which used to stop the
+    resume here) and hands it to the preparation, which stages past it; the promotion replaces it."""
+    from cosmos_framework.posttrain.checkpoint import external_copy, provenance
+
+    events: list[str] = []
+    source = tmp_path / "old" / "checkpoints" / "iter_000007"
+    target = tmp_path / "new" / "checkpoints" / "iter_000007"
+    target.mkdir(parents=True)
+
+    def probe(_target: str) -> None:
+        raise RuntimeError("external pending checkpoint source is incomplete")
+
+    monkeypatch.setattr(provenance, "checkpoint_provenance", probe)
+
+    def prepare(_source: str, prepared_target: str, *, expected_provenance: object) -> SimpleNamespace:
+        assert Path(prepared_target).resolve() == target.resolve() and target.is_dir()
+        events.append("prepare")
+        return SimpleNamespace(staging_dir=str(tmp_path / "new" / "checkpoints" / ".iter_000007.staging"))
+
+    monkeypatch.setattr(external_copy, "prepare_external_checkpoint_copy", prepare)
+    monkeypatch.setattr(external_copy, "promote_external_checkpoint_copy", lambda _plan: events.append("promote"))
+
+    class _Policy:
+        @staticmethod
+        def loaded_checkpoint_provenance() -> dict[str, str]:
+            return {"source": str(source)}
+
+        @staticmethod
+        def save(_checkpoint: str, **_kwargs: object) -> None:
+            events.append("save")
+
+    coordinator = CheckpointCoordinator(
+        out_dir=str(tmp_path / "new"), policy=_Policy(), manager=CheckpointManager(), resume_checkpoint=str(source)
+    )
+    coordinator.copy_external_pending(7)
+    assert events == ["prepare", "save", "promote"]
 
 
 @pytest.mark.L0
@@ -493,6 +540,10 @@ class _CheckpointRole:
         if data_state is not None:
             torch.save(data_state, os.path.join(checkpoint, "data.pt"))
 
+    def commit_pending_checkpoint(self) -> None:
+        """The synchronous fake's saves return durable; the coordinator's per-role commit is a no-op here."""
+        return None
+
     def load(self, checkpoint: str) -> int:
         del checkpoint
         return self.optimizer_step
@@ -561,6 +612,37 @@ def test_multi_role_checkpoint_failure_publishes_neither_boundary_nor_latest(tmp
     assert not (root / "iter_000004").exists()
     assert not (root / "latest_checkpoint.txt").exists()
     assert list(root.glob("*.staging")) == []
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("fail_critic", [False, True])
+def test_multi_role_checkpoint_io_context_covers_save_restore_and_failure(tmp_path: Path, fail_critic: bool) -> None:
+    coordinator, _data = _multi_role_coordinator(tmp_path, fail_critic=fail_critic)
+    active: list[str] = []
+    completed: list[str] = []
+
+    @contextmanager
+    def role_io(role: str) -> Iterator[None]:
+        assert active == []
+        active.append(role)
+        try:
+            yield
+        finally:
+            assert active.pop() == role
+            completed.append(role)
+
+    coordinator.role_io_context = role_io
+    if fail_critic:
+        with pytest.raises(RuntimeError, match="injected role save failure"):
+            coordinator.save(4)
+        assert not Path(coordinator.path(4)).exists()
+        assert not Path(coordinator.checkpoint_root, "latest_checkpoint.txt").exists()
+    else:
+        coordinator.save(4)
+        assert coordinator.restore("auto") == 0
+    assert active == []
+    assert completed == ["policy", "critic"] * (1 if fail_critic else 2)
 
 
 @pytest.mark.L0

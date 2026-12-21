@@ -21,7 +21,7 @@ from cosmos_framework.contracts.inference import InferenceConfigView
 INFERENCE_CONFIG_FORMAT = "cosmos3.inference"
 INFERENCE_CONFIG_VERSION = 1
 _VIEW_KEYS = ("model", "cudnn_deterministic", "cudnn_benchmark", "job_name")
-_OPTIONAL_VIEW_KEYS = ("per_view_captions",)
+_OPTIONAL_VIEW_KEYS = ("per_view_captions", "generation_geometry_captions")
 _RUNTIME_OVERRIDE_ALIASES = {
     "trainer.cudnn.deterministic": "cudnn_deterministic",
     "trainer.cudnn.benchmark": "cudnn_benchmark",
@@ -127,6 +127,8 @@ def project_inference_config_document(
                 if separator and key in _RUNTIME_OVERRIDE_ALIASES:
                     effective_overrides.append(f"{_RUNTIME_OVERRIDE_ALIASES[key]}={value}")
         config = OmegaConf.merge(config, OmegaConf.from_dotlist(effective_overrides))
+    if not isinstance(config, DictConfig):
+        raise ValueError("The inference configuration must be a mapping")
     values = {
         key: OmegaConf.to_container(config[key], resolve=True, throw_on_missing=True)
         if OmegaConf.is_config(config[key])

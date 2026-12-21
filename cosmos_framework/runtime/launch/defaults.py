@@ -8,8 +8,6 @@ Set environment variables before starting a launcher to override the defaults:
 - ``WANDB_ENTITY`` overrides ``DEFAULT_WANDB_ENTITY``.
 - ``WANDB_PROJECT`` overrides the W&B-only project selected by
   ``get_wandb_project()``.
-- ``I4_DOCKER_IMAGE`` overrides ``DEFAULT_DOCKER_SQSH_IMAGE`` and
-  ``DEV_DOCKER_SQSH_IMAGE``.
 - ``I4_SHARED_HF_CACHE`` overrides ``DEFAULT_SHARED_HF_CACHE``.
 - ``PYTORCH_CUDA_ALLOC_CONF`` overrides ``DEFAULT_PYTORCH_CUDA_ALLOC_CONF``.
 
@@ -18,7 +16,7 @@ Set environment variables before starting a launcher to override the defaults:
 ``TORCH_NCCL_AVOID_RECORD_STREAMS``. Unset or empty variables use the team
 defaults. For example::
 
-    I4_DOCKER_IMAGE=/path/to/custom.sqsh WANDB_ENTITY=my-team python launch.py
+    WANDB_ENTITY=my-team python launch.py
 """
 
 import os

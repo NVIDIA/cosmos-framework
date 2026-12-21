@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 """General FSDP2 wrap driven by a ShardPlan over an injected ParallelDims.
 
-Model-agnostic: it shards the module types named in the plan, then the root; it never
+Model-agnostic: it selects the module types named in the plan and hands them, then the root, to the
+framework's shared FSDP2 wrap (`cosmos_framework.parallelism.strategies.fsdp.shard_blocks_then_root`),
+which owns the mesh choice, wrap order and mixed-precision policy for every training consumer. It never
 constructs a mesh (the model config plus actor/torchrun runtime do that). No-op on single device so
 the same call preserves today's single-GPU path. Does NOT materialize meta tensors — the caller
 (HFModel.setup) does that between parallelize() and load. See design spec section 4.2."""
@@ -11,6 +13,7 @@ from __future__ import annotations
 
 import torch.nn as nn
 
+from cosmos_framework.parallelism.strategies.fsdp import shard_blocks_then_root
 from cosmos_framework.posttrain.model.parallel_dims import ParallelDims
 from cosmos_framework.posttrain.model.specs import ShardPlan
 
@@ -31,7 +34,8 @@ def parallelize(model: nn.Module, plan: ShardPlan, pdims: ParallelDims | None) -
         # fp32, ignoring the requested bf16 — measured, and against a reference that DOES wrap
         # (cosmos-rl wraps unconditionally) that is an unaccounted precision difference.
         #
-        # Refused rather than emulated: this is the `mixed_precision_mode="fsdp"` contract. Silently
+        # Refused rather than emulated: this is the `mixed_precision_mode="fsdp"` (and "fsdp_autocast")
+        # contract. Silently
         # substituting `torch.autocast` would apply a PER-OP dtype policy (layernorm/softmax stay fp32)
         # where FSDP casts the PARAMETER, so the same config would compute differently at dp_shard=1
         # than at dp_shard=2. The explicit alternative is `mixed_precision_mode="autocast"`
@@ -51,22 +55,24 @@ def parallelize(model: nn.Module, plan: ShardPlan, pdims: ParallelDims | None) -
                     f"run on a mesh with dp_shard>1 / dp_replicate>1, or set rl.mixed_precision_mode='autocast'."
                 )
         return  # single device only -> nothing to shard and nothing to reduce
-    from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
-    mesh = pdims.dp_mesh if pdims.dp_replicate > 1 else pdims.dp_shard_mesh
-    # `param_dtype=None` (autocast mode) is FSDP2's documented "no cast": no parameter cast, and
+    # The wrap itself is the framework's (`parallelism/strategies/fsdp.py::shard_blocks_then_root`): the
+    # same mesh choice (2-D `dp` mesh for HSDP and REPLICATE-ONLY, 1-D `dp_shard` mesh for pure FSDP),
+    # the same leaf-first blocks-then-root order and one MixedPrecisionPolicy per unit as the framework
+    # Reasoner path. posttrain only decides WHAT to shard (the plan) and the single-device contract above.
+    # `param_dtype=None` ("autocast" mode) is FSDP2's documented "no cast": no parameter cast, and
     # `cast_forward_inputs` is disarmed with it, so the wrap is dtype-transparent and only `reduce_dtype`
     # takes effect. Carrying the storage dtype instead would keep the forward-input cast live.
-    kwargs = {
-        "mesh": mesh,
-        "mp_policy": MixedPrecisionPolicy(param_dtype=plan.param_dtype, reduce_dtype=plan.reduce_dtype),
-    }
     # `mod is not model` excludes the root: model.modules() always yields `model` first, so if
     # type(model) matches plan.block_types (single-block / custom models, TinyDecoder-style test
-    # helpers) it would be sharded here AND again by the explicit root fully_shard below — and
-    # fully_shard on an already-sharded FSDP2 module is undefined + corrupts param state. The root
-    # is always sharded exactly once, by the explicit call.
+    # helpers) it would be listed as a block AND wrapped again as the root by `shard_blocks_then_root`
+    # — and fully_shard on an already-sharded FSDP2 module is undefined + corrupts param state. The
+    # helper refuses a root listed among the blocks and wraps the root exactly once, last.
     blocks = [mod for mod in model.modules() if mod is not model and isinstance(mod, plan.block_types)]
-    for block in reversed(blocks):  # leaf-first
-        fully_shard(block, **kwargs)
-    fully_shard(model, **kwargs)  # root: embeddings / norm / head / projector (sharded once)
+    shard_blocks_then_root(
+        model,
+        list(reversed(blocks)),  # leaf-first; root last: embeddings / norm / head / projector (sharded once)
+        pdims,
+        param_dtype=plan.param_dtype,
+        reduce_dtype=plan.reduce_dtype,
+    )

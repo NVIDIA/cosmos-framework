@@ -20,14 +20,16 @@ from torch.distributed.device_mesh import init_device_mesh
 from cosmos_framework.callbacks.sigma_loss_analysis import SigmaLossAnalysis
 from cosmos_framework.data.sequence_packing.common.sequence import SequencePlan
 from cosmos_framework.data.sequence_packing.common.sequence import ModalityData, PackedSequence
-from cosmos_framework.model.generator.distillation import self_forcing_dmd_joint as joint
-from cosmos_framework.model.generator.distillation.self_forcing_dmd_joint import (
+from cosmos_framework.trainer.pipelines.interactive import self_forcing_dmd_joint as joint
+from cosmos_framework.trainer.pipelines.interactive.self_forcing_dmd_joint import (
     JointRollout,
-    JointSelfForcingDMDModel,
+    JointSelfForcingDMDExecutor,
+    JointSelfForcingDMDPipeline,
     active_mean_square,
 )
 from cosmos_framework.model.mot.causal.network import build_interactive_multiview_mask_items
 from cosmos_framework.trainer.pipelines.interactive.pipeline import InteractiveMoTPipeline as OmniMoTCausalModel
+from cosmos_framework.trainer.pipelines.mot.executor import MoTPipelineExecutor
 from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline as OmniMoTModel
 from cosmos_framework.data.generator.conditioning.data_and_condition import GenerationDataClean, GenerationDataNoised
 from cosmos_framework.trainer.interactive import DistillationTrainer
@@ -35,12 +37,14 @@ from cosmos_framework.trainer.interactive import DistillationTrainer
 pytestmark = [pytest.mark.gpus(0)]
 
 
+@pytest.mark.L0
 @pytest.mark.level(0)
 def test_joint_scorers_require_bidirectional_networks() -> None:
     model = AnalyticJointModel()
     assert model._scorer_video_temporal_causal() is False
 
 
+@pytest.mark.L0
 @pytest.mark.level(0)
 @pytest.mark.parametrize("net_type", ["teacher", "fake_score"])
 def test_joint_scorers_use_noisy_full_clip_without_clean_replay(
@@ -81,6 +85,7 @@ def test_joint_scorers_use_noisy_full_clip_without_clean_replay(
     assert model.scoring_memories == []
 
 
+@pytest.mark.L0
 @pytest.mark.level(0)
 def test_joint_bidirectional_build_bypasses_causal_replay_geometry(monkeypatch: pytest.MonkeyPatch) -> None:
     model = AnalyticJointModel()
@@ -103,6 +108,7 @@ def test_joint_bidirectional_build_bypasses_causal_replay_geometry(monkeypatch: 
     assert model.build_net(torch.bfloat16) is result
 
 
+@pytest.mark.L0
 @pytest.mark.level(0)
 def test_failed_scorer_pack_restores_student_causality(inputs: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
     data, plans = inputs
@@ -123,8 +129,16 @@ def test_failed_scorer_pack_restores_student_causality(inputs: tuple, monkeypatc
         model._joint_score(rollout, noised, timestep, plans, [[1]], "student")
 
 
-class AnalyticJointModel(JointSelfForcingDMDModel):
+class AnalyticJointModel(JointSelfForcingDMDExecutor, JointSelfForcingDMDPipeline):
     """Run the real joint algorithm with independently known velocity fields."""
+
+    # This small test double owns both sides of the executor/pipeline boundary.
+    # Keep local state and use the concrete methods where the executor forwards.
+    tensor_kwargs_fp32: dict | None = None
+    parallel_dims: Any = None
+    _inference_mode_enabled = JointSelfForcingDMDPipeline._inference_mode_enabled
+    _pack_and_denoise = JointSelfForcingDMDPipeline._pack_and_denoise
+    _make_ar_pack = JointSelfForcingDMDPipeline._make_ar_pack
 
     calls: list[dict[str, Any]]
     prefixes: list[GenerationDataClean]
@@ -132,6 +146,7 @@ class AnalyticJointModel(JointSelfForcingDMDModel):
 
     def __init__(self, sample_type: str = "sde", guidance: float = 3.0) -> None:
         torch.nn.Module.__init__(self)
+        object.__setattr__(self, "pipeline", self)
         self.config = SimpleNamespace(
             joint_sensor_modalities=("vision", "lidar"),
             strict_regular_checkpoint_loading=False,
@@ -340,6 +355,7 @@ def analytic_replay(monkeypatch: pytest.MonkeyPatch) -> None:
     _install_analytic_replay(monkeypatch)
 
 
+@pytest.mark.L0
 @pytest.mark.level(0)
 @pytest.mark.parametrize("sample_type", ["sde", "ode"])
 def test_joint_rollout_excludes_ground_truth_and_replays_exact_endpoints(inputs: tuple, sample_type: str) -> None:
@@ -378,6 +394,7 @@ def test_joint_rollout_excludes_ground_truth_and_replays_exact_endpoints(inputs:
     torch.testing.assert_close(rollout.data.x0_tokens_vision[1][:, :, [0, 7]], data.x0_tokens_vision[1][:, :, [0, 7]])
 
 
+@pytest.mark.L0
 @pytest.mark.level(0)
 @pytest.mark.parametrize("guidance", [1.0, 3.0])
 def test_generator_gradient_matches_full_sensor_oracle(inputs: tuple, guidance: float) -> None:
@@ -406,6 +423,7 @@ def test_generator_gradient_matches_full_sensor_oracle(inputs: tuple, guidance: 
         assert model.net_teacher[modality].grad is None
 
 
+@pytest.mark.L0
 @pytest.mark.level(0)
 @pytest.mark.parametrize("iteration", [0, 1], ids=["student", "critic"])
 @pytest.mark.parametrize("chunk_size", [1, 3])
@@ -457,6 +475,7 @@ def test_joint_merged_outputs_preserve_scoring_sigma_for_callback(
         assert merged["teacher_guidance"].item() == guidance
 
 
+@pytest.mark.L0
 @pytest.mark.level(0)
 def test_critic_uses_noisy_lidar_and_updates_only_fake_score(inputs: tuple) -> None:
     data, plans = inputs
@@ -480,6 +499,7 @@ def test_critic_uses_noisy_lidar_and_updates_only_fake_score(inputs: tuple) -> N
         assert model.net_teacher[modality].grad is None
 
 
+@pytest.mark.L0
 @pytest.mark.level(0)
 def test_active_loss_has_zero_condition_gradient() -> None:
     prediction = torch.tensor([1.0, 5.0, 9.0], requires_grad=True).reshape(1, 1, 3, 1, 1)  # [1,1,3,1,1]
@@ -492,6 +512,7 @@ def test_active_loss_has_zero_condition_gradient() -> None:
     torch.testing.assert_close(prediction.grad.flatten(), torch.tensor([0.0, 5.0, 9.0]))
 
 
+@pytest.mark.L0
 @pytest.mark.level(0)
 def test_missing_lidar_fails_before_rollout(inputs: tuple) -> None:
     data, plans = inputs
@@ -500,6 +521,7 @@ def test_missing_lidar_fails_before_rollout(inputs: tuple) -> None:
         AnalyticJointModel()._joint_rollout(data, plans, [[1]])
 
 
+@pytest.mark.L0
 @pytest.mark.level(0)
 def test_negative_captions_follow_cp_owner_metadata(inputs: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
     data, plans = inputs
@@ -527,6 +549,7 @@ def test_negative_captions_follow_cp_owner_metadata(inputs: tuple, monkeypatch: 
     assert [sync for _, _, sync in closures] == [False, False, True]
 
 
+@pytest.mark.L0
 @pytest.mark.level(0)
 def test_scorers_use_bidirectional_cfg_without_student_cache(inputs: tuple) -> None:
     data, plans = inputs
@@ -563,6 +586,7 @@ class HistoryDependentJointModel(AnalyticJointModel):
         return {key: value + 0.1 * history for key, value in velocity.items()}  # each [1,C,T_chunk,H,W]
 
 
+@pytest.mark.L0
 @pytest.mark.level(0)
 def test_replay_recomputes_history_without_current_or_future_targets(inputs: tuple) -> None:
     data, plans = inputs
@@ -592,6 +616,7 @@ def test_replay_recomputes_history_without_current_or_future_targets(inputs: tup
             )
 
 
+@pytest.mark.L0
 @pytest.mark.level(0)
 def test_joint_training_sde_reinjects_fresh_noise_at_each_sigma(inputs: tuple) -> None:
     data, plans = inputs
@@ -610,6 +635,7 @@ def test_joint_training_sde_reinjects_fresh_noise_at_each_sigma(inputs: tuple) -
         noises.append(noise)
 
 
+@pytest.mark.L0
 @pytest.mark.level(0)
 def test_joint_setup_builds_bidirectional_scorers_and_loads_regular_weights(monkeypatch: pytest.MonkeyPatch) -> None:
     model = AnalyticJointModel()
@@ -635,7 +661,7 @@ def test_joint_setup_builds_bidirectional_scorers_and_loads_regular_weights(monk
 
     monkeypatch.setattr(OmniMoTCausalModel, "set_up_model", lambda self: None)
     monkeypatch.setattr(model, "build_net", build)
-    monkeypatch.setattr(joint.SelfForcingDMDModel, "_load_checkpoint_to_net", load)
+    monkeypatch.setattr(joint.SelfForcingDMDPipeline, "_load_checkpoint_to_net", load)
     model.set_up_model()
     assert built == [False, False]
     assert loaded == [("bidirectional/model", "net"), ("bidirectional/model", "net"), ("stage2/model", "net")]
@@ -643,6 +669,7 @@ def test_joint_setup_builds_bidirectional_scorers_and_loads_regular_weights(monk
     assert not model.net_teacher.training and not any(p.requires_grad for p in model.net_teacher.parameters())
 
 
+@pytest.mark.L0
 @pytest.mark.level(0)
 def test_joint_layout_uses_actual_packed_sensor_metadata(inputs: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
     data, plans = inputs
@@ -687,7 +714,7 @@ class DistributedNoiseJointModel(AnalyticJointModel):
     def _add_noise_to_input(
         self, data: GenerationDataClean, packed: Any, sigmas: torch.Tensor, *, sigmas_lidar: torch.Tensor | None
     ) -> GenerationDataNoised:  # sigmas, sigmas_lidar: [2,1]
-        return OmniMoTModel._add_noise_to_input(self, data, packed, sigmas, sigmas_lidar=sigmas_lidar)
+        return MoTPipelineExecutor._add_noise_to_input(self, data, packed, sigmas, sigmas_lidar=sigmas_lidar)
 
     def _get_train_noise_level_vision(self, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
         sigma = torch.tensor([[0.2 * (dist.get_rank() + 1)]])  # [1,1]
@@ -816,6 +843,7 @@ class FullClipGradientScorerModel(AnalyticJointModel):
         return output
 
 
+@pytest.mark.L0
 @pytest.mark.level(0)
 def test_joint_critic_keeps_full_noisy_clip_parameter_gradients(inputs: tuple) -> None:
     data, plans = inputs
@@ -842,6 +870,7 @@ def test_joint_critic_keeps_full_noisy_clip_parameter_gradients(inputs: tuple) -
     assert all(parameter.grad is None for parameter in model.net_teacher.parameters())
 
 
+@pytest.mark.L0
 @pytest.mark.level(0)
 @pytest.mark.parametrize("mode", ["max", "cycle"])
 @pytest.mark.parametrize("iteration", [0, 1, 2, 3, 4, 9])
@@ -857,6 +886,7 @@ def test_joint_rollout_consumes_exit_policy(inputs: tuple, mode: str, iteration:
     assert all(frame.sigma == expected for frame in rollout.frames)
 
 
+@pytest.mark.L0
 @pytest.mark.level(0)
 def test_rgb_replay_retains_history_without_lidar_or_future_ground_truth(inputs: tuple) -> None:
     data, plans = inputs
@@ -1061,7 +1091,7 @@ class PersistentHistoryJointModel(SimAutoPrefixJointModel):
         self.net.num_hidden_layers = 1
 
     def _get_teacher_forcing_kv_implementation(self) -> str:
-        return "multiview_maskless_kv"
+        return "multiview_flex_kv"
 
     def _joint_chunk_velocity(
         self,
@@ -1118,6 +1148,7 @@ def persistent_history(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, dict[
     return commits
 
 
+@pytest.mark.L0
 @pytest.mark.level(0)
 @pytest.mark.parametrize("sample_type", ["sde", "ode"])
 @pytest.mark.parametrize("conditioned", [0, 1, 2])
@@ -1180,6 +1211,7 @@ def test_persistent_critic_rollout_matches_history_dependent_replay(
     assert model.calls[-1]["memory"] is None and model.calls[-1]["causal"] is False
 
 
+@pytest.mark.L0
 @pytest.mark.level(0)
 @pytest.mark.parametrize(
     "sample_type,conditioned,has_lidar",
@@ -1266,6 +1298,7 @@ def test_persistent_student_rollout_preserves_replay_frames_loss_and_gradients(
     assert all(parameter.grad is None for parameter in model.net_teacher.parameters())
 
 
+@pytest.mark.L0
 @pytest.mark.level(0)
 @pytest.mark.parametrize("backward_enabled,student", [(True, True), (False, True), (True, False)])
 def test_backward_cache_is_retained_and_forwarded_only_when_enabled(
@@ -1300,6 +1333,7 @@ def test_backward_cache_is_retained_and_forwarded_only_when_enabled(
     assert len(seen) == 1 and seen[0] is rollout.cache
 
 
+@pytest.mark.L0
 @pytest.mark.level(0)
 @pytest.mark.parametrize(
     "iteration,enabled,supported,used,fallback",
@@ -1334,6 +1368,7 @@ def test_critic_backend_metrics_report_actual_rollout(
     assert bool(persistent_history) == bool(used)
 
 
+@pytest.mark.L0
 @pytest.mark.level(0)
 @pytest.mark.parametrize(
     "iteration,student_enabled,critic_enabled,expected",
@@ -1380,9 +1415,10 @@ def test_phase_selects_its_persistent_rollout_flag(
     assert len(closures) == ((3 if has_lidar else 2) if iteration == 0 else 1)
 
 
+@pytest.mark.L0
 @pytest.mark.level(0)
 @pytest.mark.parametrize("save_replay_frames", [False, True], ids=["critic", "student"])
-@pytest.mark.parametrize("unsupported", ["condition_after_generated_chunk", "flex", "window", "sink"])
+@pytest.mark.parametrize("unsupported", ["condition_after_generated_chunk", "single_view", "window", "sink"])
 def test_unsupported_persistent_layout_falls_back_to_replay(
     inputs: tuple, monkeypatch: pytest.MonkeyPatch, unsupported: str, save_replay_frames: bool
 ) -> None:
@@ -1390,8 +1426,8 @@ def test_unsupported_persistent_layout_falls_back_to_replay(
     model = PersistentHistoryJointModel()
     if unsupported == "condition_after_generated_chunk":
         plans = [replace(plans[0], condition_frame_indexes_vision=[0, 1], condition_frame_indexes_lidar=[])]
-    elif unsupported == "flex":
-        monkeypatch.setattr(model, "_get_teacher_forcing_kv_implementation", lambda: "multiview_flex_kv")
+    elif unsupported == "single_view":
+        monkeypatch.setattr(model, "_get_teacher_forcing_kv_implementation", lambda: "singleview_threeway_kv")
     elif unsupported == "window":
         model.config.kv_cache_inference_size = 3
     else:
@@ -1441,7 +1477,7 @@ def _distributed_persistent_eligibility_worker(
             # when just one independent CP group dropped LiDAR from its sample.
             assert model._can_use_persistent_joint_kv(pack, views, chunks)
             if not has_lidar:
-                model._get_teacher_forcing_kv_implementation = lambda: "multiview_flex_kv"
+                model._get_teacher_forcing_kv_implementation = lambda: "singleview_threeway_kv"
             assert not model._can_use_persistent_joint_kv(pack, views, chunks)
     finally:
         dist.destroy_process_group()

@@ -41,10 +41,8 @@ class SimRole(Protocol):
     against a handle whose remote actor was never constructed. Validate by CALLING
     :meth:`probe`; see :func:`validate_sim_role`.
 
-    **ROBOLAB IS EXPLICITLY OUT OF THIS CONTRACT until phase 3.**
-    ``the external simulator environment body`` hands its whole loop to ``robolab.eval.runner.run_evaluation``
-    through a ``client_factory``; that package is not in this repo, not vendored, not
-    installed, and has no stub, so nobody here can say whether it could satisfy this.
+    RoboLab evaluation uses this surface through the shared collector/gateway, with
+    native environment execution implemented under ``embodied/sims/robolab/``.
     """
 
     def probe(self) -> dict[str, Any]:

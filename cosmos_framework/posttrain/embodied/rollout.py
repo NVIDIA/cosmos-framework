@@ -6,7 +6,7 @@ Named ``rollout``, not ``policy``: the framework reserves ``policy`` for the tra
 role and ``rollout`` for the generation role, precisely to kill the actor/policy ambiguity.
 This module describes the SERVING surface, so it is a rollout.
 
-(``the external native policy rollout body`` is the body. ``the external policy-evaluation entrypoint`` labels its WG
+(``the native rollout adapter`` implements the Cosmos policy. ``the policy evaluation entry point`` labels its WG
 "policy"; that predates this file and is deliberately not renamed.)
 """
 
@@ -28,18 +28,18 @@ class RolloutInfo:
     #: residue for **k=32** (ratio 2.7-3.4 over the median) and at none for k=31 (1.1-1.4,
     #: i.e. flat). Campaign ``round5-c5-smoke``.
     #:
-    #: It is NOT guaranteed to equal the chunk length in general -- ``roles/rollout/
-    #: cosmos3.py:325`` slices ``[history_length:]`` before returning, so a checkpoint whose
+    #: It is NOT guaranteed to equal the chunk length in general -- ``model/cosmos3/serving/droid_hf.py`` slices ``[history_length:]`` before returning, so a checkpoint whose
     #: config sets ``history_length > 0`` emits fewer rows than it generates. On this one it
     #: does not.
     #:
-    #: ``Cosmos3Policy`` measures it on the first inference, so ``describe()`` reports the
+    #: ``Cosmos3Rollout`` measures it on the first inference, so ``describe()`` reports the
     #: real width even where a config makes the two differ.
     horizon: int
     #: Stamped into every ``Transition.policy_info`` -> RL provenance. Bumped by the
     #: trainer on each weight push; 0 for a frozen checkpoint.
     weight_version: int = 0
     embodiment: str = ""  # key into embodied.embodiment.MAPS
+    episode_events: bool = False  # Opt-in lifecycle feedback; stateless collection is unchanged.
 
 
 def rollout_info_as_wire(info: RolloutInfo) -> dict:
@@ -55,6 +55,7 @@ def rollout_info_as_wire(info: RolloutInfo) -> dict:
         "horizon": int(info.horizon),
         "weight_version": int(info.weight_version),
         "embodiment": info.embodiment,
+        **({"episode_events": True} if info.episode_events else {}),
     }
 
 
@@ -73,6 +74,7 @@ def rollout_info_from(payload: Mapping[str, Any]) -> RolloutInfo:
         horizon=int(payload["horizon"]),
         weight_version=int(payload.get("weight_version", 0)),
         embodiment=str(payload.get("embodiment", "")),
+        episode_events=bool(payload.get("episode_events", False)),
     )
 
 
@@ -87,11 +89,26 @@ class Rollout(Protocol):
     :func:`validate_rollout`.
     """
 
-    def act(self, obs_batch: Sequence[Mapping[str, Any]]) -> list[Any]:
-        """One batched forward. Returns one action chunk per obs: ndarray ``[H, action_dim]``."""
+    def act(self, obs_batch: Sequence[Mapping[str, Any]], *, context: Mapping[str, Any] | None = None) -> list[Any]:
+        """One batched forward. Returns one action chunk per obs: ndarray ``[H, action_dim]``.
+
+        An eval rollout may instead return ``{"actions": ndarray, "policy_info": dict}``
+        per observation to record diagnostics alongside the chunk. Existing array-only
+        callers and policies are unchanged. The driver writes metadata on executed frames.
+
+        ``context`` is per-query metadata from the driver. ``context["rng"]`` names each
+        observation's seed stream: ``[{"stream": <episode slug>, "draw": <that episode's query
+        count>}, ...]``, aligned with ``obs_batch``. A rollout that samples may key its noise on
+        it, so an episode's draws do not depend on its batch-mates; others ignore it.
+        ``context["unit_start"]`` is true only on the first policy query of each
+        work-unit execution, including a retry or partial-resume replay. Policies
+        with a native per-unit RNG stream can reset it at this boundary.
+        """
+        ...
 
     def describe(self) -> RolloutInfo:
         """Static description of what is being served."""
+        ...
 
 
 def validate_rollout(

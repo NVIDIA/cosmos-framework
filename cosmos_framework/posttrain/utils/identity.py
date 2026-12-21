@@ -11,11 +11,16 @@ import json
 import math
 import os
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 import attrs
-import torch
 from omegaconf import DictConfig, ListConfig, OmegaConf
+
+_TYPED_MAPPING_TAG = "__typed_mapping__"
+# Both layouts keep the top-level import package directly below the checkout.
+_POSTTRAIN_ROOT = Path(__file__).resolve().parents[1]
+_REPO_ROOT = str(_POSTTRAIN_ROOT.parents[2 if _POSTTRAIN_ROOT.parent.name == "cosmos3" else 1])
 
 
 def _qualified_symbol(value: Any) -> str:
@@ -27,7 +32,14 @@ def _qualified_symbol(value: Any) -> str:
 
 
 def canonical_config_value(value: Any) -> Any:
-    """Project typed construction config into deterministic JSON-compatible data."""
+    """Project typed construction config into deterministic JSON-compatible data.
+
+    All-string-keyed mappings project to key-sorted dicts. Mappings with any other key type, such as
+    integer frame-index weight tables, project under ``__typed_mapping__`` with type-tagged keys, so
+    ``{0: w}`` and ``{"0": w}`` stay distinct and existing string-keyed identities do not change. That
+    tag is reserved: a string-keyed mapping that uses it as a key is rejected, since its projection
+    could otherwise equal a typed mapping's.
+    """
     if value is None or type(value) in (bool, int, str):
         return value
     if type(value) is float:
@@ -39,6 +51,9 @@ def canonical_config_value(value: Any) -> Any:
             "__enum__": _qualified_symbol(type(value)),
             "value": canonical_config_value(value.value),
         }
+    # Only training-config projection needs Torch; finite-JSON identities stay lightweight.
+    import torch
+
     if isinstance(value, (torch.dtype, torch.device)):
         return {"__torch_value__": str(value)}
     if isinstance(value, os.PathLike):
@@ -62,9 +77,15 @@ def canonical_config_value(value: Any) -> Any:
             },
         }
     if isinstance(value, Mapping):
-        if any(not isinstance(key, str) for key in value):
-            raise TypeError("config mapping keys must all be strings")
-        return {key: canonical_config_value(value[key]) for key in sorted(value)}
+        if all(isinstance(key, str) for key in value):
+            if _TYPED_MAPPING_TAG in value:
+                raise TypeError(f"config mapping key {_TYPED_MAPPING_TAG!r} is reserved for non-string-keyed mappings")
+            return {key: canonical_config_value(value[key]) for key in sorted(value)}
+        typed = {
+            _canonical_mapping_key(key, context="config mapping"): canonical_config_value(item)
+            for key, item in value.items()
+        }
+        return {_TYPED_MAPPING_TAG: {key: typed[key] for key in sorted(typed)}}
     if isinstance(value, (list, tuple)):
         return [canonical_config_value(item) for item in value]
     if isinstance(value, (set, frozenset)):
@@ -73,6 +94,29 @@ def canonical_config_value(value: Any) -> Any:
     if isinstance(value, type) or callable(value):
         return {"__callable__": _qualified_symbol(value)}
     raise TypeError(f"config contains unsupported value of type {type(value).__module__}.{type(value).__qualname__}")
+
+
+def repo_relative_paths(value: Any) -> Any:
+    """Rewrite absolute paths inside this checkout to repository-relative paths, recursively.
+
+    Framework configs spell some packaged resources as absolute paths derived from the module
+    location (e.g. the Qwen3-VL JSON). An identity built from them must not depend on where the
+    checkout lives, or the same run could not resume from another copy of the code.
+
+    Args:
+        value: A canonical JSON-compatible value (as produced by `canonical_config_value`).
+
+    Returns:
+        The same structure with every string under the checkout root made repository-relative.
+    """
+    if isinstance(value, str):
+        prefix = _REPO_ROOT + os.sep
+        return value[len(prefix) :] if value.startswith(prefix) else value
+    if isinstance(value, dict):
+        return {key: repo_relative_paths(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [repo_relative_paths(item) for item in value]
+    return value
 
 
 def qualified_type(value: Any) -> str:
@@ -205,3 +249,42 @@ def normalize_json_dict(identity: Any, *, context: str) -> dict[str, Any]:
 def json_identity_equal(first: Any, second: Any, *, context: str) -> bool:
     """Compare finite JSON values by canonical bytes."""
     return canonical_json_bytes(first, context=context) == canonical_json_bytes(second, context=context)
+
+
+def json_identity_differences(saved: Any, configured: Any, *, context: str, path: str = "") -> list[dict[str, Any]]:
+    """List the dotted leaf paths where two finite-JSON values differ, with each side's value.
+
+    Objects are compared key by key; any other value, including a list, is one leaf compared by
+    canonical bytes. A key present on only one side omits the other side's value.
+    """
+    if isinstance(saved, dict) and isinstance(configured, dict):
+        differences: list[dict[str, Any]] = []
+        for key in sorted(set(saved) | set(configured)):
+            child = f"{path}.{key}" if path else key
+            if key not in saved:
+                differences.append({"path": child, "configured": configured[key]})
+            elif key not in configured:
+                differences.append({"path": child, "saved": saved[key]})
+            else:
+                differences.extend(json_identity_differences(saved[key], configured[key], context=context, path=child))
+        return differences
+    if json_identity_equal(saved, configured, context=context):
+        return []
+    return [{"path": path or "$", "saved": saved, "configured": configured}]
+
+
+def json_identity_drift(saved: Any, configured: Any, *, context: str, path: str = "") -> list[dict[str, Any]]:
+    """Differences between two finite-JSON objects over the keys they share, at every nesting level.
+
+    The tolerant companion of :func:`json_identity_differences` for identities that grow over time: a
+    checkpoint written before a field existed, or after a field was retired, still continues -- whether
+    the field is top-level or inside a nested object -- while a shared field that changed value is
+    reported with its dotted path and both values. A list is one leaf, as in the strict comparison.
+    """
+    if isinstance(saved, dict) and isinstance(configured, dict):
+        drift: list[dict[str, Any]] = []
+        for key in sorted(set(saved) & set(configured)):
+            child = f"{path}.{key}" if path else key
+            drift.extend(json_identity_drift(saved[key], configured[key], context=context, path=child))
+        return drift
+    return json_identity_differences(saved, configured, context=context, path=path)
