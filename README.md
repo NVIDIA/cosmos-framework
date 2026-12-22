@@ -4,9 +4,7 @@
 
 # Cosmos Framework
 
-**Cosmos Framework** is a PyTorch toolkit for training and serving physical AI models. Fine-tune Cosmos3 for video generation, visual reasoning or robot control and deploy it with [NVIDIA NIM](#optimized-inference-with-nvidia-nim). You can also train Qwen on text and images or improve GR00T-N1.7 and π0.5 policies in simulation.
-
-Use **[AutoML](#automl-preview)** to tune Reasoner training settings or optimize a system prompt with a fixed checkpoint.
+**Cosmos Framework** is a PyTorch toolkit for training and serving physical AI models. Fine-tune Cosmos3 for video generation, visual reasoning or robot control and deploy it with [NVIDIA NIM](#optimized-inference-with-nvidia-nim). You can also train non-Cosmos models, such as Qwen, on text and images, or improve policy models such as GR00T-N1.7 and π0.5 in simulation.
 
 <div id="framework-documentation"></div>
 
@@ -71,7 +69,7 @@ To run [Dr-GRPO](./cosmos_framework/posttrain/configs/dr_grpo_qwen3b_gsm8k.py) o
 
 ### AutoML (preview)
 
-Use validation scores to select a Cosmos3 Reasoner configuration or prompt. Reserve a separate test set for final evaluation.
+Use **[AutoML](#automl-preview)** to automatically tune Reasoner training settings, or optimize a system prompt with a fixed checkpoint for your use case.
 
 | Workflow                                                               | Search space                                                        | Example                                                                           |
 | :--------------------------------------------------------------------- | :------------------------------------------------------------------ | :-------------------------------------------------------------------------------- |
