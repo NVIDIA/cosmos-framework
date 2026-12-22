@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import hashlib
 import json
 import os
+import shutil
 import time
 import traceback
 from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
@@ -17,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
+from uuid import uuid4
 
 import pydantic
 import torch
@@ -24,12 +27,19 @@ import torch.distributed as dist
 from omegaconf import OmegaConf
 
 from cosmos_framework.contracts.inference import InferenceConfigView
+from cosmos_framework.data.generator.processors.data_utils import read_positive_int_metadata
 from cosmos_framework.data.generator.processors.multiview import is_causal_multiview_config
 from cosmos_framework.data.reasoner.processors.qwen3_vl import _SYSTEM_PROMPT_TRANSFER
+from cosmos_framework.inference.batched_cfg_policy import (
+    BatchedCfgMode,
+    coerce_batched_cfg_mode,
+    gen_tokens_per_gpu,
+    resolve_batched_cfg,
+)
 from cosmos_framework.inference.config.document import make_inference_document
 from cosmos_framework.inference.loading.catalog import resolve_public_model
 from cosmos_framework.inference.loading.compile import validate_compile_switches
-from cosmos_framework.inference.loading.mot import DiffusersSnapshot
+from cosmos_framework.inference.loading.mot import DiffusersSnapshot, MoEBackendChoice
 from cosmos_framework.inference.loading.settings import published_inference_config
 from cosmos_framework.inference.loading.visual import bundles_visual_tower
 from cosmos_framework.inference.optimization.diffusion_cache_setup import (
@@ -132,6 +142,8 @@ from cosmos_framework.inference.preprocessing.requests import (
     SampleOutputs,
     _deep_merge,
     sample_output_dir,
+    staged_downloads,
+    write_sample_result,
 )
 from cosmos_framework.inference.preprocessing.samples import _fallback_seed, _finalize_sample_args_list
 from cosmos_framework.inference.preprocessing.super_resolution import (
@@ -172,13 +184,19 @@ _SUPER_RESOLUTION_FIELDS = frozenset(
 _SUPPORTED_MODES = {
     ModelMode.TEXT2VIDEO,
     ModelMode.IMAGE2VIDEO,
+    ModelMode.AUDIO_IMAGE2VIDEO,
     ModelMode.VIDEO2VIDEO,
     ModelMode.TEXT2IMAGE,
     ModelMode.IMAGE2IMAGE,
     ModelMode.REASONER,
     *ACTION_MODEL_MODES,
 }
-_ALLOWED_CONDITIONING = {ModelMode.IMAGE2VIDEO: [0], ModelMode.VIDEO2VIDEO: [0, 1], ModelMode.IMAGE2IMAGE: [0]}
+_ALLOWED_CONDITIONING = {
+    ModelMode.IMAGE2VIDEO: [0],
+    ModelMode.AUDIO_IMAGE2VIDEO: [0],
+    ModelMode.VIDEO2VIDEO: [0, 1],
+    ModelMode.IMAGE2IMAGE: [0],
+}
 # legacy: packages/cosmos3/cosmos3/args.py:format_prompt_as_json
 # legacy: packages/cosmos3/cosmos3/args.py:num_lidar_condition_frames
 # legacy: packages/cosmos3/cosmos3/args.py:102 control_guidance (read only on the Transfer path; RF-032-4 T1 O-T1-6)
@@ -197,7 +215,7 @@ def _debug_mode(sample: OmniSampleArgs) -> str:
         return "vedit"
     if sample.model_mode == ModelMode.VIDEO2VIDEO:
         return "v2v"
-    if sample.model_mode == ModelMode.IMAGE2VIDEO:
+    if sample.model_mode in (ModelMode.IMAGE2VIDEO, ModelMode.AUDIO_IMAGE2VIDEO):
         return "i2v"
     return "t2i" if sample.num_frames == 1 else "t2v"
 
@@ -269,8 +287,8 @@ def _validate_supported(
     mode = overrides.sample_meta.model_mode
     if mode not in _SUPPORTED_MODES:
         raise ValueError(
-            "Standalone inference supports text2video, image2video, video2video, text2image, image2image, "
-            "reasoner, forward_dynamics, inverse_dynamics and wam only."
+            "Standalone inference supports text2video, image2video, audio_image2video, video2video, text2image, image2image, "
+            "reasoner, forward_dynamics, inverse_dynamics, policy and wam only."
         )
     supported = (
         _SUPPORTED_FIELDS
@@ -294,6 +312,8 @@ def _validate_supported(
     if mode in sound_requests.SOUND_MODEL_MODES:
         # legacy: args.py:1308-1325 (enable_sound on text2video / image2video / video2video; RF-032-7 D9 for the other modes)
         supported = supported | sound_requests.SOUND_REQUEST_FIELDS
+        if mode == ModelMode.AUDIO_IMAGE2VIDEO:
+            supported = supported | {"sound_path"}
     if overrides.multiview is not None:
         # RF-032-MV MV2b (multiview_plan.md §7 D20): a multiview block admits its own fields and the Transfer surface T1
         # defined -- wsm / control_guidance* / num_video_frames_per_chunk / num_conditional_frames are T1's lines, no duplicate.
@@ -430,6 +450,13 @@ def _request_view(
             "The supplied model configuration differs from the selected checkpoint. "
             "Only resolution and precision may differ; custom model/component construction is not supported by this runner."
         )
+    if "generation_geometry_captions" in published:
+        geometry = published["generation_geometry_captions"]
+        if supplied.get("generation_geometry_captions", geometry) != geometry:
+            raise ValueError(
+                "The supplied config generation_geometry_captions differs from the checkpoint's recorded value."
+            )
+        supplied["generation_geometry_captions"] = geometry
     if "per_view_captions" in published:
         recorded_layout = published["per_view_captions"]
         if "per_view_captions" in supplied and supplied["per_view_captions"] != recorded_layout:
@@ -455,6 +482,82 @@ def _inference_dtype(settings: Mapping[str, Any]) -> torch.dtype:
     return getattr(torch, precision)
 
 
+@functools.cache
+def _cuda_device_name(index: int) -> str | None:
+    try:
+        return torch.cuda.get_device_name(index) or None
+    except (RuntimeError, AssertionError):
+        return None
+
+
+def _current_device_name() -> str | None:
+    """The model name of the CUDA device this rank runs on, or ``None`` when unknown.
+
+    Asks CUDA for the *current* device rather than NVML for physical GPU 0, so
+    ``CUDA_VISIBLE_DEVICES`` and per-rank pinning on a mixed-GPU node resolve to
+    the GPU that actually runs the model.
+    """
+    if not torch.cuda.is_available():
+        return None
+    return _cuda_device_name(torch.cuda.current_device())
+
+
+def _batched_cfg_gen_tokens(batch: Sequence[OmniSampleArgs], pipeline: Any, cp_size: int) -> int | None:
+    """The generated vision tokens one device carries per CFG branch for ``batch``, or ``None`` if unmeasured.
+
+    A packed batch may mix sizes and frame counts, so every sample contributes its own count and the total is
+    sharded across context-parallel ranks. Only plain single-clip generation was measured: reasoner, policy,
+    multiview, editing, explicit high-resolution and autoregressive samples report ``None``, which ``auto`` treats
+    as "decline".
+    """
+    tokenizer = getattr(pipeline, "tokenizer_vision_gen", None)
+    diffusion_expert_config = getattr(getattr(pipeline, "config", None), "diffusion_expert_config", None)
+    patch_spatial = getattr(diffusion_expert_config, "patch_spatial", None)
+    if tokenizer is None or patch_spatial is None:
+        return None
+    total = 0
+    for sample in batch:
+        if (
+            sample.model_mode in (ModelMode.REASONER, ModelMode.POLICY)
+            or getattr(sample, "multiview", None) is not None
+            or sample.vision_tokenizer_resolution is not None
+            or is_video_editing(sample.model_mode, sample.editing_instruction)
+            or sample.autoregressive
+        ):
+            return None
+        total += vision_token_count(
+            sample,
+            spatial_compression_factor=int(tokenizer.spatial_compression_factor),
+            temporal_compression_factor=int(tokenizer.temporal_compression_factor),
+            patch_spatial=int(patch_spatial),
+        )
+    return gen_tokens_per_gpu(total, cp_size)
+
+
+def _resolve_batch_batched_cfg(
+    mode: BatchedCfgMode, batch: Sequence[OmniSampleArgs], executor: Any, *, cp_size: int, cfgp_size: int
+) -> bool:
+    """Resolve the ``use_batched_cfg`` mode into this batch's concrete choice.
+
+    The executor stays authoritative for what it cannot run batched (control hints, velocity postprocess) and
+    agrees the choice across the FSDP shard group; this only decides whether to ask for it.
+    """
+    is_auto = mode == "auto"
+    guidance = distilled_sampling_options(executor).get("guidance", batch[0].guidance)
+    decision = resolve_batched_cfg(
+        mode,
+        guidance=guidance,
+        # Only ``auto`` consults the workload and the device, so skip deriving them for a forced mode.
+        gen_tokens=_batched_cfg_gen_tokens(batch, getattr(executor, "pipeline", executor), cp_size)
+        if is_auto
+        else None,
+        cfgp_enabled=cfgp_size > 1,
+        device_name=_current_device_name() if is_auto else None,
+    )
+    log.debug(f"[batched-cfg] {'enabled' if decision.enabled else 'disabled'}: {decision.reason}")
+    return decision.enabled
+
+
 def _model_memory_bytes(checkpoint_path: str | Path) -> int | None:
     checkpoint = _CHECKPOINTS.get(str(checkpoint_path).removeprefix("nvidia/"))
     return None if checkpoint is None else checkpoint.model_memory_bytes
@@ -467,6 +570,7 @@ def _setup_parallelism(
     dp_shard_size: int,
     cp_size: int,
     cfgp_size: int,
+    ep_size: int = 1,
     model_memory_bytes: int | None,
     world_size: int,
 ) -> ParallelismArgs:
@@ -477,6 +581,7 @@ def _setup_parallelism(
             dp_shard_size=dp_shard_size,
             cp_size=cp_size,
             cfgp_size=cfgp_size,
+            ep_size=ep_size,
         )
         cuda = torch.cuda.is_available()
         overrides.model_memory_bytes = model_memory_bytes if cuda else None
@@ -496,6 +601,7 @@ def _resolve_parallelism(
     dp_shard_size: int,
     cp_size: int,
     cfgp_size: int,
+    ep_size: int = 1,
     model_memory_bytes: int | None,
     world_size: int | None = None,
     setup: ParallelismArgs | None = None,
@@ -509,6 +615,7 @@ def _resolve_parallelism(
             dp_shard_size=dp_shard_size,
             cp_size=cp_size,
             cfgp_size=cfgp_size,
+            ep_size=ep_size,
             model_memory_bytes=model_memory_bytes,
             world_size=world_size,
         )
@@ -669,6 +776,7 @@ def _prepare_requests(
     overrides: OmniSampleOverrides | None,
     *,
     skip_invalid_samples: bool = False,
+    staging: Path | None = None,
     write_receipts: bool = True,
     allow_autoregressive: bool = False,
     allow_joint_lidar: bool = False,
@@ -680,6 +788,7 @@ def _prepare_requests(
     settings = request_settings(view, metadata=snapshot_config)
     prepared = []
     loaded = OmniSampleOverrides.from_files(input_paths, overrides=overrides) if requests is None else requests
+    names: set[str] = set()
     for original in loaded:
         request = original.model_copy(deep=True)
         if requests is not None and overrides is not None:
@@ -688,6 +797,9 @@ def _prepare_requests(
             )
         if request.name is None:
             raise ValueError("In-memory requests require a name.")
+        if request.name in names:
+            raise ValueError(f"Duplicate name: '{request.name}'")
+        names.add(request.name)
         request.output_dir = sample_output_dir(output_dir, request.name, allow_nested=True)
         requested_args = request.model_dump(mode="json")
         try:
@@ -699,7 +811,12 @@ def _prepare_requests(
         except ValueError as error:
             prepared.append(_skip_receipt(request, requested_args, error, skip_invalid_samples, write=write_receipts))
             continue
-        request.download(request.output_dir / "inputs")
+        if staging is None:
+            request.download(request.output_dir / "inputs")
+        else:
+            # API callers can initialize a process group without torchrun's RANK environment.
+            with staged_downloads(staging, output_dir, writer=_rank_world_size()[0] == 0):
+                request.download(staging / request.name / "inputs")
         prepared.append((request, requested_args))
     return prepared
 
@@ -728,6 +845,258 @@ def _build_samples(
     return _finalize_sample_args_list(samples), skipped
 
 
+@contextmanager
+def _stage_inputs(output_dir: Path, rank: int) -> Iterator[Path]:
+    """Use one shared, run-specific staging area. Only the writer creates or cleans up files."""
+    names = [f".pending-{uuid4().hex}"]
+    if dist.is_initialized() and dist.get_world_size() > 1:
+        dist.broadcast_object_list(names, src=0)
+    staging = output_dir / names[0]
+    try:
+        yield staging
+    finally:
+        if rank == 0 and staging.exists():
+            shutil.rmtree(staging)
+
+
+def _published_paths(value: Any, staging: Path, output_dir: Path) -> Any:
+    """Normalize staged media paths, including nested camera and control inputs, before comparing receipts."""
+    if isinstance(value, (str, Path)) and str(value).startswith(f"{staging}/"):
+        destination = output_dir / Path(value).relative_to(staging)
+        return destination if isinstance(value, Path) else str(destination)
+    if isinstance(value, pydantic.BaseModel):
+        return value.model_copy(
+            update={
+                name: _published_paths(getattr(value, name), staging, output_dir) for name in type(value).model_fields
+            }
+        )
+    if isinstance(value, dict):
+        return {key: _published_paths(item, staging, output_dir) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_published_paths(item, staging, output_dir) for item in value)
+    return value
+
+
+def _vision_artifacts(sample: OmniSampleArgs) -> Iterator[Path]:
+    """Reserve the vision filenames the media writer can emit before it knows the decoded frame count."""
+    if (
+        sample.model_mode in {ModelMode.REASONER, ModelMode.POLICY}
+        or sample.multiview is not None
+        or sample.lidar is not None
+    ):
+        return
+    assert sample.output_dir is not None
+    # Single-view Transfer trims to the control length, which can differ from the requested frame count.
+    # The writer uses PNG for image edits, JPEG for other stills and MP4 for multi-frame clips.
+    if sample.num_frames == 1 or sample.transfer_hints:
+        yield sample.output_dir / ("vision.png" if sample.model_mode == ModelMode.IMAGE2IMAGE else "vision.jpg")
+    if sample.num_frames > 1 or sample.transfer_hints:
+        yield sample.output_dir / "vision.mp4"
+
+
+def _cached_input(path: Path) -> bool:
+    """A cache hit is absent from staging. Even a lost URL sidecar can leave a receipt referencing the file."""
+    if Path(f"{path}.meta").is_file():
+        return True
+    if path.parent.name == "inputs":
+        for _, result in _successful_receipts(path.parent.parent, set()):
+            source = result.args.get("vision_path")
+            if source and Path(source).resolve() == path:
+                return True
+    return False
+
+
+def _staged_input_files(staging: Path, name: str) -> Iterator[Path]:
+    """Yield the downloaded files and sidecars this sample would publish."""
+    for path in (staging / name / "inputs").glob("*"):
+        if path.is_file():
+            yield path
+
+
+def _publish_inputs(staging: Path, output_dir: Path, pending: list[OmniSampleArgs]) -> None:
+    # Download happens before final validation. Only pending, accepted requests own files to publish.
+    targets = [
+        (path, output_dir / path.relative_to(staging))
+        for name in sorted({sample.name for sample in pending})
+        for path in _staged_input_files(staging, name)
+    ]
+    # A sample named "scene/inputs" can produce the very same vision file as a URL on "scene".
+    # Validate the whole plan before publishing any file, in either order and through aliases.
+    inputs: set[Path] = set()
+    root = output_dir.resolve()
+    for _, target in targets:
+        if not target.parent.resolve().is_relative_to(root):
+            raise ValueError(f"Invalid inference input directory: {target.parent}")
+        resolved = target.resolve()
+        if resolved in inputs or target.is_dir():
+            raise ValueError(f"Conflicting inference inputs at {target}. Use a fresh output directory.")
+        inputs.add(resolved)
+        receipt = target.parent / "sample_outputs.json"
+        if receipt.is_file():
+            result = SampleOutputs.model_validate_json(receipt.read_text())
+            if result.status == "success" and any(
+                file.resolve() == resolved for output in result.outputs for file in output.files
+            ):
+                raise ValueError(
+                    f"Cannot replace successful output {target} with an input. Use a fresh output directory."
+                )
+
+    inputs.update(Path(s.vision_path).resolve() for s in pending if s.vision_path is not None)
+    for sample in pending:
+        for artifact in _vision_artifacts(sample):
+            resolved = artifact.resolve()
+            # Saving writes through file links, unlike the atomic replacement used for downloads.
+            if artifact.is_symlink() or (artifact.is_file() and artifact.stat().st_nlink > 1):
+                raise ValueError(f"Cannot write a linked inference output: {artifact}. Use a fresh output directory.")
+            if resolved in inputs or _cached_input(resolved):
+                raise ValueError(
+                    f"Cannot replace inference input {artifact} with an output. Use a fresh output directory."
+                )
+
+    for path, target in targets:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        path.replace(target)
+
+
+def _input_files(value: Any, field: str = "") -> Iterator[Path]:
+    """Walk resolved sample inputs, including nested camera and Transfer controls."""
+    if isinstance(value, Mapping):
+        for name, child in value.items():
+            yield from _input_files(child, name)
+    elif isinstance(value, (tuple, list)):
+        for child in value:
+            yield from _input_files(child, field)
+    elif isinstance(value, Path) or (
+        isinstance(value, str) and value and field.endswith(("_path", "_file")) and "://" not in value
+    ):
+        path = Path(value)
+        if path.is_dir():
+            yield from sorted(item for item in path.rglob("*") if item.is_file())
+        elif path.is_file():
+            yield path
+
+
+def _input_digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _checkpoint_files(snapshot: DiffusersSnapshot | None, checkpoint: str | Path) -> Iterator[tuple]:
+    """Identify local shards without rereading hundreds of GB per rank on each invocation."""
+    root = Path(getattr(snapshot, "path", None) or checkpoint).expanduser()
+    if not root.exists():
+        return
+    paths = {root} if root.is_file() else set()
+    if root.is_dir():
+        # A resolved index can reference components absent from a partial snapshot.
+        # Record only local files. Adding or removing a shard changes this set.
+        shards = set((getattr(snapshot, "weight_map", None) or {}).values())
+        paths.update(root / shard for shard in shards if (root / shard).is_file())
+        for path in root.iterdir():
+            if (
+                path.name
+                in {
+                    "transformer",
+                    "vision_encoder",
+                    "vae",
+                    "sound_tokenizer",
+                    "radar_vae",
+                    "lidar_vae",
+                    "text_tokenizer",
+                    "scheduler",
+                    "image_processor",
+                    "tokenizer",
+                }
+                and path.is_dir()
+            ):
+                paths.update(item for item in path.rglob("*") if item.is_file())
+            elif path.is_file() and (
+                path.suffix in {".safetensors", ".ckpt", ".bin", ".pt", ".pth", ".distcp", ".model"}
+                or path.name.endswith(("config.json", ".index.json"))
+                or path.name.startswith(("tokenizer", "model_index", "special_tokens_map", "chat_template"))
+            ):
+                paths.add(path)
+    for path in sorted(paths):
+        stat = path.stat()
+        yield str(path), str(path.resolve()), stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _completed_sample(sample: OmniSampleArgs, accepted_keys: Sequence[str]) -> SampleOutputs | None:
+    """Reuse only a matching, successful receipt with all its artifacts still present."""
+    directory = sample.output_dir
+    if directory is None:
+        return None
+    receipt = directory / "sample_outputs.json"
+    if not receipt.exists():
+        return None
+    try:
+        result = SampleOutputs.model_validate_json(receipt.read_text())
+    except ValueError as exc:
+        raise ValueError(f"Invalid inference receipt {receipt}. Use a fresh output directory.") from exc
+    if result.status != "success":
+        return None
+    if not result.resume_key or result.resume_key not in accepted_keys or result.args != sample.model_dump(mode="json"):
+        raise ValueError(f"Output {directory} belongs to a different request or model. Use a fresh output directory.")
+    if not result.outputs:
+        return None
+    for output in result.outputs:
+        if not output.files and not output.content:
+            return None
+        for file in output.files:
+            if not file.resolve().is_relative_to(directory.resolve()) or not file.is_file() or not file.stat().st_size:
+                return None
+    return result
+
+
+def _resume_batches(batches: list[list[OmniSampleArgs]], complete: set[Path]) -> list[list[OmniSampleArgs]]:
+    """Preserve the original replica and packing boundaries when resuming a partial run."""
+    pending = []
+    for batch in batches:
+        remaining = [sample for sample in batch if sample.output_dir not in complete]
+        if remaining:
+            pending.append(remaining)
+    return pending
+
+
+def _check_resume_mask(mask: list[bool], device: str) -> None:
+    """Every process must agree before skipping a model collective or returning early."""
+    if not dist.is_initialized() or dist.get_world_size() == 1:
+        return
+    counts = torch.tensor(mask, dtype=torch.int32, device=device)
+    dist.all_reduce(counts, op=dist.ReduceOp.SUM)
+    if ((counts != 0) & (counts != dist.get_world_size())).any():
+        raise ValueError("Ranks disagree about completed outputs. Use a shared output directory.")
+
+
+def _successful_receipts(directory: Path, destinations: set[Path]) -> Iterator[tuple[Path, SampleOutputs]]:
+    """Find successful receipts outside the proposed layout, including noncontiguous indices."""
+    if not directory.is_dir():
+        return
+    # The normal resume check validates each requested destination. Skips have none. Check
+    # the root and every other index, even when earlier indices are missing or failed.
+    indexed = (p for p in directory.iterdir() if p.name.isdigit() and p.is_dir())
+    for candidate in (directory, *indexed):
+        if candidate in destinations:
+            continue
+        path = candidate / "sample_outputs.json"
+        if not path.exists():
+            continue
+        result = SampleOutputs.model_validate_json(path.read_text())
+        if result.status == "success":
+            yield path, result
+
+
+def _validate_shared_inputs(directory: Path, name: str, destinations: set[Path]) -> None:
+    """Protect successful receipts outside the proposed layout that still own <name>/inputs."""
+    for path, result in _successful_receipts(directory, destinations):
+        # A numeric subdirectory can itself be a separately named sample (e.g. "group/0").
+        if path.parent == directory or result.name == name:
+            raise ValueError(f"Cannot replace inputs for successful output {path}. Use a fresh output directory.")
+
+
 def _skip_receipt(
     request: OmniSampleOverrides,
     requested_args: dict[str, Any],
@@ -743,8 +1112,9 @@ def _skip_receipt(
     log.warning(message)
     receipt = SampleOutputs(args=requested_args, status="skip", message=message)
     if write:
+        _validate_shared_inputs(request.output_dir, receipt.name, set())
         request.output_dir.mkdir(parents=True, exist_ok=True)
-        (request.output_dir / "sample_outputs.json").write_text(receipt.model_dump_json())
+        write_sample_result(request.output_dir, receipt, None)
     return receipt
 
 
@@ -904,6 +1274,27 @@ def _codec_geometry(sample_overrides: Any, model_resolution: Any) -> tuple[str |
     )
 
 
+def _supplied_action_cameras(batch: list[OmniSampleArgs], data: dict[str, Any]) -> list[tuple[int, int] | None]:
+    """Return the separate-camera layout for each action sample, shared by the writer and decoder."""
+    flags = data.get("enable_per_camera_vae_encoding")
+    if flags is None or not any(sample.model_mode.is_action for sample in batch):
+        return [None] * len(batch)
+    if isinstance(flags, torch.Tensor):
+        flags = flags.flatten().tolist()
+    if not isinstance(flags, (tuple, list)):
+        flags = [flags] * len(batch)
+    views = read_positive_int_metadata(data, "sample_n_views", len(batch))
+    frames = read_positive_int_metadata(data, "num_video_frames_per_view", len(batch))
+    if views is None or frames is None:
+        if any(flags):
+            raise ValueError("Separate action cameras require sample_n_views and num_video_frames_per_view.")
+        return [None] * len(batch)
+    return [
+        (v, f) if enabled and sample.model_mode.is_action else None
+        for sample, enabled, v, f in zip(batch, flags, views, frames, strict=True)
+    ]
+
+
 class Inferencer:
     """Run standalone requests or adopt a trainer's existing executor by reference."""
 
@@ -923,7 +1314,9 @@ class Inferencer:
         dp_shard_size: int = 0,
         cp_size: int = 0,
         cfgp_size: int = 0,
+        ep_size: int = 1,
         fsdp_separate_reasoner_mlp: bool = False,
+        moe_backend: MoEBackendChoice | None = None,
         sampler: Literal["unipc", "edm"] = "unipc",
         use_torch_compile: bool = True,
         use_cuda_graphs: bool = False,
@@ -948,7 +1341,9 @@ class Inferencer:
         self.dp_shard_size = dp_shard_size
         self.cp_size = cp_size
         self.cfgp_size = cfgp_size
+        self.ep_size = ep_size
         self.fsdp_separate_reasoner_mlp = fsdp_separate_reasoner_mlp
+        self.moe_backend: MoEBackendChoice | None = moe_backend
         self.use_torch_compile = use_torch_compile
         self.use_cuda_graphs = use_cuda_graphs
         self.cuda_graph_scope = cuda_graph_scope
@@ -997,6 +1392,11 @@ class Inferencer:
     def per_view_captions(self) -> bool:
         """Whether the checkpoint expects a separate caption for each camera."""
         return multiview_entries.uses_per_view_captions(self._view())
+
+    @property
+    def generation_geometry_captions(self) -> bool:
+        """Whether RGB generation was trained with pose, sampled-rig and camera-role headers."""
+        return self.per_view_captions and self._view().get("generation_geometry_captions", False)
 
     def _snapshot_metadata(self) -> Any:
         """The published snapshot's root config (the Auto caption task lives there, not in the projected view), from
@@ -1073,6 +1473,7 @@ class Inferencer:
                     dp_shard_size=self.dp_shard_size,
                     cp_size=self.cp_size,
                     cfgp_size=self.cfgp_size,
+                    ep_size=self.ep_size,
                     model_memory_bytes=_model_memory_bytes(self.checkpoint_path),
                     world_size=world_size,
                 )
@@ -1311,6 +1712,27 @@ class Inferencer:
                     image = image.float() / 127.5 - 1.0
             images.append(image)
         count = len(batch)
+        heights = [sample.vision_size[1] for sample in batch]
+        widths = [sample.vision_size[0] for sample in batch]
+        for index, sample in enumerate(batch):
+            if sample.model_mode.is_action:
+                # Dataset transforms own the camera canvas and reflection padding.
+                # Request defaults describe standalone inputs, not this supplied batch.
+                if data.get("image_size") is not None:
+                    sizes = torch.as_tensor(data["image_size"][index]).reshape(-1, 4)
+                    if not torch.equal(sizes, sizes[:1].expand_as(sizes)):
+                        raise ValueError("Supplied action cameras must share the same image_size for decoding.")
+                    heights[index], widths[index] = action_requests.content_geometry(
+                        sizes[0],
+                        int(self.settings.tokenizer.spatial_compression_factor),
+                    )
+                else:
+                    media = supplied_sample_media(data[pipeline.input_video_key][index])
+                    heights[index], widths[index] = media.shape[-2:]
+        output_frames = [
+            sample.num_frames if layout is None else layout[0] * layout[1]
+            for sample, layout in zip(batch, _supplied_action_cameras(batch, data), strict=True)
+        ]
         # legacy: inference.py:4335-4434 -- an autoregressive sample's supplied forward_dynamics / camera-geometry batch
         # runs the loop as the caller built it (ar_dispatch); every other supplied batch keeps the description below.
         supplied_ar = (
@@ -1319,9 +1741,9 @@ class Inferencer:
             else None
         )
         return {
-            "heights": [sample.vision_size[1] for sample in batch],
-            "widths": [sample.vision_size[0] for sample in batch],
-            "frames": [sample.num_frames for sample in batch],
+            "heights": heights,
+            "widths": widths,
+            "frames": output_frames,
             "fps_values": [sample.fps for sample in batch],
             "images": images,
             "plans": [list(sample.condition_frame_indexes_vision) for sample in batch],
@@ -1385,7 +1807,23 @@ class Inferencer:
             outputs = getattr(executor, "generate_samples_from_batch")(data_batch, **options)
             if not decode_vision or sample.model_mode == ModelMode.POLICY:
                 return outputs
-            return {**outputs, "vision": [pipeline.decode(latent) for latent in outputs["vision"]]}
+            decoded = []
+            layouts = _supplied_action_cameras(batch, data_batch)
+            for latent, layout in zip(outputs["vision"], layouts, strict=True):
+                if layout is None:
+                    decoded.append(pipeline.decode(latent))
+                    continue
+                output_range = decoded_vision_range(pipeline)
+                video = multiview_outputs.decode_camera_major(
+                    pipeline.decode,
+                    latent,
+                    num_views=layout[0],
+                    frames_per_view=layout[1],
+                    output_range=output_range,
+                )
+                # decode_camera_major normalizes to [0,1]. Restore the ordinary writer's declared range.
+                decoded.append(video * 2 - 1 if output_range == "[-1,1]" else video)
+            return {**outputs, "vision": decoded}
 
     def _get_timer(self, func_name: str) -> Any:
         if self._timer is None:
@@ -1612,7 +2050,12 @@ class Inferencer:
                     sample,
                     prompt_port,
                     model_config=settings,
-                    per_view_captions=multiview_entries.uses_per_view_captions(self._view()),
+                    per_view_captions=self.per_view_captions,
+                    sample_rig_captions=(
+                        self.generation_geometry_captions
+                        and sample.model_mode == ModelMode.IMAGE2VIDEO
+                        and not sample.transfer_hints
+                    ),
                     temporal_compression_factor=int(settings.tokenizer.temporal_compression_factor),
                     num_view_embeddings=int(
                         OmegaConf.select(settings, "diffusion_expert_config.num_view_embeddings", default=0) or 0
@@ -1900,6 +2343,7 @@ class Inferencer:
         sample_overrides: OmniSampleOverrides | None = None,
         optimize_multiview_raw_pixel_memory: bool | None = None,
         keep_going: bool = False,
+        resume: bool = False,
         skip_invalid_samples: bool = False,
         guardrails: bool = False,
         offload_guardrail_models: bool = False,
@@ -1907,7 +2351,7 @@ class Inferencer:
         experiment_overrides: list[str] | None = None,
         max_model_len: int | None = None,
         max_num_seqs: int | None = 1,
-        use_batched_cfg: bool = False,
+        use_batched_cfg: BatchedCfgMode = "auto",
         use_vae_decode_compile: bool = False,
         use_vae_encode_compile: bool = False,
         use_taehv_super_decoder: bool = False,
@@ -1922,7 +2366,7 @@ class Inferencer:
         diffusion_cache_residual_order: int | None = None,
         diffusion_cache_max_consecutive_cached: int | None = None,
     ) -> list[SampleOutputs]:
-        """Resolve requests, execute shared sampling, and save results and errors."""
+        """Run file requests, regenerating by default. Set resume=True to reuse verified, complete results."""
         return self._run(
             input_paths,
             output_dir,
@@ -1930,6 +2374,7 @@ class Inferencer:
             sample_overrides=sample_overrides,
             optimize_multiview_raw_pixel_memory=optimize_multiview_raw_pixel_memory,
             keep_going=keep_going,
+            resume=resume,
             skip_invalid_samples=skip_invalid_samples,
             guardrails=guardrails,
             offload_guardrail_models=offload_guardrail_models,
@@ -1972,7 +2417,9 @@ class Inferencer:
     ) -> OmniSetupArgs:
         """Serialize the original setup model, retaining loader-only fields on adopted executors."""
         source = self._setup_args or OmniSetupOverrides(
-            checkpoint_path=str(self.checkpoint_path), fsdp_separate_reasoner_mlp=self.fsdp_separate_reasoner_mlp
+            checkpoint_path=str(self.checkpoint_path),
+            fsdp_separate_reasoner_mlp=self.fsdp_separate_reasoner_mlp,
+            moe_backend=self.moe_backend,
         )
         values = source.model_dump()
         values.update(run_options)
@@ -1998,7 +2445,7 @@ class Inferencer:
             compile_dynamic=self.compile_dynamic,
             ar_post_saturation_mode=self.ar_post_saturation_mode,
         )
-        for name in ("dp_shard_size", "dp_replicate_size", "tp_size", "cp_size", "cfgp_size"):
+        for name in ("dp_shard_size", "dp_replicate_size", "tp_size", "cp_size", "cfgp_size", "ep_size"):
             values[name] = getattr(parallelism, name)
         return OmniSetupArgs.model_validate(values, extra="ignore")
 
@@ -2014,6 +2461,7 @@ class Inferencer:
         sample_overrides: OmniSampleOverrides | None = None,
         optimize_multiview_raw_pixel_memory: bool | None = None,
         keep_going: bool = False,
+        resume: bool = False,
         skip_invalid_samples: bool = False,
         guardrails: bool = False,
         offload_guardrail_models: bool = False,
@@ -2021,7 +2469,7 @@ class Inferencer:
         experiment_overrides: list[str] | None = None,
         max_model_len: int | None = None,
         max_num_seqs: int | None = 1,
-        use_batched_cfg: bool = False,
+        use_batched_cfg: BatchedCfgMode = "auto",
         use_vae_decode_compile: bool = False,
         use_vae_encode_compile: bool = False,
         use_taehv_super_decoder: bool = False,
@@ -2036,7 +2484,7 @@ class Inferencer:
         diffusion_cache_residual_order: int | None = None,
         diffusion_cache_max_consecutive_cached: int | None = None,
     ) -> list[SampleOutputs]:
-        """Resolve requests, execute shared sampling, and save results and errors."""
+        """Run file requests, regenerating by default. Set resume=True to reuse verified, complete results."""
         validate_pass_options(warmup=warmup, num_iterations=num_iterations, benchmark=benchmark)
         vision_codec = VisionCodecOptions(
             use_vae_decode_compile=use_vae_decode_compile,
@@ -2084,13 +2532,18 @@ class Inferencer:
             "dp_shard_size": self.dp_shard_size,
             "cp_size": self.cp_size,
             "cfgp_size": self.cfgp_size,
+            "ep_size": self.ep_size,
             "model_memory_bytes": _model_memory_bytes(self.checkpoint_path),
         }
         setup = _setup_parallelism(**requested, world_size=world_size)
         dp_shard_size, cp_size, cfgp_size = _resolve_parallelism(**requested, world_size=world_size, setup=setup)
-        if use_batched_cfg and cfgp_size > 1:
-            log.warning("CFG parallelism takes precedence over batched CFG; disabling batched CFG.")
-            use_batched_cfg = False
+        # Callers from before ``auto`` existed (evaluation scripts, resident owners) still pass a bool.
+        use_batched_cfg = coerce_batched_cfg_mode(use_batched_cfg)
+        if cfgp_size > 1 and use_batched_cfg != "off":
+            # Only an explicit "on" is worth a warning: "auto" is a default, not a request.
+            if use_batched_cfg == "on":
+                log.warning("CFG parallelism takes precedence over batched CFG; disabling batched CFG.")
+            use_batched_cfg = "off"
         if world_size > 1 and not dist.is_initialized() and executor is None:
             # A supplied executor was built inside its owner's process group (training_inferencer, resident callers).
             _init_distributed()
@@ -2103,6 +2556,8 @@ class Inferencer:
             rank=rank, world_size=world_size, cp_size=cp_size, cfgp_size=cfgp_size
         )
         if _resolved_batch is None:
+            # Match the absolute paths used for cached inputs and resolved sample arguments.
+            output_dir = output_dir.expanduser().resolve()
             output_dir.mkdir(parents=True, exist_ok=True)
             setup_args = self._complete_setup_args(
                 setup,
@@ -2136,8 +2591,6 @@ class Inferencer:
         # hands each such batch to the batched streaming receiver (streaming_transfer_dispatch); file requests only.
         stream_condition = _resolved_batch is None and setup_args.condition_stream_encode
         with sync_distributed_errors(device):
-            if rank == 0 and _resolved_batch is None:
-                (output_dir / "setup_args.json").write_text(setup_args.model_dump_json(indent=2))
             snapshot = (
                 getattr(executor, "snapshot", None)
                 if executor is not None
@@ -2210,66 +2663,203 @@ class Inferencer:
                     cache_options = DiffusionCacheOptions(enabled=False)
             dtype = _inference_dtype(view["model"]["config"])
             joint_sensor_codecs = joint_sensor_requests.snapshot_joint_sensor_codecs(view["model"]["config"])
-            if _resolved_batch is None:
-                prepared = _prepare_requests(
-                    input_paths,
-                    output_dir,
-                    view,
-                    sample_overrides,
-                    skip_invalid_samples=skip_invalid_samples,
-                    write_receipts=writer,
-                    allow_autoregressive=student is not None,
-                    allow_joint_lidar=ar_requests.joint_lidar_admitted(student),
-                    # row 14: a checkpoint that publishes a range-sensor tokenizer admits the bidirectional joint arms (legacy
-                    # inference.py:3999-4024); the causal student's LiDAR admission (T4d) above stays as it was
-                    allow_joint_sensors=joint_sensor_codecs,
-                    optimize_multiview_raw_pixel_memory=optimize_multiview_raw_pixel_memory,
-                    **({"requests": requests} if requests is not None else {}),
-                    snapshot_config=snapshot_config,
-                )
-        if dist.is_initialized() and _resolved_batch is None:
-            dist.barrier()
-        settings = request_settings(view, metadata=snapshot_config)
-        prompt_port = SimpleNamespace(input_caption_key=settings.input_caption_key)
-        with sync_distributed_errors(device):
-            if _resolved_batch is not None:
-                samples, skipped = _resolved_batch[0], []
-                validate_replica_sample_set(samples, num_replicas)
-                validate_batch(samples, settings, prompt_port)
-                batches = [samples]
-            else:
-                samples, skipped = _build_samples(
-                    prepared,
-                    view,
-                    skip_invalid_samples=skip_invalid_samples,
-                    write_receipts=writer,
-                    allow_autoregressive=student is not None,
-                    snapshot_config=snapshot_config,
-                )
-                streaming_batch_key = None
-                if stream_condition:
-                    from cosmos_framework.inference.preprocessing import streaming_transfer
-
-                    streaming_transfer.refuse_mixed_transfer_samples(samples)
-                    streaming_batch_key = streaming_transfer.streaming_transfer_batch_key
-                batches = self._plan_batches(
-                    samples,
-                    settings,
-                    replica_id=replica_id,
-                    num_replicas=num_replicas,
-                    max_model_len=max_model_len,
-                    max_num_seqs=max_num_seqs,
-                    **({} if streaming_batch_key is None else {"batch_key": streaming_batch_key}),
-                )
-                if (
-                    stream_condition
-                    and student is not None
-                    and any(
-                        len(batch) > 1 and not all(streaming_transfer.is_streaming_transfer_sample(s) for s in batch)
-                        for batch in batches
+        input_stage = _stage_inputs(output_dir, rank) if _resolved_batch is None else contextlib.nullcontext(output_dir)
+        with input_stage as staging:
+            with sync_distributed_errors(device):
+                if _resolved_batch is None:
+                    prepared = _prepare_requests(
+                        input_paths,
+                        output_dir,
+                        view,
+                        sample_overrides,
+                        skip_invalid_samples=skip_invalid_samples,
+                        staging=staging,
+                        write_receipts=False,
+                        allow_autoregressive=student is not None,
+                        allow_joint_lidar=ar_requests.joint_lidar_admitted(student),
+                        # row 14: a checkpoint that publishes a range-sensor tokenizer admits the bidirectional joint arms (legacy
+                        # inference.py:3999-4024); the causal student's LiDAR admission (T4d) above stays as it was
+                        allow_joint_sensors=joint_sensor_codecs,
+                        optimize_multiview_raw_pixel_memory=optimize_multiview_raw_pixel_memory,
+                        **({"requests": requests} if requests is not None else {}),
+                        snapshot_config=snapshot_config,
                     )
-                ):
-                    raise ValueError(ar_requests.AR_SINGLE_SAMPLE_BATCHES)
+            if dist.is_initialized() and _resolved_batch is None:
+                dist.barrier()
+            settings = request_settings(view, metadata=snapshot_config)
+            prompt_port = SimpleNamespace(input_caption_key=settings.input_caption_key)
+            resume_keys: dict[Path, str] = {}
+            resumed: list[SampleOutputs] = []
+            output_order: dict[Path, int] = {}
+            complete: set[Path] = set()
+            with sync_distributed_errors(device):
+                if _resolved_batch is not None:
+                    samples, skipped = _resolved_batch[0], []
+                    validate_replica_sample_set(samples, num_replicas)
+                    validate_batch(samples, settings, prompt_port)
+                    batches = [samples]
+                else:
+                    samples, skipped = _build_samples(
+                        prepared,
+                        view,
+                        skip_invalid_samples=skip_invalid_samples,
+                        write_receipts=False,
+                        allow_autoregressive=student is not None,
+                        snapshot_config=snapshot_config,
+                    )
+
+                    # Both skipped requests and expanded samples own a receipt. Check the entire batch
+                    # before publishing even the first one, regardless of the order of the requests.
+                    skipped_dirs = [Path(result.args["output_dir"]) for result in skipped]
+                    destinations = set()
+                    for directory in [*skipped_dirs, *(s.output_dir for s in samples)]:
+                        assert directory is not None
+                        resolved = directory.resolve()
+                        if not resolved.is_relative_to(output_dir.resolve()):
+                            raise ValueError(f"Invalid inference output directory: {directory}")
+                        if resolved in destinations:
+                            raise ValueError(f"Duplicate inference output directory: {directory}")
+                        destinations.add(resolved)
+                    by_name: dict[str, set[Path]] = {result.name: set() for result in skipped}
+                    for sample in samples:
+                        assert sample.output_dir is not None
+                        by_name.setdefault(sample.name, set()).add(sample.output_dir)
+                    for name, directories in by_name.items():
+                        # A default rerun may change the output count. An old layout matters only if
+                        # we might publish shared inputs, write a skip receipt or reuse prior results.
+                        if resume or not directories or any(_staged_input_files(staging, name)):
+                            _validate_shared_inputs(output_dir / name, name, directories)
+
+                    staged_samples = samples
+                    if staging.exists():
+                        samples = [_published_paths(s, staging, output_dir) for s in staged_samples]
+                    for index, sample in enumerate(samples):
+                        assert sample.output_dir is not None
+                        output_order[sample.output_dir] = index
+                    # Write a key even on the first, ordinary run so a later explicit resume can use it.
+                    # Timing runs must execute every scheduled pass, even when validation is requested.
+                    if requests is None:
+                        reuse_outputs = not (benchmark or profile or debug or warmup or num_iterations > 1)
+                        # A read-only load on shared storage can advance ctime along with atime. Use the
+                        # resolved paths, inode, size and mtime to identify shards across cold and warm runs.
+                        files = list(_checkpoint_files(snapshot, self.checkpoint_path))
+                        source = (
+                            str(self.checkpoint_path),
+                            self.revision,
+                            getattr(snapshot, "path", None),
+                            getattr(snapshot, "revision", None),
+                        )
+                        generation_options = (
+                            self.sampler,
+                            guardrails,
+                            setup_args.model_dump(
+                                mode="json",
+                                include={
+                                    "use_ema_weights",
+                                    "quantization_method",
+                                    "quantization_fp8_granularity",
+                                    "quantization_include_regex",
+                                    "quantization_exclude_regex",
+                                    "mixed_precision_reasoner_policy",
+                                    "use_batched_cfg",
+                                    "mixed_precision_first_steps",
+                                    "mixed_precision_last_steps",
+                                    "mixed_precision_w8a16_cache",
+                                },
+                            ),
+                            view,
+                            use_taehv_super_decoder,
+                            cache_options,
+                        )
+                        signatures = [[entry[:-1] for entry in files]]
+                        if resume and files:
+                            # Also recognize a matching receipt written with the original ctime-inclusive key.
+                            signatures.append(files)
+                        model_keys = []
+                        for signature in signatures:
+                            identity = (*source, signature, *generation_options)
+                            model_keys.append(
+                                hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode())
+                            )
+                        # Cache only for this invocation. Multiple outputs often share the same media.
+                        digest = functools.cache(_input_digest)
+                        for index, sample in enumerate(samples):
+                            assert sample.output_dir is not None
+                            keys = [key.copy() for key in model_keys]
+                            # Only this dispatch changes the computation. Keep existing non-streaming keys reusable.
+                            if stream_condition and _is_single_view_transfer(sample):
+                                for key in keys:
+                                    key.update(b"condition_stream_encode=true")
+                            inputs = staged_samples[index].model_dump(mode="python", exclude={"output_dir"})
+                            # Sort by the final paths. Cache misses live under a temporary staging directory.
+                            media_inputs = (
+                                (_published_paths(path, staging, output_dir), digest(path.resolve()))
+                                for path in set(_input_files(inputs))
+                            )
+                            for published, checksum in sorted(media_inputs):
+                                media = json.dumps((str(published), checksum)).encode()
+                                for key in keys:
+                                    key.update(media)
+                            accepted_keys = [key.hexdigest() for key in keys]
+                            resume_keys[sample.output_dir] = accepted_keys[0]
+                            if not resume:
+                                continue
+                            cached = _completed_sample(sample, accepted_keys)
+                            if reuse_outputs and cached is not None:
+                                complete.add(sample.output_dir)
+                                if index % num_replicas == replica_id:
+                                    resumed.append(cached)
+                    streaming_batch_key = None
+                    if stream_condition:
+                        from cosmos_framework.inference.preprocessing import streaming_transfer
+
+                        streaming_transfer.refuse_mixed_transfer_samples(samples)
+
+                        # Batch compatibility decodes media before the writer publishes inputs. The batch itself
+                        # must retain its final paths for generation and receipts, including on cache hits.
+                        def staged_batch_key(sample: OmniSampleArgs) -> object | None:
+                            assert sample.output_dir is not None
+                            staged = staged_samples[output_order[sample.output_dir]]
+                            return streaming_transfer.streaming_transfer_batch_key(staged)
+
+                        streaming_batch_key = staged_batch_key
+                    batches = self._plan_batches(
+                        samples,
+                        settings,
+                        replica_id=replica_id,
+                        num_replicas=num_replicas,
+                        max_model_len=max_model_len,
+                        max_num_seqs=max_num_seqs,
+                        **({} if streaming_batch_key is None else {"batch_key": streaming_batch_key}),
+                    )
+                    if (
+                        stream_condition
+                        and student is not None
+                        and any(
+                            len(batch) > 1
+                            and not all(streaming_transfer.is_streaming_transfer_sample(s) for s in batch)
+                            for batch in batches
+                        )
+                    ):
+                        raise ValueError(ar_requests.AR_SINGLE_SAMPLE_BATCHES)
+            if resume and resume_keys:
+                _check_resume_mask([sample.output_dir in complete for sample in samples], device)
+            if _resolved_batch is None:
+                with sync_distributed_errors(device):
+                    if rank == 0:
+                        pending = [sample for sample in samples if sample.output_dir not in complete]
+                        if pending:
+                            _publish_inputs(staging, output_dir, pending)
+                        setup_path = output_dir / "setup_args.json"
+                        if pending or (not samples and not setup_path.exists()):
+                            setup_path.write_text(setup_args.model_dump_json(indent=2))
+                        for directory, result in zip(skipped_dirs, skipped, strict=True):
+                            directory.mkdir(parents=True, exist_ok=True)
+                            write_sample_result(directory, result, None)
+        if resume and resume_keys:
+            if len(complete) == len(samples):
+                return [*skipped, *resumed] if writer else []
+            batches = _resume_batches(batches, complete)
         if not samples:
             if skipped:
                 raise ValueError(
@@ -2326,6 +2916,9 @@ class Inferencer:
             padding = batch[0].output_dir is None
             reasoner = batch[0].model_mode == ModelMode.REASONER
             policy_batch = batch[0].model_mode == ModelMode.POLICY
+            batch_use_batched_cfg = _resolve_batch_batched_cfg(
+                use_batched_cfg, batch, executor, cp_size=cp_size, cfgp_size=cfgp_size
+            )
             edited_frame_batch = any(sample.edited_first_frame_path is not None for sample in batch)
             if edited_frame_batch and not callable(getattr(executor, "generate_samples_from_batch", None)):
                 raise ValueError("Edited first-frame inference requires the executor's raw batch generation entry.")
@@ -2354,6 +2947,14 @@ class Inferencer:
             def run_pass(save_outputs: bool, profiler_context: Any) -> list[SampleOutputs]:
                 results = []
                 saving = writer and not padding and save_outputs and (_resolved_batch is None or _save_prepared_outputs)
+                # The writers overwrite artifacts in place. Retire this batch's receipts before any
+                # write so an interrupted encoder cannot leave a partial video marked successful.
+                if save_outputs:
+                    with sync_distributed_errors(device):
+                        if saving:
+                            for sample in batch:
+                                assert sample.output_dir is not None
+                                (sample.output_dir / "sample_outputs.json").unlink(missing_ok=True)
                 with self._get_timer("OmniInference.generate_batch"), profiler_context:
                     # legacy inference.py:4270-4273: --benchmark on a single autoregressive sample starts the interactive
                     # clock at the batch's start after one device barrier; causal multiview returned before it (never measured)
@@ -2382,7 +2983,7 @@ class Inferencer:
                             result = lidar_transfer.save_lidar_sample(
                                 sample, output, getattr(executor, "pipeline", executor)
                             )
-                            (sample.output_dir / "sample_outputs.json").write_text(result.model_dump_json())
+                            write_sample_result(sample.output_dir, result, resume_keys.get(sample.output_dir))
                             results.append(result)
                         return results
                     with prepare_timer, sync_distributed_errors(device):
@@ -2539,7 +3140,7 @@ class Inferencer:
                                 guidance_interval=batch[0].guidance_interval,
                                 normalize_cfg=batch[0].normalize_cfg,
                                 system_prompt=system_prompts[0],
-                                use_batched_cfg=use_batched_cfg,
+                                use_batched_cfg=batch_use_batched_cfg,
                             )
                             options.update(distilled_sampling_options(executor))
                             # RF-032-4 T3: a Transfer sample is a batch of its own (D5), generated chunk by chunk above the
@@ -2601,8 +3202,8 @@ class Inferencer:
                                 )
                                 results.append(ar_result)
                                 if saving:
-                                    (batch[0].output_dir / "sample_outputs.json").write_text(
-                                        ar_result.model_dump_json()
+                                    write_sample_result(
+                                        batch[0].output_dir, ar_result, resume_keys.get(batch[0].output_dir)
                                     )
                                 return results
                             if any(job is not None for job in joint_sensor_jobs):
@@ -2630,8 +3231,8 @@ class Inferencer:
                                 if joint_result is not None:
                                     results.append(joint_result)
                                     if saving:
-                                        (batch[0].output_dir / "sample_outputs.json").write_text(
-                                            joint_result.model_dump_json()
+                                        write_sample_result(
+                                            batch[0].output_dir, joint_result, resume_keys.get(batch[0].output_dir)
                                         )
                                 return results
                             transfer_job = transfer_jobs[0] if len(transfer_jobs) == 1 else None
@@ -2686,7 +3287,7 @@ class Inferencer:
                                             self._generate_supplied_batch(
                                                 batch,
                                                 raw_data,
-                                                use_batched_cfg=use_batched_cfg,
+                                                use_batched_cfg=batch_use_batched_cfg,
                                                 upsample_task=tasks[0],
                                                 decode_vision=False,
                                             )
@@ -2720,7 +3321,7 @@ class Inferencer:
                                         result = self._generate_supplied_batch(
                                             batch,
                                             raw_data,
-                                            use_batched_cfg=use_batched_cfg,
+                                            use_batched_cfg=batch_use_batched_cfg,
                                             upsample_task=tasks[0],
                                         )
                                         generated, actions = action_outputs.split_generated(result)
@@ -2959,7 +3560,7 @@ class Inferencer:
                         if saving:
                             assert len(results) == len(batch)
                             for sample, result in zip(batch, results):
-                                (sample.output_dir / "sample_outputs.json").write_text(result.model_dump_json())
+                                write_sample_result(sample.output_dir, result, resume_keys.get(sample.output_dir))
                 return results
 
             try:
@@ -3028,7 +3629,7 @@ class Inferencer:
                 with sync_distributed_errors(device):
                     if writer:
                         for sample, result in zip(batch, results):
-                            (sample.output_dir / "sample_outputs.json").write_text(result.model_dump_json())
+                            write_sample_result(sample.output_dir, result, resume_keys.get(sample.output_dir))
                 if not keep_going:
                     # legacy: packages/cosmos3/cosmos3/common/inference.py:Inference._handle_sample_exception
                     message = results[0].message if results else f"Error generating the padding batch: {failure}"
@@ -3043,6 +3644,10 @@ class Inferencer:
                     benchmark_file = output_dir / "benchmark.json"
                     benchmark_file.write_text(json.dumps(self.get_timer_results(), indent=2, sort_keys=True))
                     log.success(f"Saved benchmark to '{benchmark_file}'")
+        if writer and resumed:
+            generated = outputs[len(skipped) :] + resumed
+            generated.sort(key=lambda result: output_order[Path(result.args["output_dir"])])
+            return [*skipped, *generated]
         return outputs
 
     def _with_causal_cache_setup(self, view: InferenceConfigView) -> InferenceConfigView:
@@ -3132,7 +3737,9 @@ class Inferencer:
             dp_shard_size=setup_dp_shard_size,
             cp_size=cp_size,
             cfgp_size=cfgp_size,
+            ep_size=self.ep_size,
             ar_post_saturation_mode=self.ar_post_saturation_mode,
+            device=self.device,
         )
         setup = self._setup_args
         if setup and (setup.enable_cpu_offload or setup.enable_layerwise_offload):
@@ -3145,10 +3752,15 @@ class Inferencer:
             codec_options["include_visual"] = True
         if self.attention_io_layout != "sequence_sharded":
             codec_options["attention_io_layout"] = self.attention_io_layout
+        # A resolved Hub path loads as a local directory. Retain its revision on the resident executor.
+        if getattr(snapshot, "revision", None) is not None:
+            codec_options["revision"] = snapshot.revision
         if setup and setup.quantization_method is not None and snapshot.is_modelopt_fp8:
             raise ValueError("The checkpoint is already quantized with ModelOpt FP8.")
         if setup and setup.quantization_method is not None and dp_shard_size > 1:
             raise ValueError("Load-time quantization requires replicated weights (dp_shard_size=1).")
+        if self.moe_backend is not None:
+            codec_options["moe_backend"] = self.moe_backend
         executor = load_mot_inference(
             snapshot.path,
             device=self.device,
@@ -3157,6 +3769,7 @@ class Inferencer:
             dp_shard_size=dp_shard_size,
             cp_size=cp_size,
             cfgp_size=cfgp_size,
+            ep_size=self.ep_size,
             **codec_options,
             compile_config=compile_config,
         )
@@ -3219,6 +3832,7 @@ class Inferencer:
             "dp_shard_size": self.dp_shard_size,
             "cp_size": self.cp_size,
             "cfgp_size": self.cfgp_size,
+            "ep_size": self.ep_size,
             "model_memory_bytes": _model_memory_bytes(self.checkpoint_path),
         }
         setup = _setup_parallelism(**requested, world_size=world_size)

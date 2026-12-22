@@ -5,13 +5,15 @@
 The fused-expert transpose rule, the consolidated ``model.pt`` loader and the shard rewrite are exercised on tiny
 tensors; the tiny safetensors round trip proves that the torch-free header parser agrees with a file the real
 ``safetensors`` writer produced, which is exactly what ``verify_with_torch`` relies on. The full overlay
-(``overlay_consolidated_onto_hf``) needs a real Hugging Face model and is deliberately not exercised here.
+(``overlay_consolidated_onto_hf``) is also exercised with a tiny local Qwen3-VL model and real processor files.
 """
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -20,6 +22,122 @@ torch = pytest.importorskip("torch")
 from cosmos_framework.posttrain.checkpoint.conversion import hf as hf_overlay
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
+
+
+def _overlay_bounds_shards_and_verifies_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, checkpoint_layout: str
+) -> None:
+    transformers = pytest.importorskip("transformers", minversion="4.57.6")
+    from transformers import PreTrainedModel
+
+    from cosmos_framework.posttrain.tests.helpers.sft_packer import local_processor, local_tokenizer
+
+    base, checkpoint, out = tmp_path / "base", tmp_path / "checkpoint", tmp_path / "export"
+    checkpoint.mkdir()
+    tokenizer = local_tokenizer()
+    moe = checkpoint_layout != "dense"
+    config_cls = transformers.Qwen3VLMoeConfig if moe else transformers.Qwen3VLConfig
+    config = config_cls(
+        text_config={
+            "vocab_size": len(tokenizer),
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            **({"moe_intermediate_size": 8, "num_experts": 2, "num_experts_per_tok": 1} if moe else {}),
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 8,
+            "rope_scaling": {"rope_type": "default", "mrope_section": [1, 1, 2]},
+        },
+        vision_config={
+            "depth": 1,
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_heads": 2,
+            "patch_size": 2,
+            "temporal_patch_size": 1,
+            "spatial_merge_size": 1,
+            "out_hidden_size": 16,
+            "deepstack_visual_indexes": [],
+        },
+        tie_word_embeddings=False,
+    )
+    model = transformers.AutoModelForImageTextToText.from_config(config)
+    model.to(dtype=torch.bfloat16)  # each parameter: [*shape]
+    single_file_base = checkpoint_layout == "hf_input_first"
+    model.save_pretrained(base, max_shard_size="5GB" if single_file_base else "5KB")
+    state = model.state_dict()  # values: [*shape]
+    canonical_experts: dict[str, torch.Tensor] = {}  # values: [2,D,2I] / [2,I,D]
+    memory_experts: dict[str, torch.Tensor] = {}  # values: actual HF-memory shapes
+    if moe:
+        from safetensors.torch import load_file
+
+        gate = "model.language_model.layers.0.mlp.experts.gate_up_proj"
+        down = "model.language_model.layers.0.mlp.experts.down_proj"
+        canonical_experts = {
+            gate: torch.arange(512).reshape(2, 16, 16).to(torch.bfloat16),  # [2,D,2I], square gate/up
+            down: torch.arange(256).reshape(2, 8, 16).to(torch.bfloat16),  # [2,I,D], orientation anchor
+        }
+        memory_output_first = tuple(state[down].shape) == (2, 16, 8)
+        assert memory_output_first or tuple(state[down].shape) == (2, 8, 16)
+        memory_experts = {
+            name: value.transpose(1, 2) if memory_output_first else value for name, value in canonical_experts.items()
+        }  # each [2,A,B]
+        hf_overlay.rewrite_expert_shards(str(base), canonical_experts)
+        for name, value in canonical_experts.items():
+            state[name] = (
+                value.transpose(1, 2).contiguous() if checkpoint_layout == "native_output_first" else value
+            )  # [2,A,B]
+    state["lm_head.weight"].add_(1)  # [vocab_size,hidden_size]
+    torch.save({"net": state}, checkpoint / "model.pt")
+    processor = local_processor(tokenizer)
+    processor.save_pretrained(base)
+    processor.image_processor.save_pretrained(base)
+
+    original_save = PreTrainedModel.save_pretrained
+    requested_sizes: list[str] = []
+
+    def save_at_fixture_scale(self: PreTrainedModel, directory: str, **kwargs: Any) -> None:
+        # Observe the production bound, then exercise the real serializer at fixture scale
+        # so the regression does not allocate a multi-GB model in CI.
+        requested_sizes.append(kwargs["max_shard_size"])
+        for name, expected in memory_experts.items():
+            torch.testing.assert_close(self.state_dict()[name], expected, rtol=0, atol=0)
+        original_save(self, directory, **{**kwargs, "max_shard_size": "5KB"})
+
+    monkeypatch.setattr(PreTrainedModel, "save_pretrained", save_at_fixture_scale)
+    hf_overlay.overlay_consolidated_onto_hf(str(checkpoint), str(base), str(out))
+    if single_file_base:
+        assert not (base / hf_overlay.INDEX_FILE).exists(), "direct overlay must not modify its single-file base"
+        # The separate materializer verifier retains its indexed-base contract.
+        hf_overlay.ensure_hf_shard_index(str(base))
+    hf_overlay.sync_sidecars(str(base), str(out))
+    report = hf_overlay.verify_with_torch(str(out), str(base), str(checkpoint / "model.pt"))
+    index = json.loads((out / hf_overlay.INDEX_FILE).read_text())["weight_map"]
+    assert requested_sizes == ["5GB"]
+    assert len(set(index.values())) > 1
+    assert report["bitwise_equal_tensors"] == len(state)
+    assert report["tensors_moved_vs_base"] == 1
+    assert report["processor_identity"] == "equal"
+    if moe:
+        for name, expected in canonical_experts.items():
+            saved = load_file(out / index[name])[name]  # [2,D,2I] / [2,I,D]
+            torch.testing.assert_close(saved, expected, rtol=0, atol=0)
+        raw_native = {name: value.transpose(1, 2) for name, value in canonical_experts.items()}  # each [2,B,A]
+        hf_overlay.rewrite_expert_shards(str(out), raw_native)
+        with pytest.raises(hf_overlay.ConversionError, match="expert .* shape"):
+            hf_overlay.verify_with_torch(str(out), str(base), str(checkpoint / "model.pt"))
+
+
+def test_dense_overlay_bounds_shards_and_verifies_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _overlay_bounds_shards_and_verifies_checkpoint(tmp_path, monkeypatch, "dense")
+
+
+@pytest.mark.parametrize("checkpoint_layout", ["hf_input_first", "native_output_first"])
+def test_moe_overlay_bounds_shards_and_verifies_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, checkpoint_layout: str
+) -> None:
+    _overlay_bounds_shards_and_verifies_checkpoint(tmp_path, monkeypatch, checkpoint_layout)
 
 
 def test_maybe_transpose_expert_known_answers() -> None:
@@ -139,3 +257,43 @@ def test_load_consolidated_state_dict_reads_the_open_file_not_the_path(
     assert torch.equal(loaded, torch.full((2,), 1.0, dtype=torch.bfloat16)), "the open file's bytes, not the path's"
     assert torch.equal(by_path, torch.full((2,), 2.0, dtype=torch.bfloat16)), "loading by path reads the path"
     assert float(loaded.sum()) == 2.0, "the loaded tensors stay readable after the file object is closed"
+
+
+def test_fused_expert_base_projection_refuses_ambiguous_shapes(tmp_path: Path) -> None:
+    from safetensors.torch import save_file
+
+    gate = "model.language_model.layers.0.mlp.experts.gate_up_proj"
+    down = "model.language_model.layers.0.mlp.experts.down_proj"
+    canonical = {gate: torch.zeros(2, 3, 8), down: torch.zeros(2, 4, 3)}  # [2,D,2I], [2,I,D]
+    shard = "model.safetensors"
+    save_file(canonical, tmp_path / shard)
+    (tmp_path / hf_overlay.INDEX_FILE).write_text(json.dumps({"weight_map": dict.fromkeys(canonical, shard)}))
+    with pytest.raises(hf_overlay.ConversionError, match="mixed layouts"):
+        hf_overlay.hf_expert_tensors({gate: canonical[gate], down: canonical[down].transpose(1, 2)}, str(tmp_path))
+    with pytest.raises(hf_overlay.ConversionError, match="is not base"):
+        hf_overlay.hf_expert_tensors({gate: torch.zeros(2, 5, 6), down: canonical[down]}, str(tmp_path))
+    square = {gate: torch.arange(32).reshape(2, 4, 4).float()}  # [2,4,4], no orientation anchor
+    save_file(square, tmp_path / shard)
+    (tmp_path / hf_overlay.INDEX_FILE).write_text(json.dumps({"weight_map": dict.fromkeys(square, shard)}))
+    with pytest.raises(hf_overlay.ConversionError, match="no non-square"):
+        hf_overlay.hf_expert_tensors(square, str(tmp_path))
+
+
+def test_fused_expert_projection_requires_only_the_checkpoints_own_subtrees(tmp_path: Path) -> None:
+    """Qwen3.5/3.6 bases carry fused ``mtp.*`` experts that Transformers never builds, so a trained HF state lacks them."""
+    from safetensors.torch import save_file
+
+    gate = "model.language_model.layers.0.mlp.experts.gate_up_proj"
+    down = "model.language_model.layers.0.mlp.experts.down_proj"
+    mtp_down = "mtp.layers.0.mlp.experts.down_proj"
+    base = {gate: torch.zeros(2, 3, 8), down: torch.zeros(2, 4, 3), mtp_down: torch.zeros(2, 4, 3)}  # [2,D,2I], [2,I,D]
+    save_file(base, tmp_path / "model.safetensors")
+    (tmp_path / hf_overlay.INDEX_FILE).write_text(json.dumps({"weight_map": dict.fromkeys(base, "model.safetensors")}))
+    trained = {gate: torch.ones(2, 8, 3), down: torch.ones(2, 3, 4), "lm_head.weight": torch.ones(5, 3)}
+    projected = hf_overlay.hf_expert_tensors(trained, str(tmp_path))
+    assert sorted(projected) == [down, gate]
+    assert tuple(projected[gate].shape) == (2, 3, 8) and tuple(projected[down].shape) == (2, 4, 3)
+    with pytest.raises(hf_overlay.ConversionError, match=r"missing=\['model.language_model.layers.0.mlp.experts.down"):
+        hf_overlay.hf_expert_tensors({gate: trained[gate]}, str(tmp_path))
+    with pytest.raises(hf_overlay.ConversionError, match=r"missing=\['mtp.layers.0.mlp.experts.down_proj'\]"):
+        hf_overlay.hf_expert_tensors({**trained, "mtp.fc.weight": torch.ones(3, 6)}, str(tmp_path))

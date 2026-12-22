@@ -376,7 +376,9 @@ def build_sim_auto_manifest(
             "clean_pass_causality": _value(replay, "clean_pass_causality"),
             "attention_scope": _value(replay, "multiview_attention_scope"),
             "cross_view_past_window_seconds": float(window),
-            "deduplicate_cross_view": _value(replay, "deduplicate_cross_view"),
+            # The artifact keeps this planner field. Replay counts every visible key once, so current configs no
+            # longer carry it; a saved student trained with it False double-counted keys and is rejected below.
+            "deduplicate_cross_view": _value(replay, "deduplicate_cross_view", True),
             "lidar_attends_captions": bool(_value(mask, "lidar_attends_captions", True)),
         },
         "prompt": {

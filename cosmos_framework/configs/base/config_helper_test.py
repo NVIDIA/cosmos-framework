@@ -12,6 +12,15 @@ import pytest
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
 
+def test_missing_framework_module_is_not_an_optional_dependency() -> None:
+    from cosmos_framework.configs.base import config
+
+    missing = ModuleNotFoundError(name=f"{config.__name__}.missing")
+    assert config.missing_third_party_dependency(missing) is None
+    optional = ModuleNotFoundError(name="third_party_package.submodule")
+    assert config.missing_third_party_dependency(optional) == "third_party_package"
+
+
 @pytest.fixture
 def config_package(tmp_path: Path) -> Path:
     package = tmp_path / "sample_configs"

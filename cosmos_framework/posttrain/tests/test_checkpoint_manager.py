@@ -29,7 +29,12 @@ from cosmos_framework.posttrain.checkpoint import (
     resolve_resume,
     save_components,
 )
-from cosmos_framework.posttrain.checkpoint.archive.marker import ARCHIVE_RECORD, marker_covers, read_marker
+from cosmos_framework.posttrain.checkpoint.archive.marker import (
+    ARCHIVE_RECORD,
+    marker_covers,
+    read_marker,
+    write_marker,
+)
 from cosmos_framework.posttrain.checkpoint.artifact import (
     CHECKPOINT_ARTIFACT_MANIFEST,
     read_local_artifact_manifest,
@@ -226,7 +231,7 @@ def test_manager_is_the_single_direct_checkpoint_policy_gate(
             "backend": "object_store",
             "bucket": "primary",
             "prefix": "run/checkpoints",
-            "credentials": "credentials/<credential>.secret",
+            "credentials": "credentials/<primary>.secret",
         },
     }
     values.update(override)
@@ -245,7 +250,7 @@ def test_manager_resolves_component_and_optimizer_retention_defaults() -> None:
             "backend": "object_store",
             "bucket": "primary",
             "prefix": "run/checkpoints",
-            "credentials": "credentials/<credential>.secret",
+            "credentials": "credentials/<primary>.secret",
         },
     )
 
@@ -631,6 +636,131 @@ def test_external_pending_copy_promotes_atomically_and_is_reusable(
     torch.save({"iter": 1, "validation": {"pending_step": None}}, target / "trainer.pt")
     with pytest.raises(FileExistsError, match="refusing to overwrite pre-existing checkpoint target"):
         prepare_external_checkpoint_copy(str(source), str(target))
+
+
+def _without_renameat2(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Lustre: renameat2(RENAME_NOREPLACE) is rejected for directories, so the POSIX rename fallback is taken."""
+    from cosmos_framework.posttrain.checkpoint import external_copy, io
+
+    def unsupported(_source: str, target: str) -> None:
+        raise OSError(
+            errno.ENOTSUP, "atomic no-replace directory rename is unsupported by this kernel or filesystem", target
+        )
+
+    monkeypatch.setattr(io, "_renameat2_noreplace", unsupported)
+    monkeypatch.setattr(external_copy, "_rename_directory_noreplace", io.rename_directory_noreplace)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_noreplace_rename_falls_back_to_posix_rename_where_the_kernel_primitive_is_unsupported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lustre rejects renameat2(RENAME_NOREPLACE) for directories: plain rename(2) replaces only an EMPTY target
+    directory (never a checkpoint) and fails with EEXIST/ENOTEMPTY on anything else, the source left in place."""
+    from cosmos_framework.posttrain.checkpoint import io
+
+    _without_renameat2(monkeypatch)
+    source = tmp_path / "staging"
+    source.mkdir()
+    (source / "trainer.pt").write_bytes(b"t")
+    target = tmp_path / "iter_000000001"
+    io.rename_directory_noreplace(str(source), str(target))
+    assert (target / "trainer.pt").is_file() and not source.exists()
+
+    other = tmp_path / "staging2"
+    other.mkdir()
+    (other / "trainer.pt").write_bytes(b"u")
+    with pytest.raises(OSError) as raised:
+        io.rename_directory_noreplace(str(other), str(target))
+    assert raised.value.errno in (errno.EEXIST, errno.ENOTEMPTY)
+    assert (other / "trainer.pt").is_file() and (target / "trainer.pt").read_bytes() == b"t"
+    assert not io.is_empty_directory(str(target)) and not io.is_empty_directory(str(target / "trainer.pt"))
+
+    empty = tmp_path / "iter_000000002"
+    empty.mkdir()
+    assert io.is_empty_directory(str(empty))
+    io.rename_directory_noreplace(str(other), str(empty))
+    assert (empty / "trainer.pt").read_bytes() == b"u" and not other.exists()
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("kernel_primitive", [True, False], ids=["renameat2", "posix_rename_fallback"])
+def test_external_copy_treats_an_empty_target_as_absent_and_promotes_over_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kernel_primitive: bool
+) -> None:
+    """An empty target directory is not a checkpoint: preparation stages past it without touching it, and the
+    promotion's rename replaces it on both paths (the kernel primitive refuses even an empty target, so the helper
+    replaces it with the plain rename); a target that disappears between the two makes no difference."""
+    from cosmos_framework.posttrain.checkpoint import external_copy, io
+
+    if kernel_primitive:
+        monkeypatch.setattr(external_copy, "_rename_directory_noreplace", io.rename_directory_noreplace)
+    else:
+        _without_renameat2(monkeypatch)
+    checkpoint_source = tmp_path / "old" / "checkpoints" / "iter_000000002"
+    _save_complete_training_checkpoint(checkpoint_source, value=2)
+    for name, vanishes in (("a", False), ("b", True)):
+        target = tmp_path / name / "checkpoints" / "iter_000000002"
+        target.mkdir(parents=True)
+        plan = prepare_external_checkpoint_copy(str(checkpoint_source), str(target))
+        assert plan.staging_dir is not None and target.is_dir(), "left alone, not removed"
+        save_components(
+            plan.staging_dir,
+            {"model": {"weight": torch.ones(1)}, "optim": {"step": 2}, "trainer": {"iter": 2}},  # [1]
+            update_latest=False,
+        )
+        if vanishes:
+            target.rmdir()  # a peer cleaned it up between preparation and promotion
+        promote_external_checkpoint_copy(plan)
+        assert target.is_dir() and not Path(plan.staging_dir).exists()
+        assert load_component(str(target), "trainer") == {"iter": 2}
+        assert (target.parent / "latest_checkpoint.txt").read_text().strip() == target.name
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_external_copy_promotion_reuses_a_matching_copy_a_peer_promoted_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two attempts stage the same immutable source into one target; the second rename fails (ENOTEMPTY on the POSIX
+    fallback, EEXIST with the kernel primitive) and, the target being an exact copy of the same source, the loser
+    discards only its own staging directory and reuses the target. A target holding something else is refused."""
+    _without_renameat2(monkeypatch)
+    checkpoint_source = tmp_path / "old" / "checkpoints" / "iter_000000003"
+    _save_complete_training_checkpoint(checkpoint_source, value=3)
+    target = tmp_path / "new" / "checkpoints" / "iter_000000003"
+    first = prepare_external_checkpoint_copy(str(checkpoint_source), str(target))
+    second = prepare_external_checkpoint_copy(str(checkpoint_source), str(target))
+    assert first.staging_dir and second.staging_dir and first.staging_dir != second.staging_dir
+    for plan in (first, second):
+        save_components(
+            plan.staging_dir,
+            {"model": {"weight": torch.tensor([3])}, "optim": {"step": 3}, "trainer": {"iter": 3}},  # [1]
+            update_latest=False,
+        )
+    promote_external_checkpoint_copy(second)  # the peer wins
+    promote_external_checkpoint_copy(first)  # ENOTEMPTY, then the match: reuse
+    assert not Path(first.staging_dir).exists() and not Path(second.staging_dir).exists()
+    assert load_component(str(target), "trainer") == {"iter": 3}
+
+    # A different source promoted into the same name is not a match: refused, this attempt's staging kept.
+    other_source = tmp_path / "other" / "checkpoints" / "iter_000000003"
+    _save_complete_training_checkpoint(other_source, value=4)
+    third = prepare_external_checkpoint_copy(
+        str(other_source), str(tmp_path / "new" / "checkpoints" / "iter_000000003x")
+    )
+    assert third.staging_dir is not None
+    save_components(
+        third.staging_dir,
+        {"model": {"weight": torch.tensor([4])}, "optim": {"step": 4}, "trainer": {"iter": 4}},  # [1]
+        update_latest=False,
+    )
+    os.rename(str(target), str(tmp_path / "new" / "checkpoints" / "iter_000000003x"))  # a peer took the name
+    with pytest.raises(FileExistsError, match="refusing to overwrite checkpoint target"):
+        promote_external_checkpoint_copy(third)
+    assert Path(third.staging_dir).is_dir()
 
 
 @pytest.mark.L0
@@ -1343,23 +1473,27 @@ def test_async_thread_launch_failure_is_converged_and_leaves_no_slot(
 
 @pytest.mark.L0
 @pytest.mark.CPU
+@pytest.mark.parametrize("cuda_initialized", [False, True])
 def test_dcp_component_waits_for_prior_async_archive_retention(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    cuda_initialized: bool,
 ) -> None:
-    """The shared DCP primitive drains older archive/retention before writing a component."""
+    """Drain prior writers and release CUDA cache before DCP's NCCL allocation, without initializing CUDA."""
     import torch.distributed.checkpoint as dcp
 
     from cosmos_framework.posttrain.checkpoint import save_component_dcp, worker
 
     events: list[str] = []
     monkeypatch.setattr(worker, "wait_for_pending", lambda: events.append("wait"))
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: cuda_initialized)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty_cache"))
     monkeypatch.setattr(dcp, "save", lambda *_args, **_kwargs: events.append("save"))
 
     state = {"w": torch.ones(1)}  # [1]
     save_component_dcp(str(tmp_path / "iter_000002"), "model", state)
 
-    assert events == ["wait", "save"]
+    assert events == (["wait", "empty_cache", "save"] if cuda_initialized else ["wait", "save"])
 
 
 @pytest.mark.L0
@@ -1410,17 +1544,22 @@ def test_prune_local_iterations_keeps_newest_and_gates_on_upload(tmp_path):
     # No upload gate: oldest two entire dirs go, newest two stay.
     prune_local_iterations(str(root), 2)
     assert sorted(d.name for d in root.iterdir() if d.is_dir()) == ["iter_000003", "iter_000004"]
-    # With require_uploaded: un-marked dirs are NEVER deleted (only copy protection)...
+    # With an archive: un-marked dirs are NEVER deleted (only copy protection), and neither are dirs whose
+    # marker is a legacy one or names another destination (a run that shared its prefix)...
+    upload = {"bucket": "b", "prefix": "p/checkpoints", "credentials": _write_credentials(tmp_path / "c.json")}
     save_components(str(root / "iter_000005"), {"model": {"w": torch.zeros(1)}})
-    prune_local_iterations(str(root), 1, require_uploaded=True)
+    (root / "iter_000003" / ".uploaded").write_text("bucket\n")
+    elsewhere = {"kind": "object_store", "endpoint_authority": "storage.example.test", "bucket": "b"}
+    write_marker(str(root / "iter_000004"), destination={**elsewhere, "prefix": "q/checkpoints/iter_000004"}, files={})
+    prune_local_iterations(str(root), 1, upload=upload)
     assert sorted(d.name for d in root.iterdir() if d.is_dir()) == [
         "iter_000003",
         "iter_000004",
         "iter_000005",
     ]
-    # ...and marked ones are.
-    (root / "iter_000003" / ".uploaded").write_text("bucket\n")
-    prune_local_iterations(str(root), 1, require_uploaded=True)
+    # ...and the completion marker of this destination releases one.
+    write_marker(str(root / "iter_000003"), destination={**elsewhere, "prefix": "p/checkpoints/iter_000003"}, files={})
+    prune_local_iterations(str(root), 1, upload=upload)
     assert sorted(d.name for d in root.iterdir() if d.is_dir()) == ["iter_000004", "iter_000005"]
 
 
@@ -1434,7 +1573,8 @@ def test_save_with_upload_marks_and_prunes(tmp_path, monkeypatch):
     pushed = []
     monkeypatch.setattr(
         "cosmos_framework.posttrain.utils.object_store.upload_prefix",
-        lambda src, bucket, prefix, credentials=None: pushed.append((src, bucket, prefix)) or 1,
+        lambda src, bucket, prefix, credentials=None, overwrite=False: pushed.append((src, bucket, prefix, overwrite))
+        or 1,
     )
     root = tmp_path / "checkpoints"
     up = {"bucket": "b", "prefix": "p/checkpoints", "credentials": _write_credentials(tmp_path / "c.json")}
@@ -1446,6 +1586,7 @@ def test_save_with_upload_marks_and_prunes(tmp_path, monkeypatch):
             upload=up,
         )
     assert len(pushed) == 3 and pushed[-1][2] == "p/checkpoints/iter_000003"
+    assert all(overwrite for *_, overwrite in pushed), "a full checkpoint archive skips no object"
     dirs = sorted(d.name for d in root.iterdir() if d.is_dir())
     assert dirs == ["iter_000003"], f"older uploaded dirs should be pruned, got {dirs}"
     assert (root / "iter_000003" / ".uploaded").is_file()
@@ -1472,9 +1613,9 @@ def test_failed_upload_gates_optimizer_retention(tmp_path: Path, monkeypatch: py
 
     uploads = 0
 
-    def _upload(src: str, bucket: str, prefix: str, credentials: str | None = None) -> int:
+    def _upload(src: str, bucket: str, prefix: str, credentials: str | None = None, overwrite: bool = False) -> int:
         nonlocal uploads
-        del src, bucket, prefix, credentials
+        del src, bucket, prefix, credentials, overwrite
         uploads += 1
         if uploads == 1:
             raise OSError("archive unavailable")
@@ -1579,10 +1720,10 @@ def test_localize_ckpt_s3_and_local(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         checkpoint_root=str(tmp_path / "checkpoints"),
         resume_checkpoint=None,
     )
-    out = lifecycle.localize_init_from("s3://bkt/ckpts/iter_000000100/model")
-    assert out == str(tmp_path / "cache" / "bkt" / "ckpts" / "iter_000000100" / "model")
-    assert calls == [("bkt", "ckpts/iter_000000100/model", out)]
-    assert lifecycle.localize_init_from("/path/to/shared-storage") == "/path/to/shared-storage"
+    out = lifecycle.localize_init_from("s3://bucket/ckpts/iter_000000100/model")
+    assert out == str(tmp_path / "cache" / "bucket" / "ckpts" / "iter_000000100" / "model")
+    assert calls == [("bucket", "ckpts/iter_000000100/model", out)]
+    assert lifecycle.localize_init_from("/path/to/local/checkpoint") == "/path/to/local/checkpoint"
 
 
 @pytest.mark.L0
@@ -1811,3 +1952,90 @@ def test_manager_samples_host_memory_at_every_save_and_at_finalize(
     monkeypatch.setenv("RANK", "1")
     manager_module._log_host_memory("checkpoint finalize")
     assert logged[-1] == ("checkpoint finalize", logging.DEBUG)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_full_checkpoint_archive_replaces_a_same_size_object_and_marks_last(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A same-size object already at the destination (another run's, an older attempt's) is uploaded over, never
+    skipped; the marker, written once every object is up, is the completion marker retention trusts."""
+    from cosmos_framework.posttrain.checkpoint.archive.publisher import archive_checkpoint
+    from cosmos_framework.posttrain.utils import object_store
+
+    iter_dir = tmp_path / "checkpoints" / "iter_000001"
+    _save_complete_training_checkpoint(iter_dir, value=1)
+    client = FakeS3Client()
+    monkeypatch.setattr(object_store, "build_s3_client", lambda _credentials: client)
+    monkeypatch.setattr(object_store, "_transfer_config", lambda: object())
+    upload = {
+        "bucket": "archive",
+        "prefix": "run-a/checkpoints",
+        "credentials": _write_credentials(tmp_path / "s.json"),
+    }
+    model = (iter_dir / "model.pt").read_bytes()
+    stranger = bytes(byte ^ 0xFF for byte in model)
+    client.plant("run-a/checkpoints/iter_000001/model.pt", stranger)
+
+    archive_checkpoint(str(iter_dir), upload)
+
+    assert client.objects["run-a/checkpoints/iter_000001/model.pt"][0] == model
+    marker = read_marker(str(iter_dir))
+    assert marker is not None and marker.destination["prefix"] == "run-a/checkpoints/iter_000001"
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_two_publishers_of_the_same_latest_pointer_do_not_share_a_temporary(tmp_path: Path) -> None:
+    """The winner of an external-copy promotion and the peer that reuses it both publish the pointer; each writes its
+    own same-directory temporary, so a temporary another publisher is still writing is neither reused nor consumed."""
+    from cosmos_framework.posttrain.checkpoint.io import LATEST_FILE, update_latest
+
+    root = tmp_path / "checkpoints"
+    target = root / "iter_000000007"
+    target.mkdir(parents=True)
+    other_publisher = root / f"{LATEST_FILE}.tmp"
+    other_publisher.write_text("iter_000000006\n")  # the old shared name, mid-write by another publisher
+    update_latest(str(target))
+    update_latest(str(target))  # the peer publishing the identical checkpoint
+    assert (root / LATEST_FILE).read_text().strip() == "iter_000000007"
+    assert other_publisher.read_text() == "iter_000000006\n", "another publisher's temporary is left alone"
+    assert [p.name for p in root.iterdir() if p.name != LATEST_FILE and p.is_file()] == [other_publisher.name], (
+        "no temporary of our own is left behind"
+    )
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_latest_dir_falls_back_when_the_pointer_names_an_incomplete_directory(tmp_path: Path) -> None:
+    """A rewrite retires the pointed directory's witness (or leaves the writer's saving mark) before its new control
+    tail commits: a stop in that gap must not make `resume=auto` take the half-replaced directory over the previous
+    complete checkpoint."""
+    from cosmos_framework.posttrain.checkpoint.io import (
+        FRAMEWORK_SAVING_MARKER,
+        LATEST_FILE,
+        REWRITE_MARKER,
+        latest_dir,
+    )
+
+    root = tmp_path / "checkpoints"
+    for name in ("iter_000000004", "iter_000000006"):
+        (root / name / "model").mkdir(parents=True)
+        (root / name / "trainer.pt").write_bytes(b"t")
+    (root / LATEST_FILE).write_text("iter_000000006\n")
+    assert latest_dir(str(root)) == str(root / "iter_000000006")
+    (root / "iter_000000006" / "trainer.pt").unlink()  # witness retired for a rewrite ...
+    (root / "iter_000000006" / REWRITE_MARKER).write_text("{}")  # ... which leaves the rewrite mark
+    assert latest_dir(str(root)) == str(root / "iter_000000004")
+    (root / "iter_000000006" / REWRITE_MARKER).unlink()
+    (root / "iter_000000006" / "trainer.pt").write_bytes(b"t")
+    (root / "iter_000000006" / FRAMEWORK_SAVING_MARKER).write_text("{}")  # shards still landing
+    assert latest_dir(str(root)) == str(root / "iter_000000004")
+    (root / "iter_000000006" / FRAMEWORK_SAVING_MARKER).unlink()
+    assert latest_dir(str(root)) == str(root / "iter_000000006")
+    # A model-only save the pointer names is taken as before: no witness, but no rewrite in progress either.
+    (root / "iter_000000008").mkdir()
+    (root / "iter_000000008" / "model.pt").write_bytes(b"m")
+    (root / LATEST_FILE).write_text("iter_000000008\n")
+    assert latest_dir(str(root)) == str(root / "iter_000000008")

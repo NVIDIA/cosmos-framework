@@ -844,7 +844,6 @@ def _window_caption_chunks(sample: Any) -> list[Any] | None:
         first_only=False,
         generated_frame_count=None,
         first_chunk_may_start_late=True,
-        caption_text_field=multiview.caption_text_field,
         caption_style=multiview.caption_style,
         first_caption_paragraph_only=multiview.first_caption_paragraph_only,
     )
@@ -1014,7 +1013,6 @@ def _caption_covered_openings(sample: Any, span: int) -> Callable[[int], bool] |
         first_only=False,
         generated_frame_count=None,
         first_chunk_may_start_late=True,
-        caption_text_field=multiview.caption_text_field,
         caption_style=multiview.caption_style,
         first_caption_paragraph_only=multiview.first_caption_paragraph_only,
     )
@@ -1038,6 +1036,9 @@ def training_window_start(sample: Any) -> int:
     30 fps clock (``30 // 20`` = 1 frame for the ARS 620), then the smallest lag, then the earliest frame. The front
     archive's scans rank the openings even when the request leaves the front out, as training aligns on the front before
     it selects a radar subset. Without a sweep grid the candidates are every source frame; without front scans, the first.
+    A front + corner request (:func:`measured_front_scan_times`) times its scans by their measured positions, so it
+    skips the lag rule: the window opens on the earliest fitting sweep whose kept window (opening through its last
+    source frame, camera stride included) holds a front scan.
     """
     lidar = getattr(sample, "lidar", None)
     radar = getattr(sample, "radar", None)
@@ -1105,17 +1106,27 @@ def training_window_start(sample: Any) -> int:
         )
     if not scan_ids:
         return int(fitting[0])
+    measured_times = measured_front_scan_times(sample)
     best: tuple[int, int] | None = None  # (lag, frame)
-    for frame_id in fitting:
+    for frame_id in sorted(fitting) if measured_times else fitting:
         first_scan = next((scan for scan in scan_ids if scan >= frame_id), None)
         if first_scan is None:
             continue
+        if measured_times:
+            # Each scan carries its own time, so the window opens on the camera / LiDAR clock (the earliest fitting
+            # sweep whose kept window holds a front scan), with no one-frame lag limit. A first scan past the window's
+            # last source frame leaves the window without a front scan: try the next fitting opening.
+            if first_scan > frame_id + span:
+                continue
+            return int(frame_id)
         lag = first_scan - frame_id
         if lag <= MAX_FRONT_RADAR_OPENING_LAG and (best is None or (lag, frame_id) < best):
             best = (lag, frame_id)
     if best is None:
         raise ValueError(
-            "no LiDAR sweep frame has a front radar scan within one source frame; set multiview.source_frame_start"
+            "no fitting LiDAR sweep frame opens a window that holds a front radar scan; set multiview.source_frame_start"
+            if measured_times
+            else "no LiDAR sweep frame has a front radar scan within one source frame; set multiview.source_frame_start"
         )
     return int(best[1])
 
@@ -1138,6 +1149,47 @@ def generated_radar_sensors(radar: Any) -> list[str]:
     if names:
         return list(names)
     return [FRONT_SENSOR_NAME, *(DEFAULT_SURROUND_SENSORS if getattr(radar, "surround", None) is not None else ())]
+
+
+def measured_front_scan_times(sample: Any) -> bool:
+    """Whether the request generates the front and at least one corner, as Auto V2 training does by default.
+
+    Such a request places the front's scans by their measured times (like the corners') and opens its window on the
+    camera / LiDAR clock; front-only and corner-only requests keep the radar-grid placement and the one-frame
+    front-lag limit.
+    """
+    radar = getattr(sample, "radar", None)
+    if radar is None or getattr(radar, "surround", None) is None:
+        return False
+    names = generated_radar_sensors(radar)
+    return FRONT_RADAR_NAME in names and len(names) > 1
+
+
+def load_front_scan_seconds(
+    control_path: str | Path, *, num_camera_frames: int, first_camera_frame_id: int
+) -> torch.Tensor:
+    """The front scans' measured times ``[T]`` (seconds from ``first_camera_frame_id`` on the source clock).
+
+    The scans are those :func:`load_radar_transfer_control` reads for the same window, in the same order, timed by the
+    one formula the corners and training use (``scan_seconds_from_camera_frames``).
+    """
+    from cosmos_framework.data.tokenizer.radar.preprocessing import (
+        load_radar_bev_bytes,
+        load_radar_bev_manifest,
+        scan_video_frames_for_camera_window,
+    )
+    from cosmos_framework.datasets.generator.multiview.surround_radar import (
+        scan_seconds_from_camera_frames,
+    )
+    from cosmos_framework.runtime.io.tokenizer.radar_paths import s3_backend_args
+
+    manifest = load_radar_bev_manifest(load_radar_bev_bytes(str(control_path), backend_args=s3_backend_args()))
+    video_frames = scan_video_frames_for_camera_window(
+        manifest,
+        min_camera_frame_id=first_camera_frame_id,
+        max_camera_frame_id=first_camera_frame_id + num_camera_frames - 1,
+    )
+    return scan_seconds_from_camera_frames(video_frames, float(first_camera_frame_id))
 
 
 def rig_geometry_from_rig_file(
@@ -1231,6 +1283,8 @@ def _radar_stream(
     surround_clips: list[Any] | None,
     device: str | torch.device,
     sensors: Sequence[str] | None = None,
+    front_scan_seconds: torch.Tensor | None = None,  # [T]
+    first_camera_frame_id: float | None = None,
 ) -> tuple[list[torch.Tensor], dict[str, object], dict[str, Any]]:
     """The radar items, their per-item batch rows and the plan fields of a joint batch.
 
@@ -1238,6 +1292,8 @@ def _radar_stream(
     (``surround_radar.surround_radar_items``, the training formatter's layout), every target zeros (it is generated), the
     model's ``A'`` and measured scan times per item, then the generated ``sensors`` selected in their order with their rig
     sensor ids as slots, exactly as training's ``SelectRadarSensors`` does (a selection may leave the front out).
+    ``front_scan_seconds`` (with ``first_camera_frame_id``) are the front's measured scan times, as for
+    ``surround_radar_items``; None keeps the front on the radar grid.
     """
     items = [radar_control.to(device=device), torch.zeros_like(radar_control).to(device=device)]
     rows: dict[str, object] = {}
@@ -1255,7 +1311,12 @@ def _radar_stream(
     if radar_ambiguity is None:
         raise ValueError("Surround radar needs the front radar's per-scan Doppler ambiguity (a radar_bev .tar control)")
     grouped = surround_radar_items(
-        [items[0].cpu(), items[1].cpu()], radar_ambiguity[0].cpu(), scan_ids.cpu(), surround_clips
+        [items[0].cpu(), items[1].cpu()],
+        radar_ambiguity[0].cpu(),
+        scan_ids.cpu(),
+        surround_clips,
+        front_scan_seconds=front_scan_seconds,
+        first_camera_frame_id=first_camera_frame_id,
     )
     stream = [
         item.float().to(device=device) if index % RADAR_ITEMS_PER_SENSOR == 0 else torch.zeros_like(item, device=device)
@@ -1481,6 +1542,8 @@ def build_joint_cam_radar_batch(
     radar_attends_captions: bool | None = None,
     surround_clips: list[Any] | None = None,
     radar_sensors: Sequence[str] | None = None,
+    front_scan_seconds: torch.Tensor | None = None,  # [T_radar]
+    first_camera_frame_id: float | None = None,
 ) -> dict[str, object]:
     """``build_joint_cam_radar_batch`` (:3628): ``video=[ctrl,target]``, ``radar=[ctrl,target]``.
 
@@ -1490,7 +1553,9 @@ def build_joint_cam_radar_batch(
     ``camera_view_ids`` are the cameras' physical rig IDs, required by a checkpoint with learned view embeddings, as for
     camera + LiDAR (training carries them on every radar sample as ``view_indices_selection``).
     ``radar_attends_captions`` is the request's radar caption rule (``radar.attends_captions``), written to the plan; None
-    keeps the model's rule.
+    keeps the model's rule. ``front_scan_seconds`` ``[T]`` with ``first_camera_frame_id`` are the front's measured scan
+    times for a surround request that keeps the front and a corner (:func:`measured_front_scan_times`); None keeps the
+    front on the radar grid.
     """
     camera = build_joint_camera_items(
         camera_control,
@@ -1519,7 +1584,14 @@ def build_joint_cam_radar_batch(
         device=device,
     )
     radar_items, radar_rows, radar_plan = _radar_stream(
-        radar_control, radar_ambiguity, scan_ids, surround_clips, device, sensors=radar_sensors
+        radar_control,
+        radar_ambiguity,
+        scan_ids,
+        surround_clips,
+        device,
+        sensors=radar_sensors,
+        front_scan_seconds=front_scan_seconds,
+        first_camera_frame_id=first_camera_frame_id,
     )
     batch["radar"] = radar_items
     batch["radar_frame_indices"] = scan_ids.unsqueeze(0).to(device=device)
@@ -1577,6 +1649,8 @@ def build_joint_cam_lidar_radar_batch(
     radar_attends_captions: bool | None = None,
     surround_clips: list[Any] | None = None,
     radar_sensors: Sequence[str] | None = None,
+    front_scan_seconds: torch.Tensor | None = None,  # [T_radar]
+    first_camera_frame_id: float | None = None,
 ) -> dict[str, object]:
     """``build_joint_cam_lidar_radar_batch`` (:3873): ``video``, ``lidar`` and ``radar`` each ``[ctrl,target]`` on the one
     source-frame clock the two ID tensors index. The tri-sensor recipe does not set training's ``joint_cam_lidar`` flag, so it
@@ -1618,7 +1692,14 @@ def build_joint_cam_lidar_radar_batch(
     )
     batch["lidar"] = [lidar_control.to(device=device), lidar_target.to(device=device)]
     radar_items, radar_rows, radar_plan = _radar_stream(
-        radar_control, radar_ambiguity, scan_ids, surround_clips, device, sensors=radar_sensors
+        radar_control,
+        radar_ambiguity,
+        scan_ids,
+        surround_clips,
+        device,
+        sensors=radar_sensors,
+        front_scan_seconds=front_scan_seconds,
+        first_camera_frame_id=first_camera_frame_id,
     )
     batch["radar"] = radar_items
     # These place each sweep and scan on the camera clock, the only thing tying the three rates to one timeline.

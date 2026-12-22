@@ -8,12 +8,13 @@ window boundaries; it does not import a model, PPO, Torch or Ray.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol, TypedDict
 
 import numpy as np
 
+from cosmos_framework.posttrain.embodied.rollout import RolloutInfo
 from cosmos_framework.posttrain.embodied.sim import SimCapabilities
 
 
@@ -61,6 +62,56 @@ class ChunkSession(Protocol):
 class DecisionRollout(Protocol):
     def act(self, observations: Sequence[Mapping[str, Any]], *, context: dict) -> list[np.ndarray]: ...
     def feedback(self, observations: Sequence[Mapping[str, Any]], *, context: dict) -> None: ...
+
+
+class SeededRollout(Protocol):
+    """A chunk ``Rollout`` whose caller may supply the sampling seed for one request."""
+
+    def act(self, obs_batch: Sequence[Mapping[str, Any]], *, seed: int) -> list[np.ndarray]: ...
+    def describe(self) -> RolloutInfo: ...
+
+
+class EvaluationRollout:
+    """Answer fixed-case evaluation decisions with a chunk rollout at one policy version.
+
+    ``evaluate_episodes`` never sends feedback, so ``feedback`` refuses rather than dropping it.
+    The rollout's ``weight_version`` is what its inference requests carry, so it must equal
+    ``version`` or the result would name weights the model never served. It is checked at
+    construction and again before every delegated request, since ``describe()`` may change.
+
+    Each decision's seed is ``seed_for(context)`` -- e.g. ``WindowEnvironment.evaluation_seed``,
+    keyed by the run seed, case and decision -- never the rollout's own request counter, so one
+    case's actions do not depend on which cases ran before it.
+    """
+
+    def __init__(self, rollout: SeededRollout, *, version: int, seed_for: Callable[[Mapping[str, Any]], int]) -> None:
+        if type(version) is not int or version < 0:
+            raise ValueError(f"evaluation policy version must be a nonnegative integer, got {version!r}")
+        self._rollout = rollout
+        self._version = version
+        self._seed_for = seed_for
+        self._require_served_version()
+
+    def _require_served_version(self) -> None:
+        served = self._rollout.describe().weight_version
+        if type(served) is not int or served != self._version:
+            raise ValueError(
+                f"evaluation policy version {self._version} differs from the rollout's weight_version {served!r}"
+            )
+
+    def describe(self) -> RolloutInfo:
+        return self._rollout.describe()
+
+    def act(self, observations: Sequence[Mapping[str, Any]], *, context: dict) -> list[np.ndarray]:
+        if context["policy_version"] != self._version:
+            raise ValueError(
+                f"evaluation requested policy version {context['policy_version']!r}, this rollout is {self._version}"
+            )
+        self._require_served_version()
+        return self._rollout.act(observations, seed=self._seed_for(context))
+
+    def feedback(self, observations: Sequence[Mapping[str, Any]], *, context: dict) -> None:
+        raise RuntimeError("fixed-case evaluation does not accept environment feedback")
 
 
 class ChunkSimulator(Protocol):

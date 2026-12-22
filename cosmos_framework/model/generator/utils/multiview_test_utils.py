@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import replace
 
 import torch
@@ -15,7 +16,7 @@ from cosmos_framework.model.mot.causal.flex_attention import (
     build_teacher_forcing_multiview_flex_metadata,
 )
 from cosmos_framework.model.mot.attention.multiview_mask import CaptionMaskItem, SensorMaskItem
-from cosmos_framework.model.mot.causal.maskless_attention import ReplayMasklessPlan
+from cosmos_framework.model.mot.causal.cudnn_replay import replay_run_visibility
 from cosmos_framework.model.reasoner.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
 from cosmos_framework.model.reasoner.qwen3_vl.qwen3_vl import Qwen3VLTextRotaryEmbedding, apply_rotary_pos_emb
 from cosmos_framework.model.mot.causal.rolling_kv.rolling_prompt import (
@@ -30,33 +31,14 @@ from cosmos_framework.model.mot.causal.rolling_kv.rolling_replay import (
 SPECIAL: dict[str, int] = {"bos_token_id": 1, "eos_token_id": 2, "start_of_generation": 3, "end_of_generation": 4}
 
 
-def _gathered_weights(plan: ReplayMasklessPlan) -> dict[str, torch.Tensor]:
-    """Expand each test-sized gathered pass to the (query, key) edge multiplicities it addresses."""
-    result: dict[str, torch.Tensor] = {}
-    for partition in plan.passes:
-        if partition.name not in result:
-            result[partition.name] = torch.zeros(plan.q_len, plan.kv_len, dtype=torch.int64)  # [Q,KV]
-        weights = result[partition.name]  # [Q,KV]
-        q_offsets = partition.q_offsets
-        kv_offsets = partition.kv_offsets
-        for index in range(len(q_offsets) - 1):
-            q = partition.q_gather[q_offsets[index] : q_offsets[index + 1]].cpu()  # [Q_group]
-            kv = partition.kv_gather[kv_offsets[index] : kv_offsets[index + 1]].cpu()  # [KV_group]
-            weights[q[:, None], kv[None, :]] += 1  # [Q_group,KV_group]
-    return result
-
-
-def _pass_weights(plan: ReplayMasklessPlan) -> dict[str, torch.Tensor]:
-    """Edge multiplicities per partition; ``same_view`` counts the gapped segments."""
-    result = _gathered_weights(plan)
-    weights = torch.zeros(plan.q_len, plan.kv_len, dtype=torch.int64)  # [Q,KV]
-    for component in plan.gapped.components:
-        for launch in component.launches:
-            for segment in launch.segments:
-                weights[
-                    segment.q_row : segment.q_row + segment.q_len, segment.k_row : segment.k_row + segment.k_len
-                ] += 1
-    return {"same_view": weights, **result}
+def _metadata_weights(
+    metadata: TeacherForcingFlexMetadata, sensor_items: Sequence[Sequence[SensorMaskItem]]
+) -> torch.Tensor:
+    """Expand visible run pairs to the dense, per-token weights used by the CPU oracle."""
+    runs = replay_run_visibility(metadata, sensor_items)
+    query_counts = torch.as_tensor(runs.q_starts).diff().long()
+    key_counts = torch.as_tensor(runs.kv_starts).diff().long()
+    return runs.visibility.repeat_interleave(query_counts, dim=0).repeat_interleave(key_counts, dim=1).long()
 
 
 def _dense_reference(
@@ -71,7 +53,7 @@ def _dense_reference(
     v = v.repeat_interleave(q.shape[2] // v.shape[2], dim=2)  # [1,KV,H,D]
     scores = torch.einsum("bqhd,bkhd->bhqk", q.float(), k.float()) / q.shape[-1] ** 0.5  # [1,H,Q,KV]
     scores = scores + weights.float().log()[None, None]  # [1,H,Q,KV]
-    # Gapped plans give padding queries no keys at all; keep their zeroed rows and gradients finite.
+    # Replay plans give padding queries no keys at all; keep their zeroed rows and gradients finite.
     empty = ~weights.bool().any(-1)[None, None, :, None]  # [1,1,Q,1]
     probabilities = scores.masked_fill(empty, 0.0).softmax(-1).masked_fill(empty, 0.0)  # [1,H,Q,KV]
     output = torch.einsum("bhqk,bkhd->bqhd", probabilities, v.float())  # [1,Q,H,D]

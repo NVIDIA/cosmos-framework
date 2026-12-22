@@ -17,9 +17,11 @@ from typing import TYPE_CHECKING, Annotated, Literal
 import tyro
 
 from cosmos_framework.checkpoint.formats.diffusers import DiffusersSnapshot
+from cosmos_framework.inference.batched_cfg_policy import BatchedCfgMode
 from cosmos_framework.inference.inferencer import Inferencer, validate_pass_options, validate_sampler
 from cosmos_framework.inference.loading.catalog import PUBLIC_MODELS
 from cosmos_framework.inference.loading.catalog import flat_export_base as flat_export_base_of_document
+from cosmos_framework.inference.loading.mot import MoEBackendChoice
 from cosmos_framework.inference.preprocessing.omni_requests import (
     _CHECKPOINTS,
     ModelSize,
@@ -48,7 +50,7 @@ if TYPE_CHECKING:
     from cosmos_framework.contracts.inference import InferenceExecutionPort
 
 
-def _training_inferencer(setup: OmniSetupArgs) -> Inferencer:
+def _training_inferencer(setup: OmniSetupArgs, *, experiment_module: str | None = None) -> Inferencer:
     """Adopt the public checkpoint loader's executor without constructing a second model."""
     import attrs
 
@@ -72,7 +74,9 @@ def _training_inferencer(setup: OmniSetupArgs) -> Inferencer:
         dp_shard_size=setup.dp_shard_size,
         cp_size=setup.cp_size,
         cfgp_size=setup.cfgp_size,
+        ep_size=setup.ep_size,
         ar_post_saturation_mode=setup.ar_post_saturation_mode,
+        device="cuda",
     )
     quantization_config = QuantizationConfig(
         method=setup.quantization_method,
@@ -101,6 +105,7 @@ def _training_inferencer(setup: OmniSetupArgs) -> Inferencer:
             "data_parallel_replicate_degree": setup.dp_replicate_size,
             "context_parallel_shard_degree": setup.cp_size,
             "cfg_parallel_shard_degree": setup.cfgp_size,
+            "expert_parallel_shard_degree": setup.ep_size,
             "vae_load_balance_group_size": 1 if setup.use_separate_pipeline_vision_decode_gpu else replica_size,
         },
         compile_config=attrs.asdict(compile_config),
@@ -115,6 +120,8 @@ def _training_inferencer(setup: OmniSetupArgs) -> Inferencer:
         use_cache_checkpoint=setup.checkpoint_cache_dir is not None,
         cache_checkpoint_rootdir=str(setup.checkpoint_cache_dir or ""),
         load_lidar_tokenizer=setup.sample_overrides.joint_generation is not False,
+        experiment_module=experiment_module,
+        moe_backend=setup.moe_backend,
     )
     executor.pipeline.eval()
     # The checkpoint must load plain Linear parameters before the optional NVFP4 conversion.
@@ -131,6 +138,7 @@ def _training_inferencer(setup: OmniSetupArgs) -> Inferencer:
     owner.dp_shard_size = setup.dp_shard_size
     owner.cp_size = setup.cp_size
     owner.cfgp_size = setup.cfgp_size
+    owner.ep_size = setup.ep_size
     owner.sampler = setup.sampler
     owner.use_torch_compile = setup.use_torch_compile
     owner.use_cuda_graphs = setup.use_cuda_graphs
@@ -153,9 +161,9 @@ def _causal_cache_experiment_overrides(setup: OmniSetupArgs) -> list[str]:
     return overrides
 
 
-def training_inferencer(setup: OmniSetupArgs) -> Inferencer:
+def training_inferencer(setup: OmniSetupArgs, *, experiment_module: str | None = None) -> Inferencer:
     """Build inference from a training recipe through its existing checkpoint loader."""
-    return _training_inferencer(setup)
+    return _training_inferencer(setup, experiment_module=experiment_module)
 
 
 def _published_checkpoint_source(
@@ -200,6 +208,10 @@ def _flat_export_fingerprint(path: Path) -> str:
     return hashlib.sha256("\n".join(parts).encode()).hexdigest()[:16]
 
 
+# Bump when conversion changes for unchanged inputs. Version 2 preserves geometry caption metadata.
+_FLAT_EXPORT_CACHE_VERSION = 2
+
+
 def _diffusers_from_flat_export(
     setup: OmniSetupArgs | OmniSetupOverrides,
     source: str | Path,
@@ -236,9 +248,8 @@ def _diffusers_from_flat_export(
         )
     base = DiffusersSnapshot.from_pretrained(public, revision=revision, local_files_only=local_files_only).path
     root = Path(setup.checkpoint_cache_dir or Path.home() / ".cache/cosmos-framework/checkpoints").expanduser()
-    digest = hashlib.sha256(f"{path.resolve()}|{base.resolve()}|{_flat_export_fingerprint(path)}".encode()).hexdigest()[
-        :16
-    ]
+    key = f"{_FLAT_EXPORT_CACHE_VERSION}|{path.resolve()}|{base.resolve()}|{_flat_export_fingerprint(path)}"
+    digest = hashlib.sha256(key.encode()).hexdigest()[:16]
     output = root / "diffusers" / f"{public.strip('/').replace('/', '--')}-{digest}"
     output.parent.mkdir(parents=True, exist_ok=True)
     with open(output.parent / f"{output.name}.lock", "w") as lock:
@@ -275,6 +286,7 @@ def create_inferencer(
     local_files_only: bool = False,
     executor: InferenceExecutionPort | None = None,
     flat_export_base: str | None = None,
+    experiment_module: str | None = None,
 ) -> Inferencer:
     """Use the original checkpoint-type dispatch for resident and file-based callers.
 
@@ -318,7 +330,8 @@ def create_inferencer(
     if (local_checkpoint / "model").is_dir():
         local_checkpoint = local_checkpoint / "model"
     local_dcp = (local_checkpoint / ".metadata").exists() or any(local_checkpoint.glob("*.distcp"))
-    if checkpoint is None and executor is None and (setup.checkpoint_path.startswith("s3://") or local_dcp):
+    remote_dcp = setup.checkpoint_path.startswith(("s3://", "http://", "https://"))
+    if checkpoint is None and executor is None and (remote_dcp or local_dcp):
         checkpoint = CheckpointOverrides(
             checkpoint_path=setup.checkpoint_path,
             config_file=setup.config_file,
@@ -346,7 +359,11 @@ def create_inferencer(
         _maybe_init_distributed()
         if isinstance(setup, OmniSetupOverrides):
             setup = setup.build_setup()
-        owner = training_inferencer(setup)
+        owner = (
+            training_inferencer(setup, experiment_module=experiment_module)
+            if experiment_module is not None
+            else training_inferencer(setup)
+        )
         owner.parallelism_preset = parallelism_preset
     else:
         # Resolved legacy setups may pin a different repository/subfolder/revision than the public alias.
@@ -387,7 +404,9 @@ def create_inferencer(
             dp_shard_size=setup.dp_shard_size,
             cp_size=setup.cp_size,
             cfgp_size=setup.cfgp_size,
+            ep_size=setup.ep_size,
             fsdp_separate_reasoner_mlp=setup.fsdp_separate_reasoner_mlp,
+            moe_backend=setup.moe_backend,
             sampler=setup.sampler,
             use_torch_compile=setup.use_torch_compile,
             use_cuda_graphs=setup.use_cuda_graphs,
@@ -412,7 +431,7 @@ def run_inference(
     output_dir: Path,
     *,
     checkpoint_path: str | Path = "nvidia/Cosmos3-Nano",
-    credential_path: str = "credentials/gcp_checkpoint.secret",
+    credential_path: str = "credentials/<credential>.secret",
     checkpoint_cache_dir: Path | None = None,
     flat_export_base: str | None = None,
     use_ema_weights: bool = True,
@@ -425,6 +444,7 @@ def run_inference(
     optimize_multiview_raw_pixel_memory: bool | None = None,
     pipeline: InferenceExecutionPort | None = None,
     keep_going: bool = False,
+    resume: bool = False,
     skip_invalid_samples: bool = False,
     guardrails: bool = False,
     offload_guardrail_models: bool = False,
@@ -438,6 +458,7 @@ def run_inference(
     kv_cache_inference_size: int | None = None,
     attention_sink_size: int | None = None,
     cfgp_size: int = 0,
+    ep_size: int = 1,
     enable_cpu_offload: bool = False,
     enable_layerwise_offload: bool = False,
     quantization_method: QuantizationMethod | None = None,
@@ -446,11 +467,12 @@ def run_inference(
     mixed_precision_last_steps: int = 0,
     prefill_text_kv: bool = False,
     fsdp_separate_reasoner_mlp: bool = False,
+    moe_backend: MoEBackendChoice | None = None,
     sampler: Literal["unipc", "edm"] = "unipc",
     max_model_len: int | None = None,
     max_num_seqs: int | None = 1,
     condition_stream_encode: bool = False,
-    use_batched_cfg: bool = False,
+    use_batched_cfg: BatchedCfgMode = "auto",
     use_vae_decode_compile: bool = False,
     use_vae_encode_compile: bool = False,
     use_taehv_super_decoder: bool = False,
@@ -507,6 +529,7 @@ def run_inference(
         kv_cache_inference_size=kv_cache_inference_size,
         attention_sink_size=attention_sink_size,
         cfgp_size=cfgp_size,
+        ep_size=ep_size,
         enable_cpu_offload=enable_cpu_offload,
         enable_layerwise_offload=enable_layerwise_offload,
         quantization_method=quantization_method,
@@ -515,6 +538,7 @@ def run_inference(
         mixed_precision_last_steps=mixed_precision_last_steps,
         prefill_text_kv=prefill_text_kv,
         fsdp_separate_reasoner_mlp=fsdp_separate_reasoner_mlp,
+        moe_backend=moe_backend,
         sampler=sampler,
         use_torch_compile=use_torch_compile,
         use_cuda_graphs=use_cuda_graphs,
@@ -564,6 +588,7 @@ def run_inference(
         sample_overrides=sample_overrides,
         optimize_multiview_raw_pixel_memory=optimize_multiview_raw_pixel_memory,
         keep_going=keep_going,
+        resume=resume,
         skip_invalid_samples=skip_invalid_samples,
         guardrails=guardrails,
         offload_guardrail_models=offload_guardrail_models,
@@ -596,7 +621,7 @@ class InferenceArgs:
     """Output root; a sample's artifacts are written to <name>/ (``<name>/<output index>/`` when ``num_outputs > 1``)."""
     checkpoint_path: str = "nvidia/Cosmos3-Nano"
     """Public model alias, Hugging Face repository ID, local snapshot, or local/S3 training checkpoint."""
-    credential_path: Training[str] = "credentials/gcp_checkpoint.secret"
+    credential_path: Training[str] = "credentials/<credential>.secret"
     """Path to S3 credentials file for remote checkpoint loading."""
     checkpoint_cache_dir: Path | None = None
     """Directory for caching S3 checkpoints and the Diffusers conversion of a flat export (default
@@ -618,6 +643,9 @@ class InferenceArgs:
     local_files_only: bool = False
     keep_going: bool = False
     """If True, record per-sample errors as ``status='error'`` outputs and continue instead of raising them."""
+    resume: bool = False
+    """Reuse verified matching file outputs and retry missing or failed samples. By default, reruns regenerate.
+    Timing runs always execute every pass. With --resume, mismatched or unverified successes require a fresh directory."""
     skip_invalid_samples: bool = False
     """If True, skip samples whose modality (e.g. action, sound) is not supported by the
     loaded model and emit a ``status='skip'`` output instead of raising. Useful for tests
@@ -659,8 +687,12 @@ class InferenceArgs:
 
     fsdp_separate_reasoner_mlp: bool = False
     """Shard reasoner MLPs separately during inference, preserving the model's opt-in FSDP policy."""
+    moe_backend: MoEBackendChoice | None = None
+    """Routed-expert backend. Unset keeps the model config's backend (native by default)."""
     cp_size: int = 0
     """Context parallel size."""
+    ep_size: int = 1
+    """Expert parallel degree; must divide cp_size, so each EP group stays inside one CFG branch of one replica."""
     attention_io_layout: AttentionIOLayout = "sequence_sharded"
     """Tensor layout at the attention boundary under context parallelism: ``sequence_sharded`` keeps the surrounding
     projections/MLP on sequence shards (all-to-all before and after attention), ``replicated`` keeps the hidden states
@@ -716,13 +748,17 @@ class InferenceArgs:
     """Causal history window in latent frames; 0 selects full history, None preserves the checkpoint."""
     attention_sink_size: int | None = None
     """Number of initial latent frames retained by the causal cache; None preserves the checkpoint."""
-    use_batched_cfg: bool = False
+    use_batched_cfg: BatchedCfgMode = "auto"
     """Run conditional and unconditional CFG branches as a single batched forward of
-    size 2N instead of two sequential N-forwards. Disabled by default because
-    long or high-resolution workloads can already saturate the GPU and batching
-    increases peak activation memory. Enable with ``--use-batched-cfg`` for
-    underutilized workloads. It is automatically disabled with a warning when
-    cfg-parallel (``cfgp_size > 1``) is selected."""
+    size 2N instead of two sequential N-forwards. ``auto`` (the default) batches when
+    one GPU's share of the batch's generated tokens is at most 5,000 per forward
+    (context parallelism divides the count), never when guidance is 1.0, and only on
+    the GPUs the ceiling was measured on (H100 SXM, GB200). ``on`` forces batching
+    wherever it is legal; ``off`` runs the two branches sequentially. Batching
+    increases peak activation memory. Bare ``--use-batched-cfg`` and
+    ``--no-use-batched-cfg`` still select ``on`` and ``off``, respectively.
+    Batching is overridden when cfg-parallel
+    (``cfgp_size > 1``) is selected."""
     use_vae_encode_compile: bool = False
     """Whether to AOT-compile the Wan VAE encoder's chunks for the default sample resolution at startup."""
     use_vae_decode_compile: bool = False
@@ -765,7 +801,8 @@ def init_cli_logging(output_dir: Path) -> None:
     from cosmos_framework.runtime.launch import script_init
 
     script_init._init_log_console()
-    script_init.init_output_dir(output_dir)
+    # The CLI starts logging before request validation. A rejected rerun must not truncate prior logs.
+    script_init.init_output_dir(output_dir, resume=(output_dir / "setup_args.json").is_file())
 
 
 PLATEAU_SCHEDULE_OVERRIDE = "model.config.rectified_flow_inference_config.plateau_schedule="
@@ -781,8 +818,23 @@ def with_plateau_schedule(experiment_overrides: list[str], edges: list[float] | 
     return [*kept, f"{PLATEAU_SCHEDULE_OVERRIDE}[{','.join(repr(float(value)) for value in edges)}]"]
 
 
+def _normalize_batched_cfg_flags(argv: list[str]) -> list[str]:
+    """Translate the legacy Boolean switches without consuming explicit mode values."""
+    normalized = argv.copy()
+    for i, token in enumerate(argv):
+        if token == "--":
+            break
+        if token in ("--no-use-batched-cfg", "--no_use_batched_cfg"):
+            normalized[i] = "--use-batched-cfg=off"
+        elif token in ("--use-batched-cfg", "--use_batched_cfg") and (
+            i + 1 == len(argv) or argv[i + 1].startswith(("-", "sample:"))
+        ):
+            normalized[i] = "--use-batched-cfg=on"
+    return normalized
+
+
 def main() -> None:
-    args = tyro.cli(InferenceArgs, console_outputs=is_rank0())
+    args = tyro.cli(InferenceArgs, args=_normalize_batched_cfg_flags(sys.argv[1:]), console_outputs=is_rank0())
     validate_sampler(args.sampler)
     validate_pass_options(warmup=args.warmup, num_iterations=args.num_iterations, benchmark=args.benchmark)
     init_cli_logging(args.output)
@@ -803,6 +855,7 @@ def main() -> None:
         sample_overrides=args.sample,
         optimize_multiview_raw_pixel_memory=args.optimize_multiview_raw_pixel_memory,
         keep_going=args.keep_going,
+        resume=args.resume,
         skip_invalid_samples=args.skip_invalid_samples,
         guardrails=args.guardrails,
         offload_guardrail_models=args.offload_guardrail_models,
@@ -814,6 +867,7 @@ def main() -> None:
         cp_size=args.cp_size,
         attention_io_layout=args.attention_io_layout,
         cfgp_size=args.cfgp_size,
+        ep_size=args.ep_size,
         enable_cpu_offload=args.enable_cpu_offload,
         enable_layerwise_offload=args.enable_layerwise_offload,
         quantization_method=args.quantization_method,
@@ -822,6 +876,7 @@ def main() -> None:
         mixed_precision_last_steps=args.mixed_precision_last_steps,
         prefill_text_kv=args.prefill_text_kv,
         fsdp_separate_reasoner_mlp=args.fsdp_separate_reasoner_mlp,
+        moe_backend=args.moe_backend,
         sampler=args.sampler,
         max_model_len=args.max_model_len,
         max_num_seqs=args.max_num_seqs,

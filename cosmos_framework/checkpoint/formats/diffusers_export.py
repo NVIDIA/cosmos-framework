@@ -21,14 +21,25 @@ from __future__ import annotations
 import json
 import shutil
 import struct
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pydantic
 from safetensors.torch import save_file
 
-from cosmos_framework.checkpoint.formats.checkpoint_readers import SafetensorsCheckpoint
+from cosmos_framework.checkpoint.formats.checkpoint_readers import (
+    MappedCheckpointSource,
+    SafetensorsCheckpoint,
+    key_mapping,
+)
+from cosmos_framework.checkpoint.formats.huggingface import (
+    convert_weight_from_nemotron_vl_hf,
+    convert_weight_from_qwen3_hf,
+)
+
+if TYPE_CHECKING:
+    import torch
 
 # --- packages/cosmos3/cosmos3/scripts/_convert_model_to_diffusers.py:123-150 -----------------------------------
 
@@ -153,6 +164,88 @@ def _reasoner_to_diffusers_key(name: str) -> str | None:
     if not name.startswith(prefix):
         return None
     return _remap_language_model_key("model." + name.removeprefix(prefix))
+
+
+def select_visual_checkpoint_tensors(tensor_names: list[str]) -> tuple[str, list[str]]:
+    """Select one supported visual prefix without mixing duplicate keyspaces."""
+    matches = {
+        prefix: [name for name in tensor_names if name.startswith(prefix)] for prefix in _LANGUAGE_MODEL_VISION_PREFIXES
+    }
+    populated = [(prefix, names) for prefix, names in matches.items() if names]
+    if len(populated) > 1:
+        raise ValueError(
+            "Vision checkpoint mixes both supported key prefixes; provide one unambiguous visual tensor keyspace."
+        )
+    if not populated:
+        return "", []
+    return populated[0]
+
+
+def reasoner_weight_sources(
+    reasoner: SafetensorsCheckpoint,
+    map_key: Callable[[str], str],
+    *,
+    checkpoint_format: str | None = None,
+) -> list[MappedCheckpointSource]:
+    """Select the external Reasoner weights and supply the tied LM head when omitted."""
+    converter = (
+        convert_weight_from_nemotron_vl_hf
+        if checkpoint_format == "nemotron_3_dense_vl"
+        else convert_weight_from_qwen3_hf
+    )
+
+    def map_reasoner_tensor(source_name: str, tensor: torch.Tensor) -> tuple[str | None, torch.Tensor | None]:
+        reasoner_name, tensor = converter(tensor, source_name, None)
+        return (
+            map_key(reasoner_name) if reasoner_name is not None else None,
+            tensor,
+        )
+
+    checkpoint_sources: list[MappedCheckpointSource] = []
+    reasoner_targets: set[str] = {
+        target_name
+        for source_name in reasoner.tensor_names
+        for target_name, metadata in [map_reasoner_tensor(source_name, reasoner.metadata(source_name))]
+        if target_name is not None and metadata is not None
+    }
+    checkpoint_sources.append(
+        MappedCheckpointSource(
+            reasoner.tensor_names,
+            reasoner.metadata,
+            reasoner.load,
+            map_reasoner_tensor,
+            reasoner.load_many,
+            overwrite=True,
+            load_fragments=reasoner.load_fragments,
+        )
+    )
+
+    lm_head_name = map_key("lm_head.weight")
+    embed_name = next(
+        (
+            name
+            for name in (
+                "model.language_model.embed_tokens.weight",
+                "model.language_model.model.embed_tokens.weight",
+                "model.embed_tokens.weight",
+            )
+            if name in reasoner.weight_map
+        ),
+        None,
+    )
+    if lm_head_name not in reasoner_targets and embed_name is not None:
+        checkpoint_sources.append(
+            MappedCheckpointSource(
+                [embed_name],
+                reasoner.metadata,
+                reasoner.load,
+                key_mapping(lambda _source_name: lm_head_name),
+                reasoner.load_many,
+                overwrite=True,
+                load_fragments=reasoner.load_fragments,
+            )
+        )
+    return checkpoint_sources
 
 
 def export_reasoner_audio(

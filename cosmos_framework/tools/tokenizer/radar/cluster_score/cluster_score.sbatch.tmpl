@@ -1,0 +1,15 @@
+#!/bin/bash
+# Rendered by cosmos_framework/tools/tokenizer/radar/cluster_score/slurm.py: one scoring phase of one unit.
+#SBATCH --job-name=@@JOB_NAME@@
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=@@CPUS@@
+#SBATCH --partition=@@PARTITION@@
+#SBATCH --account=@@ACCOUNT@@
+#SBATCH --time=@@TIME@@
+#SBATCH --no-requeue
+#SBATCH --output=@@LOG@@
+@@EXTRA_SBATCH@@
+set -eu
+echo "node=$(hostname) job=${SLURM_JOB_ID:-none} phase=@@PHASE@@"
+@@RUN@@

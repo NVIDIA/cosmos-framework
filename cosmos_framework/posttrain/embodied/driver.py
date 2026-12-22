@@ -13,8 +13,11 @@ cannot be taken again.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import socket
 import time
+import uuid
 from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
@@ -26,10 +29,17 @@ from cosmos_framework.posttrain.embodied.embodiment import (
     to_policy_obs,
     to_record_view,
 )
+from cosmos_framework.posttrain.embodied.lifecycle import EpisodeLifecycle
 from cosmos_framework.posttrain.embodied.rollout import Rollout
-from cosmos_framework.posttrain.embodied.sim import SimProtocolError, Simulator, assert_wire_safe, classify_error
+from cosmos_framework.posttrain.embodied.sim import (
+    SimEpisodeRejected,
+    SimProtocolError,
+    Simulator,
+    assert_wire_safe,
+    classify_error,
+)
 from cosmos_framework.posttrain.embodied.sink import EpisodeWriter, TrajectorySink, make_frame
-from cosmos_framework.posttrain.embodied.unit import EpisodeResult, Outcome, UnitResult, WorkUnit
+from cosmos_framework.posttrain.embodied.unit import EpisodeResult, UnitResult, WorkUnit, unlanded_unit
 
 #: How often, in control steps, to publish a heartbeat. The sim actor is single-threaded
 #: for hours at a time, so this is the only liveness signal that exists.
@@ -46,7 +56,7 @@ def render_decision(*, forced: bool, render_every: int, live_steps: Sequence[int
 
     **EVAL'S EXPRESSION WINS, and not merely because it is the reference.** ``will_query`` is a
     CORRECTNESS term: ``SimSession.observe`` hands back the bundle boxed by the LAST step, so
-    skipping the render before a policy query feeds the model a stale image. ``config/eval.py``
+    skipping the render before a policy query feeds the model a stale image. ``the evaluation configuration``
     already states that contract; this loop did not implement it. The phase is then forced to
     match, because a term is only correct at the phase it was written for.
 
@@ -72,34 +82,6 @@ def render_decision(*, forced: bool, render_every: int, live_steps: Sequence[int
         # rendering FOR. Matches eval's `not live` term.
         return True
     return min(live_steps) % render_every == 0
-
-
-class _LandedWriter:
-    """A writer for an episode that is already on disk.
-
-    Dispatch is per unit, so a unit with *some* episodes already landed is re-run in full:
-    the encode and the write are recovered, the simulation is not.
-
-    What this DOES buy is correctness: without it, the re-run would call ``commit()`` and
-    overwrite a package that already carries a ``READY`` marker, replacing a validated
-    artifact with a fresh one that no reconciler has seen. Returning the existing URI
-    leaves the landed artifact untouched.
-    """
-
-    def __init__(self, uri: str) -> None:
-        self._uri = uri
-        self.appended = 0
-
-    def append(self, frame) -> None:
-        del frame
-        self.appended += 1
-
-    def commit(self, outcome: Outcome, metrics: Mapping[str, Any]) -> str:
-        del outcome, metrics
-        return self._uri
-
-    def abort(self, reason: str) -> None:
-        del reason
 
 
 def _abort_all(writers: Mapping[int, EpisodeWriter], done: set, reason: str) -> None:
@@ -134,8 +116,20 @@ def run_unit(
     Never raises for a simulator or policy fault: those are returned as
     ``UnitResult.error`` so the caller can re-offer the unit. ``KeyboardInterrupt`` and
     ``SystemExit`` DO propagate -- swallowing them would make a worker unkillable -- but the
-    in-flight turn's writers are aborted first, so a torn-down process still leaves no
-    half-written artifact carrying a ``READY`` marker.
+    in-flight turn's unfinished writers are aborted first, so a torn-down process still leaves
+    no half-written artifact carrying a ``READY`` marker.
+
+    **Lockstep lanes.** A turn steps its lanes together. A lane that terminates or truncates is
+    published in that step -- the session latches its outcome and metrics (SimSession invariant
+    5) -- and from then on gets no observation read and no policy query; the session steps it
+    with a zero action until the turn's last lane finishes. A fault later in the turn therefore
+    costs only the lanes still running.
+
+    **Only unlanded episodes run.** Episodes the sink already holds are skipped before the scene
+    build and listed in ``skipped_landed``; the rest run as a narrower unit
+    (:func:`~embodied.unit.unlanded_unit`). A published episode is never simulated again, so it
+    never occupies a lane and its package never competes with a re-run that could end
+    differently.
     """
     t0 = time.monotonic()
     host = socket.gethostname()
@@ -150,6 +144,7 @@ def run_unit(
         uri = sink.already_landed(key)
         if uri is not None:
             landed[key.slug()] = uri
+    skipped = tuple(sorted(landed))
     if len(landed) == len(unit.episodes):
         # Report WHICH episodes were skipped, not just that there were none to run. A caller
         # that retires a unit on evidence needs the slugs: an empty episode list with no
@@ -161,8 +156,13 @@ def run_unit(
             0.0,
             host,
             gpu,
-            skipped_landed=tuple(sorted(landed)),
+            skipped_landed=skipped,
         )
+    # Some native samplers assign scored slots only after excluding unstable scenes.
+    # Replay their complete sequence on partial resume; immutable publications arbitrate duplicates.
+    run = unit if unit.scenario.get("resume") == "replay" else unlanded_unit(unit, landed)
+    batches: list[dict[str, Any]] = []
+    run_token = uuid.uuid4().hex[:8]
 
     # Emit liveness BEFORE the build, not only at turn start.
     #
@@ -178,7 +178,7 @@ def run_unit(
                 "unit": unit.unit_id,
                 "pos": 0,
                 "event": "scene_build",
-                "lanes": len(unit.episodes),
+                "lanes": len(run.episodes),
                 "host": host,
                 "t": time.time(),
             }
@@ -190,6 +190,9 @@ def run_unit(
     # unit-level fault and does not raise; a missing key is a unit-level fault like any other.
     try:
         max_steps = int(unit.scenario["max_steps"])
+        action_horizon = int(unit.scenario.get("action_horizon", 0))
+        if max_steps < 1 or action_horizon < 0:
+            raise ValueError("max_steps must be positive and action_horizon nonnegative")
     except (KeyError, TypeError, ValueError) as exc:
         return UnitResult(
             unit.unit_id,
@@ -200,6 +203,7 @@ def run_unit(
             gpu,
             error=f"scenario needs an integer 'max_steps': {exc!r}",
             error_class=classify_error(exc),
+            skipped_landed=skipped,
         )
 
     # The scene build is itself a fault surface -- a dead card fails here, not later -- so
@@ -207,7 +211,7 @@ def run_unit(
     # have let a bad card kill the whole bin instead of returning one re-dispatchable unit.
     boot0 = time.monotonic()
     try:
-        sess = sim.open(unit)
+        sess = sim.open(run)
     except Exception as exc:  # noqa: BLE001
         return UnitResult(
             unit.unit_id,
@@ -218,10 +222,15 @@ def run_unit(
             gpu,
             error=repr(exc),
             error_class=classify_error(exc),
+            skipped_landed=skipped,
         )
     boot_s = time.monotonic() - boot0
 
     scene_pos = 0
+    first_policy_query = True
+    replay = unit.scenario.get("resume") == "replay"
+    unit_policy_draws = 0
+    unit_query_digest = hashlib.sha256()
     # The contract check is per UNIT, not per step. Once the first live lane's observation
     # satisfies the embodiment, every later one in the same scene comes from the same sensors
     # through the same flatten -- so a per-step check would re-answer a settled question
@@ -234,6 +243,12 @@ def run_unit(
     try:
         while sess.advance_turn():
             lanes = list(range(sess.n_lanes))
+            keys = [sess.lane_key(lane) for lane in lanes]
+            turn0 = time.monotonic()
+            batch_id = f"{run.unit_id}.{run_token}.t{scene_pos}"
+            timing = {"policy_s": 0.0, "sim_step_s": 0.0, "publish_s": 0.0, "policy_calls": 0}
+            finished_at: dict[int, int] = {}
+            batch_step = 0
             # Emit liveness at TURN START, not only every _PROGRESS_EVERY steps.
             #
             # Earlier lease takeovers fired on LIVE processes because the holder's only
@@ -249,6 +264,7 @@ def run_unit(
                     "pos": scene_pos,
                     "event": "turn_start",
                     "lanes": len(lanes),
+                    "batch_id": batch_id,
                     "host": host,
                     "t": time.time(),
                 }
@@ -266,35 +282,91 @@ def run_unit(
                 progress(beat)
             writers: dict[int, EpisodeWriter] = {}
             committed: set = set()
+            lifecycle = EpisodeLifecycle(rollout, keys, enabled=pinfo.episode_events)
+            rejected: set[int] = set()
+
+            def publish(lane: int) -> None:
+                """Commit a finished lane. Its outcome and metrics are latched (invariant 5)."""
+                tc = time.monotonic()
+                try:
+                    outcome = sess.outcome(lane)
+                except SimEpisodeRejected:
+                    # A native exclusion belongs only to this lane. Siblings may
+                    # already be committed; the session owns replacement of this slot.
+                    writers[lane].abort("native episode excluded")
+                    rejected.add(lane)
+                    return
+                metrics = sess.metrics(lane)
+                if replay:
+                    # RoboDojo consumes one process RNG seed per queried observation,
+                    # including rejected scenes. Keep the ordered batch prefix across
+                    # turns: per-episode counts alone miss shifts caused by sibling lanes.
+                    metrics = {
+                        **metrics,
+                        "resume_identity": {
+                            **metrics["resume_identity"],
+                            "policy_queries": queries[lane],
+                            "unit_policy_draws": unit_policy_draws,
+                            "unit_query_digest": unit_query_digest.hexdigest(),
+                        },
+                    }
+                # MEASURED, NOT ENFORCED. The observation is wire-safe by construction; these
+                # are whatever the engine's metric aggregates put in a dict, so a raise here
+                # would cost published episodes to report something not yet characterised.
+                try:
+                    assert_wire_safe(metrics, f"metrics(lane={lane})")
+                except SimProtocolError as exc:
+                    wire_faults.append(str(exc))
+                uri = writers[lane].commit(outcome, metrics)
+                committed.add(lane)
+                finished_at[lane] = batch_step
+                timing["publish_s"] += time.monotonic() - tc
+                eps.append(
+                    EpisodeResult(
+                        key=sess.lane_key(lane),
+                        outcome=outcome,
+                        steps=steps[lane],
+                        reward_sum=rewards[lane],
+                        lane=lane,
+                        position_in_scene=scene_pos,
+                        metrics=metrics,
+                        artifact_uri=uri,
+                        batch_id=batch_id,
+                        finished_at_batch_step=batch_step,
+                    )
+                )
+
+                lifecycle.end(lane)
+
+            # The sim stack a session declares (b1k only), first so the batch fields below win.
+            sim_provenance = dict(getattr(sess, "provenance", None) or {})
             try:
                 for lane in lanes:
-                    key = sess.lane_key(lane)
-                    uri = landed.get(key.slug())
-                    writers[lane] = (
-                        _LandedWriter(uri)
-                        if uri is not None
-                        else sink.open_episode(
-                            key,
-                            {
-                                "unit_id": unit.unit_id,
-                                "policy": pinfo.name,
-                                "weight_version": pinfo.weight_version,
-                                "group_id": unit.group_id,
-                                "position_in_scene": scene_pos,
-                                # Which lane of the turn ran this episode. In the package so
-                                # that "does lane 0 differ from lane 1" can be asked of the
-                                # corpus without reconstructing the turn and assuming the
-                                # binding order -- which is what such a question suspects.
-                                "lane": lane,
-                                "host": host,
-                                "gpu": gpu,
-                            },
-                        )
+                    writers[lane] = sink.open_episode(
+                        sess.lane_key(lane),
+                        {
+                            **sim_provenance,
+                            "unit_id": unit.unit_id,
+                            "policy": pinfo.name,
+                            "weight_version": pinfo.weight_version,
+                            "group_id": unit.group_id,
+                            "position_in_scene": scene_pos,
+                            # Which lane of which batch ran this episode, so "does lane 0 differ
+                            # from lane 1" can be asked of the corpus without reconstructing turns.
+                            "lane": lane,
+                            "num_envs": len(lanes),
+                            "batch_id": batch_id,
+                            "host": host,
+                            "gpu": gpu,
+                        },
                     )
 
                 chunks: dict[int, Any] = {}
+                chunk_policy_info: dict[int, dict[str, Any]] = {}
                 idxs: dict[int, int] = {}
                 steps = {lane: 0 for lane in lanes}
+                # Policy queries per episode: the ``draw`` of its seed stream (``Rollout.act``).
+                queries = {lane: 0 for lane in lanes}
                 # Summed HERE, from the same StepOut.reward that lands in the package's
                 # reward[T] column, so the scalar and the column cannot disagree. It was
                 # `metrics.get("reward_sum", 0.0)` -- and no real session produces that key
@@ -367,16 +439,41 @@ def run_unit(
 
                     need = [lane for lane in live if lane not in chunks or idxs[lane] >= len(chunks[lane])]
                     if need:
+                        tp = time.monotonic()
+                        requests = {
+                            lane: to_policy_obs(pre_obs[lane], emb, task=unit.scenario["task"]) for lane in need
+                        }
+                        lifecycle.start(requests)
+                        query_rng = [{"stream": keys[lane].slug(), "draw": queries[lane]} for lane in need]
                         out = rollout.act(
-                            [to_policy_obs(pre_obs[lane], emb, task=unit.scenario["task"]) for lane in need]
+                            list(requests.values()),
+                            context={"rng": query_rng, "unit_start": first_policy_query},
                         )
+                        first_policy_query = False
+                        if replay:
+                            unit_policy_draws += len(need)
+                            unit_query_digest.update(
+                                json.dumps([scene_pos, batch_step, query_rng], sort_keys=True).encode() + b"\n"
+                            )
+                        timing["policy_s"] += time.monotonic() - tp
+                        timing["policy_calls"] += 1
                         if len(out) != len(need):
                             raise ValueError(
                                 f"rollout.act returned {len(out)} chunks for {len(need)} observations; "
                                 f"a mismatched batch silently pairs a lane with another lane's actions"
                             )
                         for slot, lane in enumerate(need):
-                            chunks[lane], idxs[lane] = out[slot], 0
+                            # Evaluation can execute a prefix before observing again.
+                            # Existing collection units omit action_horizon and keep the full chunk.
+                            output = out[slot]
+                            # Optional diagnostics travel with their action chunk, never in robot actions.
+                            # Array-only rollouts (including training collection) keep the original path.
+                            chunk = output["actions"] if isinstance(output, Mapping) else output
+                            chunk_policy_info[lane] = (
+                                dict(output.get("policy_info", {})) if isinstance(output, Mapping) else {}
+                            )
+                            chunks[lane], idxs[lane] = chunk[:action_horizon] if action_horizon else chunk, 0
+                            queries[lane] += 1
 
                     acts = {}
                     for lane in live:
@@ -407,7 +504,13 @@ def run_unit(
                         will_query=any(idxs[lane] >= len(chunks[lane]) for lane in live),
                     )
 
-                    for so in sess.step(acts, render=render_now):
+                    ts = time.monotonic()
+                    outs = sess.step(acts, render=render_now)
+                    timing["sim_step_s"] += time.monotonic() - ts
+                    batch_step += 1
+                    for so in outs:
+                        if pinfo.episode_events:
+                            lifecycle.observe(so.lane, to_policy_obs(so.obs, emb, task=unit.scenario["task"]))
                         steps[so.lane] += 1
                         rewards[so.lane] += so.reward
                         writers[so.lane].append(
@@ -419,10 +522,17 @@ def run_unit(
                                 terminated=so.terminated,
                                 truncated=so.truncated,
                                 info=so.info,
-                                policy_info={"weight_version": pinfo.weight_version},
+                                policy_info={
+                                    **chunk_policy_info.get(so.lane, {}),
+                                    "weight_version": pinfo.weight_version,
+                                },
                                 episode_id=sess.lane_key(so.lane).slug(),
                             )
                         )
+                        chunk_policy_info.get(so.lane, {}).pop("dense_caption_record", None)
+                    for so in outs:
+                        if so.lane not in committed and sess.done(so.lane):
+                            publish(so.lane)
 
                     # Trigger on the POST-step count, which is also the count reported; the
                     # pre-step minimum fires one step late and publishes 201 under a rule
@@ -456,62 +566,32 @@ def run_unit(
                         f"the simulator must truncate at scenario['max_steps']"
                     )
 
-                # Read AFTER the whole step loop, for every lane -- including one that
-                # ended hundreds of steps before its siblings. `outcome()` and `metrics()`
-                # must therefore be LATCHED terminal values (SimSession invariant 5). A
-                # session that recomputes them live is reporting the state the lane drifted
-                # into while it was being stepped with zero actions, not the state it ended
-                # in, and a mislabelled SUCCESS->FAILURE is silent everywhere downstream.
+                # A lane can finish without a step of its own reporting it (a session that ends
+                # every lane on one step); publish whatever is done and not yet committed.
                 for lane in lanes:
-                    outcome, metrics = sess.outcome(lane), sess.metrics(lane)
-                    # MEASURED, NOT ENFORCED -- and the asymmetry with the observation check
-                    # above is the whole point.
-                    #
-                    # The observation is wire-safe by construction. These are not: they are
-                    # whatever OmniGibson's AgentMetric and TaskMetric aggregates put in a
-                    # dict, and `sinks/package.py::_jsonable` ends in a `str(obj)` catch-all
-                    # precisely because unknown objects are known to arrive -- which means
-                    # today they are already being written into episode.json as
-                    # `<... object at 0x7f...>`, an address that differs every run.
-                    #
-                    # So the payload has never been characterised, and a check that RAISED
-                    # here would cost a whole turn's committed episodes to report something
-                    # we have no measurement of. Collect the distribution first. Promote this
-                    # to a raise once a real run says the set is empty -- and if it is not
-                    # empty, the finding is the fix, not this line.
-                    try:
-                        assert_wire_safe(metrics, f"metrics(lane={lane})")
-                    except SimProtocolError as exc:
-                        wire_faults.append(str(exc))
-                    uri = writers[lane].commit(outcome, metrics)
-                    committed.add(lane)
-                    if sess.lane_key(lane).slug() in landed:
-                        # This lane was BACKED BY A LANDED PACKAGE: it was re-run because a
-                        # sibling in the unit had not landed, and `_LandedWriter.commit`
-                        # discarded this run's outcome to leave the published artifact
-                        # untouched. So the outcome below is THIS run's and the package on
-                        # disk holds the original one, and the two may differ -- the policy
-                        # is not reproducible (measured across all 385 round-3 pairs: one
-                        # pair with identical inputs gave a failure and a success).
-                        #
-                        # Marked rather than suppressed, because the number is real and the
-                        # rollout happened. Consumers that need what is ON DISK read the
-                        # census, which is the campaign's authoritative count either way.
-                        metrics = {**metrics, "rerun_of_landed": True}
-                    eps.append(
-                        EpisodeResult(
-                            key=sess.lane_key(lane),
-                            outcome=outcome,
-                            steps=steps[lane],
-                            reward_sum=rewards[lane],
-                            lane=lane,
-                            position_in_scene=scene_pos,
-                            metrics=metrics,
-                            artifact_uri=uri,
-                        )
-                    )
+                    if lane not in committed and lane not in rejected:
+                        publish(lane)
+            except SimEpisodeRejected:
+                if committed:
+                    raise SimProtocolError("Cannot reject a turn after any lane committed")
+                # Native benchmark scene rejection consumes an attempt, not a scored slot.
+                # The next turn must start a fresh policy stream and fresh writers.
+                scene_pos += 1
+                continue
             finally:
-                _abort_all(writers, committed, "turn aborted")
+                lifecycle.abort()
+                _abort_all(writers, committed | rejected, "turn aborted")
+                batch = _batch_summary(
+                    batch_id=batch_id,
+                    keys=keys,
+                    finished_at=finished_at,
+                    batch_steps=batch_step,
+                    wall_s=time.monotonic() - turn0,
+                    timing=timing,
+                )
+                batches.append(batch)
+                if progress is not None:
+                    progress({"unit": unit.unit_id, "event": "batch_end", "host": host, "t": time.time(), **batch})
             scene_pos += 1
 
     except Exception as exc:  # noqa: BLE001 -- any sim/policy fault is a re-dispatchable unit
@@ -527,6 +607,8 @@ def run_unit(
             gpu,
             error=repr(exc),
             error_class=classify_error(exc),
+            skipped_landed=skipped,
+            batches=batches,
         )
     finally:
         try:
@@ -543,4 +625,40 @@ def run_unit(
             f"wire-safe; first: {sorted(set(wire_faults))[0]}",
             flush=True,
         )
-    return UnitResult(unit.unit_id, eps, time.monotonic() - t0, boot_s, host, gpu)
+    return UnitResult(
+        unit.unit_id, eps, time.monotonic() - t0, boot_s, host, gpu, skipped_landed=skipped, batches=batches
+    )
+
+
+def _batch_summary(
+    *,
+    batch_id: str,
+    keys: Sequence[Any],
+    finished_at: Mapping[int, int],
+    batch_steps: int,
+    wall_s: float,
+    timing: Mapping[str, float],
+) -> dict[str, Any]:
+    """One batch: its lanes, when each finished, and where the batch's wall time went.
+
+    ``complete`` is whether every lane was published. ``idle_steps`` is how long a lane then
+    waited, stepped with zero actions, for the batch's last lane -- the cost lockstep pays.
+    """
+    complete = len(finished_at) == len(keys)
+    return {
+        "batch_id": batch_id,
+        "num_envs": len(keys),
+        "complete": complete,
+        "batch_steps": batch_steps,
+        "wall_s": round(wall_s, 3),
+        **{k: round(v, 3) if isinstance(v, float) else v for k, v in timing.items()},
+        "lanes": [
+            {
+                "lane": lane,
+                "slug": key.slug(),
+                "finished_at_batch_step": finished_at.get(lane),
+                "idle_steps": batch_steps - finished_at[lane] if complete else None,
+            }
+            for lane, key in enumerate(keys)
+        ],
+    }

@@ -13,7 +13,11 @@ import torch
 import torch.distributed as dist
 import torchvision
 import torchvision.transforms.functional as torchvision_F
-import wandb
+
+try:
+    import wandb
+except ImportError:
+    wandb = None  # type: ignore[assignment]
 from einops import rearrange
 
 from cosmos_framework.callbacks.every_n_draw_sample import (

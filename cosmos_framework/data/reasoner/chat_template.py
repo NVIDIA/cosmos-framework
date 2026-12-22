@@ -8,6 +8,11 @@ from pathlib import Path
 
 
 
+def supports_reasoning_effort(template: object) -> bool:
+    """Only presets that declare this opt-in receive per-conversation effort from Lance."""
+    return isinstance(template, str) and "{#- cosmos: reasoning_effort -#}" in template
+
+
 def resolve_chat_template_path(path: str) -> Path:
     """Relative overrides use the repository root, independently of the working directory."""
     template = Path(path)
@@ -27,3 +32,12 @@ def validate_chat_template_model(model_name: str) -> None:
 
 
     raise ValueError("chat_template override supports Qwen3 models only")
+
+
+def infer_tool_call_parser(template: str) -> str | None:
+    """Match the tool-call wire format; ordinary ChatML/thinking tags do not select a parser."""
+    if "<function=" in template:
+        return "qwen3_coder"
+    if "<tool_call>" in template:
+        return "hermes"
+    return None

@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """@L0 @CPU: validation-only rollout context and pinned weight-version contract."""
 
 from __future__ import annotations
@@ -55,6 +54,49 @@ class _Packer:
     @staticmethod
     def get_rollout_input(obs: ObsBundle) -> str:
         return str(obs.representations["prompt"])
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_training_retains_frozen_video_identity_for_every_group_member(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _SamplingParams:
+        def __init__(self, **kwargs: object) -> None:
+            self.kwargs = kwargs
+
+    fake_vllm = ModuleType("vllm")
+    fake_vllm.SamplingParams = _SamplingParams
+    monkeypatch.setitem(sys.modules, "vllm", fake_vllm)
+    monkeypatch.setenv("POSTTRAIN_REPLICA_INDEX", "0")
+    monkeypatch.setenv("POSTTRAIN_REPLICA_COUNT", "1")
+
+    class _FrozenPacker(_Packer):
+        @staticmethod
+        def get_rollout_input(obs: ObsBundle) -> dict[str, object]:
+            return {
+                "prompt": "question",
+                "multi_modal_data": {"video": [object()]},
+                "multi_modal_uuids": {"video": [str(obs.id)]},
+                "mm_processor_kwargs": {"do_sample_frames": False},
+            }
+
+    class _Engine:
+        @staticmethod
+        def generate(requests: list[dict[str, object]], params: object) -> list[object]:
+            assert [request["multi_modal_uuids"]["video"][0] for request in requests] == ["video-a", "video-b"]
+            output = SimpleNamespace(
+                token_ids=[7], text="yes", logprobs=[{7: SimpleNamespace(logprob=-0.5)}], finish_reason="stop"
+            )
+            return [SimpleNamespace(prompt_token_ids=[1, 2], outputs=[output, output]) for _ in requests]
+
+    rollout = VLLMRollout(_Engine(), packer=_FrozenPacker(), sampling={"temperature": 1.0, "max_tokens": 8})
+    rows = rollout.generate(
+        [ObsBundle(representations={"prompt": "q"}, id=key) for key in ("video-a", "video-b")], group=2
+    )
+    expected = [("video-a",), ("video-a",), ("video-b",), ("video-b",)]
+    assert [row.transitions[0].policy_info["frozen_video_uuids"] for row in rows] == expected
+    assert [row["frozen_video_uuids"] for row in rollout._training_output_identity(rows)["trajectories"]] == [
+        list(item) for item in expected
+    ]
 
 
 @pytest.mark.L0

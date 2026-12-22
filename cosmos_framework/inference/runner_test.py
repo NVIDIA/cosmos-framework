@@ -31,6 +31,7 @@ from omegaconf import OmegaConf
 from PIL import Image
 
 from cosmos_framework.configs.base.defaults.compile import CompileConfig
+from cosmos_framework.configs.base.defaults.parallelism import ParallelismConfig
 from cosmos_framework.configs.core.flags import TRAINING
 from cosmos_framework.data.reasoner.processors.qwen3_vl import _SYSTEM_PROMPT_IMAGE, tokenize_caption
 from cosmos_framework.inference import inferencer, runner
@@ -48,6 +49,7 @@ from cosmos_framework.inference.preprocessing.omni_requests import (
     OmniSampleOverrides,
     OmniSetupArgs,
 )
+from cosmos_framework.inference.preprocessing.prompts import _PUBLIC_INFERENCE_CAPTIONS
 from cosmos_framework.inference.preprocessing.requests import ConfigOverrides, SampleOutputs
 from cosmos_framework.inference.services.guardrails.core import (
     ContentSafetyGuardrail,
@@ -210,7 +212,13 @@ def test_t2i_cli_preserves_defaults_overrides_metadata_and_pixels(tmp_path: Path
     results = runner.run_inference(options.input, options.output, sample_overrides=options.sample, pipeline=pipeline)
     assert [call["seed"] for call in pipeline.calls] == [[9], [10]]
     assert all(call["num_steps"] == 50 and call["guidance"] == 4.0 and call["shift"] == 3 for call in pipeline.calls)
-    assert pipeline.calls[0]["prompts"] == ["A red cube.\n\nMeta: This image is of 256x256 resolution."]
+    assert pipeline.calls[0]["prompts"] == [
+        (
+            "A red cube. This image is of 256x256 resolution."
+            if _PUBLIC_INFERENCE_CAPTIONS
+            else "A red cube.\n\nMeta: This image is of 256x256 resolution."
+        )
+    ]
     for index, result in enumerate(results):
         assert result.status == "success"
         directory = tmp_path / "out" / "sample" / str(index)
@@ -406,10 +414,7 @@ def test_experiment_options_require_a_config_file_before_request_preparation(
     with pytest.raises(ValueError, match="pass config_file"):
         runner.run_inference([_request(tmp_path)], tmp_path / "out", pipeline=pipeline, **options)
     assert not pipeline.calls
-    document = json.loads((tmp_path / "out" / "setup_args.json").read_text())
-    assert document["config_file"] == "cosmos_framework/configs/base/config.py"
-    assert document["experiment"] == options.get("experiment", "")
-    assert document["experiment_overrides"] == options.get("experiment_overrides", [])
+    assert not list((tmp_path / "out").rglob("*"))
 
 
 def test_exported_document_overrides_apply_root_keys_and_keep_the_topology_check(
@@ -1216,17 +1221,23 @@ def test_reasoner_request_maps_sampling_fields_and_seed_and_writes_text(
         assert saved["outputs"][0]["content"] == {"reasoner_text": "a blue cube"}
 
 
+_REASONER_DEFAULT_MAX_NEW_TOKENS = 1024
+
+
+@pytest.mark.parametrize("max_new_tokens", [None, 9])
 @pytest.mark.parametrize("use_system_prompt", [False, True])
 def test_reasoner_defaults_decode_greedily_from_the_verbatim_prompt(
-    tmp_path: Path, pipeline: RecordingPipeline, use_system_prompt: bool
+    tmp_path: Path, pipeline: RecordingPipeline, use_system_prompt: bool, max_new_tokens: int | None
 ) -> None:
     pipeline.snapshot.config["model"]["config"]["vlm_config"]["use_system_prompt"] = use_system_prompt
     pipeline.net.reply = ""
-    request = _request(tmp_path, model_mode="reasoner", prompt="Describe the scene. ")
+    overrides = {} if max_new_tokens is None else {"max_new_tokens": max_new_tokens}
+    expected_limit = _REASONER_DEFAULT_MAX_NEW_TOKENS if max_new_tokens is None else max_new_tokens
+    request = _request(tmp_path, model_mode="reasoner", prompt="Describe the scene. ", **overrides)
     result = runner.run_inference([request], tmp_path / "out", pipeline=pipeline)[0]
     call = pipeline.net.calls[0]
     defaults = {
-        "max_new_tokens": 64,
+        "max_new_tokens": expected_limit,
         "do_sample": False,
         "temperature": 1.0,
         "top_k": None,
@@ -1244,7 +1255,7 @@ def test_reasoner_defaults_decode_greedily_from_the_verbatim_prompt(
     assert result.status == "success"
     assert result.outputs[0].content == {"reasoner_text": "Describe the scene."}
     saved_args = json.loads((tmp_path / "out" / "sample" / "sample_args.json").read_text())
-    assert saved_args["model_mode"] == "reasoner" and saved_args["max_new_tokens"] == 64
+    assert saved_args["model_mode"] == "reasoner" and saved_args["max_new_tokens"] == expected_limit
 
 
 @pytest.mark.parametrize("use_system_prompt", [False, True])
@@ -1268,7 +1279,7 @@ def test_reasoner_custom_system_prompt_reaches_the_tokenizer(
 
 
 _REASONER_DEFAULTS = {
-    "max_new_tokens": 64,
+    "max_new_tokens": _REASONER_DEFAULT_MAX_NEW_TOKENS,
     "do_sample": False,
     "temperature": 1.0,
     "top_k": None,
@@ -1626,7 +1637,15 @@ def test_text_guardrail_rejects_the_caption_handed_to_the_model(
     # The checked string is exactly the formatted caption the model received (original
     # order: the check runs after sampling and before anything is saved).
     assert (
-        fake.text.seen == pipeline.calls[0]["prompts"] == ["A red cube.\n\nMeta: This image is of 256x256 resolution."]
+        fake.text.seen
+        == pipeline.calls[0]["prompts"]
+        == [
+            (
+                "A red cube. This image is of 256x256 resolution."
+                if _PUBLIC_INFERENCE_CAPTIONS
+                else "A red cube.\n\nMeta: This image is of 256x256 resolution."
+            )
+        ]
     )
     assert fake.video.seen == [] and fake.blur.seen == [] and not (directory / "vision.jpg").exists()
     receipt = _receipt(directory)
@@ -1658,7 +1677,11 @@ def test_guardrail_block_follows_keep_going_and_runners_load_once_per_option_set
     results = standalone.run([path], tmp_path / "out", guardrails=True, keep_going=True)
     assert [(result.name, result.status) for result in results] == [("red", "error"), ("blue", "success")]
     assert [call["seed"] for call in pipeline.calls] == [[4], [4], [5]]
-    assert fake.text.seen[-1] == "A blue cube.\n\nMeta: This image is of 256x256 resolution."
+    assert fake.text.seen[-1] == (
+        "A blue cube. This image is of 256x256 resolution."
+        if _PUBLIC_INFERENCE_CAPTIONS
+        else "A blue cube.\n\nMeta: This image is of 256x256 resolution."
+    )
     assert results[1].outputs[0].files == [tmp_path / "out" / "blue" / "vision.jpg"]
     # Same options on the same Inferencer: the guardrail models were loaded once.
     assert len(fake.calls) == 1
@@ -2223,6 +2246,7 @@ def test_run_forwards_resolved_degrees_to_the_loader(
         "dp_shard_size": 1,
         "cp_size": 1,
         "cfgp_size": 2,
+        "ep_size": 1,
         # RF-033-1: the route's translated compile switches at their original Omni defaults.
         "compile_config": CompileConfig(
             enabled=True, use_cuda_graphs=False, cuda_graph_scope="block", compiled_region="all", compile_dynamic=True
@@ -2249,7 +2273,7 @@ def test_component_loader_forwards_degrees_to_load_mot_network(
     monkeypatch.setattr(loading_pipeline, "load_mot_network", load_mot_network)
     monkeypatch.setattr(WanVideoCodec, "from_pretrained", lambda *args, **kwargs: "codec")
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *args, **kwargs: "tokenizer")
-    config = object()
+    config = SimpleNamespace(parallelism=ParallelismConfig())
     components = loading_pipeline._load_components(
         pipeline.snapshot, config, device="cpu", dp_shard_size=2, cp_size=2, cfgp_size=1
     )
@@ -2260,6 +2284,8 @@ def test_component_loader_forwards_degrees_to_load_mot_network(
         "dp_shard_size": 2,
         "cp_size": 2,
         "cfgp_size": 1,
+        "ep_size": 1,
+        "moe_backend": None,  # unset: load_mot_network keeps each expert's configured backend
     }
     assert (components.network, components.video_tokenizer, components.text_tokenizer, components.snapshot) == (
         network,
@@ -2283,7 +2309,7 @@ def test_component_loader_forwards_degrees_to_load_mot_network(
     )
     loader_partial = captured["component_loader"]
     assert loader_partial.func is loading_pipeline._load_components and loader_partial.args == (pipeline.snapshot,)
-    assert loader_partial.keywords == {"device": "cpu", "dp_shard_size": 2, "cp_size": 2, "cfgp_size": 1}
+    assert loader_partial.keywords == {"device": "cpu", "dp_shard_size": 2, "cp_size": 2, "cfgp_size": 1, "ep_size": 1}
     assert captured["config"] is config and captured["snapshot"] is pipeline.snapshot
 
 
@@ -2310,7 +2336,7 @@ def _fail_text_writes_of(filename: str) -> None:
     write_text = Path.write_text
 
     def write_text_unless_named(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
-        if self.name == filename:
+        if self.name in {filename, f"{filename}.tmp"}:
             raise PermissionError(13, "Permission denied", str(self))
         return write_text(self, data, *args, **kwargs)
 
@@ -2574,7 +2600,13 @@ def test_two_rank_run_writes_only_on_the_replica_writer(tmp_path: Path, shared_o
     # sample with the same arguments; only the replica's first rank writes.
     assert rank0["calls"] == rank1["calls"] and len(rank0["calls"]) == 1
     assert rank0["calls"][0]["seed"] == [4]
-    assert rank0["calls"][0]["prompts"] == ["A red cube.\n\nMeta: This image is of 256x256 resolution."]
+    assert rank0["calls"][0]["prompts"] == [
+        (
+            "A red cube. This image is of 256x256 resolution."
+            if _PUBLIC_INFERENCE_CAPTIONS
+            else "A red cube.\n\nMeta: This image is of 256x256 resolution."
+        )
+    ]
     assert rank0["results"] == [["sample", "success", None]] and rank1["results"] == []
     assert rank0["files"] == _RANK0_T2I_TREE
     assert rank1["files"] == (_RANK0_T2I_TREE if shared_output else [])
@@ -2717,7 +2749,13 @@ def _t2i_cli_scenario(tmp_path: Path, out_dir: Path) -> dict[str, bytes]:
     results = runner.run_inference(options.input, options.output, sample_overrides=options.sample, pipeline=pipeline)
     assert [call["seed"] for call in pipeline.calls] == [[9], [10]]
     assert all(call["num_steps"] == 50 and call["guidance"] == 4.0 and call["shift"] == 3 for call in pipeline.calls)
-    assert pipeline.calls[0]["prompts"] == ["A red cube.\n\nMeta: This image is of 256x256 resolution."]
+    assert pipeline.calls[0]["prompts"] == [
+        (
+            "A red cube. This image is of 256x256 resolution."
+            if _PUBLIC_INFERENCE_CAPTIONS
+            else "A red cube.\n\nMeta: This image is of 256x256 resolution."
+        )
+    ]
     for index, result in enumerate(results):
         assert result.status == "success"
         directory = out_dir / "sample" / str(index)
@@ -2920,7 +2958,7 @@ def test_two_rank_writer_document_failures_abort_every_rank(tmp_path: Path, docu
 
 
 def _document_path(document: str) -> str:
-    return f"/{document}" if document != "sample_outputs.json" else f"/sample/0/{document}"
+    return f"/{document}" if document != "sample_outputs.json" else f"/sample/0/{document}.tmp"
 
 
 @pytest.mark.timeout(240)
@@ -3044,7 +3082,7 @@ def test_two_rank_skip_receipt_write_failure_at_build_aborts_every_rank(tmp_path
     assert "results" not in rank0 and "results" not in rank1
     assert rank0["error"]["type"] == "PermissionError"
     assert rank0["error"]["message"] == (
-        f"[Errno 13] Permission denied: '{tmp_path / 'out-0' / 'bad' / 'sample_outputs.json'}'"
+        f"[Errno 13] Permission denied: '{tmp_path / 'out-0' / 'bad' / 'sample_outputs.json.tmp'}'"
     )
     assert rank1["error"] == {
         "type": "RuntimeError",
@@ -3330,7 +3368,13 @@ def test_max_num_seqs_packs_samples_into_one_call_with_per_sample_geometry(tmp_p
     # its own and keeps the single-sample call (scalar geometry, as every earlier node pins it).
     assert len(pipeline.calls) == 2
     first, second = pipeline.calls
-    assert first["prompts"] == ["A red cube.\n\nMeta: This image is of 256x256 resolution."] * 2 and first["seed"] == [
+    assert first["prompts"] == [
+        (
+            "A red cube. This image is of 256x256 resolution."
+            if _PUBLIC_INFERENCE_CAPTIONS
+            else "A red cube.\n\nMeta: This image is of 256x256 resolution."
+        )
+    ] * 2 and first["seed"] == [
         4,
         5,
     ]
@@ -3423,7 +3467,7 @@ def test_packed_batch_the_original_could_not_merge_is_rejected_before_loading(
     assert str(rejected.value) == message
     assert standalone.executor is None and pipeline.calls == []
     written = [str(file.relative_to(tmp_path / "out")) for file in sorted((tmp_path / "out").rglob("*"))]
-    assert written == ["setup_args.json"]
+    assert written == []
     # One sample per batch (the default budget) generates both requests as before.
     monkeypatch.setattr(loading_pipeline, "load_mot_inference", lambda *args, **kwargs: pipeline)
     results = standalone.run([path], tmp_path / "ok")
@@ -3480,11 +3524,11 @@ def test_cli_parses_batching_flags_and_forwards_them(tmp_path: Path, monkeypatch
     request = _request(tmp_path)
     argv = ["-i", str(request), "-o", str(tmp_path / "out")]
     defaults = tyro.cli(runner.InferenceArgs, args=argv)
-    assert [getattr(defaults, name) for name in _BATCHING_OPTIONS] == [None, 1, False]
+    assert [getattr(defaults, name) for name in _BATCHING_OPTIONS] == [None, 1, "auto"]
     # The original form: a token budget replaces the sequence budget (``--max-num-seqs None``).
-    flags = ["--max-num-seqs", "None", "--max-model-len", "4096", "--use-batched-cfg"]
+    flags = ["--max-num-seqs", "None", "--max-model-len", "4096", "--use-batched-cfg", "on"]
     options = tyro.cli(runner.InferenceArgs, args=[*argv, *flags])
-    assert [getattr(options, name) for name in _BATCHING_OPTIONS] == [4096, None, True]
+    assert [getattr(options, name) for name in _BATCHING_OPTIONS] == [4096, None, "on"]
     assert tyro.cli(runner.InferenceArgs, args=[*argv, "--max-num-seqs", "3"]).max_num_seqs == 3
 
     recorded: dict[str, Any] = {}
@@ -3496,7 +3540,7 @@ def test_cli_parses_batching_flags_and_forwards_them(tmp_path: Path, monkeypatch
     assert {name: recorded[name] for name in _BATCHING_OPTIONS} == {
         "max_model_len": 4096,
         "max_num_seqs": None,
-        "use_batched_cfg": True,
+        "use_batched_cfg": "on",
     }
 
 
@@ -3610,7 +3654,7 @@ def test_two_rank_mismatched_packed_batch_is_rejected_before_loading(tmp_path: P
             "Attribute 'guidance' is not the same for all samples: [4.0, 6.0]",
         )
         assert report["load_calls"] == 0 and report["calls"] == [] and report["latent_calls"] == []
-    assert rank0["files"] == ["setup_args.json"] and rank1["files"] == []
+    assert rank0["files"] == rank1["files"] == []
     assert rank0["initialized"] and rank1["initialized"]
 
 
@@ -3644,7 +3688,7 @@ def test_two_rank_reasoner_and_vision_samples_cannot_share_several_replicas(tmp_
         assert report["error"]["type"] == "ValueError"
         assert report["error"]["message"].startswith("Reasoner and vision samples cannot share a run over several")
         assert report["load_calls"] == 0 and report["calls"] == [] and report["reasoner_seeds"] == []
-    assert rank0["files"] == ["setup_args.json"] and rank1["files"] == []
+    assert rank0["files"] == rank1["files"] == []
     assert rank0["initialized"] and rank1["initialized"]
 
 
@@ -3693,7 +3737,7 @@ def test_two_rank_reasoner_replicas_must_share_the_decode_limit(tmp_path: Path, 
                 "Attribute 'max_new_tokens' is not the same for all samples: [2, 100]"
             )
             assert report["load_calls"] == 0 and report["calls"] == [] and report["reasoner_seeds"] == []
-        assert rank0["files"] == ["setup_args.json"] and rank1["files"] == []
+        assert rank0["files"] == rank1["files"] == []
     assert rank0["initialized"] and rank1["initialized"]
 
 
@@ -3729,7 +3773,7 @@ def test_modelopt_fp8_with_dp_shard_is_rejected_before_loading_like_the_original
     )
     if dp_shard_size > 1:
         # Rejected in the setup vote on every rank, right after the snapshot is resolved: the original
-        # message, no loader call, no sample document or receipt; rank 0 holds setup_args.json only.
+        # message, no loader call, no sample document or receipt; no rank has published setup metadata.
         for report in reports:
             assert "results" not in report
             assert (report["error"]["type"], report["error"]["message"]) == (
@@ -3737,7 +3781,7 @@ def test_modelopt_fp8_with_dp_shard_is_rejected_before_loading_like_the_original
                 "ModelOpt FP8 checkpoints are not supported for DP sharded models.",
             )
             assert report["load_calls"] == 0 and report["calls"] == [] and report["latent_calls"] == []
-        assert reports[0]["files"] == ["setup_args.json"]
+        assert reports[0]["files"] == []
         assert all(report["files"] == [] for report in reports[1:])
     else:
         # dp_shard 1: the same publication loads and runs (two one-rank replicas; the second runs the padding
@@ -3868,13 +3912,27 @@ def _flat_layout(root: Path, *, diffusers: bool = False) -> Path:
     return root
 
 
+@pytest.mark.parametrize("legacy_cache", [False, True], ids=["cold", "cached-without-geometry-captions"])
 def test_flat_export_is_converted_once_with_the_published_snapshot_of_its_registry_name(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy_cache: bool
 ) -> None:
     from cosmos_framework.inference import runner
+    from cosmos_framework.tools.export.hf_snapshot import write_root_config
 
     flat = _flat_layout(tmp_path / "flat")
     base = _flat_layout(tmp_path / "base", diffusers=True)
+    root = {"model": {"config": {}}, "per_view_captions": True}
+    (base / "config.json").write_text(json.dumps(root))
+    (flat / "config.json").write_text(json.dumps({**root, "generation_geometry_captions": True}))
+    if legacy_cache:
+        # The pre-versioning cache held a completed snapshot with the old root metadata.
+        key = f"{flat.resolve()}|{base.resolve()}|{runner._flat_export_fingerprint(flat)}"
+        digest = hashlib.sha256(key.encode()).hexdigest()[:16]
+        stale = tmp_path / "cache" / "diffusers" / f"nvidia--Cosmos3-Nano-{digest}"
+        stale.mkdir(parents=True)
+        (stale / "config.json").write_text(json.dumps(root))
+        (stale / "export_summary.json").write_text("{}")
+
     requested: list[tuple[str, str | None, bool]] = []
     commands: list[list[str]] = []
 
@@ -3886,6 +3944,7 @@ def test_flat_export_is_converted_once_with_the_published_snapshot_of_its_regist
         commands.append(command)
         output = Path(command[command.index("--output") + 1])
         output.mkdir()
+        write_root_config(base, output, None, input_root=json.loads((flat / "config.json").read_text()))
         (output / "export_summary.json").write_text("{}")
 
     monkeypatch.setattr(runner.DiffusersSnapshot, "from_pretrained", from_pretrained)
@@ -3897,6 +3956,8 @@ def test_flat_export_is_converted_once_with_the_published_snapshot_of_its_regist
         setup, str(flat), flat_export_base=None, revision=None, local_files_only=True
     )
 
+    assert first is not None
+    assert json.loads((first / "config.json").read_text())["generation_geometry_captions"] is True
     assert first == second and (first / "export_summary.json").is_file()
     assert first.parent == tmp_path / "cache" / "diffusers" and first.name.startswith("nvidia--Cosmos3-Nano-")
     assert requested == [("nvidia/Cosmos3-Nano", None, True)] * 2
@@ -4083,3 +4144,490 @@ def test_run_metadata_comes_from_the_resolved_snapshot() -> None:
     assert inferencer._snapshot_config_for_run(None, cold, None) == {"per_view_caption_task": "av_multiview_transfer"}
     assert inferencer._snapshot_config_for_run(loaded, None, None) == {"per_view_caption_task": "other"}
     assert inferencer._snapshot_config_for_run(SimpleNamespace(snapshot=None), None, "fallback") == "fallback"
+
+
+def test_create_inferencer_forwards_http_dcp_and_experiment_module(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from cosmos_framework.inference import runner as runner_mod
+    from cosmos_framework.inference.preprocessing.omni_requests import OmniSetupOverrides
+
+    captured: dict[str, object] = {}
+
+    def fake_training_inferencer(setup: object, *, experiment_module: str | None = None) -> object:
+        captured["setup"] = setup
+        captured["experiment_module"] = experiment_module
+        return SimpleNamespace(parallelism_preset=None)
+
+    from cosmos_framework.inference.preprocessing import omni_requests as omni_req_mod
+    from cosmos_framework.parallelism import context as parallelism_ctx
+
+    monkeypatch.setattr(parallelism_ctx, "_maybe_init_distributed", lambda: None)
+    monkeypatch.setattr(runner_mod, "training_inferencer", fake_training_inferencer)
+    monkeypatch.setattr(omni_req_mod, "_get_device_memory_bytes", lambda: 80 * 1024**3)
+
+    setup = OmniSetupOverrides(
+        checkpoint_path="http://127.0.0.1:8081/checkpoint/model",
+        config_file="cosmos_framework/configs/base/config.py",
+        experiment="vision_sft_nano",
+        output_dir=tmp_path,
+    )
+    mod = "cosmos_framework.configs.base.config"
+    runner_mod.create_inferencer(setup, experiment_module=mod)
+
+    assert captured["experiment_module"] == mod
+    assert getattr(captured["setup"], "checkpoint_path") == "http://127.0.0.1:8081/checkpoint/model"
+
+
+def test_duplicate_request_names_fail_before_writing(tmp_path: Path, pipeline: RecordingPipeline) -> None:
+    records = tmp_path / "inputs.jsonl"
+    records.write_text(
+        "".join(
+            json.dumps({"name": "sample", "prompt": p, "num_frames": 1, "seed": seed}) + "\n"
+            for p, seed in [("A red cube.", 17), ("A blue ball.", 25)]
+        )
+    )
+    with pytest.raises(ValueError, match="Duplicate name"):
+        runner.run_inference([records], tmp_path / "out", pipeline=pipeline)
+    assert not pipeline.calls
+    assert not (tmp_path / "out/sample/vision.jpg").exists()
+
+
+def test_resume_verified_samples_without_rewriting_results(tmp_path: Path, pipeline: RecordingPipeline) -> None:
+    out = tmp_path / "out"
+    request = _request(tmp_path, seed=9)
+    first = runner.run_inference([request], out, pipeline=pipeline)
+    receipt = out / "sample/sample_outputs.json"
+    before = receipt.stat().st_mtime_ns
+    again = runner.run_inference([request], out, pipeline=pipeline, resume=True)
+    assert again == first
+    assert len(pipeline.calls) == 1
+    assert receipt.stat().st_mtime_ns == before
+    old = receipt.read_bytes()
+    with pytest.raises(ValueError, match="different request"):
+        runner.run_inference([_request(tmp_path, seed=10)], out, pipeline=pipeline, resume=True)
+    with pytest.raises(ValueError, match="different request"):
+        runner.run_inference([request], out, pipeline=pipeline, resume=True, quantization_fp8_granularity="per_tensor")
+    assert receipt.read_bytes() == old and len(pipeline.calls) == 1
+
+
+def test_resume_retries_interrupted_video_overwrite(
+    tmp_path: Path, pipeline: RecordingPipeline, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    av = pytest.importorskip("av")
+    request = _request(tmp_path, seed=9, num_frames=5, num_outputs=2)
+    out = tmp_path / "out"
+    first = runner.run_inference([request], out, pipeline=pipeline)
+    video = out / "sample/0/vision.mp4"
+    prefix = video.read_bytes()[:16]
+    untouched = _output_inventory(out / "sample/1")
+
+    def interrupt(frames: Any, handle: Any, **kwargs: Any) -> None:
+        handle.write(prefix)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(media, "_write_video", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            runner.run_inference([request], out, pipeline=pipeline)
+    assert video.read_bytes() == prefix
+    repaired = runner.run_inference([request], out, pipeline=pipeline, resume=True)
+    assert repaired == first
+    assert [call["seed"] for call in pipeline.calls] == [[9], [10], [9], [9]]
+    assert _output_inventory(out / "sample/1") == untouched
+    with av.open(str(video)) as container:
+        assert sum(1 for _ in container.decode(video=0)) == 5
+
+
+def _image_downloads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    from cosmos_framework.inference.preprocessing import requests
+
+    downloads: list[str] = []
+
+    def download(url: str, path: Path) -> None:
+        downloads.append(url)
+        Image.new("RGB", (8, 6), Path(url).stem).save(path)
+
+    monkeypatch.setattr(requests, "_download_file_url", download)
+    return downloads
+
+
+def _output_inventory(out: Path) -> dict:
+    return {
+        p.relative_to(out): (p.resolve(), p.read_bytes(), p.stat().st_mtime_ns) for p in out.rglob("*") if p.is_file()
+    }
+
+
+@pytest.mark.parametrize("alias", [False, True])
+@pytest.mark.parametrize("same_batch", [False, True])
+@pytest.mark.parametrize("input_first", [False, True])
+def test_url_inputs_and_generated_artifacts_must_not_alias(
+    tmp_path: Path,
+    multimodal: RecordingPipeline,
+    monkeypatch: pytest.MonkeyPatch,
+    alias: bool,
+    same_batch: bool,
+    input_first: bool,
+) -> None:
+    _image_downloads(monkeypatch)
+    out = tmp_path / "out"
+    cache = out / "scene/inputs"
+    if alias:
+        cache.mkdir(parents=True)
+        (out / "scene-alias").symlink_to(cache, target_is_directory=True)
+    image = {"name": "scene-alias" if alias else "scene/inputs", "prompt": "A red cube.", "num_frames": 1, "seed": 7}
+    reasoner = {
+        "name": "scene",
+        "model_mode": "reasoner",
+        "prompt": "Describe.",
+        "vision_path": "https://example.org/red.jpg",
+    }
+    first, second = (reasoner, image) if input_first else (image, reasoner)
+
+    def run(*requests: dict[str, Any], resume: bool = False) -> list:
+        return runner.run_inference([_requests(tmp_path, *requests)], out, pipeline=multimodal, resume=resume)
+
+    original = [] if same_batch else run(first)
+    if not same_batch:
+        assert original[0].status == "success"
+        with Image.open(cache / "vision.jpg") as picture:
+            assert picture.size == ((8, 6) if input_first else (256, 256))
+    before = _output_inventory(out)
+    calls = (len(multimodal.calls), len(multimodal.net.calls))
+    with pytest.raises(ValueError, match="vision.jpg"):
+        if same_batch:
+            run(first, second)
+        else:
+            run(second)
+    assert _output_inventory(out) == before
+    assert not list(out.glob(".pending-*"))
+    if not same_batch:
+        assert run(first, resume=True) == original
+        assert _output_inventory(out) == before
+    assert (len(multimodal.calls), len(multimodal.net.calls)) == calls
+
+
+def test_url_inputs_allow_nonconflicting_nested_outputs(
+    tmp_path: Path, multimodal: RecordingPipeline, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    downloads = _image_downloads(monkeypatch)
+    out = tmp_path / "out"
+    url = "https://example.org/red.png"
+    path = _requests(
+        tmp_path,
+        {"name": "scene/inputs", "prompt": "A red cube.", "num_frames": 1, "seed": 7},
+        {"name": "scene", "model_mode": "reasoner", "prompt": "Describe.", "vision_path": url},
+    )
+    results = runner.run_inference([path], out, pipeline=multimodal)
+    assert len(results) == 2 and all(result.status == "success" for result in results)
+    before = _output_inventory(out)
+    assert {Path("scene/inputs/vision.jpg"), Path("scene/inputs/vision.png")} <= before.keys()
+    assert runner.run_inference([path], out, pipeline=multimodal, resume=True) == results
+    assert _output_inventory(out) == before
+    assert downloads == [url] and len(multimodal.calls) == len(multimodal.net.calls) == 1
+
+
+@pytest.mark.parametrize("alias", ["missing-metadata", "symlink", "hardlink"])
+def test_url_inputs_protect_indexed_cache(
+    tmp_path: Path, multimodal: RecordingPipeline, monkeypatch: pytest.MonkeyPatch, alias: str
+) -> None:
+    _image_downloads(monkeypatch)
+    out = tmp_path / "out"
+    base = _request(
+        tmp_path, name="scene", model_mode="reasoner", vision_path="https://example.org/red.jpg", num_outputs=2
+    )
+    results = runner.run_inference([base], out, pipeline=multimodal)
+    cached = out / "scene/inputs/vision.jpg"
+    name = "scene/inputs" if alias == "missing-metadata" else "linked"
+    if alias == "missing-metadata":
+        # Index 1 still references its input even if the metadata and index 0 receipt have gone.
+        (out / "scene/inputs/vision.jpg.meta").unlink()
+        (out / "scene/0/sample_outputs.json").unlink()
+    else:
+        link = out / name / "vision.jpg"
+        link.parent.mkdir()
+        if alias == "symlink":
+            link.symlink_to(cached)
+        else:
+            link.hardlink_to(cached)
+    before = _output_inventory(out)
+    image = _requests(tmp_path, {"name": name, "prompt": "A red cube.", "num_frames": 1})
+    with pytest.raises(ValueError, match="vision.jpg"):
+        runner.run_inference([image], out, pipeline=multimodal)
+    assert _output_inventory(out) == before and not list(out.glob(".pending-*"))
+    assert len(results) == len(multimodal.net.calls) == 2 and not multimodal.calls
+
+
+@pytest.mark.parametrize(
+    ("mode", "frames", "extension"),
+    [("image2image", 17, "mp4"), ("image2image", 1, "mp4"), ("image2image", 17, "png"), ("text2video", 17, "jpg")],
+)
+def test_url_inputs_protect_variable_length_transfer(
+    tmp_path: Path, pipeline: RecordingPipeline, mode: str, frames: int, extension: str
+) -> None:
+    from cosmos_framework.inference.preprocessing.control_media_test import write_ffv1_video
+
+    out = tmp_path / "out"
+    cache = out / "scene/inputs"
+    cache.mkdir(parents=True)
+    media = cache / f"vision.{extension}"
+    media.write_bytes(b"cached input")
+    Path(f"{media}.meta").write_text(json.dumps({"url": f"https://example.org/source.{extension}"}))
+    source = tmp_path / "source.png"
+    Image.new("RGB", (48, 32), "red").save(source)
+    control = source
+    if extension == "mp4":
+        control = tmp_path / "control.mkv"
+        write_ffv1_video(control, np.zeros((5, 32, 48, 3), dtype=np.uint8), fps=12)
+    request = _request(
+        tmp_path,
+        name="scene/inputs",
+        num_frames=frames,
+        resolution="256",
+        model_mode=mode,
+        vision_path=str(source) if mode == "image2image" else None,
+        depth={"control_path": str(control)},
+    )
+    before = _output_inventory(out)
+    with pytest.raises(ValueError, match=media.name):
+        runner.run_inference([request], out, pipeline=pipeline)
+    assert not pipeline.calls and _output_inventory(out) == before
+
+
+def test_staged_url_uses_process_group_writer(
+    tmp_path: Path, pipeline: RecordingPipeline, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    downloads = _image_downloads(monkeypatch)
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    monkeypatch.delenv("RANK", raising=False)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+    request = _request(tmp_path, model_mode="reasoner", vision_path="https://example.org/red.png")
+    view = inferencer._request_view(pipeline.snapshot, None)
+    staging = tmp_path / "out/.pending"
+    monkeypatch.setattr(dist, "get_rank", lambda: 1)
+    inferencer._prepare_requests([request], tmp_path / "out", view, None, staging=staging)
+    assert not downloads and not staging.exists()
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    inferencer._prepare_requests([request], tmp_path / "out", view, None, staging=staging)
+    assert downloads == ["https://example.org/red.png"]
+    assert (staging / "sample/inputs/vision.png").is_file()
+
+
+@pytest.mark.parametrize("num_outputs", [1, 2])
+def test_relative_url_resume_uses_absolute_paths(
+    tmp_path: Path, multimodal: RecordingPipeline, monkeypatch: pytest.MonkeyPatch, num_outputs: int
+) -> None:
+    downloads = _image_downloads(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    url = "https://example.org/red.png"
+    request = _request(tmp_path, model_mode="reasoner", vision_path=url, num_outputs=num_outputs)
+    cli = tyro.cli(runner.InferenceArgs, args=["-i", str(request), "-o", "relative"])
+    first = runner.run_inference(cli.input, cli.output, pipeline=multimodal)
+    before = _output_inventory(cli.output)
+    assert runner.run_inference(cli.input, cli.output, pipeline=multimodal, resume=True) == first
+    assert runner.run_inference(cli.input, cli.output.resolve(), pipeline=multimodal, resume=True) == first
+    assert all(result.args["vision_path"] == str(tmp_path / "relative/sample/inputs/vision.png") for result in first)
+    assert downloads == [url] and len(multimodal.net.calls) == num_outputs
+    assert _output_inventory(cli.output) == before
+
+
+@pytest.mark.parametrize(
+    ("original", "retry", "invalid"),
+    [(2, 2, True), (2, 1, True), (1, 2, False), (2, 1, False), (3, 2, False)],
+)
+def test_url_resume_protects_shared_inputs(
+    tmp_path: Path,
+    multimodal: RecordingPipeline,
+    monkeypatch: pytest.MonkeyPatch,
+    original: int,
+    retry: int,
+    invalid: bool,
+) -> None:
+    downloads = _image_downloads(monkeypatch)
+    out = tmp_path / "out"
+    red, blue = "https://example.org/red.png", "https://example.org/blue.png"
+    first = _request(tmp_path, model_mode="reasoner", vision_path=red, num_outputs=original)
+    results = runner.run_inference([first], out, pipeline=multimodal)
+    assert len(results) == original and all(result.status == "success" for result in results)
+    if original == 3:
+        # Even if earlier receipts disappeared, the surviving index still owns the shared input.
+        for index in range(2):
+            (out / "sample" / str(index) / "sample_outputs.json").unlink()
+    before = _output_inventory(out)
+    mode = "audio_image2video" if invalid else "reasoner"
+    changed = _request(tmp_path, model_mode=mode, vision_path=blue, num_outputs=retry)
+    with pytest.raises(ValueError) as error:
+        runner.run_inference([changed], out, pipeline=multimodal, skip_invalid_samples=True)
+    assert downloads == [red, blue]
+    assert _output_inventory(out) == before
+    assert "successful" in str(error.value)
+    assert not list(out.glob(".pending-*"))
+    assert len(multimodal.net.calls) == original
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_skip_publishes_only_accepted_inputs(
+    tmp_path: Path, multimodal: RecordingPipeline, monkeypatch: pytest.MonkeyPatch, mixed: bool
+) -> None:
+    downloads = _image_downloads(monkeypatch)
+    out = tmp_path / "out"
+    invalid = {"name": "group/skip", "model_mode": "audio_image2video", "vision_path": "https://example.org/blue.png"}
+    valid = {
+        "name": "group/ok",
+        "prompt": "Describe.",
+        "model_mode": "reasoner",
+        "vision_path": "https://example.org/red.png",
+        "num_outputs": 2,
+    }
+    path = _requests(tmp_path, invalid, valid) if mixed else _requests(tmp_path, invalid)
+    if mixed:
+        results = runner.run_inference([path], out, pipeline=multimodal, skip_invalid_samples=True)
+        assert [r.status for r in results] == ["skip", "success", "success"]
+        assert (out / "group/ok/inputs/vision.png.meta").is_file()
+        assert (out / "group/ok/inputs/vision.png").is_file()
+    else:
+        with pytest.raises(ValueError, match="All 1 inference samples were skipped"):
+            runner.run_inference([path], out, pipeline=multimodal, skip_invalid_samples=True)
+    assert invalid["vision_path"] in downloads
+    skipped = out / "group/skip"
+    assert "requires a sound_path" in _receipt(skipped)["message"]
+    assert list(skipped.iterdir()) == [skipped / "sample_outputs.json"]
+    assert not list(out.glob(".pending-*"))
+
+
+@pytest.mark.parametrize("change", ["setup", "url"])
+def test_rejected_resume_keeps_original_inputs_and_setup(
+    tmp_path: Path, multimodal: RecordingPipeline, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    downloads = _image_downloads(monkeypatch)
+    out = tmp_path / "out"
+
+    def run(color: str, **options: Any) -> list:
+        request = _request(
+            tmp_path, model_mode="reasoner", prompt="Describe.", vision_path=f"https://example.org/{color}.png"
+        )
+        return runner.run_inference([request], out, pipeline=multimodal, resume=True, **options)
+
+    first = run("red")
+    before = _output_inventory(out)
+    assert Path("sample/inputs/vision.png.meta") in before
+    with pytest.raises(ValueError, match="different request"):
+        if change == "setup":
+            run("red", quantization_fp8_granularity="per_tensor")
+        else:
+            run("blue")
+    assert _output_inventory(out) == before
+    assert run("red") == first
+    assert downloads.count("https://example.org/red.png") == 1
+    assert len(multimodal.net.calls) == 1
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_skipped_and_expanded_destinations_are_checked_together(
+    tmp_path: Path, pipeline: RecordingPipeline, reverse: bool
+) -> None:
+    records = tmp_path / "requests.jsonl"
+    rows = [
+        {"name": "cube", "prompt": "A cube", "num_frames": 1, "num_outputs": 2},
+        {"name": "cube/0", "prompt": "Invalid", "num_frames": 1, "enable_sound": True},
+    ]
+    if reverse:
+        rows.reverse()
+    records.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    out = tmp_path / "out"
+    for _ in range(2):
+        with pytest.raises(ValueError, match="Duplicate inference output directory"):
+            runner.run_inference([records], out, pipeline=pipeline, skip_invalid_samples=True)
+        assert not pipeline.calls
+        assert not list(out.rglob("*"))
+
+
+def test_resume_rejects_changed_image_at_same_path(tmp_path: Path, multimodal: RecordingPipeline) -> None:
+    image = tmp_path / "cube.png"
+    Image.new("RGB", (8, 6), "red").save(image, compress_level=0)
+    request = _request(tmp_path, model_mode="reasoner", prompt="Describe.", vision_path=image.name)
+    out = tmp_path / "out"
+    first = runner.run_inference([request], out, pipeline=multimodal)
+    assert first[0].status == "success"
+    before = (out / "sample/sample_outputs.json").read_bytes()
+    assert runner.run_inference([request], out, pipeline=multimodal, resume=True) == first
+    original = image.stat()
+    Image.new("RGB", (8, 6), "blue").save(image, compress_level=0)
+    os.utime(image, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert image.stat().st_size == original.st_size
+    with pytest.raises(ValueError, match="different request"):
+        runner.run_inference([request], out, pipeline=multimodal, resume=True)
+    assert len(multimodal.net.calls) == 1
+    assert (out / "sample/sample_outputs.json").read_bytes() == before
+
+
+def test_resume_tracks_nested_inputs_and_audio(tmp_path: Path) -> None:
+    audio = tmp_path / "sound.wav"
+    control = tmp_path / "control.mp4"
+    audio.write_bytes(b"tone")
+    control.write_bytes(b"clip")
+    inputs = {"sound_path": audio, "controls": [{"control_path": str(control)}], "prompt": str(tmp_path)}
+    assert set(inferencer._input_files(inputs)) == {audio, control}
+    first = inferencer._input_digest(audio)
+    audio.write_bytes(b"beat")
+    assert inferencer._input_digest(audio) != first
+
+
+@pytest.mark.parametrize(
+    "component", ["transformer/model.safetensors", "lidar_vae/config.json", "lidar_vae/model.safetensors"]
+)
+def test_resume_rejects_replaced_local_shard(tmp_path: Path, pipeline: RecordingPipeline, component: str) -> None:
+    shard = pipeline.snapshot.path / component
+    shard.parent.mkdir()
+    shard.write_bytes(b"first")
+    out = tmp_path / "out"
+    request = _request(tmp_path, seed=5)
+    first = runner.run_inference([request], out, pipeline=pipeline)
+    assert runner.run_inference([request], out, pipeline=pipeline, resume=True) == first
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"other")
+    replacement.replace(shard)
+    with pytest.raises(ValueError, match="different request"):
+        runner.run_inference([request], out, pipeline=pipeline, resume=True)
+    assert len(pipeline.calls) == 1
+
+
+def test_resume_missing_artifacts_and_retry_errors(tmp_path: Path, pipeline: RecordingPipeline) -> None:
+    out = tmp_path / "out"
+    request = _request(tmp_path, seed=9, num_outputs=2)
+    runner.run_inference([request], out, pipeline=pipeline)
+    (out / "sample/1/vision.jpg").unlink()
+    again = runner.run_inference([request], out, pipeline=pipeline, resume=True)
+    assert [call["seed"] for call in pipeline.calls] == [[9], [10], [10]]
+    assert [r.args["seed"] for r in again] == [9, 10]
+    receipt = out / "sample/0/sample_outputs.json"
+    receipt.write_text(json.dumps(dict(json.loads(receipt.read_text()), status="error")))
+    runner.run_inference([request], out, pipeline=pipeline, resume=True)
+    assert [call["seed"] for call in pipeline.calls] == [[9], [10], [10], [9]]
+
+
+def test_resume_preserves_batch_boundaries() -> None:
+    first, second, video = [SimpleNamespace(output_dir=Path(name)) for name in ("a", "b", "video")]
+    assert inferencer._resume_batches([[first, second], [video]], {first.output_dir}) == [[second], [video]]
+
+
+def test_resume_rejects_inconsistent_rank_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(inferencer.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(inferencer.dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(inferencer.dist, "all_reduce", lambda counts, op: counts.add_(torch.tensor([1, 0])))
+    inferencer._check_resume_mask([True, False], "cpu")
+    with pytest.raises(ValueError, match="Ranks disagree"):
+        inferencer._check_resume_mask([False, True], "cpu")
+
+
+def test_skipped_request_cannot_replace_success(tmp_path: Path, pipeline: RecordingPipeline) -> None:
+    out = tmp_path / "out"
+    runner.run_inference([_request(tmp_path, seed=9)], out, pipeline=pipeline)
+    receipt = out / "sample/sample_outputs.json"
+    before = receipt.read_bytes()
+    with pytest.raises(ValueError, match="successful"):
+        inferencer._skip_receipt(
+            SimpleNamespace(output_dir=receipt.parent, name="sample"), {"name": "sample"}, ValueError("invalid"), True
+        )
+    assert receipt.read_bytes() == before

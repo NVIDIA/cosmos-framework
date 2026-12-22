@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 
 import pytest
+import torch
 
 from cosmos_framework.tools.export import source_model
 from cosmos_framework.tools.export.source_config_view import LegacyDefaultsView
@@ -44,6 +45,7 @@ def test_write_source_config_writes_the_wrapper_s_file_with_the_inference_blocks
     for block in ("parallelism", "compile", "quantization"):
         assert "_target" in config[block], block  # public alias form, as the wrapper's to_dict rebuilt it
     assert config["parallelism"]["data_parallel_shard_degree"] == -1
+    assert "context_parallel" not in config["parallelism"]
     assert path.read_text(encoding="utf-8").endswith("}\n")
     # the written file reads back through the same surface
     assert (
@@ -62,6 +64,31 @@ def test_reasoner_resource_resolves_the_document_s_uri_and_the_restored_legacy_p
         source_model._reasoner_resource("cosmos3://vfm/models/vlm/qwen3_vl/configs/Absent.json")
     with pytest.raises(FileNotFoundError):
         source_model._reasoner_resource("somewhere/else.json")
+
+
+@pytest.mark.parametrize(
+    ("saved", "resource"),
+    [
+        (
+            "cosmos3://vfm/models/vlm/nemotron_3_dense_vl/configs/Nemotron-2B-Dense-VL.json",
+            "nemotron/configs/Nemotron-2B-Dense-VL.json",
+        ),
+        (
+            "projects/archive/vfm/models/vlm/qwen3_vl/configs/Qwen3-VL-32B-Instruct.json",
+            "qwen3_vl/configs/Qwen3-VL-32B-Instruct.json",
+        ),
+    ],
+)
+def test_published_edge_and_super_resolve_shipped_reasoner_json(saved: str, resource: str) -> None:
+    expected = Path(source_model.__file__).resolve().parents[2] / "model/reasoner" / resource
+    assert source_model._reasoner_resource(saved) == expected
+    assert expected.is_file()
+
+
+def test_non_project_paths_are_not_treated_as_bundled_resources() -> None:
+    for prefix in ("workspace/archive", "projects/..", "projects/extra/archive"):
+        with pytest.raises(FileNotFoundError):
+            source_model._reasoner_resource(f"{prefix}/vfm/models/vlm/qwen3_vl/configs/Qwen3-VL-32B-Instruct.json")
 
 
 def test_unsupported_language_model_targets_are_refused() -> None:
@@ -266,18 +293,28 @@ def test_a_causal_multiview_snapshot_is_built_as_the_interactive_manifest_builds
         ),
         multiview_attention=SimpleNamespace(
             backend="flex",
-            mask=SimpleNamespace(attention_scope="all_views", cross_view=SimpleNamespace(temporal_window_bounds=None)),
+            mask=SimpleNamespace(
+                attention_scope="all_views",
+                cross_view=SimpleNamespace(temporal_window_bounds=None, attends_first_frame=False),
+            ),
         ),
     )
     monkeypatch.setattr(
         loading_mot, "_pipeline_config_from_snapshot", lambda s: SimpleNamespace(video_temporal_causal=True)
     )
     monkeypatch.setattr(mot_inference, "causal_pipeline_config", lambda config, model_config: resolved)
-    replay = causal_selectors.MultiviewReplayConstruction(maskless=True)
-    monkeypatch.setattr(causal_selectors, "resolve_construction", lambda config: replay)
+    requested: list[torch.device | None] = []
+
+    def resolve(config: object, *, device: torch.device | None) -> causal_selectors.MultiviewReplayConstruction:
+        requested.append(device)
+        return causal_selectors.MultiviewReplayConstruction(device=device)
+
+    monkeypatch.setattr(causal_selectors, "resolve_construction", resolve)
     construction, network_class = source_model._source_network_construction(snapshot(True))
+    # The CPU exporter runs no attention: it takes the device-independent geometry (no device), not cuDNN.
+    assert requested == [None]
     assert construction is not resolved and construction.joint_attn_implementation == "multiview"
-    assert construction.video_temporal_causal is False and construction.multiview_attention.backend == "maskless"
+    assert construction.video_temporal_causal is False and construction.multiview_attention.backend == "flex_triton"
     assert construction.multiview_attention.mask.attention_scope == "decomposed"
     assert resolved.joint_attn_implementation == "two_way"  # the pipeline's own config stays untouched
     with network_class:
@@ -285,7 +322,7 @@ def test_a_causal_multiview_snapshot_is_built_as_the_interactive_manifest_builds
     assert mot_manifest.Cosmos3VFMNetwork is base_class
 
     # single-view causal student: the causal config itself, no class patch
-    monkeypatch.setattr(causal_selectors, "resolve_construction", lambda config: None)
+    monkeypatch.setattr(causal_selectors, "resolve_construction", lambda config, *, device: None)
     construction, network_class = source_model._source_network_construction(snapshot(True))
     assert construction is resolved
     with network_class:

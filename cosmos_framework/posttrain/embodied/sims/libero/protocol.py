@@ -30,7 +30,7 @@ class LiberoProtocol:
 
     def identity(self) -> dict:
         value = asdict(self)
-        if not self.fixed_episode:
+        if not self.fixed_episode and self.action_transform == "binary-inverted-gripper":
             # Existing GR00T checkpoints bind this exact protocol representation.
             value.pop("action_transform")
             value.pop("fixed_episode")
@@ -47,6 +47,19 @@ LIBERO_PROTOCOLS = {
 }
 LIBERO_SUITES = tuple(LIBERO_PROTOCOLS)
 DEFAULT_EXECUTION_PROFILE = "default"
+COSMOS_LIBERO10_EXECUTION_PROFILE = "cosmos_libero10_sft"
+# The public Cosmos evaluator counts ten warm-up steps inside its 520-step limit.
+_COSMOS_LIBERO10_PROTOCOL = LiberoProtocol(
+    16,
+    510,
+    10,
+    -1.0,
+    True,
+    "terminal-success0-timeout-1-v1",
+    "open-gripper-zero",
+    "benchmark-seed",
+    "continuous-inverted-gripper",
+)
 PI05_SPATIAL_EXECUTION_PROFILE = "rlinf_pi05_spatial_v2"
 HASH_POLICY_REPLICA_ENV_SEEDS = "libero-sha256-policy-rlinf-replica-env-v1"
 _PI05_SPATIAL_PROTOCOL = LiberoProtocol(
@@ -70,6 +83,8 @@ def execution_protocol(suite: str, profile: str = DEFAULT_EXECUTION_PROFILE) -> 
         raise ValueError(f"unsupported LIBERO suite {suite!r}")
     if profile == DEFAULT_EXECUTION_PROFILE:
         return LIBERO_PROTOCOLS[suite]
+    if profile == COSMOS_LIBERO10_EXECUTION_PROFILE and suite == "libero_10":
+        return _COSMOS_LIBERO10_PROTOCOL
     if profile == PI05_SPATIAL_EXECUTION_PROFILE and suite == "libero_spatial":
         return _PI05_SPATIAL_PROTOCOL
     raise ValueError(f"unsupported LIBERO execution_profile {profile!r} for suite {suite!r}")

@@ -7,10 +7,11 @@ training forward recomputes the same quantity with different kernels, parallelis
 possibly different expert routing. The per-token gap |log π_train − log π_rollout| is the standard
 train/infer-consistency instrument: the published MoE-GRPO collapse signature is a RISING gap from
 routing flips (GSPO §5.3; Rollout Routing Replay §3), and a large gap is what makes the rollout
-logprobs unusable as π_old. The engine's values are raw logprobs (temperature 1, before any
-sampling warp), so the training side is compared at temperature 1 regardless of the policy-loss
-temperature; otherwise the metric would carry a recipe-dependent floor of the same order as the
-threshold it watches.
+logprobs unusable as π_old. Both sides must be the same distribution. Where the engine records raw
+logprobs (temperature 1, before any sampling warp), as text GRPO's does, the training side is compared at
+temperature 1 regardless of the policy-loss temperature; otherwise the metric would carry a recipe-dependent
+floor of the same order as the threshold it watches. Agent training engines record processed logprobs at the
+run's temperature (``serving/sampling.py``), the distribution the agent objectives score.
 """
 
 from __future__ import annotations

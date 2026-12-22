@@ -44,7 +44,7 @@ ______________________________________________________________________
 
 Prerequisites:
 
-- [Setup](../README.md#setup)
+- [Setup](./setup.md)
 - [Environment Variables](./environment_variables.md)
 - [FAQ](./faq.md) — troubleshooting (OOM, NCCL hangs), defaults, common pitfalls.
 
@@ -66,6 +66,18 @@ Outputs:
   - `sample_args.json`: Sample arguments.
   - `sample_outputs.json`: Generation status, action (if enabled).
   - `vision.jpg`, `vision.mp4`: Vision output (if enabled).
+
+With `num_outputs` greater than one, each output has a numbered directory
+such as `<sample_name>/0/vision.mp4` or `<sample_name>/1/vision.mp4`.
+Use a fresh output directory for each comparison and set `--seed` explicitly.
+Changing the output path can change the default seed.
+
+Before [scoring pre-generated videos](./evaluation.md#scoring-pre-generated-videos),
+check the status in `sample_outputs.json`. Exclude samples marked `skip` or
+`error` even if an earlier run left a video in the same directory. If the
+scorer requires a numeric index for a single output, follow the
+[Quickstart scoring example](./get_started/quickstart.md#score-the-video-with-a-reference).
+Write evaluation results to a separate, fresh directory.
 
 To see all available arguments:
 
@@ -201,7 +213,10 @@ Increasing context parallelism can reduce per-GPU activation memory and speed up
 - `--dp-shard-size`: Number of ranks the model is sharded over (FSDP). Defaults to all ranks (`WORLD_SIZE`).
 - `--max-num-seqs`: Maximum number of samples batched together per replica.
 - `--attention-io-layout {sequence_sharded,replicated}`: Tensor layout around attention under context parallelism. `sequence_sharded` (default) keeps hidden states sequence-sharded with Ulysses all-to-all around attention; `replicated` keeps them replicated and slices heads locally.
-- `--use-batched-cfg`: Run the conditional and unconditional CFG branches as one batched forward. Off by default because it raises peak activation memory; it is turned off automatically when `--cfgp-size 2` is used.
+- `--use-batched-cfg {auto,on,off}` controls whether the conditional and unconditional guidance branches share a forward pass. Batching can increase peak activation memory. For reproducible comparisons, keep this setting and the GPU layout fixed. Switching between batched and sequential execution can change the output even with the same seed.
+  - `auto` (default) requests batching on GPUs whose names contain `H100 80GB HBM3` or `GB200` when the packed batch has at most 5,000 generated vision tokens per GPU after context sharding. It stays off if the device or token count is unknown.
+  - Use `--use-batched-cfg off` to run the branches sequentially, or `--use-batched-cfg on` to request batching regardless of the device and token threshold.
+  - CFG parallelism (`--cfgp-size 2`) takes precedence. Guidance of 1 uses only one branch. Control hints or velocity postprocessing can also prevent batching.
 - `--ar-post-saturation-mode {default,static-compile,cuda-graph}`: Autoregressive execution after the rolling KV window saturates. `default` keeps the global `--use-torch-compile` / `--use-cuda-graphs` behaviour.
 
 ## Model Arguments

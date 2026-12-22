@@ -35,6 +35,7 @@ from tyro.conf import Suppress
 from cosmos_framework.checkpoint.loading import CheckpointDirHf
 from cosmos_framework.configs.core.flags import TRAINING, StrEnum
 from cosmos_framework.contracts.inference import InferenceConfigView
+from cosmos_framework.inference.batched_cfg_policy import BatchedCfgModeField
 from cosmos_framework.runtime.launch.script_init import is_rank0 as is_rank0
 
 if TYPE_CHECKING:
@@ -135,6 +136,21 @@ def _download_file(url: str, path: Path):
     meta_path.write_text(json.dumps({"url": url}))
 
 
+_INPUT_CACHE: contextvars.ContextVar[tuple[Path, Path, bool] | None] = contextvars.ContextVar(
+    "input_cache", default=None
+)
+
+
+@contextlib.contextmanager
+def staged_downloads(staging: Path, output_dir: Path, *, writer: bool):
+    """Read matching URL inputs from the previous run. Write new inputs only under staging."""
+    token = _INPUT_CACHE.set((staging, output_dir, writer))
+    try:
+        yield
+    finally:
+        _INPUT_CACHE.reset(token)
+
+
 @overload
 def download_file(url: str, output_dir: Path, output_name: str) -> str: ...
 
@@ -153,7 +169,18 @@ def download_file(url, output_dir, output_name):
         return url
     ext = Path(url).suffix.lower()
     download_path = output_dir / f"{output_name}{ext}"
-    if is_rank0():
+    cache = _INPUT_CACHE.get()
+    if cache is not None:
+        staging, output, writer = cache
+        previous = output / download_path.relative_to(staging)
+        metadata = Path(f"{previous}.meta")
+        if previous.is_file() and metadata.is_file() and json.loads(metadata.read_text())["url"] == url:
+            return str(previous)
+        if writer:
+            download_path.parent.mkdir(parents=True, exist_ok=True)
+            _download_file_url(url, download_path)
+            Path(f"{download_path}.meta").write_text(json.dumps({"url": url}))
+    elif is_rank0():
         _download_file(url, download_path)
     return str(download_path)
 
@@ -520,7 +547,7 @@ class CheckpointOverrides(ConfigOverrides):
     checkpoint_hf: Suppress[CheckpointDirHf | None] = None
     """Hugging Face checkpoint directory."""
 
-    credential_path: Training[str] = "credentials/gcp_checkpoint.secret"
+    credential_path: Training[str] = "credentials/<credential>.secret"
     """Path to S3 credentials file for remote checkpoint loading."""
     use_ema_weights: Training[bool] = True
     """If True, use EMA weights. Otherwise, use regular weights."""
@@ -535,7 +562,7 @@ class CheckpointOverrides(ConfigOverrides):
             self.model_memory_bytes = checkpoint.model_memory_bytes
             self.config_file = checkpoint.config_file
             self.checkpoint_hf = checkpoint.hf
-        elif self.checkpoint_path.startswith("s3://"):
+        elif self.checkpoint_path.startswith(("s3://", "http://", "https://")):
             self.checkpoint_type = CheckpointType.DCP
             self.checkpoint_path = self.checkpoint_path.rstrip("/")
             # Strip '/model' suffix, since it isn't included in checkpoint_db.
@@ -663,6 +690,7 @@ class ParallelismArgs(ArgsBase):
     dp_replicate_size: pydantic.PositiveInt
     dp_shard_size: pydantic.PositiveInt
     tp_size: pydantic.PositiveInt
+    ep_size: pydantic.PositiveInt = 1
     cp_size: pydantic.PositiveInt
     attention_io_layout: AttentionIOLayout
     cfgp_size: CfgpSize
@@ -676,6 +704,28 @@ class ParallelismArgs(ArgsBase):
     use_vae_encode_compile: bool
     use_vae_decode_compile: bool
     use_taehv_super_decoder: bool
+
+    @pydantic.model_validator(mode="after")
+    def _validate_expert_parallelism(self) -> Self:
+        # Every check below holds trivially without EP; returning early leaves non-EP validation unchanged.
+        if self.ep_size == 1:
+            return self
+        # EP groups are contiguous ranks and CP is the innermost overlay axis, so ``cp_size % ep_size == 0`` keeps
+        # each EP group inside one CFG branch of one replica. The two CFG branches may run different MoE calls
+        # (a warm text-KV cache skips the understanding MoE on one branch only), so a group spanning them could
+        # hang its expert collectives.
+        if self.cp_size % self.ep_size:
+            raise ValueError(
+                "ep_size must divide cp_size; EP collectives cannot cross CFG branches or inference replicas."
+            )
+        if self.world_size % self.ep_size:
+            raise ValueError("ep_size must divide the inference world size.")
+        if self.ep_size > 1 and self.dp_shard_size > 1 and self.world_size > self.cp_size * self.cfgp_size:
+            raise ValueError(
+                "EP with FSDP requires a single inference replica (cp_size * cfgp_size == world_size); "
+                "expert FSDP collectives cannot cross independent inference replicas."
+            )
+        return self
 
     @property
     def world_size(self) -> int:
@@ -698,6 +748,11 @@ class ParallelismOverrides(OverridesBase):
     """Data parallel size."""
     dp_shard_size: pydantic.NonNegativeInt = 1
     """FSDP size."""
+    ep_size: pydantic.PositiveInt = 1
+    """Expert parallel degree; must divide cp_size, so each EP group stays inside one CFG branch of one replica.
+
+    EP with FSDP currently requires a single inference replica across the whole world.
+    """
     tp_size: pydantic.NonNegativeInt = 1
     """Tensor parallel size."""
     cp_size: pydantic.NonNegativeInt = 1
@@ -804,7 +859,7 @@ class SetupArgs(ABC, CheckpointArgs, ParallelismArgs, QuantizationArgs, Guardrai
     num_iterations: pydantic.PositiveInt
     max_model_len: pydantic.PositiveInt | None
     max_num_seqs: pydantic.PositiveInt | None
-    use_batched_cfg: bool
+    use_batched_cfg: BatchedCfgModeField
     diffusion_cache: bool
     diffusion_cache_thresh: float | None
     diffusion_cache_residual_order: int | None
@@ -861,13 +916,21 @@ class SetupOverrides(ABC, CheckpointOverrides, ParallelismOverrides, Quantizatio
     max_num_seqs: pydantic.PositiveInt | None = 1
     """Maximum number of sequences per batch.  When set, samples are packed into
     batches by number of sequences."""
-    use_batched_cfg: bool = False
+    use_batched_cfg: BatchedCfgModeField = "auto"
     """Run conditional and unconditional CFG branches as a single batched forward of
-    size 2N instead of two sequential N-forwards. Disabled by default because
-    long or high-resolution workloads can already saturate the GPU and batching
-    increases peak activation memory. Enable with ``--use-batched-cfg`` for
-    underutilized workloads. It is automatically disabled with a warning when
-    cfg-parallel (``cfgp_size > 1``) is selected."""
+    size 2N instead of two sequential N-forwards. This does not reduce CFG FLOPs, so
+    it only helps while one GPU still has headroom for the larger forward; long or
+    high-resolution workloads can already saturate it, and batching also increases
+    peak activation memory.
+
+    ``auto`` (the default) batches when one GPU's share of the batch's generated
+    tokens is at most 5,000 per forward (context parallelism divides the count by
+    ``cp_size``), and never when guidance is 1.0. That ceiling was measured on H100
+    SXM (80GB HBM3) and GB200 only, so ``auto`` stays off on any other GPU, including
+    H100 PCIe/NVL; see ``inference.batched_cfg_policy``. ``on`` forces batching
+    wherever it is legal and ``off`` always runs the two branches sequentially. Any
+    setting is overridden when cfg-parallel (``cfgp_size > 1``) is selected, which
+    takes precedence."""
     diffusion_cache: bool = False
     """Enable the diffusion-time inference cache.
     Shared inference setup disables the cache by default. The inference CLI enables
@@ -979,6 +1042,7 @@ class SampleOverrides(OverridesBase):
                         obj.name = path.stem
                 if obj.name in names:
                     raise ValueError(f"Duplicate name: '{obj.name}'")
+                names.add(obj.name)
                 all_objs.append(obj)
         return all_objs
 
@@ -1154,6 +1218,9 @@ class SampleOutputs(ArgsBase):
     )
     """Explicit policy rejection, distinct from technical guardrail or generation failures."""
 
+    resume_key: str | None = pydantic.Field(default=None, exclude_if=lambda value: value is None)
+    """Fingerprint of the generation setup used for file-based resume."""
+
     outputs: list[SampleOutput] = pydantic.Field(default_factory=list)
     """List of sample outputs."""
 
@@ -1171,3 +1238,12 @@ class SampleOutputs(ArgsBase):
 
     def map_files(self, func: Callable[[Path], Path]) -> Self:
         return self.model_copy(update={"outputs": [output.map_files(func) for output in self.outputs]})
+
+
+def write_sample_result(directory: Path, result: SampleOutputs, resume_key: str | None) -> None:
+    """Atomically publish the same receipt for every inference route."""
+    result.resume_key = resume_key
+    receipt = directory / "sample_outputs.json"
+    temp = receipt.with_suffix(".json.tmp")
+    temp.write_text(result.model_dump_json())
+    temp.replace(receipt)

@@ -29,11 +29,19 @@ from cosmos_framework.configs.base.defaults.multiview_attention import (
     upgrade_saved_multiview_attention,
 )
 from cosmos_framework.model.common.load_balancing_stats import LBLConfig
+from cosmos_framework.model.mot.attention.action_stream_binding import bind_stream_items
+from cosmos_framework.model.mot.attention.pose_rotary_cape import (
+    ROTARY_CAPE_HEAD_DIM,
+    camera_pose_per_token,
+    pose_cape_payload,
+)
 from cosmos_framework.model.mot.action_io_projector import (
     ACTION_IO_PROJECTOR_DOMAIN_AWARE,
+    ACTION_IO_PROJECTOR_SHARED_SLOT_LINEAR,
     ACTION_IO_PROJECTOR_TYPES,
     build_action_io_projector,
 )
+from cosmos_framework.model.mot.action_stream_projector import resolve_action_stream_projector_config
 from cosmos_framework.contracts.model import (
     ContextParallelOutputPort,
     LocalInputShardPort,
@@ -120,6 +128,7 @@ class Cosmos3VFMNetworkConfig(PretrainedConfig):
         action_dim=32,
         num_embodiment_domains=32,
         action_io_projector_type: str = ACTION_IO_PROJECTOR_DOMAIN_AWARE,
+        action_stream_projector: Any = None,
         temporal_compression_factor_vision=4,
         temporal_compression_factor_action=1,
         natten_parameter_list=None,
@@ -202,6 +211,13 @@ class Cosmos3VFMNetworkConfig(PretrainedConfig):
                 f"expected one of {ACTION_IO_PROJECTOR_TYPES}."
             )
         self.action_io_projector_type = action_io_projector_type
+        # The stream table of action_io_projector_type="shared_slot_linear", held as a plain mapping (the saved
+        # config.json stays JSON-serializable; the projector resolves it back to an ActionStreamProjectorConfig).
+        self.action_stream_projector = (
+            None
+            if action_stream_projector is None
+            else attrs.asdict(resolve_action_stream_projector_config(action_stream_projector))
+        )
         self.temporal_compression_factor_action = temporal_compression_factor_action
         if self.action_gen:
             assert self.vision_gen, (
@@ -329,6 +345,11 @@ class Cosmos3VFMNetwork(PreTrainedModel):
             action_dim=config.max_action_dim,
             num_embodiment_domains=config.num_embodiment_domains,
             action_io_projector_type=config.action_io_projector_type,
+            action_stream_projector=(
+                getattr(config, "action_stream_projector", None)
+                if config.action_io_projector_type == ACTION_IO_PROJECTOR_SHARED_SLOT_LINEAR
+                else None
+            ),
             # The legacy tokenizer-derived assignment was not implemented in from_config.
             # Explicit geometry now comes from the shared configuration, with the
             # historical value of 4 retained for existing training recipes.
@@ -596,8 +617,20 @@ class Cosmos3VFMNetwork(PreTrainedModel):
             self.action_dim = config.action_dim
             self.num_embodiment_domains = config.num_embodiment_domains
             self.action_io_projector_type = config.action_io_projector_type
+            stream_config = getattr(config, "action_stream_projector", None)
+            if self.action_io_projector_type == ACTION_IO_PROJECTOR_SHARED_SLOT_LINEAR:
+                widest = max(resolve_action_stream_projector_config(stream_config).stream_input_widths.values())
+                if self.action_dim != widest:
+                    raise ValueError(
+                        f"max_action_dim must equal the widest action stream ({widest}), got {self.action_dim}"
+                    )
             self.action2llm = build_action_io_projector(
-                self.action_io_projector_type, self.action_dim, self.hidden_size, self.num_embodiment_domains
+                self.action_io_projector_type,
+                self.action_dim,
+                self.hidden_size,
+                self.num_embodiment_domains,
+                stream_config=stream_config,
+                to_hidden=True,
             )
             register_modality_module_activity(
                 self,
@@ -606,7 +639,12 @@ class Cosmos3VFMNetwork(PreTrainedModel):
                 requirement=ParameterActivityRequirement.INPUT_PRESENT,
             )
             self.llm2action = build_action_io_projector(
-                self.action_io_projector_type, self.hidden_size, self.action_dim, self.num_embodiment_domains
+                self.action_io_projector_type,
+                self.hidden_size,
+                self.action_dim,
+                self.num_embodiment_domains,
+                stream_config=stream_config,
+                to_hidden=False,
             )
             register_modality_module_activity(
                 self,
@@ -1647,9 +1685,52 @@ class Cosmos3VFMNetwork(PreTrainedModel):
         calling the module function directly below would bypass that binding. Ordinary networks
         keep the module function's result. Both multiview backends consume the returned items.
         The interactive replay masks (the causal network's ``build_interactive_multiview_mask_items``)
-        still build theirs from the module function.
+        still build theirs from the module function. A pack whose action items are typed streams
+        (``PackedSequence.action_stream_views``, e.g. CAM UVA's) has each stream bound to its mount
+        camera here (``attention/action_stream_binding.py``).
         """
-        return _multiview_sensor_mask_items(packed_seq, **kwargs)
+        sample_items = _multiview_sensor_mask_items(packed_seq, **kwargs)
+        stream_views = getattr(packed_seq, "action_stream_views", None)
+        if stream_views is None:
+            return sample_items
+        return bind_stream_items(
+            packed_seq, sample_items, stream_views, action_pattern=kwargs.get("action_pattern", "legacy")
+        )
+
+    def _multiview_mask_is_replaced(self, packed_seq: PackedSequence) -> bool:
+        """Whether a subclass builds this pack's multiview attention plan itself before any decoder layer runs.
+
+        The batch checks below still run; only the base plan or mask is skipped.
+        """
+        del packed_seq
+        return False
+
+    def _prepare_pose_cape(
+        self,
+        packed_seq: PackedSequence,
+        input_pack: SequencePack,
+        attention_meta: SplitInfo,
+    ) -> None:
+        """Pose CaPE: a pack carrying per-sample camera start poses (``PackedSequence.camera_pose_sets``, set when
+        ``camera_pose.method="rotary_cape"``) gets one pose per packed token as the attention's rotary CaPE payload, on
+        every attention pathway (``dispatch_attention`` applies the payload before routing). Built once per forward
+        on the global layout, like the AV payload; a pack without pose sets is left untouched (plain mRoPE)."""
+        pose_sets = getattr(packed_seq, "camera_pose_sets", None)
+        if pose_sets is None:
+            return
+        if attention_meta.rotary_cape_payload is not None:
+            raise ValueError("A pack carries both AV rig geometry and per-sample camera poses: one CaPE source only")
+        if self.head_dim != ROTARY_CAPE_HEAD_DIM:
+            raise ValueError(
+                f"pose rotary_cape uses the 31/55 frequency split and requires head_dim=128, got {self.head_dim}"
+            )
+        attention_meta.rotary_cape_payload = pose_cape_payload(
+            camera_pose_per_token(packed_seq, pose_sets), input_pack
+        )  # [UND,57], [GEN,57]
+
+    def _defer_multiview_mask(self, packed_seq: PackedSequence) -> bool:
+        """Whether a decoder pre-hook supplies the mask after layout and CaPE setup."""
+        return False
 
     def _prepare_multiview_attention(
         self,
@@ -1704,15 +1785,21 @@ class Cosmos3VFMNetwork(PreTrainedModel):
             )
         if packed_seq.action is not None and packed_seq.vision is None:
             raise ValueError("Multiview FlexAttention requires a vision generation stream for action controls.")
-        if packed_seq.action is not None and (packed_seq.lidar is not None or packed_seq.radar is not None):
+        if (
+            self.config.multiview_attention_config.mask.action_pattern == "legacy"
+            and packed_seq.action is not None
+            and (packed_seq.lidar is not None or packed_seq.radar is not None)
+        ):
             raise ValueError("Multiview FlexAttention does not support joint LiDAR/radar and action-control batches.")
         if packed_seq.vision is None and packed_seq.lidar is None and packed_seq.radar is None:
             raise ValueError("Multiview FlexAttention needs a vision or LiDAR or radar generation stream.")
 
-        # Before anything is built from the captions -- the mask's items, the folds' plan --
-        # because which layout the pack is in decides how every one of its tokens is keyed
-        # against them, and a pack carrying both kinds has no one answer to give.
-        reject_mixed_caption_layouts(packed_seq.text_caption_view_ids)
+        # Legacy masks require a single caption layout across the pack. Own-view and cross-view
+        # masks also accept sample-level captions alongside other samples' per-view captions.
+        reject_mixed_caption_layouts(
+            packed_seq.text_caption_view_ids,
+            allow_mixed_samples=self.config.multiview_attention_config.mask.action_pattern != "legacy",
+        )
 
         geometry_mode = self.config.multiview_attention_config.geometry_position_encoding
         if geometry_mode == "rotary_cape" and packed_seq.action is not None:
@@ -1729,6 +1816,7 @@ class Cosmos3VFMNetwork(PreTrainedModel):
             radar_attends_captions=mask_config.radar_attends_captions,
             cross_view_action=any(getattr(mask_config.cross_view, rule) for rule in CROSS_VIEW_ACTION_RULES),
             radar_camera_rule=radar_camera_rule,
+            action_pattern=mask_config.action_pattern,
         )
         caption_mask_items = _multiview_caption_mask_items(packed_seq)
         # A pack without sensor layout has no sensor-to-rig poses: its single-view samples keep the
@@ -1760,6 +1848,10 @@ class Cosmos3VFMNetwork(PreTrainedModel):
                 "metadata via PackedSequence.prepare_sequence_pack_metadata."
             )
         reject_samples_reading_no_caption(sensor_mask_items)
+        if self._multiview_mask_is_replaced(packed_seq):
+            # Interactive replay builds its own plan in the language-model pre-hook; a
+            # bidirectional plan here would only cost time and device memory.
+            return
 
         if self.multiview_backend == "maskless":
             # The maskless folds' plan, asked for only when this run resolved to them.
@@ -1778,6 +1870,8 @@ class Cosmos3VFMNetwork(PreTrainedModel):
             )
             return
 
+        if self._defer_multiview_mask(packed_seq):
+            return
         # Every backend but "maskless" is a mask, and only a mask has a geometry, so the two
         # are non-None together -- see resolve_multiview_backend.
         assert self.flex_backend is not None
@@ -1808,6 +1902,7 @@ class Cosmos3VFMNetwork(PreTrainedModel):
             sensor_attends_cross_view_action=mask_config.cross_view.sensor_attends_action,
             action_attends_cross_view_action=mask_config.cross_view.action_attends_action,
             action_attends_cross_view_sensor=mask_config.cross_view.action_attends_sensor,
+            action_pattern=mask_config.action_pattern,
         )
         if self.multiview_backend == "flex_cudnn":
             endpoints = build_flex_cudnn_mask(metadata)  # [1,F,N_gen]
@@ -1977,6 +2072,7 @@ class Cosmos3VFMNetwork(PreTrainedModel):
         )
         # Global attention plans use the zero-width streams and their global metadata.
         self._prepare_multiview_attention(packed_seq, input_pack, attention_meta)
+        self._prepare_pose_cape(packed_seq, input_pack, attention_meta)
 
         # ── Multi-control transfer: annotate SplitInfo with per-item ranges ──────
         # This block is entered for any pack carrying control_weights, single-control
@@ -2419,8 +2515,8 @@ def _multiview_caption_mask_items(packed_seq: PackedSequence) -> list[list[Capti
     appends to both -- so this pairs them positionally and lets the mask builder check the
     captions against the sample's actual camera views.
 
-    That the pack is in one layout rather than both is settled before this is reached, by
-    :func:`reject_mixed_caption_layouts` in the caller.
+    Each sample uses one layout. In a mixed pack, a sample-level caption with view ID -1
+    is shared by all cameras in that sample.
     """
     caption_lens = packed_seq.text_caption_lens
     caption_view_ids = packed_seq.text_caption_view_ids
@@ -2458,12 +2554,27 @@ def _item_attends_captions(modality: ModalityData, item_index: int, *, default: 
     return default if override is None else override
 
 
+def _action_frame_timestamps(action: Any, item: int, action_pattern: str) -> torch.Tensor | None:
+    """The packed physical timestamps of action item ``item`` under A / B (``None`` under ``legacy``, which times action
+    rows by frame index); A / B refuses an item packed without them."""
+    if action_pattern == "legacy":
+        return None
+    timestamps = getattr(action, "frame_timestamps", None)
+    if not timestamps or item >= len(timestamps) or timestamps[item] is None:
+        raise ValueError(
+            f"mask.action_pattern={action_pattern!r} times action tokens by their packed physical timestamps, but action "
+            f"item {item} carries none"
+        )
+    return timestamps[item]  # [T_action_per_view]
+
+
 def _multiview_sensor_mask_items(
     packed_seq: PackedSequence,
     *,
     lidar_attends_captions: bool = True,
     radar_attends_captions: bool = True,
     cross_view_action: bool = False,
+    action_pattern: str = "legacy",
     radar_camera_rule: bool = False,
 ) -> list[list[SensorMaskItem]]:
     """Describe each sample to the multiview mask in packed generation order.
@@ -2539,7 +2650,7 @@ def _multiview_sensor_mask_items(
     action = packed_seq.action
     # Before any of the pack is read: every stream combination this cannot describe is
     # rejected here, and the action stream's optional per-item lists come back resolved.
-    action_metadata = validate_multiview_pack(packed_seq)
+    action_metadata = validate_multiview_pack(packed_seq, semantic_actions=action_pattern != "legacy")
     action_counts = action_metadata.counts_per_sample
     views_per_action_item = action_metadata.views_per_item
 
@@ -2659,7 +2770,7 @@ def _multiview_sensor_mask_items(
                 radar_cursor += 1
         if action is not None:
             for _item_in_stream in range(num_action):
-                if cross_view_action and not (
+                if (cross_view_action or action_pattern != "legacy") and not (
                     action.seconds_per_frame_known and action.seconds_per_frame_known[action_cursor]
                 ):
                     raise ValueError(
@@ -2681,6 +2792,8 @@ def _multiview_sensor_mask_items(
                         caption_access="camera",
                         frame_offset=1 if cross_view_action else 0,
                         cross_view_action=cross_view_action,
+                        token_role="action" if action_pattern != "legacy" else "sensor",
+                        frame_timestamps=_action_frame_timestamps(action, action_cursor, action_pattern),
                     )
                 )
                 action_cursor += 1
@@ -2910,6 +3023,14 @@ def _samples_without_layout_as_whole_items(
         vision=_stream_with_items(template, vision),
         num_vision_items_per_sample=num_vision_items,
         **new_side_lists,
+        action_stream_views=(
+            [
+                views if keep else ()
+                for views, keep in zip(packed_seq.action_stream_views, sample_has_sensor_layout, strict=True)
+            ]
+            if packed_seq.action_stream_views is not None
+            else None
+        ),
         action=action,
         num_action_items_per_sample=(
             [count if has_layout else 0 for count, has_layout in zip(action_counts, sample_has_sensor_layout)]

@@ -609,8 +609,7 @@ def _get_overlay_config(model_type: str) -> tuple[list[str], collections.abc.Cal
     raise NotImplementedError(
         f"VLMModel: backbone.pretrained_weights overlay not yet supported for "
         f"model_type={model_type!r}. Supported types: {sorted(_QWEN_VL_TYPES)}. "
-        f"Add a new entry in _get_overlay_config() when onboarding a new VLM family "
-        f"(see docs/superpowers/specs/2026-04-20-vlm-pretrain-weights-path-llm-design.md §7)."
+        f"Add a new entry in _get_overlay_config() when onboarding a new VLM family."
     )
 
 
@@ -629,7 +628,10 @@ def checkpoint_path_to_cached_path(
         cache_rootdir = osp.join(homedir, ".cache/cosmos-framework/checkpoints/")
 
     if path.startswith("s3://"):
-        return osp.join(cache_rootdir, "ema" if load_ema_to_reg else "regular", path.removeprefix("s3://"))
+        # Do not reuse caches that may have dropped or synthesized KV factors.
+        return osp.join(
+            cache_rootdir, "kv-validated-v2", "ema" if load_ema_to_reg else "regular", path.removeprefix("s3://")
+        )
     else:
         return path
 

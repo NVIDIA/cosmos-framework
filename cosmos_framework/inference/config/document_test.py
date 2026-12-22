@@ -205,7 +205,7 @@ def test_unversioned_metadata_uses_original_pure_normalization() -> None:
 
 @pytest.mark.parametrize("per_view", [False, True])
 def test_caption_layout_survives_document_projection(per_view: bool) -> None:
-    view = {**_view(), "per_view_captions": per_view}
+    view = {**_view(), "per_view_captions": per_view, "generation_geometry_captions": per_view}
     document = make_inference_document(view)
     assert project_inference_config_document(document) == view
     # Published checkpoint documents carry the same flag without a versioned wrapper.
@@ -215,3 +215,24 @@ def test_caption_layout_survives_document_projection(per_view: bool) -> None:
 def test_caption_layout_requires_a_boolean() -> None:
     with pytest.raises(ValueError, match="per_view_captions must be a boolean"):
         project_inference_config_document({**_view(), "per_view_captions": "false"})
+
+
+def test_geometry_caption_flags_must_belong_to_one_generation_stream() -> None:
+    from cosmos_framework.inference.config.caption_layout import uses_generation_geometry_captions
+
+    stream = {
+        "_target_": "datasets.get_multiview_lance_generation_dataset",
+        "separate_view_text_tokenization": True,
+        "add_camera_pose_info_to_caption": True,
+        "unified_camera_geometry": True,
+        "append_camera_role_to_caption": True,
+    }
+    assert uses_generation_geometry_captions({"dataloader_train": [stream]})
+    assert not uses_generation_geometry_captions(
+        {
+            "dataloader_train": [
+                {**stream, "unified_camera_geometry": False},
+                {**stream, "append_camera_role_to_caption": False},
+            ]
+        }
+    )

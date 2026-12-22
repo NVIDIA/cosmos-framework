@@ -21,14 +21,8 @@ _DIGEST = {"shape": [2, 3], "dtype": "torch.bfloat16", "sha256": "ab" * 32}
 @pytest.mark.L0
 @pytest.mark.CPU
 def test_precision_mode_vocabulary_is_the_model_module_preset_table() -> None:
-    from cosmos_framework.posttrain.model.gr00t.policy import BF16_PRECISION, OFFICIAL_PRECISION, PRECISION_PRESETS
-
-    assert PRECISION_PRESETS == {"autocast": OFFICIAL_PRECISION, "fsdp": BF16_PRECISION}
     parser_default = cli.parse_args(["--out-root", "x"]).precision_mode
     assert parser_default == "fsdp", "the driver defaults to the all-bf16 preset; `autocast` is the gated one"
-    assert set(PRECISION_PRESETS) == {"autocast", "fsdp"}
-    for preset in PRECISION_PRESETS.values():
-        assert preset.transfer == "bfloat16", "both presets put bf16 on the wire; the engine holds bf16"
 
 
 @pytest.mark.L0

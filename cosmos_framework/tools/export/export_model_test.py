@@ -3,8 +3,14 @@
 
 import ast
 import copy
+import json
+import os
+import subprocess
+import sys
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -247,9 +253,21 @@ def test_build_export_model_dict_uses_single_process_parallelism(skip_source_vid
         assert export_model_dict["config"]["tokenizer"] == model_dict["config"]["tokenizer"]
 
 
+def _load_export_model() -> ModuleType:
+    """Keep CLI initialization from changing the test process's training mode or autograd state."""
+    from unittest.mock import patch
+
+    import torch
+
+    with patch.dict(os.environ), torch.no_grad():
+        from cosmos_framework.tools.export import export_model
+
+    return export_model
+
+
 @pytest.mark.parametrize("prefix", ["model.visual.", "visual."])
 def test_visual_checkpoint_selector_accepts_supported_prefixes(prefix: str) -> None:
-    from cosmos_framework.tools.export.export_model import _select_visual_checkpoint_tensors
+    _select_visual_checkpoint_tensors = _load_export_model()._select_visual_checkpoint_tensors
 
     names = [f"{prefix}patch_embed.weight", f"{prefix}blocks.0.weight", "model.language_model.weight"]
 
@@ -260,7 +278,7 @@ def test_visual_checkpoint_selector_accepts_supported_prefixes(prefix: str) -> N
 
 
 def test_visual_checkpoint_selector_rejects_mixed_prefixes() -> None:
-    from cosmos_framework.tools.export.export_model import _select_visual_checkpoint_tensors
+    _select_visual_checkpoint_tensors = _load_export_model()._select_visual_checkpoint_tensors
 
     with pytest.raises(ValueError, match="mixes both supported key prefixes"):
         _select_visual_checkpoint_tensors(["visual.patch_embed.weight", "model.visual.patch_embed.weight"])
@@ -268,7 +286,7 @@ def test_visual_checkpoint_selector_rejects_mixed_prefixes() -> None:
 
 @pytest.mark.parametrize("source_prefix", ["model.visual.", "visual."])
 def test_visual_checkpoint_rewrite_normalizes_supported_prefixes(source_prefix: str) -> None:
-    from cosmos_framework.tools.export.export_model import _rewrite_visual_fqns_for_vfm
+    _rewrite_visual_fqns_for_vfm = _load_export_model()._rewrite_visual_fqns_for_vfm
 
     state = {f"{source_prefix}patch_embed.weight": object()}
 
@@ -282,7 +300,8 @@ def test_per_view_caption_overrides_follow_the_public_export_tool_rules() -> Non
         PER_VIEW_CAPTION_TASK_KEY,
         PER_VIEW_CAPTIONS_KEY,
     )
-    from cosmos_framework.tools.export.export_model import resolve_per_view_caption_overrides
+
+    resolve_per_view_caption_overrides = _load_export_model().resolve_per_view_caption_overrides
 
     derived = {PER_VIEW_CAPTIONS_KEY: True, PER_VIEW_CAPTION_TASK_KEY: "av_joint_camera_lidar_transfer"}
     assert resolve_per_view_caption_overrides("auto", None, derived) == derived
@@ -305,9 +324,138 @@ def test_per_view_caption_overrides_follow_the_public_export_tool_rules() -> Non
 @pytest.mark.CPU
 def test_verify_reads_the_sample_where_the_inference_entry_writes_it(tmp_path: Path) -> None:
     """A multi-output sample is read from its ``0/`` directory, a single-output or receipt-only sample from itself."""
-    from cosmos_framework.tools.export.export_model import _verify_sample_output_dir
+    _verify_sample_output_dir = _load_export_model()._verify_sample_output_dir
 
     sample_dir = tmp_path / "verify_t2i"
     (sample_dir / "0").mkdir(parents=True)
     assert _verify_sample_output_dir(sample_dir) == sample_dir / "0"
     assert _verify_sample_output_dir(tmp_path / "absent") == tmp_path / "absent"
+
+
+def test_geometry_caption_layout_survives_hf_snapshot_and_diffusers_export(tmp_path: Path) -> None:
+    from cosmos_framework.checkpoint.formats.diffusers import DiffusersSnapshot
+    from cosmos_framework.inference.loading.settings import published_inference_config
+    from cosmos_framework.tools.export.export_model import export_caption_metadata
+    from cosmos_framework.tools.export.hf_snapshot import write_root_config
+    from cosmos_framework.tools.export.multiview_export import carry_exported_caption_metadata
+
+    stream = {
+        "_target_": "datasets.get_multiview_lance_generation_dataset",
+        "separate_view_text_tokenization": True,
+        "unified_camera_geometry": True,
+        "add_camera_pose_info_to_caption": True,
+        "append_camera_role_to_caption": True,
+    }
+    training = {"dataloader_train": [stream]}
+    exported = export_caption_metadata(training)
+    assert exported == {"per_view_captions": True, "generation_geometry_captions": True}
+    assert export_caption_metadata(training, mode="off") == {"per_view_captions": False}
+    base = {"model": {"config": {}}, **exported}
+    (tmp_path / "config.json").write_text(json.dumps(base))
+    output = tmp_path / "snapshot"
+    output.mkdir()
+    for metadata, enabled in ((exported, True), ({"per_view_captions": True}, False)):
+        write_root_config(tmp_path, output, None, input_root=metadata)
+        converted = dict(base)
+        carry_exported_caption_metadata(converted, metadata)
+        for root in (json.loads((output / "config.json").read_text()), converted):
+            view = published_inference_config(DiffusersSnapshot(output, root, {}, {}, {}))
+            assert view.get("per_view_captions") is True
+            assert view.get("generation_geometry_captions", False) is enabled
+
+
+@pytest.mark.parametrize(
+    "repository",
+    [
+        "Qwen/Qwen3-VL-4B-Instruct",
+        "Qwen/Qwen3-VL-8B-Instruct",
+        "Qwen/Qwen3-VL-30B-A3B-Instruct",
+        "Qwen/Qwen3-VL-235B-A22B-Instruct",
+        "nvidia/Cosmos-Reason2-2B",
+    ],
+)
+def test_export_registry_pins_public_reasoner_backbones(repository: str) -> None:
+    from cosmos_framework.checkpoint.loading import CheckpointConfig
+    from cosmos_framework.checkpoint.registrations import register_checkpoints
+
+    register_checkpoints()
+    checkpoint = CheckpointConfig.from_uri(f"hf://{repository}")
+    assert checkpoint.hf.repository == repository
+    assert len(checkpoint.hf.revision) == 40
+
+
+@pytest.mark.parametrize("training", ["0", "1"])
+@pytest.mark.parametrize("first", ["configs.base.defaults.reasoner", "scripts.export_model"])
+def test_vit_download_in_fresh_process(training: str, first: str, tmp_path: Path) -> None:
+    """The first import fixes the registry's training mode for the lifetime of this process."""
+    env = os.environ.copy()
+    for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "LOCAL_WORLD_SIZE"):
+        env.pop(key, None)
+    env.update(COSMOS_DEVICE="cpu", COSMOS_INTERNAL="0", COSMOS_TRAINING=training, HF_HUB_OFFLINE="1")
+    script = (
+        f"import cosmos_framework.{first}\n"
+        f"from {__name__} import _check_vit_download\n"
+        f"_check_vit_download({training == '0' and first.endswith('.reasoner')})"
+    )
+    subprocess.run([sys.executable, "-c", script, str(tmp_path)], env=env, check=True, timeout=240)
+
+
+def _check_vit_download(inference_first: bool) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from huggingface_hub.utils import filter_repo_objects
+
+    from cosmos_framework.checkpoint.loading import CheckpointConfig, CheckpointDirHf
+    from cosmos_framework.configs.base.defaults import reasoner
+    from cosmos_framework.scripts import export_model as entry
+    from cosmos_framework.tools.export import export_model as exporter
+
+    class DownloadReached(Exception):
+        pass
+
+    root = Path(sys.argv[1])
+    argv = ["export_model", "--checkpoint-path", str(root), "--output-dir", str(root / "out"), "--vit"]
+    checkpoint = SimpleNamespace(checkpoint_type=exporter.CheckpointType.DCP)
+    exporter.register_checkpoints()
+    for preset in (
+        reasoner.Qwen3VLMoT_VLM_4b_Instruct_Config,
+        reasoner.Qwen3VLMoT_VLM_8b_Instruct_Config,
+        reasoner.Qwen3VLMoT_VLM_30b_a3b_Instruct_Config,
+        reasoner.Qwen3VLMoT_VLM_235b_a22b_Instruct_GCP_Config,
+        reasoner.CosmosReason2_VLM_2b_GCP_Config,
+    ):
+        uri = f"hf://{preset.model_name}"
+        registered = CheckpointConfig.from_uri(uri).hf
+        assert isinstance(registered, CheckpointDirHf)
+        original = registered.include
+        if inference_first:
+            assert original == ("*.json", "*.txt")
+            # Prime the inference request's memoized path. A shallow copy would reuse this text-only snapshot.
+            with patch.object(CheckpointDirHf, "_download", return_value=str(root / "tokenizer")):
+                registered.download()
+        config = {
+            "action_gen": False,
+            "ema": {"enabled": False},
+            "parallelism": {},
+            "vlm_config": {"model_name": preset.model_name, "pretrained_weights": {"backbone_path": uri}},
+        }
+        with (
+            patch.object(exporter.CheckpointOverrides, "build_checkpoint", return_value=checkpoint),
+            patch.object(exporter, "_load_export_config", return_value=SimpleNamespace(model={"config": config})),
+            patch.object(sys, "argv", argv),
+            patch.object(exporter, "_coerce_to_base_model", side_effect=AssertionError("Skipped weight download")),
+            patch.object(CheckpointDirHf, "_download", autospec=True, side_effect=DownloadReached) as fetch,
+            pytest.raises(DownloadReached),
+        ):
+            entry.main()
+        requested = fetch.call_args.args[0]
+        assert registered.include == original
+        assert requested.repository == preset.model_name
+        assert requested.revision == registered.revision
+        # Check effective selection from an empty cache for both single-file and sharded checkpoints.
+        files = ["config.json", "model.safetensors", "model.safetensors.index.json", "model-00001-of-00002.safetensors"]
+        selected = filter_repo_objects(
+            files, allow_patterns=list(requested.include) or None, ignore_patterns=list(requested.exclude)
+        )
+        assert list(selected) == files, (preset.model_name, requested.include)

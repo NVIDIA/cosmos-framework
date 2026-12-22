@@ -16,7 +16,7 @@ import tomllib
 
 def test_packaged_hf_cli_project_has_its_matching_lock() -> None:
     # Loading a tokenizer needs this package resource even when weights are cached.
-    helper = importlib.resources.files("cosmos_framework").joinpath("utils", "hf_cli")
+    helper = importlib.resources.files("cosmos_framework").joinpath("checkpoint", "hf_cli")
     project = tomllib.loads(helper.joinpath("pyproject.toml").read_text())
     lock = tomllib.loads(helper.joinpath("uv.lock").read_text())
     pin = next(dep for dep in project["project"]["dependencies"] if dep.startswith("hf=="))

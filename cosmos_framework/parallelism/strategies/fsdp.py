@@ -23,6 +23,7 @@ def shard_blocks_then_root(
     *,
     param_dtype: torch.dtype | None,
     reduce_dtype: torch.dtype | None,
+    cast_block_forward_inputs: bool = True,
     ignored_params: Iterable[nn.Parameter] | None = None,
 ) -> int:
     """Wrap ``blocks`` in order, then ``root`` once, as FSDP2 units on the configured data-parallel layout.
@@ -49,7 +50,8 @@ def shard_blocks_then_root(
     Callers must not include ``root`` in ``blocks``: a second ``fully_shard`` on an FSDP2 module
     corrupts its parameter state.
 
-    Precision: one ``MixedPrecisionPolicy(param_dtype, reduce_dtype)`` for every unit.
+    Precision: the same parameter and reduction dtypes for every unit. Blocks may skip
+    input casts to preserve FP32 side inputs when the root already emits cast activations.
     ``param_dtype=None`` is FSDP2's documented "no cast" (parameters and forward inputs stay in
     their storage dtype; only ``reduce_dtype`` acts), which is how an autocast-driven consumer keeps
     the wrap dtype-transparent. ``ignored_params`` are left out of the root unit (FSDP2's
@@ -70,8 +72,16 @@ def shard_blocks_then_root(
         "mesh": mesh,
         "mp_policy": MixedPrecisionPolicy(param_dtype=param_dtype, reduce_dtype=reduce_dtype),
     }
+    block_kwargs = fsdp_kwargs
+    if not cast_block_forward_inputs:
+        block_kwargs = dict(
+            fsdp_kwargs,
+            mp_policy=MixedPrecisionPolicy(
+                param_dtype=param_dtype, reduce_dtype=reduce_dtype, cast_forward_inputs=False
+            ),
+        )
     for block in blocks:
-        fully_shard(block, **fsdp_kwargs)
+        fully_shard(block, **block_kwargs)
     ignored = set(ignored_params) if ignored_params is not None else set()
     if ignored:
         fully_shard(root, ignored_params=ignored, **fsdp_kwargs)

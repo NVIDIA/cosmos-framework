@@ -3,17 +3,19 @@
 
 """CPU unit tests for the generation-tower shared expert."""
 
+import copy
+
 import pytest
 import torch
 
 from cosmos_framework.model.reasoner.qwen3_vl_moe.configuration_qwen3_vl_moe import (
     Qwen3VLMoeTextConfig,
 )
-from cosmos_framework.model.reasoner.qwen3_vl_moe.moe import Qwen3VLMoeTextExpertsNaive
 from cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe import (
     Qwen3VLMoeTextSparseMoeBlock,
     SharedExpert,
 )
+from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts import native
 
 pytestmark = [pytest.mark.L0]
 
@@ -85,25 +87,11 @@ def test_shared_expert_rejects_non_positive_width() -> None:
         SharedExpert(hidden_size=16, intermediate_size=0, hidden_act="silu")
 
 
-@pytest.mark.CPU
-@pytest.mark.parametrize("top_k", [7, 8])
-def test_grouped_mm_token_reordering_uses_runtime_top_k(top_k: int) -> None:
-    config = _make_config(num_experts_per_tok=8)
-    block = Qwen3VLMoeTextSparseMoeBlock(config, top_k=top_k)
-    num_tokens = 2
-    topk_scores = torch.ones(num_tokens, top_k)
-    expert_indices = torch.arange(num_tokens * top_k).reshape(num_tokens, top_k)
-
-    _, actual_token_indices = block.experts._reorder_tokens(topk_scores, expert_indices)
-
-    expected_token_indices = torch.arange(num_tokens).repeat_interleave(top_k)
-    torch.testing.assert_close(actual_token_indices, expected_token_indices)
-
-
 @pytest.mark.GPU
 @pytest.mark.parametrize("top_k", [7, 8])
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="grouped_mm experts require CUDA")
 def test_shared_expert_grouped_mm_matches_naive(top_k: int) -> None:
+    """The block's grouped-MM experts, with a shared expert and a runtime top_k, match ``native.naive`` on the same routing."""
     torch.manual_seed(0)
     config = _make_config(
         hidden_size=512,
@@ -118,17 +106,31 @@ def test_shared_expert_grouped_mm_matches_naive(top_k: int) -> None:
     grouped_block.init_weights()
     assert grouped_block.shared_expert is not None
     torch.nn.init.normal_(grouped_block.shared_expert.down_proj.weight, mean=0.0, std=0.02)
-
-    naive_block = Qwen3VLMoeTextSparseMoeBlock(
-        config,
-        enable_shared_expert=True,
-        top_k=top_k,
-    )
-    naive_block.experts = Qwen3VLMoeTextExpertsNaive(config)
-    naive_block.load_state_dict(grouped_block.state_dict())
-
     grouped_block = grouped_block.to(device="cuda", dtype=torch.bfloat16).eval()
-    naive_block = naive_block.to(device="cuda", dtype=torch.bfloat16).eval()
+
+    # The same block, its experts computed by the portable per-expert reference instead of grouped MM.
+    naive_block = copy.deepcopy(grouped_block)
+    experts = naive_block.experts
+
+    def naive_experts(
+        hidden_states: torch.Tensor,  # [N,D]
+        topk_scores: torch.Tensor,  # [N,K]
+        expert_indices: torch.Tensor,  # [N,K]
+        num_tokens_per_expert: torch.Tensor,  # [E]
+        token_mask: torch.Tensor | None,  # [N]
+    ) -> torch.Tensor:  # [N,D]
+        del num_tokens_per_expert
+        return native.naive(
+            experts.gate_up_proj,  # [E,2I,D]
+            experts.down_proj,  # [E,D,I]
+            experts.act_fn,
+            hidden_states,
+            topk_scores,
+            expert_indices,
+            token_mask,
+        )
+
+    experts.forward = naive_experts
     hidden_states = torch.randn(128, config.hidden_size, device="cuda", dtype=torch.bfloat16)
 
     with torch.no_grad():

@@ -293,6 +293,26 @@ def test_weight_transport_requires_weight_sync_enabled() -> None:
         )
 
 
+@pytest.mark.parametrize("unsupported", ["local", "disaggregated_without_nixl", "broadcast", "no_weight_edge"])
+def test_weight_overlap_rejects_untested_paths_before_actor_setup(unsupported: str) -> None:
+    policy = _actor_group("policy", "trainer", (1, 2))
+    rollout = _actor_group("rollout", "rollout", (1, 2))
+    device = "cpu" if unsupported == "local" else "gpu"
+    groups = (
+        [DeviceGroup((policy,), device=device), DeviceGroup((rollout,), device=device)]
+        if unsupported == "disaggregated_without_nixl"
+        else [DeviceGroup((policy, rollout), device=device)]
+    )
+    with pytest.raises(ValueError, match="weight_sync_overlap requires a Ray same_gpu IPC or cross_device NIXL"):
+        bind_device_groups(
+            groups,
+            backend="local" if unsupported == "local" else "ray",
+            weight_sync=unsupported != "no_weight_edge",
+            weight_sync_overlap=True,
+            weight_sync_r2r_broadcast=unsupported == "broadcast",
+        )
+
+
 def test_replica_broadcast_mode_requires_ray_nccl_placement() -> None:
     rollout = _actor_group("rollout", "rollout", (1, 1))
 
@@ -328,6 +348,61 @@ def test_full_local_bind_never_attaches_weight_backend_to_teacher() -> None:
     assert hasattr(policy.body, "_weight_backend")
     assert hasattr(rollout.body, "_weight_backend")
     assert not hasattr(teacher.body, "_weight_backend")
+
+
+def test_full_local_bind_publishes_through_the_model_owned_mapper(tmp_path) -> None:
+    """A local bind uses the model-owned mapper, as the Ray bind does. A tied HF policy then streams its
+    output embedding once, under the input embedding's name: vLLM >= 0.30 refuses a bucket that carries
+    the tied alias without the tensor it aliases. A model without a mapper keeps the identity mapper."""
+    torch = pytest.importorskip("torch")
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+
+    from cosmos_framework.posttrain.comm.weight_transfer import WeightMapper
+    from cosmos_framework.posttrain.model.hf import HFModel
+
+    config = Qwen2Config(
+        num_hidden_layers=1,
+        hidden_size=32,
+        intermediate_size=64,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        vocab_size=128,
+        max_position_embeddings=32,
+        tie_word_embeddings=True,
+    )
+    Qwen2ForCausalLM(config).save_pretrained(tmp_path)
+    model = HFModel(str(tmp_path), dtype=torch.float32, attn_implementation="eager")
+    model.setup(None)
+
+    class _PolicyBody:
+        def __init__(self) -> None:
+            self.model = model
+
+    class _RolloutBody:
+        model = object()
+
+    policy = WorkerGroup("policy", "trainer")
+    rollout = WorkerGroup("rollout", "rollout")
+    bind_device_groups(
+        [
+            DeviceGroup(
+                (
+                    ActorGroup((policy,), lambda: {"policy": _PolicyBody()}),
+                    ActorGroup((rollout,), lambda: {"rollout": _RolloutBody()}),
+                ),
+                device="cpu",
+            )
+        ],
+        backend="local",
+        weight_sync=True,
+    )
+
+    backend = policy.body._weight_backend
+    assert backend.mapper is model.weight_mapper
+    assert type(rollout.body._weight_backend.mapper) is WeightMapper
+    published = {name for bucket in backend.ensure_plan(model) for name, _shape, _dtype in bucket}
+    assert "model.embed_tokens.weight" in published
+    assert "lm_head.weight" not in published
 
 
 def test_placement_group_timeout_reports_required_and_registered_gpus() -> None:

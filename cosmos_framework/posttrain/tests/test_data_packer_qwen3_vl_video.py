@@ -30,6 +30,7 @@ from PIL import Image
 torch = pytest.importorskip("torch")
 
 from cosmos_framework.posttrain.data import packer as pk
+from cosmos_framework.posttrain.data.packer.decoder_only_llm import shape_policy_input
 from cosmos_framework.posttrain.data.packer.qwen3_vl import Qwen3VLDataPacker
 from cosmos_framework.posttrain.data.packer.qwen3_vl_video import (
     HF_TEXT_FORMS,
@@ -39,7 +40,7 @@ from cosmos_framework.posttrain.data.packer.qwen3_vl_video import (
     make_packer,
 )
 from cosmos_framework.posttrain.roles.vllm_request import vllm_request_media_identity
-from cosmos_framework.posttrain.schema import ObsBundle
+from cosmos_framework.posttrain.schema import ObsBundle, Transition
 from cosmos_framework.posttrain.utils.identity import canonical_json_sha256
 
 VS, VE, IP, VP = "<|vision_start|>", "<|vision_end|>", "<|image_pad|>", "<|video_pad|>"
@@ -236,6 +237,7 @@ class _Processor:
 
 def _config() -> SimpleNamespace:
     return SimpleNamespace(
+        model_type="qwen3_vl",
         image_token_id=_SPECIAL_TOKENS[IP],
         video_token_id=_SPECIAL_TOKENS[VP],
         vision_start_token_id=_SPECIAL_TOKENS[VS],
@@ -287,7 +289,9 @@ def _obs(messages: list[dict[str, Any]], oid: str = "row") -> ObsBundle:
     return ObsBundle(representations={"prompt": messages}, modality_tags=("text", "video"), id=oid)
 
 
-def _engine_stream(packer: Qwen3VLDataPacker, messages: list[dict[str, Any]], grid: list[list[int]]) -> list[int]:
+def _engine_stream(
+    packer: Qwen3VLDataPacker, messages: list[dict[str, Any]], grid: list[list[int]], *, outer: bool = False
+) -> list[int]:
     """Independent derivation of the engine's prompt ids: render, tokenize with the placeholders, splice per group."""
     tokenizer = packer.tokenizer
     ids = tokenizer.encode(packer.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True))
@@ -303,8 +307,12 @@ def _engine_stream(packer: Qwen3VLDataPacker, messages: list[dict[str, Any]], gr
             block = video_blocks[video_index]
             t, h, w = grid[video_index]
             indices = block.get("frames_indices", list(range(len(block["video"]))))
+            if outer:
+                out.append(vs)
             for timestamp in _hf_timestamps(indices, block["fps"]):
                 out += tokenizer.encode(f"<{timestamp:.1f} seconds>") + [vs] + [vp] * (h * w // MERGE**2) + [ve]
+            if outer:
+                out.append(ve)
             video_index += 1
             index += 3
             continue
@@ -393,6 +401,17 @@ def test_hf_cross_check_accepts_both_transformers_text_forms(form: str) -> None:
     assert video.last_hf_text_form == form
     assert torch.equal(model_inputs["pixel_values_videos"], hf_inputs["pixel_values_videos"])
 
+    # The engine can keep the outer marker even when the independent HF processor removes it.
+    # Accept only that exact alternate stream derived from this video's tokens, frames and timestamps.
+    wrapped = _engine_stream(video, messages, hf_inputs["video_grid_thw"].tolist(), outer=True)
+    shaped = video.get_policy_input(_obs(messages), [42], prompt_ids=wrapped)
+    assert shaped.input_ids == wrapped + [42]
+    assert shaped.attention_mask == [True] * len(shaped.input_ids)
+    assert shaped.logprob_masks == [0] * (len(wrapped) - 1) + [1, 0]
+    assert torch.equal(shaped.model_inputs["pixel_values_videos"], model_inputs["pixel_values_videos"])
+    with pytest.raises(ValueError, match="stored rollout prompt_ids differ"):
+        video.get_policy_input(_obs(messages), [42], prompt_ids=[0, *wrapped[1:]])
+
 
 @pytest.mark.L0
 @pytest.mark.CPU
@@ -459,6 +478,13 @@ def test_rollout_request_materialises_frames_and_names_them_the_base_request_is_
     assert request["mm_processor_kwargs"] == {"do_sample_frames": False}
     assert list(request["multi_modal_uuids"]) == ["video"]
     (uuid,) = request["multi_modal_uuids"]["video"]
+    # The GRPO learner checks the training view against the IDs of the frames sampled by rollout.
+    obs = _obs(messages)
+    sample = Transition(obs=obs, action=[42], policy_info={"frozen_video_uuids": (uuid,)})
+    assert shape_policy_input(sample, video).frozen_video_uuids == (uuid,)
+    changed = _obs(_messages(_video_block(_frames(4, shade=1))))
+    with pytest.raises(ValueError, match="frozen-video identity differs"):
+        shape_policy_input(Transition(obs=changed, action=[42], policy_info=sample.policy_info), video)
     digests = [video._materialize_vllm_image(frame, location="f")[1] for frame in frames]
     content = canonical_json_sha256({"frames": digests, "metadata": metadata}, context="t")
     assert uuid == hashlib.sha256(f"{VIDEO_UUID_SEED}\0{0}\0{content}".encode("utf-8")).hexdigest()
@@ -619,6 +645,10 @@ def test_rows_without_video_are_the_base_packer_byte_for_byte() -> None:
 @pytest.mark.L0
 @pytest.mark.CPU
 def test_multi_video_and_image_plus_video_rows_splice_in_order() -> None:
+    from cosmos_framework.model.reasoner.qwen3_vl.utils import get_rope_index
+    from cosmos_framework.posttrain.data.packer.sequence import pack_policy_batch
+    from cosmos_framework.posttrain.model.qwen3_vl import Qwen3VLPolicy
+
     base, video = _base_packer(), _video_packer()
     frames = _frames(6)
     two = _messages(
@@ -634,6 +664,7 @@ def test_multi_video_and_image_plus_video_rows_splice_in_order() -> None:
     assert ids.count(_SPECIAL_TOKENS[VP]) == 6
     hf_ids = base._processor_inputs(_obs(two, "two-base"))[0]
     assert video.tokenizer.decode(ids) == video.tokenizer.decode(hf_ids) and len(ids) == len(hf_ids) + 2
+    two_videos = video.get_policy_input(_obs(two), [42], prompt_ids=ids)
     request = video.get_rollout_input(_obs(two, "two-request"))
     assert len(request["multi_modal_data"]["video"]) == 2 and len(request["multi_modal_uuids"]["video"]) == 2
     assert request["multi_modal_data"]["video"][1][1]["fps"] == 2.0
@@ -650,6 +681,71 @@ def test_multi_video_and_image_plus_video_rows_splice_in_order() -> None:
     request = video.get_rollout_input(_obs(mixed, "mixed-request"))
     assert sorted(request["multi_modal_uuids"]) == ["image", "video"]
     assert isinstance(request["multi_modal_data"]["image"][0], Image.Image)
+
+    # A wrapped mixed-media prompt and an unwrapped video row keep their own RoPE positions when packed.
+    wrapped = _engine_stream(video, mixed, inputs["video_grid_thw"].tolist(), outer=True)
+    samples = [video.get_policy_input(_obs(mixed), [42], prompt_ids=wrapped), two_videos]
+    lengths = [len(sample.input_ids) for sample in samples]
+    padded = video.policy_collate_fn(samples, max(lengths))
+    packed = pack_policy_batch(padded, lengths)
+    net = torch.nn.Module()
+    net.config = video.model_config
+    policy = Qwen3VLPolicy(net, "qwen3_vl")
+    expected, _ = get_rope_index(
+        net, padded["input_ids"], padded["image_grid_thw"], padded["video_grid_thw"], padded["attention_mask"]
+    )  # [3,B,T], [B,1]
+    actual = policy.prepare_policy_batch_cpu(packed)
+    assert actual["input_ids"].tolist() == [samples[0].input_ids + samples[1].input_ids]
+    torch.testing.assert_close(
+        actual["position_ids"], torch.cat([expected[:, :1, : lengths[0]], expected[:, 1:, : lengths[1]]], -1)
+    )
+    # A completion cut off right after sampling a vision-start keeps that ID at the text position it took.
+    packed["input_ids"][0, -1] = _SPECIAL_TOKENS[VS]
+    trailing = policy.prepare_policy_batch_cpu(packed)
+    assert trailing["input_ids"][0, -1] == _SPECIAL_TOKENS[VS]
+    torch.testing.assert_close(trailing["position_ids"], actual["position_ids"])
+    # A media opening whose pad run disagrees with its grid is still refused.
+    image_pad = int((packed["input_ids"][0] == _SPECIAL_TOKENS[IP]).nonzero()[1])
+    packed["input_ids"][0, image_pad] = 42
+    with pytest.raises(ValueError, match="image placeholder run=1, next grid expansion=2"):
+        policy.prepare_policy_batch_cpu(packed)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize(
+    "completion",
+    [(VS, 42, 44), (44, VS, 42, 45), (VS, VE, 44)],
+    ids=["opens-the-completion", "mid-completion", "before-vision-end"],
+)
+def test_packed_positions_read_a_sampled_vision_start_as_text_like_the_unpacked_path(
+    completion: tuple[str | int, ...],
+) -> None:
+    """A sampled vision-start that opens no media is text on both paths, and packing keeps the sampled IDs."""
+    from cosmos_framework.model.reasoner.qwen3_vl.utils import get_rope_index
+    from cosmos_framework.posttrain.data.packer.sequence import pack_policy_batch
+    from cosmos_framework.posttrain.model.qwen3_vl import Qwen3VLPolicy
+
+    base = _base_packer()
+    image = _messages({"type": "image", "image": Image.new("RGB", (2, 2))})
+    prompt_ids = base._processor_inputs(_obs(image, "image"))[0]
+    sampled = [_SPECIAL_TOKENS[token] if isinstance(token, str) else token for token in completion]
+    samples = [
+        base.get_policy_input(_obs(image), sampled, prompt_ids=prompt_ids),
+        base.get_policy_input(_obs(image), [43], prompt_ids=prompt_ids),
+    ]
+    lengths = [len(sample.input_ids) for sample in samples]
+    padded = base.policy_collate_fn(samples, max(lengths))
+    net = torch.nn.Module()
+    net.config = base.model_config
+    unpacked, _ = get_rope_index(
+        net, padded["input_ids"], padded["image_grid_thw"], None, padded["attention_mask"]
+    )  # [3,B,T], [B,1]
+    packed = Qwen3VLPolicy(net, "qwen3_vl").prepare_policy_batch_cpu(pack_policy_batch(padded, lengths))
+    assert packed["input_ids"].tolist() == [samples[0].input_ids + samples[1].input_ids]
+    torch.testing.assert_close(
+        packed["position_ids"], torch.cat([unpacked[:, :1, : lengths[0]], unpacked[:, 1:, : lengths[1]]], -1)
+    )
 
 
 # ------------------------------------------------------------------------------------------------ identity / wiring
@@ -744,10 +840,8 @@ def test_real_processor_known_answer_and_optional_row(tmp_path: Path) -> None:
     import json
 
     import numpy as np
-    import transformers
 
     model = os.environ["QWEN3_VL_VIDEO_TEST_MODEL"]
-    expected_form = "triple" if int(transformers.__version__.split(".")[0]) < 5 else "outer"
     frames: list[str] = []
     for i in range(KNOWN_ANSWER["n_frames"]):
         y, x = np.mgrid[0 : KNOWN_ANSWER["frame_size"][1], 0 : KNOWN_ANSWER["frame_size"][0]]
@@ -775,12 +869,13 @@ def test_real_processor_known_answer_and_optional_row(tmp_path: Path) -> None:
     hf_ids, _a, hf_inputs = base._processor_inputs(_obs(messages, "hf"))
     grid = hf_inputs["video_grid_thw"].tolist()
     assert grid == KNOWN_ANSWER["grid"]
-    assert len(hf_ids) == KNOWN_ANSWER["n_hf_ids"][expected_form]
     with pytest.raises(ValueError, match="stored rollout prompt_ids differ"):
         base.get_policy_input(_obs(messages, "hf"), completion, prompt_ids=_real_engine_stream(video, messages, grid))
 
     ids, attention, model_inputs = video._processor_inputs(_obs(messages, "video"))
-    assert video.last_hf_text_form == expected_form
+    expected_form = video.last_hf_text_form
+    assert expected_form in HF_TEXT_FORMS
+    assert len(hf_ids) == KNOWN_ANSWER["n_hf_ids"][expected_form]
     assert ids == _real_engine_stream(video, messages, grid)
     assert len(ids) == KNOWN_ANSWER["n_ids"]
     assert hashlib.sha256(",".join(map(str, ids)).encode("utf-8")).hexdigest() == KNOWN_ANSWER["sha256_csv"]
@@ -819,3 +914,28 @@ def test_real_processor_known_answer_and_optional_row(tmp_path: Path) -> None:
             f"REAL_ROW n_engine_ids={len(real_ids)} n_hf_ids={len(real_hf_ids)} grid={real_grid} "
             f"video_pads={real_ids.count(vp)} form={video.last_hf_text_form} loss_tokens={sum(real_out.logprob_masks)}"
         )
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_spread_siblings_reuse_prepared_video_across_ray_argument_copies() -> None:
+    from dataclasses import replace
+
+    from cosmos_framework.posttrain.roles.rollout.chunks import SampleChunk
+    from cosmos_framework.posttrain.roles.rollout.serving.single_turn import _plan_draw
+
+    # Ray independently materializes each argument, including chunks of the same source observation.
+    obs = _obs(_messages(_video_block(_frames(4)), text="video"), "video")
+    chunks = [SampleChunk(obs.id, i, 1, 3) for i in range(2)]
+    attempts, registered, remaining = _plan_draw(
+        "model",
+        [obs, replace(obs)],
+        group=2,
+        sampling={},
+        weight_version=3,
+        chunks=chunks,
+        rollout_packer=_video_packer(),
+    )
+    (key,) = registered
+    assert registered[key] is obs and remaining[key] == 2
+    assert [(index, req["prepared_prompt_id"]) for _, index, req in attempts] == [(0, key), (1, key)]

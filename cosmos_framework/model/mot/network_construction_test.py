@@ -22,6 +22,10 @@ from cosmos_framework.data.sequence_packing import (
 from cosmos_framework.data.sequence_packing.common.sequence import SequencePlan
 from cosmos_framework.model.attention.flex import torch_backend as flex_attention_module
 from cosmos_framework.model.common.load_balancing_stats import LBLConfig
+from cosmos_framework.model.mot.action_stream_projector import (
+    ActionStreamProjectorConfig,
+    SharedSlotActionLinear,
+)
 from cosmos_framework.model.mot.attention import multiview_attention as multiview_attention_module
 from cosmos_framework.model.mot.network import (
     Cosmos3VFMNetwork,
@@ -240,6 +244,7 @@ def test_from_config_derives_every_network_config_field() -> None:
         "action_dim": 9,
         "num_embodiment_domains": 3,
         "action_io_projector_type": "domain_aware",
+        "action_stream_projector": None,
         "temporal_compression_factor_vision": 4,
         "natten_parameter_list": None,
         "video_temporal_causal": True,
@@ -250,6 +255,29 @@ def test_from_config_derives_every_network_config_field() -> None:
     assert {name: getattr(actual, name) for name in expected} == expected
     assert actual._attn_implementation_internal == "eager"
     assert network.pad_for_cuda_graphs is False
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_from_config_builds_the_shared_slot_action_projectors() -> None:
+    """``shared_slot_linear``: one bias-free weight per direction over the streams' 10 slots, under the other projectors'
+    keys, the stream table held as a plain mapping on the network config, and a ``max_action_dim`` other than the widest
+    stream refused."""
+    config = _high_level_config(_TinyLanguageModel)
+    config.action_io_projector_type = "shared_slot_linear"
+    config.action_stream_projector = ActionStreamProjectorConfig(type_id_aliases={2: "camera_pose"})
+
+    network = Cosmos3VFMNetwork.from_config(config)
+
+    assert isinstance(network.action2llm, SharedSlotActionLinear) and network.action2llm.to_hidden
+    assert isinstance(network.llm2action, SharedSlotActionLinear) and not network.llm2action.to_hidden
+    assert network.config.action_stream_projector == attrs.asdict(config.action_stream_projector)
+    hidden = network.hidden_size
+    shapes = {key: tuple(value.shape) for key, value in network.state_dict().items() if "action" in key.split(".")[0]}
+    assert shapes == {"action2llm.weight": (hidden, 10), "llm2action.weight": (10, hidden)}
+    config.max_action_dim = 10
+    with pytest.raises(ValueError, match="widest action stream"):
+        Cosmos3VFMNetwork.from_config(config)
 
 
 @pytest.mark.L0

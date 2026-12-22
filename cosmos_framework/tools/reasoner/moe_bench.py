@@ -45,10 +45,36 @@ import tyro
 from cosmos_framework.model.reasoner.qwen3_vl_moe.configuration_qwen3_vl_moe import (
     Qwen3VLMoeTextConfig,
 )
-from cosmos_framework.model.reasoner.qwen3_vl_moe.moe import (
-    Qwen3VLMoeTextExpertsGroupedMm,
-    Qwen3VLMoeTextExpertsNaive,
-)
+from cosmos_framework.model.reasoner.qwen3_vl_moe.moe import Qwen3VLMoeTextExpertsGroupedMm
+from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts import native
+
+
+class _NaiveReference(torch.nn.Module):
+    """``native.naive``, the portable fallback of the native experts, on the weights of ``experts``."""
+
+    def __init__(self, experts: Qwen3VLMoeTextExpertsGroupedMm) -> None:
+        super().__init__()
+        self.experts = experts
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,  # [N,D]
+        topk_scores: torch.Tensor,  # [N,K]
+        expert_indices: torch.Tensor,  # [N,K]
+        num_tokens_per_expert: torch.Tensor,  # [E]
+        token_mask: torch.Tensor | None,  # [N]
+    ) -> torch.Tensor:  # [N,D]
+        del num_tokens_per_expert
+        experts = self.experts
+        return native.naive(
+            experts.gate_up_proj,  # [E,2I,D]
+            experts.down_proj,  # [E,D,I]
+            experts.act_fn,
+            hidden_states,
+            topk_scores,
+            expert_indices,
+            token_mask,
+        )
 
 
 @dataclass
@@ -113,7 +139,7 @@ def _make_inputs(
         [torch.randperm(config.num_experts, device=device)[: config.num_experts_per_tok] for _ in range(num_tokens)]
     ).to(torch.int64)
 
-    topk_scores = torch.rand(num_tokens, config.num_experts_per_tok, device=device, dtype=dtype)
+    topk_scores = torch.rand(num_tokens, config.num_experts_per_tok, device=device)  # fp32, as the routers produce
     topk_scores = topk_scores / topk_scores.sum(dim=-1, keepdim=True)
 
     token_mask = None
@@ -121,8 +147,7 @@ def _make_inputs(
         num_real_tokens = num_tokens - int(num_tokens * padding_fraction)
         token_mask = torch.arange(num_tokens, device=device) < num_real_tokens  # [num_tokens]
         hidden_states = torch.where(token_mask.unsqueeze(1), hidden_states, hidden_states.new_zeros(()))
-        # The zero combine weight is also what lets the naive path, which has no mask handling
-        # of its own, still agree with the grouped one on the padding rows.
+        # A zero combine weight on the padding, as the MoE blocks give it.
         topk_scores = torch.where(token_mask.unsqueeze(1), topk_scores, topk_scores.new_zeros(()))
 
     # The histogram has to count exactly the rows that reach the GEMM, and the padding does not:
@@ -333,16 +358,15 @@ def run_comparison(
 ) -> None:
     """Run grouped_mm vs naive side-by-side and report speedup.
 
-    The two are still comparable under padding, though only the grouped path reads the mask:
-    the naive one computes every row and gets to zero from the zero combine weights that
-    ``_make_inputs`` puts on the padding. Its time is therefore the cost of not skipping.
+    The naive side is ``native.naive``, the native experts' portable fallback. Under padding it
+    zeroes the masked rows but still computes them, where the grouped path skips them, so its
+    time includes the cost of not skipping.
     """
     device = torch.device("cuda")
 
-    naive = Qwen3VLMoeTextExpertsNaive(config).to(device=device, dtype=dtype)
     grouped = Qwen3VLMoeTextExpertsGroupedMm(config).to(device=device, dtype=dtype)
-    naive.init_weights(device)
-    grouped.load_state_dict(naive.state_dict())
+    grouped.init_weights(device)
+    naive = _NaiveReference(grouped)
     if use_compile:
         grouped = torch.compile(grouped, fullgraph=True, dynamic=False)
 

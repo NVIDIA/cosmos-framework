@@ -11,6 +11,7 @@ from typing import Any
 
 import torch
 
+from cosmos_framework.posttrain.config.nft_batch import NFTBatchConfig
 from cosmos_framework.posttrain.model.protocol import OnlineFlowPolicy
 from cosmos_framework.posttrain.roles.rollout.base import (
     ShardSpec,
@@ -124,11 +125,13 @@ class WFMOnlineRollout(WeightReceiverBase):
         shift: float,
         guidance: float,
         group_size: int | None = None,
+        batch_config: NFTBatchConfig | None = None,
     ) -> None:
         self.num_steps = _exact_int(num_steps, "num_steps", minimum=1)
         self.shift = _finite_real(shift, "shift", minimum=0.0, inclusive=False)
         self.guidance = _finite_real(guidance, "guidance", minimum=0.0, inclusive=True)
         self.group_size = None if group_size is None else _exact_int(group_size, "group_size", minimum=1)
+        self.batch_config = batch_config
         self.policy = policy
         self.model = policy
         self.sampler = sampler
@@ -146,6 +149,15 @@ class WFMOnlineRollout(WeightReceiverBase):
                 "shift": self.shift,
                 "guidance": self.guidance,
                 "group_size": self.group_size,
+                **(
+                    {
+                        "batch_plan": self.batch_config.resolve(
+                            world_size=world_size_or_1(), group_size=self.group_size
+                        ).identity()
+                    }
+                    if self.batch_config is not None and self.group_size is not None
+                    else {}
+                ),
             },
             context="WFM rollout validation semantics identity",
         )
@@ -181,17 +193,15 @@ class WFMOnlineRollout(WeightReceiverBase):
                     raise ValueError("online WFM rollout requires a bound group_size or an explicit group")
                 group = _exact_int(knobs["group"], "group", minimum=1)
             else:
-                if world_size > 1 and self.group_size != world_size:
-                    raise ValueError(
-                        "distributed online WFM currently requires one member per rank: "
-                        f"group_size={self.group_size}, world_size={world_size}"
-                    )
-                group = self.group_size if world_size == 1 else 1
+                plan = (self.batch_config or NFTBatchConfig()).resolve(
+                    world_size=world_size, group_size=self.group_size
+                )
+                group = plan.local_rollouts
                 if "group" in knobs and _exact_int(knobs["group"], "group", minimum=1) != group:
                     raise ValueError(
                         f"online WFM group override {knobs['group']!r} differs from bound local group {group}"
                     )
-            if world_size > 1 and (len(prompts) != 1 or group != 1):
+            if world_size > 1 and (len(prompts) != 1 or (self.batch_config is None and group != 1)):
                 raise ValueError(
                     "distributed online WFM requires exactly one prompt and one local member per rank; "
                     f"got prompts={len(prompts)}, group={group}"

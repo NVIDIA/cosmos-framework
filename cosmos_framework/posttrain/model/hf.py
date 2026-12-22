@@ -18,12 +18,15 @@ mirrors cosmos3 ``_init_vlm``: parallelize -> materialize meta tensors -> tie em
 
 Scope: LLM (``AutoModelForCausalLM``) + VLM (vision_config -> ``AutoModelForImageTextToText``
 / ``AutoModel`` via ``auto_map``, Qwen3-VL text-only forward patch, collate-key stripping,
-per-model RADIO buffer skips) parity with cosmos3 ``HFModel``, plus HF safetensors
-:meth:`export`. See design spec section 4.5.
+per-model RADIO buffer skips) parity with the framework ``HFModel``
+(``cosmos_framework/model/reasoner/hf_model.py``), whose RADIO skip list, MoE-VLM predicate,
+Transformers 4 Qwen3-VL single-vision forward installer and embedding tie are called here
+directly, plus HF safetensors :meth:`export`. See design spec section 4.5.
 """
 
 from __future__ import annotations
 
+import inspect
 import re
 from typing import TYPE_CHECKING, Any
 
@@ -32,10 +35,19 @@ import torch.nn as nn
 from accelerate import init_on_device
 from transformers import AutoConfig, AutoModel, AutoModelForImageTextToText
 
-from cosmos_framework.posttrain.model.parallel_dims import ParallelDims
+from cosmos_framework.checkpoint.formats.hf_vlm_rules import is_moe_vlm, tensor_names_to_skip_for
+from cosmos_framework.model.reasoner.embedding_tie import tie_word_embeddings
+from cosmos_framework.posttrain.comm.weight_transfer import WeightMapper, WireManifest
+from cosmos_framework.posttrain.model.parallel_dims import ParallelDims, context_parallel_size
 from cosmos_framework.posttrain.model.parallelize import parallelize
+from cosmos_framework.posttrain.model.policy_projection import (
+    forward_projection,
+    projection_vocab_size,
+    validate_projection_parallelism,
+)
 from cosmos_framework.posttrain.model.precision import compute_context, fsdp_param_dtype
 from cosmos_framework.posttrain.model.specs import LoadPlan, ShardPlan
+from cosmos_framework.posttrain.model.tiled_projection import ProjectionRequest, ProjectionScores
 from cosmos_framework.posttrain.model.weight_loader import load_weights
 from cosmos_framework.posttrain.utils.log import logger
 
@@ -51,6 +63,18 @@ if TYPE_CHECKING:
 # Class-name suffixes used by transformers for the repeated decoder block. Only consulted
 # as a FALLBACK when ``_no_split_modules`` is absent/unresolvable (see _resolve_block_types).
 _DECODER_LAYER_SUFFIXES = ("DecoderLayer", "Block")
+
+
+def mm_token_type_ids(
+    input_ids: torch.Tensor, image_token_id: int | None, video_token_id: int | None
+) -> torch.Tensor:  # input_ids: [B,L], returns [B,L]
+    """Per-token modality ids (text 0, image 1, video 2), the rule of Transformers' processors
+    (``ProcessorMixin.create_mm_token_type_ids``): M-RoPE models need them beside the token ids."""
+    types = torch.zeros_like(input_ids, dtype=torch.int32)  # [B,L]
+    for value, token in ((1, image_token_id), (2, video_token_id)):
+        if token is not None:
+            types[input_ids == token] = value
+    return types
 
 
 def _move_to_device(value: Any, device: torch.device) -> Any:
@@ -113,45 +137,37 @@ def _resolve_block_types(inner: nn.Module) -> tuple[type, ...]:
     return tuple(fallback.values())
 
 
-def _tensor_names_to_skip_for(model_type: str) -> list[str]:
-    """Per-model-type tensor-name regex skip list for VLM weight loading.
-
-    Ported verbatim from cosmos3 ``hf_model._tensor_names_to_skip_for``. Patterns match
-    the resolved model key and drive BOTH skip-copy and tolerate-absent in the general
-    ``load_weights`` (same dual meaning as ``LoadPlan.skip_patterns``). Registered VLMs:
-      - Qwen3-VL dense (2B/4B/8B/32B): no skips needed.
-      - NemotronH_Nano_VL_V2 (nvidia/NVIDIA-Nemotron-Nano-12B-v2-VL-BF16): RADIO backbone
-        buffers — initialized by the module, not present in the checkpoint.
-    """
-    table: dict[str, list[str]] = {
-        "NemotronH_Nano_VL_V2": [
-            r"vision_model\.radio_model\.summary_idxs",
-            r"vision_model\.radio_model\.input_conditioner\.norm_mean",
-            r"vision_model\.radio_model\.input_conditioner\.norm_std",
-        ],
-    }
-    return table.get(model_type, [])
+# MoE VLM families whose checkpoint layout the generic loader shards correctly (see HFModel.__init__).
+_GENERIC_LOADER_MOE_VLMS = frozenset({"qwen3_5_moe"})
 
 
-def _is_moe_vlm(model: nn.Module) -> bool:
-    """Detect whether an HF VLM is a Mixture-of-Experts model (ported from cosmos3).
+class HFWeightMapper(WeightMapper):
+    """Publish tied word embeddings once, under the input embedding's checkpoint name."""
 
-    MoE VLMs (Qwen3-VL-30B-A3B, Qwen3-VL-235B-A22B) need replicated-gate + FSDP-fused-
-    expert shard rules the general ``load_weights`` does NOT implement; the caller raises
-    a clear error before sharding. Detection sources (any one is sufficient):
-      - ``model.config.text_config.num_experts`` / ``num_local_experts`` (non-None, non-0)
-      - the same attrs on ``model.config`` directly (text-only fallback)
-      - any state-dict key containing ``.mlp.experts.``
-    """
-    text_cfg = getattr(model.config, "text_config", None) or model.config
-    for attr in ("num_experts", "num_local_experts"):
-        value = getattr(text_cfg, attr, None)
-        if value is not None and value != 0:
-            return True
-    for name in model.state_dict().keys():
-        if ".mlp.experts." in name:
-            return True
-    return False
+    accepts_wire_dtype = True
+
+    def wire_manifest(self, model: Any) -> WireManifest:
+        net = model.net
+        if getattr(getattr(net, "config", None), "model_type", None) == "qwen3_vl_moe":
+            raise NotImplementedError(
+                "HFModel Qwen3-VL-MoE cannot publish to live rollout: the wire mapper must "
+                "convert Transformers 5 expert tensors back to the checkpoint layout. "
+                "Use the native Qwen3-VL-MoE backend for live weight publication."
+            )
+        manifest = super().wire_manifest(model)
+        input_embedding = net.get_input_embeddings()
+        output_embedding = net.get_output_embeddings()
+        if input_embedding is None or output_embedding is None or output_embedding.weight is not input_embedding.weight:
+            return manifest
+        # Prove the tie by Parameter identity, not a config flag or equal values. Keep the
+        # input name even when both module paths reference the same embedding module.
+        modules = list(net.named_modules(remove_duplicate=False))
+        input_name = next(name for name, module in modules if module is input_embedding)
+        canonical = f"{input_name}.weight" if input_name else "weight"
+        aliases = {f"{name}.weight" if name else "weight" for name, module in modules if module is output_embedding} - {
+            canonical
+        }
+        return [entry for entry in manifest if entry[0] not in aliases]
 
 
 class HFModel(nn.Module):
@@ -174,6 +190,8 @@ class HFModel(nn.Module):
         master_dtype: torch.dtype | None = None,
         reduce_dtype: torch.dtype = torch.float32,
         mixed_precision_mode: str = "fsdp",
+        enable_qwen3_vl_moe: bool = False,
+        policy_projection_backend: str | None = None,
     ) -> None:
         """Build the HF body on meta and declare its shard/load plans.
 
@@ -181,7 +199,7 @@ class HFModel(nn.Module):
             model_name_or_path: HF repo id or local checkpoint dir.
             dtype: the COMPUTE dtype — what the forward/backward runs in: delivered by the FSDP2
                 parameter cast (`ShardPlan.param_dtype`) in mode "fsdp", by `torch.autocast` in
-                mode "autocast".
+                mode "autocast", and by both in mode "fsdp_autocast".
             attn_implementation: HF attention backend ("eager" / "sdpa" / "flash_attention_2").
             trust_remote_code: forwarded to `AutoConfig`/`from_config`.
             auto_class: AutoModel class name used for the LLM path.
@@ -192,12 +210,16 @@ class HFModel(nn.Module):
                 bit-identical. Pass `torch.float32` with `dtype=torch.bfloat16` for the reference
                 recipe: fp32 optimizer state, bf16 matmuls, no apex master-weights needed.
             reduce_dtype: gradient all-reduce dtype for FSDP2 mixed precision.
+            enable_qwen3_vl_moe: allow the stock Transformers 5 Qwen3-VL-MoE backend.
+            policy_projection_backend: explicit scoring backend, or None to inherit the environment.
         """
         super().__init__()
+        self.weight_mapper = HFWeightMapper()
         # Storage defaults to compute: the two were ONE knob before the split, so `None` reproduces
         # that exactly. Resolved once here so every use below reads the same value.
         master_dtype = dtype if master_dtype is None else master_dtype
         self.mixed_precision_mode = mixed_precision_mode
+        self.compute_dtype = dtype
         # Built once, re-entered by every `forward`. "cuda" is where HF policies train; on a CPU-only
         # host torch disables the autocast half with a warning, and mode "fsdp" is a null context anyway.
         self.compute_ctx = compute_context(mixed_precision_mode, dtype, "cuda")
@@ -247,21 +269,31 @@ class HFModel(nn.Module):
                 torch_dtype=master_dtype,
                 trust_remote_code=trust_remote_code,
             )
+        self.model._posttrain_projection_backend = policy_projection_backend
         self.is_vlm = is_vlm
         logger.info(
             f"HFModel: {hf_config.model_type} ({'VLM' if is_vlm else 'LLM'}), "
             f"master_dtype={master_dtype} param_dtype={dtype} reduce_dtype={reduce_dtype}"
         )
 
-        # MoE-VLM gate (parity with cosmos3 load_vlm_model): the general weight loader does
-        # not implement replicated-gate + FSDP-fused-expert shard rules, so refuse loudly
-        # rather than silently mis-shard. State-dict keys are available on meta (buffers/
-        # params exist as meta tensors), so the ``.mlp.experts.`` probe still works here.
-        if is_vlm and _is_moe_vlm(self.model):
+        # HF FSDP shards stock parameters; there is no expert-parallel placement here.
+        qwen3_vl_moe = hf_config.model_type == "qwen3_vl_moe" and enable_qwen3_vl_moe
+        if qwen3_vl_moe:
+            from packaging.version import Version
+            from transformers import __version__ as transformers_version
+
+            if Version(transformers_version).major != 5:
+                raise NotImplementedError("HFModel: Qwen3-VL-MoE opt-in requires Transformers 5")
+        if (
+            is_vlm
+            and is_moe_vlm(self.model)
+            and hf_config.model_type not in _GENERIC_LOADER_MOE_VLMS
+            and not qwen3_vl_moe
+        ):
             raise NotImplementedError(
-                f"HFModel: MoE VLM {hf_config.model_type!r} is not supported — the general "
-                "weight_loader lacks replicated-gate + fused-expert (EP) shard handling. "
-                "Only dense VLMs (e.g. Qwen3-VL 2B/4B/8B/32B, NemotronH_Nano_VL_V2) are supported."
+                f"HFModel: MoE VLM {hf_config.model_type!r} is not supported by the default loader. "
+                "Qwen3-VL-MoE can use model_hf.enable_qwen3_vl_moe with Transformers 5. "
+                f"Default supported MoE VLMs: {sorted(_GENERIC_LOADER_MOE_VLMS)}."
             )
 
         # Normalize floating-point PARAMETER dtypes to ``master_dtype`` — the STORAGE dtype, which
@@ -294,10 +326,10 @@ class HFModel(nn.Module):
         # tied output already shares the (loaded) input-embedding storage — skip-copy +
         # tolerate-absent is exactly correct. Mirrors the cosmos3 safetensors_loader
         # tied-embedding fix-up.
-        # `param_dtype` is what the FSDP wrap delivers (`fsdp_param_dtype`): the COMPUTE dtype in mode
-        # "fsdp" — FSDP2 all-gathers the (master_dtype) shard, casts to it for the matmuls, and discards
-        # the cast copy — or None in mode "autocast", where `torch.autocast` in `forward` owns the compute
-        # dtype and the wrap must cast nothing. `reduce_dtype` is the gradient all-reduce dtype — taken
+        # `param_dtype` is what the FSDP wrap delivers (`fsdp_param_dtype`): the COMPUTE dtype in modes
+        # "fsdp" and "fsdp_autocast" — FSDP2 casts the (master_dtype) shard, all-gathers the cast copy for
+        # the matmuls, and discards it — or None in mode "autocast", where `torch.autocast` in `forward`
+        # owns the compute dtype and the wrap must cast nothing. `reduce_dtype` is the gradient all-reduce dtype — taken
         # from the caller instead of a hardcoded float32, which is what made
         # `HFModelConfig.fsdp_reduce_dtype` a dead knob (every recipe set the value the hardcode
         # already used, so nothing ever noticed).
@@ -309,20 +341,42 @@ class HFModel(nn.Module):
         # Merge the tied output-embedding skips with the per-model-type VLM buffer skips
         # (e.g. NemotronH_Nano_VL_V2 RADIO buffers) so load_weights both skip-copies AND
         # tolerates the absence of both classes of key. LLM models get an empty VLM list.
-        vlm_skips = tuple(_tensor_names_to_skip_for(hf_config.model_type)) if is_vlm else ()
-        self.load_plan = LoadPlan(skip_patterns=self._tied_output_skip_patterns() + vlm_skips)
+        vlm_skips = tuple(tensor_names_to_skip_for(hf_config.model_type)) if is_vlm else ()
+        transform = None
+        if qwen3_vl_moe:
+            from cosmos_framework.posttrain.model.qwen3_vl_hf import (
+                patch_qwen3_vl_moe_forward,
+                qwen3_vl_moe_expert_layout,
+            )
+
+            transform = qwen3_vl_moe_expert_layout
+            patch_qwen3_vl_moe_forward(self.model.model)
+        self.load_plan = LoadPlan(
+            skip_patterns=self._tied_output_skip_patterns() + vlm_skips,
+            transform=transform,
+        )
 
         # Patch Qwen3-VL forward for text-only batches (no pixel_values / image_grid_thw).
         # Every FSDP rank must call visual() each step for all-gather sync; the patch runs a
         # lightweight dummy image and slices it to [0:0] so it contributes no features. Must
         # happen BEFORE setup()/parallelize() so FSDP captures the patched forward. Import is
-        # guarded on the qwen3_vl model_type so the LLM path never imports the VLM monkey_patch.
+        # guarded on the qwen3_vl model_type so the LLM path never imports the VLM forward.
+        # The framework's installer is pinned to Transformers 4.57 for Transformers backbones;
+        # Transformers 5 gets the posttrain port.
         if hf_config.model_type == "qwen3_vl" and hasattr(self.model, "model"):
-            from cosmos_framework.runtime.manifests.reasoner_patches import patch_qwen3_vl_forward
+            from packaging.version import Version
+            from transformers import __version__ as transformers_version
 
-            patch_qwen3_vl_forward(self.model.model)
-            logger.info("HFModel: applied patch_qwen3_vl_forward for text-only batch support")
-        elif hf_config.model_type == "qwen3_5":
+            if Version(transformers_version).major >= 5:
+                from cosmos_framework.posttrain.model.qwen3_vl_hf import patch_qwen3_vl_forward as install_forward
+            else:
+                from cosmos_framework.model.reasoner.qwen3_vl.single_vision_forward import (
+                    install_single_vision_forward as install_forward,
+                )
+
+            install_forward(self.model.model)
+            logger.info(f"HFModel: applied {install_forward.__module__} Qwen3-VL one-vision-call forward")
+        elif hf_config.model_type in ("qwen3_5", "qwen3_5_moe"):
             # Keep the Transformers 5 import behind the family gate; RL retains its TF4 runtime.
             # Install before FSDP captures forwards so mixed-media ranks share a vision schedule.
             from cosmos_framework.posttrain.model.qwen3_5 import patch_qwen3_5_forward
@@ -374,35 +428,21 @@ class HFModel(nn.Module):
           2. ``_tied_weights_keys`` fallback — models that declare tied keys (e.g.
              ``["lm_head.weight"]``) but return ``None`` from ``get_output_embeddings``;
              walk the dotted key to the owning module and assign ``.weight`` directly.
-        Gated on ``hf_config.tie_word_embeddings``.
+        Gated on ``hf_config.tie_word_embeddings``. The gate and the tie are the framework's
+        ``tie_word_embeddings`` (shared with the framework ``HFModel``); this method logs its
+        outcome to the posttrain logger.
         """
-        if not getattr(self.hf_config, "tie_word_embeddings", False):
-            return
-        input_embeddings = self.model.get_input_embeddings()
-        if input_embeddings is None:
-            return
-        output_embeddings = self.model.get_output_embeddings()
-        if output_embeddings is not None:
-            output_embeddings.weight = input_embeddings.weight
+        outcome = tie_word_embeddings(self.model, self.hf_config)
+        if outcome.output_embeddings_tied:
             logger.info("HFModel: tied input/output embeddings via get_output_embeddings")
-            return
-        tied_keys = getattr(self.model, "_tied_weights_keys", None) or ()
-        if not tied_keys:
-            return
-        for key in tied_keys:
-            *mod_path, attr = key.split(".")
-            target = self.model
-            for name in mod_path:
-                target = getattr(target, name, None)
-                if target is None:
-                    logger.warning(
-                        f"HFModel.tie_embeddings: could not resolve path {key!r} on "
-                        f"{type(self.model).__name__}; leaving that key untied."
-                    )
-                    break
-            else:
-                setattr(target, attr, input_embeddings.weight)
+        for key, tied in outcome.fallback_keys:
+            if tied:
                 logger.info(f"HFModel: tied {key} via _tied_weights_keys fallback")
+            else:
+                logger.warning(
+                    f"HFModel.tie_embeddings: could not resolve path {key!r} on "
+                    f"{type(self.model).__name__}; leaving that key untied."
+                )
 
     def _materialize_meta(self) -> None:
         """Materialize meta tensors onto the compute device (cuda if available, else cpu).
@@ -428,6 +468,7 @@ class HFModel(nn.Module):
         stripe the pretrained safetensors into each rank's shard. Single device (pdims
         None) short-circuits parallelize/striping inside the primitives and still works.
         """
+        validate_projection_parallelism(pdims, self)
         parallelize(self.net, self.shard_plan, pdims)
         self._materialize_meta()
         self.tie_embeddings()
@@ -497,14 +538,55 @@ class HFModel(nn.Module):
                 )
 
     def prepare_policy_batch(self, batch: dict[str, Any]) -> dict[str, Any]:
-        """Validate and move a complete HF VLM batch during the converged preflight."""
+        """Validate and move a complete HF VLM batch during the converged preflight.
+
+        A batch of already processed media (no processor ran, e.g. an agent's recorded segment) carries
+        no ``mm_token_type_ids``; a model whose M-RoPE needs them gets them from its own token ids.
+        """
         self.validate_policy_batch(batch)
         try:
             device = next(self.net.parameters()).device
         except StopIteration as error:
             raise ValueError("HF VLM policy has no parameters") from error
         non_model_keys = self._COLLATE_NON_MODEL_KEYS | {"logprob_masks"}
-        return {key: _move_to_device(value, device) for key, value in batch.items() if key not in non_model_keys}
+        prepared = {key: _move_to_device(value, device) for key, value in batch.items() if key not in non_model_keys}
+        media = "image_grid_thw" in prepared or "video_grid_thw" in prepared
+        if media and "mm_token_type_ids" not in prepared and self._accepts_mm_token_type_ids():
+            prepared["mm_token_type_ids"] = mm_token_type_ids(
+                prepared["input_ids"],
+                getattr(self.hf_config, "image_token_id", None),
+                getattr(self.hf_config, "video_token_id", None),
+            )
+        return prepared
+
+    def _accepts_mm_token_type_ids(self) -> bool:
+        return "mm_token_type_ids" in inspect.signature(self.model.forward).parameters
+
+    def tiled_policy_vocab_size(self) -> int | None:
+        return projection_vocab_size(self.model)
+
+    def validate_direct_opd_projection(self) -> None:
+        """Gate the unqualified BF16 shared-vocabulary direct OPD combination."""
+        if self.hf_config.model_type != "qwen3_vl_moe":
+            return
+        with self.compute_ctx:
+            device_type = next(self.model.parameters()).device.type
+            dtype = (
+                torch.get_autocast_dtype(device_type) if torch.is_autocast_enabled(device_type) else self.compute_dtype
+            )
+        if dtype == torch.bfloat16:
+            raise NotImplementedError(
+                "HF Qwen3-VL-MoE BF16 direct top-k-plus-other OPD has no qualified tiled or fused projection. "
+                "Use FP32 compute for compact projection, or unset POSTTRAIN_POLICY_PROJECTION for "
+                "dense logits. Dense scoring materializes [B,L,V] logits and [N_scored,V] FP32 data."
+            )
+
+    def forward_policy_projection(
+        self, batch: dict[str, Any], requests: tuple[ProjectionRequest, ...]
+    ) -> tuple[ProjectionScores, ...]:
+        filtered = {key: value for key, value in batch.items() if key not in self._COLLATE_NON_MODEL_KEYS}
+        with self.compute_ctx:
+            return forward_projection(self.model, filtered, requests)
 
     def forward_policy_batch(self, batch: dict[str, Any]) -> "VLMPolicyOutput":
         """Score a collated policy batch, media included (`model/protocol.py::VLMPolicy`).
@@ -587,11 +669,23 @@ def build_hf_model(
     """
     from cosmos_framework.posttrain.config.build import Precision
 
+    if context_parallel_size(pdims) > 1:
+        raise ValueError(
+            f"the Hugging Face backend has no context parallelism (got cp={context_parallel_size(pdims)}); "
+            "use the native Qwen3-VL backend"
+        )
     if precision is None:
         precision = Precision(
             master=hf_cfg.dtype, param=hf_cfg.dtype, reduce=hf_cfg.fsdp_reduce_dtype, transfer=hf_cfg.dtype
         )
-    model = HFModel(
+    model_class = HFModel
+    model_type = AutoConfig.from_pretrained(hf_cfg.name_or_path, trust_remote_code=hf_cfg.trust_remote_code).model_type
+    if model_type == "qwen3_5_moe":
+        # The sparse-MoE policy owns routing replay (`ForwardReplayPolicy`); every other checkpoint stays plain.
+        from cosmos_framework.posttrain.model.qwen3_5_moe import Qwen35MoePolicy
+
+        model_class = Qwen35MoePolicy
+    model = model_class(
         hf_cfg.name_or_path,
         dtype=getattr(torch, precision.param),
         attn_implementation=hf_cfg.attn_impl,
@@ -601,6 +695,8 @@ def build_hf_model(
         master_dtype=getattr(torch, precision.master),
         reduce_dtype=getattr(torch, precision.reduce),
         mixed_precision_mode=precision.mode,
+        enable_qwen3_vl_moe=hf_cfg.enable_qwen3_vl_moe,
+        policy_projection_backend=getattr(hf_cfg, "policy_projection_backend", None),
     )
     model.setup(pdims)
     return model

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: Apache-2.0
 # Launch test_workers_nixl_raw_bandwidth.py as 2*PAIRS ranks in one of three topologies, inside
 # running Slurm allocations that already hold the posttrain container. No Ray is involved.
 #

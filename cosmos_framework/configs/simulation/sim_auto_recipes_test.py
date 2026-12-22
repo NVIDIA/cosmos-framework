@@ -49,12 +49,14 @@ def test_sim_auto_stage_composes_with_training_schema(monkeypatch: pytest.Monkey
         "SIM_AUTO_STAGE1_CHECKPOINT": "/ckpt/stage1",
         "SIM_AUTO_STAGE2_CHECKPOINT_MODEL": "/ckpt/stage2/model",
         "SIM_AUTO_STAGE3_TEACHER_MODEL": "/ckpt/stage0/model",
-        "IMAGINAIRE_OUTPUT_ROOT": "/outputs",
     }.items():
         monkeypatch.setenv(name, value)
+    overrides = ["--", f"experiment={EXPERIMENT_NAMES[stage]}"]
+    if stage == 3:
+        overrides.append("trainer.callbacks.dmd2_parity.output_path=/outputs/phase_metrics.jsonl")
     config = load_config(
         "cosmos_framework/configs/simulation/config.py",
-        ["--", f"experiment={EXPERIMENT_NAMES[stage]}"],
+        overrides,
         experiment_module=f"cosmos_framework.configs.simulation.experiment.auto.{module}",
     )
     pipeline, executor = {
@@ -64,8 +66,11 @@ def test_sim_auto_stage_composes_with_training_schema(monkeypatch: pytest.Monkey
     }[stage]
     for target, expected in ((config.model._target_, pipeline), (config.executor._target_, executor)):
         assert (locate(target) if isinstance(target, str) else target) is expected
+    assert config.model.config.teacher_forcing_kv_implementation == "multiview_flex_kv"
+    assert "deduplicate_cross_view" not in config.model.config.teacher_forcing_replay_policy
     assert config.model.config.compile.enabled is (stage != 3)
     if stage == 3:
+        assert config.trainer.callbacks.dmd2_parity.output_path == "/outputs/phase_metrics.jsonl"
         assert config.model.config.fake_score_compile.enabled is True
         assert config.model.config.student_load_from.load_path == "/ckpt/stage2/model"
         assert config.model.config.teacher_load_from.load_path == "/ckpt/stage0/model"

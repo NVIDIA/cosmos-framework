@@ -187,10 +187,10 @@ def test_resolver_tensors_only_requires_explicit_tensor_capability():
 
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_same_gpu_weight_single_buffer_returns_owned_tensors(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_same_gpu_weight_single_buffer_returns_slot_views(monkeypatch: pytest.MonkeyPatch) -> None:
     from cosmos_framework.posttrain.comm.transfer.movers import IpcMover, make_mover
 
-    # Weight sync uses one reusable IPC allocation and returns owned consumer tensors.
+    # Weight sync uses one reusable IPC allocation and hands the sink views of the slot the payload names.
     mv = resolve_mover(relationship="same_gpu", plane="weight", capability="tensor")
     assert isinstance(mv, IpcMover) and mv._borrow is False and mv._single_buffer is True
     # A direct generic constructor retains the safe snapshot/per-tensor contract for consumers
@@ -202,18 +202,17 @@ def test_same_gpu_weight_single_buffer_returns_owned_tensors(monkeypatch: pytest
 
     source = {"a": torch.arange(4, dtype=torch.float32), "b": torch.arange(6, dtype=torch.float32)}
     plan = flat_plan(source)
-    flat = torch.empty(flat_nbytes(plan), dtype=torch.uint8)
-    pack(source, plan, flat)
+    stride = flat_nbytes(plan)
+    flat = torch.zeros(2 * stride, dtype=torch.uint8)
+    pack(source, plan, flat[stride:])
     monkeypatch.setattr(ipc, "tensor_from_ipc", lambda _handle: flat)
-    handle = MoveHandle(kind="ipc", payload={"buffer_id": 1, "buffer": object(), "plan": plan})
+    handle = MoveHandle(kind="ipc", payload={"buffer_id": 1, "buffer": object(), "plan": plan, "offset": stride})
 
     got = IpcMover(borrow=True, single_buffer=True).fetch(handle)
 
     assert torch.equal(got["a"], source["a"])
     assert torch.equal(got["b"], source["b"])
-    assert got["a"].untyped_storage().data_ptr() != flat.untyped_storage().data_ptr()
-    assert got["b"].untyped_storage().data_ptr() != flat.untyped_storage().data_ptr()
-    assert got["a"].untyped_storage().data_ptr() != got["b"].untyped_storage().data_ptr()
+    assert got["a"].untyped_storage().data_ptr() == flat.untyped_storage().data_ptr()
 
 
 @pytest.mark.L1

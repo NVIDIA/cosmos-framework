@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """tests.helpers — shared test-only support modules (fakes, builders, utils).
 
 Not collected by pytest (no `test_` prefix) and never production code: lightweight

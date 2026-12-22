@@ -3,11 +3,13 @@
 
 """Tests for VLLMRollout (the contract body=(a); §8.2 #6 engine integration).
 
-Needs a GPU and the `vllm` package (the vLLM venv: vllm==0.19.1 / torch==2.10.0), so it is
+Needs a GPU and the Posttrain vLLM runtime (see docs/posttrain/howto/run-posttrain.md), so it is
 skip-guarded and marked L1/GPU (vLLM engine init > 30s). Verifies the MVP contract:
 group integrity + per-token logprob (π_old)."""
 
 from __future__ import annotations
+
+from typing import Any
 
 import pytest
 
@@ -60,6 +62,21 @@ def test_generate_returns_group_trajectories_with_logprob(llm):
         assert isinstance(lp, list) and len(lp) == len(tr.action)
         assert len(lp) > 0
         assert all(isinstance(x, float) and x == x for x in lp)
+
+
+@pytest.mark.L1
+@pytest.mark.GPU
+def test_chunked_generation_uses_native_request_ids_and_retains_logprobs(llm: Any) -> None:
+    from cosmos_framework.posttrain.roles.rollout.chunks import SampleChunk
+
+    rollout = VLLMRollout(
+        llm, packer=init_data_packer(MODEL), sampling={"temperature": 1.0, "max_tokens": 4, "ignore_eos": True}
+    )
+    prompt = ObsBundle(representations={"prompt": "1 + 1 ="}, id="p")
+    chunks = [SampleChunk("p", 0, 2, 0), SampleChunk("p", 2, 1, 0)]
+    rows = rollout.generate_chunks(3, chunks, prompt, prompt)
+    assert sorted(row.id for row in rows) == ["p_k0", "p_k1", "p_k2"]
+    assert all(len(row.transitions[0].policy_info["rollout_logprobs"]) == 4 for row in rows)
 
 
 @pytest.mark.L1

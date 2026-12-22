@@ -13,6 +13,10 @@ import torch
 from omegaconf import OmegaConf
 
 from cosmos_framework.callbacks.stage_handoff import ResetNewStageLearningRate
+from cosmos_framework.configs.base.defaults.interactive_replay_attention import (
+    TeacherForcingReplayPolicyConfig,
+    upgrade_saved_replay_policy,
+)
 from cosmos_framework.configs.base.defaults.multiview_attention import MultiviewAttentionConfig, upgrade_saved_multiview_attention
 from cosmos_framework.configs.simulation.common.auto_profiles import make_auto_experiment
 from cosmos_framework.configs.simulation.common.transfer_auto_recipes import make_transfer_auto_experiment
@@ -242,10 +246,23 @@ def test_released_auto_training_attention_matches_runtime_schema(model: str, pha
     upgrade_saved_multiview_attention(legacy)
     assert attention == OmegaConf.merge(OmegaConf.structured(MultiviewAttentionConfig(), flags={"allow_objects": True}), legacy)
     if model == "sim":
-        # Replay policy is a different schema; its existing field names remain valid.
+        # The former maskless selector needed an explicit opt-in to count each visible key once.
+        assert config.model.config.teacher_forcing_kv_implementation == "multiview_flex_kv"
         replay = config.model.config.teacher_forcing_replay_policy
+        assert "deduplicate_cross_view" not in replay
+        saved = upgrade_saved_replay_policy(
+            dict(
+                control_visibility="causal",
+                controls_read_strict_past_clean_rgb=True,
+                clean_pass_causality="chunk",
+                multiview_attention_scope="decomposed",
+                decomposed_temporal_window_seconds=0.4,
+                deduplicate_cross_view=True,
+            ),
+            implementation="multiview_maskless_kv",
+        )
+        assert TeacherForcingReplayPolicyConfig(**replay) == TeacherForcingReplayPolicyConfig(**saved)
         assert replay.decomposed_temporal_window_seconds == 0.4
-        assert replay.deduplicate_cross_view is True
         assert replay.controls_read_strict_past_clean_rgb is True
 
 

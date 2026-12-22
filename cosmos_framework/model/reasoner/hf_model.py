@@ -454,6 +454,8 @@ class HFModel(nn.Module):
                 for name, param in params.items()
                 if param.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
             }
+            if getattr(self.model, "_cosmos_fused_weighted_ce", False):
+                declared.add("labels_are_next_token_targets")
             self._forward_keys_cache = frozenset(declared | self._FORWARD_KWARGS_PASSTHROUGHS)
         return self._forward_keys_cache
 
@@ -492,6 +494,8 @@ class HFModel(nn.Module):
         probe_step = kwargs.pop("_probe_step", None)
         probe_tag = kwargs.pop("_probe_tag", None)
         forward_keys = self._forward_keys
+        if kwargs.get("labels_are_next_token_targets") and "labels_are_next_token_targets" not in forward_keys:
+            raise ValueError(f"{type(self.model).__name__} does not support pre-aligned next-token targets")
         filtered = {k: v for k, v in kwargs.items() if k in forward_keys}
         if not self._logged_dropped_forward_keys and len(filtered) != len(kwargs):
             dropped = sorted(set(kwargs) - forward_keys)

@@ -8,7 +8,11 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.distributed as dist
 import torch.utils.data
-import wandb
+
+try:
+    import wandb
+except ImportError:
+    wandb = None  # type: ignore[assignment]
 
 from cosmos_framework.callbacks.base import Callback
 from cosmos_framework.parallelism import context as distributed
@@ -76,7 +80,7 @@ class WandBCallback(Callback):
         grad_scaler: torch.amp.GradScaler,
         iteration: int = 0,
     ) -> None:  # Log the curent learning rate.
-        if iteration % self.config.trainer.logging_iter == 0 and distributed.is_rank0():
+        if iteration % self.config.trainer.logging_iter == 0 and distributed.is_rank0() and wandb is not None:
             wandb.log({"optim/lr": scheduler.get_last_lr()[0]}, step=iteration)
             wandb.log({"optim/grad_scale": grad_scaler.get_scale()}, step=iteration)
 
@@ -110,9 +114,10 @@ class WandBCallback(Callback):
             if distributed.is_rank0():
                 if self.log_train_loss_to_console:
                     log.info(f"train/loss_avg: {avg_loss:.5f} (iteration {iteration})")
-                wandb.log({f"timer/{key}": value for key, value in timer_results.items()}, step=iteration)
-                wandb.log({"train/loss": avg_loss, "train/loss_avg": avg_loss}, step=iteration)
-                wandb.log({"iteration": iteration}, step=iteration)
+                if wandb is not None:
+                    wandb.log({f"timer/{key}": value for key, value in timer_results.items()}, step=iteration)
+                    wandb.log({"train/loss": avg_loss, "train/loss_avg": avg_loss}, step=iteration)
+                    wandb.log({"iteration": iteration}, step=iteration)
             self.trainer.training_timer.reset()
 
     def on_validation_start(
@@ -124,6 +129,7 @@ class WandBCallback(Callback):
             output_batches=[],
             loss=torch.tensor(0.0, device="cuda"),
             sample_size=torch.tensor(0.0, device="cuda"),
+            objective_token_count=torch.tensor(0, device="cuda", dtype=torch.int64),
             token_ce_sum=torch.tensor(0.0, device="cuda"),
             valid_token_count=torch.tensor(0, device="cuda"),
             exact_stats_expected=bool(getattr(model, "emits_exact_validation_stats", False)),
@@ -153,7 +159,11 @@ class WandBCallback(Callback):
             if missing:
                 raise KeyError(f"model declared exact validation stats but omitted {sorted(missing)}")
             self._val_cache["loss"] += output_batch["val_objective_numerator"]
-            self._val_cache["sample_size"] += output_batch["val_objective_denominator"]
+            denominator = output_batch["val_objective_denominator"]
+            if denominator.is_floating_point():
+                self._val_cache["sample_size"] += denominator
+            else:
+                self._val_cache["objective_token_count"] += denominator
             self._val_cache["token_ce_sum"] += output_batch["val_token_ce_sum"]
             self._val_cache["valid_token_count"] += output_batch["val_n_valid_tokens"]
         else:
@@ -165,25 +175,28 @@ class WandBCallback(Callback):
         # Compute the average validation loss across all devices.
         dist.all_reduce(self._val_cache["loss"], op=dist.ReduceOp.SUM)
         dist.all_reduce(self._val_cache["sample_size"], op=dist.ReduceOp.SUM)
-        if self._val_cache["exact_stats_expected"]:
-            dist.all_reduce(self._val_cache["token_ce_sum"], op=dist.ReduceOp.SUM)
-            dist.all_reduce(self._val_cache["valid_token_count"], op=dist.ReduceOp.SUM)
-        # sample_size is either a token count (preferred token-weighted path) or a sample count (legacy
-        # path); both are summed across ranks above. Guard against an empty validation set.
-        total = self._val_cache["sample_size"]
-        total = total.item() if torch.is_tensor(total) else total
-        loss = self._val_cache["loss"].item() / max(total, 1e-8)
+        objective_token_count = 0
         token_ce: float | None = None
         if self._val_cache["exact_stats_expected"]:
-            valid_token_count = self._val_cache["valid_token_count"].item()
+            dist.all_reduce(self._val_cache["token_ce_sum"], op=dist.ReduceOp.SUM)
+            counts = torch.stack((self._val_cache["objective_token_count"], self._val_cache["valid_token_count"]))
+            dist.all_reduce(counts, op=dist.ReduceOp.SUM)
+            objective_token_count, valid_token_count = counts.tolist()
             token_ce = self._val_cache["token_ce_sum"].item() / max(valid_token_count, 1e-8)
+        # sample_size holds fractional objective weights or the legacy sample count.
+        # Per-token CE keeps its integer denominator through the global sum.
+        sample_size = self._val_cache["sample_size"].item()
+        total = objective_token_count + sample_size if sample_size else objective_token_count
+        loss = self._val_cache["loss"].item() / max(total, 1e-8)
         # Log data/stats of validation set to W&B.
         if distributed.is_rank0():
             log.info(f"Validation objective (iteration {iteration}): {loss:4f}")
             metrics = {"val/loss": loss, "val/objective": loss}
             if token_ce is not None:
                 metrics["val/token_ce"] = token_ce
-            wandb.log(metrics, step=iteration)
+            if wandb is not None:
+                wandb.log(metrics, step=iteration)
 
     def on_train_end(self, model: PipelineBase, iteration: int = 0) -> None:
-        wandb.finish()
+        if wandb is not None:
+            wandb.finish()

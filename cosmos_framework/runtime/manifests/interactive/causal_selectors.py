@@ -7,14 +7,15 @@
 Legacy resolves ``teacher_forcing_kv_implementation`` only while constructing the network and restores the model config afterwards:
 
 * single-view ``singleview_threeway_kv`` -- the plain build;
-* the multiview REPLAY kinds (``_uses_multiview_replay_kv`` :827-834: ``multiview_flex_kv`` and ``multiview_maskless_kv``) --
+* multiview REPLAY (``_uses_multiview_replay_kv`` :827-834; legacy's two kinds ``multiview_flex_kv`` and ``multiview_maskless_kv``) --
   ``joint_attn_implementation="multiview"``, ``video_temporal_causal=False``, the multiview attention mask's scope and cross-view window
-  from the replay policy (:631-640); only the maskless kind adds ``backend="maskless"``, drops the window and checks
-  ``require_gapped_replay`` first (:641-643, :629-630); the network class is ``InteractiveCosmos3VFMNetwork`` (:654-660); after the
-  restore the causal facts are bound on the network (:666-686). The maskless network keeps the CONSTRUCTION attention block
-  (:661-664); the Flex network reads the RESTORED (published) block -- legacy's network held the model config's own block, the
-  route's constructor keeps a private snapshot, so the route pipeline re-assigns the published block after the build
-  (``trainer/pipelines/interactive/pipeline.py:310-313``, tracked change) and the loader does the same here.
+  from the replay policy (:631-640); legacy's maskless kind added ``backend="maskless"``, dropped the window and checked
+  ``require_gapped_replay`` first (:641-643, :629-630). The framework has one multiview replay, selected as ``multiview_flex_kv``
+  (``multiview_maskless_kv`` in published configurations is its former name): it keeps the window and runs one replay run table
+  on the backend ``resolve_replay_backend`` picks -- cuDNN Flex where it has kernels, Triton elsewhere (Ada SM89), or an explicitly
+  configured Triton or FlashAttention-4 backend. The network class is ``InteractiveCosmos3VFMNetwork`` (:654-660); after the
+  restore the causal facts are bound on the network (:666-686), and the network keeps the CONSTRUCTION attention block
+  (:661-664).
 
 The legacy robot kind (``multiview_threeway_kv`` with ``multiview_action_conditioning``) was removed with the separate-camera
 multiview action layout; its published configurations are refused before they reach this mapping.
@@ -32,11 +33,19 @@ from collections.abc import Mapping
 from typing import Any
 
 import attrs
+import torch
 
 from cosmos_framework.configs.base.defaults.interactive_flex_attention import (
     CausalFlexAttentionConfig,
     CausalFlexAttentionMaskConfig,
     upgrade_saved_flex_attention,
+)
+from cosmos_framework.configs.base.defaults.interactive_replay_attention import (
+    canonical_teacher_forcing_kv_implementation,
+)
+from cosmos_framework.model.mot.causal.cudnn_replay import (
+    require_replay_cross_view_supported,
+    resolve_replay_backend,
 )
 from cosmos_framework.trainer.pipelines.interactive.pipeline import (
     _validate_teacher_forcing_kv_strategy,
@@ -44,7 +53,7 @@ from cosmos_framework.trainer.pipelines.interactive.pipeline import (
 
 SINGLE_VIEW_KV_IMPLEMENTATIONS: tuple[str, ...] = ("singleview_threeway_kv",)
 #: legacy ``_uses_multiview_replay_kv`` (omni_mot_causal_model.py:827-834)
-REPLAY_KV_IMPLEMENTATIONS: tuple[str, ...] = ("multiview_flex_kv", "multiview_maskless_kv")
+REPLAY_KV_IMPLEMENTATIONS: tuple[str, ...] = ("multiview_flex_kv",)
 ADMITTED_KV_IMPLEMENTATIONS: tuple[str, ...] = (
     *SINGLE_VIEW_KV_IMPLEMENTATIONS,
     *REPLAY_KV_IMPLEMENTATIONS,
@@ -57,16 +66,22 @@ class MultiviewReplayConstruction:
 
     The public selector (``video_temporal_causal=True`` with ``joint_attn_implementation='multiview'``) is refused by the network
     constructor; legacy resolves it ONLY while constructing -- ``joint_attn_implementation="multiview"``, ``video_temporal_causal=False``,
-    the multiview attention mask's scope and cross-view window from the replay policy, and for ``multiview_maskless_kv`` the maskless
-    backend with no window and ``require_gapped_replay`` first -- builds ``InteractiveCosmos3VFMNetwork``, then restores the model config
-    and binds the causal facts on the network (F13, 2026-10-30; the Flex kind admitted by G3, 2026-10-31).
+    the multiview attention mask's scope and cross-view window from the replay policy, and the replay backend -- builds
+    ``InteractiveCosmos3VFMNetwork``, then restores the model config and binds the causal facts on the network (F13, 2026-10-30).
+
+    ``device`` is where replay will run; ``None`` is architecture-only construction (weight conversion and export, which run no
+    attention and may have no CUDA device). :func:`resolve_replay_backend` picks the backend from it and the published preference.
     """
 
-    maskless: bool
+    device: torch.device | None
 
     def _bounds(self, policy: Any) -> tuple[float, float] | None:
         window = policy.decomposed_temporal_window_seconds
-        return None if (self.maskless or window is None) else (-float(window), 0.0)
+        return None if window is None else (-float(window), 0.0)
+
+    def backend(self, published: str) -> str:
+        """The replay backend this construction builds for the published multiview attention ``backend``."""
+        return resolve_replay_backend(published, self.device)
 
     def construction_attention(self, attention: Any, policy: Any) -> Any:
         """The attrs multiview attention block as legacy left it on the model config during the build (:634-643)."""
@@ -75,46 +90,42 @@ class MultiviewReplayConstruction:
             attention_scope=policy.multiview_attention_scope,
             cross_view=attrs.evolve(attention.mask.cross_view, temporal_window_bounds=self._bounds(policy)),
         )
-        return attrs.evolve(attention, mask=mask, backend="maskless" if self.maskless else attention.backend)
+        return attrs.evolve(attention, mask=mask, backend=self.backend(attention.backend))
 
     def construction_config(self, resolved: Any) -> Any:
         """The configuration the network is constructed from: a deep copy of what the pipeline hands the loader (an attrs config or
         its OmegaConf form) with legacy's construction-time values set; the pipeline's own config stays untouched."""
         construction = copy.deepcopy(resolved)
+        # Fail at setup rather than run with a cross-view rule the replay predicate ignores.
+        require_replay_cross_view_supported(construction.multiview_attention.mask.cross_view)
         policy = construction.teacher_forcing_replay_policy
         construction.joint_attn_implementation = "multiview"
         construction.video_temporal_causal = False
         construction.multiview_attention.mask.attention_scope = policy.multiview_attention_scope
         construction.multiview_attention.mask.cross_view.temporal_window_bounds = self._bounds(policy)
-        if self.maskless:
-            construction.multiview_attention.backend = "maskless"
+        construction.multiview_attention.backend = self.backend(construction.multiview_attention.backend)
         return construction
 
     def bind(self, network: Any, published: Any) -> None:
         """Legacy's post-construction binding (omni_mot_causal_model.py:661-686): the causal facts back on the network, read from the
-        published (attrs) causal configuration. The maskless network owns the construction attention block (:661-664); the Flex
-        network reads the restored published block (the route pipeline's re-assignment, pipeline.py:310-313, tracked change)."""
-        if self.maskless:
-            network.config.multiview_attention_config = copy.deepcopy(
-                self.construction_attention(published.multiview_attention, published.teacher_forcing_replay_policy)
-            )
-        else:
-            network.config.multiview_attention_config = copy.deepcopy(published.multiview_attention)
+        published (attrs) causal configuration. The network owns the construction attention block (:661-664)."""
+        network.config.multiview_attention_config = copy.deepcopy(
+            self.construction_attention(published.multiview_attention, published.teacher_forcing_replay_policy)
+        )
         network.config.video_temporal_causal = published.video_temporal_causal
         network.video_temporal_causal = published.video_temporal_causal
         network.teacher_forcing_replay_policy = published.teacher_forcing_replay_policy
         network.teacher_forcing_frames_per_chunk = published.teacher_forcing_frames_per_chunk
-        network.teacher_forcing_maskless = self.maskless
 
 
-def resolve_construction(pipeline_config: Any) -> MultiviewReplayConstruction | None:
+def resolve_construction(pipeline_config: Any, *, device: torch.device | None) -> MultiviewReplayConstruction | None:
     """Legacy ``build_net``'s selector resolution for a published causal configuration: the construction a multiview replay
-    student needs, ``None`` for the single-view students. Raises legacy's text for the strategy rule
-    (``_validate_teacher_forcing_kv_strategy``)."""
-    implementation = pipeline_config.teacher_forcing_kv_implementation
+    student needs on ``device`` (``None``: architecture only), ``None`` for the single-view students. Raises legacy's text for the
+    strategy rule (``_validate_teacher_forcing_kv_strategy``)."""
+    implementation = canonical_teacher_forcing_kv_implementation(pipeline_config.teacher_forcing_kv_implementation)
     _validate_teacher_forcing_kv_strategy(implementation, pipeline_config.causal_training_strategy)
     if implementation in REPLAY_KV_IMPLEMENTATIONS:
-        return MultiviewReplayConstruction(maskless=implementation == "multiview_maskless_kv")
+        return MultiviewReplayConstruction(device=device)
     return None
 
 

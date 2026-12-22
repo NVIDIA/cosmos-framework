@@ -1,18 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
-import time
+
 from collections.abc import Callable
 
 import pytest
 import torch
 from torch import nn
+from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointImpl, checkpoint_wrapper
 
 from cosmos_framework.model.common.moe import preserve_moe_learning_accumulators
 from cosmos_framework.model.reasoner.qwen3_vl_moe.configuration_qwen3_vl_moe import (
     Qwen3VLMoeTextConfig,
 )
-from cosmos_framework.model.reasoner.qwen3_vl_moe.moe import create_text_experts
 from cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe import (
     ENTROPY_EPSILON,
     AuxLossFreeLoadBalancingConfig,
@@ -126,6 +126,56 @@ def test_sampling_observation_restores_learning_accumulators_after_exception() -
     torch.testing.assert_close(block.cosine_router.router_bias_sum, expected_sum)
     torch.testing.assert_close(block.cosine_router.router_bias_count, expected_count)
     assert block.training is True
+
+
+class _LinearExperts(nn.Module):
+    """A differentiable stand-in for the routed experts (the grouped GEMM has no CPU kernel)."""
+
+    def __init__(self, hidden_size: int) -> None:
+        super().__init__()
+        self.proj = nn.Linear(hidden_size, hidden_size, bias=False)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,  # [N,D]
+        topk_scores: torch.Tensor,  # [N,K]
+        expert_indices: torch.Tensor,  # [N,K]
+        num_tokens_per_expert: torch.Tensor,  # [E]
+        token_mask: torch.Tensor | None = None,  # [N]
+    ) -> torch.Tensor:
+        return self.proj(hidden_states) * topk_scores.sum(dim=-1, keepdim=True)  # [N,D]
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("compile_block", [False, True], ids=["eager", "compiled"])
+def test_checkpoint_recompute_counts_each_routed_token_once(compile_block: bool) -> None:
+    """A non-reentrant activation checkpoint replays the routing in backward; the statistics must not grow again."""
+    torch._dynamo.reset()
+    block = _make_router_learning_block()
+    block.experts = _LinearExperts(hidden_size=4)
+    wrapped = checkpoint_wrapper(block, checkpoint_impl=CheckpointImpl.NO_REENTRANT, preserve_rng_state=False)
+    forward = torch.compile(wrapped, fullgraph=True) if compile_block else wrapped
+    num_tokens, top_k = 5, block.top_k
+
+    for step in range(1, 3):
+        hidden_states = torch.randn(num_tokens, 4, requires_grad=True)  # [N,D]
+        routed_out, _ = forward(hidden_states)
+        counts_after_forward = block.tokens_per_expert.clone()  # [E]
+        routed_out.sum().backward()
+        assert hidden_states.grad is not None
+        # Each routed token counted once per training step, in the bias controller and the monitors alike.
+        torch.testing.assert_close(block.tokens_per_expert, counts_after_forward)
+        assert int(block.tokens_per_expert.sum()) == step * num_tokens * top_k
+        assert int(block.total_tokens.sum()) == step * num_tokens
+        assert int(block.total_tokens_per_expert.sum()) == step * num_tokens * top_k
+
+    # Eval forwards record nothing.
+    block.eval()
+    with torch.no_grad():
+        forward(torch.randn(num_tokens, 4))
+    assert int(block.tokens_per_expert.sum()) == 2 * num_tokens * top_k
+    assert int(block.total_tokens.sum()) == 2 * num_tokens
 
 
 # -----------------------------------------------------------------------------
@@ -341,13 +391,16 @@ def test_the_grouped_gemm_costs_the_same_padded_as_unpadded(monkeypatch: pytest.
     def recording_run_experts(
         gate_up_proj: torch.Tensor,
         down_proj: torch.Tensor,
-        act_fn: Callable[[torch.Tensor], torch.Tensor],
         x: torch.Tensor,
         num_tokens_per_expert: torch.Tensor,
         scores: torch.Tensor,
+        act_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        grouped_gemm: str = "torch",
     ) -> torch.Tensor:
         group_sizes.append(num_tokens_per_expert.clone())  # [num_experts]
-        return run_experts(gate_up_proj, down_proj, act_fn, x, num_tokens_per_expert, scores)
+        return run_experts(
+            gate_up_proj, down_proj, x, num_tokens_per_expert, scores, act_fn=act_fn, grouped_gemm=grouped_gemm
+        )
 
     monkeypatch.setattr(moe_impl, "_run_experts_grouped_mm", recording_run_experts)
 
@@ -426,80 +479,3 @@ def test_a_non_finite_padding_row_reaches_neither_the_output_nor_the_expert_grad
     assert bool(torch.isfinite(block.experts.gate_up_proj.grad).all())
     assert bool(torch.isfinite(block.experts.down_proj.grad).all())
     assert bool(torch.isfinite(block.gate.weight.grad).all())
-
-
-def run_moe(mod: nn.Module, hidden_states: torch.Tensor, topk_scores: torch.Tensor, expert_indices: torch.Tensor):
-    num_warmup_iterations = 10
-    num_timing_iterations = 100
-
-    for _ in range(num_warmup_iterations):
-        with torch.no_grad():
-            output = mod(hidden_states, topk_scores, expert_indices)
-
-    start_time = time.time()
-    for _ in range(num_timing_iterations):
-        with torch.no_grad():
-            output = mod(hidden_states, topk_scores, expert_indices)
-    end_time = time.time()
-
-    time_taken = (end_time - start_time) / num_timing_iterations
-
-    print(f"Time taken: {time_taken} seconds")
-    print(f"output: {output.norm().detach().cpu().item()} {output.shape} {output.dtype} {output.device}")
-    return output, time_taken
-
-
-def main():
-    num_tokens = 2048
-    config = Qwen3VLMoeTextConfig(
-        hidden_size=2048,
-        moe_intermediate_size=768,
-        num_experts=128,
-        num_experts_per_tok=8,
-        hidden_act="silu",
-    )
-
-    control = create_text_experts(config, implementation_type="naive")
-    exp = create_text_experts(config, implementation_type="grouped_mm")
-
-    control.init_weights()
-    exp.load_state_dict(control.state_dict())
-
-    control = control.to(device="cuda", dtype=torch.bfloat16)
-    exp = exp.to(device="cuda", dtype=torch.bfloat16)
-
-    hidden_states = torch.randn(
-        num_tokens,
-        config.hidden_size,
-        dtype=torch.bfloat16,
-        device="cuda",
-    )
-    topk_scores = torch.randn(
-        num_tokens,
-        config.num_experts_per_tok,
-        dtype=torch.bfloat16,
-        device="cuda",
-    )
-    topk_scores = topk_scores / topk_scores.sum(dim=-1, keepdim=True)
-    expert_indices = torch.randint(
-        0,
-        config.num_experts,
-        (num_tokens, config.num_experts_per_tok),
-        dtype=torch.int64,
-        device="cuda",
-    )
-
-    print(
-        f"hidden_states: {hidden_states.norm().detach().cpu().item()} {hidden_states.shape} {hidden_states.dtype} {hidden_states.device}"
-    )
-
-    control_output, control_time_taken = run_moe(control, hidden_states, topk_scores, expert_indices)
-    exp_output, exp_time_taken = run_moe(exp, hidden_states, topk_scores, expert_indices)
-
-    diff = (control_output.detach().cpu() - exp_output.detach().cpu()).norm() / control_output.detach().cpu().norm()
-    print(f"Diff: {diff}")
-    print(f"Speedup: {control_time_taken / exp_time_taken}")
-
-
-if __name__ == "__main__":
-    main()

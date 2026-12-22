@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """roles.env — Env / Source variants. Base in `base.py`; concrete
 sources (dataset, sim, world-model) in sibling modules.
 
@@ -11,8 +10,8 @@ cites to justify living at top level -- and `sim_server.py`, the process the SIM
 container starts, is in this package. Measured before this change: importing
 `roles.env.sim_server` added torch, dill, pynvml, torchgen and tqdm to a bare interpreter.
 
-`SimBody` was already deferred for the same reason, one backend at a time. The rule is now
-the package's, not one symbol's exception.
+All role exports follow this rule. Simulator workers use the shared collector and gateway;
+RoboLab's engine implementation lives under `embodied/sims/robolab/`.
 """
 
 from typing import TYPE_CHECKING
@@ -103,7 +102,6 @@ _EXPORTS = {
     "WFMSeedContract": "wfm",
     "wfm_first_seed": "wfm",
     "wfm_seed_set": "wfm",
-    # robolab pulls isaaclab/robolab -- heavy, sim-venv only.
 }
 
 __all__ = sorted(_EXPORTS)

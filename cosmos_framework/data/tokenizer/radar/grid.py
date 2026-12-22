@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 
@@ -43,7 +44,7 @@ AZIMUTH_MAX_DEG = 60.0
 
 @dataclass(frozen=True, slots=True)
 class Grid:
-    """The raster shape of one ARS 620 cycle."""
+    """Polar canvas dimensions, maximum range and symmetric azimuth half-width."""
 
     range_bins: int
     azimuth_cols: int
@@ -64,7 +65,7 @@ assert GRID.range_bins % GRID_ALIGN == 0 and GRID.azimuth_cols % GRID_ALIGN == 0
 DEFAULT_INPUT_RESOLUTION = (GRID.range_bins, GRID.azimuth_cols)
 
 
-def azimuth_column(azimuth_deg: np.ndarray) -> np.ndarray:
+def azimuth_column(azimuth_deg: np.ndarray, shape: Grid = GRID) -> np.ndarray:
     """Fractional column index for an azimuth, in degrees.
 
     The sensor frame is y-left, so positive azimuth points left. Columns run
@@ -74,41 +75,37 @@ def azimuth_column(azimuth_deg: np.ndarray) -> np.ndarray:
     put the vehicle's right-hand side on the left of every raster, mirroring
     the scene against the camera and the top-down views.
     """
-    return (GRID.azimuth_span_deg - azimuth_deg) / (2.0 * GRID.azimuth_span_deg) * GRID.azimuth_cols
+    return (shape.azimuth_span_deg - azimuth_deg) / (2.0 * shape.azimuth_span_deg) * shape.azimuth_cols
 
 
-def cell_of(distance: np.ndarray, azimuth_deg: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def cell_of(
+    distance: np.ndarray, azimuth_deg: np.ndarray, shape: Grid = GRID
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Grid row, column, and an in-bounds mask for polar coordinates."""
-    row = np.floor(distance / GRID.range_span_m * GRID.range_bins).astype(np.int64)
-    col = np.floor(azimuth_column(azimuth_deg)).astype(np.int64)
-    angular_inside = np.isfinite(azimuth_deg) & (np.abs(azimuth_deg) <= GRID.azimuth_span_deg)
-    col = np.clip(col, 0, GRID.azimuth_cols - 1)
-    inside = np.isfinite(distance) & (row >= 0) & (row < GRID.range_bins) & angular_inside
+    row = np.floor(distance / shape.range_span_m * shape.range_bins).astype(np.int64)
+    col = np.floor(azimuth_column(azimuth_deg, shape)).astype(np.int64)
+    angular_inside = np.isfinite(azimuth_deg) & (np.abs(azimuth_deg) <= shape.azimuth_span_deg)
+    col = np.clip(col, 0, shape.azimuth_cols - 1)
+    inside = np.isfinite(distance) & (row >= 0) & (row < shape.range_bins) & angular_inside
     return row, col, inside
 
 
-_CELL_CENTRES_CACHE: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-
-
-def cell_centres() -> tuple[np.ndarray, np.ndarray]:
+@lru_cache(maxsize=16)
+def cell_centres(shape: Grid = GRID) -> tuple[np.ndarray, np.ndarray]:
     """Range (metres) and azimuth (radians) at the centre of every cell.
 
     Column 0 is the left edge of the field of view (+azimuth, +y). Row 0 is the
     nearest range bin. Inverse of :func:`azimuth_column`.
     """
-    cached = _CELL_CENTRES_CACHE.get(SENSOR_KEY)
-    if cached is not None:
-        return cached
-    ranges = (np.arange(GRID.range_bins) + 0.5) / GRID.range_bins * GRID.range_span_m
+    ranges = (np.arange(shape.range_bins) + 0.5) / shape.range_bins * shape.range_span_m
     azimuths = np.radians(
-        GRID.azimuth_span_deg - (np.arange(GRID.azimuth_cols) + 0.5) / GRID.azimuth_cols * 2.0 * GRID.azimuth_span_deg
+        shape.azimuth_span_deg
+        - (np.arange(shape.azimuth_cols) + 0.5) / shape.azimuth_cols * 2.0 * shape.azimuth_span_deg
     )
-    packed = (ranges, azimuths)
-    _CELL_CENTRES_CACHE[SENSOR_KEY] = packed
-    return packed
+    return ranges, azimuths
 
 
-def empty_grid() -> np.ndarray:
+def empty_grid(shape: Grid = GRID) -> np.ndarray:
     """An all-empty grid: every channel 0, including the occupancy mask.
 
     The single definition of the vacant cell, for writers and readers alike. It
@@ -117,7 +114,7 @@ def empty_grid() -> np.ndarray:
     that was never painted depends on this, and a second convention would hand
     anyone unpacking a tar a different tensor than the trainer gets.
     """
-    return np.zeros((NUM_CHANNELS, GRID.range_bins, GRID.azimuth_cols), dtype=np.float32)
+    return np.zeros((NUM_CHANNELS, shape.range_bins, shape.azimuth_cols), dtype=np.float32)
 
 
 def unpack_occupied(

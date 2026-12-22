@@ -16,9 +16,9 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from cosmos_framework.configs.base.defaults.compile import CompileConfig
 from cosmos_framework.model.common.numerics import native_rms_norm
 from cosmos_framework.model.mot.causal.memory_modules import MemoryValue
-from cosmos_framework.model.mot.parallelize import apply_compile
 from cosmos_framework.model.mot.unified_mot import _apply_request_rms_norm
 from cosmos_framework.model.reasoner.qwen3_vl.qwen3_vl import Qwen3VLTextRMSNorm
+from cosmos_framework.parallelism.strategies.mot import apply_compile
 
 
 @dataclass

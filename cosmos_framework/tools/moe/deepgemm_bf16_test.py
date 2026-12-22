@@ -39,7 +39,9 @@ def test_fullgraph_and_replay() -> None:
             w1, w2 = deep_gemm.transform_weights_for_mega_moe(w1, w2)  # [E,2I,D], [E,D,I]
             x = torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16)  # [T,D]
             ids = torch.rand(tokens, experts, device="cuda").topk(topk).indices  # [T,K]
-            scores = torch.softmax(torch.randn(tokens, topk, device="cuda"), dim=-1).bfloat16()  # [T,K]
+            scores = torch.softmax(
+                torch.randn(tokens, topk, device="cuda"), dim=-1
+            )  # [T,K] fp32, as the routers produce
 
             def adapted(
                 value: torch.Tensor, routes: torch.Tensor, weights: torch.Tensor, workspace: torch.Tensor

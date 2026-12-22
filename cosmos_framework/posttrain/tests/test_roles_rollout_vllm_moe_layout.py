@@ -10,6 +10,7 @@ query is the one seam faked here.
 
 from __future__ import annotations
 
+from itertools import product
 from types import SimpleNamespace
 
 import pytest
@@ -26,8 +27,9 @@ _CANONICAL = (f"{_EXPERTS}.w13_weight", f"{_EXPERTS}.w2_weight", _QKV)
 class _FakeEngineModel:
     """Engine-side model: one routed-expert owner at ``owner`` plus one packed dense parameter."""
 
-    def __init__(self, owner: str) -> None:
+    def __init__(self, owner: str, report_container_names: bool = False) -> None:
         self.owner = owner
+        self.report_container_names = report_container_names
         self._params = {
             f"{owner}.w13_weight": torch.zeros(2),
             f"{owner}.w2_weight": torch.zeros(2),
@@ -38,7 +40,12 @@ class _FakeEngineModel:
         return list(self._params.items())
 
     def load_weights(self, named: list[tuple[str, torch.Tensor]]) -> set[str]:
-        return {name for name, _tensor in named if name in self._params}
+        loaded: set[str] = set()
+        for name, tensor in named:
+            if name in self._params:
+                self._params[name].copy_(tensor)  # [2]
+                loaded.add(name.replace(f"{self.owner}.", f"{_EXPERTS}.") if self.report_container_names else name)
+        return loaded
 
 
 class _FakeLLM:
@@ -72,7 +79,9 @@ class _FakeBackend:
 
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_rollout_resolves_moe_destinations_onto_the_live_layout_flat_or_nested(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_rollout_resolves_moe_destinations_onto_the_live_layout_flat_or_nested(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Container names land on the live owner (0.23 flat, 0.24 nested), pass coverage and bracket the reload; dense has no layout."""
     assert weight_compat.resolve_vllm_moe_layout([], _CANONICAL) is None
 
@@ -87,9 +96,9 @@ def test_rollout_resolves_moe_destinations_onto_the_live_layout_flat_or_nested(m
 
     monkeypatch.setattr(weight_compat, "_vllm_finish_moe_reload", _finish)
 
-    for owner in (_EXPERTS, f"{_EXPERTS}.routed_experts"):
+    for owner, report_container_names in product((_EXPERTS, f"{_EXPERTS}.routed_experts"), (False, True)):
         events.clear()
-        engine = _FakeEngineModel(owner)
+        engine = _FakeEngineModel(owner, report_container_names)
         live_names = {name for name, _tensor in engine.named_parameters()}
         rollout = VLLMRollout.__new__(VLLMRollout)  # bypass __init__ (needs a real vllm.LLM)
         rollout.model = _FakeLLM(engine)
@@ -103,3 +112,9 @@ def test_rollout_resolves_moe_destinations_onto_the_live_layout_flat_or_nested(m
         assert events == ["begin", "finish"]
         assert rollout._moe_reload_active is False
         assert rollout._loaded_names == live_names
+        assert all(torch.equal(tensor, torch.ones_like(tensor)) for _, tensor in engine.named_parameters())
+
+        # Renaming loader results must not turn a genuinely missing copy into reported coverage.
+        del rollout._weight_backend._bucket[f"{owner}.w2_weight"]
+        with pytest.raises(ValueError, match="1 param\\(s\\) never loaded"):
+            rollout.apply_bucket(None, 0)

@@ -27,10 +27,12 @@ against the vLLM engine; this subclass repairs both and leaves the image packer 
    digests plus the canonical metadata (fps / total_num_frames / frames_indices): the same frames
    at another fps expand to different timestamp tokens, so the metadata is part of the identity.
 
-The HF processor stays as a cross-check of the splice, and that cross-check is transformers-version
-agnostic: 4.x ``Qwen3VLProcessor`` replaces the WHOLE placeholder triple by the timestamped groups
-(the "triple" text form: N groups -> N ``<|vision_start|>``); 5.x replaces only ``<|video_pad|>``
-and keeps the template's outer marker pair (the "outer" form: N + 1). Either is accepted when the
+The engine can replace either the whole video placeholder triple or just its pad (retaining the
+outer marker pair). Policy shaping matches the recorded prefix, token for token, against both
+layouts reconstructed from the recipe and the video. The HF processor independently cross-checks
+the splice and may itself format the media either way: some versions of ``Qwen3VLProcessor`` replace
+the whole placeholder triple with the timestamped groups (the "triple" text form: N groups -> N
+``<|vision_start|>``); other versions replace only ``<|video_pad|>`` and keep the template's outer marker pair (the "outer" form: N + 1). Either is accepted when the
 HF ids carry the same video pads, the matched form's marker counts and the same decoded text;
 anything else (a missing pad, a changed timestamp, a stray marker) is refused with the forms named.
 The form that matched is recorded in ``last_hf_text_form`` for diagnostics.
@@ -509,6 +511,15 @@ class Qwen3VLVideoDataPacker(Qwen3VLDataPacker):
         images: list[Any],
         videos: list[Any],
     ) -> tuple[list[int], list[bool], dict[str, torch.Tensor]]:
+        return self._policy_processor_inputs(messages, images, videos, None)
+
+    def _policy_processor_inputs(
+        self,
+        messages: list[dict[str, Any]],
+        images: list[Any],
+        videos: list[Any],
+        rollout_prefix: list[int] | None,
+    ) -> tuple[list[int], list[bool], dict[str, torch.Tensor]]:
         if not videos:
             # Text and image rows: the base HF path, byte for byte.
             return super()._processor_inputs_from_messages(messages, images, videos)
@@ -521,7 +532,7 @@ class Qwen3VLVideoDataPacker(Qwen3VLDataPacker):
         #    saw: every frame decoded, EXIF-transposed and RGB (the request's own arrays), bound into the blocks. HF takes
         #    a list of frames as given, so the row's original handles would give the policy other pixels than the
         #    engine sampled from (an EXIF-oriented JPEG frame: same grid, rotated tensor).
-        materialized_videos, _video_uuids = self._materialize_vllm_videos(videos, metadata)
+        materialized_videos, video_uuids = self._materialize_vllm_videos(videos, metadata)
         bound_videos = [[Image.fromarray(frame) for frame in video] for video in materialized_videos]
         self._bind_video_payloads(messages, bound_videos)
         hf_prompt_ids, _hf_attention, model_inputs = self._hf_inputs(messages, images, bound_videos)
@@ -537,40 +548,33 @@ class Qwen3VLVideoDataPacker(Qwen3VLDataPacker):
             image_widths = list(widths)
         # 4. the engine's replacement per video from the metadata read in step 1 (never from the block after HF)
         replacements, _timestamp_strings = self._video_replacements(metadata, video_grid)
-        spliced = self._splice_media_placeholders(
+        vision_start, vision_end, _, _ = self._marker_ids()
+        triple = self._splice_media_placeholders(
             unexpanded_ids, image_widths=image_widths, video_replacements=replacements
         )
-        # 5. the text-form-agnostic cross-check against the HF path (fail closed), then the base media validation
-        self.last_hf_text_form = self._crosscheck_hf(
-            hf_prompt_ids, spliced, unexpanded_ids, image_widths=image_widths, video_replacements=replacements
+        outer = self._splice_media_placeholders(
+            unexpanded_ids,
+            image_widths=image_widths,
+            video_replacements=[[vision_start, *replacement, vision_end] for replacement in replacements],
         )
+        # 5. cross-check the HF rendering, then bind the learner to one of the two exact vLLM
+        # expansions. The HF library and the engine can make independent choices on the same system.
+        self.last_hf_text_form = self._crosscheck_hf(hf_prompt_ids, {"triple": triple, "outer": outer})
+        spliced = outer if rollout_prefix == outer else triple
         self._validate_processed_media(prompt_ids=spliced, images=images, videos=videos, model_inputs=model_inputs)
+        # get_policy_input reads the identity from these private blocks after shaping. This
+        # binds the actual policy frames to the same UUID the rollout request carried.
+        for block, video_uuid in zip(self._video_blocks(messages), video_uuids, strict=True):
+            block["_frozen_video_uuid"] = video_uuid
         return spliced, [True] * len(spliced), model_inputs
 
-    def _crosscheck_hf(
-        self,
-        hf_prompt_ids: list[int],
-        spliced: list[int],
-        unexpanded_ids: list[int],
-        *,
-        image_widths: list[int],
-        video_replacements: list[list[int]],
-    ) -> str:
+    def _crosscheck_hf(self, hf_prompt_ids: list[int], forms: dict[str, list[int]]) -> str:
         """Return the HF text form ('triple' | 'outer') the HF ids match exactly; raise ValueError otherwise."""
         vision_start, vision_end, _image_pad, video_pad = self._marker_ids()
         n_hf_pads = hf_prompt_ids.count(video_pad)
-        if spliced.count(video_pad) != n_hf_pads:
-            raise ValueError(
-                f"Qwen3-VL spliced prompt has {spliced.count(video_pad)} video pads, the HF path {n_hf_pads}"
-            )
-        forms: dict[str, list[int]] = {
-            "triple": spliced,
-            "outer": self._splice_media_placeholders(
-                unexpanded_ids,
-                image_widths=image_widths,
-                video_replacements=[[vision_start, *replacement, vision_end] for replacement in video_replacements],
-            ),
-        }
+        n_engine_pads = forms["triple"].count(video_pad)
+        if n_engine_pads != n_hf_pads:
+            raise ValueError(f"Qwen3-VL spliced prompt has {n_engine_pads} video pads, the HF path {n_hf_pads}")
         decoded_hf = self.tokenizer.decode(hf_prompt_ids, skip_special_tokens=False)
         n_hf_vs, n_hf_ve = hf_prompt_ids.count(vision_start), hf_prompt_ids.count(vision_end)
         counts = {name: (ids.count(vision_start), ids.count(vision_end)) for name, ids in forms.items()}
@@ -586,8 +590,8 @@ class Qwen3VLVideoDataPacker(Qwen3VLDataPacker):
         )
         raise ValueError(
             f"Qwen3-VL HF path ({n_hf_vs} vision_start / {n_hf_ve} vision_end / {n_hf_pads} video pads) matches neither "
-            f"text form: triple form {counts['triple']} (transformers 4.x replaces the whole placeholder triple) nor "
-            f"outer form {counts['outer']} (transformers 5.x replaces only <|video_pad|>); first differing char vs the "
+            f"text form: triple form {counts['triple']} (whole placeholder replaced) nor "
+            f"outer form {counts['outer']} (only <|video_pad|> replaced); first differing char vs the "
             f"triple form {first}; the render, the timestamps or the pads disagree with the HF processor"
         )
 

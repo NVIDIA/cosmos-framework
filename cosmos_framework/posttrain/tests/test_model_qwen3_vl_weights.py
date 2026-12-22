@@ -92,9 +92,9 @@ def test_weight_mapper_rejects_name_and_destination_collisions() -> None:
 
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_moe_manifest_and_bucket_preserve_native_fused_layout() -> None:
-    gate_up = torch.arange(48, dtype=torch.float32).reshape(2, 4, 6)  # [E,H,2F]
-    down = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)  # [E,F,H]
+def test_moe_manifest_and_bucket_export_native_experts_in_hf_layout() -> None:
+    gate_up = torch.arange(48, dtype=torch.float32).reshape(2, 6, 4)  # [E,2F,H]
+    down = torch.arange(24, dtype=torch.float32).reshape(2, 4, 3)  # [E,H,F]
     state = {
         "model.language_model.embed_tokens.weight": torch.randn(16, 4),  # [V,H]
         "lm_head.weight": torch.randn(16, 4),  # [V,H]
@@ -122,9 +122,12 @@ def test_moe_manifest_and_bucket_preserve_native_fused_layout() -> None:
     expert_names = {spec.wire_name for spec in experts}
     bucket = [entry for entry in mapper.wire_manifest(model) if entry[0] in expert_names]
     exported = mapper.export_bucket(model, bucket)
-    assert torch.equal(exported[experts[0].wire_name], state[experts[0].source_name])
-    assert torch.equal(exported[experts[1].wire_name], state[experts[1].source_name])
-    assert exported["model.language_model.layers.0.mlp.experts.gate_up_proj"].shape == (2, 4, 6)
+    for spec in experts:
+        assert torch.equal(exported[spec.wire_name], state[spec.source_name].mT)  # [E,in,out]
+    assert {spec.wire_name.rsplit(".", 1)[-1]: spec.shape for spec in experts} == {
+        "gate_up_proj": (2, 4, 6),
+        "down_proj": (2, 3, 4),
+    }
 
 
 @pytest.mark.L0
@@ -133,7 +136,7 @@ def test_moe_manifest_and_bucket_preserve_native_fused_layout() -> None:
     ("name", "weight", "message"),
     [
         ("shared_expert.down_proj.weight", torch.randn(4, 3), "no stock vLLM destination"),  # [H,F]
-        ("experts.gate_up_proj", torch.randn(2, 4, 5), "even final dimension"),  # [E,H,odd]
+        ("experts.gate_up_proj", torch.randn(2, 5, 4), "even final dimension"),  # [E,odd,H]
     ],
 )
 def test_invalid_moe_extensions_fail_before_export(name: str, weight: torch.Tensor, message: str) -> None:

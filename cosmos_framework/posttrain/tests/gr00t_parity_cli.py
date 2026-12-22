@@ -5,7 +5,7 @@
 The gate itself (three layers between the vLLM-Omni port and the Isaac-GR00T reference, plus layer 3 through the
 engine) lives in ``tests/helpers/gr00t_parity_gate.py``; ``tests/gr00t_weight_sync_cli.py`` runs the same gate
 against a HOT engine at versions 1, 2, ... This file only parses arguments, builds and closes its own body, and
-applies the gate's rule (``operator GR00T validation documentation``): every cross-implementation row bitwise equal, the single
+applies the gate's rule (``docs/eval/gr00t.md``): every cross-implementation row bitwise equal, the single
 tolerance row being the serving side's own batch-invariance check. Without ``--assert`` it reports and exits 0.
 
 Run on one GB200 in the gr00t venv; both implementations import into one process.

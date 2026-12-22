@@ -245,6 +245,6 @@ def test_differs_from_the_stock_port_transform_in_the_way_measured() -> None:
         .astype(np.float64)
     )
 
-    # Normalized units (/127.5) to match how operator GR00T validation documentation reports it; measured at ~1.7.
+    # Normalized units (/127.5) to match how docs/eval/gr00t.md reports it; measured at ~1.7.
     max_diff = float(np.abs(ours - stock).max()) / 127.5
     assert max_diff > 1.0, f"the stock transform now agrees to {max_diff:.3f}; re-measure the fix's premise"

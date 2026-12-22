@@ -155,6 +155,8 @@ class SimGatewayBody:
         restart_budget: int = 0,
         rendezvous: str = "listen",
         sim_socket_path: str | None = None,
+        store: dict | None = None,
+        obs_lanes: int = 1,
     ) -> None:
         self._child_cfg = {
             "sim": sim,
@@ -169,10 +171,14 @@ class SimGatewayBody:
             # process boundary, so a registration performed gateway-side registers into the
             # wrong interpreter and the child fails with an unknown sim/sink key.
             "preload": list(preload),
+            # A campaign store is a client the CHILD builds: its credentials must be readable there.
+            "store": None if store is None else dict(store),
         }
         # SIM_PY, not a new name: the image already exports it (docker/Dockerfile.behavior1k:347),
         # asserts it is executable (:357), and the launcher already consumes it. B1K_SIM_PYTHON
         # was invented here and set nowhere -- `git grep` finds this line and nothing else.
+        #: Observations one policy query may carry: the widest lockstep batch the caller will run.
+        self._obs_lanes = max(1, int(obs_lanes))
         self._sim_python = sim_python or os.environ.get("SIM_PY", "")
         # No SIM_GPUS default: that name holds the pod's whole device LIST, where this needs
         # ONE CELL's single device. Reading it would hand every cell on the pod the same list.
@@ -444,7 +450,7 @@ class SimGatewayBody:
         self._proc = subprocess.Popen(
             argv,
             env=self._child_env(),
-            cwd=os.environ.get("IMAGINAIRE_ROOT", os.getcwd()),
+            cwd=os.environ.get("POSTTRAIN_REPO_ROOT") or os.environ.get("COSMOS_REPO_ROOT") or os.getcwd(),
             # Its own process group, so teardown can signal the whole tree. Isaac spawns
             # children of its own, and terminating only the child it was handed leaves those
             # holding the card -- which the next cell to draw this node sees as a GPU that is
@@ -541,7 +547,7 @@ class SimGatewayBody:
         **Policy now, and only one.** :meth:`_run` calls this on ``PeerGone``, for
         ``run_from_source`` alone and only up to ``restart_budget`` (default 0). Deciding WHEN
         to reconnect is deciding what happens to the units that were in flight, and those
-        belong to the claim plane (``campaign/dirlease.py``), not to the transport -- see
+        belong to the claim plane (``embodied/sources/dirlease.py``), not to the transport -- see
         :data:`_RESUMABLE_METHODS` for why only ``run_from_source`` may be re-issued.
 
         Mode decides who produces the replacement, and it decides ``expect_restart`` with it:
@@ -645,7 +651,7 @@ class SimGatewayBody:
         send_frame(self._sock, "configure", {"body": self._child_cfg})
         self._caps = dict(self._expect("capabilities")["capabilities"])
         caps = capabilities_from(self._caps)
-        capacity = segment_bytes(caps.camera_shapes, caps.proprio_width)
+        capacity = segment_bytes(caps.camera_shapes, caps.proprio_width, lanes=self._obs_lanes)
         self._seg = Segment.create(capacity)
         send_frame(self._sock, "attach", {"segment": self._seg.name, "obs_capacity": capacity})
         self._expect("ready")
@@ -857,7 +863,7 @@ class SimGatewayBody:
 
         **The answer is the CHILD's reading, not this body's INTENT.** Intent cannot see a child
         that ignored the variable, and the second witness -- the card
-        ``embodied/the external simulator backend::_first_visible_gpu_uuid`` stamps into every episode row --
+        ``the Behavior1K runtime::_first_visible_gpu_uuid`` stamps into every episode row --
         arrives after a scene is built, while this value is consumed at BIND. In attach mode the
         child's reading is the ONLY one that exists: there this gateway spawns nothing, assigns
         nothing, and therefore intends nothing.
@@ -963,7 +969,7 @@ class SimGatewayBody:
             # and it may well have said WHY first. Reporting the transport error would discard
             # the child's own message in favour of "[Errno 32] Broken pipe", on exactly the path
             # where the cause is otherwise unrecoverable.
-            raise self._child_failure(f"sending {method!r}") from exc
+            raise self._child_failure(f"sending {method!r}", gone=isinstance(exc, PeerGone)) from exc
         before = self._seg.verified if self._seg is not None else 0
         out = self._service(policy, progress)
         # THE ARM RECEIPT for the crc32 crossing check, emitted once per forwarded call. The
@@ -994,12 +1000,13 @@ class SimGatewayBody:
         except subprocess.TimeoutExpired:
             return None
 
-    def _child_failure(self, context: str) -> WireError:
+    def _child_failure(self, context: str, *, gone: bool = False) -> WireError:
         """Build the most informative error available about a child that has stopped talking.
 
         Prefers the child's own ``error`` frame if one is still buffered, because it names the
         Python exception; falls back to the exit code. Never raises from inside itself -- it runs
-        while another failure is being reported.
+        while another failure is being reported. A child that ``gone`` away without reporting is
+        a :class:`PeerGone`, so :meth:`_run` may re-issue the call against its replacement.
         """
         detail = ""
         # BOUNDED, and the bound is the whole point. This runs while another failure is being
@@ -1022,6 +1029,8 @@ class SimGatewayBody:
             except OSError:
                 pass
         code = self._child_exit_code()
+        if gone and not detail:
+            return PeerGone(f"the simulator closed the connection while {context} (exit code {code})")
         return WireError(f"the simulator failed while {context} (exit code {code}){detail}")
 
     def _service(self, policy: Any, progress: Callable[[dict], None] | None) -> dict:
@@ -1100,7 +1109,13 @@ class SimGatewayBody:
             actions = policy.act(batch, context=frame["context"]) if "context" in frame else policy.act(batch)
             if len(actions) != len(batch):
                 raise ValueError(f"policy returned {len(actions)} chunks for {len(batch)} observations")
-            out = {str(i): np.ascontiguousarray(a) for i, a in enumerate(actions)}
+            # Match driver.run_unit's optional action envelope. Only numeric robot
+            # actions belong in shared memory; diagnostics travel in the JSON reply.
+            out = {
+                str(i): np.ascontiguousarray(a["actions"] if isinstance(a, Mapping) else a)
+                for i, a in enumerate(actions)
+            }
+            policy_info = [dict(a.get("policy_info", {})) if isinstance(a, Mapping) else None for a in actions]
         except Exception as exc:  # noqa: BLE001 -- see _forward_fault
             self._forward_fault("act", exc)
             return
@@ -1109,7 +1124,11 @@ class SimGatewayBody:
         send_frame(
             self._sock,
             "act_reply",
-            {"descs": [d.as_wire() for d in reply], "digest": self._seg.digest("act", span_of(reply))},
+            {
+                "descs": [d.as_wire() for d in reply],
+                "digest": self._seg.digest("act", span_of(reply)),
+                **({"policy_info": policy_info} if any(info is not None for info in policy_info) else {}),
+            },
         )
 
     def _answer_feedback(self, frame: Mapping[str, Any], policy: Any) -> None:
@@ -1306,27 +1325,6 @@ def build_sim_gateway_body(config: Any) -> SimGatewayBody:
     return SimGatewayBody(**dict(config))
 
 
-class _ZeroPolicy:
-    """The smallest thing the forwarding loop will service: ``describe`` plus ``act``.
-
-    Those two names are the WHOLE policy handle the simulator reaches back for -- measured, not
-    assumed, as the only two touched on that handle anywhere in ``embodied/``. A real run puts a
-    Ray ``ActorHandle`` here and this process calls it; the demo below puts this, so the second
-    half of the two-process example needs no checkpoint, no GPU and no Ray.
-    """
-
-    def __init__(self, action_dim: int, horizon: int = 1, embodiment: str = "example") -> None:
-        self._dim, self._horizon, self._emb = action_dim, horizon, embodiment
-
-    def act(self, obs_batch: Sequence[Any]) -> list:
-        return [np.zeros((self._horizon, self._dim), dtype=np.float32) for _ in obs_batch]
-
-    def describe(self) -> Any:
-        from cosmos_framework.posttrain.embodied.rollout import RolloutInfo
-
-        return RolloutInfo(name="zero", action_dim=self._dim, horizon=self._horizon, embodiment=self._emb)
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     """The FRAMEWORK half of the two-process example: connect to a simulator, run one unit.
 
@@ -1407,7 +1405,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             ),
             est_minutes=0.1,
         )
-        out = body.run_units([unit], policy=_ZeroPolicy(action_dim, embodiment=args.embodiment))
+        from cosmos_framework.posttrain.embodied.rollouts.zero import ZeroRollout
+
+        out = body.run_units([unit], policy=ZeroRollout(action_dim, embodiment=args.embodiment))
     finally:
         # The simulator is NOT ours to reap in attach mode -- `close()` drops the connection and
         # leaves it listening, which is what lets the next `--listen`-side run reuse it.

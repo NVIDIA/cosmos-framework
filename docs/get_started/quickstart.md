@@ -85,7 +85,28 @@ outputs/omni_nano/
     └── vision.mp4            # generated video
 ```
 
-Running the command again overwrites matching outputs. Pass a new `-o` directory to keep earlier results.
+Pass a fresh `-o` directory to preserve earlier results when changing inputs or comparing settings. Keep `--seed` fixed across runs.
+
+## Score the video with a reference
+
+If you have a matching reference clip at `gt/t2v.mp4`, first check that
+`outputs/omni_nano/t2v/sample_outputs.json` reports `"status": "success"`.
+Some versions of the [vision scorer](../evaluation.md#scoring-pre-generated-videos)
+require a numeric output index. Copy the video into a fresh `t2v/0/` directory
+for scoring so the original inference output stays intact.
+
+```shell
+score_dir=$(mktemp -d)
+mkdir -p "$score_dir/predictions/t2v/0"
+cp outputs/omni_nano/t2v/vision.mp4 "$score_dir/predictions/t2v/0/vision.mp4"
+python -m cosmos_framework.scripts.eval \
+    --dataset.model-mode vision --checkpoint-path "" \
+    --predictions-dir "$score_dir/predictions" --gt-dir gt \
+    -o "$score_dir/results"
+```
+
+Check that the log reports `scored 1 / 1` and read the PSNR in
+`$score_dir/results/metrics_aggregate.json`.
 
 ## Troubleshooting
 
@@ -98,4 +119,5 @@ Running the command again overwrites matching outputs. Pass a new `-o` directory
 - [Run inference](../inference.md): every mode, multi-GPU launches and sample arguments.
 - [Models](../models/README.md): which checkpoint fits which task.
 - [Post-training](../post_training/choose_path.md): choose between SFT, distillation and RL.
+- [Export a trained checkpoint](../training.md#export-checkpoint-to-hugging-face-safetensors) and run inference with `--checkpoint-path "$RUN_DIR/model"`.
 - [Deploy](../deploy/serving.md): choose a serving path.

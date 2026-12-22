@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: Apache-2.0
 # Run in a fresh nvcr.io/nvidia/pytorch:25.09-py3 aarch64 container.
 # /build contains immutable source.tar, uv and the build's writable dependency cache.
 set -euo pipefail
@@ -20,14 +20,14 @@ export PYTHONPATH=/workspace/cosmos-framework
 "$UV" --no-config python install 3.12.13
 export UV_PROJECT_ENVIRONMENT=/opt/venv/posttrain
 "$UV" sync --project "$PT" --frozen --python 3.12.13 --no-default-groups \
-    --group gr00t-cu130-aarch64 --group nixl-cu130-aarch64 --group dev \
+    --group legacy-gr00t --group dev \
     --no-install-package vllm --no-install-package nixl --no-install-package nixl-cu13
 MODEL=/opt/venv/posttrain/bin/python
 # Match the repository's fixed training image without changing model dependency pins.
 "$UV" --no-config pip install --python "$MODEL" --no-deps \
     --index-url "${ONE_LOGGER_INDEX_URL:?Set ONE_LOGGER_INDEX_URL to the approved package index}" \
     one-logger==1.5.5 toml==0.10.2
-# The same pinned wheel and hash used by Dockerfile.runtime's cu130/arm64 branch.
+# vLLM 0.23.0's pinned CUDA 13 aarch64 wheel; legacy-gr00t locks its metadata.
 VLLM_WHEEL=/build/vllm-0.23.0-cp38-abi3-manylinux_2_28_aarch64.whl
 curl --fail --location --retry 2 \
     https://wheels.vllm.ai/0fc695fc6d1d82e9a5ac6835ac8e4e1c83703665/vllm-0.23.0-cp38-abi3-manylinux_2_28_aarch64.whl \

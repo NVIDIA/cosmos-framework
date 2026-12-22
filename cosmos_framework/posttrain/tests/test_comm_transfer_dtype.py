@@ -313,3 +313,25 @@ def test_an_undeclared_subclass_is_refused_with_a_message_describing_the_rule():
     assert "rl.transfer_dtype" in message and "rl.master_dtype" in message
     # ... and is untouched when the declaration restates nothing.
     assert {d for _n, _s, d in model_manifest(net, _Undeclared(), transfer_dtype="float32")} == {"torch.float32"}
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_checkpointed_block_casts_parameters_not_persistent_buffers() -> None:
+    """CheckpointWrapper's state_dict names are transparent even when nested in a parent."""
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
+
+    with torch.random.fork_rng(devices=[]):
+        block = _net_with_buffers()
+    block.requires_grad_(False)
+    weight = block.get_parameter("weight")
+    net = torch.nn.Module()
+    net.block = checkpoint_wrapper(block)
+    net.register_parameter("output_weight", weight)
+    manifest = model_manifest(net, transfer_dtype="bfloat16")
+    state = bucket_full_tensors(net, manifest)
+    assert torch.equal(state["block.running_var"], block.get_buffer("running_var"))
+    assert state["block.running_var"].dtype == torch.float32
+    assert state["block.weight"].dtype == state["output_weight"].dtype == torch.bfloat16
+    torch.testing.assert_close(state["block.weight"], weight.bfloat16(), rtol=0, atol=0)
+    assert weight.dtype == torch.float32

@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """Multi-replica WorkerGroup backend + inter-replica communicator.
 
 Validates that a WorkerGroup grows from "1 body / 1 actor" to "N replicas (each a Ray
@@ -83,6 +82,7 @@ class Communicator:
         # TODO(v1+): real collective (NCCL/gloo) among replicas; no driver gather
 
 
+
 def _metric_values_equal(left: Any, right: Any) -> bool:
     """Exact recursive equality for already-global metric reports, including tensors."""
     if type(left) is not type(right):
@@ -120,6 +120,8 @@ def _shard(seq, n):
 class ReplicaBackend:
     """WorkerGroup backend: N replica actors + a Communicator. Same `submit` interface
     as the local/ray backends, so the WG/recipe/Handle contract is unchanged."""
+
+    supports_manual_gc: bool = False  # This backend has no worker GC lifecycle contract.
 
     def __init__(self, body: Any, replicas: int, dp_methods=("train",), reduce_op: str = "mean"):
         if not ray.is_initialized():

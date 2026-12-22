@@ -5,9 +5,10 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, get_args
 
 from cosmos_framework.checkpoint.formats.diffusers import DiffusersSnapshot as DiffusersSnapshot
 from cosmos_framework.checkpoint.formats.diffusers import _checkpoint_plan
@@ -21,6 +22,7 @@ from cosmos_framework.checkpoint.formats.diffusers import (
 if TYPE_CHECKING:
     import torch
 
+    from cosmos_framework.configs.base.defaults.compile import CompileConfig
     from cosmos_framework.parallelism.mesh import ParallelDims
     from cosmos_framework.trainer.pipelines.mot.config import MoTPipelineConfig
 
@@ -64,6 +66,7 @@ def _inference_parallel_dims(
     dp_shard_size: int,
     cp_size: int,
     cfgp_size: int,
+    ep_size: int = 1,
     lb: int = 1,
     fsdp_separate_reasoner_mlp: bool = False,
 ) -> ParallelDims | None:
@@ -71,10 +74,13 @@ def _inference_parallel_dims(
 
     from cosmos_framework.parallelism.mesh import ParallelDims
 
-    degrees = {"dp_shard_size": dp_shard_size, "cp_size": cp_size, "cfgp_size": cfgp_size}
+    degrees = {"dp_shard_size": dp_shard_size, "cp_size": cp_size, "cfgp_size": cfgp_size, "ep_size": ep_size}
     for name, degree in degrees.items():
         if type(degree) is not int or degree < 1:
             raise ValueError(f"{name} must be a positive integer, got {degree!r}.")
+    if cp_size % ep_size:
+        # EP groups are contiguous ranks inside the innermost (CP) axis, so this keeps each in one CFG branch.
+        raise ValueError("ep_size must divide cp_size; EP cannot cross CFG branches or inference replicas.")
     if all(degree == 1 for degree in degrees.values()):
         return None
     if not dist.is_initialized():
@@ -91,10 +97,50 @@ def _inference_parallel_dims(
         dp_replicate=world_size // dp_shard_size,
         cp=cp_size,
         cfgp=cfgp_size,
+        ep=ep_size,
         lb=lb,
         enable_inference_mode=True,
         fsdp_separate_reasoner_mlp=fsdp_separate_reasoner_mlp,
     )
+
+
+MoEBackendChoice = Literal["native", "flash_infer_hopper_mega_moe"]
+"""Inference choice for routed experts; ``None`` keeps the default described in :func:`reconfigure_moe_backend`."""
+
+MOE_BACKENDS: tuple[str, ...] = get_args(MoEBackendChoice)
+
+
+def reconfigure_moe_backend(model: torch.nn.Module, compile_config: CompileConfig, moe_backend: str | None) -> None:
+    """Apply the inference MoE backend to every routed expert of a model whose loader wrote canonical weights.
+
+    Both checkpoint formats load canonical rows: :func:`load_mot_network` (Diffusers) and ``load_model_from_checkpoint``
+    (DCP) call this on their eval-mode model after loading, before the first forward. Each expert then applies the
+    backend itself (``MoEExperts.reconfigure_moe_backend``); Hopper MegaMoE experts reorder their local ``gate_up_proj``
+    shards in place for the kernel and are inference-only from then on.
+
+    Unset keeps each routed expert's configured backend (``native`` unless the model config chose another). An explicit
+    choice applies to every routed expert: ``native`` forces native execution, and ``flash_infer_hopper_mega_moe`` raises
+    instead of falling back. Both run BF16, so an explicit choice also resets an NVFP4 expert's precision; its weights
+    are stored canonically and only a quantized backend's packing quantizes them. Either way each expert keeps the
+    native grouped GEMM its loader selected (``MoEBackendConfig.grouped_gemm``, from ``model.config.moe``).
+    """
+    from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.interface import MoEExperts
+    from cosmos_framework.runtime.logging import log
+
+    if moe_backend is not None and moe_backend not in MOE_BACKENDS:
+        raise ValueError(f"moe_backend must be one of {MOE_BACKENDS} or None, got {moe_backend!r}.")
+    # Both CUDA-graph routes exclude backends
+    # that cannot be captured.
+    use_cuda_graphs = compile_config.use_cuda_graphs or compile_config.ar_post_saturation_mode == "cuda-graph"
+    reordered = 0
+    for module in model.modules():
+        if isinstance(module, MoEExperts):
+            config = module.backend_config
+            if moe_backend is not None:
+                config = dataclasses.replace(config, backend=moe_backend, precision="bf16")
+            reordered += module.reconfigure_moe_backend(config, use_cuda_graphs=use_cuda_graphs)
+    if reordered:
+        log.info(f"Reordered {reordered} MoE experts into the Hopper MegaMoE row order")
 
 
 def load_mot_network(
@@ -108,9 +154,14 @@ def load_mot_network(
     dp_shard_size: int = 1,
     cp_size: int = 1,
     cfgp_size: int = 1,
+    ep_size: int = 1,
     pipeline_config: MoTPipelineConfig | None = None,
+    moe_backend: str | None = None,
 ) -> torch.nn.Module:
-    """Completely load a published Nano, Edge or Super denoiser; nontrivial degrees need the caller's process group."""
+    """Completely load a published Nano, Edge or Super denoiser; nontrivial degrees need the caller's process group.
+
+    ``moe_backend`` selects the routed-expert backend (:data:`MOE_BACKENDS`); ``None`` keeps the configured backends.
+    """
     import torch
 
     from cosmos_framework.inference.loading.catalog import resolve_public_model
@@ -143,6 +194,7 @@ def load_mot_network(
         dp_shard_size=dp_shard_size,
         cp_size=cp_size,
         cfgp_size=cfgp_size,
+        ep_size=ep_size,
         lb=config.parallelism.vae_load_balance_group_size,
         fsdp_separate_reasoner_mlp=config.parallelism.fsdp_separate_reasoner_mlp,
     )
@@ -150,6 +202,13 @@ def load_mot_network(
     if dtype not in (torch.float32, torch.float16, torch.bfloat16):
         raise ValueError(f"Unsupported inference compute dtype: {dtype!r}")
     model = build_mot_network(snapshot, dtype=dtype, include_visual=include_visual, pipeline_config=config)
+    # The native experts' grouped GEMM (``model.config.moe.grouped_gemm``), before compile so the compiled forward sees
+    # it. A config trained with quack on SM100 keeps torch._grouped_mm (with a warning) where quack cannot run.
+    from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.interface import (
+        configure_moe_grouped_gemm,
+    )
+
+    configure_moe_grouped_gemm(model, config.moe.grouped_gemm)
     # legacy: projects/cosmos3/cosmos3/models/omni_mot_model.py:OmniMoTModel.build_net
     model.pad_for_cuda_graphs = bool(config.compile.use_cuda_graphs)
     prepare_published_quantization(model, snapshot, dp_shard_size=dp_shard_size)
@@ -177,6 +236,7 @@ def load_mot_network(
         model.init_weights(buffer_device=device)
     load_diffusers_weights(model, snapshot)
     finalize_published_quantization(model, snapshot)
+    reconfigure_moe_backend(model, config.compile, moe_backend)
     model.language_model._local_checkpoint_dir = str(snapshot.path)
     if include_visual and hasattr(model.language_model, "_ensure_vision_tower"):
         model.language_model._ensure_vision_tower()

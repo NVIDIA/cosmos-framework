@@ -344,9 +344,9 @@ jobs:
       - name: Sync environment (cu128-train)
         run: uv sync --all-extras --group=cu128-train
 
-      # Launch both pinned public four-step checkpoints through the real CLI.
-      # Validate FixedStep selection and decoded image/video content.
-      - name: Distilled Super inference smoke (T2I + I2V, 4 GPU)
+      # Exercise the original T2I release with its decoder-only audio codec
+      # alongside the two distilled checkpoints through the same public CLI.
+      - name: Super inference smoke (original T2I + four-step T2I and I2V, 4 GPU)
         run: |
           export LD_LIBRARY_PATH=
           export COSMOS_DOWNLOAD_CACHE_DIR="$RUNNER_WORKSPACE/cosmos_input_cache"
@@ -513,6 +513,75 @@ jobs:
 
       - name: Sync environment (cu128-train)
         run: uv sync --all-extras --group=cu128-train
+
+      # The normal L0 filter skips mapped CPU tests. Exercise the public
+      # runtime explicitly, including a two-level checkout and actual imports.
+      - name: Public inference and training contracts
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+        run: |
+          set -euo pipefail
+          shallow=$(mktemp -d /tmp/framework.XXXXXXXX)
+          trap 'rm -rf -- "$shallow"' EXIT
+          git archive HEAD cosmos_framework | tar -x -C "$shallow"
+          git -C "$GITHUB_WORKSPACE" rev-parse HEAD
+          python_bin=$(uv run --all-extras --group=cu128-train python -c 'import sys; print(sys.executable)')
+          (cd "$shallow" && PYTHONPATH="$shallow" "$python_bin" -m cosmos_framework.scripts.inference --help > /dev/null)
+          skills=$(mktemp -d "$RUNNER_TEMP/skills.XXXXXXXX")
+          GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --branch main https://github.com/NVIDIA/cosmos.git "$skills"
+          git -C "$skills" rev-parse HEAD
+          "$python_bin" ci/skill_imports.py "$skills/skills"
+          "$python_bin" -m pytest -q -o addopts= \
+            cosmos_framework/inference/runner_test.py::test_t2i_cli_preserves_defaults_overrides_metadata_and_pixels \
+            cosmos_framework/inference/runner_test.py::test_duplicate_request_names_fail_before_writing \
+            cosmos_framework/inference/runner_test.py::test_resume_verified_samples_without_rewriting_results \
+            cosmos_framework/inference/runner_test.py::test_resume_retries_interrupted_video_overwrite \
+            cosmos_framework/inference/runner_outputs_test.py \
+            cosmos_framework/inference/preprocessing/batching_test.py \
+            cosmos_framework/inference/inferencer_ar_admission_test.py \
+            cosmos_framework/inference/runner_test.py::test_rejected_resume_keeps_original_inputs_and_setup \
+            cosmos_framework/inference/runner_test.py::test_relative_url_resume_uses_absolute_paths \
+            cosmos_framework/inference/runner_test.py::test_url_resume_protects_shared_inputs \
+            cosmos_framework/inference/runner_test.py::test_skip_publishes_only_accepted_inputs \
+            cosmos_framework/inference/runner_test.py::test_staged_url_uses_process_group_writer \
+            cosmos_framework/inference/runner_test.py::test_url_inputs_and_generated_artifacts_must_not_alias \
+            cosmos_framework/inference/runner_test.py::test_url_inputs_allow_nonconflicting_nested_outputs \
+            cosmos_framework/inference/runner_test.py::test_url_inputs_protect_indexed_cache \
+            cosmos_framework/inference/runner_test.py::test_url_inputs_protect_variable_length_transfer \
+            cosmos_framework/inference/runner_test.py::test_skipped_and_expanded_destinations_are_checked_together \
+            cosmos_framework/inference/runner_test.py::test_resume_rejects_changed_image_at_same_path \
+            cosmos_framework/inference/runner_test.py::test_resume_rejects_replaced_local_shard \
+            cosmos_framework/inference/runner_test.py::test_resume_tracks_nested_inputs_and_audio \
+            cosmos_framework/inference/runner_test.py::test_run_loads_the_visual_tower_with_every_publication_that_bundles_it \
+            cosmos_framework/inference/runner_test.py::test_kept_inferencer_answers_a_reasoner_medium_after_a_text_only_request \
+            cosmos_framework/inference/runner_test.py::test_resume_missing_artifacts_and_retry_errors \
+            cosmos_framework/inference/runner_test.py::test_resume_preserves_batch_boundaries \
+            cosmos_framework/inference/runner_test.py::test_resume_rejects_inconsistent_rank_state \
+            cosmos_framework/inference/runner_test.py::test_skipped_request_cannot_replace_success \
+            cosmos_framework/configs/toml_config/sft_config_test.py::test_wandb_defaults_are_opt_in \
+            cosmos_framework/inference/args_test.py::test_edge_num_frames_default \
+            cosmos_framework/inference/args_test.py::test_distilled_checkpoint_uses_published_fixed_step_schedule \
+            cosmos_framework/inference/common/public_model_config_test.py::test_published_auto_mask_uses_current_schema \
+            cosmos_framework/inference/common/public_model_config_test.py::test_inference2_qwen_resources_and_policy_processor \
+            cosmos_framework/inference/common/public_model_config_test.py::test_optional_yam_target_has_no_unresolvable_alias \
+            cosmos_framework/scripts/export_model_test.py \
+            cosmos_framework/tools/export/export_model_test.py::test_export_registry_pins_public_reasoner_backbones \
+            cosmos_framework/tools/export/export_model_test.py::test_vit_download_in_fresh_process \
+            cosmos_framework/scripts/export_vlm_dcp_test.py::test_edge_registration_before_loading_weights \
+            cosmos_framework/scripts/export_vlm_dcp_test.py::test_evaluation_routes_saved_reasoner_to_vlm_export \
+            cosmos_framework/scripts/export_vlm_dcp_test.py::test_edge_sft_recipe_loads_nemotron_resource \
+            cosmos_framework/scripts/export_vlm_dcp_test.py::test_reasoner_checkpoint_registration \
+            cosmos_framework/scripts/public_entry_points_test.py::test_export_config_store_defaults_to_installed_module \
+            cosmos_framework/scripts/public_entry_points_test.py::test_config_store_exports_live_padding_provider \
+            cosmos_framework/scripts/validate_bimanual_data_test.py::test_default_abc_grippers_share_the_shipped_bindings \
+            cosmos_framework/tools/export/source_model_test.py::test_published_edge_and_super_resolve_shipped_reasoner_json \
+            cosmos_framework/inference/runner_sound_test.py::test_registered_modes_ship_modality_defaults \
+            cosmos_framework/inference/runner_sound_test.py::test_audio_image2video_cli_uses_the_supplied_image_and_complete_audio_track \
+            cosmos_framework/inference/runner_sound_test.py::test_audio_image2video_resume_is_stable_across_partial_url_cache_hits \
+            cosmos_framework/inference/runner_sound_test.py::test_audio_image2video_requires_both_inputs \
+            cosmos_framework/inference/runner_sound_test.py::test_published_avae_requires_every_tensor_of_every_present_component \
+            cosmos_framework/inference/policy_test.py \
+            cosmos_framework/inference/bimanual_session_test.py
 
       # Keep every published schema-5 Bimanual domain map loadable before a
       # checkpoint download or GPU process is started.

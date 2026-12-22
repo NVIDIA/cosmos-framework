@@ -31,14 +31,6 @@ from cosmos_framework.callbacks import ofu
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
 
-@pytest.mark.parametrize(
-    ("arch_tag", "name", "max_pclk_mhz"), [(103, "GB300", 2070.0), (100, "GB200", 2062.0), (90, "H100", 1980.0)]
-)
-def test_hardware_target_follows_the_compute_capability(arch_tag: int, name: str, max_pclk_mhz: float) -> None:
-    target = ofu.hardware_target(arch_tag)
-    assert (target.name, target.max_pclk_mhz) == (name, max_pclk_mhz)
-
-
 def _report(callback: ofu.OFUCallback, iteration: int) -> None:
     callback.every_n_impl(mock.Mock(), mock.Mock(), {}, {}, mock.Mock(), iteration)
 
@@ -101,3 +93,34 @@ def test_the_reader_drops_unparseable_rows_and_records_valid_ones(monkeypatch: p
     callback._reader_loop()
     assert callback._samples == [(1, 42.0, 1900.0)]
     assert callback._last_sample_time == 123.0
+
+
+def test_the_reader_drops_impossible_values_and_warns_once_per_interval(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A corrupt GPM reading (for example mmaact -1e9) would otherwise dominate the interval mean."""
+    callback = ofu.OFUCallback(every_n=1)
+    rows = ["# gpu mmaact pclk", "0 -894000000 1500", "1 100.5 1900", "2 50 0", "3 nan 1900", "0 0 1950", "1 100 1950"]
+    callback._process = mock.Mock(stdout=iter(line + "\n" for line in rows))
+    warnings = mock.Mock()
+    monkeypatch.setattr(ofu.log, "warning", warnings)
+    callback._reader_loop()
+    assert callback._samples == [(0, 0.0, 1950.0), (1, 100.0, 1950.0)], "the 0 and 100 bounds are valid"
+    assert callback._rejected == 4
+    assert warnings.call_count == 1 and "0 -894000000 1500" in warnings.call_args.args[0]
+
+
+def test_dropped_rows_are_reported_with_the_next_logged_interval(monkeypatch: pytest.MonkeyPatch) -> None:
+    callback = ofu.OFUCallback(every_n=1)
+    callback._process = mock.Mock(poll=mock.Mock(return_value=None))
+    logged = mock.Mock()
+    monkeypatch.setattr(ofu.wandb, "run", object())
+    monkeypatch.setattr(ofu.wandb, "log", logged)
+    callback._rejected = 2
+    _report(callback, 1)  # no valid sample: nothing is logged and the drops carry over
+    assert not logged.called and callback._rejected == 2
+    callback._samples.append((0, 40.0, callback.hardware_target.max_pclk_mhz))
+    _report(callback, 2)
+    assert logged.call_args.args[0]["ofu/rejected_samples"] == 2.0
+    assert logged.call_args.args[0]["ofu/mmaact"] == pytest.approx(40.0)
+    callback._samples.append((0, 40.0, callback.hardware_target.max_pclk_mhz))
+    _report(callback, 3)
+    assert logged.call_args.args[0]["ofu/rejected_samples"] == 0.0

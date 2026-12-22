@@ -13,6 +13,7 @@ import socket
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
@@ -416,7 +417,7 @@ class DistributedDataParallel(torch.nn.parallel.DistributedDataParallel):
 
 
 @contextmanager
-def ddp_sync_grad(model, enabled):
+def ddp_sync_grad(model: torch.nn.Module, enabled: bool) -> Iterator[None]:
     r"""
     Context manager to enable/disable gradient synchronizations across DDP processes for DDP model.
     Modified from:
@@ -434,7 +435,8 @@ def ddp_sync_grad(model, enabled):
     assert isinstance(model, torch.nn.Module)
     ddp_mutated = False
     old_require_backward_grad_sync = None
-    fsdp_prev: list = []  # (FSDPModule, previous all_reduce_grads) for exactly the modules we mutated
+    # (FSDP param group, previous all_reduce_grads) for exactly the groups we mutated
+    fsdp_prev: list[tuple[Any, bool]] = []
     try:
         if isinstance(model, DistributedDataParallel):
             old_require_backward_grad_sync = model.require_backward_grad_sync
@@ -466,22 +468,37 @@ def ddp_sync_grad(model, enabled):
                 if not isinstance(m, FSDPModule):
                     continue
                 # Mirror of set_requires_all_reduce(recurse=False): it writes
-                # state._fsdp_param_group.all_reduce_grads when the group is
-                # truthy, so that is the previous state to capture. Recording
-                # (module, prev) as we mutate keeps the finally-block exact
-                # even if this loop raises midway.
-                fsdp_param_group = m._get_fsdp_state()._fsdp_param_group
-                if not fsdp_param_group:
-                    continue
-                prev = fsdp_param_group.all_reduce_grads
-                m.set_requires_all_reduce(enabled, recurse=False)
-                fsdp_prev.append((m, prev))
+                # all_reduce_grads on each of the module's FSDP param groups
+                # (several when a per-param mesh splits the module, e.g. MoE
+                # experts on the expert-FSDP mesh), so those are the previous
+                # states to capture. Recording (group, prev) as we mutate keeps
+                # the finally-block exact even if this loop raises midway.
+                for fsdp_param_group in _fsdp_param_groups(m):
+                    prev = fsdp_param_group.all_reduce_grads
+                    fsdp_param_group.all_reduce_grads = enabled
+                    fsdp_prev.append((fsdp_param_group, prev))
         yield
     finally:
         if ddp_mutated:
             model.require_backward_grad_sync = old_require_backward_grad_sync
-        for m, prev in fsdp_prev:
-            m.set_requires_all_reduce(prev, recurse=False)
+        for fsdp_param_group, prev in fsdp_prev:
+            fsdp_param_group.all_reduce_grads = prev
+
+
+def _fsdp_param_groups(module: torch.nn.Module) -> list[Any]:
+    """The FSDP2 param groups of one ``fully_shard`` module.
+
+    PyTorch 2.12 supports several param groups per module (per-param mesh via
+    ``shard_placement_fn``) and exposes them as ``_fsdp_param_groups``, whose
+    singular ``_fsdp_param_group`` accessor raises when there is more than one.
+    Earlier versions expose only the singular attribute, ``None`` for a module
+    without parameters.
+    """
+    state = module._get_fsdp_state()
+    if hasattr(state, "_fsdp_param_groups"):
+        return list(state._fsdp_param_groups)
+    group = state._fsdp_param_group
+    return [group] if group else []
 
 
 def collate_batches(data_batches: list[dict[str, torch.Tensor]]) -> torch.Tensor | dict[str, torch.Tensor]:
@@ -994,9 +1011,34 @@ def broadcast_object_list_optimized(
     object_list[:] = rebuilt_object_list
 
 
-def destroy_process_group():
+# Callbacks that must run while the default process group still exists, e.g. to release library
+# state (HybridEP buffers) that borrows its communicators. See register_pre_destroy_hook.
+_PRE_DESTROY_HOOKS: list[Callable[[], None]] = []
+
+
+def register_pre_destroy_hook(hook: Callable[[], None]) -> None:
+    """Run ``hook`` just before :func:`destroy_process_group` destroys the default process group.
+
+    For process-level state that borrows a process group's communicators and must be released
+    before it is destroyed. Registering the same hook again has no effect; hooks run in
+    registration order, each once, and must be safe to call on every rank.
+    """
+    if hook not in _PRE_DESTROY_HOOKS:
+        _PRE_DESTROY_HOOKS.append(hook)
+
+
+def run_pre_destroy_hooks() -> None:
+    """Run and clear the hooks registered with :func:`register_pre_destroy_hook`."""
+    hooks = list(_PRE_DESTROY_HOOKS)
+    _PRE_DESTROY_HOOKS.clear()
+    for hook in hooks:
+        hook()
+
+
+def destroy_process_group() -> None:
     if not dist.is_available() or not dist.is_initialized():
         return
+    run_pre_destroy_hooks()
     dist.destroy_process_group()
 
 

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
@@ -22,12 +23,16 @@ from cosmos_framework.posttrain.control.placement import (
 )
 from cosmos_framework.posttrain.roles import roles
 from cosmos_framework.posttrain.utils.entry import resolve_all, resolve_identical
+from cosmos_framework.posttrain.workers.worker_group import WorkerGroup
 
-pytestmark = [pytest.mark.L1, pytest.mark.CPU]
+pytestmark = [pytest.mark.CPU]
 
 
 @pytest.fixture
-def bind_joint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def bind_joint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[Callable[..., tuple[JointPPOConfig, dict[str, WorkerGroup]]]]:
     import ray
 
     from cosmos_framework.posttrain.checkpoint import collect_rng_state, restore_rng_state
@@ -46,7 +51,7 @@ def bind_joint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     cleanup.callback(restore_rng_state, rng_state)
     cleanup.callback(ray.shutdown)
 
-    def bind(topology: str, *, failure_once: bool = False, permute_peer_routes: bool = False):
+    def bind(topology: str, *, failure_once: bool = False) -> tuple[JointPPOConfig, dict[str, WorkerGroup]]:
         from cosmos_framework.posttrain.tests.helpers.joint_topology import setup_roles
 
         replicas = 1 if topology == "local" else 2
@@ -85,18 +90,11 @@ def bind_joint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         cleanup.callback(lambda: resolve_all(units["policy"].finalize_checkpoints()))
         for name in ("rollout", "sim", "collector"):
             cleanup.callback(lambda role: resolve_all(role.close()), units[name])
-        if permute_peer_routes:
-            from cosmos_framework.posttrain.workers.grid import dp_aligned
-
-            def permuted(producer_shape, consumer_shape, meta):
-                return {
-                    cell: [((replica + 1) % producer_shape[0], rank) for replica, rank in targets]
-                    for cell, targets in dp_aligned(producer_shape, consumer_shape, meta).items()
-                }
-
-            monkeypatch.setattr(units["collector"]._backend, "align", permuted)
-        validate_peer_chain((units["sim"], units["collector"], units["rollout"]))
-        resolve_all(units["collector"].bind_rollout(units["rollout"]))
+        # The rejection test inspects both invalid routes on one fresh mesh,
+        # without issuing a call through either invalid peer chain.
+        if topology != "reentrant":
+            validate_peer_chain((units["sim"], units["collector"], units["rollout"]))
+            resolve_all(units["collector"].bind_rollout(units["rollout"]))
         return recipe, units
 
     try:
@@ -105,6 +103,7 @@ def bind_joint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         cleanup.close()
 
 
+@pytest.mark.L1
 @pytest.mark.parametrize("topology", ["local", "colocated", "sim_separate", "separate"])
 def test_joint_roles_collect_update_and_evaluate_through_public_peers(bind_joint, topology: str) -> None:
     recipe, units = bind_joint(topology)
@@ -148,13 +147,50 @@ def test_joint_roles_collect_update_and_evaluate_through_public_peers(bind_joint
     assert all(row["closed"] for row in resolve_all(simulator.state()))
 
 
-@pytest.mark.parametrize("permute_peer_routes", [False, True])
-def test_joint_peer_chain_rejects_actor_reentry_before_collection(bind_joint, permute_peer_routes: bool) -> None:
-    expected = "actor wait cycle across replicas" if permute_peer_routes else "re-enters a blocked actor"
-    with pytest.raises(ValueError, match=expected):
-        bind_joint("reentrant", permute_peer_routes=permute_peer_routes)
+@pytest.mark.L0
+def test_joint_peer_chain_rejects_actor_reentry_before_collection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from cosmos_framework.posttrain.workers.grid import GridBackend, dp_aligned
+
+    def _actor(tag: str) -> SimpleNamespace:
+        return SimpleNamespace(_actor_id=SimpleNamespace(hex=lambda t=tag: t))
+
+    # Reentrant layout: sim and rollout share an actor while collector sits on a separate actor.
+    sim_rollout_cells = {(r, 0): (f"sr{r}", _actor(f"sr{r}")) for r in range(2)}
+    collector_cells = {(r, 0): (f"col{r}", _actor(f"col{r}")) for r in range(2)}
+    sim_rollout_backend = GridBackend(sim_rollout_cells, shape=(2, 1))
+    collector_backend = GridBackend(collector_cells, shape=(2, 1))
+
+    sim = roles.env("sim", replicas=2)
+    collector = roles.env("collector", replicas=2, needs_bulk=True)
+    rollout = roles.rollout("rollout", replicas=2)
+    sim._bind_backend(sim_rollout_backend)
+    rollout._bind_backend(sim_rollout_backend)
+    collector._bind_backend(collector_backend)
+
+    chain = (sim, collector, rollout)
+    with pytest.raises(ValueError, match="re-enters a blocked actor"):
+        validate_peer_chain(chain)
+
+    def permuted(
+        producer_shape: tuple[int, int],
+        consumer_shape: tuple[int, int],
+        meta: dict,
+    ) -> dict[tuple[int, int], list[tuple[int, int]]]:
+        return {
+            cell: [((replica + 1) % producer_shape[0], rank) for replica, rank in targets]
+            for cell, targets in dp_aligned(producer_shape, consumer_shape, meta).items()
+        }
+
+    monkeypatch.setattr(collector_backend, "align", permuted)
+    with pytest.raises(ValueError, match="actor wait cycle across replicas"):
+        validate_peer_chain(chain)
 
 
+@pytest.mark.L1
 @pytest.mark.parametrize("topology", ["local", "separate"])
 def test_joint_window_failure_cleans_every_replica_and_can_collect_again(bind_joint, topology: str) -> None:
     recipe, units = bind_joint(topology, failure_once=True)
@@ -174,6 +210,7 @@ def test_joint_window_failure_cleans_every_replica_and_can_collect_again(bind_jo
     assert all(row["closed"] for row in resolve_all(simulator.state()))
 
 
+@pytest.mark.L1
 @pytest.mark.parametrize(("evaluation_enabled", "transport"), [(True, "direct"), (True, "gateway"), (False, "direct")])
 def test_sim_role_window_surface_and_capability_are_interchangeable(
     bind_joint, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transport: str, evaluation_enabled: bool

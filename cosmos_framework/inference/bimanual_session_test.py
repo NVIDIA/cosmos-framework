@@ -150,3 +150,31 @@ def test_invalid_control_can_retry_and_runtime_failure_releases_session(runtime,
     with OmniInference.open_bimanual_session(pipe, vision_path=image, prompt="test task") as fresh:
         assert fresh.inspect()["conditional_history"] == []
         fresh.step(_controls())
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_native_entry_uses_real_session_and_the_loaded_causal_executor(runtime, monkeypatch):
+    from cosmos_framework.inference.pipelines.interactive import ar_video
+    from cosmos_framework.inference.pipelines.omni import OmniInference as NativeInference
+
+    pipe, image = runtime
+    model = pipe.model
+    executor = SimpleNamespace(device=torch.device("cpu"), pipeline=model, snapshot=None)
+    handle = NativeInference(setup_args=SimpleNamespace(), model=model, inferencer=SimpleNamespace(executor=executor))
+    calls = []
+
+    def receive(host, batch, **kwargs):
+        calls.append(host)
+        assert host is executor and kwargs["mode"] == "forward_dynamics"
+        return model.iter_samples_from_batch_autoregressive(batch, **kwargs)
+
+    monkeypatch.setattr(ar_video, "iter_ar_latents_from_batch", receive)
+    with handle.open_bimanual_session(vision_path=image, prompt="test task", seed=9) as session:
+        assert session.inspect()["seed"] == 9
+        session.step(_controls())
+        assert session.inspect()["generated_actions"] == 8
+        with pytest.raises(RuntimeError, match="active Bimanual session"):
+            handle.generate_batch([], {})
+        session.reset(seed=12)
+    assert len(calls) == 2 and model.entries == model.exits == 2

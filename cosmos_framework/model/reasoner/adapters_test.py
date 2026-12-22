@@ -444,6 +444,41 @@ def test_qwen3_vl_moe_grouped_mm_patch_stores_experts_output_first() -> None:
 
 @pytest.mark.L0
 @pytest.mark.CPU
+def test_qwen3_vl_moe_grouped_mm_patch_lets_the_model_select_its_grouped_gemm(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Patched HF experts keep their class, so configure_moe_grouped_gemm must still find them."""
+    pytest.importorskip("triton", reason="grouped_mm experts import Triton kernels")
+    from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts import interface
+    from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.contracts import MoEBackendConfig
+
+    monkeypatch.setattr(interface, "_quack_unavailable", lambda: None)  # CPU test: quack can run
+    block = _init_moe_block(_tiny_qwen3_vl_moe_text_config())
+    assert interface.configure_moe_grouped_gemm(block, "torch") == 0  # unpatched HF experts run their own loop
+    patch_qwen3_vl_moe_grouped_mm_experts(block)
+    assert block.experts.backend_config == MoEBackendConfig()
+    assert interface.configure_moe_grouped_gemm(block, "quack_dynamic") == 1
+    assert block.experts.backend_config.grouped_gemm == "quack_dynamic"
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_configure_moe_grouped_gemm_leaves_unmarked_modules_with_a_backend_config_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only routed-experts modules are switched, not any module that stores its own ``backend_config``."""
+    from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts import MoEExperts, interface
+    from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.contracts import MoEBackendConfig
+
+    monkeypatch.setattr(interface, "_quack_unavailable", lambda: None)  # CPU test: quack can run
+    unrelated = nn.Linear(2, 2)
+    unrelated.backend_config = MoEBackendConfig()
+    experts = MoEExperts(hidden_size=8, intermediate_size=4, num_experts=4, top_k=2)
+    assert interface.configure_moe_grouped_gemm(nn.Sequential(unrelated, experts), "quack_dynamic") == 1
+    assert experts.backend_config.grouped_gemm == "quack_dynamic"
+    assert unrelated.backend_config == MoEBackendConfig()
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
 def test_qwen3_vl_moe_grouped_mm_patch_rejects_model_without_moe_blocks() -> None:
     pytest.importorskip("triton", reason="grouped_mm experts import Triton kernels")
     with pytest.raises(ValueError, match="Qwen3VLMoeTextSparseMoeBlock"):

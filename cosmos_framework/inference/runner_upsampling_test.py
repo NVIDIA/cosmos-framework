@@ -28,6 +28,7 @@ import torch.multiprocessing as mp
 from PIL import Image
 
 from cosmos_framework.inference import runner
+from cosmos_framework.inference.preprocessing.prompts import _PUBLIC_INFERENCE_CAPTIONS
 from cosmos_framework.inference.runner_test import (  # noqa: F401  # fixture reuse
     _RANK0_T2I_TREE,
     FakeGuardrails,
@@ -149,7 +150,13 @@ def test_negative_prompt_and_text_guardrail_keep_the_request_prompt(
     # The original's outer data_batch kept the request prompt (the upsampler returned a copy), so the
     # save-phase text guardrail checked the request's caption, and negatives were never upsampled.
     assert native.calls[0]["prompts"] == [FENCED_REPLY]
-    assert native.calls[0]["negative_prompts"] == ["blurry\n\nMeta: This image is of 256x256 resolution."]
+    assert native.calls[0]["negative_prompts"] == [
+        (
+            "blurry. This image is of 256x256 resolution."
+            if _PUBLIC_INFERENCE_CAPTIONS
+            else "blurry\n\nMeta: This image is of 256x256 resolution."
+        )
+    ]
     assert fake.text.seen == ["A red cube."]
 
 

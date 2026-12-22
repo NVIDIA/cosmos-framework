@@ -45,10 +45,9 @@ def resolve_reasoner_cache_path(uri: str, cache_dir: Path | None = None) -> Path
     return cache_dir / uri.removeprefix("s3://").rstrip("/")
 
 
-def _discover_experiment_module(config_module_name: str, config_module_file: str, experiment: str) -> str | None:
-    """Find a selector without importing catalogs, preferring production registrations."""
+def find_experiment_module_paths(config_module_file: str, experiment: str) -> list[Path]:
+    """Return matching paths relative to the config directory, preferring production registrations."""
     config_dir = Path(config_module_file).resolve().parent
-    config_package = config_module_name.rsplit(".", 1)[0]
     escaped_experiment = re.escape(experiment)
     declaration = re.compile(
         rf"(?:^{escaped_experiment}\s*(?::[^=\n]+)?=|[\"']{escaped_experiment}[\"'])",
@@ -65,17 +64,24 @@ def _discover_experiment_module(config_module_name: str, config_module_file: str
             and not {"test", "tests"}.intersection(path.relative_to(registry_dir).parts[:-1])
             and declaration.search(path.read_text())
         ]
-        if len(matches) == 1:
-            relative_module = matches[0].relative_to(config_dir).with_suffix("")
-            experiment_module = ".".join((config_package, *relative_module.parts))
-            log.info(f"Discovered experiment module {experiment_module} for {experiment}")
-            return experiment_module
-        if len(matches) > 1:
-            log.warning(
-                f"Found {len(matches)} {directory} modules defining {experiment!r}; "
-                "falling back to full experiment loading"
-            )
-            return None
+        if matches:
+            return [path.relative_to(config_dir) for path in matches]
+    return []
+
+
+def _discover_experiment_module(config_module_name: str, config_module_file: str, experiment: str) -> str | None:
+    matches = find_experiment_module_paths(config_module_file, experiment)
+    if len(matches) == 1:
+        config_package = config_module_name.rsplit(".", 1)[0]
+        relative_module = matches[0].with_suffix("")
+        experiment_module = ".".join((config_package, *relative_module.parts))
+        log.info(f"Discovered experiment module {experiment_module} for {experiment}")
+        return experiment_module
+    if matches:
+        log.warning(
+            f"Found {len(matches)} {matches[0].parts[0]} modules defining {experiment!r}; "
+            "falling back to full experiment loading"
+        )
     return None
 
 

@@ -87,7 +87,7 @@ Fill in the template below by running the diagnostic commands and inserting the 
 - **CUDA (system)**: <output of `nvidia-smi` — first line with driver/CUDA version>
 - **CUDA (torch)**: <output of `python -c "import torch; print(torch.version.cuda)">`>
 - **torch version**: <output of `python -c "import torch; print(torch.__version__)">`>
-- **cosmos_framework version**: <output of `python -c "import cosmos_framework; print(cosmos_framework.__version__)"` or "not installed">
+- **cosmos_framework version**: <output of `python -c "import importlib.metadata; print(importlib.metadata.version('cosmos-framework'))"` or "not installed">
 - **Installation method**: <uv sync / uv pip / Docker / NGC container>
 
 ## Error

@@ -75,8 +75,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-install-project --no-editable --all-extras --group=$(cat /root/.cuda-name)-train
 ENV PATH="/workspace/.venv/bin:$PATH"
 
-# Set to 0 to skip the apex build, which is by far the slowest layer. apex is optional:
-# the only import is in cosmos_framework/callbacks/norm_monitor.py, behind a try/except.
+# Set to 0 (e.g. --build-arg INSTALL_APEX=0) to skip the apex build for inference-only images.
+# Keep INSTALL_APEX=1 by default because post-training fusedadam recipes
+# (cosmos_framework/posttrain/utils/fused_adam.py) still require compiled Apex CUDA extensions.
 ARG INSTALL_APEX=1
 
 # install apex (compiled C++/CUDA extensions; needs torch already present), so this line should be after the uv sync command.

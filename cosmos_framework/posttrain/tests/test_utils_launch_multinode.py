@@ -1,32 +1,28 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """Unit tests for the Python multinode sbatch launcher (pure helpers; no slurm/GPU)."""
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import os
 import pathlib
 import shlex
+import shutil
 import subprocess
+import venv
+import zipfile
+from functools import partial
 
 import pytest
 
-from cosmos_framework.posttrain.utils import launch_multinode
 from cosmos_framework.posttrain.utils.launch_multinode import (
-    _default_repo_root,
     _mount_probe,
     build_sbatch_script,
     parse_sacct,
     resolve_config,
 )
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_default_repo_root_is_the_checkout_containing_this_module():
-    module = pathlib.Path(launch_multinode.__file__).resolve()
-    assert pathlib.Path(_default_repo_root()) / "cosmos_framework" / "posttrain" / "utils" / module.name == module
 
 
 @pytest.mark.L0
@@ -45,7 +41,21 @@ assert len(timestamp) == 14 and timestamp.isdigit()
 assert 'torch' not in sys.modules
 """
     result = subprocess.run(
-        [sys.executable, "-S", "-c", script, str(pathlib.Path(__file__).resolve().parents[4]), str(tmp_path)],
+        [
+            sys.executable,
+            "-S",
+            "-c",
+            script,
+            str(
+                next(
+                    (p for p in pathlib.Path(__file__).resolve().parents if (p / ".git").exists()),
+                    pathlib.Path(__file__)
+                    .resolve()
+                    .parents[4 if pathlib.Path(__file__).resolve().parents[2].name == "cosmos3" else 3],
+                )
+            ),
+            str(tmp_path),
+        ],
         capture_output=True,
         text=True,
         timeout=30,
@@ -66,10 +76,11 @@ def test_launch_file_supplies_defaults_and_cli_overrides_them(tmp_path, monkeypa
                 "nodes": 2,
                 "gpus_per_node": 4,
                 "account": "profile-account",
-                "container_image": "/<runtime-image>",
+                "container_image": "/profile.sqsh",
                 "container_workdir": "/workspace/cosmos-framework",
                 "dry_run": True,
                 "no_pip": True,
+                "log_dir": str(tmp_path / "logs"),
             }
         )
     )
@@ -101,20 +112,27 @@ def test_invalid_launch_file_rejects_before_submission(tmp_path, monkeypatch):
 @pytest.mark.L0
 @pytest.mark.CPU
 def test_resolve_config_precedence(monkeypatch):
-    monkeypatch.delenv("POSTTRAIN_CONTAINER_MOUNTS", raising=False)
-    monkeypatch.setenv("POSTTRAIN_CONTAINER_IMAGE", "/<runtime-image>")
+    monkeypatch.setenv("POSTTRAIN_CONTAINER_IMAGE", "/env.sqsh")
     monkeypatch.setenv("POSTTRAIN_SLURM_ACCOUNT", "envacct")
-    c = resolve_config()  # env
-    assert c.container_image == "/<runtime-image>"
-    assert c.account == "envacct"
-    assert c.partition == "interactive"  # default
-    assert c.container_mounts == ""  # default
-    c2 = resolve_config(container_image="/<runtime-image>", account="argacct")  # arg wins over env
-    assert c2.container_image == "/<runtime-image>"
-    assert c2.account == "argacct"
+    with pytest.raises(ValueError, match="container_mounts"):
+        resolve_config()
+    monkeypatch.setenv("POSTTRAIN_SLURM_PARTITION", "envpart")
     monkeypatch.setenv("POSTTRAIN_CONTAINER_MOUNTS", "/shared:/shared")
-    assert resolve_config().container_mounts == "/shared:/shared"
-    assert resolve_config(container_mounts="/data:/data").container_mounts == "/data:/data"
+    c = resolve_config()
+    assert c.container_image == "/env.sqsh"
+    assert c.account == "envacct"
+    assert c.partition == "envpart"
+    assert c.container_mounts == "/shared:/shared"
+    c2 = resolve_config(
+        container_image="/arg.sqsh",
+        account="argacct",
+        partition="argpart",
+        container_mounts="/data:/data",
+    )
+    assert c2.container_image == "/arg.sqsh"
+    assert c2.account == "argacct"
+    assert c2.partition == "argpart"
+    assert c2.container_mounts == "/data:/data"
 
 
 @pytest.mark.L0
@@ -127,15 +145,16 @@ def test_resolve_config_requires_container_image(monkeypatch):
 
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_build_sbatch_script_contains_config_and_quotes_run():
-    s = build_sbatch_script(
+def test_build_sbatch_script_contains_config_and_quotes_run() -> None:
+    render = partial(
+        build_sbatch_script,
         run="python -m foo --x 1",
         nodes=2,
         gpus_per_node=8,
         account="acct",
         partition="part",
         time_limit="1:00:00",
-        container_image="/<runtime-image>",
+        container_image="/img.sqsh",
         container_mounts="/lustre:/lustre",
         container_name="cn",
         repo_root="/repo",
@@ -143,22 +162,25 @@ def test_build_sbatch_script_contains_config_and_quotes_run():
         log_path="/tmp/j_%j.out",
         ray_runtime_env="export PYTHONPATH=/repo; export UCX_TLS=rc_mlx5,tcp",
     )
+    s = render()
+    assert "#SBATCH --segment" not in s
+    assert "#SBATCH --segment=2\n" in render(segment_size=2)
+    for invalid in (0, 3, True):
+        with pytest.raises(ValueError, match="segment_size"):
+            render(segment_size=invalid)
     assert "#SBATCH -N 2" in s
     assert "#SBATCH --gpus-per-node=8" in s
     assert "#SBATCH -A acct" in s and "#SBATCH -p part" in s
     assert "#SBATCH -o /tmp/j_%j.out" in s
-    assert "/<runtime-image>" in s and "--container-mounts /lustre:/lustre" in s
+    assert "/img.sqsh" in s and "--container-mounts /lustre:/lustre" in s
     # Two-step bring-up invariants (each maps to a real multinode failure we hit):
     # 1) the IMPORT is a BLOCKING, non-overlap step ending in `true` — a backgrounded import raced by
     #    the readiness probe makes pyxis double-extract the squashfs -> "File exists".
-    assert "srun --ntasks-per-node=1 --container-image '/<runtime-image>' --container-mounts /lustre:/lustre" in s
+    assert "srun --ntasks-per-node=1 --container-image /img.sqsh --container-mounts /lustre:/lustre" in s
     assert "--container-name cn --container-workdir /repo true" in s
     # 2) the long-lived keep-alive REUSES the rootfs and carries the mounts (sleep infinity), else
-    #    attaches lose /lustre and hit `cd: .../imaginaire4: No such file or directory`.
-    assert (
-        "srun --overlap --ntasks-per-node=1 --container-image '/<runtime-image>' --container-mounts /lustre:/lustre"
-        in s
-    )
+    #    attaches lose /lustre and hit `cd: .../the internal repository: No such file or directory`.
+    assert "srun --overlap --ntasks-per-node=1 --container-image /img.sqsh --container-mounts /lustre:/lustre" in s
     assert "--container-name cn --container-workdir /repo sleep infinity &" in s
     # 3) readiness requires every declared mount in each node's mount table: an attach before a node's
     #    keep-alive is up succeeds in a mount-less container, and Ray then starts there without the repo.
@@ -179,9 +201,9 @@ def test_build_sbatch_script_contains_config_and_quotes_run():
 def test_mount_probe_requires_every_declared_target_in_the_mount_table(tmp_path: pathlib.Path) -> None:
     """A path baked into the image passes `test -d` without its mount; only the mount table is proof."""
     assert _mount_probe("") == "true"
-    probe = _mount_probe("/lustre:/lustre,/path/to/home-resource,/data/,/lustre")
+    probe = _mount_probe("/lustre:/lustre,/home/u:/home/u:ro,/data/,/lustre")
     assert probe.count("/proc/self/mountinfo") == 3
-    for target in ("T=/lustre ", "T=/path/to/home-resource ", "T=/data "):
+    for target in ("T=/lustre ", "T=/home/u ", "T=/data "):
         assert target in probe
 
     mountinfo = tmp_path / "mountinfo"
@@ -215,26 +237,28 @@ def test_mount_probe_matches_mount_points_the_kernel_octal_escapes(tmp_path: pat
 
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_build_sbatch_script_rejects_batch_long_without_p0() -> None:
-    with pytest.raises(ValueError, match="batch_long requires wckey p0"):
-        build_sbatch_script(
-            run="-m cosmos_framework.posttrain.entrypoints.dpo",
-            nodes=2,
-            gpus_per_node=4,
-            account="cosmos_base_training",
-            partition="batch_long",
-            time_limit="12:00:00",
-            container_image="/containers/<runtime-image>",
-            container_mounts="/lustre:/lustre",
-            container_name="cosmos",
-            repo_root="/repo",
-            ray_port=6379,
-            log_path="/logs/job.out",
-        )
+@pytest.mark.parametrize("wckey", ["", "p0", "p1", "p2"])
+def test_build_sbatch_script_leaves_batch_long_priority_to_the_scheduler(wckey: str) -> None:
+    """The scheduler, not the builder, decides which priorities a partition admits."""
+    script = build_sbatch_script(
+        run="-m cosmos_framework.posttrain.entrypoints.dpo",
+        nodes=2,
+        gpus_per_node=4,
+        account="cosmos_base_training",
+        partition="batch_long",
+        time_limit="12:00:00",
+        container_image="/containers/cosmos.sqsh",
+        container_mounts="/lustre:/lustre",
+        container_name="cosmos",
+        repo_root="/repo",
+        ray_port=6379,
+        log_path="/logs/job.out",
+        wckey=wckey,
+    )
+    assert "#SBATCH -p batch_long\n" in script
+    assert ("#SBATCH --wckey=" in script) == bool(wckey)
 
 
-@pytest.mark.L0
-@pytest.mark.CPU
 @pytest.mark.L0
 @pytest.mark.CPU
 def test_build_sbatch_script_has_preemption_hook():
@@ -250,7 +274,7 @@ def test_build_sbatch_script_has_preemption_hook():
         account="a",
         partition="p",
         time_limit="4:00:00",
-        container_image="<runtime-image>",
+        container_image="i.sqsh",
         container_mounts="/lustre:/lustre",
         container_name="c",
         repo_root="/repo",
@@ -259,9 +283,14 @@ def test_build_sbatch_script_has_preemption_hook():
     )
     assert "--signal=B:SIGUSR1@600" in script
     assert "SIGUSR1_RECEIVED" in script and "SLURM_LOG_DIR" in script
+    cleanup = 'rm -f "$SLURM_LOG_DIR/SIGUSR1_RECEIVED"'
+    trap = """trap 'touch "$SLURM_LOG_DIR/SIGUSR1_RECEIVED"' USR1"""
+    assert cleanup in script and script.index(cleanup) < script.index(trap)
     assert "wait $_lp" in script  # backgrounded launcher, trap-interruptible
 
 
+@pytest.mark.L0
+@pytest.mark.CPU
 def test_build_sbatch_script_no_pip():
     s = build_sbatch_script(
         run="x",
@@ -281,48 +310,102 @@ def test_build_sbatch_script_no_pip():
     assert "pip install" not in s
 
 
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_ray_head_readiness_is_bounded_and_checks_background_failure() -> None:
-    launcher = pathlib.Path(__file__).resolve().parents[1] / "utils" / "launch_multinode.sh"
-    source = launcher.read_text()
-    assert "RAY_READY_ATTEMPTS" in source and "RAY_READY_TIMEOUT_SECONDS" in source
-    assert 'kill -0 "$head_pid"' in source
-    assert 'timeout "$seconds" srun' in source
-    assert 'run_timed "$head" "$RAY_READY_TIMEOUT_SECONDS"' in source
-    assert "Ray head was not ready" in source
+def _wheel(index: pathlib.Path, name: str, version: str, requires: tuple[str, ...] = ()) -> None:
+    """Write a metadata-only wheel, enough for pip to resolve and install ``name==version`` offline.
+
+    Each declares the ``default`` extra, which the step requests from Ray.
+    """
+    dist_info = f"{name}-{version}.dist-info"
+    metadata = ["Metadata-Version: 2.1", f"Name: {name}", f"Version: {version}", "Provides-Extra: default"]
+    files = {
+        f"{dist_info}/METADATA": "\n".join([*metadata, *(f"Requires-Dist: {r}" for r in requires)]) + "\n",
+        f"{dist_info}/WHEEL": "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+    }
+    files[f"{dist_info}/RECORD"] = "".join(f"{path},,\n" for path in [*files, f"{dist_info}/RECORD"])
+    with zipfile.ZipFile(index / f"{name}-{version}-py3-none-any.whl", "w") as wheel:
+        for path, text in files.items():
+            wheel.writestr(path, text)
+
+
+def _venv_with_pip(path: pathlib.Path) -> None:
+    """A venv with a working pip and no network: ensurepip where the interpreter ships it, otherwise (a
+    Debian/Ubuntu system Python without python3-venv) a copy of the running interpreter's own pip."""
+    if importlib.util.find_spec("ensurepip") is not None:
+        venv.create(path, with_pip=True)
+        return
+    venv.create(path)
+    site_packages = next(path.glob("lib/python*/site-packages"))
+    shutil.copytree(pathlib.Path(importlib.util.find_spec("pip").origin).parent, site_packages / "pip")
+    pip = path / "bin" / "pip"
+    pip.write_text(f'#!/bin/sh\nexec {shlex.quote(str(path / "bin" / "python"))} -m pip "$@"\n')
+    pip.chmod(0o755)
 
 
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_runtime_preflight_runs_on_every_node_before_ray() -> None:
-    launcher = pathlib.Path(__file__).resolve().parents[1] / "utils" / "launch_multinode.sh"
-    source = launcher.read_text()
-    preflight_at = source.index('if [ -n "$PREFLIGHT_CMD" ]')
-    ray_start_at = source.index('run "$head" "ray start', preflight_at)
-    assert "for node in $nodes" in source[preflight_at:ray_start_at]
-    assert 'run_timed "$node" "$PREFLIGHT_TIMEOUT_SECONDS" "$PREFLIGHT_CMD"' in source
-    assert preflight_at < ray_start_at
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_container_commands_default_every_compile_cache_node_local() -> None:
-    """vLLM re-points inductor under VLLM_CACHE_ROOT, so inductor and Triton defaults alone left
-    engines on different nodes compiling into one shared ~/.cache/vllm (FXGraphCacheMiss)."""
-    launcher = pathlib.Path(__file__).resolve().parents[1] / "utils" / "launch_multinode.sh"
-    source = launcher.read_text()
-    for wrapper in ("run() {", "run_timed() {"):
-        start = source.index(wrapper)
-        body = source[start : source.index("\n}\n", start)]
-        for default in (
-            r"TORCHINDUCTOR_CACHE_DIR=\"\${TORCHINDUCTOR_CACHE_DIR:-/tmp/torchinductor_\$USER}\"",
-            r"TRITON_CACHE_DIR=\"\${TRITON_CACHE_DIR:-/tmp/triton_\$USER}\"",
-            r"VLLM_CACHE_ROOT=\"\${VLLM_CACHE_ROOT:-/tmp/vllm_\$USER}\"",
-        ):
-            assert default in body, f"{wrapper} lacks the node-local default {default}"
-        # The run's own environment comes after the defaults, so it can still pick another location.
-        assert body.index("VLLM_CACHE_ROOT=") < body.index("RAY_RUNTIME_ENV")
+def test_pip_step_installs_only_what_is_missing(tmp_path: pathlib.Path) -> None:
+    """The dependency step must not move an image's locked stack. The newest release of the missing
+    `accelerate` here requires a newer Transformers, so the unpinned step upgraded the installed 5.17.0 to
+    install it; now 5.17.0 stays and an older compatible accelerate is added. The step's exact Ray pin still
+    replaces another Ray."""
+    index = tmp_path / "index"
+    index.mkdir()
+    for name, version, requires in (
+        ("transformers", "5.17.0", ()),
+        ("transformers", "5.18.0", ()),
+        ("accelerate", "1.13.0", ()),
+        ("accelerate", "1.14.0", ("transformers>=5.18",)),
+        ("ray", "2.55.1", ()),
+        ("ray", "2.56.1", ()),
+    ):
+        _wheel(index, name, version, requires)
+    environment = tmp_path / "venv"
+    _venv_with_pip(environment)
+    offline = {"PIP_NO_INDEX": "1", "PIP_FIND_LINKS": str(index), "PIP_DISABLE_PIP_VERSION_CHECK": "1"}
+    pip = [str(environment / "bin" / "python"), "-m", "pip"]
+    subprocess.run(
+        [*pip, "install", "transformers==5.17.0", "ray==2.55.1"],
+        env={**os.environ, **offline},
+        capture_output=True,
+        check=True,
+        timeout=120,
+    )
+    script = build_sbatch_script(
+        run="-m training",
+        nodes=2,
+        gpus_per_node=4,
+        account="acct",
+        partition="batch",
+        time_limit="1:00:00",
+        container_image="/image.sqsh",
+        container_mounts="/shared:/shared",
+        container_name="test",
+        repo_root=str(tmp_path),
+        ray_port=29500,
+        log_path=str(tmp_path / "log_%j.out"),
+        venv=str(environment / "bin" / "activate"),
+        env=offline,  # reaches pip through the launcher's runtime environment
+    )
+    # The batch prefix exports the runtime environment; srun runs its bash command locally.
+    srun = 'srun() { while [ "$1" != bash ]; do shift; done; "$@"; }\n'
+    step = script[script.index("if ! srun") : script.index("export CONTAINER_NAME=")]
+    result = subprocess.run(
+        ["bash"],
+        input=script.split("import_ok=0", 1)[0] + srun + step,
+        cwd=tmp_path,
+        env={**os.environ, **offline, "SLURM_JOB_ID": "12345"},
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    listed = subprocess.run(
+        [*pip, "list", "--format=freeze"], env={**os.environ, **offline}, capture_output=True, text=True, check=True
+    )
+    installed = dict(line.split("==", 1) for line in listed.stdout.split())
+    assert installed["transformers"] == "5.17.0"
+    assert installed["accelerate"] == "1.13.0"
+    assert installed["ray"] == "2.56.1"
 
 
 @pytest.mark.L0
@@ -346,7 +429,10 @@ def test_submit_multinode_flow_mocked(monkeypatch, tmp_path):
 
     from cosmos_framework.posttrain.utils import launch_multinode as lm
 
-    monkeypatch.setenv("POSTTRAIN_CONTAINER_IMAGE", "/<runtime-image>")
+    monkeypatch.setenv("POSTTRAIN_CONTAINER_IMAGE", "/img.sqsh")
+    monkeypatch.setenv("POSTTRAIN_SLURM_ACCOUNT", "acct")
+    monkeypatch.setenv("POSTTRAIN_SLURM_PARTITION", "batch")
+    monkeypatch.setenv("POSTTRAIN_CONTAINER_MOUNTS", "/shared:/shared")
     calls = []
     sacct_seq = iter(["", "12345|RUNNING|0:0\n", "12345|COMPLETED|0:0\n"])  # empty, running, done
 
@@ -389,6 +475,9 @@ def test_multinode_launcher_runs_value_check():
 
     if os.environ.get("POSTTRAIN_MULTINODE") != "1" or not shutil.which("sbatch"):
         pytest.skip("opt-in: set POSTTRAIN_MULTINODE=1 on a slurm cluster (sbatch + POSTTRAIN_CONTAINER_IMAGE)")
+    log_dir = os.environ.get("POSTTRAIN_MULTINODE_LOG_DIR")
+    if not log_dir:
+        pytest.skip("opt-in: set POSTTRAIN_MULTINODE_LOG_DIR to a shared path mounted in the container")
 
     from cosmos_framework.posttrain.utils.launch_multinode import submit_multinode
 
@@ -403,6 +492,7 @@ def test_multinode_launcher_runs_value_check():
         ),
         nodes=nodes,
         gpus_per_node=gpus_per_node,
+        log_dir=log_dir,
     )
     assert res.ok, f"multinode value test failed: state={res.state} exit={res.exit_code} log={res.log_path}"
 
@@ -489,7 +579,7 @@ def test_build_sbatch_script_mode_selects_launcher():
         account="a",
         partition="p",
         time_limit="1:00:00",
-        container_image="/<runtime-image>",
+        container_image="/i.sqsh",
         container_mounts="/m",
         container_name="cn",
         repo_root="/r",

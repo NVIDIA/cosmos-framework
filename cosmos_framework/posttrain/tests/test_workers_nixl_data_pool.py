@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """Cross-node coverage for the Ray/NIXL trajectory data path."""
 
 from __future__ import annotations
@@ -26,7 +25,10 @@ from cosmos_framework.posttrain.workers.data_pool import (
 
 PAGE_BYTES = 4 * 1024 * 1024
 POOL_BYTES = 4 * PAGE_BYTES
-REPO_ROOT = Path(__file__).resolve().parents[4]
+REPO_ROOT = next(
+    (p for p in Path(__file__).resolve().parents if (p / ".git").exists()),
+    Path(__file__).resolve().parents[4 if Path(__file__).resolve().parents[2].name == "cosmos3" else 3],
+)
 RUNTIME_ENV = {"env_vars": {"PYTHONPATH": os.pathsep.join((str(REPO_ROOT), os.environ.get("PYTHONPATH", "")))}}
 # (tier, shape, dtype, fill base) in staging order. Per tier: two uint8 fields sharing a page, a
 # 1-byte field that leaves the next offset unaligned, a float32 field that must still reinterpret,

@@ -10,7 +10,7 @@ in a Ray actor grid, mesh injected via ``workers.ray.set_mesh`` and read by ``re
 
 No production entry emits this shape: ``entrypoints/grpo.py`` always builds two ActorGroups and only
 ever constructs a vLLM rollout. This fixture is therefore the only executable coverage of the shared
-model path, and it lives in ``tests/`` rather than in user-facing integration code for exactly that reason.
+model path, and it lives in ``tests/`` rather than in ``examples/`` for exactly that reason.
 
 PROMPTS are mirrored; the TRAINING BATCH is not. data/rm/replay are ``ranks=1``, so the registry
 rank-mirrors one ref to all K lanes and every lane rolls out identical prompts under an identical

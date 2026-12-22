@@ -9,6 +9,8 @@ Lance Action batches prefer ``action_sample_fingerprint`` over ``__key__``;
 VLM batches additionally preserve conversation text and exact media byte-range
 references. At a configurable interval the buffers are gathered to rank 0,
 which appends every consumed sample occurrence to one Lance table.
+Records include the launcher restart attempt alongside the run ID to distinguish
+replayed samples. Historical rows without attempt tracking retain a null attempt.
 
 The resulting table can be inspected with the Streamlit viewer in
 ``tools/lance_sample_viewer``.
@@ -202,6 +204,7 @@ class SampledMediaRecorder(Callback):
             {
                 "recorded_at": recorded_at,
                 "run_id": run_id,
+                "restart_attempt": int(os.environ.get("TORCHELASTIC_RESTART_COUNT", "0")),
                 "job_name": self._job_name(),
                 "iteration": int(iteration),
                 "batch_index": self._batch_index,
@@ -230,6 +233,8 @@ class SampledMediaRecorder(Callback):
             [
                 pa.field("recorded_at", pa.string(), nullable=False),
                 pa.field("run_id", pa.string(), nullable=False),
+                # Historical rows predate attempt tracking; null means unknown, not attempt zero.
+                pa.field("restart_attempt", pa.int32(), nullable=True),
                 pa.field("job_name", pa.string(), nullable=False),
                 pa.field("iteration", pa.int64(), nullable=False),
                 pa.field("batch_index", pa.int64(), nullable=False),
@@ -257,7 +262,15 @@ class SampledMediaRecorder(Callback):
         # A tuple in _table_schema() declaration order, not a set: the loop below appends
         # missing columns in this order, and set iteration is hash-randomized -- two runs
         # upgrading the same legacy table would otherwise produce different column orders.
-        optional_field_order = ("source_stream", "source_id", "caption", "caption_mode", "conversation", "media_items")
+        optional_field_order = (
+            "restart_attempt",
+            "source_stream",
+            "source_id",
+            "caption",
+            "caption_mode",
+            "conversation",
+            "media_items",
+        )
         optional_fields = frozenset(optional_field_order)
         expected_by_name = {field.name: field for field in expected_schema}
         existing_by_name = {field.name: field for field in existing.schema}

@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """Reward — unified abstraction.
 
 THE public surface of this package: the reward FUNCTIONS a recipe can select, plus the machinery

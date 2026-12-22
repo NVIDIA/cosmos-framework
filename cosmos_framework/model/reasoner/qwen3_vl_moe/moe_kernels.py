@@ -73,8 +73,8 @@ def indices_padding_wrapper(func: Callable[..., torch.Tensor]) -> Callable[..., 
     """
 
     def wrapper(
-        gate_up_proj: torch.Tensor,  # [E,D,2I]
-        down_proj: torch.Tensor,  # [E,I,D]
+        gate_up_proj: torch.Tensor,  # [E,2I,D]
+        down_proj: torch.Tensor,  # [E,D,I]
         act_fn: Callable[[torch.Tensor], torch.Tensor],
         x: torch.Tensor,  # [T,D]
         num_tokens_per_expert: torch.Tensor,  # [E]

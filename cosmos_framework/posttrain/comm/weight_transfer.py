@@ -15,15 +15,31 @@ comm.transfer.ipc). Hooks: nccl (disaggregated, bind-time communicator) and a re
 
 from __future__ import annotations
 
+import functools
+import itertools
+import logging
 import os
 import time
-from contextlib import ExitStack
+from collections.abc import Callable
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from cosmos_framework.posttrain.comm.transfer.mover import MoveHandle, Mover
+from cosmos_framework.posttrain.comm.transfer.mover import STAGED, MoveHandle, Mover
 from cosmos_framework.posttrain.comm.transfer.movers import IpcMover, make_mover
+from cosmos_framework.posttrain.comm.weight_pipeline import (
+    BucketTiming,
+    push_pipelined_buckets,
+    push_serial_buckets,
+    push_slotted_buckets,
+)
 from cosmos_framework.posttrain.utils.profile import GpuSpan
+
+if TYPE_CHECKING:
+    from cosmos_framework.posttrain.comm.gather_into import SendScratch
+    from cosmos_framework.posttrain.comm.weight_shards import WeightShardPlan
+
+WEIGHT_SYNC_TIMING_ENV = "POSTTRAIN_PROFILE_WEIGHT_SYNC"
 
 WireTensor = tuple[str, tuple[int, ...], str]
 WireManifest = list[WireTensor]
@@ -110,11 +126,11 @@ def apply_wire_dtype(model: Any, manifest: WireManifest, transfer_dtype: str | N
     buffers alone is not enough: floating buffers are exactly the case that survives a dtype check
     while still being wrong.
 
-    `remove_duplicate=False` on the parameter scan: a TIED parameter (classically `lm_head.weight`
-    sharing storage with the input embedding) appears once in `named_parameters()` by default but
-    under BOTH names in `state_dict()`. With the default the alias falls out of this set, keeps its
-    storage dtype in the plan, and is sent uncast -- one wire entry at a different dtype from the
-    tensor it aliases, and an unnecessary fp32 transfer of one of the largest matrices in the model.
+    Use the checkpoint namespace, not a ``named_parameters(remove_duplicate=False)`` scan.
+    Activation checkpointing strips its wrapper component on state-dict export, but not from
+    names enumerated by a parent module. ``keep_vars=True`` preserves Parameter identity under
+    those exported names, including frozen weights and BOTH names of a tied embedding/head;
+    otherwise a missed alias would retain its storage dtype and ship unnecessary fp32 bytes.
 
     Args:
         model: the producer body, used only to enumerate parameter names.
@@ -128,7 +144,11 @@ def apply_wire_dtype(model: Any, manifest: WireManifest, transfer_dtype: str | N
     declared = declared_wire_dtype(transfer_dtype)
     if declared is None:
         return manifest
-    param_names = {name for name, _ in _net(model).named_parameters(remove_duplicate=False)}
+    from torch.nn import Parameter
+
+    param_names = {
+        name for name, value in _net(model).state_dict(keep_vars=True).items() if isinstance(value, Parameter)
+    }
     out: WireManifest = []
     for name, shape, dtype in manifest:
         is_float_param = name in param_names and dtype.startswith(("torch.float", "torch.bfloat", "torch.half"))
@@ -173,7 +193,12 @@ def _check_name_sorted(names: list, where: str) -> None:
             )
 
 
-def bucket_plan(manifest: WireManifest, bucket_bytes: int = BUCKET_BYTES) -> BucketPlan:
+def bucket_plan(
+    manifest: WireManifest,
+    bucket_bytes: int = BUCKET_BYTES,
+    *,
+    dtype_bytes: Callable[[str], int] = _dtype_bytes,
+) -> BucketPlan:
     """Partition a sorted manifest into ordered buckets, each ≤ bucket_bytes (except a single param
     larger than bucket_bytes, which forms its own bucket). Deterministic pure function → every rank
     computes the same plan from the same manifest. Returns list[list[(name, shape, dtype)]].
@@ -182,6 +207,7 @@ def bucket_plan(manifest: WireManifest, bucket_bytes: int = BUCKET_BYTES) -> Buc
     Args:
         manifest: sorted `[(name, shape, dtype_str),...]` param metadata (e.g. from `model_manifest`).
         bucket_bytes: soft per-bucket byte cap; a single param exceeding it forms its own bucket.
+        dtype_bytes: storage width used by the selected planner.
 
     Returns:
         `list[list[(name, shape, dtype)]]` — ordered buckets partitioning the manifest.
@@ -192,7 +218,7 @@ def bucket_plan(manifest: WireManifest, bucket_bytes: int = BUCKET_BYTES) -> Buc
         n = 1
         for d in shape:
             n *= d
-        pb = n * _dtype_bytes(dtype)
+        pb = n * dtype_bytes(dtype)
         if cur and cur_bytes + pb > bucket_bytes:
             plan.append(cur)
             cur, cur_bytes = [], 0
@@ -259,6 +285,17 @@ class WeightMapper:
     def export_bucket(self, model: Any, bucket: list[WireTensor]) -> dict[str, Any]:
         """Materialize one wire bucket without changing names or tensor layouts."""
         return _identity_export_bucket(model, bucket)
+
+    def export_sources(self, model: Any, bucket: list[WireTensor]) -> dict[str, Any] | None:
+        """Return the pre-gather source of every bucket entry, or None when `export_bucket` is not the identity.
+
+        A direct gather (`comm/gather_into.py`) replaces `export_bucket` only when the full tensor
+        is exactly the gathered source: no unpadding, and no subclass export to bypass.
+        """
+        if type(self).export_bucket is not WeightMapper.export_bucket or _unpadded_rows(model):
+            return None
+        sd = _net(model).state_dict()  # values: shards or plain tensors, no gather
+        return {name: sd[name] for name, _shape, _dtype in bucket}
 
     def destination_names(self, model: Any) -> DestinationNames:
         """Return exact live-sink names when this mapper can prove them.
@@ -426,21 +463,40 @@ class WeightPayload:
 
     version: int
     handle: MoveHandle | None = None
+    sharded: bool = False
+
+    @property
+    def transport(self) -> str | None:
+        """Name the measured transport from the actual staged handle, independent of placement."""
+        return {"vllm_ipc": "ipc", "nixl": "nixl"}.get(self.handle.kind) if self.handle is not None else None
 
 
 @dataclass(frozen=True)
 class WeightPushTiming:
     """Producer-side wall clock of one pushed stream, kept on the backend as ``last_push_timing``.
 
-    The phases partition ``total_s``. Each is measured around the rank-converged step of
+    For synchronous peers, the phases partition ``total_s``. Each is measured around the rank-converged step of
     ``push_stream_to_peer`` that owns it, so it includes the barrier ending that step and, through the
     barrier's ``.item()``, the device work the step launched. ``deliver_s[i]`` is bucket ``i``'s round trip
     through every routed lane (fetch, sink, consumer_done, Ray); ``ready_s`` is the lanes'
     ``mark_weight_version_ready`` round, where a receiver's live-value verification lands, and
     includes release of any mapper export session. ``plan_s`` includes entering that session,
     including Qwen3-VL's one-time shard state-dictionary build.
-    ``gather_gpu_s[i]`` is the CUDA span of bucket ``i``'s materialization (all-gather + cast); ``None``
-    off-GPU or when the span had not completed by the time the record was built.
+    ``gather_gpu_s[i]`` is the CUDA span of bucket ``i``'s materialization (all-gather + cast, plus
+    TP projection when gathering into shard slots). ``tp_negotiation_s`` isolates the one-time loader
+    trace and agreement within ``coverage_s``; full and cached pushes do not negotiate.
+    ``fsdp_gather_gpu_s`` excludes projection on all paths;
+    ``tp_projection_gpu_s`` covers only projecting the gathered tensors, not transport packing. Spans are
+    ``None`` when absent, off-GPU or incomplete. ``published_bytes`` counts actual staged views before
+    fan-out (zero on idle cells, ``None`` for unmeasured transports), not bytes received by all lanes.
+    ``ipc_pack_s`` measures native packing through its stream fence, excluding submission and ACK.
+    The fence can wait for earlier device work, so this wall time is not additive with GPU spans.
+    When overlap is enabled, staged asynchronous peers gather into the mover's slot ring, or use one-bucket
+    lookahead when the mover has none. For these streams,
+    ``deliver_s`` measures submission-to-drain wall time, including concurrent materialization; it is not an
+    additive phase or exact receiver duration. ``stage_s`` includes submission and its shared
+    error check; ``delivery_wait_s`` is the exposed local wait for the preceding delivery. ``slots`` is
+    the depth of the IPC or NIXL slot ring the buckets were gathered into (1 when no ring was used).
     """
 
     version: int
@@ -451,16 +507,34 @@ class WeightPushTiming:
     deliver_s: tuple[float, ...]
     ready_s: float
     total_s: float
+    overlap: bool = False
+    stage_s: tuple[float, ...] = ()
+    delivery_wait_s: tuple[float, ...] = ()
+    slots: int = 1
+    active: bool = True
+    sharded: bool = False
+    published_bytes: tuple[int | None, ...] = ()
+    fsdp_gather_gpu_s: tuple[float | None, ...] = ()
+    tp_projection_gpu_s: tuple[float | None, ...] = ()
+    transport: str | None = None
+    ipc_pack_s: tuple[float | None, ...] = ()
+    tp_negotiation_s: float | None = None
 
 
 @dataclass(frozen=True)
 class BucketApplyTiming:
     """Consumer-side wall clock of one received bucket (``WeightSync.apply_timings``): the mover fetch, then
-    the sink together with ``consumer_done``."""
+    the sink together with ``consumer_done``. ``nixl_fetch_s`` isolates the RDT wait within the guarded fetch.
+    For native IPC, fetch covers the guarded descriptor and sink covers consumption through ACK.
+    ``received_bytes`` counts the landed NIXL view or accepted IPC tensor sizes, not hardware traffic."""
 
     bucket: int
     fetch_s: float
     sink_s: float
+    version: int | None = None
+    received_bytes: int | None = None
+    nixl_fetch_s: float | None = None
+    transport: str | None = None
 
 
 @dataclass(frozen=True)
@@ -480,7 +554,8 @@ def _strict_plan_coverage(consumer: Any, be: Any) -> None:
     (nothing is half-mutated). Buckets load strict=False by necessity (each is partial), so a
     policy/rollout key divergence (resized embedding, adapter keys, wrong checkpoint) would otherwise
     silently half-sync and still stamp a fresh version. A load_state_dict sink must be covered 1:1 by
-    the plan; a vLLM engine sink is exempt by construction (its param names differ — fusion — and its
+    the plan, allowing a tied parameter alias only when the same Parameter is covered under another
+    name; a vLLM engine sink is exempt by construction (its param names differ — fusion — and its
     own load_weights raises on unknown names), detected as ``.model`` without a state_dict.
 
     Args:
@@ -491,6 +566,15 @@ def _strict_plan_coverage(consumer: Any, be: Any) -> None:
     if net is not None and hasattr(net, "state_dict"):
         plan_names = {name for bucket in be.plan() for (name, _s, _d) in bucket}
         model_names = set(net.state_dict().keys())
+        named_parameters = getattr(net, "named_parameters", None)
+        if callable(named_parameters):
+            parameters = dict(named_parameters(remove_duplicate=False))
+            covered = {id(parameter) for name, parameter in parameters.items() if name in plan_names}
+            # Missing aliases are safe only if this publication loads their live shared Parameter.
+            # Untied destinations and missing entire alias groups must still fail before loading.
+            model_names -= {
+                name for name, parameter in parameters.items() if name not in plan_names and id(parameter) in covered
+            }
         from cosmos_framework.posttrain.comm.weight_validation import check_weight_names
 
         check_weight_names(
@@ -624,7 +708,7 @@ def pull_stream_from_peer(consumer: Any, peer: Any) -> None:
         # OUR plan is already cached) turns that hang into an immediate, attributed error. One
         # metadata RPC per COLLECTIVE stream; the first sync already pays it as the lazy plan pull.
         _resolved(peer.get_bucket_plan())
-        # FIXME(@maoshengl): HANG RISK — no abort path for a mid-stream failure. If apply_bucket
+
         # raises after push_bucket(i) was fired, the producer is stranded INSIDE the broadcast (a
         # raise on one side of a collective cannot interrupt the other): on the call_async path the
         # producer actor blocks until the TorchDistComm timeout (300s); on the thread fallback it is
@@ -636,7 +720,7 @@ def pull_stream_from_peer(consumer: Any, peer: Any) -> None:
         payload = None
         with ThreadPoolExecutor(max_workers=1) as ex:
             for i in range(n):
-                # TODO: (lms) How to decrease the frequency of this call of `call_async`?
+
                 fut = peer.call_async("push_bucket", i) if has_async else ex.submit(peer.push_bucket, i)
                 consumer.apply_bucket(None, i)  # recv layout comes from the cached plan
                 # Bytes rode the broadcast; the returned payload is METADATA ONLY — it
@@ -704,13 +788,20 @@ def push_stream_to_peer(producer: Any, peer: Any, be: Any) -> None:
         be: this policy actor's weight backend.
     """
     with ExitStack() as export_stack:
-        _push_stream_to_peer(producer, peer, be, export_stack)
+        try:
+            _push_stream_to_peer(producer, peer, be, export_stack)
+        finally:
+            # Activate projection only during a push; manual/pull exports retain full tensors.
+            be.shard_plan = None
+            be._gather_views = None
+            be._gather_buffer = None
+            be._send_scratch = None
 
 
 def _push_stream_to_peer(producer: Any, peer: Any, be: Any, export_stack: ExitStack) -> None:
     """Keep mapper-owned shard references alive only for this producer-driven stream."""
     from cosmos_framework.posttrain.comm.transfer.movers import SharedMover
-    from cosmos_framework.posttrain.utils.dist import run_rank_converged
+    from cosmos_framework.posttrain.utils.dist import rank_identical, run_rank_converged
 
     if peer is None:
         raise ValueError("producer push with no routed rollout target (bind wiring bug)")
@@ -756,9 +847,43 @@ def _push_stream_to_peer(producer: Any, peer: Any, be: Any, export_stack: ExitSt
     witness_spec_fn = getattr(be, "weight_witness_spec", None)
     witness_spec = witness_spec_fn(producer.model) if callable(witness_spec_fn) else None
 
+    def _negotiate_shards() -> WeightShardPlan | None:
+        from cosmos_framework.posttrain.comm.weight_shards import WeightShardPlan
+
+        full_sources = (witness_spec.wire_name,) if witness_spec is not None else ()
+        candidates = [_resolved(target.negotiate_weight_shards(be.plan(), full_sources)) for target in peers]
+        if candidates and isinstance(candidates[0], WeightShardPlan) and all(c == candidates[0] for c in candidates):
+            return candidates[0]
+        return None
+
+    targets_started = time.perf_counter()
+    tp_negotiation_s = None
+    if be.tp_shards and not be._shards_negotiated:
+        candidate = run_rank_converged(_negotiate_shards, "weight TP shard negotiation")
+        # A fan-out may span different TP ranks. Until it can stage different payloads, the whole
+        # publication retains full tensors; idle producers must not veto an otherwise shardable route.
+        from cosmos_framework.posttrain.utils.dist import rank_any
+
+        sharded = rank_any(candidate is not None) and not rank_any(bool(peers) and candidate is None)
+        reserve_shards = getattr(be.mover, "reserve_shards", None)
+        if sharded and reserve_shards is not None:
+            # Only the transport reservation shrinks. Coverage and FSDP always use the original plan.
+            run_rank_converged(
+                lambda: reserve_shards(candidate.wire_plan(be.plan())) if candidate is not None else None,
+                "weight TP shard reservation",
+            )
+        be._negotiated_shard_plan = candidate if sharded else None
+        be._shards_negotiated = True
+        tp_negotiation_s = time.perf_counter() - targets_started
+        if peers:
+            logging.getLogger(__name__).info(
+                "Weight publication layout=%s (full FSDP source shapes)", "tp_shards" if sharded else "full"
+            )
+    be.shard_plan = be._negotiated_shard_plan
+
     def _prepare_targets() -> None:
         for target in peers:
-            _resolved(target.set_bucket_plan(be.plan()))
+            _resolved(target.set_bucket_plan(be.plan(), version=version))
             if destination_names is not None:
                 _resolved(target.set_weight_destination_names(destination_names))
             if witness_spec is not None:
@@ -768,44 +893,30 @@ def _push_stream_to_peer(producer: Any, peer: Any, be: Any, export_stack: ExitSt
             # those destinations above, so vLLM can compare them exactly before bucket 0 mutates it.
             _resolved(target.check_plan_coverage())
 
-    targets_started = time.perf_counter()
     run_rank_converged(_prepare_targets, "weight target plan/coverage preparation")
     coverage_s = time.perf_counter() - targets_started
 
-    materialize_s: list[float] = []
-    gather_spans: list[GpuSpan] = []
-    deliver_s: list[float] = []
-    for i in range(n):
-        # The all-gather only makes the current stream wait; the host returns as soon as the work is
-        # launched. The span measures the gather + cast on the device, the wall clock around the
-        # converged step measures launch + barrier (which, through `.item()`, absorbs that device time).
-        gather_span = GpuSpan()
-
-        def _materialize() -> dict:
-            with gather_span:
-                return be.materialize_bucket(producer.model, i)  # [N_bucket_bytes]
-
-        bucket_started = time.perf_counter()
-        state = run_rank_converged(_materialize, f"weight bucket {i} full-tensor materialization")
-        materialized_at = time.perf_counter()
-
-        def _deliver_bucket() -> None:
-            payload: WeightPayload | None = None
-            for target in peers:
-                payload = be.stage_bucket_state(state, version=version)
-                _resolved(target.apply_bucket(payload, i))
-                # Release this adapter's RDT handle before another stage reuses the persistent
-                # fabric buffer. A routed adapter settles every destination before returning.
-                payload = None
-
-        run_rank_converged(_deliver_bucket, f"weight bucket {i} delivery")
-        materialize_s.append(materialized_at - bucket_started)
-        deliver_s.append(time.perf_counter() - materialized_at)
-        gather_spans.append(gather_span)
-        # Drop the gathered full tensors BEFORE evaluating materialize_bucket(i + 1). Assignment
-        # evaluates its RHS before rebinding ``state``; without this explicit release, bucket i and
-        # bucket i+1 overlap and every policy actor pays roughly two full buckets of peak memory.
-        state = None
+    # Grid routing supplies one asynchronous adapter (a single peer or a routed fan-out, or an idle
+    # route) on staged edges. Plain in-process bodies and manual multi-peer calls retain synchronous
+    # delivery.
+    overlap = (
+        getattr(be, "overlap", False)
+        and getattr(be.mover, "lifetime", None) == STAGED
+        and len(peers) <= 1
+        and all(callable(getattr(type(target), "call_async", None)) for target in peers)
+    )
+    session = getattr(be.mover, "publication_session", None)
+    # Sharded slots receive projection from reusable full-gather scratch; full delivery gathers directly.
+    slotted = overlap and bool(getattr(be.mover, "gathers_into_slots", False))
+    # The pipelines issue different numbers of converged collectives per bucket, so a rank that
+    # picked another one would hang the stream; every rank raises here instead.
+    rank_identical((overlap, slotted), "weight publication pipeline (overlap, slotted)")
+    with session(peers) if session is not None else nullcontext():
+        if slotted:
+            pipeline = push_slotted_buckets(producer.model, be, peers, version)
+        else:
+            publish = push_pipelined_buckets if overlap else push_serial_buckets
+            pipeline = publish(producer.model, be, peers, version)
 
     if witness_spec is not None:
 
@@ -838,15 +949,32 @@ def _push_stream_to_peer(producer: Any, peer: Any, be: Any, export_stack: ExitSt
     ready_s = time.perf_counter() - ready_started
     # Every stage's device work has landed by now (the IPC stage synchronizes, Ray's NIXL put
     # synchronizes, and each converged step's `.item()` waited); the spans are read once, here.
+    total_s = time.perf_counter() - started
+    gather_gpu_s = tuple(bucket.gather.seconds() for bucket in pipeline.buckets)
     be.last_push_timing = WeightPushTiming(
         version=version,
         plan_s=plan_s,
         coverage_s=coverage_s,
-        materialize_s=tuple(materialize_s),
-        gather_gpu_s=tuple(span.seconds() for span in gather_spans),
-        deliver_s=tuple(deliver_s),
+        tp_negotiation_s=tp_negotiation_s,
+        materialize_s=tuple(pipeline.materialize_s),
+        gather_gpu_s=gather_gpu_s,
+        deliver_s=tuple(pipeline.deliver_s),
         ready_s=ready_s,
-        total_s=time.perf_counter() - started,
+        total_s=total_s,
+        overlap=overlap,
+        stage_s=tuple(pipeline.stage_s),
+        delivery_wait_s=tuple(pipeline.wait_s),
+        slots=be.slots if slotted else 1,
+        active=bool(peers),
+        sharded=be.shard_plan is not None,
+        published_bytes=tuple(bucket.published_bytes for bucket in pipeline.buckets),
+        transport=pipeline.buckets[0].transport,
+        ipc_pack_s=tuple(bucket.ipc_pack_s for bucket in pipeline.buckets),
+        fsdp_gather_gpu_s=tuple(
+            bucket.fsdp_gather.seconds() if bucket.fsdp_gather is not None else gathered
+            for bucket, gathered in zip(pipeline.buckets, gather_gpu_s, strict=True)
+        ),
+        tp_projection_gpu_s=tuple(bucket.projection_seconds() for bucket in pipeline.buckets),
     )
 
 
@@ -854,12 +982,20 @@ class WeightSync:
     """Weight-plane upper layer: holds a Mover (mechanism) + a WeightMapper (key/layout).
     export = producer/trainer side; apply = consumer/rollout side."""
 
+    # Slot-ring depth when buckets are gathered straight into the transfer buffer: one slot gathers
+    # while the receiver loads the previous one. A deeper ring gained at most ~8% of publication time.
+    slots = 2
+
     def __init__(
         self,
         mover: Mover,
         mapper: Any | None = None,
         bucket_bytes: int | None = None,
         transfer_dtype: str | None = None,
+        overlap: bool = False,
+        default_bucket_plan: Callable[[WireManifest, int], BucketPlan] | None = None,
+        *,
+        tp_shards: bool = False,
     ) -> None:
         self.mover = mover
         self.mapper = mapper or WeightMapper()
@@ -867,7 +1003,16 @@ class WeightSync:
         # plan, the staging buffer sized from it, and the receive buffers must all read ONE value.
         # None ⇒ every entry keeps the dtype the model reports. See `apply_wire_dtype`.
         self.transfer_dtype = transfer_dtype
+        self.overlap = overlap
+        self.tp_shards = tp_shards
         self._bucket_plan: BucketPlan | None = None
+        self.shard_plan: WeightShardPlan | None = None
+        # Fixed source plan, routes and engine lifetime; cache full-tensor fallback as well.
+        self._negotiated_shard_plan: WeightShardPlan | None = None
+        self._shards_negotiated: bool = False
+        self._send_scratch: SendScratch | None = None
+        self._gather_buffer: Any = None  # [max_full_bucket_bytes], transient within publication
+        self._gather_views: dict | None = None  # values: [*full_shape]
         self._destination_names: DestinationNames = None
         self._destination_names_ready = False
         # Per-bucket byte cap for THIS backend. Held here so the plan and any transport-side
@@ -875,6 +1020,7 @@ class WeightSync:
         # from the plan and is registered+pinned (cannot grow), so a plan built with a different
         # cap would fail mid-sync with "staging buffer too small". None ⇒ BUCKET_BYTES.
         self._bucket_bytes = bucket_bytes
+        self._default_bucket_plan = default_bucket_plan
         # Sync-cost records of the LAST stream: `push_stream_to_peer` fills the producer's,
         # `apply_bucket` the consumer's. Read by the acceptance/bench drivers; nothing in the sync
         # path depends on them.
@@ -883,7 +1029,7 @@ class WeightSync:
 
     @property
     def bucket_bytes(self) -> int:
-        """The per-bucket byte cap this backend plans with (`BUCKET_BYTES` unless overridden)."""
+        """The configured cap or the base limit passed to the mover's default planner."""
         return self._bucket_bytes or BUCKET_BYTES
 
     def bind_comm(self, comm: Any, recv_manifest: list | None = None) -> None:
@@ -963,7 +1109,8 @@ class WeightSync:
         """
         if not self.has_plan():
             manifest = model_manifest(model, self.mapper, self.transfer_dtype)
-            self.set_bucket_plan(bucket_plan(manifest, bucket_bytes or self.bucket_bytes))
+            planner = self._default_bucket_plan if bucket_bytes is None and self._bucket_bytes is None else None
+            self.set_bucket_plan((planner or bucket_plan)(manifest, bucket_bytes or self.bucket_bytes))
         if not self._destination_names_ready:
             self.set_destination_names(self.mapper.destination_names(model))
         return self.plan()
@@ -981,11 +1128,133 @@ class WeightSync:
             raise ValueError("no bucket plan set (set_bucket_plan, or let the peer form pull it lazily)")
         return len(self._bucket_plan)
 
+    def _export_sources(self, model: Any, bucket: WireManifest) -> dict[str, Any] | None:
+        export: Callable[[Any, WireManifest], dict[str, Any] | None] | None = getattr(
+            self.mapper, "export_sources", None
+        )
+        return export(model, bucket) if export is not None else None
+
     def materialize_bucket(self, model: Any, i: int) -> dict:
         """Materialize bucket ``i`` on every policy actor, including actors with no target."""
         if self._bucket_plan is None:
             raise ValueError("no bucket plan set before bucket materialization")
-        return bucket_full_tensors(model, self._bucket_plan[i], self.mapper)  # [N_bucket_bytes]
+        bucket = self._bucket_plan[i]
+        target = getattr(self.mover, "projection_target", None)
+        if self.shard_plan is None or target is None:
+            return bucket_full_tensors(model, bucket, self.mapper)  # [N_bucket_bytes]
+
+        from cosmos_framework.posttrain.comm.gather_into import SendScratch, gather_into
+        from cosmos_framework.posttrain.utils.dist import run_rank_converged
+
+        if self._send_scratch is None:
+            self._send_scratch = SendScratch()
+        scratch = self._send_scratch
+        direct = self.shard_plan.native_inputs if not self.overlap else frozenset()
+
+        def prepare() -> tuple[dict, dict] | None:
+            sources = self._export_sources(model, bucket)
+            if sources is None:
+                return None
+            # Lookahead may gather before the previous reader ACKs. Only serial publication can
+            # gather whole native-loader inputs directly into the export rather than private scratch.
+            shapes = {name: shape for name, shape, _ in bucket if name in direct}
+            views = (
+                {name: t.view(shapes[name]) for name, t in target(shapes).items()} if shapes else {}
+            )  # [*full_shape]
+            if len(shapes) != len(bucket):
+                views.update(self._gather_scratch(bucket, sources[bucket[0][0]].device, direct))
+            scratch.prepare(sources, views)
+            return sources, views
+
+        prepared = run_rank_converged(prepare, f"weight bucket {i} projection scratch")
+        if prepared is None:
+            return bucket_full_tensors(model, bucket, self.mapper)  # mapper owns the full export
+        sources, views = prepared
+        gather_into(sources, views, scratch)
+        return views
+
+    def _gather_scratch(self, entries: WireManifest, device: Any, direct: frozenset[str] = frozenset()) -> dict:
+        """One private wire-dtype workspace reused across buckets until projection completes."""
+        import torch
+
+        from cosmos_framework.posttrain.comm.transfer.flat import (
+            carve,
+            flat_nbytes_for_manifest,
+            flat_plan_for_manifest,
+        )
+
+        def private(bucket: WireManifest) -> WireManifest:
+            return [entry for entry in bucket if entry[0] not in direct] if direct else bucket
+
+        if self._gather_buffer is None:
+            capacity = max(flat_nbytes_for_manifest(private(bucket)) for bucket in self.plan())
+            self._gather_buffer = torch.empty(capacity, dtype=torch.uint8, device=device)  # [capacity]
+        return carve(self._gather_buffer, flat_plan_for_manifest(private(entries)))  # values: [*full_shape]
+
+    def stage_bucket_target(self, model: Any, i: int, slot: int, publish: bool) -> dict:
+        """Writable wire views for bucket ``i``, preparing full-gather scratch when projecting TP slices.
+
+        Args:
+            model: the producer body; names the device the views live on.
+            i: bucket index into the installed plan.
+            slot: ring slot, used when ``publish``.
+            publish: whether this actor has a target to deliver the bucket to.
+
+        Returns:
+            `{name: view}` at each entry's plan shape and dtype.
+        """
+        import torch
+
+        from cosmos_framework.posttrain.comm.transfer.flat import carve, flat_nbytes, flat_plan_for_manifest
+
+        net = _net(model)
+        device = next(itertools.chain(net.parameters(), net.buffers())).device
+        entries = self.plan()[i]
+        if publish:
+            if self.shard_plan is not None:
+                self._gather_views = self._gather_scratch(entries, device)  # values: [*full_shape]
+                entries = self.shard_plan.wire_bucket(entries)
+            return self.mover.stage_target(entries, slot, self.slots, device)
+        plan = flat_plan_for_manifest(entries)
+        return carve(torch.empty(flat_nbytes(plan), dtype=torch.uint8, device=device), plan)
+
+    def gather_bucket_into(
+        self, model: Any, i: int, views: dict, scratch: Any, *, timing: BucketTiming | None = None
+    ) -> None:
+        """Materialize bucket ``i`` into ``views`` on every policy actor, including actors with no target.
+
+        A mapper that exposes the pre-gather sources lets each entry all-gather straight into its
+        view; otherwise the mapper's own full-tensor export is copied in. TP projection gathers
+        into full scratch first and writes the slices into slot views on the same stream. The
+        enclosing materialization/GPU span includes both gather and projection in that case.
+        """
+        from cosmos_framework.posttrain.comm.gather_into import gather_into
+
+        if self._bucket_plan is None:
+            raise ValueError("no bucket plan set before bucket materialization")
+        bucket = self._bucket_plan[i]
+        full_views = views if self.shard_plan is None else self._gather_views  # values: [*full_shape]
+        if full_views is None:
+            raise RuntimeError("TP projection requires prepared full-gather scratch")
+        gather_span = None
+        if self.shard_plan is not None and timing is not None:
+            gather_span = timing.fsdp_gather = GpuSpan()
+        with gather_span or nullcontext():
+            sources = self._export_sources(model, bucket)
+            if sources is None:
+                sources = bucket_full_tensors(model, bucket, self.mapper)  # values: [*wire_shape]
+            gather_into(sources, full_views, scratch)
+        if self.shard_plan is not None:
+            with timing.projection() if timing is not None else nullcontext():
+                self.shard_plan.project_into(full_views, views)
+
+    def publish_bucket_slot(self, slot: int, version: int = 0) -> WeightPayload:
+        """Export the bucket gathered into ``slot``; the payload names the slot to carve."""
+        return WeightPayload(
+            version=version,
+            handle=self.mover.publish_slot(slot),
+            sharded=self.shard_plan is not None,
+        )
 
     def weight_witness_spec(self, model: Any) -> WeightWitnessSpec | None:
         """Return the mapper's optional witness selection without entering a tensor collective."""
@@ -997,9 +1266,24 @@ class WeightSync:
             raise TypeError(f"weight mapper witness_spec must return WeightWitnessSpec or None, got {spec!r}")
         return spec
 
-    def stage_bucket_state(self, state: dict, version: int = 0) -> WeightPayload:
+    def stage_bucket_state(
+        self, state: dict, version: int = 0, *, projection_span: GpuSpan | None = None
+    ) -> WeightPayload:
         """Stage one already-materialized full bucket on a policy actor with a target."""
-        return WeightPayload(version=version, handle=self.mover.stage(state))
+        if self.shard_plan is not None:
+            with projection_span or nullcontext():
+                target = getattr(self.mover, "projection_target", None)
+                if target is None:
+                    state = self.shard_plan.project(state)  # values: [shard_numel]
+                else:
+                    outputs = target(state)  # values: [shard_numel], previous delivery already ACKed
+                    self.shard_plan.project_into(state, outputs)
+                    state = outputs
+        return WeightPayload(
+            version=version,
+            handle=self.mover.stage(state),
+            sharded=self.shard_plan is not None,
+        )
 
     def stage_bucket(self, model: Any, i: int, version: int = 0) -> WeightPayload:
         """Producer: materialize + stage ONLY bucket i's full tensors (peak ≈ one bucket). ``version`` is
@@ -1060,13 +1344,17 @@ class WeightSync:
             sink: optional put-to-model callable (default = ``mapper.import_state(strict=False)``).
         """
         if state is not None:
-            if sink is not None:
-                sink(state)
-            else:
-                self.mapper.import_state(model, state, strict=False)
-            done = getattr(self.mover, "consumer_done", None)
-            if done is not None:
-                done()
+            try:
+                if sink is not None:
+                    sink(state)
+                else:
+                    self.mapper.import_state(model, state, strict=False)
+            finally:
+                # A mover that hands out views of its transfer buffer must see the sink's reads
+                # finish even when the load fails, before the producer reuses that memory.
+                done = getattr(self.mover, "consumer_done", None)
+                if done is not None:
+                    done()
 
     def apply_bucket(
         self,
@@ -1074,6 +1362,7 @@ class WeightSync:
         i: int,
         payload: WeightPayload | None = None,
         sink: Any = None,
+        fetch_guard: Callable[[Callable[[], Any]], Any] | None = None,
     ) -> None:
         """Consumer: receive + load ONLY bucket i, in place = ``fetch_bucket_state`` + the sink half
         (``apply_bucket_state``) — the SINGLE owner of the direct-path receive mechanics for every
@@ -1087,15 +1376,30 @@ class WeightSync:
             i: bucket index into the installed plan.
             payload: the producer's `WeightPayload` (STAGED fetch); ``None`` for COLLECTIVE/Shared.
             sink: optional put-to-model callable (default = ``mapper.import_state(strict=False)``).
+            fetch_guard: optional wrapper the fetch runs inside; a receiver whose sink starts with a
+                collective over its own ranks converges a local fetch failure here, before any peer
+                enters that collective alone.
         """
-        started = time.perf_counter()
-        state = self.fetch_bucket_state(payload, i)
-        fetched_at = time.perf_counter()
-        self.apply_bucket_state(model, i, state, sink=sink)
         if i == 0:
             self.apply_timings = []
+        started = time.perf_counter()
+        fetch = functools.partial(self.fetch_bucket_state, payload, i)
+        state = fetch() if fetch_guard is None else fetch_guard(fetch)
+        fetched_at = time.perf_counter()
+        self.apply_bucket_state(model, i, state, sink=sink)
+        sink_s = time.perf_counter() - fetched_at
+        fetched_from = self.mover if state is not None else None
+        received_bytes = getattr(fetched_from, "last_received_bytes", None)
         self.apply_timings.append(
-            BucketApplyTiming(bucket=i, fetch_s=fetched_at - started, sink_s=time.perf_counter() - fetched_at)
+            BucketApplyTiming(
+                bucket=i,
+                fetch_s=fetched_at - started,
+                sink_s=sink_s,
+                version=payload.version if payload is not None else None,
+                received_bytes=received_bytes,
+                transport=payload.transport if received_bytes is not None and payload is not None else None,
+                nixl_fetch_s=getattr(fetched_from, "last_nixl_fetch_s", None),
+            )
         )
 
     def export(self, model: Any, version: int) -> WeightPayload:

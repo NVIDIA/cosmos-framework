@@ -141,8 +141,13 @@ def chunks_from_style_keyed_captions(payload: list[Any]) -> list[MultiviewCaptio
     return chunks
 
 
-def parse_old_caption_chunks(payload: Any, *, caption_style: str | None = None) -> list[MultiviewCaptionChunk]:
-    """Read the established structured mapping or style-keyed list."""
+def parse_multiview_caption_chunks(
+    payload: Any,
+    *,
+    source: str = "caption payload",
+    caption_style: str | None = None,
+) -> list[MultiviewCaptionChunk]:
+    """Read a caption_structured mapping or style-keyed list as end-exclusive chunks."""
     if isinstance(payload, Mapping):
         chunk_map = payload.get("caption_structured")
         if isinstance(chunk_map, str):
@@ -183,61 +188,16 @@ def parse_old_caption_chunks(payload: Any, *, caption_style: str | None = None) 
                 else entry
                 for entry in payload
             ]
-        return chunks_from_style_keyed_captions(payload)
+        chunks = chunks_from_style_keyed_captions(payload)
+        if not chunks:
+            raise ValueError(f"Multiview caption data is empty: {source}")
+        return chunks
     raise ValueError("Expected multiview caption JSON to contain a caption_structured object or a list of chunks.")
-
-
-def parse_new_caption_chunks(
-    payload: Mapping[str, Any], *, caption_text_field: str = "caption"
-) -> list[MultiviewCaptionChunk]:
-    """Read valid AV-export chunks without substituting another caption field.
-
-    Failed chunks are omitted from chunks[] by the exporter. Their intervals
-    remain explicit gaps and must never be filled with a later caption.
-    """
-    entries = payload["chunks"]
-    if not isinstance(entries, list) or not entries:
-        raise ValueError("AV caption JSON must contain a nonempty chunks list.")
-    chunk_map: dict[str, Any] = {}
-    for index, entry in enumerate(entries):
-        if not isinstance(entry, Mapping):
-            raise ValueError(f"AV caption chunks[{index}] must be an object.")
-        text = entry.get(caption_text_field)
-        if not isinstance(text, str) or not text.strip():
-            raise ValueError(f"AV caption chunks[{index}] has no nonempty {caption_text_field!r} string.")
-        start, end = entry.get("start_frame"), entry.get("end_frame")
-        key = f"chunk_{start}_{end}"
-        if key in chunk_map:
-            raise ValueError(f"Duplicate AV caption interval {key}.")
-        chunk_map[key] = {"caption": text, "start_frame": start, "end_frame": end}
-    return chunks_from_structured_captions({"caption_structured": chunk_map})
-
-
-def parse_multiview_caption_chunks(
-    payload: Any,
-    *,
-    source: str = "caption payload",
-    caption_text_field: str = "caption",
-    caption_style: str | None = None,
-) -> list[MultiviewCaptionChunk]:
-    """Dispatch stored formats into the same ordered, end-exclusive chunks."""
-    if caption_text_field not in ("caption", "caption_with_json"):
-        raise ValueError(f"Unsupported caption_text_field: {caption_text_field!r}")
-    if isinstance(payload, Mapping) and "chunks" in payload:
-        chunks = parse_new_caption_chunks(payload, caption_text_field=caption_text_field)
-    else:
-        if caption_text_field != "caption":
-            raise ValueError("caption_with_json requires the AV chunks format.")
-        chunks = parse_old_caption_chunks(payload, caption_style=caption_style)
-    if not chunks:
-        raise ValueError(f"Multiview caption data is empty: {source}")
-    return chunks
 
 
 def load_multiview_caption_chunks(
     caption_path: Path,
     *,
-    caption_text_field: str = "caption",
     caption_style: str | None = None,
     require_caption_style: bool = False,
 ) -> list[MultiviewCaptionChunk]:
@@ -248,9 +208,7 @@ def load_multiview_caption_chunks(
         raise ValueError(f"Unable to read caption file {caption_path}") from error
     if require_caption_style and isinstance(payload, list) and caption_style is None:
         raise ValueError(f"Style-keyed caption file {caption_path} requires caption_style (short, medium, or long).")
-    return parse_multiview_caption_chunks(
-        payload, source=str(caption_path), caption_text_field=caption_text_field, caption_style=caption_style
-    )
+    return parse_multiview_caption_chunks(payload, source=str(caption_path), caption_style=caption_style)
 
 
 def validate_caption_coverage(camera_key: str, frame_range: tuple[int, int], required_range: tuple[int, int]) -> None:
@@ -326,10 +284,10 @@ def load_multiview_caption_chunks_per_view(
     *,
     first_only: bool = False,
     generated_frame_count: int | None = None,
-    caption_text_field: str = "caption",
     caption_style: str | None = None,
     first_caption_paragraph_only: bool = False,
     first_chunk_may_start_late: bool = False,
+    sample_rig_captions: bool = False,
 ) -> list[MultiviewCaptionChunk]:
     """Read every camera's caption file and assemble one prompt per chunk.
 
@@ -369,7 +327,6 @@ def load_multiview_caption_chunks_per_view(
         try:
             loaded = load_multiview_caption_chunks(
                 Path(view.caption_path),
-                caption_text_field=caption_text_field,
                 caption_style=caption_style,
                 require_caption_style=True,
             )
@@ -410,6 +367,14 @@ def load_multiview_caption_chunks_per_view(
 
     camera_keys = [view.camera_key for view in views]
     identity_keys = [getattr(view, "identity_camera", None) or view.camera_key for view in views]
+    prefixes = DEFAULT_CAPTION_PREFIXES
+    if sample_rig_captions:
+        from cosmos_framework.datasets.generator.multiview.multiview_data_source import (
+            generic_view_slots,
+        )
+
+        if tuple(identity_keys) == generic_view_slots(len(views)):
+            prefixes = {key: key for key in identity_keys}
     chunks: list[MultiviewCaptionChunk] = []
     for index, view_chunks in enumerate(zip(*per_view_chunks, strict=True)):
         spans = {(chunk.frame_start, chunk.frame_end) for chunk in view_chunks}
@@ -443,9 +408,17 @@ def load_multiview_caption_chunks_per_view(
         separate_view_captions = format_separate_view_captions(
             view_captions,
             camera_names=identity_keys,
-            add_camera_rig_prefix=use_camera_rig_prefix,
+            add_camera_rig_prefix=use_camera_rig_prefix and not sample_rig_captions,
             camera_attributes=CAMERA_ATTRIBUTES if use_camera_rig_prefix else None,
+            append_camera_role_to_caption=sample_rig_captions,
+            camera_prefixes=prefixes,
         )
+        if sample_rig_captions:
+            rig_header = f"Synchronized camera views ({len(camera_keys)}): " + ", ".join(camera_keys) + "."
+            separate_view_captions = [
+                f"{rig_header}\nCaption for camera {key}:\n{caption}"
+                for key, caption in zip(camera_keys, view_caption_texts(separate_view_captions), strict=True)
+            ]
         merged = format_multiview_caption(labeled, use_explicit_view_format=False, use_two_pass_format=False)
         chunks.append(
             MultiviewCaptionChunk(

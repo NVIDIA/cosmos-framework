@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
-from typing import Optional
+import random
+from typing import Any, Optional
 
 import cosmos_framework.data.augmentors.image.cropping as cropping
 import cosmos_framework.data.augmentors.image.normalize as normalize
@@ -10,6 +11,7 @@ import cosmos_framework.data.augmentors.image.resize as resize
 import cosmos_framework.datasets.generator.augmentors.append_fps_frames_for_image as append_fps_frames_for_image
 import cosmos_framework.datasets.generator.augmentors.audio_caption as audio_caption
 import cosmos_framework.datasets.generator.augmentors.caption_filter as caption_filter
+import cosmos_framework.datasets.generator.augmentors.caption_meta_dropout as caption_meta_dropout_module
 import cosmos_framework.datasets.generator.augmentors.cropping as cosmos_cropping
 import cosmos_framework.datasets.generator.augmentors.duration_fps_text_timestamps as duration_fps_text_timestamps
 
@@ -23,8 +25,11 @@ import cosmos_framework.datasets.generator.augmentors.text_transforms_for_video 
 import cosmos_framework.datasets.generator.augmentors.video_parsing as video_parsing
 from cosmos_framework.configs.core.lazy_call import LazyCall as L
 from cosmos_framework.configs.core.lazy_dict import LazyDict
+from cosmos_framework.data.augmentors.image.misc import obtain_aspect_ratio
 from cosmos_framework.datasets.generator.augmentors import sequence_plan
 
+# isort: split
+from cosmos_framework.datasets.generator.exposure import with_exposure_selection
 from cosmos_framework.datasets.generator.utils import IMAGE_RES_SIZE_INFO, VIDEO_RES_SIZE_INFO
 from cosmos_framework.runtime.logging import log
 
@@ -802,6 +807,7 @@ def get_video_augmentor_v3_json_caption(
     max_stride: int = 3,
     min_stride: int = 1,
     stride_config: dict | None = None,
+    fit_stride_to_max_num_frames: bool = False,
     min_fps: float = 10.0,
     max_fps: float = 60.0,
     use_system_prompt: bool = False,
@@ -818,6 +824,7 @@ def get_video_augmentor_v3_json_caption(
     append_audio_caption: bool = False,
     audio_caption_separator: str = "\n\nAudio description: ",
     fractional_duration: bool = False,
+    caption_meta_dropout_prob: float = 0.0,
     **kwargs: object,
 ) -> dict[str, object]:
     """Build a video augmentation pipeline for JSON-captioned, chunked video datasets.
@@ -848,6 +855,9 @@ def get_video_augmentor_v3_json_caption(
         use_dynamic_fps: If True, enables dynamic FPS sampling during video parsing,
             allowing variable stride to simulate different frame rates.
         max_stride: Maximum temporal stride for frame sampling during video parsing.
+        fit_stride_to_max_num_frames: If True, every chunk uses the smallest integer stride that
+            fits all of its frames into ``max_num_frames`` instead of a sampled stride
+            (``use_dynamic_fps``, ``min_stride``, ``max_stride`` and ``stride_config`` are unused).
         use_system_prompt: If True, prepends a system prompt to the tokenized caption
             that instructs the model it is a video generation assistant.
         resize_on_read: If True, resizes video frames during decoding rather than as a
@@ -909,6 +919,7 @@ def get_video_augmentor_v3_json_caption(
                 "max_stride": max_stride,
                 "min_stride": min_stride,
                 "stride_config": stride_config,
+                "fit_stride_to_max_num_frames": fit_stride_to_max_num_frames,
                 "min_fps": min_fps,
                 "max_fps": max_fps,
                 "seek_mode": "exact",
@@ -1057,6 +1068,20 @@ def get_video_augmentor_v3_json_caption(
         elif append_resolution_info:
             augmentors["resolution_info"]["args"]["separator"] = "\n\nMeta: "
             augmentors["resolution_info"]["args"]["force_separator"] = True
+
+    if caption_meta_dropout_prob > 0:
+        if not natural_language_caption:
+            raise ValueError("caption_meta_dropout_prob requires natural_language_caption=True")
+        augmentors = _insert_relative(
+            augmentors,
+            "text_tokenization",
+            "caption_meta_dropout",
+            L(caption_meta_dropout_module.CaptionMetaDropout)(
+                input_keys=["ai_caption"],
+                args={"caption_key": "ai_caption", "prob": caption_meta_dropout_prob},
+            ),
+            after=False,
+        )
 
     if resize_on_read:
         # When resize_on_read is True, we resize the video frames on read instead of during decoding.
@@ -1344,6 +1369,35 @@ def get_image_augmentor_without_embeddings(
     return augmentation
 
 
+class _ResizeImageWithPromotion:
+    """Choose a training tier for one drawn image, then resize and pad it."""
+
+    def __init__(self, resolution: str, promoted_resolution: str, promotion_probability: float) -> None:
+        self.resolution: str = resolution
+        self.promoted_resolution: str = promoted_resolution
+        self.promotion_probability: float = promotion_probability
+        self.transforms: dict[str, tuple[resize.ResizeLargestSideAspectPreserving, padding.ReflectionPadding]] = {
+            tier: (
+                resize.ResizeLargestSideAspectPreserving(
+                    input_keys=["images"], args={"size": IMAGE_RES_SIZE_INFO[tier]}
+                ),
+                padding.ReflectionPadding(input_keys=["images"], args={"size": IMAGE_RES_SIZE_INFO[tier]}),
+            )
+            for tier in (resolution, promoted_resolution)
+        }
+
+    def __call__(self, sample: dict[str, Any]) -> dict[str, Any]:
+        aspect_ratio = obtain_aspect_ratio(sample)
+        width, height = sample["images"].size
+        target_width, target_height = IMAGE_RES_SIZE_INFO[self.promoted_resolution][aspect_ratio]
+        # The existing resize-to-fit rule never enlarges an image when either axis reaches the bucket.
+        tier = self.resolution
+        if (width >= target_width or height >= target_height) and random.random() < self.promotion_probability:
+            tier = self.promoted_resolution
+        resize_image, pad_image = self.transforms[tier]
+        return with_exposure_selection(pad_image(resize_image(sample)), tier)
+
+
 @augmentor_register("image_basic_augmentor_with_tokenization")
 def image_basic_augmentor_with_tokenization(
     resolution: str,
@@ -1355,6 +1409,8 @@ def image_basic_augmentor_with_tokenization(
     use_system_prompt: bool = False,
     train_on_captions: list[str] | None = None,
     dataset_resolution_type: str = "all",
+    promoted_resolution: str | None = None,
+    promotion_probability: float = 0.0,
     **kwargs,
 ):
     """Build an image augmentation pipeline with resizing, captioning, and tokenization.
@@ -1375,16 +1431,14 @@ def image_basic_augmentor_with_tokenization(
             that instructs the model it is an image generation assistant.
         train_on_captions: If non-empty, only use these caption types (e.g. ["dense"], ["qwen3vl_30B_v1_dense"]).
             If empty, caption type is inferred from the data.
+        promoted_resolution: Optional larger bucket tier for images that already fill the bucket.
+        promotion_probability: Probability of selecting the larger tier for an eligible image.
 
     Returns:
         dict: Ordered dictionary of augmentation stage name to LazyCall config.
     """
     target_sizes = IMAGE_RES_SIZE_INFO[resolution]
-    augmentation = {
-        "image_resolution_filter": L(image_resolution_filter.ImageResolutionFilter)(
-            input_keys=["images"],
-            args={"dataset_resolution_type": dataset_resolution_type, "image_key": "images"},
-        ),
+    resize_steps = {
         "resize_largest_side_aspect_ratio_preserving": L(resize.ResizeLargestSideAspectPreserving)(
             input_keys=["images"],
             args={"size": target_sizes},
@@ -1393,6 +1447,21 @@ def image_basic_augmentor_with_tokenization(
             input_keys=["images"],
             args={"size": target_sizes},
         ),
+    }
+    if promoted_resolution is not None:
+        resize_steps = {
+            "resize_image_with_promotion": L(_ResizeImageWithPromotion)(
+                resolution=resolution,
+                promoted_resolution=promoted_resolution,
+                promotion_probability=promotion_probability,
+            )
+        }
+    augmentation = {
+        "image_resolution_filter": L(image_resolution_filter.ImageResolutionFilter)(
+            input_keys=["images"],
+            args={"dataset_resolution_type": dataset_resolution_type, "image_key": "images"},
+        ),
+        **resize_steps,
         "normalize": L(normalize.ToUint8Tensor)(input_keys=["images"]),
         "text_transform": L(text_transforms_for_image.TextTransformForImageWithoutEmbeddings)(
             input_keys=[],

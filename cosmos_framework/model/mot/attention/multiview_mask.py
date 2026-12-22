@@ -77,6 +77,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, fields
+from typing import Literal, Protocol, cast
 
 import torch
 import torch.nn.functional as F
@@ -157,10 +158,13 @@ class FlexMetadata:
       captured at; ``-1.0`` on UND tokens and on padding, matching the other fields'
       sentinel. Read only by the ``"decomposed"`` scope's temporal half, and only when
       ``decomposed_temporal_window_seconds`` is set -- see :func:`_multiview_pair_predicate`.
-      A token's timestamp is a function of its ``(view_id, frame_id)`` alone (one view's
+      A sensor token's timestamp is a function of its ``(view_id, frame_id)`` alone (one view's
       frames tick at one rate), which is what lets :func:`_metadata_groups` keep grouping on
       the integer fields without this one: two tokens sharing a run already share their
-      timestamp.
+      timestamp. Under ``action_pattern`` ``cross_view`` / ``own_view`` an action item
+      (``token_role="action"``) carries its own physical clock at its view; it is always a
+      control and cross-view action, so its runs split from the view's sensor tokens and the
+      grouping still holds.
 
     * ``caption_scope``: ``int64`` tensor, which of its sample's captions a GEN token reads:
       ``CAPTION_SCOPE_ALL`` (every one of them), ``CAPTION_SCOPE_SAME_VIEW`` (only the one
@@ -254,11 +258,18 @@ class FlexMetadata:
     sensor_attends_cross_view_action: bool = False
     action_attends_cross_view_action: bool = False
     action_attends_cross_view_sensor: bool = False
+    action_pattern: str = "legacy"
     radar_id: torch.Tensor | None = None
     camera_id: torch.Tensor | None = None
     radar_camera_visibility: torch.Tensor | None = None  # [R+1,V+2], bool
 
     def __post_init__(self) -> None:
+        if self.action_pattern not in ("legacy", "cross_view", "own_view"):
+            raise ValueError(f"Unknown action attention pattern {self.action_pattern!r}")
+        if self.action_pattern != "legacy" and (
+            self.attention_scope != "decomposed" or self.decomposed_temporal_window_seconds is None
+        ):
+            raise ValueError("Unified action attention requires decomposed scope and an explicit time window")
         # Nothing enforces the Literal at runtime, and an unrecognised scope would not fail:
         # the predicate reads it by equality, so a typo leaves both gates off and masks as
         # "same_view". attrs already validated a scope that arrived via config, but this type
@@ -271,7 +282,8 @@ class FlexMetadata:
         ):
             raise ValueError("includes_first_frame requires attention_scope='decomposed' and a temporal window.")
         if (
-            self.sensor_attends_cross_view_action
+            self.action_pattern == "cross_view"
+            or self.sensor_attends_cross_view_action
             or self.action_attends_cross_view_action
             or self.action_attends_cross_view_sensor
         ):
@@ -434,6 +446,7 @@ def _multiview_pair_predicate(
     action_attends_cross_view_action: bool = False,
     action_attends_cross_view_sensor: bool = False,
     radar_camera_visibility: torch.Tensor | None = None,
+    action_pattern: str = "legacy",
 ) -> MaskMod:
     """Return the multiview supertoken predicate, reading each side's own fields.
 
@@ -529,6 +542,11 @@ def _multiview_pair_predicate(
     # through the predicate, so the element-level and block-level forms cannot come apart.
     # Both gates off leaves the query its own view, which every scope admits.
     device = q_fields.view_id.device
+    if action_pattern != "legacy":
+        sensor_attends_cross_view_action = action_pattern == "cross_view"
+        action_attends_cross_view_action = action_pattern == "cross_view"
+        action_attends_cross_view_sensor = action_pattern == "cross_view"
+    semantic_actions = torch.tensor(action_pattern != "legacy", device=device)
     reaches_every_view = torch.tensor(attention_scope == "all_views", device=device)
     is_decomposed = torch.tensor(attention_scope == "decomposed", device=device)
     sensor_reaches_action = torch.tensor(sensor_attends_cross_view_action, device=device)  # [], bool
@@ -558,6 +576,15 @@ def _multiview_pair_predicate(
     else:
         first_sensor_frame = torch.zeros_like(kv_fields.is_control)  # [K]
 
+    if action_pattern != "legacy" and includes_first_frame:
+        # The anchor is physical t=0, not necessarily the first stored row.
+        first_sensor_frame = (~kv_fields.is_und) & (~kv_fields.is_control) & (kv_fields.timestamp == 0)
+    first_action_frame = (
+        cast(torch.Tensor, kv_fields.cross_view_action) & (kv_fields.timestamp == 0)
+        if action_pattern == "cross_view" and includes_first_frame
+        else torch.zeros_like(kv_fields.is_control)
+    )
+
     def pair_allowed(
         b: torch.Tensor,
         h: torch.Tensor,
@@ -578,7 +605,13 @@ def _multiview_pair_predicate(
         # of the sample, neither needing the key's view at all. Read on the query side only: what
         # a caption *is* does not change, only who may read it.
         caption_scope = q_fields.caption_scope[q_idx]
-        gen_to_und = k_und & ((caption_scope == scope_all) | ((caption_scope == scope_same_view) & same_view))
+        gen_to_und = k_und & (
+            (caption_scope == scope_all)
+            | (
+                (caption_scope == scope_same_view)
+                & (same_view | (semantic_actions & (kv_fields.view_id[kv_idx] == -1)))
+            )
+        )
         # The "own instant" half of decomposed: same frame index by default, or a
         # bounded gap in real capture time once a window is configured (past-only by default).
         timestamp_offset = kv_fields.timestamp[kv_idx] - q_fields.timestamp[q_idx]  # broadcast Q/K shape
@@ -635,7 +668,10 @@ def _multiview_pair_predicate(
         same_instant = q_fields.cross_view_instant[q_idx] == kv_fields.cross_view_instant[kv_idx]
         reaches_cross_view_time = torch.where(has_temporal_window, within_temporal_window, same_instant)
         reaches_cross_view_action = (
-            is_decomposed & (~same_view) & kv_fields.cross_view_action[kv_idx] & reaches_cross_view_time
+            is_decomposed
+            & (~same_view)
+            & cast(torch.Tensor, kv_fields.cross_view_action)[kv_idx]
+            & (reaches_cross_view_time | first_action_frame[kv_idx])
         )  # [...], bool
         reaches_cross_view_sensor = (
             is_decomposed
@@ -658,10 +694,20 @@ def _multiview_pair_predicate(
     return _with_radar_camera_rule(pair_allowed_with_cross_view_actions, q_fields, kv_fields, radar_camera_visibility)
 
 
+class RadarCameraFields(Protocol):
+    """Physical IDs shared by bidirectional and causal camera/radar masks."""
+
+    @property
+    def radar_id(self) -> torch.Tensor | None: ...
+
+    @property
+    def camera_id(self) -> torch.Tensor | None: ...
+
+
 def _with_radar_camera_rule(
     predicate: MaskMod,
-    q_fields: _StreamFields,
-    kv_fields: _StreamFields,
+    q_fields: RadarCameraFields,
+    kv_fields: RadarCameraFields,
     visible: torch.Tensor | None,
 ) -> MaskMod:
     """Intersect the existing attention rules with physical radar-camera visibility in both directions.
@@ -727,6 +773,7 @@ def _metadata_pair_predicate(metadata: FlexMetadata, q_fields: _StreamFields, kv
         action_attends_cross_view_action=metadata.action_attends_cross_view_action,
         action_attends_cross_view_sensor=metadata.action_attends_cross_view_sensor,
         radar_camera_visibility=metadata.radar_camera_visibility,
+        action_pattern=metadata.action_pattern,
     )
 
 
@@ -797,6 +844,9 @@ class SensorMaskItem:
         is_radar: whether this is an item of the radar stream, target or control.
         radar_sensor_slot: stable physical sensor ID of a radar item (front by default).
         camera_ids: physical camera IDs in this item's selected view order when radar visibility is enabled.
+        token_role: ``"action"`` for an action item described with its own physical timestamps under
+            ``mask.action_pattern`` ``cross_view`` / ``own_view`` (each typed action stream bound to its mount camera, or a
+            camera-pose action item); ``"sensor"`` otherwise.
     """
 
     token_shape: tuple[int, ...]
@@ -812,6 +862,8 @@ class SensorMaskItem:
     is_radar: bool = False
     camera_ids: torch.Tensor | None = None  # [V]
     radar_sensor_slot: int = 0
+    # Token role is independent of conditioning and of the stream sampling rate.
+    token_role: Literal["sensor", "action"] = "sensor"
 
     def __post_init__(self) -> None:
         if self.frame_offset < 0:
@@ -823,15 +875,17 @@ class SensorMaskItem:
                 raise ValueError(
                     f"Expected one physical camera ID per view ({self.num_views}), got {self.camera_ids.shape}."
                 )
-        if self.cross_view_action and self.frame_offset < 1:
+        if self.cross_view_action and self.token_role != "action" and self.frame_offset < 1:
             raise ValueError(
                 f"SensorMaskItem.cross_view_action rows are timed from video frame 1, got frame_offset={self.frame_offset}."
             )
-        if self.cross_view_action and not self.is_control:
+        if self.cross_view_action and self.token_role != "action" and not self.is_control:
             raise ValueError(
                 "SensorMaskItem.cross_view_action marks a camera-pose action control; a sensor item "
                 "already queries and keys the cross-view pass."
             )
+        if self.token_role not in ("sensor", "action"):
+            raise ValueError(f"Unknown token role {self.token_role!r}")
         if self.num_views < 1 or self.latent_t % self.num_views != 0:
             raise ValueError(
                 f"SensorMaskItem has latent_t={self.latent_t}, which is not divisible by num_views={self.num_views}."
@@ -932,7 +986,7 @@ def _camera_views_of_sample(sample_items: Sequence[SensorMaskItem]) -> set[int]:
     return {
         item.view_offset + view
         for item in sample_items
-        if item.caption_access == "camera"
+        if item.caption_access == "camera" and item.token_role != "action"
         for view in range(item.num_views)
     }
 
@@ -942,6 +996,7 @@ def _build_und_view_ids(
     caption_mask_items: Sequence[Sequence[CaptionMaskItem]] | None,
     und_seq_len: int,
     device: torch.device,
+    action_pattern: str = "legacy",
 ) -> torch.Tensor:
     """The UND prefix of ``view_id``: the view each caption describes, ``-1`` when sample-level.
 
@@ -951,14 +1006,9 @@ def _build_und_view_ids(
     every view" value, so the default this returns leaves the gen->und pass exactly as
     unrestricted as it was before per-view captions existed.
 
-    ``caption_mask_items`` is the per-view layout only: the sample-level one is spelled
-    ``None``, so a caller never states it caption by caption.
-
-    Enforces that layout's one invariant -- a sample's captions cover each of its camera views
-    exactly once. Three captions for four cameras, two naming the same view, one naming a view
-    the sample does not own, or a ``-1`` that names no view at all would each leave some camera
-    reading a caption written for another one, or reading none at all (an empty gen->und
-    quadrant), so they are rejected here rather than masked into silence.
+    Without ``caption_mask_items``, every caption is sample-level. In a per-view pack,
+    legacy attention requires exactly one caption for each camera. Only cross_view and
+    own_view can also read a single shared caption (view -1) for an entire sample.
     """
     if caption_mask_items is None:
         return torch.full((und_seq_len,), -1, device=device, dtype=torch.long)  # [und_seq_len]
@@ -974,13 +1024,12 @@ def _build_und_view_ids(
     for sample_idx, (caption_items, sensor_items) in enumerate(zip(caption_mask_items, sensor_mask_items)):
         if not caption_items:
             raise ValueError(f"Sample {sample_idx} carries no caption; every sample the mask spans packs at least one.")
-        # One check covers every way the layout can be wrong -- too few or too many captions, two
-        # naming the same view, one naming a view the sample does not own, and the -1 that means
-        # "no view" (a sample-level caption reaching a per-view batch). All of them come out as
-        # the two sorted lists disagreeing, and printing both says which it was.
+        # Legacy gen-to-text attention requires a matching camera id. Accepting -1
+        # there would silently hide every caption key from that sample.
         caption_view_ids = sorted(caption_item.view_id for caption_item in caption_items)
         camera_views = sorted(_camera_views_of_sample(sensor_items))
-        if caption_view_ids != camera_views:
+        shared = action_pattern in ("cross_view", "own_view") and caption_view_ids == [-1]
+        if caption_view_ids != camera_views and not shared:
             raise ValueError(
                 f"Sample {sample_idx} has {len(caption_view_ids)} captions for views {caption_view_ids} "
                 f"but {len(camera_views)} camera views {camera_views}; per-view captions must cover "
@@ -1020,7 +1069,8 @@ def _check_view_grids_agree(sensor_mask_items: Sequence[Sequence[SensorMaskItem]
     cameras, and :attr:`FlexMetadata.timestamp` is a function of ``(view_id, frame_id)``
     alone (see its docstring), so two items at that offset ticking at different rates would
     give one ``(view_id, frame_id)`` cell two different timestamps depending on which item's
-    token landed there.
+    token landed there. Under ``action_pattern`` ``cross_view`` / ``own_view`` the action items
+    (``token_role="action"``, on their own physical clock) are left out of this check.
 
     Frame counts may differ: frame ids on one clock give a ``(view_id, frame_id)`` cell one
     capture time whichever item's token lands there, so an item may cover other frames of its
@@ -1083,6 +1133,7 @@ def build_multiview_flex_metadata(
     sensor_attends_cross_view_action: bool = False,
     action_attends_cross_view_action: bool = False,
     action_attends_cross_view_sensor: bool = False,
+    action_pattern: str = "legacy",
 ) -> FlexMetadata:
     """Build key-stream metadata for camera-major multiview transfer items.
 
@@ -1150,6 +1201,10 @@ def build_multiview_flex_metadata(
         action_attends_cross_view_action: let those rows query the other views' marked rows under
             the same rule -- ``MultiviewAttentionMaskConfig.action_attends_cross_view_action``.
             Either flag requires ``attention_scope="decomposed"``.
+        action_pattern: ``"legacy"`` keeps the three cross-view booleans. ``"cross_view"``
+            enables sensor/action visibility across mounts; ``"own_view"`` confines
+            actions to their own mount. Both semantic patterns use physical action
+            timestamps and require a decomposed temporal window.
 
     Returns:
         :class:`FlexMetadata` whose per-token fields are each ``[und_seq_len + gen_seq_len]``: the
@@ -1183,7 +1238,12 @@ def build_multiview_flex_metadata(
             "The multiview mask labels both streams from their own offsets and compares those "
             "labels, so the two have to number the same samples."
         )
-    _check_view_grids_agree(sensor_mask_items)
+    # Action roles use physical timestamps, not the camera's VAE frame clock.
+    _check_view_grids_agree(
+        [[item for item in sample if item.token_role != "action"] for sample in sensor_mask_items]
+        if action_pattern != "legacy"
+        else sensor_mask_items
+    )
     items = [item for sample_items in sensor_mask_items for item in sample_items]
 
     # decomposed is spatial + temporal attention decomposed into two terms: a noisy token
@@ -1273,7 +1333,14 @@ def build_multiview_flex_metadata(
         [resolve_caption_scope(item.caption_access, per_view_captions=per_view_captions) for item in items],
         dtype=torch.long,
     )  # [I]
-    item_flags = torch.tensor([(item.is_control, item.cross_view_action) for item in items], dtype=torch.bool)  # [I,2]
+    semantic_action = [action_pattern != "legacy" and item.token_role == "action" for item in items]
+    item_flags = torch.tensor(
+        [
+            (item.is_control or semantic, item.cross_view_action or semantic)
+            for item, semantic in zip(items, semantic_action, strict=True)
+        ],
+        dtype=torch.bool,
+    )  # [I,2]
     cell_spatial_tokens = torch.tensor([item.spatial_tokens for item in items], dtype=torch.long)[cell_item]  # [C]
     real_token_count = int(cell_spatial_tokens.sum())
 
@@ -1361,7 +1428,7 @@ def build_multiview_flex_metadata(
         sample_id = torch.cat((_build_stream_sample_ids(causal_offsets, und_seq_len, device), sample_id))
         frame_id = torch.cat((und_sentinel, frame_id))  # [und_seq_len+gen_seq_len]
         view_id = torch.cat(
-            (_build_und_view_ids(sensor_mask_items, caption_mask_items, und_seq_len, device), view_id)
+            (_build_und_view_ids(sensor_mask_items, caption_mask_items, und_seq_len, device, action_pattern), view_id)
         )  # [und_seq_len+gen_seq_len]
         timestamp = torch.cat((und_timestamp_sentinel, timestamp))  # [und_seq_len+gen_seq_len]
         is_noisy = torch.cat((torch.zeros(und_seq_len, device=device, dtype=torch.bool), is_noisy))  # bool
@@ -1429,6 +1496,7 @@ def build_multiview_flex_metadata(
         radar_id=radar_id,
         camera_id=camera_id,
         radar_camera_visibility=radar_camera_visibility,
+        action_pattern=action_pattern,
     )
 
 
@@ -1577,6 +1645,7 @@ def build_multiview_block_mask(
     sensor_attends_cross_view_action: bool = False,
     action_attends_cross_view_action: bool = False,
     action_attends_cross_view_sensor: bool = False,
+    action_pattern: str = "legacy",
 ) -> BlockMask:
     """Build the GEN-tower :class:`BlockMask` for camera-major multiview items.
 
@@ -1608,6 +1677,7 @@ def build_multiview_block_mask(
         sensor_attends_cross_view_action=sensor_attends_cross_view_action,
         action_attends_cross_view_action=action_attends_cross_view_action,
         action_attends_cross_view_sensor=action_attends_cross_view_sensor,
+        action_pattern=action_pattern,
     )
     return build_block_mask(metadata, device, block_size)
 

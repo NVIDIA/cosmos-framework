@@ -65,13 +65,15 @@ def sequence_all_to_all_dtensor(
     return redistributed.to_local()  # [B,H_cp,T,D] or [B,T_cp,H,D]
 
 
+
+
 def shard_text_batch(
     data: dict[str, Any], group: dist.ProcessGroup, *, position_axes: int | None = None
 ) -> dict[str, Any]:
     """Slice replicated text inputs, global positions, and pre-shifted next-token labels.
 
-    The loader must replicate each logical sample across adjacent CP ranks. Labels
-    are shifted BEFORE slicing, preserving the target at every shard boundary.
+    The loader must replicate each logical sample across adjacent CP ranks. Shift ordinary
+    labels before slicing. A pack plan already supplies the target for each input position.
     Every CP shard keeps the full model; FSDP still averages gradients over WORLD.
     """
     size = dist.get_world_size(group)
@@ -111,7 +113,9 @@ def shard_text_batch(
     local_length = ids.shape[1] // size
     start = dist.get_rank(group) * local_length
     section = slice(start, start + local_length)
-    targets = torch.cat([labels[:, 1:], torch.full_like(labels[:, :1], -100)], dim=1)
+    targets = labels  # [B,T]
+    if not data.get("labels_are_next_token_targets", False):
+        targets = torch.cat([labels[:, 1:], torch.full_like(labels[:, :1], -100)], dim=1)  # [B,T]
     positions = data.get("position_ids") if packed else (mask.long().cumsum(-1) - 1).clamp(min=0)
     if not packed and position_axes is not None:
         positions = positions.unsqueeze(0).expand(position_axes, -1, -1)

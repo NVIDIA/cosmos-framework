@@ -7,6 +7,7 @@ released route, D-T4-10), lifted for a recognised causal student with it. The ga
 
 from __future__ import annotations
 
+import inspect
 import json
 from pathlib import Path
 from typing import Any
@@ -153,8 +154,15 @@ def test_the_single_sample_message_and_the_dispatch_hook_are_pinned_in_the_infer
     assert source.count("ar_requests.ar_supplied_executor_mesh_refused(") == 1
     pinned = ar_requests.ar_supplied_executor_mesh_refused(cp_size=1, cfgp_size=2)
     assert "pins cp_size = cfgp_size = 1" in pinned and "cp_size=1 cfgp_size=2" in pinned
-    # the recogniser runs where the released route read the snapshot: after the parallelism setup and setup_args.json
-    assert source.index('"setup_args.json"') < source.index("ar_requests.student_for_run(")
+    # Resolve the student from the completed in-memory setup. Publish only after batch and resume validation.
+    run = inspect.getsource(inferencer.Inferencer._run)
+    assert (
+        run.index("self._complete_setup_args(")
+        < run.index("self._student_for_view(")
+        < run.index("self._plan_batches(")
+        < run.index("_check_resume_mask(")
+        < run.index('"setup_args.json"')
+    )
     assert "conditioning_image=images[0]" in source  # the prepare loop's loaded clip reaches the ARRequest (D ask)
     # T4b: the action arm's ActionSampleInputs of the (single) action sample reaches the ARRequest
     assert "action_inputs.append(inputs)" in source

@@ -18,6 +18,7 @@ then called and the question is asked of the group.
 
 The parametrisation is the point. `leader-alive` is the control: it passed both before and after
 the fix, which is what proves `killpg` was never the broken part -- the guard in front of it was.
+Reported by yangyangt on tracked change.
 """
 
 from __future__ import annotations

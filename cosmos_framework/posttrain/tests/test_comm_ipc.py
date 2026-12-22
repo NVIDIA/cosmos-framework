@@ -18,6 +18,15 @@ from pathlib import Path
 
 import pytest
 
+
+def _resolve_repo_root() -> Path:
+    resolved = Path(__file__).resolve()
+    return next(
+        (p for p in resolved.parents if (p / ".git").exists()),
+        resolved.parents[4 if resolved.parents[2].name == "cosmos3" else 3],
+    )
+
+
 torch = pytest.importorskip("torch")
 
 
@@ -43,7 +52,10 @@ def test_ipc_cross_process_roundtrip(tmp_path):
     )
     # Anchor PYTHONPATH on this file's repo root (comm→posttrain→cosmos3→projects→root), not cwd,
     # so the child import works regardless of where pytest is invoked from.
-    repo_root = Path(__file__).resolve().parents[4]
+    repo_root = next(
+        (p for p in Path(__file__).resolve().parents if (p / ".git").exists()),
+        Path(__file__).resolve().parents[4 if Path(__file__).resolve().parents[2].name == "cosmos3" else 3],
+    )
     env = dict(os.environ)
     env["PYTHONPATH"] = str(repo_root) + os.pathsep + env.get("PYTHONPATH", "")
     # check=True surfaces the child's stderr on failure.
@@ -83,7 +95,10 @@ def test_ipc_backend_cross_process_syncs_model(tmp_path):
         "s = float(sum(p.detach().double().sum().item() for p in dst.parameters()));"
         f"pickle.dump((s, payload.version), open(r'{result_path}', 'wb'))"
     )
-    repo_root = Path(__file__).resolve().parents[4]
+    repo_root = next(
+        (p for p in Path(__file__).resolve().parents if (p / ".git").exists()),
+        Path(__file__).resolve().parents[4 if Path(__file__).resolve().parents[2].name == "cosmos3" else 3],
+    )
     env = dict(os.environ)
     env["PYTHONPATH"] = str(repo_root) + os.pathsep + env.get("PYTHONPATH", "")
     subprocess.run([sys.executable, "-c", child], check=True, env=env, timeout=120)

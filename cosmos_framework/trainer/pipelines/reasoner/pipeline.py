@@ -93,6 +93,13 @@ class ReasonerPipeline(PipelineBase):
             raise ValueError("from_model expects a logits model; audio/fused-loss construction uses the manifest")
         if parallel_dims is not None and parallel_dims.cp_enabled:
             raise ValueError("from_model logits execution requires context parallelism disabled")
+        # The routed-expert grouped GEMM is applied by the reasoner's parallelize(), which this path
+        # skips: the caller parallelized the model, so a non-default choice here would be ignored.
+        if config.moe.grouped_gemm != "torch":
+            raise ValueError(
+                f"from_model cannot apply moe.grouped_gemm={config.moe.grouped_gemm!r}: only the "
+                "framework's parallelize() selects the routed-expert grouped GEMM; leave it 'torch' here"
+            )
         pipeline = cls.__new__(cls)
         PipelineBase.__init__(pipeline)
         pipeline.config = copy_owned_config(config)
@@ -136,11 +143,14 @@ class ReasonerPipeline(PipelineBase):
                 "True packing requires policy.attn_implementation='cosmos'; other backends may "
                 "ignore varlen metadata and permit cross-sample attention"
             )
-        if self.config.policy.use_weighted_ce and not self._window_normalize_weighted_ce:
+        if self.config.policy.use_weighted_ce and not (
+            self._window_normalize_weighted_ce
+            or getattr(self.config.policy, "normalize_loss_per_local_microbatch", False)
+        ):
             raise ValueError(
                 "True packing with weighted CE requires "
-                "policy.normalize_weighted_ce_over_accumulation_window=True. Set it explicitly "
-                "in both packed and padded A/B arms so the optimizer objective is unchanged."
+                "policy.normalize_weighted_ce_over_accumulation_window=True or normalize_loss_per_local_microbatch=True. "
+                "Use the same normalization in packed and padded runs to preserve the objective."
             )
         if data.pop(TRUE_PACKING_CPU_PREPARED_KEY, None) is not True:
             raise RuntimeError(

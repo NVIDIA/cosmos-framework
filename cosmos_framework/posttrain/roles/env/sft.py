@@ -10,7 +10,7 @@ from typing import Any
 from cosmos_framework.posttrain.config.sft import SFTDatasetConfig
 from cosmos_framework.posttrain.data.datasets.sft import build_sft_dataset
 from cosmos_framework.posttrain.roles.env.cursor import IndexedCursor
-from cosmos_framework.posttrain.schema import ObsBundle, Status, Trajectory, Transition
+from cosmos_framework.posttrain.schema import ObsBundle, RecordedSFTTarget, Status, Trajectory, Transition
 
 
 class SFTDatasetEnv:
@@ -50,6 +50,13 @@ class SFTDatasetEnv:
         from cosmos_framework.posttrain.schema import SFT_OPENER_SELF, SFT_SUPERVISE_ALL, SFTTarget
 
         row = self.dataset[index]
+        if isinstance(row, RecordedSFTTarget):
+            transition = Transition(obs=ObsBundle(), targets=row)
+            if weight is not None:
+                transition.algo_extra["validation_weight"] = weight
+            return Trajectory(
+                id=f"{self.source_fingerprint}:{index}", transitions=[transition], status=Status.COMPLETED
+            )
         transition = Transition(
             obs=ObsBundle(),
             # The row's own supervision and opener rules (``normalize_row`` refused any other value); absent = every
@@ -59,6 +66,7 @@ class SFTDatasetEnv:
                 tools=row.get("tools"),
                 supervise=row.get("supervise", SFT_SUPERVISE_ALL),
                 opener=row.get("opener", SFT_OPENER_SELF),
+                supervise_last_k=row.get("supervise_last_k"),
             ),
         )
         if weight is not None:
@@ -101,6 +109,27 @@ class SFTDatasetEnv:
             ],
             "SFT validation batch",
         )
+
+    @property
+    def shard_rows(self) -> int:
+        return len(self.dataset) // self.world_size
+
+    def remaining_single_epoch_microbatches(self, micro_batch_size: int) -> int:
+        """Remaining microbatches in the first pass over this rank's shard (reads restored ``cursor.consumed``)."""
+        if type(micro_batch_size) is not int or micro_batch_size < 1:
+            raise ValueError(f"SFT micro_batch_size must be a positive int, got {micro_batch_size!r}")
+        shard = self.shard_rows
+        if shard % micro_batch_size != 0:
+            raise ValueError(
+                f"SFT single_epoch requires shard length ({shard}) divisible by micro_batch_size ({micro_batch_size})"
+            )
+        consumed = self.cursor.consumed
+        if consumed % micro_batch_size != 0 or consumed > shard:
+            raise ValueError(
+                f"SFT single_epoch cursor consumed={consumed} is out of bounds or misaligned with shard={shard}, "
+                f"micro_batch_size={micro_batch_size}"
+            )
+        return (shard - consumed) // micro_batch_size
 
     def source_identity(self) -> str:
         return self.source_fingerprint

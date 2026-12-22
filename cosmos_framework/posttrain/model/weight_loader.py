@@ -19,8 +19,10 @@ spec section 4.3.
 
 from __future__ import annotations
 
+import json
 import os
 import re
+from pathlib import Path
 
 import torch
 
@@ -44,9 +46,10 @@ def _resolve_safetensors(checkpoint_path: str, credential_path: str | None) -> l
 
     LOCAL resolution (a directory of ``*.safetensors`` or a single ``*.safetensors``
     file) is fully implemented here and requires no heavy dependencies. Hugging Face
-    Hub repo ids / ``hf://`` URIs are resolved by lazily delegating to the cosmos3
-    ``safetensors_loader`` (which pulls ``huggingface_hub`` / ``easy_io``) and then
-    listing the downloaded snapshot locally. S3 (``s3://``) resolution is a clear TODO
+    Hub repo ids / ``hf://`` URIs are resolved by lazily delegating to the framework's
+    ``checkpoint/formats/huggingface.py`` (``download_hf_safetensors_snapshot``; that module
+    pulls ``huggingface_hub`` / ``easy_io``) and then listing the downloaded snapshot
+    locally. S3 (``s3://``) resolution is a clear TODO
     branch — the cosmos3 ``MultiRankCheckpointLoader`` streams S3 bytes via ``easy_io``,
     which does not fit this ``safe_open``-on-path reader without extra plumbing.
     """
@@ -64,7 +67,7 @@ def _resolve_safetensors(checkpoint_path: str, credential_path: str | None) -> l
 
     # --- Remote resolution. ---
     if checkpoint_path.startswith("s3://"):
-        # TODO: port the cosmos3 MultiRankCheckpointLoader easy_io/S3 streaming path.
+
         raise NotImplementedError(
             f"S3 checkpoint resolution is not implemented in weight_loader yet: {checkpoint_path}. "
             "Download the safetensors locally, or use the cosmos3 safetensors_loader "
@@ -72,17 +75,58 @@ def _resolve_safetensors(checkpoint_path: str, credential_path: str | None) -> l
         )
 
     # Hugging Face Hub (explicit hf:// URI or a bare org/repo id). Delegate the
-    # download to cosmos3's resolver, then list the local snapshot.
-    from cosmos_framework.checkpoint.formats.huggingface import _is_hf_checkpoint_candidate
-    from cosmos_framework.checkpoint.loading import _download_hf_checkpoint
+    # download to the framework's resolver, then list the local snapshot.
+    from cosmos_framework.checkpoint.formats.huggingface import (
+        download_hf_safetensors_snapshot,
+        is_hf_checkpoint_candidate,
+    )
 
-    if _is_hf_checkpoint_candidate(checkpoint_path):
-        local_dir = _download_hf_checkpoint(checkpoint_path)
+    if is_hf_checkpoint_candidate(checkpoint_path):
+        local_dir = download_hf_safetensors_snapshot(checkpoint_path)
         files = sorted(f for f in os.listdir(local_dir) if f.endswith(".safetensors"))
         if files:
             return [os.path.join(local_dir, f) for f in files]
 
     raise FileNotFoundError(f"No .safetensors files found for checkpoint path: {checkpoint_path}")
+
+
+def checkpoint_storage_dtypes(model_dir: str) -> dict[str, torch.dtype]:
+    """Read a local HF export's tensor dtypes without materializing weights.
+
+    The native loader reads all flat shards, not just files named by the index. Check both
+    inventories before dtype selection so an extra shard cannot silently overwrite a declaration.
+    """
+    from safetensors import safe_open
+
+    from cosmos_framework.checkpoint.formats.safetensors_writer import SAFETENSORS_DTYPES
+    from cosmos_framework.posttrain.checkpoint.conversion.hf import INDEX_FILE
+
+    root = Path(model_dir)
+    files = sorted(root.glob("*.safetensors"))
+    if not files:
+        raise FileNotFoundError(f"no local safetensors shards in {root}")
+    dtypes: dict[str, torch.dtype] = {}
+    owners: dict[str, str] = {}
+    for path in files:
+        with safe_open(str(path), framework="pt", device="cpu") as shard:
+            for key in shard.keys():
+                if key in owners:
+                    raise ValueError(f"duplicate tensor {key!r} in {owners[key]} and {path.name}")
+                code = shard.get_slice(key).get_dtype()
+                if code not in SAFETENSORS_DTYPES:
+                    raise ValueError(f"{path}: unsupported dtype {code} for {key!r}")
+                dtypes[key] = SAFETENSORS_DTYPES[code]
+                owners[key] = path.name
+    index = root / INDEX_FILE
+    if index.is_file():
+        payload = json.loads(index.read_text(encoding="utf-8"))
+        mapping = payload.get("weight_map") if isinstance(payload, dict) else None
+        if not isinstance(mapping, dict) or not mapping:
+            raise ValueError(f"{index}: expected a non-empty weight_map")
+        for key in owners.keys() | mapping.keys():
+            if key not in owners or mapping.get(key) != owners[key]:
+                raise ValueError(f"{index}: weight_map[{key!r}]={mapping.get(key)!r}, found in {owners.get(key)!r}")
+    return dtypes
 
 
 def _local_shard(full: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -155,7 +199,10 @@ def load_weights(
                 target = model_sd[key]
                 is_dtensor = hasattr(target, "to_local")
                 local_view = target.to_local() if is_dtensor else target
-                full = f.get_tensor(ckpt_key).to(local_view.dtype)
+                full = f.get_tensor(ckpt_key)
+                if plan.transform is not None:
+                    full = plan.transform(key, full, target.shape)
+                full = full.to(local_view.dtype)
                 shard = _local_shard(full, target)
                 if shard.device != local_view.device:
                     shard = shard.to(local_view.device)

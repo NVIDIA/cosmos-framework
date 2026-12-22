@@ -33,14 +33,17 @@ import math
 import re
 import warnings
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, is_dataclass
 from fractions import Fraction
 from numbers import Real
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from cosmos_framework.posttrain.algorithm.reward import RULE_REWARDS
+from cosmos_framework.posttrain.config.nft_batch import NFTBatchConfig
 from cosmos_framework.posttrain.config.placement import normalize_gpu_placement
+from cosmos_framework.posttrain.config.speculative import effective_speculative_method
+from cosmos_framework.posttrain.roles.rollout.serving.suffix_first.preflight import require_suffix_first_speculation
 from cosmos_framework.posttrain.schema.checkpoint import (
     EMERGENCY_CHECKPOINT_PLANS,
     FULL_CHECKPOINT_COMPONENTS,
@@ -63,17 +66,69 @@ def _normalize_checkpoint_components(
 OPTIMIZER_IMPLS: tuple[str, ...] = ("fused", "foreach", "for-loop")
 """torch kernel choices for `OptimizerConfig.impl` — cosmos-rl's `optm_impl` values verbatim."""
 
-OPTIMIZER_NAMES: tuple[str, ...] = ("adamw", "fusedadam", "muon")
+FUSEDADAM_IMPLS: tuple[str, ...] = ("te", "apex")
+"""Implementation choices for `OptimizerConfig.impl` under `name="fusedadam"`: the framework's Transformer Engine
+`FusedAdam` (`cosmos_framework/trainer/optimization/fused_adam.py`, `master_weights=True`, masters checkpointed by
+`checkpoint_master_weights` through its `masters_in_state`; "" selects it, the DEFAULT since the TE route passed
+old-checkpoint resume, numerics and the 27B/30B memory budget on the business recipes), or the apex kernel posttrain
+used before (`utils/fused_adam.py`, `DEPRECATED_FUSEDADAM_IMPL`): kept for configs that name it explicitly, as the
+compatibility and fallback route of existing jobs until they migrate; its removal is a separate change. Both keep
+fp32 masters and fp32 moments under the same `master_param` state key, so either loads the other's checkpoints."""
+
+DEPRECATED_FUSEDADAM_IMPL = "apex"
+"""The former default implementation of `name="fusedadam"`: still built when named explicitly, with a warning."""
+
+
+def continuation_optimizer_identity(optimizer: Any) -> dict[str, Any]:
+    """The optimizer's part of a continuation identity: `asdict` with the `fusedadam` implementation spelling folded.
+
+    The entry points that refuse a resume whose configuration changed (framework SFT, joint PPO, explicit-batch
+    online NFT) record the whole optimizer config. For `name="fusedadam"` the implementation is not part of what
+    must stay the same: `""`, `"te"` and `"apex"` share the state layout and the `master_param` key and agree to
+    fp32 rounding, so a run that recorded the implicit default (`""`, apex at the time) continues under the TE
+    default or under an explicit `impl="apex"`, and a TE run can fall back. The recorded value is the historical
+    `""`, so identities written before the default moved compare equal without translation. Any other class keeps
+    its torch kernel choice as recorded. Accepts the dataclass or an already-serialized mapping (a stored identity).
+    """
+    identity = asdict(optimizer) if is_dataclass(optimizer) and not isinstance(optimizer, type) else dict(optimizer)
+    if identity.get("name") == "fusedadam" and identity.get("impl") in FUSEDADAM_IMPLS:
+        identity["impl"] = ""
+    return identity
+
+
+def fold_continuation_identity(identity: Any) -> Any:
+    """`identity` with every nested optimizer record folded by `continuation_optimizer_identity`.
+
+    A continuation identity nests the optimizer record somewhere inside (framework SFT at the top level, joint PPO
+    under its recipe identity, online NFT inside the objective identity). Applying this to BOTH sides of a resume
+    comparison makes an identity that was stored with an explicit spelling (`impl="te"` or `"apex"`) compare equal
+    to the folded form the current run records, so such a checkpoint resumes too. An optimizer record is a mapping
+    with `name == "fusedadam"` and an `impl` key; nothing else is touched, and containers keep their types.
+    """
+    if isinstance(identity, dict):
+        folded = {key: fold_continuation_identity(value) for key, value in identity.items()}
+        if folded.get("name") == "fusedadam" and "impl" in folded:
+            return continuation_optimizer_identity(folded)
+        return folded
+    if isinstance(identity, list):
+        return [fold_continuation_identity(value) for value in identity]
+    if isinstance(identity, tuple):
+        return tuple(fold_continuation_identity(value) for value in identity)
+    return identity
+
+
+OPTIMIZER_NAMES: tuple[str, ...] = ("adamw", "fusedadam", "muon", "i4_fusedadam")
 """Optimizer CLASSES `OptimizerConfig.name` selects (its docstring describes each); `build_optimizer` dispatches on them."""
 
 FIXED_NORMALISER_OPTIMIZER_EPS_CEILING: float = 1e-7
 """Largest `OptimizerConfig.eps` that `GRPOConfig` accepts silently under
 `loss_type="seq-mean-token-sum-fixed"`. That reduction divides every sequence's token-summed loss by
 the fixed `rollout.max_tokens` instead of the tokens produced, so per-parameter gradients land tens
-of times below their token-mean scale. The Adam denominator can become
+of times below their token-mean scale (measured RMS ~1e-7 down to ~2e-8 across the policies
+reviewed) — BELOW the cosmos-rl TOML's eps=1e-6 — and Adam's `sqrt(v) + eps` denominator is
 eps-dominated for most parameters. The GRPOConfig validator warns above this ceiling (and refuses the
 pairing under `GRPOConfig.recipe_guard_severity="error"`); 1e-8 (torch's AdamW default) is the
-recommendation, together with an lr re-tune. `the Dr-GRPO recipe layer` is the recipe layer
+recommendation, together with an lr re-tune. `configs/dr_grpo_qwen3vl_rlvr.py` is the recipe layer
 that selects the fixed reduction together with that eps."""
 
 RECIPE_GUARD_WARN: str = "warn"
@@ -100,7 +155,9 @@ def _fixed_normaliser_eps_message(eps: float) -> str:
         f"loss_type='seq-mean-token-sum-fixed' with rl.optimizer.eps={eps:g}: this "
         "reduction divides each sequence's token-summed loss by the fixed rollout.max_tokens rather "
         "than by the tokens produced, so per-parameter gradients are tens of times smaller than under "
-        "token-mean and may fall below this eps. The Adam denominator can become eps-dominated and the update can become an SGD-like "
+        "token-mean (~40x at a 2048-token bound; measured RMS ~1e-7 down to ~2e-8, smaller on larger "
+        "policies) and mostly sit BELOW this eps. Adam's denominator sqrt(v)+eps is then eps-dominated "
+        "for most parameters (>= 88% measured) and the update degenerates to (lr/eps)*m: an SGD-like "
         "step whose size follows lr/eps, not lr, and which does not carry across max_tokens or eps. "
         "The objective stays unbiased; the step size is not the one lr names. Set rl.optimizer.eps "
         f"<= {FIXED_NORMALISER_OPTIMIZER_EPS_CEILING:g} — 1e-8, torch's AdamW default, is the "
@@ -147,6 +204,23 @@ def _normalize_finite_real(value: object, *, field_name: str) -> float:
     if not math.isfinite(normalized):
         raise ValueError(f"{field_name} must be a finite real, got {value!r}")
     return normalized
+
+
+def validate_weight_stream(bucket_bytes: object, probe_bytes: object, min_gbps: object) -> None:
+    """Validate the trainer->rollout weight stream knobs (``control/placement/colocate.py::bind_device_groups``)."""
+    if bucket_bytes is not None and (
+        isinstance(bucket_bytes, bool) or not isinstance(bucket_bytes, int) or bucket_bytes < 1
+    ):
+        raise ValueError(f"weight_sync_bucket_bytes must be None or a non-bool positive integer, got {bucket_bytes!r}")
+    if isinstance(probe_bytes, bool) or not isinstance(probe_bytes, int) or probe_bytes < 1:
+        raise ValueError(f"weight_sync_probe_bytes must be a non-bool positive integer, got {probe_bytes!r}")
+    if (
+        isinstance(min_gbps, bool)
+        or not isinstance(min_gbps, Real)
+        or not math.isfinite(float(min_gbps))
+        or min_gbps < 0
+    ):
+        raise ValueError(f"weight_sync_min_gbps must be a non-bool finite real >= 0, got {min_gbps!r}")
 
 
 _PROMPT_DATASET_BULK_METADATA_COLUMNS: frozenset[str] = frozenset(
@@ -206,8 +280,14 @@ class OptimizerConfig:
       update (lr/|w| ≈ 2.5e-4) is below bf16 resolution (2^-8 ≈ 3.9e-3) and mostly rounds
       away — root-caused against the wallace 8B DPO reference (see utils/fused_adam.py).
       Fine for fp32 nets (toys/tests); do NOT use for real bf16 posttraining.
-    - "fusedadam" — apex-fused AdamW with fp32 master weights + fp32 moments
-      (`utils/fused_adam.py`). Requires apex + GPU (training containers ship it).
+    - "fusedadam" — fused AdamW with fp32 master weights + fp32 moments. `impl` picks the kernel:
+      "" or "te" (DEFAULT) is the framework's Transformer Engine `FusedAdam` with `master_weights=True`,
+      the implementation the framework trainer and the Reasoner recipes use (requires TE + GPU; the
+      training and agentic containers ship it); "apex" is the kernel posttrain used before, wrapped by
+      `utils/fused_adam.py` (requires apex + GPU), kept for configs that name it explicitly as the
+      compatibility and fallback route of existing jobs, with a deprecation warning, until they migrate.
+      Both honour `checkpoint_master_weights` (TE: the framework's `masters_in_state`; apex: posttrain's)
+      and share the `master_param` state key, so a checkpoint written by either loads into the other.
     - "muon" — the shared `MuonWithAuxAdamW`: Muon for hidden `nn.Linear` weights and explicitly
       declared stacked MoE expert matrices, with its auxiliary fused AdamW route for embeddings,
       output heads, routers, norms, biases, convolutions and other parameters. Fused expert gate/up
@@ -216,6 +296,8 @@ class OptimizerConfig:
       re-tune LR for the selected objective. `betas`/`eps` apply to the Adam route only. Requires
       FP32 parameter storage (`master_dtype=float32`) with BF16 compute supplied by FSDP mixed
       precision, plus Transformer Engine + GPU.
+    - "i4_fusedadam" — Transformer Engine FusedAdam on FP32 trainable parameters,
+      without a redundant master copy; selected by the recovered PickScore recipe.
 
     `name` vs `impl` — TWO AXES, and conflating them is a mistake this port had to undo.
     `name` picks the optimizer CLASS; `impl` picks the torch KERNEL for the `adamw` class
@@ -228,14 +310,14 @@ class OptimizerConfig:
     NOTE `name="fusedadam"` exists to rebuild an fp32 master copy INSIDE the optimizer, which is
     only necessary when parameters are stored in bf16. With `rl.master_dtype="float32"` (see
     `HFRunConfig`) the parameter is already fp32 and plain `adamw` gets fp32 moments for free —
-    matching cosmos-rl exactly and dropping the apex dependency."""
+    matching cosmos-rl exactly and dropping the Transformer Engine dependency."""
 
     name: str = "adamw"
     # torch kernel selection for `name="adamw"`, mirroring cosmos-rl's `optm_impl`.
     # "" (DEFAULT) ⇒ pass NEITHER `fused` nor `foreach`, letting torch choose — byte-identical to
     # this field not existing, which is what keeps it a no-op for every current recipe.
-    # Ignored by `name="fusedadam"` (apex has no such knob); set both and it raises, rather than
-    # accepting a kernel request the chosen class cannot honor.
+    # For `name="fusedadam"` it names the implementation instead (`FUSEDADAM_IMPLS`: "te", the default "" means
+    # the same; "apex" is the deprecated former default). Muon and i4_fusedadam have no such knob and raise.
     impl: str = ""
     lr: float = 1e-6
     weight_decay: float = 0.0
@@ -248,7 +330,7 @@ class OptimizerConfig:
     # GRPOConfig warns when that pairs with loss_type="seq-mean-token-sum-fixed", whose fixed
     # divisor pushes the gradients below it (FIXED_NORMALISER_OPTIMIZER_EPS_CEILING), and refuses
     # the pairing under recipe_guard_severity="error". The recipe layer that selects the fixed
-    # reduction together with this eps is `the Dr-GRPO recipe layer`.
+    # reduction together with this eps is `configs/dr_grpo_qwen3vl_rlvr.py`.
     eps: float = 1e-8
     # [] ⇒ train all requires_grad params (model-agnostic). The freeze subset (its names are model
     # internals) is a recipe choice set by the experiment, not defaulted here.
@@ -286,10 +368,27 @@ class OptimizerConfig:
     muon_momentum: float = 0.95
     muon_ns_steps: int = 5
     muon_rms_match: float = 0.2
+    # `name="fusedadam"` only. Off (DEFAULT): the fp32 master weights stay outside the optimizer state, so a
+    # checkpoint does not carry them and resume rebuilds them from the restored bf16 parameters -- the
+    # sub-bf16 accumulation since the last step is lost and resume is NOT exact (cosmos-rl's semantics,
+    # unchanged checkpoints). On: each rank keeps its masters in the optimizer state beside the moments, so
+    # every checkpoint layout of the LLM trainer saves and restores its own fp32 shard exactly (optimizer
+    # state +50%). A checkpoint written without masters still resumes, rebuilt with a warning. The
+    # diffusion trainer (DPO/NFT) and framework SFT do not support it.
+    checkpoint_master_weights: bool = False
 
     def __post_init__(self) -> None:
         if self.name not in OPTIMIZER_NAMES:
             raise ValueError(f"OptimizerConfig.name={self.name!r} must be one of {OPTIMIZER_NAMES}")
+        if not isinstance(self.checkpoint_master_weights, bool):
+            raise TypeError(
+                f"OptimizerConfig.checkpoint_master_weights must be a bool, got {self.checkpoint_master_weights!r}"
+            )
+        if self.checkpoint_master_weights and self.name != "fusedadam":
+            raise ValueError(
+                f"OptimizerConfig.checkpoint_master_weights applies only to name='fusedadam' (the one optimizer "
+                f"that keeps fp32 master weights), but name={self.name!r}"
+            )
         if self.name == "muon":
             if (
                 isinstance(self.muon_momentum, bool)
@@ -337,15 +436,22 @@ class OptimizerConfig:
                 raise ValueError(
                     f"OptimizerConfig.lr_multipliers[{pattern!r}]={factor!r} must be a finite positive real"
                 )
-        if self.impl and self.impl not in OPTIMIZER_IMPLS:
+        if self.name == "fusedadam":
+            if self.impl and self.impl not in FUSEDADAM_IMPLS:
+                raise ValueError(
+                    f"OptimizerConfig.impl={self.impl!r} is a torch kernel choice that applies only to name='adamw'; "
+                    f"with name='fusedadam' impl must be one of {FUSEDADAM_IMPLS} (or '' for te)"
+                )
+        elif self.impl and self.impl not in OPTIMIZER_IMPLS:
             raise ValueError(f"OptimizerConfig.impl={self.impl!r} must be one of {OPTIMIZER_IMPLS} (or '')")
-        if self.impl and self.name != "adamw":
-            # A kernel request the chosen class cannot honor is worse than no knob: apex FusedAdam
-            # has neither a `fused` nor a `foreach` argument, so silently dropping `impl` would
-            # leave the run reporting a kernel it never used.
+        if self.impl and self.name not in ("adamw", "fusedadam"):
+            # A kernel request the chosen class cannot honor is worse than no knob: the fused Adam
+            # implementations have neither a `fused` nor a `foreach` argument, so silently dropping
+            # `impl` would leave the run reporting a kernel it never used.
             raise ValueError(
                 f"OptimizerConfig.impl={self.impl!r} applies only to name='adamw' (torch kernel "
-                f"selection), but name={self.name!r}. apex FusedAdam and Muon have no such knob."
+                f"selection) or name='fusedadam' (apex/te), but name={self.name!r}. Muon and i4_fusedadam have "
+                "no such knob."
             )
 
 
@@ -389,6 +495,9 @@ def _normalize_factory_kwargs(factory_kwargs: object) -> dict:
 # `tests/test_algorithm_grpo_kl_reference.py`) rather than importing it: that module imports torch,
 # and this config module is loaded where torch is not (login-node config validation).
 KL_LOG_RATIO_CLAMP_NATS = 20.0
+# Mirrors `algorithm/primitives/policy_gradient.py::KL_ESTIMATORS` for the same reason (pinned equal by
+# `tests/test_algorithm_grpo_kl_reference.py`).
+KL_ESTIMATORS: tuple[str, ...] = ("k3", "k2")
 
 
 @dataclass
@@ -520,6 +629,10 @@ class PreferenceEnvConfig:
 # checked a second time against the BUILT engine in `roles/rollout/vllm.py::VLLMRollout`.
 VLLM_MODALITIES: frozenset[str] = frozenset({"image", "video", "audio"})
 VLLM_CUSTOM_ALL_REDUCE_WORLD_SIZES: frozenset[int] = frozenset({2, 4, 6, 8})
+# `rollout.kv_cache_dtype` values: vLLM 0.30.0 `CacheDType` names for the model dtype and FP8 E4M3 storage.
+ROLLOUT_KV_CACHE_DTYPES: tuple[str, ...] = ("auto", "fp8", "fp8_e4m3")
+# `rollout.quantization` values: none, or a vLLM 0.30.0 online FP8 scheme (`roles/rollout/vllm_quantization.py`).
+ROLLOUT_QUANTIZATIONS: tuple[str, ...] = ("none", "fp8_per_channel", "mxfp8")
 
 
 @dataclass
@@ -539,6 +652,26 @@ class RolloutConfig:
     processor_revision: str | None = None
     trust_remote_code: bool = False
     tensor_parallel_size: int = 1  # >1 ⇒ external_launcher SPMD over the per-replica rendezvous group
+    # None spreads siblings evenly in synchronous native Ray GRPO and uses grouped generation elsewhere.
+    # Zero keeps each prompt on its source engine. A positive size requests fixed-width sample ranges.
+    chunk_size: int | None = field(default=None, kw_only=True)
+    # Collect vLLM scheduler statistics for GRPO batch reporting.
+    engine_metrics: bool = field(default=False, kw_only=True)
+    # Include individual engine timers and vLLM counters for every engine.
+    emit_all_engine_metrics: bool = field(default=False, kw_only=True)
+    # vLLM KV-cache storage dtype (`ROLLOUT_KV_CACHE_DTYPES`). ``fp8``/``fp8_e4m3`` store K and V as FP8 E4M3, which
+    # roughly doubles the KV blocks under the same memory budget. vLLM 0.30.0 keeps the K/V scales at 1.0 (it has no
+    # calibration), and with FP8 KV its SM100 FlashInfer backend quantizes the query too. Forwarded only when not
+    # ``auto``, so the engine identity of every other run is unchanged.
+    kv_cache_dtype: str = field(default="auto", kw_only=True)
+    # vLLM automatic prefix caching, for the served GRPO engines only: their weight publication resets the cache
+    # (``roles/rollout/serving/weights.py::EngineControl.finish``), so a hit never reuses KV computed under older
+    # weights. The in-process ``VLLMRollout`` has no such reset and refuses it (``build_vllm_rollout``).
+    enable_prefix_caching: bool = field(default=False, kw_only=True)
+    # Rollout weight precision for the served GRPO engines (`ROLLOUT_QUANTIZATIONS`, `roles/rollout/vllm_quantization.py`):
+    # a vLLM online FP8 scheme keeping MoE routers, the vision tower and the LM head in BF16; the trainer still publishes
+    # BF16, and every publication re-quantizes. The in-process rollout refuses it (`build_vllm_rollout`).
+    quantization: str = field(default="none", kw_only=True)
     # vLLM expert parallelism is opt-in because dense models do not need it. The exact released
     # Qwen3-VL-MoE presets use independent single-rank rollout replicas and leave it disabled to
     # avoid the larger sampled-action score drift measured with tensor/expert-parallel rollout execution.
@@ -551,6 +684,9 @@ class RolloutConfig:
     # vLLM weight loader, auto|dummy. dummy skips the checkpoint read, and the rollout then refuses to
     # sample until a weight publication commits.
     load_format: str = "auto"
+    # IPC implementation: "ipc" requests the native vLLM receiver; None keeps the legacy loader.
+    # Served GRPO always uses native IPC on the receiving engine. Placement determines network transport.
+    weight_transfer_backend: str | None = None
     enforce_eager: bool = True
     # vLLM sleep level for the colocated hand-off cycle. Level 1 keeps a host copy of the
     # engine weights; level 2 drops them and is appropriate only when the next full weight sync
@@ -590,6 +726,13 @@ class RolloutConfig:
     # ``enforce_eager=False``. Empty means unset: Hydra applies a dict override by merging, and
     # OmegaConf cannot merge into a None node.
     compilation_config: dict[str, Any] = field(default_factory=dict)
+    # ``speculative_config`` is vLLM's SpeculativeConfig as a mapping, e.g.
+    # ``{"method": "dspark", "model": "/path/to/draft", "num_speculative_tokens": 7}``. Empty disables
+    # speculative decoding. Verification keeps tokens distributed as the target samples them (up to
+    # kernel numerics), so the draft changes throughput, not the policy. A separate draft checkpoint
+    # (``model``) is frozen, reloaded from disk after each level-2 wake, and needs ``load_format=auto``;
+    # level 2 refuses a draft inside the target checkpoint and a quantized or MLA draft (`VLLMRollout`).
+    speculative_config: dict[str, Any] = field(default_factory=dict)
     # ``async_scheduling`` overlaps scheduling of the next engine step with the current step's GPU work.
     async_scheduling: bool | None = None
     # ``max_num_seqs`` caps the sequences one engine runs concurrently; it also bounds CUDA-graph capture sizes.
@@ -617,10 +760,40 @@ class RolloutConfig:
     # the backends share the same sampling convention.
     top_k: int = -1  # <= 0 disables top-k filtering (HF spells that None, vLLM -1)
     repetition_penalty: float = 1.0  # 1.0 == no penalty
+    # vLLM stop strings and whether the matched string stays in the returned text. Unlike the knobs above
+    # these are emitted only when set, so the persisted rollout identity of every run without them is
+    # unchanged; the HF mapping refuses them rather than silently sampling a different length.
+    stop: list[str] | None = None
+    include_stop_str_in_output: bool | None = None
 
     def __post_init__(self) -> None:
+        if self.chunk_size is not None and (type(self.chunk_size) is not int or self.chunk_size < 0):
+            raise ValueError("rollout.chunk_size must be a non-negative integer")
+        if self.stop is not None:
+            if isinstance(self.stop, str) or not isinstance(self.stop, Sequence) or not self.stop:
+                raise TypeError(f"rollout.stop must be a non-empty list of strings or None, got {self.stop!r}")
+            if any(not isinstance(item, str) or not item for item in self.stop):
+                raise TypeError(f"rollout.stop entries must be non-empty strings, got {list(self.stop)!r}")
+            self.stop = list(self.stop)
+        if self.include_stop_str_in_output is not None:
+            if not isinstance(self.include_stop_str_in_output, bool):
+                raise TypeError(
+                    f"rollout.include_stop_str_in_output must be a bool or None, got {self.include_stop_str_in_output!r}"
+                )
+            if self.stop is None:
+                raise ValueError("rollout.include_stop_str_in_output is set but rollout.stop is not")
         if self.load_format not in ("auto", "dummy"):
             raise ValueError(f"rollout.load_format must be auto|dummy, got {self.load_format!r}")
+        if self.kv_cache_dtype not in ROLLOUT_KV_CACHE_DTYPES:
+            raise ValueError(
+                f"rollout.kv_cache_dtype must be one of {ROLLOUT_KV_CACHE_DTYPES}, got {self.kv_cache_dtype!r}"
+            )
+        if self.quantization not in ROLLOUT_QUANTIZATIONS:
+            raise ValueError(f"rollout.quantization must be one of {ROLLOUT_QUANTIZATIONS}, got {self.quantization!r}")
+        if type(self.enable_prefix_caching) is not bool:
+            raise TypeError(f"rollout.enable_prefix_caching must be a bool, got {self.enable_prefix_caching!r}")
+        if self.weight_transfer_backend not in (None, "ipc"):
+            raise ValueError("rollout.weight_transfer_backend must be None|'ipc'")
         if isinstance(self.sleep_level, bool) or not isinstance(self.sleep_level, int):
             raise TypeError(f"rollout.sleep_level must be a non-bool integer, got {self.sleep_level!r}")
         if self.sleep_level not in (1, 2):
@@ -679,6 +852,50 @@ class RolloutConfig:
                     f"rollout.compilation_config keys must be non-empty strings, got {list(compilation_config)!r}"
                 )
             self.compilation_config = compilation_config
+        if not isinstance(self.speculative_config, Mapping):
+            raise TypeError(
+                f"rollout.speculative_config must be a mapping of vLLM SpeculativeConfig fields, got {self.speculative_config!r}"
+            )
+        speculative_config = _normalize_factory_kwargs(self.speculative_config) if self.speculative_config else {}
+        if any(not isinstance(key, str) or not key for key in speculative_config):
+            raise TypeError(
+                f"rollout.speculative_config keys must be non-empty strings, got {list(speculative_config)!r}"
+            )
+        if speculative_config.get("model") is not None and (
+            not isinstance(speculative_config["model"], str) or not speculative_config["model"]
+        ):
+            raise TypeError(
+                "rollout.speculative_config.model must be a non-empty string (a draft checkpoint path or repository "
+                f"ID), got {speculative_config['model']!r}"
+            )
+        if speculative_config.get("model") and self.load_format == "dummy":
+            # vLLM builds the draft with the target's load format (read in vLLM 0.30.0's DSpark loader). A dummy-built
+            # draft never reads its checkpoint, so vLLM aliases the target's embedding and LM head into it, and a
+            # later draft reload would write the draft's own into the target's instead of undoing that.
+            raise ValueError(
+                "rollout.speculative_config.model (a separate draft checkpoint) needs rollout.load_format=auto: "
+                "with load_format=dummy vLLM builds the draft without its checkpoint and replaces its embedding "
+                "and LM head with the target's"
+            )
+        # Only the mode name NONE disables capture: vLLM reads a missing or None cudagraph_mode as unset and
+        # applies its default (FULL_AND_PIECEWISE).
+        cudagraph_mode = self.compilation_config.get("cudagraph_mode")
+        captures_cuda_graphs = not self.enforce_eager and not (
+            isinstance(cudagraph_mode, str) and cudagraph_mode.upper() == "NONE"
+        )
+        if (
+            effective_speculative_method(speculative_config) == "dspark"
+            and speculative_config.get("num_speculative_tokens_per_batch_size") is not None
+            and captures_cuda_graphs
+        ):
+            # Measured in served GRPO on GB300 (vLLM 0.30.0, V2 model runner): the engine fails with an
+            # illegal memory access once batch-size-dependent draft lengths meet captured CUDA graphs.
+            raise ValueError(
+                "rollout.speculative_config.num_speculative_tokens_per_batch_size with method=dspark fails under "
+                "CUDA graphs in vLLM 0.30.0: use a fixed num_speculative_tokens, rollout.enforce_eager=True, or "
+                "rollout.compilation_config.cudagraph_mode=NONE"
+            )
+        self.speculative_config = speculative_config
         if self.async_scheduling is not None and not isinstance(self.async_scheduling, bool):
             raise TypeError(f"rollout.async_scheduling must be None or a bool, got {self.async_scheduling!r}")
         if not isinstance(self.custom_all_reduce, bool):
@@ -696,6 +913,34 @@ class RolloutConfig:
                 raise TypeError(f"rollout.{field_name} must be None or a non-bool integer, got {value!r}")
             if value < 1:
                 raise ValueError(f"rollout.{field_name} must be >= 1, got {value!r}")
+
+
+@dataclass
+class GRPORolloutConfig(RolloutConfig):
+    """Single-turn GRPO uses the run-owned vLLM service for training and validation."""
+
+    # A deployment file can supply the runtime image, model directory, nodes per replica and ports.
+    service_config: str | None = field(default=None, kw_only=True)
+    # Opt-in suffix-first drafting on DSpark engines (vLLM 0.30.0 V2 model runner): a request whose context ends
+    # in a 4- to 8-gram seen earlier in its own history or in another rollout of the same prompt drafts that
+    # n-gram's continuation with a point-mass draft distribution instead of DSpark's draft; other requests keep
+    # DSpark. Exact like any probabilistic verification. Requires method=dspark,
+    # draft_sample_method=probabilistic, rejection_sample_method=block, fixed num_speculative_tokens and no
+    # adaptive verification (``roles/rollout/serving/suffix_first``).
+    suffix_first_speculation: bool = field(default=False, kw_only=True)
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if type(self.suffix_first_speculation) is not bool:
+            raise ValueError("rollout.suffix_first_speculation must be a bool")
+        if self.suffix_first_speculation:
+            require_suffix_first_speculation(
+                self.speculative_config,
+                self.max_num_seqs,
+                setting="rollout.suffix_first_speculation",
+                source="rollout.speculative_config",
+                seqs_field="rollout.max_num_seqs",
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -869,11 +1114,14 @@ class CheckpointStoreConfig:
     """
 
     backend: str = "local"
-    bucket: str = "<checkpoint-experiments-bucket>"
+    bucket: str = "bucket"
     credentials: str = "credentials/<credential>.secret"
     prefix: str = ""
+    dcp_load_dedup: bool = False
 
     def __post_init__(self) -> None:
+        if self.dcp_load_dedup and self.backend != "object_store":
+            raise ValueError("checkpoint_store.dcp_load_dedup requires object_store")
         if self.backend not in ("local", "object_store"):
             raise ValueError(f"checkpoint_store.backend must be 'local' or 'object_store', got {self.backend!r}")
         for field_name in ("bucket", "credentials", "prefix"):
@@ -885,10 +1133,10 @@ class CheckpointStoreConfig:
 @dataclass
 class CheckpointUploadConfig:
     """Post-save checkpoint upload (cosmos-rl `save_to_object_store` parity). When
-    enabled, rank 0 pushes each just-saved iter dir to `s3://<bucket>/<prefix>/iter_*/`
-    on the checkpoint write job (idempotent; failure is a warning, never kills
-    ordinary cadence training) and drops a `.uploaded` marker that gates optimizer and
-    whole-model pruning. Full-checkpoint validation completion is strict and remains
+    enabled, rank 0 pushes every file of each just-saved iter dir to `s3://<bucket>/<prefix>/iter_*/`
+    on the checkpoint write job (no same-size skip; failure is a warning, never kills
+    ordinary cadence training) and then drops a `.uploaded` marker bound to that destination,
+    which alone releases optimizer and whole-model pruning. Full-checkpoint validation completion is strict and remains
     publication-pending until the same archive operation succeeds. Checkpoint-free validation
     has no publication phase, while partial-artifact upload keeps ordinary best-effort semantics.
 
@@ -899,7 +1147,7 @@ class CheckpointUploadConfig:
     which is exactly the reference-experiment bucket structure eval tooling expects."""
 
     enabled: bool = False
-    bucket: str = "<checkpoint-experiments-bucket>"
+    bucket: str = "bucket"
     credentials: str = "credentials/<credential>.secret"
     prefix: str = ""
 
@@ -941,7 +1189,7 @@ class DatasetConfig:
     # this. (They previously did not: a builder silently replaced `prompt_column` while
     # `response_column` beside it stayed live, with nothing to tell them apart.)
     #
-    # Resolved with `cosmos_framework.utils.serialization.load_callable`, so it crosses to Ray actors as a
+    # Resolved with `imaginaire.serialization.load_callable`, so it crosses to Ray actors as a
     # string -- the same requirement `--config` already imposes on the recipe module.
     #
     # There is deliberately NO system_prompt (or user_suffix, or few_shot_k) field. Config expresses
@@ -962,10 +1210,34 @@ class DatasetConfig:
     # the example's call sites, which is how a parity report came to quote numbers taken with the
     # other prompt. See that constant's comment.
 
+    # Full-checkpoint prompt continuation: auto restores supported same-topology sources, strict
+    # requires them, off explicitly restarts the source. This does not restore rollout-engine RNG.
+    cursor_resume: str = CURSOR_RESUME_AUTO
+    # JSONL columns projected under each item's ``dataset_row`` mapping, the same contract as
+    # ``PPODatasetConfig.metadata_columns`` (e.g. a routing key). Empty keeps the plain JSONL loader and
+    # the source identity of runs that never set it.
+    metadata_columns: list[str] = field(default_factory=list)
+
     def __post_init__(self) -> None:
         self.factory_kwargs = _normalize_factory_kwargs(self.factory_kwargs)
         if self.factory_kwargs and not self.factory:
             raise ValueError("rl.data.factory_kwargs requires rl.data.factory")
+        metadata_columns: object = self.metadata_columns
+        if type(metadata_columns) is not list:
+            # Lazy, as in `PPODatasetConfig`: only an OmegaConf-built config carries a ListConfig here.
+            from omegaconf import OmegaConf
+
+            if OmegaConf.is_list(metadata_columns):
+                metadata_columns = OmegaConf.to_container(metadata_columns, resolve=True)
+        if type(metadata_columns) is not list:
+            raise TypeError(f"rl.data.metadata_columns must be a list, got {type(metadata_columns).__name__}")
+        self.metadata_columns = list(
+            normalize_prompt_metadata_columns(
+                metadata_columns, configured_columns=(self.prompt_column, self.response_column)
+            )
+        )
+        if self.metadata_columns and not self.path:
+            raise ValueError("rl.data.metadata_columns is supported for rl.data.path (JSONL) sources only")
         selected = [
             name for name, value in (("path", self.path), ("name", self.name), ("factory", self.factory)) if value
         ]
@@ -1021,6 +1293,8 @@ class DatasetConfig:
             raise ValueError("rl.data.prompt_column/response_column/shuffle require rl.data.path/name/factory")
         if not self.name and (self.subset or self.split != "train"):
             raise ValueError("rl.data.subset and a non-default split require rl.data.name")
+        if self.cursor_resume not in CURSOR_RESUME_MODES:
+            raise ValueError(f"cursor_resume must be 'auto', 'strict', or 'off', got {self.cursor_resume!r}")
         for field_name in ("cursor_offset", "cursor_shards"):
             value = getattr(self, field_name)
             if isinstance(value, bool) or not isinstance(value, int):
@@ -1271,7 +1545,10 @@ class RunConfig:
     # always write the full plan (multi-role boundary / `save_full`), so their config validation refuses "run"
     # (`require_full_emergency_plan`) instead of ignoring it.
     emergency_checkpoint_components: str = "full"
-    # save_async: consolidated only — disk write on a background thread (the entry finalizes on exit).
+    # save_async: the save may overlap training. Consolidated format: the rank-0 disk write runs on a background
+    # thread (the entry finalizes on exit). With rl.trainer_backend="framework" it also selects the framework's
+    # background shard writer for the DCP components (a writer process per rank, pinned staging); posttrain's control
+    # files and pointer are committed once every rank's write has reported (checkpoint reference, "storage engine").
     save_async: bool = True
     # keep_optim_last: None lets the checkpoint manager choose a backend-aware default; an integer
     # prunes optimizer state from all but the newest N iter dirs (0 = keep all).
@@ -1382,8 +1659,15 @@ def require_full_emergency_plan(rl: Any, *, algorithm: str, reason: str) -> None
 PRECISION_DTYPES: tuple[str, ...] = ("float32", "bfloat16", "float16")
 """Dtype names accepted by the `HFRunConfig` precision fields (cosmos-rl's same three choices)."""
 
-PRECISION_MODES: tuple[str, ...] = ("fsdp", "autocast")
-"""How the compute dtype reaches the forward: the FSDP2 MixedPrecisionPolicy parameter cast, or torch.autocast."""
+PRECISION_MODES: tuple[str, ...] = ("fsdp", "autocast", "fsdp_autocast")
+"""How the compute dtype reaches the forward: the FSDP2 MixedPrecisionPolicy parameter cast, torch.autocast, or
+both (the parameter cast plus autocast around the forward)."""
+
+PARAMETER_CAST_PRECISION_MODES: frozenset[str] = frozenset({"fsdp", "fsdp_autocast"})
+"""Modes whose FSDP2 MixedPrecisionPolicy all-gathers parameters in, and casts forward inputs to, `param_dtype`."""
+
+AUTOCAST_PRECISION_MODES: frozenset[str] = frozenset({"autocast", "fsdp_autocast"})
+"""Modes that run the forward under `torch.autocast(param_dtype)`."""
 
 
 @dataclass
@@ -1420,14 +1704,18 @@ class HFRunConfig(RunConfig):
     is the correct failure. `GRPOConfig` subclasses this; `OPDConfig` inherits it through `GRPOConfig`.
 
     A third, orthogonal knob says HOW the compute dtype is delivered: `mixed_precision_mode` — "fsdp"
-    (the MixedPrecisionPolicy parameter cast, default) or "autocast" (`torch.autocast(param_dtype)`
-    around the forward with parameters left in `master_dtype`, what HF `TrainingArguments(bf16=True)` does).
+    (the MixedPrecisionPolicy parameter cast, default), "autocast" (`torch.autocast(param_dtype)`
+    around the forward with parameters left in `master_dtype`, what HF `TrainingArguments(bf16=True)` does),
+    or "fsdp_autocast" (both: the parameter cast and forward-input cast, and autocast around the forward,
+    verl's FSDP2 engine recipe).
 
     EVERY FIELD DEFAULTS TO `""` — meaning "resolve from the deprecated `model_hf` fields", so this
     class is a pure schema addition with no behavioural change until a recipe opts in. The
     resolution chain itself lives in ONE place, `config/build.py::resolve_precision`, so the
     fallbacks and the deprecation warning cannot drift between call sites.
     """
+
+    trainer_backend: str = "posttrain"
 
     # "" ⇒ inherit the deprecated `model_hf.dtype`. The forward/backward compute dtype.
     param_dtype: str = ""
@@ -1445,12 +1733,17 @@ class HFRunConfig(RunConfig):
     # "" ⇒ "fsdp". How `param_dtype` reaches the forward. "fsdp": the FSDP2 MixedPrecisionPolicy cast
     # (needs an FSDP wrap whenever master_dtype != param_dtype). "autocast": parameters stay in
     # master_dtype and the forward runs under torch.autocast(param_dtype) at every world size, wrapped
-    # or not. Not supported by the native backend, whose builders deliver the compute dtype only
-    # through their own FSDP cast; float16 autocast is refused because the trainer has no GradScaler.
+    # or not. "fsdp_autocast": the "fsdp" cast (all-gathering param_dtype parameters, casting forward
+    # inputs) AND torch.autocast(param_dtype) around the forward, so it needs the FSDP wrap as "fsdp"
+    # does. Only "fsdp" is supported by the native backend, whose builders deliver the compute dtype
+    # only through their own FSDP cast; float16 with autocast is refused because the trainer has no
+    # GradScaler.
     mixed_precision_mode: str = ""
 
     def __post_init__(self) -> None:
         super().__post_init__()
+        if self.trainer_backend not in {"posttrain", "framework"}:
+            raise ValueError("rl.trainer_backend must be 'posttrain' or 'framework'")
         for name in ("param_dtype", "master_dtype", "reduce_dtype", "transfer_dtype"):
             value = getattr(self, name)
             if value and value not in PRECISION_DTYPES:
@@ -1466,6 +1759,50 @@ class HFRunConfig(RunConfig):
                 f"rl.mixed_precision_mode={self.mixed_precision_mode!r} must be one of {PRECISION_MODES} "
                 f"(or '' for 'fsdp')"
             )
+
+
+@dataclass
+class RewardRequestSchedulingConfig:
+    """Per-actor request admission for providers that explicitly use the scheduler.
+
+    This is an execution bound, independent of statistical reward group size.
+    It does not opt arbitrary local or whole-group providers into threading.
+    """
+
+    max_concurrency: int = 1
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.max_concurrency, bool)
+            or not isinstance(self.max_concurrency, int)
+            or not 1 <= self.max_concurrency <= 32
+        ):
+            raise ValueError("reward request max_concurrency must be an integer in [1,32]")
+
+
+@dataclass
+class ImageRewardGatewayConfig:
+    """Synchronous scalar image scorer using the chat-completions wire protocol."""
+
+    model: str = ""
+    pixel_quantization: str = "round"
+    score_divisor: float = 1.0
+    response_model: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.model, str) or self.model != self.model.strip():
+            raise ValueError("image reward gateway model must be a trimmed string; empty disables the gateway")
+        if not isinstance(self.response_model, str) or self.response_model != self.response_model.strip():
+            raise ValueError("image reward gateway response_model must be a trimmed string")
+        if self.response_model and not self.model:
+            raise ValueError("image reward gateway response_model requires a request model")
+        if self.pixel_quantization not in ("round", "truncate"):
+            raise ValueError("image reward pixel_quantization must be 'round' or 'truncate'")
+        if not self.model and self.pixel_quantization != "round":
+            raise ValueError("image reward truncation requires a gateway model")
+        self.score_divisor = _normalize_finite_real(self.score_divisor, field_name="image gateway score_divisor")
+        if self.score_divisor <= 0 or (not self.model and self.score_divisor != 1):
+            raise ValueError("image gateway score_divisor must be positive and requires a model when non-unit")
 
 
 @dataclass
@@ -1492,8 +1829,24 @@ class VideoRewardConfig:
     reward_clip_min: float = -5.0
     reward_clip_max: float = 5.0
     scale: float = 1.0
+    # Kept in the shared media schema so config reconstruction through the video
+    # default preserves the image-only transport. NFT rejects this for video.
+    # A concrete default also lets Hydra merge nested CLI overrides (optional
+    # structured configs set to None cannot be merged by the current loader).
+    image_gateway: ImageRewardGatewayConfig = field(default_factory=ImageRewardGatewayConfig)
+    # Concrete for Hydra nested overrides. Only adapters explicitly using the
+    # request scheduler consume this; group-native/local judges keep their contract.
+    request_scheduling: RewardRequestSchedulingConfig = field(default_factory=RewardRequestSchedulingConfig)
 
     def __post_init__(self) -> None:
+        if isinstance(self.request_scheduling, Mapping):
+            self.request_scheduling = RewardRequestSchedulingConfig(**self.request_scheduling)
+        elif not isinstance(self.request_scheduling, RewardRequestSchedulingConfig):
+            raise TypeError("request_scheduling must be a RewardRequestSchedulingConfig")
+        if isinstance(self.image_gateway, Mapping):
+            self.image_gateway = ImageRewardGatewayConfig(**self.image_gateway)
+        elif not isinstance(self.image_gateway, ImageRewardGatewayConfig):
+            raise TypeError("image_gateway must be an ImageRewardGatewayConfig")
         safe_name = re.fullmatch(r"[a-z][a-z0-9_]*", self.provider_name)
         if safe_name is None:
             raise ValueError(f"video reward provider_name must match '[a-z][a-z0-9_]*', got {self.provider_name!r}")
@@ -1551,6 +1904,13 @@ class ImageRewardConfig(VideoRewardConfig):
     reward_clip_max: float = 50.0
 
 
+def reward_environment(config: VideoRewardConfig) -> tuple[str, ...]:
+    """Actor environment required by the selected decoded-media transport."""
+    if config.image_gateway.model:
+        return ("REMOTE_REWARD_CHAT_URL", "REMOTE_REWARD_TOKEN")
+    return ("REMOTE_REWARD_ENQUEUE_URL", "REMOTE_REWARD_FETCH_URL", "REMOTE_REWARD_TOKEN")
+
+
 VIDEO_REWARD_REVISION_REQUIRED = "REQUIRED_DEPLOYMENT_REVISION"
 """Explicit recipe sentinel: operators must supply the immutable deployed scorer revision."""
 
@@ -1589,6 +1949,47 @@ class WFMLRSchedulerConfig:
 
 
 @dataclass
+class GradientMonitorConfig:
+    """Lightweight trainable-parameter and gradient stability telemetry."""
+
+    enabled: bool = False
+    every_n: int = 1
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise TypeError(f"gradient monitor enabled must be a bool, got {self.enabled!r}")
+        if isinstance(self.every_n, bool) or not isinstance(self.every_n, int) or self.every_n < 1:
+            raise ValueError(f"gradient monitor every_n must be a positive integer, got {self.every_n!r}")
+
+
+@dataclass
+class NFTVisualizationConfig:
+    """Bounded decoded-image previews forwarded to the control-plane W&B writer."""
+
+    enabled: bool = False
+    every_n: int = 10
+    prompt_groups: int = 8
+    samples_per_prompt: int = 2
+    jpeg_quality: int = 90
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise TypeError(f"NFT visualization enabled must be a bool, got {self.enabled!r}")
+        for name in ("every_n", "prompt_groups"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"NFT visualization {name} must be a positive integer, got {value!r}")
+        if self.samples_per_prompt not in (1, 2):
+            raise ValueError("NFT visualization samples_per_prompt must be 1 or 2")
+        if (
+            isinstance(self.jpeg_quality, bool)
+            or not isinstance(self.jpeg_quality, int)
+            or not 1 <= self.jpeg_quality <= 100
+        ):
+            raise ValueError("NFT visualization jpeg_quality must be an integer in [1,100]")
+
+
+@dataclass
 class NFTConfig(RunConfig):
     """`config.rl` for synchronous, colocated Cosmos3 online DiffusionNFT."""
 
@@ -1600,6 +2001,14 @@ class NFTConfig(RunConfig):
     r_map: str = "linear"  # "linear" | "sigmoid"
     r_tau: float = 0.5
     uniform_timestep: bool = False
+    loss_type: Literal["adaptive", "velocity"] = "adaptive"
+    prediction_mode: Literal["snapshot", "detached_policy"] = "snapshot"
+    batch: NFTBatchConfig = field(default_factory=NFTBatchConfig)
+    advantage_correction: int = 1
+    # Historical ``std_full_epoch`` means one std over the current global
+    # update, while prompt-group means remain independent.
+    advantage_std_type: Literal["std_per_group", "std_full_epoch"] = "std_per_group"
+    init_source: Literal["net", "net_ema"] = "net"
     modality: Literal["image", "video"] = "video"
     # Media type and qualified recipe identity are separate contracts. The native
     # video path has no named profile; image recipes select one explicitly.
@@ -1620,6 +2029,11 @@ class NFTConfig(RunConfig):
     # The native default gives every source row a new sample. The qualified T2I
     # comparison recipe intentionally reuses one rank-local seed across its GA window.
     rollout_seed_clock: Literal["optimizer_step", "source_row"] = "source_row"
+    # Exact resume from a checkpoint whose continuation identity (objective, rollout, reward
+    # scoring, advantage) differs or is missing: "reject" fails before any state is installed;
+    # "allow" keeps the checkpoint's optimizer and training state, logs the differences and
+    # records them in later checkpoints. Every other resume contract still applies.
+    continuation_changes: Literal["reject", "allow"] = "reject"
     save_async: bool = True
     keep_optim_last: int | None = None
     keep_model_last: int = 0
@@ -1627,12 +2041,16 @@ class NFTConfig(RunConfig):
     old: OldPolicyConfig = field(default_factory=OldPolicyConfig)
     ref: RefConfig = field(default_factory=lambda: RefConfig(build_ref=True, update_every=0))
     scheduler: WFMLRSchedulerConfig = field(default_factory=WFMLRSchedulerConfig)
+    gradient_monitor: GradientMonitorConfig = field(default_factory=GradientMonitorConfig)
+    visualization: NFTVisualizationConfig = field(default_factory=NFTVisualizationConfig)
     reward: VideoRewardConfig = field(
         default_factory=lambda: VideoRewardConfig(provider_revision=VIDEO_REWARD_REVISION_REQUIRED)
     )
 
     def __post_init__(self) -> None:
         super().__post_init__()
+        if self.optimizer.checkpoint_master_weights:
+            raise ValueError("nft optimizer.checkpoint_master_weights is not supported by the diffusion trainer")
         if not math.isfinite(self.beta) or self.beta <= 0:
             raise ValueError(f"nft beta must be finite and > 0, got {self.beta}")
         if not math.isfinite(self.kl_beta) or self.kl_beta < 0:
@@ -1659,6 +2077,14 @@ class NFTConfig(RunConfig):
         # discriminator; restore the image subtype before runtime validation.
         if self.modality == "image" and type(self.reward) is VideoRewardConfig:
             self.reward = ImageRewardConfig(**asdict(self.reward))
+        if isinstance(self.gradient_monitor, Mapping):
+            self.gradient_monitor = GradientMonitorConfig(**self.gradient_monitor)
+        elif not isinstance(self.gradient_monitor, GradientMonitorConfig):
+            raise TypeError("nft gradient_monitor must be a GradientMonitorConfig")
+        if isinstance(self.visualization, Mapping):
+            self.visualization = NFTVisualizationConfig(**self.visualization)
+        elif not isinstance(self.visualization, NFTVisualizationConfig):
+            raise TypeError("nft visualization must be an NFTVisualizationConfig")
         if self.group_size < 2:
             raise ValueError(f"nft group_size must be >= 2, got {self.group_size}")
         if self.sample_steps < 1:
@@ -1673,6 +2099,8 @@ class NFTConfig(RunConfig):
             raise ValueError(
                 f"nft rollout_seed_clock must be 'optimizer_step' or 'source_row', got {self.rollout_seed_clock!r}"
             )
+        if self.continuation_changes not in ("reject", "allow"):
+            raise ValueError(f"nft continuation_changes must be 'reject' or 'allow', got {self.continuation_changes!r}")
         if isinstance(self.init_keys_to_skip_loading, (str, bytes)) or not isinstance(
             self.init_keys_to_skip_loading, Sequence
         ):
@@ -1682,10 +2110,26 @@ class NFTConfig(RunConfig):
             raise TypeError("nft init_keys_to_skip_loading must be a list of non-empty strings")
         if len(self.init_keys_to_skip_loading) != len(set(self.init_keys_to_skip_loading)):
             raise ValueError("nft init_keys_to_skip_loading must not contain duplicate keys")
-        if not self.old.build_old:
-            raise ValueError("online NFT requires rl.old.build_old=True")
-        if self.old.update_every < 1:
-            raise ValueError(f"online NFT requires rl.old.update_every >= 1, got {self.old.update_every}")
+        self.batch.__post_init__()
+        if self.batch.ranks_per_group and self.grad_accum != 1:
+            raise ValueError("explicit NFT batching owns one optimizer window; rl.grad_accum must be 1")
+        if self.loss_type not in ("adaptive", "velocity"):
+            raise ValueError("NFT loss_type must be adaptive or velocity")
+        if self.prediction_mode not in ("snapshot", "detached_policy"):
+            raise ValueError("NFT prediction_mode must be snapshot or detached_policy")
+        if type(self.advantage_correction) is not int or self.advantage_correction not in (0, 1):
+            raise ValueError("NFT advantage_correction must be 0 or 1")
+        if self.advantage_std_type not in ("std_per_group", "std_full_epoch"):
+            raise ValueError("NFT advantage_std_type must be std_per_group or std_full_epoch")
+        if self.init_source not in ("net", "net_ema"):
+            raise ValueError("NFT init_source must be net or net_ema")
+        if self.prediction_mode == "snapshot":
+            if not self.old.build_old:
+                raise ValueError("online NFT requires rl.old.build_old=True")
+            if self.old.update_every < 1:
+                raise ValueError(f"online NFT requires rl.old.update_every >= 1, got {self.old.update_every}")
+        elif self.old.build_old or self.old.update_every != 0 or self.loss_type != "velocity":
+            raise ValueError("detached-policy NFT requires velocity loss and old build/update disabled")
         if self.ref.update_every != 0:
             raise ValueError("online NFT keeps the KL reference frozen; rl.ref.update_every must be 0")
         if self.kl_beta == 0 and self.ref.build_ref:
@@ -1724,6 +2168,8 @@ class DPOConfig(RunConfig):
 
     def __post_init__(self) -> None:
         super().__post_init__()
+        if self.optimizer.checkpoint_master_weights:
+            raise ValueError("dpo optimizer.checkpoint_master_weights is not supported by the diffusion trainer")
         if self.beta <= 0:
             raise ValueError(f"dpo beta must be > 0, got {self.beta}")
         if isinstance(self.init_keys_to_skip_loading, (str, bytes)) or not isinstance(
@@ -1787,8 +2233,10 @@ class DataPoolConfig:
     cpu_min_bytes: int = 32 * 1024 * 1024
 
     def __post_init__(self) -> None:
-        if self.data_plane not in ("bulk_store", "ray_nixl_pool"):
-            raise ValueError(f"data_pool.data_plane must be bulk_store|ray_nixl_pool, got {self.data_plane!r}")
+        if self.data_plane not in ("bulk_store", "ray_nixl_pool", "driver_planned"):
+            raise ValueError(
+                f"data_pool.data_plane must be bulk_store|ray_nixl_pool|driver_planned, got {self.data_plane!r}"
+            )
         for field_name in (
             "page_bytes",
             "cuda_capacity_bytes",
@@ -1820,6 +2268,9 @@ class DataPoolConfig:
 # `policy_info["rollout_routed_experts"]`, the packer aligns it to the policy batch and the MoE
 # adapter pins every forward of that batch to it.
 ROUTING_REPLAY_MODES: frozenset[str] = frozenset({"off", "rollout"})
+# Accepted `GRPOConfig.trajectory_selection` and `trajectory_filter` values (agent GRPO; see the fields).
+TRAJECTORY_SELECTIONS: tuple[str, ...] = ("all", "longest")
+TRAJECTORY_FILTER_REASONS: tuple[str, ...] = ("timeout", "env_setup_failed", "invalid_tokens")
 
 
 @dataclass
@@ -1891,6 +2342,108 @@ class ScoreCenteringConfig:
             )
 
 
+GRPO_ALGORITHMS: tuple[str, ...] = ("grpo", "dr_grpo", "gspo")
+
+# The orderings GRPO's single global train batch accepts; "episode_shuffle" and "lpt" belong to the
+# AlpaGym and agent loops, which size their own windows. Both budgeted orders require a
+# TOKEN_SUM objective (entrypoints/grpo.py::require_composition_invariant_reduction); LanguageNFTConfig
+# refuses them, since its objective needs a fixed global row count per microstep.
+_GRPO_TRAIN_ORDERS: tuple[str, ...] = ("canonical", "length_snake", "lpt_token_budget", "token_pack")
+
+
+def resolve_grpo_train_order(train_order: str | None, balance_train_samples: bool) -> str:
+    """``train_order`` if set, else the ordering the deprecated ``balance_train_samples`` flag spells."""
+    if train_order is not None:
+        return train_order
+    return "length_snake" if balance_train_samples else "canonical"
+
+
+MAX_WEIGHT_STALENESS = 4
+
+
+def validate_max_weight_staleness(value: object, name: str = "max_weight_staleness") -> int:
+    """Validate dequeue staleness bound: ``-1`` (unbounded fully async), ``0`` (sync), or ``1..MAX_WEIGHT_STALENESS``."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer, got {value!r}")
+    if value != -1 and not 0 <= value <= MAX_WEIGHT_STALENESS:
+        raise ValueError(f"{name} must be -1 (unbounded), 0 (synchronous), or 1..{MAX_WEIGHT_STALENESS}, got {value}")
+    return value
+
+
+def validate_max_weight_version_span(value: object, name: str = "max_weight_version_span") -> int:
+    """Validate Proxy in-flight weight version span limit: ``-1`` (never abort), ``0`` (sync), or positive integer.
+
+    Bounds one trajectory's version span (``newest - oldest`` generation version), not its lag behind the trainer.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer, got {value!r}")
+    if value < -1:
+        raise ValueError(f"{name} must be -1 (never abort), 0 (synchronous), or a positive integer, got {value}")
+    return value
+
+
+def resolve_max_weight_version_span(
+    max_weight_staleness: int,
+    max_weight_version_span: int | None,
+    name: str = "max_weight_version_span",
+) -> int:
+    """Resolve optional ``max_weight_version_span``: ``None`` -> ``0`` (sync) or ``-1`` (async, never abort).
+
+    Bounds one trajectory's version span (``newest - oldest`` generation version), not its dequeue lag behind the trainer.
+    """
+    if max_weight_version_span is None:
+        return 0 if max_weight_staleness == 0 else -1
+    resolved = validate_max_weight_version_span(max_weight_version_span, name)
+    if max_weight_staleness == 0 and resolved != 0:
+        raise ValueError(f"{name}={resolved} requires max_weight_staleness != 0")
+    return resolved
+
+
+def require_supported_max_weight_version_span(
+    max_weight_staleness: int,
+    max_weight_version_span: int | None,
+    name: str = "max_weight_version_span",
+) -> int:
+    """Validate and resolve ``max_weight_version_span``, refusing explicit non-negative limits in async mode until enforced."""
+    resolved = resolve_max_weight_version_span(max_weight_staleness, max_weight_version_span, name)
+    if max_weight_staleness != 0 and resolved >= 0:
+        raise ValueError(
+            f"{name}={max_weight_version_span} is not yet enforced by the rollout proxy; "
+            f"leave {name} unset or -1 when max_weight_staleness != 0"
+        )
+    return resolved
+
+
+def require_static_tp_rollout(rollout: RolloutConfig | None, tp: int, setting: str) -> None:
+    """Check recipe-owned engine options; the serving runtime checks its own CLI arguments."""
+    if tp <= 1:
+        raise ValueError(f"{setting} requires runtime.tensor_parallel_size > 1")
+    if getattr(rollout, "enable_expert_parallel", False) or getattr(rollout, "quantization", "none") != "none":
+        raise ValueError(f"{setting} requires static TP without rollout.enable_expert_parallel or rollout.quantization")
+
+
+def require_weight_update_mode(
+    mode: str | None,
+    *,
+    async_enabled: bool,
+    allow_unset: bool = False,
+    context: str = "service_config",
+) -> str:
+    """Enforce ``proxy.weight_update_mode == 'retract'`` iff async collection is enabled."""
+    if async_enabled:
+        if mode is None and allow_unset:
+            return "retract"
+        if mode != "retract":
+            expected = "'retract' (or unset)" if allow_unset else "'retract'"
+            raise ValueError(f"async mode requires proxy.weight_update_mode={expected} in {context}, got {mode!r}")
+        return "retract"
+    if mode == "retract":
+        raise ValueError(
+            f"proxy.weight_update_mode='retract' in {context} requires max_weight_staleness != 0 on disaggregated GPUs"
+        )
+    return "session_drain" if mode is None else mode
+
+
 @dataclass
 class GRPOConfig(HFRunConfig):
     """`config.rl` for online GRPO (LLM/VLM), over the shared RunConfig lifecycle plus the
@@ -1903,7 +2456,13 @@ class GRPOConfig(HFRunConfig):
     trainers share the same `rl.*` schema. `init_from` remains DPO-only because it initializes both the
     policy and frozen reference rather than controlling the checkpoint lifecycle."""
 
+    # Group-relative advantage needs variance within a group; a subclass that forms no group advantage
+    # (MOPD distillation) lowers this floor rather than overriding the whole validation.
+    MIN_GROUP_SIZE: ClassVar[int] = 2
     group_size: int = 8
+    train_phase_timing: bool = field(default=False, kw_only=True)  # Framework trainer host-wall phases.
+    # Only the policy's optimizer reductions and attention backward, not process-wide determinism.
+    selective_determinism: bool = field(default=False, kw_only=True)
     max_operand: int = 50  # ArithmeticEnv operand bound (the legacy policy-gradient prompt source)
     # Clipped-objective knobs, flat beside the loop knobs above (cosmos-rl keeps these flat under
     # [train.train_policy] too). They are the PPO-family surrogate shared by any clipped policy-
@@ -1924,19 +2483,31 @@ class GRPOConfig(HFRunConfig):
     # back toward a FROZEN reference — the weights the run started from, rebuilt as a sharded
     # gradient-free twin of the policy on every start (`algorithm/grpo.py::FrozenReference`, wired by
     # `entrypoints/grpo.py::build_trainer`). Requires `ref.build_ref=true` below, which costs one
-    # extra copy of the network per policy rank.
+    # extra copy of the network per policy rank (~15 GB/GPU for a 30B-A3B bf16 policy over 4 GPUs).
     kl_beta: float = 0.0
     # Bound, in nats, on the KL term's per-token GRADIENT coefficient. None (default) = the exact k3
     # gradient `1 − exp(z)`, byte-identical to before this field existed. That coefficient is
     # unbounded below inside the ±20 nat log-ratio clamp (−4.85e8 just inside it), so a single token
     # whose reference forward disagrees with the policy forward by a few nats owns the whole step:
-    # Routing nondeterminism can make a small number of token coefficients dominate a step. With
+    # measured on the 30B-A3B sparse-MoE deliverable at kl_beta=0.01, train/kl_mean 173 against a
+    # median of 0.028, pre-clip grad_norm 114 against 0.029, applied under clip 1.0 (4 of 5 seeds);
+    # the cause was expert-routing nondeterminism between the two forwards, not policy drift. With
     # kl_coeff_clamp=c the penalty's VALUE (and every train/kl_* statistic) stays the exact k3 while
     # its gradient becomes that of k3's linear extension beyond |z| = c, i.e. the coefficient
     # `1 − exp(clamp(z, −c, c))`, bounded by exp(c) − 1 (5.0 recommended: |coef| ≤ 147). Must be
     # positive and below the ±20 clamp (`KL_LOG_RATIO_CLAMP_NATS`), which already zeroes the gradient
     # beyond it; requires kl_beta > 0. Keyword-only like `importance_sampling_level` below.
     kl_coeff_clamp: float | None = field(default=None, kw_only=True)
+    # Bound, in nats, on the k3 penalty's VALUE: verl's `low_var_kl` clamps it to ±10, so a token past the bound
+    # contributes the bound and no gradient. None (default) = unbounded. Exclusive with kl_coeff_clamp; requires
+    # kl_beta > 0. Agent GRPO reads it (`algorithm/agent_grpo.py`); the text objectives refuse it.
+    kl_value_clamp: float | None = field(default=None, kw_only=True)
+    # Sampled estimator of the KL penalty (`algorithm/primitives/policy_gradient.py::KL_ESTIMATORS`).
+    # "k3" (default) = exp(z) − z − 1, verl `low_var_kl`, byte-identical to before this field existed.
+    # "k2" = z²/2, verl `mse`: its per-token gradient coefficient −z is linear in the log-ratio, so
+    # the routing-noise tokens described under kl_coeff_clamp contribute a few units rather than
+    # exp(z), and it takes neither clamp above.
+    kl_estimator: str = field(default="k3", kw_only=True)
     # Inner PPO epochs per batch. PINNED AT 1 (pure on-policy: pi_old == pi, so the ratio is
     # identically 1 and the clip never binds). Ported from the cosmos-rl TOML for provenance and
     # W&B run config; >1 is REJECTED in __post_init__ until a driver re-uses a batch across
@@ -1973,7 +2544,9 @@ class GRPOConfig(HFRunConfig):
     # inference engine's forward with the training forward, so the train/infer gap
     # (`train/logprob_gap_*`) enters every ratio. cosmos-rl, when it does use them, does NOT put
     # them in the ratio denominator: it keeps them as a separate behavioural-KL importance weight
-    # bounded by `behav_imp_weight_cap`. We have no such cap, so the honest default is off.
+    # bounded by `behav_imp_weight_cap`. We have no such cap, so the honest default is off. Under
+    # `max_weight_staleness!=0` the rollout logprobs belong to the sampling policy's weights, so TRUE clips
+    # against the behavior policy while the default clips against the current one.
     use_rollout_logprobs_for_loss: bool = False
     # Group-advantage variant. FALSE (default) = (r - mean)/(std + eps), standard GRPO. TRUE =
     # mean-centre only (r - mean), skipping the std normalization — cosmos-rl's `GRPO(unbiased=...)`
@@ -1986,6 +2559,9 @@ class GRPOConfig(HFRunConfig):
     # inflating the least informative groups (the Dr-GRPO critique). Worth trying if early updates
     # are unstable.
     unbiased_advantage: bool = False
+    # Degrees-of-freedom correction of the group std in (r - mean)/(std + eps): 0 (default) the population std, 1
+    # the sample std (verl's `torch.std`). Undefined with unbiased_advantage, which divides by no std.
+    advantage_std_correction: int = field(default=0, kw_only=True)
     # DUAL-CLIP lower bound (cosmos-rl `lower_bound_ratio`, same default 3.0). Bounds the
     # NEGATIVE-advantage branch of the clipped surrogate at `lower_bound_ratio * |adv|`; for adv>=0
     # and on-policy (ratio==1) it is inert. 0 disables it, recovering the single-clip form.
@@ -2039,6 +2615,9 @@ class GRPOConfig(HFRunConfig):
     # Production defaults to clipped. The arithmetic quick-start pins legacy_pg in config_grpo.py
     # because that recipe intentionally demonstrates the minimal policy-gradient path.
     grpo_surrogate: str = "clipped"
+    # Concatenate each existing microbatch; sample selection and optimizer boundaries stay fixed.
+    # Native Qwen selects cosmos attention to consume cumulative sequence boundaries.
+    sequence_packing: bool = False
     # Loss reduction for the CLIPPED objective, mirroring cosmos-rl's `loss_type`
     # (grpo_trainer.py:310-345), same default:
     #   "token-mean" (DEFAULT) — sum(per-token loss) / DP-GLOBAL token count. Every TOKEN weighted
@@ -2048,6 +2627,9 @@ class GRPOConfig(HFRunConfig):
     #                            weighted equally regardless of length).
     #   "seq-mean-token-sum-fixed" — Dr-GRPO: mean over sequences of each sequence's token SUM,
     #                            divided by the fixed rollout.max_tokens response bound.
+    #   "prompt-mean-token-mean" — mean over prompts of each prompt's token MEAN across all its
+    #                            episodes' segments (multi-turn agent replay only,
+    #                            algorithm/agent_grpo.py; the text objectives refuse it).
     # Not cosmetic: on the 4..160-token spread a real GSM8K run produces, token-mean and
     # seq-mean-token-mean differ by ~1.4x. All modes defer their DP-global token/sequence divisor
     # across micro-batches.
@@ -2067,6 +2649,13 @@ class GRPOConfig(HFRunConfig):
     # relationship, while an unset hint preserves the colocated IPC/default-host paths.
     weight_sync_transport: str | None = None
     weight_sync_bucket_bytes: int | None = None
+    # Enabled for GRPO over colocated Ray IPC and disaggregated NIXL; the entrypoint keeps other
+    # publication paths serial.
+    weight_sync_overlap: bool = True
+    # Opt in to loader-derived TP slices for GRPO over native IPC or NIXL.
+    # Served GRPO and MOPD can request TP slices. Colocated multi-node engines use native IPC.
+    # The vLLM adapter qualifies the model; unsupported layouts keep full-tensor delivery.
+    weight_sync_tp_shards: bool = field(default=False, kw_only=True)
     weight_sync_probe_bytes: int = 256 * 1024 * 1024
     weight_sync_min_gbps: float = 20.0
 
@@ -2081,6 +2670,24 @@ class GRPOConfig(HFRunConfig):
     # reason as ``weight_sync_r2r_broadcast``.
     colocated_offload: bool = field(default=True, kw_only=True)
 
+    # Disaggregated served async staleness controls (``grid.gpu_placement=disaggregated`` + ``rollout.service_config``).
+    # ``max_weight_staleness`` bounds dequeue staleness (``training_version - oldest_loss_token_version``):
+    #   0  (default) -> synchronous loop;
+    #   1..4         -> bounded async FIFO keeping up to ``max_weight_staleness`` lookahead batches in flight;
+    #   -1           -> unbounded fully async (requires explicit ``max_inflight_groups``).
+    # ``max_weight_version_span`` bounds Proxy in-flight generation span (``next_version - oldest_generation_version``):
+    #   None (default) -> auto-resolves to 0 when ``max_weight_staleness == 0`` (sync), and -1 when async;
+    #   0              -> synchronous / no cross-version partial rollout;
+    #   >0             -> reserved for RL-06 Proxy version-span abort enforcement (rejected until wired);
+    #   -1             -> never abort in-flight sessions on version span (continue via partial rollout).
+    max_weight_staleness: int = field(default=0, kw_only=True)
+    max_weight_version_span: int | None = field(default=None, kw_only=True)
+    max_inflight_groups: int | None = field(default=None, kw_only=True)
+
+    @property
+    def resolved_max_weight_version_span(self) -> int:
+        return resolve_max_weight_version_span(self.max_weight_staleness, self.max_weight_version_span)
+
     # Replica-global batching. These describe the sole policy execution replica's step and are
     # independent of how many DP ranks that replica has — a user sizing a run should not have to
     # restate the batch when the mesh changes shape.
@@ -2091,10 +2698,50 @@ class GRPOConfig(HFRunConfig):
     batch_per_replica: int = 32
     mini_batch_per_replica: int = 0  # per optimizer step; 0 ⇒ the whole batch (today)
     micro_batch_per_replica: int = 0  # per forward;        0 ⇒ one chunk    (today)
+    # Group similar-length trajectories within each optimizer step and deal them to DP ranks in snake
+    # order (workers/train_order.py::ordered_microbatch_rows). On by default for GRPO and its subclasses
+    # (OPD, language_nft). It changes only the dispatch order, so it is not part of the resume identity.
+    # Every trained row must be single-turn and carry its token length as ``recorded.tokens`` or a
+    # positive integer policy_info["completion_boundary"]["full_sequence_token_count"]
+    # (workers/train_order.py::row_token_count); a row with neither, or with two disagreeing lengths,
+    # raises.
+    # Independent of sequence_packing.
+    #
+    # Deprecated spelling of ``train_order="length_snake"`` (True) / ``"canonical"`` (False); it is
+    # consulted only when ``train_order`` is unset.
+    balance_train_samples: bool = True
+    # The train edge's one row-ordering policy: ``"canonical"``, ``"length_snake"``,
+    # ``"lpt_token_budget"`` or ``"token_pack"``. ``None`` derives it from ``balance_train_samples``.
+    # ``"episode_shuffle"`` and ``"lpt"`` belong to the AlpaGym and agent loops, which size their own windows. Like
+    # ``balance_train_samples`` it changes only the dispatch order, so it is not part of the resume
+    # identity. ``"lpt_token_budget"`` keeps each optimizer step's rows and places them into LPT
+    # (micro, rank) bins (workers/train_order.py::lpt_token_budget_bins); the step gradient is
+    # unchanged only for TOKEN_SUM objectives, so the GRPO loop refuses it for any other reduction.
+    # Each optimizer step needs at least ``n_micro`` rows so that no microstep is empty on every rank.
+    # ``LanguageNFTConfig`` refuses it: its objective requires a fixed global row count per microstep.
+    train_order: str | None = field(default=None, kw_only=True)
+    # Positive real-token budget, valid with either budgeted order. Under ``lpt_token_budget``,
+    # it caps each (micro, rank) bin; ``None`` leaves bins uncapped. An over-budget plan raises with the
+    # ``n_micro`` that would fit; rows never move between optimizer steps. The cap counts the real
+    # (unpadded) row tokens of each (micro, rank) bin (workers/train_order.py::row_token_count), so it
+    # bounds activation memory only with ``sequence_packing=True``; without packing, the clipped GRPO and
+    # OPD objectives pad each microbatch to its longest row (algorithm/grpo.py policy collation), and LPT
+    # bins mix long and short rows.
+    # Under token_pack, this is required and sizes a variable number of microsteps per mini-batch.
+    # It counts real tokens before CP slicing; an oversized sample runs alone.
+    train_token_budget: int | None = field(default=None, kw_only=True)
     # Data-plane backend. ``bulk_store`` retains the existing behavior. ``ray_nixl_pool`` stages
     # CUDA tensors and large CPU tensors into producer-owned RDT/NIXL pages and releases their
     # leases after the complete synchronous training step.
     data_pool: DataPoolConfig = field(default_factory=DataPoolConfig)
+
+    # GC in isolated Ray policy actors, after full rollout/train/publication cycles. Warm-up
+    # counts cycles in this process lifetime; then collect every N further cycles. Zero interval
+    # leaves GC unchanged, as does the shared-process local backend. Generation 1 matches pretraining.
+    # Let startup settle for ten cycles, then move collection out of training/publication RPCs.
+    manual_gc_every: int = field(default=5, kw_only=True)
+    manual_gc_warm_up: int = field(default=10, kw_only=True)
+    manual_gc_generation: int = field(default=1, kw_only=True)
 
     # DAPO-style DYNAMIC SAMPLING (arXiv 2503.14476 §3.2, "uniform-group filtering"). A GRPO group
     # whose rewards all tie has zero group-relative advantage for every member: it contributes no
@@ -2178,9 +2825,31 @@ class GRPOConfig(HFRunConfig):
     #                     (`algorithm/grpo.py::make_clipped_objective`).
     # `train/rollout_truncated_frac`, `train/response_len_mean` and `train/response_len_max` report
     # the rate either way. Consumed by `grpo_surrogate=clipped` only; legacy_pg and OPD refuse it.
+    # Agent GRPO reads it per episode instead: True leaves out an episode a root-agent generation of which was cut
+    # at the budget and that earned no positive reward (Miles' rule); a cut episode the grader passed
+    # still trains, and a left-out one's reward still counts in its group's baseline
+    # (`roles/env/agent_episodes.py::AgentEpisodeRole`).
     # Keyword-only so the field does not shift the positional constructor contract (the same
     # convention as `importance_sampling_level`).
     mask_truncated_completions: bool = field(default=False, kw_only=True)
+    # verl agent-loop semantics for agent GRPO (`roles/env/agent_episodes.py`); the text objectives refuse
+    # non-defaults.
+    #   trajectory_selection: "all" (DEFAULT) trains every segment of an episode; "longest" trains one sequence per
+    #     episode, the root agent's segment with the most sampled tokens (ties: the later segment).
+    #   trajectory_filter: failure reasons (`TRAJECTORY_FILTER_REASONS`) whose episodes stay in the update with
+    #     advantage 0, outside their group's baseline: "timeout" (the agent or the verifier timed out; its rows still
+    #     carry the KL term), "env_setup_failed" (no score or no readable trajectory; no rows), and
+    #     "invalid_tokens" (model-invalid sequence; no rows regardless of timeout or score). Non-empty, admission
+    #     follows verl's taxonomy: every other scored episode trains with its reward, one that ran out of turns or
+    #     exited non-zero included. Empty (DEFAULT), only completed episodes are admitted.
+    #   score_timeouts: a timed-out episode with a verifier score trains with that score inside its group's baseline,
+    #     like any other scored episode; one without a score is "env_setup_failed". Requires
+    #     "env_setup_failed" without "timeout". False (DEFAULT) keeps the filter's semantics.
+    trajectory_selection: str = field(default="all", kw_only=True)
+    trajectory_filter: list[str] = field(default_factory=list, kw_only=True)
+    score_timeouts: bool = field(default=False, kw_only=True)
+    # Opt in to decisions about scored AgentTimeoutError only. None retains the combined timeout taxonomy.
+    agent_timeout_policy: str | None = field(default=None, kw_only=True)
     # How the recipe-hygiene checks report. Two pairings are checked at construction: a literal
     # `min_informative_groups` below half of `groups_per_step` (dynamic sampling in name only on a
     # wider layout) and `loss_type="seq-mean-token-sum-fixed"` paired with an `optimizer.eps` above
@@ -2191,7 +2860,7 @@ class GRPOConfig(HFRunConfig):
     #   "error"           — every hazard found is collected and refused in ONE ValueError listing
     #                       them all, for a recipe that wants a mis-pairing caught at preflight
     #                       (`--validate-manifest` re-instantiates `rl` after the dotted overrides)
-    #                       rather than logged. `the Dr-GRPO recipe layer`, the layer that
+    #                       rather than logged. `configs/dr_grpo_qwen3vl_rlvr.py`, the layer that
     #                       selects the fixed reduction, sets it.
     # The checks, thresholds and messages are the same in both modes (RECIPE_GUARD_SEVERITIES). OPD
     # inherits the field but refuses both pairings outright, so it has nothing to do there.
@@ -2277,14 +2946,16 @@ class GRPOConfig(HFRunConfig):
     weight_sync_r2r_broadcast: bool = field(default=False, kw_only=True)
     # Sparse-MoE ROUTING REPLAY (Rollout Routing Replay, Ma et al., arXiv 2510.11370; DeepSeek's
     # production variant is "Keep Routing"). On an MoE policy the router's top-k selection over
-    # near-tied scores can vary across otherwise identical forwards, so the eval-vs-train determinism probe
+    # near-tied scores flips with kernel jitter alone (measured expert-set agreement 0.505 between
+    # two identical forwards of Qwen3-VL-MoE-30B-A3B), so the eval-vs-train determinism probe
     # refuses the π_old ahead pass at n_mini > 1 and, past it, the importance ratio would measure
     # routing churn instead of policy change. Replay pins the dispatch to a recorded selection
     # through the model's `ForwardReplayPolicy` capability (`model/protocol.py`); the router still
     # trains through the combine weights. "rollout" replays the INFERENCE engine's routing
     # (`ROUTING_REPLAY_MODES`): valid at any n_mini, including 1, where it closes the train/infer
     # routing gap that no π_old pass can, and together with `use_rollout_logprobs_for_loss`. It needs
-    # a policy that can replay (assembly refuses dense/HF backends), the vLLM rollout body and the
+    # a policy that can replay (the native Qwen3-VL-MoE or the HF Qwen3.5-MoE; assembly refuses the rest), the
+    # vLLM rollout body and the
     # clipped surrogate: only that objective prepares its batches through the model capability
     # (`prepare_policy_capability`); `legacy_pg` forwards `net(ids)` directly, so nothing would pin
     # and the run would die at its first forward instead of here.
@@ -2342,11 +3013,57 @@ class GRPOConfig(HFRunConfig):
         """
         return self.grpo_surrogate == "clipped"
 
+    @property
+    def resolved_train_order(self) -> str:
+        """The train edge's ordering policy: ``train_order`` if set, else derived from the flag.
+
+        ``balance_train_samples`` is the deprecated spelling, consulted only when ``train_order`` is
+        unset. Neither is part of the resume identity.
+        """
+        return resolve_grpo_train_order(self.train_order, self.balance_train_samples)
+
     def __post_init__(self) -> None:
         if not isinstance(self.reward_provider_catalog, str):
             raise TypeError(
                 f"reward_provider_catalog must be a dotted callable path string, got {self.reward_provider_catalog!r}"
             )
+        if type(self.selective_determinism) is not bool:
+            raise TypeError("rl.selective_determinism must be a bool")
+        if self.selective_determinism:
+            if self.deterministic:
+                raise ValueError("rl.selective_determinism and rl.deterministic are mutually exclusive")
+        if self.train_phase_timing and self.trainer_backend != "framework":
+            raise ValueError("rl.train_phase_timing requires rl.trainer_backend=framework")
+        if type(self.balance_train_samples) is not bool:
+            raise TypeError("balance_train_samples must be a bool")
+        if self.train_order is not None and self.train_order not in _GRPO_TRAIN_ORDERS:
+            raise ValueError(f"rl.train_order must be one of {_GRPO_TRAIN_ORDERS}, got {self.train_order!r}")
+        if self.train_token_budget is not None:
+            if self.train_order not in ("lpt_token_budget", "token_pack"):
+                raise ValueError("rl.train_token_budget requires rl.train_order='lpt_token_budget' or 'token_pack'")
+            if type(self.train_token_budget) is not int or self.train_token_budget < 1:
+                raise ValueError(f"rl.train_token_budget must be a positive int, got {self.train_token_budget!r}")
+        if self.train_order == "token_pack":
+            if self.train_token_budget is None:
+                raise ValueError("train_order='token_pack' requires a positive train_token_budget")
+            if not self.sequence_packing or self.micro_batch_per_replica:
+                raise ValueError(
+                    "train_order='token_pack' requires sequence_packing=true and micro_batch_per_replica=0"
+                )
+        if type(self.sequence_packing) is not bool:
+            raise TypeError("sequence_packing must be a bool")
+        if self.sequence_packing and self.grpo_surrogate != "clipped":
+            raise ValueError("sequence_packing requires grpo_surrogate='clipped'")
+        for name in ("manual_gc_every", "manual_gc_warm_up"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
+        if (
+            isinstance(self.manual_gc_generation, bool)
+            or not isinstance(self.manual_gc_generation, int)
+            or self.manual_gc_generation not in (0, 1, 2)
+        ):
+            raise ValueError("manual_gc_generation must be 0, 1, or 2")
         if self.weight_sync_transport not in (None, "nixl"):
             raise ValueError(f"weight_sync_transport must be None|'nixl', got {self.weight_sync_transport!r}")
         if not isinstance(self.weight_sync_r2r_broadcast, bool):
@@ -2359,32 +3076,11 @@ class GRPOConfig(HFRunConfig):
             raise ValueError(f"recipe_guard_severity must be 'warn' or 'error', got {self.recipe_guard_severity!r}")
         if not isinstance(self.colocated_offload, bool):
             raise TypeError(f"colocated_offload must be bool, got {self.colocated_offload!r}")
-        if self.weight_sync_bucket_bytes is not None and (
-            isinstance(self.weight_sync_bucket_bytes, bool)
-            or not isinstance(self.weight_sync_bucket_bytes, int)
-            or self.weight_sync_bucket_bytes < 1
-        ):
-            raise ValueError(
-                "weight_sync_bucket_bytes must be None or a non-bool positive integer, got "
-                f"{self.weight_sync_bucket_bytes!r}"
-            )
-        if (
-            isinstance(self.weight_sync_probe_bytes, bool)
-            or not isinstance(self.weight_sync_probe_bytes, int)
-            or self.weight_sync_probe_bytes < 1
-        ):
-            raise ValueError(
-                f"weight_sync_probe_bytes must be a non-bool positive integer, got {self.weight_sync_probe_bytes!r}"
-            )
-        if (
-            isinstance(self.weight_sync_min_gbps, bool)
-            or not isinstance(self.weight_sync_min_gbps, Real)
-            or not math.isfinite(float(self.weight_sync_min_gbps))
-            or self.weight_sync_min_gbps < 0
-        ):
-            raise ValueError(
-                f"weight_sync_min_gbps must be a non-bool finite real >= 0, got {self.weight_sync_min_gbps!r}"
-            )
+        if not isinstance(self.weight_sync_tp_shards, bool):
+            raise TypeError(f"weight_sync_tp_shards must be bool, got {self.weight_sync_tp_shards!r}")
+        if not isinstance(self.weight_sync_overlap, bool):
+            raise TypeError(f"weight_sync_overlap must be bool, got {self.weight_sync_overlap!r}")
+        validate_weight_stream(self.weight_sync_bucket_bytes, self.weight_sync_probe_bytes, self.weight_sync_min_gbps)
         if float(self.temperature) <= 0.0:
             # The policy-loss temperature DIVIDES the training-forward logits before log_softmax.
             # Zero yields inf/NaN there rather than an error, and a negative value inverts the
@@ -2459,6 +3155,39 @@ class GRPOConfig(HFRunConfig):
                 "dynamic_sampling_refill_dispatch must be per_round|whole_budget, "
                 f"got {self.dynamic_sampling_refill_dispatch!r}"
             )
+        validate_max_weight_staleness(self.max_weight_staleness, "max_weight_staleness")
+        require_supported_max_weight_version_span(self.max_weight_staleness, self.max_weight_version_span)
+        if self.max_inflight_groups is not None:
+            if isinstance(self.max_inflight_groups, bool) or not isinstance(self.max_inflight_groups, int):
+                raise TypeError(f"max_inflight_groups must be an integer or None, got {self.max_inflight_groups!r}")
+            if self.max_inflight_groups < self.groups_per_step:
+                raise ValueError(
+                    f"max_inflight_groups must be >= groups_per_step ({self.groups_per_step}), "
+                    f"got {self.max_inflight_groups}"
+                )
+        if self.max_weight_staleness == -1 and self.max_inflight_groups is None:
+            raise ValueError("max_weight_staleness=-1 requires an explicit max_inflight_groups concurrency cap")
+        if self.max_weight_staleness != 0 and self.validation.enabled:
+            raise ValueError(
+                "max_weight_staleness != 0 does not support inline rl.validation.enabled=True; "
+                "run asynchronous standalone evaluation on saved checkpoints instead"
+            )
+        if self.max_weight_staleness != 0 and self.effective_min_informative_groups > 0:
+            raise ValueError(
+                "max_weight_staleness != 0 does not support dynamic sampling (min_informative_groups / "
+                "min_informative_groups_frac): its refill loop draws, selects and drains replay inside one "
+                "step, which would consume or drop lookahead batches"
+            )
+        if self.max_weight_staleness != 0 and self.data_pool.data_plane != "bulk_store":
+            raise ValueError(
+                f"max_weight_staleness != 0 requires data_pool.data_plane='bulk_store', got {self.data_pool.data_plane!r}: "
+                "async lookahead is not supported on ray_nixl_pool or driver_planned"
+            )
+        if self.data_pool.data_plane == "driver_planned" and self.effective_min_informative_groups > 0:
+            raise ValueError(
+                "data_pool.data_plane='driver_planned' does not support dynamic sampling "
+                "(min_informative_groups / min_informative_groups_frac) yet; use 'bulk_store' or 'ray_nixl_pool'"
+            )
         if not isinstance(self.mask_truncated_completions, bool):
             raise TypeError(f"mask_truncated_completions must be a bool, got {self.mask_truncated_completions!r}")
         if not isinstance(self.score_centering, ScoreCenteringConfig):
@@ -2508,15 +3237,48 @@ class GRPOConfig(HFRunConfig):
             "seq-mean-token-sum",
             "seq-mean-token-mean",
             "seq-mean-token-sum-fixed",
+            "prompt-mean-token-mean",
         ):
             raise ValueError(
                 "loss_type must be token-mean|seq-mean-token-sum|seq-mean-token-mean|"
-                f"seq-mean-token-sum-fixed, got {self.loss_type!r}"
+                f"seq-mean-token-sum-fixed|prompt-mean-token-mean, got {self.loss_type!r}"
             )
         if self.importance_sampling_level not in ("token", "sequence"):
             raise ValueError(
                 f"importance_sampling_level must be 'token' or 'sequence', got {self.importance_sampling_level!r}"
             )
+        if type(self.advantage_std_correction) is not int or self.advantage_std_correction not in (0, 1):
+            raise ValueError(f"advantage_std_correction must be 0 or 1, got {self.advantage_std_correction!r}")
+        if self.unbiased_advantage and self.advantage_std_correction:
+            raise ValueError("advantage_std_correction=1 corrects a std that unbiased_advantage=true never divides by")
+        if self.trajectory_selection not in TRAJECTORY_SELECTIONS:
+            raise ValueError(
+                f"trajectory_selection must be one of {TRAJECTORY_SELECTIONS}, got {self.trajectory_selection!r}"
+            )
+        self.trajectory_filter = list(self.trajectory_filter)
+        unknown = [reason for reason in self.trajectory_filter if reason not in TRAJECTORY_FILTER_REASONS]
+        if unknown or len(set(self.trajectory_filter)) != len(self.trajectory_filter):
+            raise ValueError(
+                f"trajectory_filter takes distinct reasons from {TRAJECTORY_FILTER_REASONS}, got {self.trajectory_filter!r}"
+            )
+        timeout_filters = set(self.trajectory_filter) - {"invalid_tokens"}
+        if self.score_timeouts and timeout_filters != {"env_setup_failed"}:
+            raise ValueError(
+                "score_timeouts trains a timed-out episode with its verifier score, so trajectory_filter must hold "
+                f"'env_setup_failed' without 'timeout', got {self.trajectory_filter!r}"
+            )
+        if self.agent_timeout_policy is not None:
+            if self.agent_timeout_policy not in ("score", "zero", "filter"):
+                raise ValueError(
+                    f"agent_timeout_policy must be score, zero or filter, got {self.agent_timeout_policy!r}"
+                )
+            scoring = self.agent_timeout_policy != "filter"
+            expected = {"env_setup_failed"} if scoring else {"env_setup_failed", "timeout"}
+            if self.score_timeouts is not scoring or timeout_filters != expected:
+                raise ValueError(
+                    f"agent_timeout_policy={self.agent_timeout_policy!r} requires score_timeouts={scoring} "
+                    f"and trajectory_filter={sorted(expected)} (optionally also invalid_tokens)"
+                )
         if self.routing_replay not in ROUTING_REPLAY_MODES:
             raise ValueError(
                 f"routing_replay must be one of {sorted(ROUTING_REPLAY_MODES)}, got {self.routing_replay!r}: "
@@ -2562,18 +3324,23 @@ class GRPOConfig(HFRunConfig):
                 "epsilon_high",
                 "kl_beta",
                 "kl_coeff_clamp",
+                "kl_value_clamp",
+                "kl_estimator",
                 "lower_bound_ratio",
                 "loss_type",
                 "use_rollout_logprobs_for_loss",
                 "importance_sampling_level",
                 "routing_replay",
                 "mask_truncated_completions",
+                "trajectory_selection",
             ):
                 value = getattr(self, field_name)
                 if value != getattr(type(self), field_name):
                     ignored.append(f"{field_name}={value!r}")
             if self.ref.build_ref:  # factory-default field: compare the knob, not a class attribute
                 ignored.append("ref.build_ref=True")
+            if self.trajectory_filter:
+                ignored.append(f"trajectory_filter={self.trajectory_filter!r}")
             if self.score_centering.enabled:  # factory-default block: compare the knob, not a class attribute
                 ignored.append("score_centering.enabled=True")
             if ignored:
@@ -2591,8 +3358,10 @@ class GRPOConfig(HFRunConfig):
                 "importance_sampling_level='sequence' applies no dual clip to the response ratio (GSPO "
                 f"defines none); set rl.lower_bound_ratio=0 explicitly, got {self.lower_bound_ratio!r}"
             )
-        if self.group_size < 2:
-            raise ValueError(f"grpo group_size must be >= 2 (variance within a group), got {self.group_size}")
+        if self.group_size < self.MIN_GROUP_SIZE:
+            raise ValueError(
+                f"grpo group_size must be >= {self.MIN_GROUP_SIZE} (variance within a group), got {self.group_size}"
+            )
         if self.mu_iterations != 1:
             # `>1` is REJECTED, not merely unsupported-in-silence. The clipped surrogate is written
             # for it -- it reads pi_old from `rollout_logprobs`, so a second inner epoch would see a
@@ -2651,6 +3420,21 @@ class GRPOConfig(HFRunConfig):
                     f"kl_coeff_clamp={clamp!r} requires kl_beta>0: it bounds the KL term's gradient, and there is no "
                     "KL term at kl_beta=0"
                 )
+        if self.kl_value_clamp is not None:
+            bound = self.kl_value_clamp
+            if isinstance(bound, bool) or not isinstance(bound, Real) or not math.isfinite(float(bound)) or bound <= 0:
+                raise ValueError(f"kl_value_clamp must be None or a positive finite number of nats, got {bound!r}")
+            if self.kl_beta == 0:
+                raise ValueError(f"kl_value_clamp={bound!r} requires kl_beta>0: there is no KL term at kl_beta=0")
+            if self.kl_coeff_clamp is not None:
+                raise ValueError("kl_value_clamp and kl_coeff_clamp are exclusive bounds on the KL term")
+        if self.kl_estimator not in KL_ESTIMATORS:
+            raise ValueError(f"kl_estimator must be one of {KL_ESTIMATORS}, got {self.kl_estimator!r}")
+        if self.kl_estimator == "k2" and (self.kl_coeff_clamp is not None or self.kl_value_clamp is not None):
+            raise ValueError(
+                "kl_estimator='k2' takes neither kl_coeff_clamp nor kl_value_clamp: both bound the k3 penalty, "
+                "and the k2 gradient -z is already linear in the log-ratio"
+            )
 
         if self.grad_accum != 1:
             raise ValueError(
@@ -2781,13 +3565,23 @@ class GRPOConfig(HFRunConfig):
                     UserWarning,
                     stacklevel=3,
                 )
-        if self.grpo_surrogate == "clipped" and self.kl_beta > 0 and self.kl_coeff_clamp is None:
+        if (
+            self.grpo_surrogate == "clipped"
+            and self.kl_beta > 0
+            and self.kl_estimator == "k3"
+            and self.kl_coeff_clamp is None
+            and self.kl_value_clamp is None
+        ):
             # Honored knob, so warn rather than reject: the exact k3 gradient is what every earlier
-            # anchored run trained under, but it is also what let one token own a step.
+            # anchored run trained under, but it is also what let one token own a step. A value bound
+            # (`kl_value_clamp`) bounds the coefficient too: no gradient flows past it.
             warnings.warn(
                 f"kl_beta={self.kl_beta} with kl_coeff_clamp unset: the k3 penalty's per-token gradient coefficient "
                 "1 - exp(logpi_ref - logpi_theta) is unbounded below inside the +/-20 nat log-ratio clamp "
-                "Routing nondeterminism can make a small number of token coefficients dominate a step. Set "
+                "(-4.85e8 just inside it). On the 30B-A3B sparse-MoE deliverable at kl_beta=0.01 it fired at step 34 "
+                "(train/kl_mean 173 against a median of 0.028, pre-clip grad_norm 114 against 0.029, applied under "
+                "clip 1.0, so that update was the KL pull on a few tokens) and in 4 of 5 seeds; the cause was "
+                "expert-routing nondeterminism between the reference and policy forwards, not policy drift. Set "
                 "rl.kl_coeff_clamp (5.0 recommended) to bound the coefficient at exp(c)-1 while train/kl_mean keeps "
                 "reporting the exact k3.",
                 UserWarning,
@@ -2805,7 +3599,9 @@ class GRPOConfig(HFRunConfig):
             # WARNING, not a rejection: eps is honored and the objective stays unbiased; what breaks
             # is the meaning of lr. The fixed reduction divides each sequence's token-summed loss by
             # rollout.max_tokens (2048 in the Qwen3-VL recipes) instead of by the tokens actually
-            # produced, which can leave per-parameter gradients far below their token-mean scale.
+            # produced, which leaves per-parameter gradients ~40x smaller than under token-mean
+            # (measured RMS ~1e-7 down to ~2e-8, smaller on larger policies). With the cosmos-rl
+            # TOML's eps=1e-6, sqrt(v) sits BELOW eps for >= 88% of the parameters, so Adam's update
             # m/(sqrt(v)+eps) degenerates to (lr/eps)*m: an SGD-like step whose size is set by lr/eps
             # rather than lr, and which therefore does not port across max_tokens (the divisor) or
             # eps. The other three reductions divide by realised token or sequence counts and keep
@@ -2896,6 +3692,9 @@ class TeacherConfig:
     # architecture-specific fast kernel has stricter tile rules or faults (the SM100 FlashInfer
     # TRT-LLM BF16 MoE path dies with an illegal address on GB300 while building a TP=2 teacher).
     moe_backend: str = "auto"
+    # Per-request multimodal item budget, vLLM's ``limit_mm_per_prompt`` (e.g. ``{"image": 64}``); None keeps
+    # vLLM's default. A teacher scoring recorded agent segments needs the serving's image budget.
+    limit_mm_per_prompt: dict[str, int] | None = None
     input_mode: str = "shared_vocab_multimodal"
     signal_mode: str = "topk"
     logprobs_mode: str = "processed_logprobs"
@@ -2926,6 +3725,9 @@ class OPDConfig(GRPOConfig):
     introducing a rank-local or micro-batch-local mean.
     """
 
+    weight_sync_overlap: bool = False
+    # Manual GC has been performance-tested only for GRPO; OPD remains opt-in.
+    manual_gc_every: int = field(default=0, kw_only=True)
     teacher: TeacherConfig = field(default_factory=TeacherConfig)
     # ``direct`` minimizes divergence; ``advantage`` subtracts it from the group advantage before
     # applying the on-policy GRPO surrogate. This selector is intentionally distinct from
@@ -2936,6 +3738,8 @@ class OPDConfig(GRPOConfig):
     kl_penalty_coef: float = 1.0
 
     def __post_init__(self) -> None:
+        if self.sequence_packing:
+            raise ValueError("OPD does not support sequence_packing")
         if self.kl_beta != 0:
             raise ValueError(
                 f"OPD requires kl_beta=0, got {self.kl_beta!r}: direct mode does not read the inherited "
@@ -2976,7 +3780,26 @@ class OPDConfig(GRPOConfig):
                 "OPD does not consume the Dr-GRPO-only loss_type='seq-mean-token-sum-fixed'; "
                 "select one of token-mean|seq-mean-token-sum|seq-mean-token-mean."
             )
+        if self.loss_type == "prompt-mean-token-mean":
+            raise ValueError(
+                "OPD does not consume the agent-replay loss_type='prompt-mean-token-mean'; "
+                "select one of token-mean|seq-mean-token-sum|seq-mean-token-mean."
+            )
+        if self.max_weight_staleness or self.resolved_max_weight_version_span:
+            raise ValueError(
+                f"OPD does not support max_weight_staleness={self.max_weight_staleness!r} / "
+                f"max_weight_version_span={self.max_weight_version_span!r}: its teacher pass runs "
+                "between reward and replay and is not prelaunched; leave it at 0"
+            )
+        if self.data_pool.data_plane == "driver_planned":
+            raise ValueError(
+                "OPD does not support data_pool.data_plane='driver_planned'; use 'bulk_store' or 'ray_nixl_pool'"
+            )
         super().__post_init__()
+        if self.weight_sync_overlap:
+            raise ValueError("weight_sync_overlap is currently supported only for GRPO, not OPD")
+        if self.weight_sync_tp_shards:
+            raise ValueError("weight_sync_tp_shards is currently supported only for GRPO, not OPD")
         teacher_tp = self.teacher.tensor_parallel_size
         if isinstance(teacher_tp, bool) or not isinstance(teacher_tp, int) or teacher_tp < 1:
             raise ValueError(f"teacher.tensor_parallel_size must be a non-bool positive integer, got {teacher_tp!r}")
@@ -3103,6 +3926,11 @@ class OPDConfig(GRPOConfig):
                 "the rollout's finish_reason stamp, so a length-cut completion would train regardless. "
                 "Leave it False."
             )
+        if self.kl_value_clamp is not None or self.trajectory_selection != "all" or self.trajectory_filter:
+            raise ValueError(
+                "OPD does not consume the agent GRPO settings kl_value_clamp, trajectory_selection and "
+                "trajectory_filter. Leave them at their defaults."
+            )
         if self.score_centering.enabled:
             raise ValueError(
                 "OPD does not consume score_centering: the distillation objectives score the teacher's "
@@ -3116,6 +3944,7 @@ class OPDConfig(GRPOConfig):
                 "lower_bound_ratio",
                 "kl_penalty_coef",
                 "unbiased_advantage",
+                "advantage_std_correction",
             ):
                 value = getattr(self, field_name)
                 if value != getattr(type(self), field_name):
@@ -3153,6 +3982,13 @@ class OPDConfig(GRPOConfig):
 # PPO's own deterministic matchers. Any other accepted value names a SHARED rule reward, so this
 # tuple is the boundary between "PPO builds the provider" and "PPO binds a shared one".
 PPO_BUILTIN_TERMINALS: tuple[str, ...] = ("arithmetic_exact_match", "none")
+# How a PPO optimizer window reduces its losses (`algorithm/ppo/row_objective.py`): every action token alike,
+# every prompt alike (its samples' tokens pooled), or every sample -- one whole episode -- alike. Text PPO
+# episodes reduce `token_mean` only.
+PPO_LOSS_REDUCTIONS: tuple[str, ...] = ("token_mean", "prompt_mean", "sample_mean")
+# The π_old of the PPO ratio: the actor's own logprobs of the whole batch, fixed once before its first optimizer
+# step of the batch ("recompute"), or the recorded rollout logprobs ("bypass").
+PPO_OLD_LOGPROB_SOURCES: tuple[str, ...] = ("recompute", "bypass")
 
 
 @dataclass
@@ -3302,8 +4138,6 @@ class JointPPOConfig(PPOBaseConfig):
             raise ValueError("joint PPO owns the complete actor/value parameter partition")
 
     def identity(self) -> dict:
-        from dataclasses import asdict
-
         from cosmos_framework.posttrain.utils.identity import canonical_config_value
 
         return {
@@ -3335,7 +4169,7 @@ class JointPPOConfig(PPOBaseConfig):
                 if self.loss_reduction == "fixed_episode_mean"
                 else "actor-local-correction1-std-plus-1e-5"
             ),
-            "optimizer": canonical_config_value(asdict(self.optimizer)),
+            "optimizer": canonical_config_value(continuation_optimizer_identity(self.optimizer)),
         }
 
 
@@ -3361,6 +4195,21 @@ class PPOConfig(PPOBaseConfig, HFRunConfig):
     # distribution before its estimates start steering policy updates. `0` (the default) is the
     # historical behaviour: every iteration updates both roles.
     critic_warmup_iterations: int = 0
+    # How a window's losses are reduced, one of `PPO_LOSS_REDUCTIONS`: ``token_mean`` (every action token
+    # weighs the same; the text PPO episodes' only reduction), ``prompt_mean`` (every prompt weighs the same,
+    # its samples' tokens pooled) or ``sample_mean`` (every sample -- one whole episode, however many rows it
+    # spans -- weighs the same, its tokens equally); the last two for recorded multi-response rows
+    # (`algorithm/ppo/row_objective.py`). The actor and the critic reduce alike.
+    loss_reduction: str = "token_mean"
+    # The ratio's π_old, one of `PPO_OLD_LOGPROB_SOURCES`. "recompute": once the actor holds the cards and
+    # before its first optimizer step of a batch, its own logprobs of the whole batch are fixed and serve every
+    # epoch and minibatch of that batch; "bypass": the recorded rollout logprobs. The recorded logprobs are
+    # kept either way for the recording check and the train/rollout gap. Recorded rows take both; text PPO
+    # episodes train on the rollout logprobs and need "bypass".
+    old_logprob_source: str = "recompute"
+    # Dual-clip bound of a negative-advantage token's loss (`algorithm/ppo/losses.py::ppo_policy_loss`):
+    # finite and > 1, or None for the plain clipped surrogate.
+    dual_clip: float | None = None
     max_operand: int = 50
     # The built-in source can attach synthetic media for connectivity tests.
     modality: str = "text"
@@ -3371,9 +4220,15 @@ class PPOConfig(PPOBaseConfig, HFRunConfig):
     data: PPODatasetConfig = field(default_factory=PPODatasetConfig)
     critic_optimizer: OptimizerConfig = field(default_factory=OptimizerConfig)
     weight_sync_transport: str | None = None
+    # The weight stream's bucket size and its bandwidth probe, as for GRPO (`GRPOConfig`).
+    weight_sync_bucket_bytes: int | None = None
+    weight_sync_probe_bytes: int = 256 * 1024 * 1024
+    weight_sync_min_gbps: float = 20.0
 
     def __post_init__(self) -> None:
         super().__post_init__()
+        # `trainer_backend` is validated by `HFRunConfig`; the policy and critic roles bind to either engine
+        # (`roles/trainer/factory.py::ppo_role_type`).
         # Retain the text schema's numeric normalization; native recipes retain
         # their original serialized scalar types in checkpoint identities.
         for name in ("gamma", "gae_lambda", "policy_clip", "value_clip", "jsd_beta"):
@@ -3404,12 +4259,16 @@ class PPOConfig(PPOBaseConfig, HFRunConfig):
         if self.modality not in ("text", "image", "video"):
             raise ValueError(f"modality must be 'text', 'image', or 'video', got {self.modality!r}")
         self.video_fps = normalize_video_fps(self.video_fps)
-        batch_divisor = self.num_minibatches * self.microbatch_size
-        if self.prompts_per_iteration % batch_divisor != 0:
+        if self.loss_reduction not in PPO_LOSS_REDUCTIONS:
+            raise ValueError(f"rl.loss_reduction must be one of {PPO_LOSS_REDUCTIONS}, got {self.loss_reduction!r}")
+        if self.old_logprob_source not in PPO_OLD_LOGPROB_SOURCES:
             raise ValueError(
-                f"prompts_per_iteration={self.prompts_per_iteration} must be divisible by "
-                f"num_minibatches * microbatch_size ({batch_divisor})"
+                f"rl.old_logprob_source must be one of {PPO_OLD_LOGPROB_SOURCES}, got {self.old_logprob_source!r}"
             )
+        if self.dual_clip is not None:
+            self.dual_clip = _normalize_finite_real(self.dual_clip, field_name="rl.dual_clip")
+            if self.dual_clip <= 1.0:
+                raise ValueError(f"rl.dual_clip must be finite and > 1 or None, got {self.dual_clip}")
         for name in ("value_coef", "entropy_coef", "reference_kl_coef", "jsd_coef"):
             value = _normalize_finite_real(getattr(self, name), field_name=name)
             if value < 0.0:
@@ -3423,3 +4282,4 @@ class PPOConfig(PPOBaseConfig, HFRunConfig):
             raise TypeError(f"reward must be a PPORewardConfig, got {type(self.reward).__name__}")
         if not isinstance(self.data, PPODatasetConfig):
             raise TypeError(f"data must be a PPODatasetConfig, got {type(self.data).__name__}")
+        validate_weight_stream(self.weight_sync_bucket_bytes, self.weight_sync_probe_bytes, self.weight_sync_min_gbps)

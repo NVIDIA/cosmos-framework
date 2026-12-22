@@ -5,8 +5,9 @@
 from __future__ import annotations
 
 import math
+from abc import abstractmethod
 from collections.abc import Callable, Iterable, Mapping
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import torch
 
@@ -17,10 +18,16 @@ from cosmos_framework.posttrain.algorithm.primitives.objective import (
     normalization_scale,
 )
 from cosmos_framework.posttrain.algorithm.primitives.objective import backward as reduce_backward
-from cosmos_framework.posttrain.checkpoint import CheckpointManager, rank0_snapshot_is_immutable_cpu
 from cosmos_framework.posttrain.checkpoint.consolidated import fill_sharded_state_from_consolidated
+from cosmos_framework.posttrain.checkpoint.manager import CheckpointManager, rank0_snapshot_is_immutable_cpu
+from cosmos_framework.posttrain.checkpoint.rng import collect_rng_state
+from cosmos_framework.posttrain.control.continuation import (
+    checkpoint_objective_for_comparison,
+    continuation_drift,
+)
 from cosmos_framework.posttrain.control.validation import ValidationTrigger
 from cosmos_framework.posttrain.control.validation.rollout import normalize_rollout_validation_identity
+from cosmos_framework.posttrain.model.policy_projection import bind_policy_projection
 from cosmos_framework.posttrain.model.protocol import (
     STRICT_FORWARD_NOISE_TOLERANCE,
     ForwardNoisePolicy,
@@ -48,21 +55,32 @@ from cosmos_framework.posttrain.utils.dist import (
     rank_or_0,
     rank_sum_count,
     run_rank_converged,
+    world_size_or_1,
 )
 from cosmos_framework.posttrain.utils.host_memory import log_host_memory
-from cosmos_framework.posttrain.utils.identity import json_identity_equal, normalize_json_dict
-from cosmos_framework.posttrain.utils.log import info0
+from cosmos_framework.posttrain.utils.identity import (
+    json_identity_differences,
+    json_identity_equal,
+    normalize_json_dict,
+)
+from cosmos_framework.posttrain.utils.log import info0, logger
 from cosmos_framework.posttrain.utils.profile import ProfileRecord, live_cuda_tensor_summary
-from cosmos_framework.posttrain.utils.residency import HostOffload, make_offload
+from cosmos_framework.posttrain.utils.residency import HostOffload, make_offload, trim_device_memory
+from cosmos_framework.posttrain.workers.dispatch import concat_batches as concat_batches
 
 if TYPE_CHECKING:
+    from cosmos_framework.trainer.optimization.optimizer_factory import OptimizersContainer
+    from cosmos_framework.posttrain.algorithm.primitives.reference_window import ReferenceLogprobWindow
     from cosmos_framework.posttrain.checkpoint.store import CheckpointStore
     from cosmos_framework.posttrain.comm.weight_transfer import WeightPayload, WeightWitnessSpec
 
 
-def concat_batches(batches: list) -> list:
-    """Concatenate fan-in trajectory batches without changing producer order."""
-    return [t for b in batches for t in b]
+class PreparedMetrics(NamedTuple):
+    public: dict[str, Any]
+    weights: dict[str, tuple[str, float]]
+    counts: tuple[str, ...]
+    count_values: list[int]
+    maxima: tuple[str, ...]
 
 
 def probe_drift_counts(recorded: torch.Tensor, probe: torch.Tensor, per_token_nats: float) -> tuple[int, int, float]:
@@ -178,7 +196,7 @@ _raise_if_forward_is_stochastic = raise_if_forward_is_stochastic
 
 
 class AuxiliaryModelResidency:
-    """Trainer-owned registry of auxiliary networks whose device residency follows the policy's.
+    """Trainer-owned registry of auxiliary networks sharing the policy's devices.
 
     The trainer is the engine: it decides when GPU state leaves the card (`offload`) and comes back
     (`onload`). Some algorithms need a second network on the trainer ranks — GRPO's frozen KL
@@ -186,9 +204,9 @@ class AuxiliaryModelResidency:
     policy-sized footprint stays resident while the rollout engine holds the card. WHICH network,
     and why, is the algorithm's business; the objective consumes the scores it produces and never
     hands the trainer a module. So the entry that builds such a network registers it here
-    (`LLMTrainer(auxiliary_models=...)`), and `offload` moves the policy plus every registered
-    module, in registration order. Nothing here is checkpointed or published: the registered
-    networks are not part of the policy.
+    (`LLMTrainer(auxiliary_models=...)`). Inline models move with the update state in registration
+    order; a staged reference moves only for its score pass. Nothing here is checkpointed or
+    published: the registered networks are not part of the policy.
     """
 
     __slots__ = ("_modules", "_labels")
@@ -226,18 +244,22 @@ class AuxiliaryModelResidency:
         return len(self._modules)
 
 
-class LLMTrainer(BaseTrainer):
-    """Model-agnostic causal-LM trainer body: `train(batch)` = objective → backward → step."""
+class CausalPolicyTrainer(BaseTrainer):
+    """Shared causal-policy lifecycle, checkpointing, validation and weight publication."""
 
     validation_state: ValidationState
     validation_publication: PublicationJournal
     skip_zero_grad: bool
 
+    @abstractmethod
+    def train(self, batch: list[Trajectory]) -> dict[str, Any]:
+        """Execute one microbatch through the selected training engine."""
+
     def __init__(
         self,
         model: Any,
         objective: Objective,
-        optimizer: torch.optim.Optimizer,
+        optimizer: torch.optim.Optimizer | OptimizersContainer,
         *,
         grad_accum: int = 1,
         n_mini: int = 1,
@@ -261,13 +283,27 @@ class LLMTrainer(BaseTrainer):
         validation_normalizer: Callable[[dict], dict] = normalize_rollout_validation_identity,
         validation_state: ValidationState | None = None,
         objective_evaluator: Callable[[Any, Objective, list[Trajectory]], dict[str, Any]] | None = None,
+        continuation_identity: Mapping[str, Any] | None = None,
+        continuation_ignored: Iterable[str] = (),
     ) -> None:
         from cosmos_framework.posttrain.callbacks.base import CallbackList
 
         self.model = model
         self.objective = objective
-        # Networks other than the policy that live on the trainer ranks and must share the policy's
-        # device residency (`offload`/`onload`) — e.g. the frozen KL reference GRPO's entry builds.
+        # Run facts beyond the loss semantics that an exact resume must share (model build, parallel layout,
+        # seed, validation plan ...), supplied by the entry. Checkpointed next to the objective identity and
+        # compared over the keys both sides carry, so a checkpoint written before a fact was recorded, or after
+        # one was retired, still continues while a changed shared fact is refused by name.
+        self.continuation_identity = (
+            normalize_json_dict(dict(continuation_identity), context="continuation identity")
+            if continuation_identity
+            else {}
+        )
+        # Top-level continuation facts recorded on save but not compared on restore (e.g. GRPO's `training_source`
+        # under `rl.data.cursor_resume='off'`, where restarting the prompt source is the point of the mode).
+        self.continuation_ignored: tuple[str, ...] = tuple(continuation_ignored)
+        # Networks other than the policy that live on the trainer ranks and must leave the GPU
+        # before rollout — e.g. the frozen KL reference GRPO's entry builds.
         # Injected by the entry: the trainer is the engine and never learns about them through the
         # objective, which only consumes what they compute (see `AuxiliaryModelResidency`).
         self.residency = AuxiliaryModelResidency(auxiliary_models)
@@ -284,6 +320,9 @@ class LLMTrainer(BaseTrainer):
                 "rl.routing_replay applies to sparse-MoE policies only"
             )
         identity = dict(objective.identity)
+        projection_backend = bind_policy_projection(model)
+        if projection_backend is not None:
+            identity["policy_projection_backend"] = projection_backend
         if self.forward_replay is not None:
             # Pinned versus natural dispatch changes every gradient: the source and WHAT is pinned
             # (block count, top-k; model-owned) ride in the exact-resume identity next to the loss
@@ -303,6 +342,7 @@ class LLMTrainer(BaseTrainer):
             upload=upload,
             checkpoint_store=checkpoint_store,
             checkpoint_manager=checkpoint_manager,
+            optimized_module=getattr(model, "net", model),
         )
         # BOOKKEEPING ONLY -- the trainer never uses this; it is checkpointed so a resume can prove
         # its batching shape is unchanged. The driver converts the durable OPTIMIZER-step clock into
@@ -310,6 +350,7 @@ class LLMTrainer(BaseTrainer):
         # land on a silently wrong batch (smaller restarts too far along, larger re-runs). The count
         # alone can't reveal that, so the shape travels with it (checked in `load_state_dict`).
         self.n_mini = max(1, int(n_mini))
+        self._data_state_required: bool = False
         self._forward_determinism_checked = False  # π_old ahead pass precondition, checked once
         # Consumed optimizer attempts since the last LR-schedule tick. The schedule advances on the
         # COLLECTED-BATCH clock (once per n_mini attempts), matching cosmos-rl, so a batch's n_mini
@@ -345,7 +386,15 @@ class LLMTrainer(BaseTrainer):
         # policy shards remain on GPU as the direct IPC weight-sync source; the policy moves only
         # after publication. This changes ordering, not transfer volume.
         self._update_offload = HostOffload()
-        self._offload = make_offload()
+        self._reference_window: ReferenceLogprobWindow | None = getattr(objective, "reference_window", None)
+        # Process-wide MemorySaverOffload cannot run a reference forward while the policy is paused.
+        self._offload = make_offload() if self._reference_window is None else HostOffload()
+        if self._reference_window is not None:
+            if len(self.residency) != 1 or self.residency.modules()[0] is self._net():
+                raise ValueError("a reference window requires one independent registered auxiliary model")
+            self._reference_offload = HostOffload()
+            # Park before a resume materializes optimizer state. Neither save nor publication needs this twin.
+            run_rank_converged(self._park_reference, "initial reference offload")
         self._parked_update_mib = 0.0
         # The optimizer iteration is the durable, idempotent weight-stream version.
 
@@ -376,6 +425,80 @@ class LLMTrainer(BaseTrainer):
         """Expose the public training metrics the objective declares as MAX-reduced."""
         metric_max_keys = getattr(self.objective, "metric_max_keys", None)
         return frozenset(metric_max_keys("train")) if callable(metric_max_keys) else frozenset()
+
+    def objective_reduction(self) -> str:
+        """The objective's declared ``Reduction`` value; the GRPO loop gates ``lpt_token_budget`` on it."""
+        return self.objective.reduction.value
+
+    def set_accumulation_window(self, n_micro: int) -> None:
+        """Size the next optimizer window as ``n_micro`` train calls.
+
+        For entries whose window varies per collected batch (token-balanced agent segments,
+        ``workers/train_order.py::balanced_plan``); every rank receives the same value. Resizing an
+        accumulating window would step on a mixture of two windows, so it is refused.
+        """
+        if type(n_micro) is not int or n_micro < 1:
+            raise ValueError(f"n_micro must be a positive integer, got {n_micro!r}")
+        if self._reference_active:
+            raise RuntimeError("cannot resize an active reference window")
+        if self._accum or self._skip_remaining:
+            raise RuntimeError(f"cannot resize an accumulation window in progress ({self._accum} calls accumulated)")
+        self.grad_accum = n_micro
+
+    @property
+    def _reference_active(self) -> bool:
+        return self._reference_window is not None and self._reference_window.active
+
+    def _require_reference_window(self) -> ReferenceLogprobWindow:
+        if self._reference_window is None:
+            raise RuntimeError("the objective does not support a reference pass")
+        return self._reference_window
+
+    def _inline_auxiliaries(self) -> list[torch.nn.Module]:
+        return self.residency.modules() if self._reference_window is None else []
+
+    def _park_reference(self) -> float:
+        return self._reference_offload.offload(self.residency.modules())
+
+    def begin_reference_window(self, n_micro: int) -> None:
+        """Start an agent update with only the frozen scorer resident on this rank."""
+        window = self._require_reference_window()
+        self._raise_if_partial_update_poisoned()
+        self.set_accumulation_window(n_micro)
+        self.offload()  # Already parked after publication; also safe after a failed policy window.
+        window.begin()
+        self._reference_offload.onload()
+
+    def compute_reference_logprobs(self, batch: list[Trajectory]) -> None:
+        """Score one selected slot, including probes. No score tensor crosses the worker boundary."""
+        self._require_reference_window().record(batch)
+
+    def begin_policy_replay(self) -> None:
+        """Hand off the card once, after every rank has scored its complete window."""
+        self._require_reference_window().begin_replay(self.grad_accum)
+        self._park_reference()
+        self.onload_policy()
+
+    def abort_update_window(self) -> None:
+        super().abort_update_window()
+        if self._reference_window is not None:
+            self._reference_window.clear()
+            self._park_reference()
+
+    def _prepare_optimizer_step(self) -> None:
+        # Both engines must reject a partially consumed pass before any optimizer can mutate.
+        def prepare() -> None:
+            if self._reference_window is not None:
+                self._reference_window.finish()
+            if self._update_offload.offloaded:
+                # `onload_policy` left the optimizer parked through the window's forwards; it returns for the step.
+                self._update_offload.onload()
+                self._parked_update_mib = 0.0
+
+        if self._reference_window is None:
+            prepare()
+        else:
+            run_rank_converged(prepare, "reference replay completion and optimizer restore")
 
     def needs_old_logprobs(self) -> bool:
         """Whether THIS trainer's objective can consume a frozen π_old — the capability half of the
@@ -542,8 +665,13 @@ class LLMTrainer(BaseTrainer):
         if not isinstance(self.model, ForwardReplayPolicy):
             return False
         local_pinned = active and bool(self.model.replay_pinned())
-        any_pinned = rank_any(local_pinned)
-        any_natural = rank_any(active and not local_pinned)
+        any_pinned, any_natural = local_pinned, active and not local_pinned
+        if world_size_or_1() > 1:
+            import torch.distributed as dist
+
+            flags = torch.tensor([any_pinned, any_natural], device=collective_device(), dtype=torch.int32)  # [2]
+            dist.all_reduce(flags, op=dist.ReduceOp.MAX)
+            any_pinned, any_natural = flags.tolist()
         if any_pinned and self.forward_replay is None:
             raise RuntimeError(
                 f"the policy batch carried recorded routing ({FORWARD_REPLAY_BATCH_KEY}) and the model pinned "
@@ -557,7 +685,7 @@ class LLMTrainer(BaseTrainer):
                 "identity (this rank: "
                 f"{'pinned' if local_pinned else 'natural' if active else 'empty shard'})"
             )
-        return any_pinned
+        return bool(any_pinned)
 
     def _replay_metrics(self) -> dict[str, int]:
         """Rank-local replay telemetry for the forward just run, under a replay identity only: the
@@ -625,8 +753,10 @@ class LLMTrainer(BaseTrainer):
                     local_error += (
                         " This policy can replay its forward routing (ForwardReplayPolicy) and ran with it "
                         "NATURAL: suspect expert-routing churn before dropout -- a nondeterministic expert "
-                        "kernel jitter can change experts for near-tied router scores across repeated forwards. "
-                        "rl.routing_replay pins the dispatch."
+                        "kernel moves router scores by ~1e-3, top-k over near-tied scores turns that into "
+                        "different experts for about half the tokens (measured expert-set agreement 0.505 "
+                        "between two identical forwards), and those tokens' logprobs move by O(0.1-1) in "
+                        "same-mode repeats too. rl.routing_replay pins the dispatch."
                     )
             else:
                 local_error = (
@@ -639,160 +769,25 @@ class LLMTrainer(BaseTrainer):
         # every rank agrees; a run where no rank held data re-probes on the next batch.
         self._forward_determinism_checked = rank_any(compared)
 
-    def train(self, batch: list[Trajectory]) -> dict[str, Any]:
-        """Objective → backward → (deferred normalize) → clip → step, one call per micro-batch.
-
-        Args:
-            batch: this chunk's trajectories (may be empty — see `algorithm/grpo.py`'s
-                empty-shard path, which still reports the objective weight sum).
-
-        Returns:
-            Metrics for this call: `"discarded"` for a chunk consumed by the poisoned-window
-            countdown, else the usual `"accumulating"` / `"applied"` / `"skipped"` outcome
-            metrics from `BaseTrainer._outcome_metrics` / `_skip_nonfinite`.
-
-        Failure semantics:
-            A typed partial-update failure poisons future calls until checkpoint restore. Earlier
-            raw exceptions are not a retry-safe receipt: attempt, accumulation, or replay-cache
-            state may already have advanced before the optimizer mutation boundary.
-        """
-        self._raise_if_partial_update_poisoned()
-        if self._skip_remaining > 0:
-            # This chunk belongs to a mini-batch already abandoned by a non-finite skip. Consuming
-            # it into the fresh window would step the optimizer on a MIXTURE of two mini-batches
-            # under a divisor matching neither.
-            self._skip_remaining -= 1
-            # The pi_old window is keyed by append order, and this return happens BEFORE the
-            # objective runs -- so `old_for` never fires for this chunk while the ahead pass already
-            # recorded one for it. Without advancing the read pointer every later chunk would replay
-            # a reference belonging to different trajectories, silently (the cache under-consumes, so
-            # the exhaustion guard cannot fire) and for the rest of the collected batch.
-            cache = getattr(self.objective, "old_logp_cache", None)
-            if cache is not None:
-                cache.skip_chunk()
-            return self._outcome_metrics("discarded")
-        net = self._net()
-        self._prepare_update_model()
-        # The π_old record -> replay transition is NOT done here. It happens ONCE per collected batch
-        # in `begin_replay_window()`, which the driver calls on EVERY cell after the ahead pass. Doing
-        # it here meant the first train() flipped the mode and the second saw "replay" and treated it
-        # as a missed ahead pass — aborting every n_mini > 1 batch on its second chunk.
-        # By this point the window is already frozen and rewound; train() only consumes it via the
-        # objective's `old_for`. No ahead pass ⇒ cache mode stays "off" ⇒ the objective falls back to
-        # `cur.detach()`, which is exact at n_mini == 1 and is the pre-change behaviour everywhere else.
-        self._begin_update_attempt()
-        loss, metrics = self.objective(self.model, batch)
-        self._replay_pinned(active=bool(batch))
-        metrics.update(self._replay_metrics())
-        # Consensus precedes FSDP backward so a bad rank cannot strand its peers.
-        if not all_ranks_tensor_finite(loss):
-            return self._skip_nonfinite(metrics, "nonfinite_loss")
-        # The reduction owns normalize+backprop (TOKEN_SUM: as-is at grad_accum==1, else the
-        # chunk SUM recovered via the objective's own divisor; MEAN: /grad_accum).
-        denom = metrics.get(OBJECTIVE_WEIGHT_SUM)
-        reduce_backward(loss, self.objective.reduction, self.grad_accum, denom)
-        self._accum += 1
-        self._denom_accum += float(denom or 0.0)
-        if self._accum == self.grad_accum:
-            # Reject the whole window rather than corrupt optimizer moments.
-            params = [parameter for parameter in net.parameters() if parameter.grad is not None]
-            if self.grad_accum > 1 and self.objective.reduction is Reduction.TOKEN_SUM:
-                # ONE division by the window's divisor: Σ_j DPmean(n_j) == DPmean(Σ_j n_j) (the mean
-                # is linear over the chunk index), so no extra collective. Only an exactly empty
-                # window substitutes one; positive fractional DP means remain unchanged.
-                scale = normalization_scale(self._denom_accum)
-                for parameter in params:
-                    parameter.grad.mul_(scale)
-            self._denom_at_last_step = self._denom_accum  # test seam; also useful telemetry
-            self._denom_accum = 0.0
-            if self.force_finite_grads and not all_ranks_gradients_finite(
-                params, require_gradients=self.require_gradients
-            ):
-                return self._skip_nonfinite(metrics, "nonfinite_gradient")
-            zero_gradient = False
-            if self.max_grad_norm > 0 or self.skip_zero_grad:
-                max_norm = self.max_grad_norm if self.max_grad_norm > 0 else float("inf")
-                total_norm = torch.nn.utils.clip_grad_norm_(params, max_norm)  # []
-                if not all_ranks_tensor_finite(total_norm):
-                    return self._skip_nonfinite(metrics, "nonfinite_gradient")
-                to_local = getattr(total_norm, "to_local", None)
-                local_norm = to_local() if callable(to_local) else total_norm  # []
-                detached_norm = local_norm.detach()  # []
-                metrics["train/grad_norm"] = float(detached_norm)
-                if self.max_grad_norm > 0:
-                    # The clip record, from the norm the clip measured, by ONE rule:
-                    # ``train/grad_clip_coef`` = ``min(1, max_grad_norm / (norm + 1e-6))``, the factor
-                    # ``clip_grad_norm_`` applied to every gradient, and ``train/grad_clipped`` = 1.0 exactly when that
-                    # factor is below 1.0. So a norm inside the 1e-6 band below ``max_grad_norm`` counts as clipped, as
-                    # its gradients were scaled.
-                    clip_coef = min(1.0, self.max_grad_norm / (float(detached_norm) + 1e-6))
-                    metrics["train/grad_clip_coef"] = clip_coef
-                    metrics["train/grad_clipped"] = 1.0 if clip_coef < 1.0 else 0.0
-                if self.skip_zero_grad:
-                    zero_gradient = all_ranks_tensor_true(detached_norm == 0)  # []
-            update_learning_rate = float(self.opt.param_groups[0]["lr"])
-            # A zero gradient is NO SIGNAL, not a signal of zero: stepping on it still applies
-            # weight decay and still advances Adam's moments, so the weights move on a batch that
-            # said nothing. GRPO makes this common rather than exotic -- a group whose rewards tie
-            # has an advantage of exactly 0 for every member, and with a group of 6 near-identical
-            # episodes that is most of them. Measured against the cosmos-rl baseline (which skips
-            # the same way): stepping regardless drove the ratio from ~0.93 after a step's 66
-            # updates to 0.03, with clip_fraction 0.8 against its 0.2.
-            if zero_gradient:
-                self._accum = 0
-                self._denom_accum = 0.0
-                self._zero_grad_skips_total += 1
-                self.opt.zero_grad(set_to_none=True)
-                self._advance_batch_clock()
-                metrics = self._reduce_metrics(metrics)
-                metrics["train/learning_rate"] = update_learning_rate
-                metrics.update(self._outcome_metrics("skipped"))
-                return metrics
-            self._run_partial_update_stage(stage="optimizer_step", action=self.opt.step)
-            self._run_partial_update_stage(
-                stage="post_optimizer_step",
-                action=self._validate_post_optimizer_step,
-            )
-            # The default hook keeps the COLLECTED-BATCH clock used by every existing LLM path.
-            self._run_partial_update_stage(
-                stage="scheduler",
-                action=self._advance_scheduler_after_applied_update,
-            )
-            metrics = self._run_partial_update_stage(
-                stage="metric_reduction",
-                action=lambda: self._reduce_metrics(metrics),
-            )  # global-batch mean under data-parallel FSDP
-            self._commit_update()
-            metrics["train/learning_rate"] = update_learning_rate
-            metrics.update(self._outcome_metrics("applied"))
-            self._run_partial_update_stage(
-                stage="callback",
-                action=lambda: self.callbacks.on_train_step(self, metrics),
-            )
-        else:
-            metrics = self._reduce_metrics(metrics)
-            metrics.update(self._outcome_metrics("accumulating"))
-        return metrics
-
     def _advance_batch_clock(self) -> None:
         """Advance the scheduler after one consumed mini-batch attempt."""
+        if self._advance_batch_clock_due() and self.lr_scheduler is not None:
+            self.lr_scheduler.step()
+
+    def _advance_batch_clock_due(self) -> bool:
+        """Advance the application clock; the selected engine performs the scheduler step."""
         self._sched_accum += 1
         if self._sched_accum >= self.n_mini:
             self._sched_accum = 0
-            if self.lr_scheduler is not None:
-                self.lr_scheduler.step()
+            return True
+        return False
 
     def _reduce_metrics(self, metrics: dict[str, Any]) -> dict[str, Any]:
         """Reduce public objective metrics without depending on algorithm-private names."""
-        import torch.distributed as dist
+        return self._reduce_prepared_metrics(self._prepare_metrics(metrics))
 
-        def _prepare() -> tuple[
-            dict[str, Any],
-            dict[str, tuple[str, float]],
-            tuple[str, ...],
-            list[int],
-            tuple[str, ...],
-        ]:
+    def _prepare_metrics(self, metrics: dict[str, Any]) -> PreparedMetrics:
+        def prepare() -> PreparedMetrics:
             public_metrics = self.objective.adapt_metrics(metrics, "train")
             weighted_mean_by = self.training_metric_weight_map()
             # Maxima have ONE declaration point, the objective adapter's `max_reduced` (GRPO's
@@ -863,12 +858,15 @@ class LLMTrainer(BaseTrainer):
 
             count_keys = tuple(key for key in SUMMED_TRAIN_COUNT_KEYS if key in public_metrics)
             count_values = _integer_scalars(count_keys, "count")
-            return public_metrics, active_weights, count_keys, count_values, max_keys
+            return PreparedMetrics(public_metrics, active_weights, count_keys, count_values, max_keys)
 
-        public_metrics, active_weights, count_keys, count_values, max_keys = run_rank_converged(
-            _prepare,
-            "objective public metric reduction preparation",
-        )
+        return run_rank_converged(prepare, "objective public metric reduction preparation")
+
+    @staticmethod
+    def _reduce_prepared_metrics(prepared: PreparedMetrics) -> dict[str, Any]:
+        import torch.distributed as dist
+
+        public_metrics, active_weights, count_keys, count_values, max_keys = prepared
         if not (dist.is_initialized() and dist.get_world_size() > 1):
             return public_metrics
         world_size = dist.get_world_size()
@@ -913,8 +911,9 @@ class LLMTrainer(BaseTrainer):
 
         flats: list[torch.Tensor] = []  # each numeric flattened to 1-D, concatenated into one tensor
         specs: list[tuple[str, tuple[int, ...], bool]] = []
+        separately_reduced = set(count_keys) | set(max_keys)
         for k in sorted(public_metrics):
-            if k in count_keys or k in max_keys:
+            if k in separately_reduced:
                 continue
             v = public_metrics[k]
             flat = _flatten(v)
@@ -930,11 +929,12 @@ class LLMTrainer(BaseTrainer):
         dist.all_reduce(packed, op=dist.ReduceOp.SUM)
         chunks = packed.split([flat.numel() for flat in flats])  # each [N_metric]
         reduced = {key: chunk for (key, _shape, _is_scalar), chunk in zip(specs, chunks, strict=True)}
+        count_set = set(count_keys)
         for k, shape, is_scalar in specs:
             chunk = reduced[k]
             if k in active_weights:
                 weight_key, _local_weight = active_weights[k]
-                if weight_key in count_keys:
+                if weight_key in count_set:
                     total_weight = float(out[weight_key])
                 else:
                     weight_chunk = reduced.get(weight_key)
@@ -947,6 +947,13 @@ class LLMTrainer(BaseTrainer):
             out[k] = float(chunk.item()) if is_scalar else chunk.reshape(shape)  # [*metric] when tensor
         return out
 
+    def _execution_optimizer(self) -> torch.optim.Optimizer | OptimizersContainer:
+        """Keep single-optimizer offload and nested-FQN checkpoints on the raw optimizer.
+
+        Mixed optimization needs the container so execution, offload and restore see both optimizers.
+        """
+        return self.optimizers if self._has_multi_optimizers() else self.opt
+
     def prepare_weight_sync(self) -> float:
         """Park update-only GPU state while retaining policy weights for direct weight sync.
 
@@ -957,6 +964,8 @@ class LLMTrainer(BaseTrainer):
         Returns:
             MiB newly moved off the device.
         """
+        if self._reference_active:
+            raise RuntimeError("prepare_weight_sync requires a completed reference window")
         if self._offload.offloaded:
             raise RuntimeError("prepare_weight_sync requires the policy to be resident; call onload() first")
         if self._update_offload.offloaded:
@@ -968,8 +977,14 @@ class LLMTrainer(BaseTrainer):
         profile = ProfileRecord("trainer_prepare_weight_sync")
         # A completed window's gradients are dead and otherwise keep per-layer reduce-scatter
         # buffers alive. The next window starts by materializing fresh gradients.
-        self.opt.zero_grad(set_to_none=True)
-        moved = self._update_offload.offload(self.residency.modules(), optimizer=self.opt)
+        self.optimizers.zero_grad(set_to_none=True)
+        profile.checkpoint("zero_grad")
+        moved = self._update_offload.offload(self._inline_auxiliaries(), optimizer=self._execution_optimizer())
+        if moved == 0:
+            # CPU-streamed Adam may have no CUDA state to move; HostOffload skips its
+            # trailing trim when nothing moved, so reclaim the now-dead gradient/activation
+            # cache here before vLLM remaps its weight pages.
+            trim_device_memory()
         self._parked_update_mib = moved
         profile.checkpoint("offload_update_state")
         live = live_cuda_tensor_summary()
@@ -982,6 +997,8 @@ class LLMTrainer(BaseTrainer):
         Returns:
             MiB of total trainer state parked on the host by this hand-off.
         """
+        if self._reference_active:
+            raise RuntimeError("finish or abort the reference window before offload")
         if self._offload.offloaded:
             return 0.0
         profile = ProfileRecord("trainer_offload")
@@ -989,7 +1006,9 @@ class LLMTrainer(BaseTrainer):
             # NFT yields the shared card between accumulation rows. Preserve the historical
             # mid-window contract by moving policy, live gradients, auxiliaries and optimizer
             # together; selective pre-sync parking remains restricted to a committed boundary.
-            moved = self._offload.offload([self._net(), *self.residency.modules()], optimizer=self.opt)
+            moved = self._offload.offload(
+                [self._net(), *self._inline_auxiliaries()], optimizer=self._execution_optimizer()
+            )
             profile.checkpoint("offload_open_accumulation")
             live = live_cuda_tensor_summary()
             profile.emit(**({"live_after": live} if live is not None else {}))
@@ -1004,10 +1023,30 @@ class LLMTrainer(BaseTrainer):
 
     def onload(self) -> float:
         """Restore policy first, then its update-only state. Returns total MiB moved."""
+        profile = ProfileRecord("trainer_onload", memory=False)
         policy_mib = self._offload.onload()
+        profile.checkpoint("policy")
         update_mib = self._update_offload.onload()
+        profile.checkpoint("update_state")
         self._parked_update_mib = 0.0
+        profile.emit(policy_mib=policy_mib, update_mib=update_mib)
         return policy_mib + update_mib
+
+    def onload_policy(self) -> float:
+        """Restore the policy alone; its parked optimizer state returns at the window's optimizer step.
+
+        A window's forwards and backwards then have the optimizer moments' share of the card (a full
+        Adam state is twice the sharded master weights). Inline auxiliaries take part in the forward
+        and park with the update state (``prepare_weight_sync``), so restore those trainers whole
+        (``onload``). A staged reference has its own pass. Returns MiB moved.
+        """
+        if self._inline_auxiliaries():
+            return self.onload()
+        return self._offload.onload()
+
+    def offloaded(self) -> bool:
+        """Whether this trainer left the card: ``offload`` parks its update state before the network itself."""
+        return self._offload.offloaded and not self._reference_active
 
     def push_weights(self, target=None) -> None:
         """Stream buckets to the routed rollout after every policy rank enters the same gather."""
@@ -1030,22 +1069,26 @@ class LLMTrainer(BaseTrainer):
         import socket
         from dataclasses import asdict
 
-        import torch.distributed as dist
-
         backend = getattr(self, "_weight_backend", None)
         timing = None if backend is None else backend.last_push_timing
         if timing is None:
             return None
         from cosmos_framework.posttrain.comm.transfer.flat import flat_nbytes_for_manifest
+        from cosmos_framework.posttrain.comm.vllm_weight_transfer import packed_capacity
+        from cosmos_framework.posttrain.config.build import replica_coords
 
+        # Keep the full-plan baseline common to every rank. Native packing has no flat-view padding.
         plan = backend.plan()
         return {
             **asdict(timing),
-            "rank": int(dist.get_rank()) if dist.is_initialized() else 0,
+            "replica": replica_coords()[0],
+            "rank": rank_or_0(),
             "host": socket.gethostname(),
             "bucket_meta": tuple(
                 {
-                    "staged_bytes": flat_nbytes_for_manifest(bucket),
+                    "staged_bytes": packed_capacity([bucket])
+                    if timing.transport == "ipc"
+                    else flat_nbytes_for_manifest(bucket),
                     "names": len(bucket),
                     "first": bucket[0][0],
                     "last": bucket[-1][0],
@@ -1067,7 +1110,7 @@ class LLMTrainer(BaseTrainer):
         return shared_model_identity(self._net())
 
     # --- streaming weight sync (per-bucket); additive, see comm.weight_transfer ---
-    def set_bucket_plan(self, plan) -> None:
+    def set_bucket_plan(self, plan, *, version: int | None = None) -> None:
         be = getattr(self, "_weight_backend", None)
         if be is not None:
             be.set_bucket_plan(plan)
@@ -1206,12 +1249,36 @@ class LLMTrainer(BaseTrainer):
             if self._skip_remaining
             else None
         )
+        if self._reference_active:
+            error = RuntimeError("checkpoint save requires a completed reference window")
         raise_if_any_rank_failed(error, "LLM trainer checkpoint boundary")
 
     # Checkpoint extraction is engine-specific; layout and publication are shared.
-    def _trainer_state(self) -> dict[str, Any]:
-        from cosmos_framework.posttrain.checkpoint import collect_rng_state
+    def _checkpoint_model_state(self, *, full_state_dict: bool = False, cpu_offload: bool = False) -> dict[str, Any]:
+        from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict
 
+        if not full_state_dict and not cpu_offload:
+            return get_model_state_dict(self._net())  # [*parameter] values
+        return get_model_state_dict(
+            self._net(), options=StateDictOptions(full_state_dict=full_state_dict, cpu_offload=cpu_offload)
+        )  # [*parameter] values
+
+    def _checkpoint_optimizer_state(self) -> dict[str, Any]:
+        from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict
+
+        return get_optimizer_state_dict(self._net(), self.opt)  # [*optimizer-state] values
+
+    def _apply_checkpoint_model_state(self, state: dict[str, Any]) -> None:
+        from torch.distributed.checkpoint.state_dict import set_model_state_dict
+
+        set_model_state_dict(self._net(), state)  # [*parameter] values
+
+    def _apply_checkpoint_optimizer_state(self, state: dict[str, Any]) -> None:
+        from torch.distributed.checkpoint.state_dict import set_optimizer_state_dict
+
+        set_optimizer_state_dict(self._net(), self.opt, optim_state_dict=state)  # [*optimizer-state] values
+
+    def _trainer_state(self) -> dict[str, Any]:
         rng_state = collect_rng_state()
 
         def _state_with_rng() -> dict[str, Any]:
@@ -1219,7 +1286,10 @@ class LLMTrainer(BaseTrainer):
                 **self._update_state_dict(),
                 "rng": rng_state,
                 "objective_identity": dict(self.objective_identity),
+                "data_state_required": self._data_state_required,
             }
+            if self.continuation_identity:
+                state["continuation_identity"] = dict(self.continuation_identity)
             if self.validation_state.restored_state is not None and not self.validation_state.configured:
                 raise RuntimeError("configure validation before saving a restored LLMTrainer checkpoint")
             if self.validation_state.configured:
@@ -1265,15 +1335,15 @@ class LLMTrainer(BaseTrainer):
         model_selected = component_plan.includes("model")
         optimizer_selected = component_plan.includes("optimizer")
         training_state_selected = component_plan.includes("training_state")
+        if training_state_selected:
+            self._data_state_required = data_state is not None
         needs_net = model_selected or optimizer_selected
         net = run_rank_converged(self._net, "LLM checkpoint network extraction") if needs_net else None
 
         if self.checkpoint_format == "dcp":
-            from torch.distributed.checkpoint.state_dict import get_model_state_dict, get_optimizer_state_dict
-
             model_state = (
                 run_rank_converged(  # [*sharded parameter] values
-                    lambda: get_model_state_dict(net),
+                    self._checkpoint_model_state,
                     "LLM DCP model state extraction",
                 )
                 if model_selected
@@ -1282,7 +1352,7 @@ class LLMTrainer(BaseTrainer):
             with self._preserved_pristine_optimizer() as guard:
                 optim_state = (
                     run_rank_converged(  # [*sharded optimizer-state] values
-                        lambda: get_optimizer_state_dict(net, self.opt),
+                        self._checkpoint_optimizer_state,
                         "LLM DCP optimizer state extraction",
                     )
                     if optimizer_selected
@@ -1296,8 +1366,9 @@ class LLMTrainer(BaseTrainer):
             live_tail_state = (
                 run_rank_converged(
                     lambda: (
-                        self.opt.param_groups,
+                        tuple(group for opt in self.optimizers.optimizers for group in opt.param_groups),
                         self.lr_scheduler.state_dict() if self.lr_scheduler is not None else {},
+                        data_state,
                     ),
                     "LLM DCP async-tail live state preparation",
                 )
@@ -1319,8 +1390,6 @@ class LLMTrainer(BaseTrainer):
             if sharded:
                 from torch.distributed.checkpoint.state_dict import (
                     StateDictOptions,
-                    get_model_state_dict,
-                    get_optimizer_state_dict,
                 )
 
                 # `full_state_dict=True, cpu_offload=True` lands the WHOLE gathered model in rank 0's
@@ -1329,7 +1398,9 @@ class LLMTrainer(BaseTrainer):
                 if model_selected:
                     self._log_host_memory("gathering the consolidated model on rank 0", component_plan)
                 opts = StateDictOptions(full_state_dict=True, cpu_offload=True)
-                net_sd = get_model_state_dict(net, options=opts) if model_selected else None  # [*parameter] values
+                net_sd = (
+                    self._checkpoint_model_state(full_state_dict=True, cpu_offload=True) if model_selected else None
+                )  # [*parameter] values
                 # The optimizer is NEVER gathered: two fp32 moments per parameter is about 4x the bf16
                 # model (roughly 244 GB for a 30 B-parameter policy), and rank 0 would hold it next to
                 # the gathered model. With that gather a one-node colocated run reached 857 GB of a
@@ -1337,12 +1408,12 @@ class LLMTrainer(BaseTrainer):
                 # no resumable checkpoint. The optimizer goes out as per-rank DCP shards instead; the
                 # model artifact and its consumers are unchanged (see `load` for the mixed layout).
                 # Same materializing extraction as the DCP branch, so the same rollback applies. The
-                # unsharded branch below reads `self.opt.state_dict()`, which does not initialize and
+                # unsharded single-optimizer branch reads `self.opt.state_dict()`, which does not initialize and
                 # already reports an empty state for a never-stepped optimizer.
                 with self._preserved_pristine_optimizer() as guard:
                     sharded_opt_sd = (
                         run_rank_converged(  # [*sharded optimizer-state] values
-                            lambda: get_optimizer_state_dict(net, self.opt),
+                            self._checkpoint_optimizer_state,
                             "LLM consolidated checkpoint sharded optimizer state extraction",
                         )
                         if optimizer_selected
@@ -1352,7 +1423,9 @@ class LLMTrainer(BaseTrainer):
                 opt_sd = None
             else:
                 net_sd = net.state_dict() if model_selected and net is not None else None  # [*parameter] values
-                opt_sd = self.opt.state_dict() if optimizer_selected else None  # [*optimizer-state] values
+                opt_sd = (
+                    self._execution_optimizer().state_dict() if optimizer_selected else None
+                )  # [*optimizer-state] values
             components = {
                 "model": {"net": net_sd} if net_sd is not None else None,
                 "optim": opt_sd,
@@ -1366,8 +1439,10 @@ class LLMTrainer(BaseTrainer):
                     (
                         tuple(net.parameters()) if model_selected else (),  # [*parameter] values
                         tuple(net.buffers()) if model_selected else (),  # [*buffer] values
-                        self.opt.state if optimizer_selected else {},
-                        self.opt.param_groups if optimizer_selected else (),
+                        tuple(opt.state for opt in self.optimizers.optimizers) if optimizer_selected else (),
+                        tuple(group for opt in self.optimizers.optimizers for group in opt.param_groups)
+                        if optimizer_selected
+                        else (),
                         (
                             self.lr_scheduler.state_dict()
                             if training_state_selected and self.lr_scheduler is not None
@@ -1419,6 +1494,11 @@ class LLMTrainer(BaseTrainer):
         """Restore model, optimizer, and exact trainer state."""
         import os
 
+        if self._reference_window is not None:
+            # A live trainer may be restored after an interrupted pass. Drop its transient scores
+            # and restore any parked optimizer slots before the checkpoint replaces them.
+            self.abort_update_window()
+            self.onload()
         if self.checkpoint_manager.has_dcp_component(path, "model"):
             resumed = self._load_dcp(path)
             self._resumed_from_checkpoint = True
@@ -1445,6 +1525,13 @@ class LLMTrainer(BaseTrainer):
             raise RuntimeError(f"training resume requires trainer state in checkpoint {path!r}")
         self._validate_objective_identity(trainer_state)
 
+        from cosmos_framework.posttrain.checkpoint.data import require_saved_data
+
+        run_rank_converged(
+            lambda: require_saved_data(self.checkpoint_manager, path, trainer_state),
+            "LLM checkpoint data requirement",
+        )
+
         net = self._net()
         pristine = self._checkpoint_recorded_pristine_optimizer(trainer_state)
         if is_dtensor_sharded(net):
@@ -1464,7 +1551,7 @@ class LLMTrainer(BaseTrainer):
                 self.reset_optimizer_to_pristine()
                 self._apply_saved_param_groups(opt_sd)
             else:
-                self._restore_sharded_optimizer_from_consolidated(net, opt_sd, path)
+                self._restore_sharded_optimizer_from_consolidated(net, opt_sd, path, trainer_state)
         else:
             net.load_state_dict(model_sd)
             if optimizer_sharded:
@@ -1475,7 +1562,7 @@ class LLMTrainer(BaseTrainer):
                 # does not materialize moments. The reset keeps a pristine checkpoint pristine even
                 # when it is loaded into a trainer that has already stepped, or was written before
                 # the emptied-state save.
-                self.opt.load_state_dict(opt_sd)
+                self._execution_optimizer().load_state_dict(opt_sd)
                 if pristine:
                     self.reset_optimizer_to_pristine()
                     self._apply_saved_param_groups(opt_sd)
@@ -1485,24 +1572,29 @@ class LLMTrainer(BaseTrainer):
 
     def _load_dcp(self, path: str) -> int:
         """Restore live DCP state with topology resharding."""
-        from torch.distributed.checkpoint.state_dict import get_model_state_dict, set_model_state_dict
 
         net = run_rank_converged(self._net, "LLM DCP restore network extraction")
         trainer_state = self.checkpoint_manager.load_component(path, "trainer")
         if trainer_state is None:
             raise RuntimeError(f"training resume requires trainer state in DCP checkpoint {path!r}")
+        from cosmos_framework.posttrain.checkpoint.data import require_saved_data
+
+        run_rank_converged(
+            lambda: require_saved_data(self.checkpoint_manager, path, trainer_state),
+            "LLM checkpoint data requirement",
+        )
         run_rank_converged(
             lambda: self._validate_objective_identity(trainer_state),
             "LLM DCP objective identity validation",
         )
         model_state = run_rank_converged(  # [*sharded parameter] values
-            lambda: get_model_state_dict(net),
+            self._checkpoint_model_state,
             "LLM DCP model target extraction",
         )
         if not self.checkpoint_manager.load_dcp_component(path, "model", model_state):
             raise FileNotFoundError(f"no model component in DCP checkpoint {path!r}")
         run_rank_converged(
-            lambda: set_model_state_dict(net, model_state),  # [*sharded parameter] module values
+            lambda: self._apply_checkpoint_model_state(model_state),  # [*sharded parameter] module values
             "LLM DCP model state application",
         )
         self._restore_sharded_optimizer(path, trainer_state)
@@ -1514,10 +1606,9 @@ class LLMTrainer(BaseTrainer):
         Shared by the all-DCP checkpoint and the consolidated checkpoint of a sharded trainer, whose
         optimizer is the one component written as shards (see `save`).
         """
-        from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict, set_optimizer_state_dict
 
         net = run_rank_converged(self._net, "LLM sharded optimizer restore network extraction")
-        if self._checkpoint_recorded_pristine_optimizer(trainer_state):
+        if self._checkpoint_recorded_pristine_optimizer(trainer_state) and not self._has_multi_optimizers():
             # Resuming inside a frozen-actor stretch: there are no moments on disk to restore, but
             # `param_groups` still carries the learning rate and the other options. Shaping a load
             # target requires the same materializing extraction the save does, so it is rolled back
@@ -1531,7 +1622,7 @@ class LLMTrainer(BaseTrainer):
                 # The guard rolls back what this extraction creates even if the load raises,
                 # sanitizing the target exactly as the save sanitized what it wrote.
                 opt_state = run_rank_converged(  # [*sharded optimizer-state] values
-                    lambda: guard.sanitized(get_optimizer_state_dict(net, self.opt)),
+                    lambda: guard.sanitized(self._checkpoint_optimizer_state()),
                     "LLM DCP pristine optimizer group extraction",
                 )
                 if not self.checkpoint_manager.load_dcp_component(path, "optim", opt_state):
@@ -1541,18 +1632,11 @@ class LLMTrainer(BaseTrainer):
                 "LLM DCP pristine optimizer group application",
             )
             return
-        opt_state = run_rank_converged(  # [*sharded optimizer-state] values
-            lambda: get_optimizer_state_dict(net, self.opt),
-            "LLM DCP optimizer target extraction",
-        )
+        opt_state = self._optimizer_load_target(net, trainer_state, "LLM DCP optimizer target extraction")
         if not self.checkpoint_manager.load_dcp_component(path, "optim", opt_state):
             raise RuntimeError(f"training resume requires optimizer state in DCP checkpoint {path!r}")
         run_rank_converged(
-            lambda: set_optimizer_state_dict(  # [*sharded optimizer-state] optimizer values
-                net,
-                self.opt,
-                optim_state_dict=opt_state,
-            ),
+            lambda: self._apply_checkpoint_optimizer_state(opt_state),  # [*sharded optimizer-state] optimizer values
             "LLM DCP optimizer state application",
         )
 
@@ -1564,10 +1648,9 @@ class LLMTrainer(BaseTrainer):
         Same shape as `_load_dcp`'s model half: extract the sharded target, fill it in place, apply
         it with the plain setter. Strict, like ``load_state_dict(strict=True)`` was on this path.
         """
-        from torch.distributed.checkpoint.state_dict import get_model_state_dict, set_model_state_dict
 
         model_state = run_rank_converged(  # [*sharded parameter] values
-            lambda: get_model_state_dict(net),
+            self._checkpoint_model_state,
             "LLM consolidated model target extraction",
         )
         copied = run_rank_converged(
@@ -1580,7 +1663,7 @@ class LLMTrainer(BaseTrainer):
             "LLM consolidated model shard extraction",
         )
         run_rank_converged(
-            lambda: set_model_state_dict(net, model_state),  # [*sharded parameter] module values
+            lambda: self._apply_checkpoint_model_state(model_state),  # [*sharded parameter] module values
             "LLM consolidated model state application",
         )
         self._log_consolidated_restore("model", copied, path)
@@ -1591,6 +1674,7 @@ class LLMTrainer(BaseTrainer):
         net: torch.nn.Module,
         opt_sd: Mapping[str, Any],
         path: str,
+        trainer_state: Mapping[str, Any],
     ) -> int:
         """Fill the live sharded optimizer from a consolidated ``optim.pt``; returns bytes this rank copied.
 
@@ -1599,12 +1683,8 @@ class LLMTrainer(BaseTrainer):
         ignores them; a live moment the file lacks is an error. The pristine checkpoint is handled
         by the caller (no moments to fill).
         """
-        from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict, set_optimizer_state_dict
 
-        opt_state = run_rank_converged(  # [*sharded optimizer-state] values
-            lambda: get_optimizer_state_dict(net, self.opt),
-            "LLM consolidated optimizer target extraction",
-        )
+        opt_state = self._optimizer_load_target(net, trainer_state, "LLM consolidated optimizer target extraction")
         copied = run_rank_converged(
             lambda: fill_sharded_state_from_consolidated(
                 opt_state,
@@ -1615,15 +1695,44 @@ class LLMTrainer(BaseTrainer):
             "LLM consolidated optimizer shard extraction",
         )
         run_rank_converged(
-            lambda: set_optimizer_state_dict(  # [*sharded optimizer-state] optimizer values
-                net,
-                self.opt,
-                optim_state_dict=opt_state,
-            ),
+            lambda: self._apply_checkpoint_optimizer_state(opt_state),  # [*sharded optimizer-state] optimizer values
             "LLM consolidated optimizer state application",
         )
         self._log_consolidated_restore("optimizer", copied, path)
         return copied
+
+    def _optimizer_load_target(
+        self, net: torch.nn.Module, trainer_state: Mapping[str, Any], description: str
+    ) -> dict[str, Any]:
+        """The live optimizer state a stepped checkpoint is read into, keyed like the one it was saved from.
+
+        With fp32 masters kept in the optimizer state (`masters_in_state` of the framework's `FusedAdam` or of
+        posttrain's apex wrapper, same `master_param` key), a checkpoint whose trainer state lacks
+        ``optimizer_master_weights`` was written without them: the target asks for the moments alone, as both
+        readers fail on a requested key the file lacks, and the optimizer's ``load_state_dict`` rebuilds the
+        masters from the restored parameters with a warning.
+        """
+        from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict
+
+        # posttrain's wrapper names the key without importing Transformer Engine (the framework module imports it
+        # at module level, which a CPU-only runtime lacks).
+        from cosmos_framework.posttrain.utils.fused_adam import MASTER_KEY
+
+        if self._has_multi_optimizers():
+            if self._checkpoint_recorded_pristine_optimizer(trainer_state):
+                run_rank_converged(self.reset_optimizer_to_pristine, "LLM DCP pristine multi-optimizer reset")
+            return run_rank_converged(self._checkpoint_optimizer_state, description)
+
+        target = run_rank_converged(  # [*sharded optimizer-state] values
+            lambda: get_optimizer_state_dict(net, self.opt),
+            description,
+        )
+        if getattr(self.opt, "masters_in_state", False) and not trainer_state.get("optimizer_master_weights"):
+            target["state"] = {
+                key: {name: value for name, value in entry.items() if name != MASTER_KEY}
+                for key, entry in target["state"].items()
+            }
+        return target
 
     @staticmethod
     def _log_consolidated_restore(component: str, copied: int, path: str) -> None:
@@ -1644,14 +1753,24 @@ class LLMTrainer(BaseTrainer):
 
     def _restore_trainer_state(self, trainer_state: dict[str, Any]) -> int:
         """Apply trainer control state and converge every rank-local restore failure."""
-        return run_rank_converged(
+        resumed = run_rank_converged(
             lambda: self._restore_trainer_state_local(trainer_state),
             "LLM trainer state restore",
         )
+        # Both backends validate more than once. Report only a committed restore, once across all ranks.
+        saved_actions = (trainer_state.get("objective_identity") or {}).get("agent_actions")
+        actions = self.objective_identity.get("agent_actions")
+        if saved_actions != actions and rank_or_0() == 0:
+            logger.warning(
+                f"Resumed at step {resumed} with agent_actions upgraded from {saved_actions} to {actions}. "
+                f"Subsequent updates and checkpoints use {actions}."
+            )
+        return resumed
 
     def _restore_trainer_state_local(self, trainer_state: dict[str, Any]) -> int:
         """Apply rank-local trainer state; the public wrapper owns failure consensus."""
         self._validate_objective_identity(trainer_state)
+        self._data_state_required = trainer_state.get("data_state_required", False)
         update_state = self._parse_update_state(trainer_state)
         # The first local revision wrote the counter but no explicit behavior marker. Treat field
         # presence as enabled so those checkpoints remain resumable under the matching rule.
@@ -1730,9 +1849,181 @@ class LLMTrainer(BaseTrainer):
                     "cannot be verified. Resume with the original code/config, or start a fresh run."
                 )
             return
-        restored = normalize_json_dict(saved, context="checkpoint LLM objective exact-resume identity")
-        if not json_identity_equal(restored, self.objective_identity, context="LLM objective exact-resume identity"):
+        from cosmos_framework.posttrain.config.rl import fold_continuation_identity
+
+        # The joint PPO learner's objective identity embeds the recipe's optimizer record: both sides fold the
+        # fusedadam implementation spelling (and nothing else), so a learner checkpoint written with an explicit
+        # `impl` resumes under the default. The agent action upgrade is directional, never a symmetric fold.
+        restored = fold_continuation_identity(checkpoint_objective_for_comparison(saved, self.objective_identity))
+        if restored.get("policy_projection_backend") == "dense":
+            restored.pop("policy_projection_backend")
+        configured = fold_continuation_identity(self.objective_identity)
+        if not json_identity_equal(restored, configured, context="LLM objective exact-resume identity"):
+            differences = json_identity_differences(restored, configured, context="LLM objective exact-resume identity")
             raise RuntimeError(
-                "checkpoint objective exact-resume identity differs from the configured objective: "
+                "checkpoint objective exact-resume identity differs from the configured objective in "
+                f"{[item['path'] for item in differences]}: {differences!r}; "
                 f"saved={restored!r}, configured={self.objective_identity!r}"
             )
+        # A checkpoint from before the entry recorded continuation facts has only the objective
+        # contract above, and cannot have opted in to selective determinism.
+        drift = continuation_drift(
+            trainer_state.get("continuation_identity"), self.continuation_identity, self.continuation_ignored
+        )
+        if drift:
+            raise RuntimeError(
+                "checkpoint continuation identity differs from this run in "
+                f"{[item['path'] for item in drift]}: {drift!r} (continue with the same model build, parallel "
+                "layout, seed, determinism and validation plan, or start a fresh run)"
+            )
+
+
+class LLMTrainer(CausalPolicyTrainer):
+    """Model-agnostic causal-LM trainer body: `train(batch)` = objective → backward → step."""
+
+    def train(self, batch: list[Trajectory]) -> dict[str, Any]:
+        """Objective → backward → (deferred normalize) → clip → step, one call per micro-batch.
+
+        Args:
+            batch: this chunk's trajectories (may be empty — see `algorithm/grpo.py`'s
+                empty-shard path, which still reports the objective weight sum).
+
+        Returns:
+            Metrics for this call: `"discarded"` for a chunk consumed by the poisoned-window
+            countdown, else the usual `"accumulating"` / `"applied"` / `"skipped"` outcome
+            metrics from `BaseTrainer._outcome_metrics` / `_skip_nonfinite`.
+
+        Failure semantics:
+            A typed partial-update failure poisons future calls until checkpoint restore. Earlier
+            raw exceptions are not a retry-safe receipt: attempt, accumulation, or replay-cache
+            state may already have advanced before the optimizer mutation boundary.
+        """
+        self._poll_checkpoint_writes()
+        self._raise_if_partial_update_poisoned()
+        if self._skip_remaining > 0:
+            # This chunk belongs to a mini-batch already abandoned by a non-finite skip. Consuming
+            # it into the fresh window would step the optimizer on a MIXTURE of two mini-batches
+            # under a divisor matching neither.
+            self._skip_remaining -= 1
+            # The pi_old window is keyed by append order, and this return happens BEFORE the
+            # objective runs -- so `old_for` never fires for this chunk while the ahead pass already
+            # recorded one for it. Without advancing the read pointer every later chunk would replay
+            # a reference belonging to different trajectories, silently (the cache under-consumes, so
+            # the exhaustion guard cannot fire) and for the rest of the collected batch.
+            cache = getattr(self.objective, "old_logp_cache", None)
+            if cache is not None:
+                cache.skip_chunk()
+            return self._outcome_metrics("discarded")
+        net = self._net()
+        self._prepare_update_model()
+        # The π_old record -> replay transition is NOT done here. It happens ONCE per collected batch
+        # in `begin_replay_window()`, which the driver calls on EVERY cell after the ahead pass. Doing
+        # it here meant the first train() flipped the mode and the second saw "replay" and treated it
+        # as a missed ahead pass — aborting every n_mini > 1 batch on its second chunk.
+        # By this point the window is already frozen and rewound; train() only consumes it via the
+        # objective's `old_for`. No ahead pass ⇒ cache mode stays "off" ⇒ the objective falls back to
+        # `cur.detach()`, which is exact at n_mini == 1 and is the pre-change behaviour everywhere else.
+        self._begin_update_attempt()
+        batch_validator = getattr(self.objective, "validate_training_batch", None)
+        try:
+            if batch_validator is not None:
+                run_rank_converged(lambda: batch_validator(batch, self._iter), "objective training-batch contract")
+            loss, metrics = self.objective(self.model, batch)
+        except Exception:
+            if batch_validator is not None:
+                # A failed strict objective must not leave a previous microbatch's
+                # gradient/denominator window open for an accidental retry.
+                self.abort_update_window()
+            raise
+        self._replay_pinned(active=bool(batch))
+        metrics.update(self._replay_metrics())
+        # Consensus precedes FSDP backward so a bad rank cannot strand its peers.
+        if not all_ranks_tensor_finite(loss):
+            return self._skip_nonfinite(metrics, "nonfinite_loss")
+        # The reduction owns normalize+backprop (TOKEN_SUM: as-is at grad_accum==1, else the
+        # chunk SUM recovered via the objective's own divisor; MEAN: /grad_accum).
+        denom = metrics.get(OBJECTIVE_WEIGHT_SUM)
+        reduce_backward(loss, self.objective.reduction, self.grad_accum, denom)
+        self._accum += 1
+        self._denom_accum += float(denom or 0.0)
+        if self._accum == self.grad_accum:
+            self._prepare_optimizer_step()
+            # Reject the whole window rather than corrupt optimizer moments.
+            params = [parameter for parameter in net.parameters() if parameter.grad is not None]
+            if self.grad_accum > 1 and self.objective.reduction is Reduction.TOKEN_SUM:
+                # ONE division by the window's divisor: Σ_j DPmean(n_j) == DPmean(Σ_j n_j) (the mean
+                # is linear over the chunk index), so no extra collective. Only an exactly empty
+                # window substitutes one; positive fractional DP means remain unchanged.
+                scale = normalization_scale(self._denom_accum)
+                for parameter in params:
+                    parameter.grad.mul_(scale)
+            self._denom_at_last_step = self._denom_accum  # test seam; also useful telemetry
+            self._denom_accum = 0.0
+            if self.force_finite_grads and not all_ranks_gradients_finite(
+                params, require_gradients=self.require_gradients
+            ):
+                return self._skip_nonfinite(metrics, "nonfinite_gradient")
+            zero_gradient = False
+            if self.max_grad_norm > 0 or self.skip_zero_grad:
+                max_norm = self.max_grad_norm if self.max_grad_norm > 0 else float("inf")
+                total_norm = torch.nn.utils.clip_grad_norm_(params, max_norm)  # []
+                if not all_ranks_tensor_finite(total_norm):
+                    return self._skip_nonfinite(metrics, "nonfinite_gradient")
+                to_local = getattr(total_norm, "to_local", None)
+                local_norm = to_local() if callable(to_local) else total_norm  # []
+                detached_norm = local_norm.detach()  # []
+                metrics["train/grad_norm"] = float(detached_norm)
+                if self.max_grad_norm > 0:
+                    # The clip record, from the norm the clip measured, by ONE rule:
+                    # ``train/grad_clip_coef`` = ``min(1, max_grad_norm / (norm + 1e-6))``, the factor
+                    # ``clip_grad_norm_`` applied to every gradient, and ``train/grad_clipped`` = 1.0 exactly when that
+                    # factor is below 1.0. So a norm inside the 1e-6 band below ``max_grad_norm`` counts as clipped, as
+                    # its gradients were scaled.
+                    clip_coef = min(1.0, self.max_grad_norm / (float(detached_norm) + 1e-6))
+                    metrics["train/grad_clip_coef"] = clip_coef
+                    metrics["train/grad_clipped"] = 1.0 if clip_coef < 1.0 else 0.0
+                if self.skip_zero_grad:
+                    zero_gradient = all_ranks_tensor_true(detached_norm == 0)  # []
+            update_learning_rate = float(self.opt.param_groups[0]["lr"])
+            # A zero gradient is NO SIGNAL, not a signal of zero: stepping on it still applies
+            # weight decay and still advances Adam's moments, so the weights move on a batch that
+            # said nothing. GRPO makes this common rather than exotic -- a group whose rewards tie
+            # has an advantage of exactly 0 for every member, and with a group of 6 near-identical
+            # episodes that is most of them. Measured against the cosmos-rl baseline (which skips
+            # the same way): stepping regardless drove the ratio from ~0.93 after a step's 66
+            # updates to 0.03, with clip_fraction 0.8 against its 0.2.
+            if zero_gradient:
+                self._accum = 0
+                self._denom_accum = 0.0
+                self._zero_grad_skips_total += 1
+                self.optimizers.zero_grad(set_to_none=True)
+                self._advance_batch_clock()
+                metrics = self._reduce_metrics(metrics)
+                metrics["train/learning_rate"] = update_learning_rate
+                metrics.update(self._outcome_metrics("skipped"))
+                return metrics
+            self._run_partial_update_stage(stage="optimizer_step", action=self.optimizers.step)
+            self._run_partial_update_stage(
+                stage="post_optimizer_step",
+                action=self._validate_post_optimizer_step,
+            )
+            # The default hook keeps the COLLECTED-BATCH clock used by every existing LLM path.
+            self._run_partial_update_stage(
+                stage="scheduler",
+                action=self._advance_scheduler_after_applied_update,
+            )
+            metrics = self._run_partial_update_stage(
+                stage="metric_reduction",
+                action=lambda: self._reduce_metrics(metrics),
+            )  # global-batch mean under data-parallel FSDP
+            self._commit_update()
+            metrics["train/learning_rate"] = update_learning_rate
+            metrics.update(self._outcome_metrics("applied"))
+            self._run_partial_update_stage(
+                stage="callback",
+                action=lambda: self.callbacks.on_train_step(self, metrics),
+            )
+        else:
+            metrics = self._reduce_metrics(metrics)
+            metrics.update(self._outcome_metrics("accumulating"))
+        return metrics

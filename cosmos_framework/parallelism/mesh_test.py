@@ -350,3 +350,83 @@ def test_fsdp_mesh_uses_1d_mesh_for_single_rank_cpu_offload(sentinel_meshes):
 def test_fsdp_cpu_offload_rejects_training_mode() -> None:
     with pytest.raises(ValueError, match="only in inference mode"):
         ParallelDims(world_size=1, dp_shard=1, dp_replicate=1, fsdp_cpu_offload=True)
+
+
+# --- expert parallelism -----------------------------------------------------
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_ep_disabled_by_default() -> None:
+    """ep defaults to 1, and dp_shard_with_ep is left untouched when EP is off."""
+    pd = ParallelDims(world_size=8, dp_shard=8, dp_replicate=1)
+    assert pd.ep == 1
+    assert not pd.ep_enabled
+    assert pd.dp_shard_with_ep == -1
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("dp_shard_with_ep", [-1, 2], ids=["inferred", "explicit"])
+def test_dp_shard_with_ep_is_independent_of_dense_sharding(dp_shard_with_ep: int) -> None:
+    """Expert sharding can be explicit or auto-inferred as world_size // ep."""
+    pd = ParallelDims(world_size=8, dp_shard=8, dp_replicate=1, ep=4, dp_shard_with_ep=dp_shard_with_ep)
+    assert pd.ep_enabled
+    assert pd.dp_shard_with_ep == 2
+    # The non-MoE partition is unaffected by EP.
+    assert pd.dp_shard == 8
+    assert pd.dp_replicate == 1
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_validate_raises_on_ep_partition_mismatch() -> None:
+    """dp_shard_with_ep * ep must equal world_size."""
+    with pytest.raises(ValueError, match="WORLD_SIZE"):
+        ParallelDims(world_size=8, dp_shard=8, dp_replicate=1, dp_shard_with_ep=2, ep=2)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("ep", [0, -1])
+def test_invalid_ep_degree_rejected(ep: int) -> None:
+    with pytest.raises(ValueError, match="EP .*must be >= 1"):
+        ParallelDims(world_size=8, ep=ep)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_inference_ep_rejects_groups_spanning_cfg_branches() -> None:
+    # EP groups are contiguous ranks and CP is the innermost overlay axis: with CP1 x CFG2 an EP2 group would
+    # hold one rank of each CFG branch.
+    with pytest.raises(ValueError, match="EP must divide CP"):
+        ParallelDims(world_size=2, cp=1, cfgp=2, ep=2, enable_inference_mode=True)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize(
+    ("dp_shard", "fsdp_cpu_offload"), [(2, False), (-1, False), (1, True)], ids=["fsdp", "auto-fsdp", "offload"]
+)
+def test_inference_ep_rejects_expert_fsdp_across_replicas(dp_shard: int, fsdp_cpu_offload: bool) -> None:
+    with pytest.raises(ValueError, match="EP with FSDP requires a single inference replica"):
+        ParallelDims(
+            world_size=8,
+            dp_shard=dp_shard,
+            cp=2,
+            ep=2,
+            enable_inference_mode=True,
+            fsdp_cpu_offload=fsdp_cpu_offload,
+        )
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize(
+    ("inference", "ep", "dp_shard", "cp"),
+    [(False, 2, 2, 2), (True, 1, 2, 2), (True, 2, 1, 2), (True, 2, 2, 8)],
+    ids=["training", "no-ep", "no-fsdp", "one-replica"],
+)
+def test_ep_replica_guard_preserves_supported_layouts(inference: bool, ep: int, dp_shard: int, cp: int) -> None:
+    dims = ParallelDims(world_size=8, dp_shard=dp_shard, cp=cp, ep=ep, enable_inference_mode=inference)
+    assert dims.ep == ep and dims.dp_shard == dp_shard and dims.cp == cp

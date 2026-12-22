@@ -13,6 +13,7 @@ import pytest
 import cosmos_framework.configs.base
 from cosmos_framework.tools.export.export_config_utils import (
     _discover_experiment_module,
+    find_experiment_module_paths,
     load_config_with_experiment_discovery,
     resolve_generator_kv_heads,
 )
@@ -67,6 +68,10 @@ def test_production_registration_takes_precedence_over_research(tmp_path: Path) 
 def test_ambiguous_registrations_preserve_full_discovery_fallback(tmp_path: Path, directory: str) -> None:
     for module in ("first", "second"):
         _write_registry(tmp_path, f"{directory}/{module}.py", 'EXPERIMENT_NAME = "demo"')
+    assert find_experiment_module_paths(str(tmp_path / "config.py"), "demo") == [
+        Path(directory, "first.py"),
+        Path(directory, "second.py"),
+    ]
     assert _discover_experiment_module("configs.config", str(tmp_path / "config.py"), "demo") is None
 
 

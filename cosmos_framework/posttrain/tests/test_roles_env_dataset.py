@@ -528,35 +528,6 @@ def test_gsm8k_items_fn_emits_a_conversation_with_the_system_prompt():
 
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_cosmos_rl_items_fn_matches_the_reference_wording_byte_for_byte():
-    """The parity-only wording must track cosmos-rl's own dataset, not a paraphrase of it.
-
-    The prompt is worth ~0.20 mean reward on GSM8K, so a cross-stack curve comparison that runs a
-    drifted copy of the reference wording measures the drift. The literal is read out of
-    `cosmos_rl/tools/dataset/gsm8k_grpo.py` rather than restated here, so an edit on either side
-    fails this instead of silently changing what the comparison means.
-    """
-    import ast
-    from pathlib import Path
-
-    from cosmos_framework.posttrain.configs.grpo_qwen3b_gsm8k import gsm8k_items_cosmos_rl
-
-    source = Path(__file__).resolve().parents[4] / "packages/cosmos-rl/cosmos_rl/tools/dataset/gsm8k_grpo.py"
-    literals = [
-        ast.unparse(node)
-        for node in ast.walk(ast.parse(source.read_text()))
-        if isinstance(node, ast.JoinedStr) and "think step by step" in ast.unparse(node) and "####" in ast.unparse(node)
-    ]
-    assert literals, f"cosmos-rl's GSM8K prompt f-string is no longer in {source}"
-    reference = eval(literals[-1], {"question": "2+2?"})  # noqa: S307 — literal from a repo file
-
-    mapped = gsm8k_items_cosmos_rl({"question": "2+2?", "answer": "4"})
-    assert mapped["question"] == [{"role": "user", "content": reference}]
-    assert mapped["answer"] == "4", "columns the map does not touch must pass through unchanged"
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
 def test_gsm8k_rows_shard_disjointly_through_dataset_env():
     """Ported from test_roles_env_gsm8k.py::test_data_replicas_read_disjoint_rows."""
     from cosmos_framework.posttrain.roles.env import DatasetEnv

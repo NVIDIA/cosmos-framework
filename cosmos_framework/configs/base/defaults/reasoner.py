@@ -69,7 +69,7 @@ def download_tokenizer_files(model_name: str, config_variant: str) -> str:
         credentials = "credentials/s3_east2_checkpoint.secret"
     elif config_variant == "gcp":
         ckpt_bucket = "bucket"
-        credentials = "credentials/gcp_checkpoint.secret"
+        credentials = "credentials/<credential>.secret"
     else:
         raise ValueError(f"Invalid config variant: {config_variant}")
 
@@ -117,7 +117,7 @@ def create_qwen2_tokenizer_with_download(pretrained_model_name: str, config_vari
 
 # Configs for LLM models
 # Release policy (sync flow, 2026-11-12): configurations that point at private checkpoints (Cosmos3*-Private,
-# Cosmos3.5 Reasoner, internal Nemotron-3 and Edge-Reasoner snapshots) are fenced out of the public tree together with
+# unreleased Reasoner and internal Nemotron-3 / Edge-Reasoner snapshots) are fenced out of the public tree together with
 # their registrations; the public tree keeps the published and the plain upstream (Qwen3-VL, Cosmos3-Nano) entries.
 
 Qwen3MoT_LLM_0p6b_Config: VLMConfig = VLMConfig(
@@ -135,7 +135,7 @@ Qwen3MoT_LLM_0p6b_Config: VLMConfig = VLMConfig(
         config_variant="hf",
     ),
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Qwen/Qwen3-0.6B/",
+        backbone_path="hf://Qwen/Qwen3-0.6B",
         credentials_path="credentials/s3_training.secret",
     ),
 )
@@ -155,8 +155,8 @@ Qwen3MoT_LLM_0p6b_GCP_Config: VLMConfig = VLMConfig(
         config_variant="gcp",
     ),
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Qwen/Qwen3-0.6B/",
-        credentials_path="credentials/gcp_checkpoint.secret",
+        backbone_path="hf://Qwen/Qwen3-0.6B",
+        credentials_path="credentials/<credential>.secret",
     ),
 )
 
@@ -185,7 +185,7 @@ Qwen3VLMoT_VLM_30b_a3b_Instruct_Config: VLMConfig = VLMConfig(
     ),
     layer_module="Qwen3VLMoeTextMoTDecoderLayer",
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Qwen/Qwen3-VL-30B-A3B-Instruct/",
+        backbone_path="hf://Qwen/Qwen3-VL-30B-A3B-Instruct",
         credentials_path="credentials/s3_training.secret",
     ),
 )
@@ -211,8 +211,8 @@ Qwen3VLMoT_VLM_30b_a3b_Instruct_GCP_Config: VLMConfig = VLMConfig(
     ),
     layer_module="Qwen3VLMoeTextMoTDecoderLayer",
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Qwen/Qwen3-VL-30B-A3B-Instruct/",
-        credentials_path="credentials/gcp_checkpoint.secret",
+        backbone_path="hf://Qwen/Qwen3-VL-30B-A3B-Instruct",
+        credentials_path="credentials/<credential>.secret",
         enable_gcs_patch_in_boto3=True,
     ),
 )
@@ -239,8 +239,8 @@ Qwen3VLMoT_VLM_235b_a22b_Instruct_GCP_Config: VLMConfig = VLMConfig(
     ),
     layer_module="Qwen3VLMoeTextMoTDecoderLayer",
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Qwen/Qwen3-VL-235B-A22B-Instruct/",
-        credentials_path="credentials/gcp_checkpoint.secret",
+        backbone_path="hf://Qwen/Qwen3-VL-235B-A22B-Instruct",
+        credentials_path="credentials/<credential>.secret",
         enable_gcs_patch_in_boto3=True,
     ),
 )
@@ -271,7 +271,7 @@ Qwen3VLMoT_VLM_2b_Instruct_Config: VLMConfig = VLMConfig(
         config_variant="s3",
     ),
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Qwen/Qwen3-VL-2B-Instruct/",
+        backbone_path="hf://Qwen/Qwen3-VL-2B-Instruct",
         credentials_path="credentials/s3_training.secret",
     ),
 )
@@ -293,8 +293,8 @@ Qwen3VLMoT_VLM_2b_Instruct_GCP_Config: VLMConfig = VLMConfig(
         config_variant="gcp",
     ),
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Qwen/Qwen3-VL-2B-Instruct/",
-        credentials_path="credentials/gcp_checkpoint.secret",
+        backbone_path="hf://Qwen/Qwen3-VL-2B-Instruct",
+        credentials_path="credentials/<credential>.secret",
         enable_gcs_patch_in_boto3=True,
     ),
 )
@@ -336,8 +336,8 @@ CosmosReason2_VLM_2b_GCP_Config: VLMConfig = VLMConfig(
         config_variant="gcp",
     ),
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Cosmos-Reason/Cosmos-Reason2-2B/",
-        credentials_path="credentials/gcp_checkpoint.secret",
+        backbone_path="hf://nvidia/Cosmos-Reason2-2B",
+        credentials_path="credentials/<credential>.secret",
         enable_gcs_patch_in_boto3=True,
     ),
 )
@@ -361,7 +361,7 @@ Qwen3VLMoT_VLM_4b_Instruct_Config: VLMConfig = VLMConfig(
         config_variant="s3",
     ),
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Qwen/Qwen3-VL-4B-Instruct/",
+        backbone_path="hf://Qwen/Qwen3-VL-4B-Instruct",
         credentials_path="credentials/s3_training.secret",
     ),
 )
@@ -383,8 +383,8 @@ Qwen3VLMoT_VLM_4b_Instruct_GCP_Config: VLMConfig = VLMConfig(
         config_variant="gcp",
     ),
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Qwen/Qwen3-VL-4B-Instruct/",
-        credentials_path="credentials/gcp_checkpoint.secret",
+        backbone_path="hf://Qwen/Qwen3-VL-4B-Instruct",
+        credentials_path="credentials/<credential>.secret",
         enable_gcs_patch_in_boto3=True,
     ),
 )
@@ -408,7 +408,7 @@ Qwen3VLMoT_VLM_8b_Instruct_Config: VLMConfig = VLMConfig(
         config_variant="s3",
     ),
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Qwen/Qwen3-VL-8B-Instruct/",
+        backbone_path="hf://Qwen/Qwen3-VL-8B-Instruct",
         credentials_path="credentials/s3_training.secret",
     ),
 )
@@ -430,8 +430,8 @@ Qwen3VLMoT_VLM_8b_Instruct_GCP_Config: VLMConfig = VLMConfig(
         config_variant="gcp",
     ),
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Qwen/Qwen3-VL-8B-Instruct/",
-        credentials_path="credentials/gcp_checkpoint.secret",
+        backbone_path="hf://Qwen/Qwen3-VL-8B-Instruct",
+        credentials_path="credentials/<credential>.secret",
         enable_gcs_patch_in_boto3=True,
     ),
 )
@@ -454,8 +454,8 @@ Cosmos3NanoReasoner_VLM_GCP_Config: VLMConfig = VLMConfig(
         config_variant="gcp",
     ),
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Cosmos-Reason/Cosmos3-Nano-Reasoner/",
-        credentials_path="credentials/gcp_checkpoint.secret",
+        backbone_path="???",
+        credentials_path="credentials/<credential>.secret",
         enable_gcs_patch_in_boto3=True,
     ),
 )
@@ -477,8 +477,8 @@ Cosmos3NanoReasoner_VLM_GCP_Config_0517: VLMConfig = VLMConfig(
         config_variant="gcp",
     ),
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Cosmos-Reason/Cosmos3-Nano-Reasoner-bb9c6f5/",
-        credentials_path="credentials/gcp_checkpoint.secret",
+        backbone_path="???",
+        credentials_path="credentials/<credential>.secret",
         enable_gcs_patch_in_boto3=True,
     ),
 )
@@ -524,7 +524,7 @@ Qwen3VLMoT_VLM_32b_Instruct_Config: VLMConfig = VLMConfig(
         config_variant="s3",
     ),
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Qwen/Qwen3-VL-32B-Instruct/",
+        backbone_path="hf://Qwen/Qwen3-VL-32B-Instruct",
         credentials_path="credentials/s3_training.secret",
     ),
 )
@@ -546,8 +546,8 @@ Qwen3VLMoT_VLM_32b_Instruct_GCP_Config: VLMConfig = VLMConfig(
         config_variant="gcp",
     ),
     pretrained_weights=PretrainedWeightsConfig(
-        backbone_path="s3://bucket/cosmos3/pretrained/huggingface/Qwen/Qwen3-VL-32B-Instruct/",
-        credentials_path="credentials/gcp_checkpoint.secret",
+        backbone_path="hf://Qwen/Qwen3-VL-32B-Instruct",
+        credentials_path="credentials/<credential>.secret",
         enable_gcs_patch_in_boto3=True,
     ),
 )
@@ -685,7 +685,7 @@ def register_sound_understanding() -> None:
                 "s3://bucket/cosmos3/pretrained/huggingface/"
                 "Nemotron/Nemotron-3-Nano-Omni-Parakeet-Encoder-BF16/"
             ),
-            encoder_checkpoint_credentials_path="credentials/gcp_checkpoint.secret",
+            encoder_checkpoint_credentials_path="credentials/<credential>.secret",
         ),
     )
     ConfigStore.instance().store(
@@ -699,6 +699,6 @@ def register_sound_understanding() -> None:
                 "s3://bucket/cosmos3/pretrained/huggingface/"
                 "Qwen/Qwen3-Omni-30B-A3B-Thinking-Audio-Encoder-BF16/"
             ),
-            encoder_checkpoint_credentials_path="credentials/gcp_checkpoint.secret",
+            encoder_checkpoint_credentials_path="credentials/<credential>.secret",
         ),
     )

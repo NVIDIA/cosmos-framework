@@ -36,7 +36,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import torch
-import wandb
+
+try:
+    import wandb
+except ImportError:
+    wandb = None  # type: ignore[assignment]
 from torch.distributed.tensor import DTensor, Partial
 
 from cosmos_framework.callbacks.every_n import EveryN

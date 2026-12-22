@@ -3,7 +3,7 @@
 """Gate G4 -- ``embodied/`` imports stdlib and numpy, and nothing else.
 
 That property is what lets one rollout core load in the Isaac venv (py3.11 + Isaac 5.1, no
-torch, no native policy stack), the policy venv (torch + the native policy stack, no omnigibson) and the trainer venv alike. It is
+torch, no i4), the policy venv (torch + i4, no omnigibson) and the trainer venv alike. It is
 also the whole answer to "why is ``embodied/`` a top-level package instead of a subtree of
 ``roles/``": ``roles/`` is the framework's role taxonomy and this is a library two venvs
 share. The acute symptom was ``roles/env/__init__.py`` eagerly re-exporting ``wfm``, which
@@ -12,7 +12,7 @@ That barrel is lazy now and ``test_the_roles_env_barrel_is_lazy`` holds it there
 one-line regression can undo a lazy import, and cannot undo a directory boundary.
 
 It costs nothing to maintain and everything to lose: the first convenient
-``from ..roles.rollout.cosmos3 import ...`` in the core makes it unimportable in the venv that
+``from ..embodied.rollouts.cosmos3 import ...`` in the core makes it unimportable in the venv that
 runs the simulator, and the failure surfaces as a Ray actor that dies at bind time with an
 ImportError from three packages away.
 
@@ -47,7 +47,10 @@ import pytest
 from cosmos_framework.posttrain.embodied import plugin_surface
 
 #: Repo root -- four levels up from cosmos_framework/posttrain/tests/.
-_REPO = Path(__file__).resolve().parents[4]
+_REPO = next(
+    (p for p in Path(__file__).resolve().parents if (p / ".git").exists()),
+    Path(__file__).resolve().parents[4 if Path(__file__).resolve().parents[2].name == "cosmos3" else 3],
+)
 
 _PKG = "cosmos_framework.posttrain"
 
@@ -89,6 +92,11 @@ def _delta(body: str) -> list[str]:
     return json.loads(proc.stdout.strip().splitlines()[-1])
 
 
+def _benchmark_eval_modules(root: Path) -> set[str]:
+    # Benchmark eval entrypoints run in the framework process, not the sim runtime.
+    return {".".join(path.relative_to(root).with_suffix("").parts) for path in (root / "sims").glob("*/eval.py")}
+
+
 def _backend_modules(root: Path) -> list[str]:
     modules = set()
     for sub in plugin_surface.SUBPACKAGES:
@@ -97,7 +105,7 @@ def _backend_modules(root: Path) -> list[str]:
             if relative.name == "__init__":
                 relative = relative.parent
             modules.add(".".join(relative.parts))
-    return sorted(modules)
+    return sorted(modules - _benchmark_eval_modules(root))
 
 
 @pytest.mark.L0
@@ -133,8 +141,8 @@ def test_the_core_adds_nothing_beyond_the_repo_itself():
     added = _delta(body)
 
     # "projects" and nothing else: the core imports schema/ (zero-dep, and the framework's
-    # shared data contract, the "Shared library" bucket) plus its own modules.
-    assert added == ["projects"], (
+    # shared data contract per DESIGN 9's "Shared library" bucket) plus its own modules.
+    assert added == [_PKG.partition(".")[0]], (
         f"embodied/ core pulled in non-stdlib packages beyond numpy: {added}. The core must "
         f"load in the Isaac venv, the policy venv and the trainer venv alike; move the "
         f"import into a backend subpackage and reach it through the registry."
@@ -147,85 +155,12 @@ def test_the_probe_can_actually_fail():
     """Negative control.
 
     A delta measurement that reported ``[]`` for everything would pass the test above no
-    matter what the core imported. ``config/eval.py`` is a sibling module with real
+    matter what the core imported. ``config/collect.py`` is a sibling module with real
     third-party dependencies (pydantic, yaml), so it must show them.
     """
-    added = set(_delta("import cosmos_framework.posttrain.config.eval"))
+    added = set(_delta("import cosmos_framework.posttrain.config.collect"))
 
     assert "pydantic" in added and "yaml" in added, added
-
-
-def _module_level_imports(path: Path) -> set[str]:
-    """Top-level import names in one file. Function-local imports are excluded, which is
-    the whole distinction being tested."""
-    tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
-    names: set[str] = set()
-    for node in tree.body:  # tree.body only -- NOT ast.walk, which would find local imports
-        if isinstance(node, ast.Import):
-            names.update(a.name.split(".")[0] for a in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
-            names.add(node.module.split(".")[0])
-    return names
-
-
-_ENTRYPOINTS = sorted((_REPO / "cosmos_framework/posttrain/entrypoints").glob("*.py"))
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_no_entrypoint_imports_ray_at_module_scope():
-    """An entrypoint's pure half must be importable where there is no Ray.
-
-    Measured, not hypothetical: CI's unit-test image has no `ray`, and `policy_eval.py`
-    imported it at module scope. That took out the tests which drive the real eval
-    aggregator with the real sink's output -- they failed on the import line, having never
-    reached the code they exist to test. Locally they passed, because ray is installed on a
-    dev host.
-
-    Ray belongs inside `main` (and `_wait_for_cluster`), which is where a cluster is
-    actually needed. Everything else in an entrypoint -- config resolution, plan kwargs, CSV
-    building, the summary printers -- is pure, and a pure function that cannot be imported
-    without a cluster library is untestable by construction.
-
-    Discovered by globbing rather than listed by name: a list would pass forever the moment
-    someone adds `entrypoints/whatever.py`, which is exactly when this should fire.
-    """
-    assert _ENTRYPOINTS, "no entrypoints found -- the glob is wrong, not the tree"
-    offenders = [p.name for p in _ENTRYPOINTS if "ray" in _module_level_imports(p)]
-    assert not offenders, (
-        f"{offenders} import ray at module scope. Move it into the function that needs a "
-        f"cluster; CI has no ray and the entrypoint's pure half must stay importable."
-    )
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_the_module_scope_probe_can_actually_fail():
-    """Positive control for the walker above.
-
-    `tree.body` rather than `ast.walk` is the load-bearing choice, and a walker that found
-    nothing would pass the negative assertion against every file forever. So: it must SEE a
-    module-level import that is really there, and must NOT see a function-local one.
-    """
-    src = textwrap.dedent(
-        """
-        import os
-        from collections import defaultdict
-
-        def main():
-            import ray
-            return ray, os, defaultdict
-        """
-    )
-    tmp = _REPO / "cosmos_framework/posttrain/entrypoints/__probe_module_scope.py"
-    tmp.write_text(src, encoding="utf-8")
-    try:
-        found = _module_level_imports(tmp)
-    finally:
-        tmp.unlink()
-
-    assert "os" in found and "collections" in found, "the walker misses module-level imports"
-    assert "ray" not in found, "the walker counts function-local imports, so the rule is vacuous"
 
 
 @pytest.mark.L0
@@ -234,6 +169,8 @@ def test_the_plugin_surface_never_reaches_outward():
     """The outward-edge RATCHET.
 
     Scoped to the declared surface: the core plus ``sims/``, ``sinks/`` and ``sources/``.
+    Benchmark ``sims/<name>/eval.py`` entrypoints belong to the framework side;
+    the simulator surface may not import them, including through package initializers.
     ``policies/`` is excluded because it lives in the framework venv on the other side of the
     seam, so an import outward from there is not an inversion.
 
@@ -245,6 +182,8 @@ def test_the_plugin_surface_never_reaches_outward():
     surface = _EMBODIED
     inside = {"embodied", "schema"}
     exempt: set[tuple[str, str]] = set()
+    eval_modules = _benchmark_eval_modules(surface)
+    eval_imports = {f"{_PKG}.embodied.{name}" for name in eval_modules}
 
     paths = sorted(surface.glob("*.py"))
     for sub in ("sims", "sinks", "sources"):
@@ -254,14 +193,19 @@ def test_the_plugin_surface_never_reaches_outward():
     used = set()
     for path in paths:
         rel = str(path.relative_to(surface))
+        if ".".join(path.relative_to(surface).with_suffix("").parts) in eval_modules:
+            continue
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), str(path))):
             if isinstance(node, ast.ImportFrom) and node.module:
-                mods = [node.module]
+                mods = [node.module, *(f"{node.module}.{alias.name}" for alias in node.names)]
             elif isinstance(node, ast.Import):
                 mods = [a.name for a in node.names]
             else:
                 continue
             for mod in mods:
+                if mod in eval_imports:
+                    offenders.append(f"{rel}:{node.lineno} -> framework eval entrypoint {mod}")
+                    continue
                 if not mod.startswith(f"{_PKG}."):
                     continue
                 tail = mod[len(_PKG) + 1 :]
@@ -286,12 +230,35 @@ def test_the_plugin_surface_never_reaches_outward():
 
 @pytest.mark.L0
 @pytest.mark.CPU
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "from cosmos_framework.posttrain.embodied.sims.example.eval import prepare_eval",
+        "from cosmos_framework.posttrain.embodied.sims.example import eval",
+        "import cosmos_framework.posttrain.embodied.sims.example.eval",
+    ],
+)
+def test_simulator_cannot_import_its_eval_entrypoint(
+    statement: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    package = tmp_path / "sims" / "example"
+    package.mkdir(parents=True)
+    (package / "eval.py").write_text("", encoding="utf-8")
+    (package / "__init__.py").write_text(statement, encoding="utf-8")
+    monkeypatch.setitem(globals(), "_EMBODIED", tmp_path)
+    with pytest.raises(AssertionError, match="framework eval entrypoint"):
+        test_the_plugin_surface_never_reaches_outward()
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
 def test_backend_discovery_includes_nested_modules_and_package_initializers(tmp_path: Path) -> None:
-    for name in ("sims/flat.py", "sims/nested/backend.py", "sources/package/__init__.py"):
+    for name in ("sims/flat.py", "sims/nested/backend.py", "sims/nested/eval.py", "sources/package/__init__.py"):
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("", encoding="utf-8")
     assert _backend_modules(tmp_path) == ["sims.flat", "sims.nested.backend", "sources.package"]
+    assert _benchmark_eval_modules(tmp_path) == {"sims.nested.eval"}
 
 
 @pytest.mark.L0
@@ -300,8 +267,8 @@ def test_the_backends_import_without_their_engines():
     """The per-module half of the discipline, and the half no other gate reaches.
 
     The registry defers WHICH file loads; this pins WHEN the engine inside that file loads.
-    `the external simulator backend` and `the external native policy adapter` are exempt from the CORE rule precisely
-    because they are allowed to touch omnigibson and the native policy stack -- so an author who hoists
+    `sims/behavior1k.py` and `policies/cosmos3.py` are exempt from the CORE rule precisely
+    because they are allowed to touch omnigibson and the i4 stack -- so an author who hoists
     `import omnigibson` to module top passes every other gate here and only finds out in
     production, where `build_sim()` runs inside a Ray actor constructor: the Kit boot moves to
     bind time, it runs before `_boot()`'s `OMNIGIBSON_HEADLESS` setdefault can take effect, and
@@ -311,7 +278,7 @@ def test_the_backends_import_without_their_engines():
 
     WALKED over `plugin_surface.SUBPACKAGES`, not written out, for the same reason `CORE` is:
     a listed backend that someone forgets to extend is a backend that never gets checked.
-    The walk found `the external simulator metric adapter` immediately, which the hand-written list this
+    The walk found `sims/b1k_task_metric.py` immediately, which the hand-written list this
     replaces did not name.
     """
     modules = _backend_modules(_EMBODIED)
@@ -325,13 +292,13 @@ def test_the_backends_import_without_their_engines():
     #: function scope by a backend that has already booted its engine is a different case, and
     #: `BudgetedTaskMetric` is the shape that forces it: it SUBCLASSES
     #: `omnigibson.metrics.TaskMetric`, so the import cannot move into a function without the
-    #: base class moving with it. It is imported from `the external simulator backend` at call time, inside
+    #: base class moving with it. It is imported from `sims/behavior1k.py` at call time, inside
     #: the actor where omnigibson exists, and is registered with nothing.
     #: LIBERO's vector classes likewise inherit the vendor scheduler and worker. They
     #: are imported only by LiberoChunkSession._open_vector(), after simulator startup;
     #: module-level classes also keep the spawned workers' import identity stable.
     engine_bound = {
-        "sims.b1k_task_metric": "subclasses omnigibson.metrics.TaskMetric",
+        "sims.b1k.wrappers": "subclasses omnigibson.envs.EnvironmentWrapper",
         "sims.libero.vector": "subclasses libero.libero.envs.venv.BaseVectorEnv and SubprocEnvWorker",
     }
 
@@ -356,7 +323,7 @@ def test_the_backends_import_without_their_engines():
 
     added = _delta("\n".join(f'__import__("cosmos_framework.posttrain.embodied.{m}")' for m in free))
 
-    assert added == ["projects"], (
+    assert added == [_PKG.partition(".")[0]], (
         f"a backend module imported its engine at module level: {added}. Move it inside "
         f"Simulator._boot() / the policy's load path -- the module itself must import in "
         f"any venv, or the registry's lazy __import__ buys nothing."
@@ -383,7 +350,7 @@ def test_the_roles_env_barrel_is_lazy():
     ambient `sitecustomize` cannot make it fail for an unrelated reason.
     """
     added = _delta(f"import {_PKG}.roles.env.base")
-    assert added == ["projects"], (
+    assert added == [_PKG.partition(".")[0]], (
         f"importing roles.env.base adds {added}. Something in roles/env/__init__.py is "
         f"imported EAGERLY again -- add it to `_EXPORTS` and let `__getattr__` resolve it, "
         f"or the simulator container carries the training stack."
@@ -456,7 +423,7 @@ def test_the_sim_side_roots_import_without_ray():
         # training stack still defeats the split: the point of the sim image is that it does
         # not carry the framework. Measured as the same delta the core is held to.
         added = _delta(f"import {mod}")
-        assert added == ["projects"], (
+        assert added == [_PKG.partition(".")[0]], (
             f"{mod} is a sim-side root but importing it adds {added}. The sim container is "
             f"supposed to need `embodied/` + `schema/` and nothing else; check whether a "
             f"package __init__ on the path re-exports something heavy."
@@ -486,118 +453,73 @@ def test_the_ray_blocker_can_actually_fail():
     )
 
 
-#: Modules these docstrings cite that live on an archive branch rather than in this
-#: series. DECLARED, so that a citation of something genuinely misspelled is still caught.
-#: Every entry must be cited by something, or it is stale and the gate says so.
-_ON_ARCHIVE_BRANCH = {
-    "entrypoints/collect.py": "the collection entrypoint; the fleet plane is not in this series",
-    "sinks/package.py": "the frame-writing sink; only sinks/null.py is in this series",
-    "sinks/evaljsonl.py": "the eval sink, selected by a policy_eval.py line not in this tree",
-    "campaign/dirlease.py": "the work-claim plane; ~13k lines of fleet/campaign stay on the archive branch",
-    "config/collect.py": "the collection config; the V=1 refusal here mirrors its escape hatch",
-}
-
-#: Top-level posttrain subdirectories. A citation is treated as an IN-REPO pointer -- the kind
-#: a reviewer would try to follow -- only when it starts with one of these. Everything else is
-#: a reference to another codebase (OmniGibson's ``simulator.py``, ``eval_vec.py`` ...) and is
-#: none of this gate's business; policing those would make the gate noisy and it would be
-#: turned off, which is how a useful gate dies.
-_IN_REPO_ROOTS = (
-    "embodied/",
-    "roles/",
-    "control/",
-    "entrypoints/",
-    "tests/",
-    "campaign/",
-    "schema/",
-    "config/",
-    "utils/",
-    "workers/",
-    "docs/",
-    "sinks/",
-    "sims/",
-    "sources/",
-)
-
-_CITATION = re.compile(r"\b((?:[A-Za-z_][A-Za-z0-9_]*/)*[A-Za-z_][A-Za-z0-9_]*\.py)(?::(\d+))?")
-
-
-def _cited_paths():
-    """Every `foo/bar.py` and `foo/bar.py:123` mentioned in the packages this series owns."""
-    pt = _EMBODIED.parent
-    #: `embodied/` is entirely new in this series, so all of it is in scope. Under `roles/env/`
-    #: and `control/` only the modules this series ADDS are -- policing `the external simulator environment body`
-    #: would report main's own citations as this series' defects.
-    owned = sorted(_EMBODIED.rglob("*.py"))
-    for rel in (
-        "roles/env/sim_role.py",
-        "roles/env/collector.py",
-        "roles/env/sim_gateway.py",
-        "roles/env/sim_server.py",
-        "control/recipe.py",
-    ):
-        if (pt / rel).exists():
-            owned.append(pt / rel)
-    for path in owned:
-        for lineno, line in enumerate(path.read_text(errors="ignore").splitlines(), 1):
-            for m in _CITATION.finditer(line):
-                cited = m.group(1)
-                if not cited.startswith(_IN_REPO_ROOTS):
-                    continue
-                yield path, lineno, cited, m.group(2)
+def _module_level_imports(path: Path) -> set[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
+    names = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            names.update(a.name.partition(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            names.add(node.module.partition(".")[0])
+    return names
 
 
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_no_docstring_cites_a_file_or_line_that_does_not_exist():
-    """A pointer a reviewer cannot follow is worse than no pointer.
+def test_no_entrypoint_imports_ray_at_module_scope() -> None:
+    entries = sorted((_EMBODIED.parent / "entrypoints").glob("*.py"))
+    assert entries
+    assert not [path.name for path in entries if "ray" in _module_level_imports(path)]
 
-    These docstrings were written on an archive branch, where `sinks/package.py`, `campaign/dirlease.py`
-    and `entrypoints/collect.py` all exist. Carried into a series where they do not, they send
-    a reader hunting for a file that was never in the diff.
 
-    Two failures this caught, and they are the reason this is a gate and not a cleanup:
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_the_module_scope_probe_can_actually_fail(tmp_path: Path) -> None:
+    probe = tmp_path / "entry.py"
+    probe.write_text("from ray.util import actor\nimport os\ndef main():\n    import torch\n", encoding="utf-8")
+    assert _module_level_imports(probe) == {"os", "ray"}
 
-    * `control/recipe.py` claimed ``tests/test_control_recipe_sim.py`` "pins" the `bind_check`
-      vacuity. That test does not exist and **no test in the tree touches `sim_manifest`** --
-      a claim of coverage with nothing behind it, which is exactly the assumption the
-      paragraph existed to prevent.
-    * `sinks/null.py` cited ``the external policy-evaluation entrypoint`` for where `evaljsonl` is
-      selected. That file has 692 lines here and does not mention `evaljsonl` at all.
 
-    Line numbers are checked too, because a stale one is the same defect wearing a precise
-    number: it looks MORE authoritative than a bare filename while pointing at nothing.
-    """
-    repo_rel = _EMBODIED.parent
-    bad_file, bad_line, used = [], [], set()
-
-    for src, lineno, cited, cited_ln in _cited_paths():
-        if cited in _ON_ARCHIVE_BRANCH:
-            used.add(cited)
-            continue
-        hits = [c for c in (repo_rel / cited, _REPO / cited) if c.exists()]
-        if not hits:
-            hits = list(repo_rel.rglob(Path(cited).name))
-        rel = src.relative_to(repo_rel)
-        if not hits:
-            bad_file.append(f"{rel}:{lineno} -> {cited}")
-        elif cited_ln and int(cited_ln) > len(hits[0].read_text(errors="ignore").splitlines()):
-            n = len(hits[0].read_text(errors="ignore").splitlines())
-            bad_line.append(f"{rel}:{lineno} -> {cited}:{cited_ln} (file has {n} lines)")
-
-    assert not bad_file, (
-        "docstrings cite files that do not exist:\n  "
-        + "\n  ".join(sorted(bad_file))
-        + "\nEither fix the path, or add it to _ON_ARCHIVE_BRANCH with the reason it is absent."
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_no_docstring_cites_a_file_or_line_that_does_not_exist() -> None:
+    root = _EMBODIED.parent
+    owners = list(_EMBODIED.rglob("*.py"))
+    owners += [
+        root / rel
+        for rel in (
+            "roles/env/sim_role.py",
+            "roles/env/collector.py",
+            "roles/env/sim_gateway.py",
+            "roles/env/sim_server.py",
+            "control/recipe.py",
+        )
+        if (root / rel).is_file()
+    ]
+    citation = re.compile(r"\b((?:[A-Za-z_][A-Za-z0-9_]*/)+[A-Za-z_][A-Za-z0-9_]*\.py)(?::(\d+))?")
+    prefixes = (
+        "embodied/",
+        "roles/",
+        "control/",
+        "entrypoints/",
+        "tests/",
+        "campaign/",
+        "schema/",
+        "config/",
+        "utils/",
+        "workers/",
+        "docs/",
+        "sinks/",
+        "sims/",
+        "sources/",
     )
-    assert not bad_line, (
-        "docstrings cite line numbers past end-of-file:\n  "
-        + "\n  ".join(sorted(bad_line))
-        + "\nA stale line number looks more authoritative than a bare filename."
-    )
-    # BOTH ENDS: an entry nothing cites is stale, and would silently permit a real typo.
-    stale = sorted(set(_ON_ARCHIVE_BRANCH) - used)
-    assert not stale, (
-        f"_ON_ARCHIVE_BRANCH names {stale}, which nothing cites any more. Drop the entries -- "
-        f"a stale allowance re-permits a misspelling of that exact path forever."
-    )
+    errors = []
+    for owner in owners:
+        for hit in citation.finditer(owner.read_text(encoding="utf-8")):
+            path, line = hit.groups()
+            if not path.startswith(prefixes):
+                continue
+            targets = [root / path, _EMBODIED / path, _REPO / path]
+            if not any(p.is_file() and (not line or int(line) <= len(p.read_bytes().splitlines())) for p in targets):
+                errors.append((str(owner.relative_to(root)), path, line))
+    assert not errors

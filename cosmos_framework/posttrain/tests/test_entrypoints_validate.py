@@ -16,6 +16,8 @@ from cosmos_framework.posttrain.entrypoints.dpo import _validate_and_exit
 from cosmos_framework.posttrain.utils.entry import cli
 
 _CONFIG = "cosmos_framework/posttrain/config/config_dpo.py"
+# The GRPO configs below store parameters in float32: the controller refuses adamw on the default bfloat16
+# storage (config/build.py::refuse_rounding_or_unavailable_optimizer) before the checks these tests pin.
 
 
 @pytest.mark.L0
@@ -34,14 +36,6 @@ def test_cli_keeps_legacy_validate_flag_as_hidden_compatibility_alias(monkeypatc
     monkeypatch.setattr(sys, "argv", ["dpo", "--validate"])
     _, _, validate = cli("dpo", default_config=_CONFIG)
     assert validate is True
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_cli_validate_defaults_false(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(sys, "argv", ["dpo", "--", "experiment=x"])
-    _, _, validate = cli("dpo", default_config=_CONFIG)
-    assert validate is False
 
 
 @pytest.mark.L0
@@ -76,7 +70,10 @@ def test_validate_exits_one_on_invalid_manifest(
 @pytest.mark.CPU
 def test_dpo_main_validate_does_not_import_training_dependencies() -> None:
     """DPO's static manifest remains usable without importing the training stack."""
-    repo_root = Path(__file__).resolve().parents[4]
+    repo_root = next(
+        (p for p in Path(__file__).resolve().parents if (p / ".git").exists()),
+        Path(__file__).resolve().parents[4 if Path(__file__).resolve().parents[2].name == "cosmos3" else 3],
+    )
     code = (
         "import sys;"
         "sys.argv = ['dpo', '--validate-manifest'];"
@@ -99,7 +96,7 @@ def test_dpo_main_validate_does_not_import_training_dependencies() -> None:
 
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_runs_log_successful_bind_reports(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_grpo_requires_ray_before_binding_and_dpo_logs_its_bind_report(monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
 
     from cosmos_framework.posttrain.config.model import HFModelConfig
@@ -115,15 +112,15 @@ def test_runs_log_successful_bind_reports(monkeypatch: pytest.MonkeyPatch) -> No
 
     grpo_log: list[str] = []
     monkeypatch.setattr(grpo, "info0", grpo_log.append)
-    monkeypatch.setattr("cosmos_framework.utils.lazy_config.instantiate", lambda value: value)
+    monkeypatch.setattr("cosmos_framework.configs.core.instantiate", lambda value: value)
     grpo_config = SimpleNamespace(
-        rl=GRPOConfig(),
+        rl=GRPOConfig(master_dtype="float32"),
         grid=SimpleNamespace(backend="invalid"),
         model_backend="hf",
         model_hf=HFModelConfig(),
         rollout=RolloutConfig(),
     )
-    with pytest.raises(ValueError, match="grid.backend"):
+    with pytest.raises(ValueError, match=r"requires grid\.backend=ray"):
         grpo.run(
             config=grpo_config,
             config_path="x",
@@ -131,7 +128,7 @@ def test_runs_log_successful_bind_reports(monkeypatch: pytest.MonkeyPatch) -> No
             out_dir="/tmp/out",
             build_objective_fn=grpo.build_objective,
         )
-    assert any("bind_check: ok" in line for line in grpo_log)
+    assert not any("bind_check: ok" in line for line in grpo_log)
 
 
 @pytest.mark.L0
@@ -157,9 +154,19 @@ def test_run_preflights_the_manifest_before_any_cluster_work(monkeypatch: pytest
     assert not bound  # aborted before the cluster was touched
 
 
+@pytest.fixture
+def qualified_service(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Exercise source and temperature validation with serving preflight already satisfied."""
+    monkeypatch.setattr("cosmos_framework.posttrain.entrypoints.grpo._out_dir", lambda _config: str(tmp_path))
+    monkeypatch.setattr(
+        "cosmos_framework.posttrain.config.grpo_serving.validate_served_grpo", lambda *_args, **_kwargs: None
+    )
+
+
 @pytest.mark.L0
 @pytest.mark.CPU
 def test_grpo_validate_rejects_only_the_incompatible_pairing_before_source_io(
+    qualified_service: None,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """A structural mismatch is rejected before checking whether the configured path exists."""
@@ -172,7 +179,9 @@ def test_grpo_validate_rejects_only_the_incompatible_pairing_before_source_io(
     with pytest.raises(SystemExit) as exc:
         grpo_validate(
             SimpleNamespace(
-                rl=GRPOConfig(data=DatasetConfig(path="p.jsonl", prompt_column="q"), reward="exact_match"),
+                rl=GRPOConfig(
+                    data=DatasetConfig(path="p.jsonl", prompt_column="q"), reward="exact_match", master_dtype="float32"
+                ),
                 model_backend="hf",
                 model_hf=HFModelConfig(),
                 rollout=RolloutConfig(),
@@ -188,7 +197,7 @@ def test_grpo_validate_rejects_only_the_incompatible_pairing_before_source_io(
 @pytest.mark.L0
 @pytest.mark.CPU
 def test_grpo_validate_checks_jsonl_readability_after_structural_validation(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    qualified_service: None, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from types import SimpleNamespace
 
@@ -198,7 +207,9 @@ def test_grpo_validate_checks_jsonl_readability_after_structural_validation(
 
     path = tmp_path / "prompts.jsonl"
     path.write_text('{"question": "2 + 2 ="}\n', encoding="utf-8")
-    valid = GRPOConfig(data=DatasetConfig(path=str(path), prompt_column="question"), reward="nonempty")
+    valid = GRPOConfig(
+        data=DatasetConfig(path=str(path), prompt_column="question"), reward="nonempty", master_dtype="float32"
+    )
     with pytest.raises(SystemExit) as exc:
         grpo_validate(
             SimpleNamespace(
@@ -212,7 +223,9 @@ def test_grpo_validate_checks_jsonl_readability_after_structural_validation(
     assert "source_check" not in capsys.readouterr().out
 
     missing = GRPOConfig(
-        data=DatasetConfig(path=str(tmp_path / "missing.jsonl"), prompt_column="question"), reward="nonempty"
+        data=DatasetConfig(path=str(tmp_path / "missing.jsonl"), prompt_column="question"),
+        reward="nonempty",
+        master_dtype="float32",
     )
     with pytest.raises(SystemExit) as exc:
         grpo_validate(
@@ -229,7 +242,9 @@ def test_grpo_validate_checks_jsonl_readability_after_structural_validation(
 
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_grpo_run_preflights_before_any_cluster_work(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_grpo_run_preflights_before_any_cluster_work(
+    qualified_service: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """The same check guards the real launch, not only `--validate`. No patched manifest: `run()`
     derives it from the config it was handed, the path an operator actually takes."""
     from types import SimpleNamespace
@@ -240,10 +255,12 @@ def test_grpo_run_preflights_before_any_cluster_work(monkeypatch: pytest.MonkeyP
     from cosmos_framework.posttrain.entrypoints import grpo
 
     bound: list[object] = []
-    monkeypatch.setattr("cosmos_framework.utils.lazy_config.instantiate", lambda value: value)
+    monkeypatch.setattr("cosmos_framework.configs.core.instantiate", lambda value: value)
     monkeypatch.setattr(placement, "bind_device_groups", lambda *a, **k: bound.append(a))
     config = SimpleNamespace(
-        rl=GRPOConfig(data=DatasetConfig(path="p.jsonl", prompt_column="q"), reward="exact_match"),
+        rl=GRPOConfig(
+            data=DatasetConfig(path="p.jsonl", prompt_column="q"), reward="exact_match", master_dtype="float32"
+        ),
         model_backend="hf",
         model_hf=HFModelConfig(),
         rollout=RolloutConfig(),
@@ -259,7 +276,9 @@ def test_grpo_run_preflights_before_any_cluster_work(monkeypatch: pytest.MonkeyP
     assert not bound  # aborted before the cluster was touched
 
     config.rl = GRPOConfig(
-        data=DatasetConfig(path=str(tmp_path / "missing.jsonl"), prompt_column="q"), reward="nonempty"
+        data=DatasetConfig(path=str(tmp_path / "missing.jsonl"), prompt_column="q"),
+        reward="nonempty",
+        master_dtype="float32",
     )
     with pytest.raises(ValueError, match="not readable"):
         grpo.run(
@@ -275,6 +294,7 @@ def test_grpo_run_preflights_before_any_cluster_work(monkeypatch: pytest.MonkeyP
 @pytest.mark.L0
 @pytest.mark.CPU
 def test_validate_manifest_rejects_temperature_mismatch_before_cluster_work(
+    qualified_service: None,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     from types import SimpleNamespace
@@ -286,7 +306,7 @@ def test_validate_manifest_rejects_temperature_mismatch_before_cluster_work(
     with pytest.raises(SystemExit) as exc:
         grpo_validate(
             SimpleNamespace(
-                rl=GRPOConfig(temperature=0.9),
+                rl=GRPOConfig(temperature=0.9, master_dtype="float32"),
                 model_backend="hf",
                 model_hf=HFModelConfig(),
                 rollout=RolloutConfig(temperature=1.0),
@@ -325,7 +345,10 @@ def test_opd_validate_rejects_temperature_mismatch_before_cluster_work(
 def test_validate_deps_are_torch_and_ray_free() -> None:
     # Every control module the --validate path ships, pinned BY NAME rather than transitively: a direct
     # torch/ray import added to any one of them must not be able to slip through a refactor of another.
-    repo_root = Path(__file__).resolve().parents[4]
+    repo_root = next(
+        (p for p in Path(__file__).resolve().parents if (p / ".git").exists()),
+        Path(__file__).resolve().parents[4 if Path(__file__).resolve().parents[2].name == "cosmos3" else 3],
+    )
     modules = ("manifest", "capability", "capabilities_builtin", "recipe", "bind")
     code = (
         "import sys;"

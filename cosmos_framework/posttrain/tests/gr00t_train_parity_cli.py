@@ -12,7 +12,7 @@
 A row absent from `TOLERANCES` must be bitwise equal. `--self-consistency` runs the reference against itself
 (expected: every row 0) and is what makes T4/T5 readable; `--perturb` / `--share-action-head` are negative
 controls that must FAIL. Single process, ONE visible GPU: at `n_gpu > 1` HF silently wraps `nn.DataParallel`
-and takes `loss.mean()`. Results and the determinism lever: `operator GR00T training documentation`.
+and takes `loss.mean()`. Results and the determinism lever: `docs/guides/gr00t-training.md`.
 """
 
 from __future__ import annotations

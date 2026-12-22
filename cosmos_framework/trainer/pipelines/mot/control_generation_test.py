@@ -180,7 +180,7 @@ def test_no_control_data_lidar_items_are_counted_by_the_plans() -> None:
 
 
 def test_no_control_data_field_policy_is_pinned_per_field() -> None:
-    """transfer.py:1112-1134: five vision fields and the two LiDAR fields keep their last item, thirteen fields pass through,
+    """transfer.py:1112-1134: five vision fields and the two LiDAR fields keep their last item, the per-sample fields pass through,
     every other field of ``GenerationDataClean`` is the constructor default (a sentinel in every field, per category)."""
     keep_last = {
         "raw_state_vision",
@@ -192,10 +192,13 @@ def test_no_control_data_field_policy_is_pinned_per_field() -> None:
     keep_last_lidar = {"raw_state_lidar", "x0_tokens_lidar"}
     passthrough = {
         "rotary_cape_poses_per_sample",
+        "camera_pose_sets",
         "batch_size",
         "is_image_batch",
         "fps_vision",
         "fps_lidar",
+        "action_stream_views",
+        "num_views_per_action_item",
         "raw_state_action",
         "x0_tokens_action",
         "action_domain_id",
@@ -316,3 +319,56 @@ def test_control_guidance_must_agree_across_a_batch() -> None:
         cg.control_guidance(
             cg.control_requests([_request(control_guidance=1.5), _request(control_guidance=2.0)], count=2)
         )
+
+
+@pytest.mark.parametrize("branch", ["trainer", "transfer"])
+def test_no_control_repack_preserves_action_poses(branch: str) -> None:
+    from cosmos_framework.contracts.representation import SampleCameraPoses
+    from cosmos_framework.data.sequence_packing import pack_input_sequence
+    from cosmos_framework.inference.pipelines.transfer import _build_no_control_inference_state
+    from cosmos_framework.model.mot.attention.pose_rotary_cape import camera_pose_per_token
+
+    views = torch.eye(4).repeat(2, 1, 1)
+    views[:, 0, 3] = torch.tensor([1.0, 2.0])
+    data = GenerationDataClean(
+        batch_size=1,
+        is_image_batch=False,
+        x0_tokens_vision=[torch.randn(1, 2, 4, 4, 4) for _ in range(2)],
+        fps_vision=torch.tensor([15.0]),
+        num_vision_items_per_sample=[2],
+        num_views_per_vision_item=[2, 2],
+        x0_tokens_action=[torch.randn(8, 9)],
+        fps_action=torch.tensor([15.0]),
+        num_views_per_action_item=[2],
+        camera_pose_sets=[SampleCameraPoses(torch.eye(4), views, views)],
+    )
+    plans = [
+        _plan(
+            has_action=True,
+            condition_frame_indexes_vision=[0],
+            condition_frame_indexes_action=list(range(8)),
+            action_start_frame_offset=1,
+        )
+    ]
+    if branch == "trainer":
+        data = cg.no_control_data(data, [2], plans)
+        plans = cg.no_control_plans(plans)
+    else:
+        state = _build_no_control_inference_state(plans, data)
+        assert state is not None
+        plans, data, _ = state
+    packed = pack_input_sequence(
+        plans,
+        [[10, 11]],
+        data,
+        torch.zeros(1),
+        special_tokens={"eos_token_id": 1, "start_of_generation": 2, "end_of_generation": 3},
+        latent_patch_size=2,
+        action_dim=9,
+        sound_base_temporal_compression_factor=1,
+        lidar_temporal_compression_factor=1,
+        radar_temporal_compression_factor=1,
+    )
+    assert packed.camera_pose_sets is not None and packed.action is not None
+    poses = camera_pose_per_token(packed, packed.camera_pose_sets)
+    torch.testing.assert_close(poses[packed.action.sequence_indexes], views.repeat_interleave(4, dim=0))

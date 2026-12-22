@@ -8,7 +8,7 @@ Run under ``torchrun`` on a GPU node. A single shape::
     torchrun --nproc_per_node=4 -m cosmos_framework.tools.cost_model.benchmark \\
         --experiment cosmos3_training_ablations_ga_16bm8b_baseline \\
         --resolutions 480 --frames 81 \\
-        --output-dir /lustre/.../calibration_run
+        --output-dir ./calibration_run
 
 or a full cost-versus-length curve, which is the cross product of
 ``--resolutions`` and ``--frames`` measured under ONE model init::
@@ -16,7 +16,15 @@ or a full cost-versus-length curve, which is the cross product of
     torchrun --nproc_per_node=4 -m cosmos_framework.tools.cost_model.benchmark \\
         --experiment cosmos3_training_ablations_ga_16bm8b_baseline \\
         --resolutions 256 480 720 --frames 1 5 17 33 61 121 181 241 297 \\
-        --output-dir /lustre/.../curve_run
+        --output-dir ./curve_run
+
+or paired super-resolution samples, one curve per LR-to-HR route the experiment declares
+(``--sr-routes`` replaces ``--resolutions``; see ``BenchmarkConfig.sr_routes``)::
+
+    torchrun --nproc_per_node=4 -m cosmos_framework.tools.cost_model.benchmark \\
+        --experiment cosmos3p5_ga_60bm30b_hr_sr_sequence_lr_2x --sr-routes 1080:544 \\
+        --frames 1 17 --override model.config.parallelism.vae_load_balance_group_size=1 \\
+        --output-dir ./sr_curve_run
 
 Each writes its calibration to ``<output_dir>/benchmark.json``, alongside the AOT-compiled
 VAE cache (``vae_aot_cache/``, when ``--compile-vae`` is on) and any ``torch.profiler``
@@ -77,6 +85,7 @@ them, while incremental prices are exact either way.
 from __future__ import annotations  # noqa: I001
 
 import contextlib
+import copy
 import gc
 import json
 import math
@@ -84,7 +93,7 @@ import os
 import socket
 import subprocess
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -104,11 +113,18 @@ from cosmos_framework.data.generator.cost_model.estimator import (
 )
 from cosmos_framework.data.generator.cost_model.spec import SampleSpec
 from cosmos_framework.data.sequence_packing import SequencePlan
+from cosmos_framework.datasets.generator.utils import (
+    SR_LR_TOKENIZER_RESOLUTION_KEY,
+    SR_MODALITY_KEY,
+    SR_PAIRED_SAMPLE_TYPE,
+    SR_SAMPLE_TYPE_KEY,
+)
 from cosmos_framework.parallelism import context as distributed
 from cosmos_framework.runtime import launch as misc
 from cosmos_framework.runtime.assembly import load_config
 from cosmos_framework.runtime.logging import log
 from cosmos_framework.runtime.profiling.method_timer import MethodTimer
+from cosmos_framework.tools.cost_model.tensor_activity import TensorActivitySampler, local_rank
 
 CONFIG_PATH = "projects/cosmos3/cosmos3/configs/base/config.py"
 DEFAULT_EXPERIMENT = "t2w_mot_exp306_006_qwen3_vl_8b_ratio_sample_balancing"
@@ -177,12 +193,44 @@ def dump_collective_debug(
     log.info(f"Wrote collective diagnostics: {output.with_suffix('.pickle')}")
 
 
-def _peak_tflops(device_name: str) -> float:
-    """Dense BF16 peak for a CUDA device name, or 0.0 when it is not in the table."""
+def _peak_tflops(device_name: str) -> float | None:
+    """Dense BF16 peak for a CUDA device name, or ``None`` when it is not in the table."""
     for known, peak in PEAK_TFLOPS_BY_DEVICE.items():
         if known.lower() in device_name.lower():
             return peak
-    return 0.0
+    return None
+
+
+def _hardware_counter_summary(
+    label: str,
+    full_step_sec: float,
+    analytic_tflops: float,
+    counters: dict[str, Any],
+    peak_tflops: float | None,
+    device_name: str,
+) -> str:
+    """One log line setting a point's analytic throughput beside its hardware-counter throughput.
+
+    The analytic figure is the transformer's: its FLOPs over the step time with the
+    measured VAE encode subtracted. The counters cover the full step, VAE encode
+    included, because dmon cannot tell the VAE's Tensor Core cycles from the
+    transformer's.
+
+    Without a known peak for the device, the peak-normalized figures (MFU and hardware
+    TFLOP/s) are left out rather than divided by zero; OFU needs only the clock target.
+    """
+    mfu = f" ({analytic_tflops / peak_tflops:.1%} MFU)" if peak_tflops else ""
+    hardware = counters["hardware_tflops_per_gpu"]
+    hardware_text = (
+        f"{hardware:.1f} TFLOP/s/GPU" if hardware is not None else f"TFLOP/s unavailable (no peak for {device_name})"
+    )
+    return (
+        f"{label}: analytic {analytic_tflops:.1f} TFLOP/s/GPU{mfu} (transformer, VAE excluded); "
+        f"hardware {hardware_text} over the full {full_step_sec * 1000:.1f} ms step, VAE encode included (OFU {counters['ofu']:.1%} = mmaact "
+        f"{counters['mmaact']:.1%} x {counters['pclk_mhz']:.0f}/{counters['max_pclk_mhz']:.0f} MHz; "
+        f"per-GPU OFU {counters['ofu_min']:.1%}-{counters['ofu_max']:.1%} over {counters['gpus']} GPUs, "
+        f"{counters['rows']} rows)"
+    )
 
 
 def _git_sha() -> str:
@@ -203,8 +251,13 @@ def build_sweep_specs(
     frame_counts: list[int],
     aspect_ratio: str,
     text_token_counts: list[int],
+    sr_routes: list[tuple[str, str]] | None = None,
 ) -> list[SampleSpec]:
     """Expand the resolution x frames x caption-length cross product into specs.
+
+    With ``sr_routes``, each ``(hr, lr)`` route takes the place of a resolution and every
+    spec is a paired super-resolution sample at that HR tier, conditioned on the LR tier;
+    ``resolutions`` is then not used.
 
     A single frame is an image rather than a one-frame video: that is how a
     still actually reaches the generation tower, and ``SampleSpec`` rejects
@@ -223,7 +276,8 @@ def build_sweep_specs(
             rather than after the model has spent minutes initializing.
     """
     specs: list[SampleSpec] = []
-    for resolution in resolutions:
+    tiers: list[tuple[str, str | None]] = list(sr_routes) if sr_routes else [(res, None) for res in resolutions]
+    for resolution, lr_resolution in tiers:
         for frames in frame_counts:
             modality = "image" if frames == 1 else "video"
             for text_tokens in text_token_counts:
@@ -235,11 +289,13 @@ def build_sweep_specs(
                             aspect_ratio=aspect_ratio,
                             num_pixel_frames=frames,
                             text_tokens=text_tokens,
+                            lr_resolution=lr_resolution,
                         )
                     )
                 except (ValueError, KeyError) as error:
+                    tier = f"{resolution}p from {lr_resolution}p" if lr_resolution else f"{resolution}p"
                     raise ValueError(
-                        f"Bad sweep point {resolution}p x {frames}f x {text_tokens} text tokens: {error}"
+                        f"Bad sweep point {tier} x {frames}f x {text_tokens} text tokens: {error}"
                     ) from error
     return specs
 
@@ -258,13 +314,56 @@ def any_rank(flag: bool) -> bool:
     return bool(vote.item() > 0)
 
 
+def retained_tiers(specs: list[SampleSpec]) -> tuple[list[str], list[tuple[str, str, int]]]:
+    """The VAE resolutions and paired-SR ``(hr, lr, frames)`` points of the specs that will run.
+
+    Built after ``--max-tokens`` filtering, so a point or route it excludes neither fails the
+    capability check nor warms up the VAE. The VAE encodes every HR tier and, for SR, every LR tier.
+    """
+    vae_resolutions = list(
+        dict.fromkeys(tier for spec in specs for tier in (spec.resolution, spec.lr_resolution) if tier is not None)
+    )
+    sr_points = list(
+        dict.fromkeys(
+            (spec.resolution, spec.lr_resolution, spec.num_pixel_frames)
+            for spec in specs
+            if spec.lr_resolution is not None
+        )
+    )
+    return vae_resolutions, sr_points
+
+
+def unsupported_sr_points(high_resolution: Any, sr_points: list[tuple[str, str, int]]) -> list[str]:
+    """Requested paired-SR points with no declared checkpoint capability, as ``HR:LR@<frames>f`` labels.
+
+    The synthetic SR batch is an ``image2image`` (1 frame) or ``video2video`` sample, and the model
+    matches its LR route, HR tier and frame count exactly, so any other point fails its first step.
+    """
+    capabilities = high_resolution.capabilities if high_resolution is not None else []
+    declared = {
+        (capability.modality, capability.hr_resolution, capability.lr_resolution, capability.num_frames)
+        for capability in capabilities
+    }
+    return [
+        f"{hr}:{lr}@{frames}f"
+        for hr, lr, frames in sr_points
+        if ("image2image" if frames == 1 else "video2video", hr, lr, frames) not in declared
+    ]
+
+
 def build_model(
     experiment: str,
     world_size: int,
     extra_overrides: list[str],
     context_parallel_shard_degree: int = 1,
+    sr_points: list[tuple[str, str, int]] | None = None,
 ) -> tuple[Any, Any, Any]:
-    """Instantiate the experiment's model plus its optimizer and scheduler.
+    """Instantiate the experiment's pipeline and training executor plus the optimizer and scheduler.
+
+    ``config.model`` builds the pipeline (components, weights, VAE ``encode``) and
+    ``config.executor`` wraps it with the training policy (``training_step`` and the
+    optimizer hooks), exactly as ``Trainer`` does; the pipeline is reachable as
+    ``executor.pipeline``.
 
     ``data_parallel_shard_degree`` is pinned to the live world size. The
     experiment ships a cluster-scale value and ``ParallelDims`` would otherwise
@@ -283,13 +382,16 @@ def build_model(
         extra_overrides: Additional OmegaConf overrides. Raw-video release remains disabled.
         context_parallel_shard_degree: Context-parallel group size. Must divide
             ``world_size``; validated by the caller before this is reached.
+        sr_points: Paired-SR ``(hr, lr, frames)`` points the run will time. Each must match a
+            capability the experiment declares; checked before the model is built.
 
     Returns:
-        ``(model, optimizer, scheduler)``, model already on CUDA.
+        ``(executor, optimizer, scheduler)``, the executor's pipeline already on CUDA.
 
     Raises:
         ValueError: If an override tries to configure the EMA copy, which this
             function pins off and the calibration records as untimed.
+        ValueError: If a requested paired-SR point has no declared capability.
     """
     ema_override = next((override for override in extra_overrides if "ema.enabled" in override), None)
     if ema_override is not None:
@@ -314,6 +416,14 @@ def build_model(
     overrides.append("model.config.release_cp_raw_batch_after_preprocessing=False")
     log.info(f"Loading {experiment} with overrides {overrides}")
     config = load_config(CONFIG_PATH, experiment, overrides=overrides[2:])
+    if sr_points:
+        # Checked here rather than at the first step, which comes only after model build and compile.
+        unsupported = unsupported_sr_points(config.model.config.get("high_resolution"), sr_points)
+        if unsupported:
+            raise ValueError(
+                f"{experiment} declares no paired-SR capability for {', '.join(unsupported)}; "
+                "sweep only the routes and frame counts its high_resolution.capabilities list."
+            )
 
     # ImaginaireTrainer.__init__ applies this before building the model; this benchmark
     # never constructs a trainer (see the module docstring), so without this call
@@ -332,9 +442,12 @@ def build_model(
         config.trainer.compile_config.mix_order_reduction_non_strict_mode,
     )
 
-    model = instantiate(config.model).cuda()
-    optimizer, scheduler = model.init_optimizer_scheduler(config.optimizer, config.scheduler)
-    return model, optimizer, scheduler
+    pipeline = instantiate(config.model).cuda()
+    # Trainer builds the executor around the pipeline and runs its train-start hook before the optimizer.
+    executor = instantiate(config.executor, pipeline=pipeline)
+    executor.on_train_start(config.trainer.memory_format)
+    optimizer, scheduler = executor.init_optimizer_scheduler(config.optimizer, config.scheduler)
+    return executor, optimizer, scheduler
 
 
 def synthetic_batch(
@@ -344,6 +457,8 @@ def synthetic_batch(
     num_pixel_frames: int,
     batch_size: int,
     text_token_ids: int,
+    lr_shape: tuple[int, int] | None = None,
+    lr_resolution: str | None = None,
 ) -> dict[str, Any]:
     """Build one synthetic packed-training batch of ``batch_size`` samples.
 
@@ -361,28 +476,92 @@ def synthetic_batch(
     ``condition_frame_indexes_vision`` is left empty so every latent frame is
     generated. A conditioning frame would be clean context rather than a
     generation token, which is not what the cost model prices.
+
+    With ``lr_shape`` (``(height, width)``) and ``lr_resolution`` (its tier), every sample is a
+    paired super-resolution sample in the layout ``PairedSuperResolutionToTrainingFormat``
+    writes: vision items ``[LR, HR]`` at the same frame count, one ``image_size`` per item,
+    one shared temporal grid, the LR's spatial positions scaled by HR over LR size, and the
+    paired-SR metadata the model resolves a declared capability from (``image2image`` or
+    ``video2video``, the LR-only modalities the production SR streams emit: no original
+    conditioning frames, so the whole HR is generated). The LR
+    is clean conditioning by construction, and is the only clean context in the sample.
     """
     is_image = modality == "image"
     media_key = "images" if is_image else "video"
-    pixel_shape = (3, height, width) if is_image else (3, num_pixel_frames, height, width)
-    return {
+    frames = () if is_image else (num_pixel_frames,)
+
+    def pixels(h: int, w: int) -> torch.Tensor:
+        return torch.randint(0, 256, (3, *frames, h, w), dtype=torch.uint8).cuda()  # [3,(T),H,W]
+
+    def size(h: int, w: int) -> torch.Tensor:
+        return torch.tensor([[h, w, h, w]], dtype=torch.float32).cuda()  # [1,4]
+
+    batch: dict[str, Any] = {
         "ai_caption": ["Synthetic cost-model benchmark sample."] * batch_size,
-        media_key: [[torch.randint(0, 256, pixel_shape, dtype=torch.uint8).cuda()] for _ in range(batch_size)],
-        "image_size": [
-            torch.tensor([[height, width, height, width]], dtype=torch.float32).cuda() for _ in range(batch_size)
-        ],
         "text_token_ids": [
             [torch.randint(0, 1000, (text_token_ids,), dtype=torch.long).cuda()] for _ in range(batch_size)
         ],
         "conditioning_fps": [torch.tensor([24.0]).cuda().to(torch.bfloat16) for _ in range(batch_size)],
-        "sequence_plan": [
-            SequencePlan(has_text=True, has_vision=True, condition_frame_indexes_vision=[]) for _ in range(batch_size)
-        ],
     }
+    if lr_shape is None:
+        batch[media_key] = [[pixels(height, width)] for _ in range(batch_size)]
+        batch["image_size"] = [size(height, width) for _ in range(batch_size)]
+        batch["sequence_plan"] = [
+            SequencePlan(has_text=True, has_vision=True, condition_frame_indexes_vision=[]) for _ in range(batch_size)
+        ]
+        return batch
+    if lr_resolution is None:
+        raise ValueError("A paired SR batch needs lr_resolution, the LR tier the model routes by.")
+    lr_height, lr_width = lr_shape
+    batch[media_key] = [[pixels(lr_height, lr_width), pixels(height, width)] for _ in range(batch_size)]
+    batch["image_size"] = [[size(lr_height, lr_width), size(height, width)] for _ in range(batch_size)]
+    batch["sequence_plan"] = [
+        SequencePlan(
+            has_text=True,
+            has_vision=True,
+            condition_frame_indexes_vision=[],
+            share_vision_temporal_positions=True,
+            vision_spatial_position_scales=[(height / lr_height, width / lr_width), None],
+        )
+        for _ in range(batch_size)
+    ]
+    batch[SR_SAMPLE_TYPE_KEY] = [SR_PAIRED_SAMPLE_TYPE] * batch_size
+    batch[SR_MODALITY_KEY] = ["image2image" if is_image else "video2video"] * batch_size
+    batch[SR_LR_TOKENIZER_RESOLUTION_KEY] = [lr_resolution] * batch_size
+    return batch
+
+
+def step_batch(batch: dict[str, Any]) -> dict[str, Any]:
+    """The batch one timed step trains on: ``batch`` itself, or for paired SR a fresh copy of it.
+
+    Every step reuses the one synthetic batch, but a training step rewrites a paired-SR batch in
+    place -- the SR preparation flattens ``image_size`` and records tokenizer routes, and the layout
+    step flattens the ``[LR, HR]`` items -- and the SR preparation rejects a batch it already
+    prepared. Production hands each step a fresh batch, so each SR step gets a copy of the batch's
+    containers and plans; the tensors are shared, as nothing writes into them. Other batches are
+    passed through unchanged, as the benchmark always has.
+    """
+    if SR_SAMPLE_TYPE_KEY not in batch:
+        return batch
+    tensors: dict[int, Any] = {}
+
+    def collect(value: Any) -> None:
+        if isinstance(value, torch.Tensor):
+            tensors[id(value)] = value
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                collect(item)
+        elif isinstance(value, dict):
+            for item in value.values():
+                collect(item)
+
+    collect(batch)
+    # Pre-seeding the memo with each tensor makes deepcopy share it instead of copying it.
+    return copy.deepcopy(batch, tensors)
 
 
 def run_step(
-    model: Any,
+    executor: Any,
     optimizer: Any,
     scheduler: Any,
     batch: dict[str, Any],
@@ -393,7 +572,7 @@ def run_step(
 
     Mirrors ``ImaginaireTrainer.training_step`` minus the callbacks, the grad
     scaler (a no-op in bf16) and gradient accumulation, which this experiment
-    leaves at 1. The model's own hooks stay in, because work like the MoE bias
+    leaves at 1. The executor's own hooks stay in, because work like the MoE bias
     update is real per-step cost that the fixed term should include. The EMA
     average, which would otherwise run from inside ``on_before_zero_grad``, is
     absent because ``build_model`` never builds ``net_ema``.
@@ -412,14 +591,14 @@ def run_step(
     model fit that otherwise would not, and equally means ``peak_mem_gb`` and the
     out-of-memory ceiling no longer describe real training.
     """
-    output_batch, loss = model.training_step(batch, iteration)
+    output_batch, loss = executor.training_step(batch, iteration)
     loss.backward()
-    model.on_after_backward()
-    model.on_before_optimizer_step(optimizer, scheduler, iteration=iteration)
+    executor.on_after_backward()
+    executor.on_before_optimizer_step(optimizer, scheduler, iteration=iteration)
     if step_optimizer:
         optimizer.step()
         scheduler.step()
-    model.on_before_zero_grad(optimizer, scheduler, iteration=iteration)
+    executor.on_before_zero_grad(optimizer, scheduler, iteration=iteration)
     # Cleared either way: gradients would otherwise accumulate across steps, and
     # set_to_none frees and reallocates them exactly as a real step does.
     optimizer.zero_grad(set_to_none=True)
@@ -427,7 +606,7 @@ def run_step(
 
 
 def time_bucket(
-    model: Any,
+    executor: Any,
     optimizer: Any,
     scheduler: Any,
     batch: dict[str, Any],
@@ -437,6 +616,7 @@ def time_bucket(
     vae_timer: MethodTimer | None = None,
     profiler: torch.profiler.profile | None = None,
     collective_debug_output: Path | None = None,
+    tensor_activity: TensorActivitySampler | None = None,
 ) -> tuple[float, dict[str, Any], float, int]:
     """Time exactly ``steps`` steps after ``warmup``, returning
     ``(sec_per_step, last_output, vae_sec_per_step, steps_run)``.
@@ -459,10 +639,15 @@ def time_bucket(
     would run that wait window (and possibly its active window) out against
     compiling/warm-up steps instead, so the recorded trace would show compilation
     or warm-up noise rather than the steady-state timed steps it is meant to show.
+
+    ``tensor_activity``, when given, keeps its hardware-counter rows only between the
+    first timed step and the synchronize after the last, the same window ``sec_per_step``
+    covers; read them with :meth:`TensorActivitySampler.reduce`.
     """
     gc_enabled = gc.isenabled()
     gc.disable()
-    cp_size = getattr(getattr(model, "parallel_dims", None), "cp_size", 1)
+    # The pipeline owns the meshes; the executor owns the CP data window that is reset below.
+    cp_size = executor.pipeline.parallel_dims.cp_size
     try:
         debug_groups: list[dist.ProcessGroup] = []
         debug_step_times: list[dict[str, int]] = []
@@ -474,9 +659,9 @@ def time_bucket(
                 group._enable_collectives_timing()
         if cp_size > 1:
             # A partial prior window must not make this bucket warm up on the old shape.
-            model.reset_cp_data_window()
+            executor.reset_cp_data_window()
         for iteration in range(warmup):
-            run_step(model, optimizer, scheduler, batch, iteration, step_optimizer=step_optimizer)
+            run_step(executor, optimizer, scheduler, step_batch(batch), iteration, step_optimizer=step_optimizer)
 
         torch.cuda.synchronize()
         if dist.is_initialized():
@@ -490,12 +675,12 @@ def time_bucket(
         # a partial final window overrepresents window-start overhead compared with
         # production's complete windows. Measured VAE encoding is subtracted later,
         # but other preparation/communication overhead remains in sec_per_step.
-        # Safe to reset the model's window directly: this benchmark never runs
-        # ImaginaireTrainer (run_step calls the model directly, see its docstring), so
+        # Safe to reset the executor's window directly: this benchmark never runs
+        # ImaginaireTrainer (run_step calls the executor directly, see its docstring), so
         # there is no ContextParallelDataWindow tracking this rank's slot to desync
         # from.
         if cp_size > 1:
-            model.reset_cp_data_window()
+            executor.reset_cp_data_window()
 
         if vae_timer is not None:
             vae_timer.reset()
@@ -504,13 +689,15 @@ def time_bucket(
             torch._C._distributed_c10d._reset_fr_recording_nccl()
         timed_end_ns = 0
         with profiler if profiler is not None else contextlib.nullcontext():
+            if tensor_activity is not None:
+                tensor_activity.begin_window()
             start = time.perf_counter()
             output_batch: dict[str, Any] = {}
             for iteration in range(steps):
                 if collective_debug_output is not None:
                     debug_step_times.append({"iteration": iteration, "cpu_start_ns": time.time_ns()})
                 output_batch = run_step(
-                    model, optimizer, scheduler, batch, warmup + iteration, step_optimizer=step_optimizer
+                    executor, optimizer, scheduler, step_batch(batch), warmup + iteration, step_optimizer=step_optimizer
                 )
                 if collective_debug_output is not None:
                     debug_step_times[-1]["cpu_return_ns"] = time.time_ns()
@@ -518,6 +705,8 @@ def time_bucket(
                     profiler.step()
             torch.cuda.synchronize()
             sec_per_step = (time.perf_counter() - start) / steps
+            if tensor_activity is not None:
+                tensor_activity.end_window()
             if collective_debug_output is not None:
                 timed_end_ns = time.time_ns()
 
@@ -533,7 +722,7 @@ def time_bucket(
     finally:
         if cp_size > 1:
             # Release a partial window before the next bucket allocates its raw batch, including after OOM.
-            model.reset_cp_data_window()
+            executor.reset_cp_data_window()
         # Production uses generation 1. Collect between points so a rank cannot
         # enter automatic GC mid-step and leave its peers waiting in collectives.
         try:
@@ -550,6 +739,7 @@ def observed_spec(
     resolution: str,
     aspect_ratio: str,
     num_pixel_frames: int,
+    lr_resolution: str | None = None,
 ) -> SampleSpec:
     """Build the priced :class:`SampleSpec` from what the packer actually produced.
 
@@ -565,6 +755,7 @@ def observed_spec(
         aspect_ratio=aspect_ratio,
         num_pixel_frames=num_pixel_frames,
         text_tokens=round(und_tokens / batch_size),
+        lr_resolution=lr_resolution,
     )
 
 
@@ -641,7 +832,15 @@ class BenchmarkConfig:
     """Registered Hydra experiment name."""
 
     resolutions: list[str] = field(default_factory=lambda: ["480"])
-    """Resolution tiers to sweep, e.g. ``--resolutions 256 480 720``."""
+    """Resolution tiers to sweep, e.g. ``--resolutions 256 480 720``. Not used with ``--sr-routes``."""
+
+    sr_routes: list[str] = field(default_factory=list)
+    """Paired super-resolution routes to sweep instead of ``--resolutions``, each ``HR:LR``, e.g.
+    ``--sr-routes 1080:544 1440:720``. Every point is then a paired SR sample: a clean LR
+    condition and the HR target it is generated from, packed as two vision items at the same
+    frame count (``synthetic_batch``). The experiment must declare an ``image2image`` /
+    ``video2video`` capability for each route at each swept frame count, and paired SR needs
+    ``model.config.parallelism.vae_load_balance_group_size=1``, which the model checks."""
 
     aspect_ratio: str = "16,9"
     """Aspect bucket within the tier."""
@@ -755,6 +954,13 @@ class BenchmarkConfig:
     (with @txt4096 when sweeping captions).
     Defaults to the first bucket; preceding buckets run normally with no profiler attached."""
 
+    hardware_counters: bool = True
+    """Also report throughput from the GPU's own counters, read exactly as the training
+    ``ofu/<GPU>`` metric is (``nvidia-smi dmon --gpm-metrics 5``: Tensor Core activity times
+    clock over max clock), here sampled every second and kept only inside each point's timed
+    window. Printed beside the analytic TFLOP/s and recorded under ``metadata.hardware_counters``;
+    it never enters the fit. See ``tensor_activity`` for what the number does and does not count."""
+
     log_recompiles: bool = True
     """Enable dynamo's TORCH_LOGS=recompiles logging for the run. On by default: a
     recompile mid-sweep is exactly the kind of thing that silently inflates sec_per_step
@@ -789,6 +995,11 @@ class BenchmarkConfig:
         validated before ``torchrun`` has allocated a node, let alone built a model.
         """
         self.resolutions = list(dict.fromkeys(value.strip() for value in self.resolutions))
+        self.sr_routes = list(dict.fromkeys(value.strip() for value in self.sr_routes))
+        for route in self.sr_routes:
+            hr, _, lr = route.partition(":")
+            if not hr or not lr or ":" in lr:
+                raise ValueError(f"--sr-routes entries are HR:LR resolution tiers, e.g. 1080:544; got {route!r}.")
         self.frames = sorted(set(self.frames))
         self.text_tokens = sorted(set(self.text_tokens))
         for flag, values in (
@@ -852,13 +1063,17 @@ def main(args: BenchmarkConfig) -> None:
 
     frame_counts = args.frames
     text_token_counts = args.text_tokens
-    resolutions = args.resolutions
-    specs = build_sweep_specs(resolutions, frame_counts, args.aspect_ratio, text_token_counts)
+    sr_routes = [tuple(route.split(":")) for route in args.sr_routes]
+    # With SR routes the HR tiers are what the sweep is "at"; the VAE also encodes every LR tier.
+    resolutions = list(dict.fromkeys(hr for hr, _ in sr_routes)) if sr_routes else args.resolutions
+    specs = build_sweep_specs(resolutions, frame_counts, args.aspect_ratio, text_token_counts, sr_routes=sr_routes)
     points = [(spec, batch_size_for_token_target(spec, args.tokens_per_step)) for spec in specs]
     if args.max_tokens > 0:
         points = [(spec, size) for spec, size in points if spec.total_tokens <= args.max_tokens]
         if not points:
             raise ValueError(f"--max-tokens={args.max_tokens} excluded every requested point")
+    # Only the points that will run are checked against the SR capabilities and warm up the VAE.
+    vae_resolutions, sr_points = retained_tiers([spec for spec, _ in points])
     # Run order is the order build_sweep_specs produced them in: each resolution in the
     # order given, ascending clip length within it, ascending caption length within
     # that. Deliberately not re-sorted by cost, so the log reads as the ladder it was
@@ -941,11 +1156,21 @@ def main(args: BenchmarkConfig) -> None:
     log.info(f"Timed step: {carried}, no EMA copy, VAE AOTI-compiled")
     log.info("Python GC: automatic collection disabled during each point; manual generation-1 collection afterward")
 
-    model, optimizer, scheduler = build_model(
-        args.experiment, world_size, overrides, context_parallel_shard_degree=args.context_parallel_shard_degree
+    executor, optimizer, scheduler = build_model(
+        args.experiment,
+        world_size,
+        overrides,
+        context_parallel_shard_degree=args.context_parallel_shard_degree,
+        sr_points=sr_points,
     )
+    # The pipeline owns the components, config and VAE; the executor owns the training step.
+    model = executor.pipeline
     model.train()
     descriptor, flags = descriptor_from_model(model)
+    # Time is measured with the VAE encode subtracted, so the FLOPs leave it out too: the
+    # achieved TFLOP/s and MFU then describe the transformer alone, and no VAE FLOPs need
+    # to match the encodes a CP window actually ran.
+    flags = replace(flags, include_vae_encoder=False)
     # Recorded, not chosen: the compute precision scales every coefficient and the
     # two FSDP dtypes move c0, so a fit is only valid at the dtypes it was measured
     # at, and Calibration.load_all refuses to pool across them.
@@ -974,9 +1199,9 @@ def main(args: BenchmarkConfig) -> None:
             raise ValueError("model.tokenizer_vision_gen is a JIT ScriptModule; AOTI compile does not apply to it.")
 
         aoti_cache_dir = str(Path(args.output_dir) / "vae_aot_cache")
-        log.info(f"AOT-compiling the VAE encoder for resolutions {resolutions} -> {aoti_cache_dir} ...")
+        log.info(f"AOT-compiling the VAE encoder for resolutions {vae_resolutions} -> {aoti_cache_dir} ...")
         compile_start = time.perf_counter()
-        tokenizer.compile_encode(resolutions, output_dir=aoti_cache_dir)
+        tokenizer.compile_encode(vae_resolutions, output_dir=aoti_cache_dir)
         log.info(f"VAE AOT compile finished in {time.perf_counter() - compile_start:.1f}s")
 
     # Always measured, not predicted: predicted_encode_seconds (populated as a side effect of
@@ -985,6 +1210,13 @@ def main(args: BenchmarkConfig) -> None:
     # time via CUDA events is available and strictly more accurate (it captures dispatch
     # overhead and any eager fallback the isolated per-chunk benchmark wouldn't see).
     vae_timer = MethodTimer(model, "encode")
+
+    device_name = torch.cuda.get_device_name()
+    peak_tflops = _peak_tflops(device_name)
+    tensor_activity = TensorActivitySampler(local_rank()) if args.hardware_counters else None
+    if tensor_activity is not None:
+        tensor_activity.start()
+    hardware_counters: dict[str, dict[str, Any]] = {}
 
     profile_dir = str(Path(args.output_dir) / "torch_profiles")
     profile_this_rank = args.profile and rank in profile_ranks
@@ -999,12 +1231,17 @@ def main(args: BenchmarkConfig) -> None:
     # Smallest packed length that ran out of memory, per resolution. Longer
     # clips at that resolution cannot fit either, so they are never attempted.
     oom_floor: dict[str, int] = {}
+
+    def memory_tier(spec: SampleSpec) -> str:
+        """The ladder an out-of-memory point ends: a resolution, or an SR route (its LR adds to the HR)."""
+        return f"{spec.resolution}from{spec.lr_resolution}" if spec.lr_resolution else spec.resolution
+
     skipped: dict[str, str] = {}
     for spec, batch_size in points:
         label = bucket_label(spec)
-        floor = oom_floor.get(spec.resolution)
+        floor = oom_floor.get(memory_tier(spec))
         if floor is not None and spec.total_tokens >= floor:
-            reason = f"skipped: {spec.resolution}p ran out of memory at {floor} tokens"
+            reason = f"skipped: {memory_tier(spec)}p ran out of memory at {floor} tokens"
             log.warning(f"{label}: {reason}")
             skipped[label] = reason
             continue
@@ -1017,7 +1254,16 @@ def main(args: BenchmarkConfig) -> None:
         steps_run = args.steps
         output_batch: dict[str, Any] = {}
         try:
-            batch = synthetic_batch(modality, height, width, spec.num_pixel_frames, batch_size, spec.text_tokens)
+            batch = synthetic_batch(
+                modality,
+                height,
+                width,
+                spec.num_pixel_frames,
+                batch_size,
+                spec.text_tokens,
+                lr_shape=spec.lr_pixel_shape,
+                lr_resolution=spec.lr_resolution,
+            )
             torch.cuda.reset_peak_memory_stats()
             # Construct and enter a profiler only for the selected bucket. Earlier
             # buckets retain their training history without any profiling overhead.
@@ -1033,7 +1279,7 @@ def main(args: BenchmarkConfig) -> None:
                 else None
             )
             sec_per_step, output_batch, vae_sec_per_step, steps_run = time_bucket(
-                model,
+                executor,
                 optimizer,
                 scheduler,
                 batch,
@@ -1049,6 +1295,7 @@ def main(args: BenchmarkConfig) -> None:
                     if args.debug_collectives and label == profile_bucket
                     else None
                 ),
+                tensor_activity=tensor_activity,
             )
         except torch.OutOfMemoryError:
             failed = True
@@ -1057,15 +1304,26 @@ def main(args: BenchmarkConfig) -> None:
         # Ranks vote so they abandon the point together; a one-sided skip would
         # desync the next point's collectives.
         if any_rank(failed):
-            floor = min(spec.total_tokens, oom_floor.get(spec.resolution, spec.total_tokens))
-            oom_floor[spec.resolution] = floor
+            floor = min(spec.total_tokens, oom_floor.get(memory_tier(spec), spec.total_tokens))
+            oom_floor[memory_tier(spec)] = floor
             skipped[label] = f"out of memory at {spec.total_tokens} tokens x bs{batch_size}"
             continue
 
         spec = observed_spec(
-            output_batch, batch_size, modality, spec.resolution, args.aspect_ratio, spec.num_pixel_frames
+            output_batch,
+            batch_size,
+            modality,
+            spec.resolution,
+            args.aspect_ratio,
+            spec.num_pixel_frames,
+            lr_resolution=spec.lr_resolution,
         )
         note = check_vision_tokens(spec, output_batch, batch_size)
+
+        # Collective, so every rank reduces before any can diverge. Over the full step: dmon
+        # cannot tell the VAE's Tensor Core cycles from the transformer's.
+        counters = tensor_activity.reduce(peak_tflops) if tensor_activity is not None else None
+        full_step_sec = sec_per_step
 
         # Subtract this run's own MEASURED VAE-encode time (via vae_timer / CUDA events)
         # rather than a predicted one, so the fitted cost model prices transformer compute
@@ -1110,15 +1368,27 @@ def main(args: BenchmarkConfig) -> None:
             f"{measurements[label].achieved_tflops_per_gpu:.1f} TFLOP/s/GPU, "
             f"{measurements[label].peak_mem_gb:.1f} GiB peak"
         )
+        if tensor_activity is not None:
+            analytic_tflops = measurements[label].achieved_tflops_per_gpu
+            if counters is None:
+                log.info(f"{label}: hardware counters unavailable (no dmon rows in the timed window)")
+            else:
+                hardware_counters[label] = {**counters, "analytic_tflops_per_gpu": analytic_tflops}
+                log.info(
+                    _hardware_counter_summary(label, full_step_sec, analytic_tflops, counters, peak_tflops, device_name)
+                )
+
+    if tensor_activity is not None:
+        tensor_activity.close()
 
     if not measurements:
         raise RuntimeError("Every sweep point failed or was skipped; nothing to calibrate against.")
 
-    device_name = torch.cuda.get_device_name()
     calibration = Calibration(
         model_name=args.experiment,
         device_name=device_name,
-        peak_tflops_per_gpu=_peak_tflops(device_name),
+        # The calibration format records an unknown peak as 0.0, which its MFU readers skip.
+        peak_tflops_per_gpu=peak_tflops or 0.0,
         world_size=world_size,
         context_parallel_shard_degree=cp_size,
         gpus_per_node=min(world_size, torch.cuda.device_count()),
@@ -1139,6 +1409,7 @@ def main(args: BenchmarkConfig) -> None:
             "gc_policy": "manual_generation_1_after_each_point",
             "debug_collectives": args.debug_collectives,
             "swept_resolutions": resolutions,
+            "swept_sr_routes": [f"{hr}:{lr}" for hr, lr in sr_routes],
             "swept_frames": frame_counts,
             # The batch sizes the target worked out to, so a calibration says how each
             # step was filled without having to re-derive it from the target and shapes.
@@ -1148,6 +1419,9 @@ def main(args: BenchmarkConfig) -> None:
             # Recorded so a gap in the curve reads as a measured memory limit
             # rather than as a point nobody thought to ask for.
             "skipped": skipped,
+            # Per bucket, from the GPU's counters (TensorActivitySampler); kept out of the
+            # measurements so the fit, and every older reader of this file, ignore it.
+            "hardware_counters": hardware_counters,
         },
     )
 

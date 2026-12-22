@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 
 from hydra.core.config_store import ConfigStore
+from omegaconf import MISSING
 from torch.utils.data import DataLoader
 
 from cosmos_framework.configs.core import LazyCall as L
@@ -9,6 +10,8 @@ from cosmos_framework.data.reasoner.processors.factory import build_processor_la
 from cosmos_framework.datasets.generator.reasoner.collate_fn import custom_collate
 from cosmos_framework.datasets.generator.reasoner.debug_data_qwen import DebugQwenDataset
 from cosmos_framework.datasets.generator.reasoner.dummy_data_qwen import DummyQwenDataset
+from cosmos_framework.datasets.reasoner.pack_plan_dataloader import build_pack_plan_dataloader
+from cosmos_framework.datasets.reasoner.pack_plan_teacher import build_pack_plan_kd_dataloader
 
 
 # Debug dataset
@@ -76,5 +79,37 @@ def register_data_debug():
         )
 
 
-def register_data():
+def register_data() -> None:
     register_data_debug()
+    for split in ("train", "val"):
+        ConfigStore.instance().store(
+            group=f"data_{split}",
+            package=f"dataloader_{split}",
+            name="text_pretrain_pack_plan",
+            node=L(build_pack_plan_dataloader)(
+                plan_dir=MISSING,
+                pad_id=MISSING,
+                start_row=0,
+                num_workers=0,
+                context_parallel_size="${model.config.parallelism.context_parallel_shard_degree}",
+            ),
+        )
+    # Offline KD: the same rows plus the teacher rows their blocks address; teacher_root defaults to the plan's root.
+    ConfigStore.instance().store(
+        group="data_train",
+        package="dataloader_train",
+        name="text_pretrain_pack_plan_kd",
+        node=L(build_pack_plan_kd_dataloader)(
+            plan_dir=MISSING,
+            pad_id=MISSING,
+            teacher_root=None,
+            offline_kd="${model.config.policy.offline_kd}",
+            top_k="${model.config.policy.kd_top_k}",
+            temperature="${model.config.policy.kd_temperature}",
+            verify_tokens="${model.config.policy.kd_verify_tokens}",
+            max_token_mismatch="${model.config.policy.kd_max_token_mismatch}",
+            start_row=0,
+            num_workers=2,
+            context_parallel_size="${model.config.parallelism.context_parallel_shard_degree}",
+        ),
+    )

@@ -29,7 +29,7 @@ R105_B1800_V1P2_CHECKPOINT = f"{DEFAULT_S3_ROOT}/tokenizer/v1p2/checkpoints/iter
 
 DEFAULT_DATA_ROOT = f"{DEFAULT_S3_ROOT}/data"
 
-DEFAULT_CREDENTIAL_PATH = "credentials/gcp_checkpoint.secret"
+DEFAULT_CREDENTIAL_PATH = "credentials/<credential>.secret"
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 

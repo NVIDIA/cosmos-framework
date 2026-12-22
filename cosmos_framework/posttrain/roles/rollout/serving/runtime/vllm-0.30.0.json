@@ -1,0 +1,50 @@
+{
+  "vllm/multimodal/media/connector.py": {
+    "original_sha256": "41230d20984205fc1fa711bab4e06cd56962ad542c2e179f82fd730e5da39a06",
+    "patched_sha256": "c4855453f5c529595a725d8311fb7de6bd5ca373c6d6ef9e6200c30922cd4769"
+  },
+  "vllm/entrypoints/scale_out/token_in_token_out/protocol.py": {
+    "original_sha256": "d1c2e7736ee6802d6e5008833ecc9f8c2da443cc81be3c37420e42d0ce93acee",
+    "patched_sha256": "75211d750795a04902bdba575a1c30479a9ae7c5f2136d23b0c98c4f3cedb0a8"
+  },
+  "vllm/entrypoints/scale_out/token_in_token_out/mm_features.py": {
+    "original_sha256": "38483691c4a8fdc93fa59b7a0686b02e3201dc7034864e09892d29362493c3c1",
+    "patched_sha256": "98c478dc97e8f7e5f12b62052f68d17482a4c6a53c6640fdd469519034c9221a"
+  },
+  "vllm/entrypoints/scale_out/token_in_token_out/serving.py": {
+    "original_sha256": "2f90ae935dc67cd7918ad2fe41b2835db0ab92ccbd3ca40ebd175d9160d5544a",
+    "patched_sha256": "407e20b23af9ae0afa025bdc94c54acd759bc97f0b06e44bf446a4e195462b34"
+  },
+  "vllm/entrypoints/scale_out/token_in_token_out/api_router.py": {
+    "original_sha256": "e804aaa9f1f1e17eb9c2ea3a0c7f6cd3abeef45d95fade15e0f04a770dbdf4ca",
+    "patched_sha256": "07305369dfd9e99a60506ec6a1a9e313dcfe453fd1d77b8fe9a51d92cfc16d62"
+  },
+  "vllm/entrypoints/scale_out/render/serving.py": {
+    "original_sha256": "d7eed5c70208e7a066a1ec99d718fc80b27901f88d4e5b6268aa54d6b681f5cf",
+    "patched_sha256": "b84b8c9f1263c8d39515dac7b6a62961135400685ee3139b1103bed46c1642da"
+  },
+  "vllm/outputs.py": {
+    "original_sha256": "346d1f9204a441867efc3af7c5a99d8a70ef0f69fe607dfa8a4a2557a82ca425",
+    "patched_sha256": "30152a52a68787ffdc12f6e3b6f592964bcc47226778a44fd93e572be72fbebe"
+  },
+  "vllm/v1/core/sched/output.py": {
+    "original_sha256": "3a66c8efaefe10c572f6f33cf1f8aa4610758c945130cad62eb9f7331005677c",
+    "patched_sha256": "53ef71d441d3a260d4b48e9603e9e16df32ff0d846864b3b9bb223bff6aaf2f5"
+  },
+  "vllm/v1/core/sched/scheduler.py": {
+    "original_sha256": "c1db45f3bbad3a875dd8638331b8870c4380ac1ab4734265ba5c863833a82884",
+    "patched_sha256": "b38e670dee997a5ec7621abcd67935d0960843027bbeade155781f0fd1d52236"
+  },
+  "vllm/v1/engine/__init__.py": {
+    "original_sha256": "4e59828787634123026a6b424f48c21d691913dd338b59dd13f25fa260f2284b",
+    "patched_sha256": "0c6e79e3cf3789ac43acf3ea2da61a9f6b44c381fb9edcbfcfc95d5e4047e361"
+  },
+  "vllm/v1/engine/core.py": {
+    "original_sha256": "268bf40534a853812867ae8e80040f190983cb364b41182b55969aace20c93f5",
+    "patched_sha256": "46445c70687c065743202ef078aaa1e21a0c8fddf74e5bdbb9f6db5c8fc4333f"
+  },
+  "vllm/v1/engine/output_processor.py": {
+    "original_sha256": "e47b86cd69ce1c1e3f53dac655eaa75c32a4057d10f4a1db16bb83a397f2a329",
+    "patched_sha256": "bb2e74d6f4479bb64b7d83215e4d4cd283b4694a43f48a86ee7a26cf9d6e78ee"
+  }
+}

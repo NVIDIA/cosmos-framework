@@ -17,7 +17,8 @@ from cosmos_framework.posttrain.roles.rollout.base import WeightReceiverBase
 
 
 class _Backend:
-    """Stands in for `WeightSync`: `apply_bucket` feeds the payload (already a state dict) to the sink."""
+    """Stands in for `WeightSync`: `apply_bucket` fetches the payload (already a state dict) through the
+    receiver's fetch guard and feeds it to the sink."""
 
     def __init__(self, buckets: int) -> None:
         self._buckets = buckets
@@ -26,9 +27,9 @@ class _Backend:
     def bucket_count(self) -> int:
         return self._buckets
 
-    def apply_bucket(self, model: Any, i: int, payload: Any, sink: Any = None) -> None:
+    def apply_bucket(self, model: Any, i: int, payload: Any, sink: Any = None, fetch_guard: Any = None) -> None:
         self.calls.append(("apply", i))
-        sink(payload)
+        sink(payload if fetch_guard is None else fetch_guard(lambda: payload))
 
 
 class _Receiver(WeightReceiverBase):

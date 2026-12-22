@@ -2443,7 +2443,7 @@ def test_marking_keeps_one_maskless_fold_where_the_regex_keeps_all(save_only_mar
         enable_marking,
         reset_marking_for_tests,
     )
-    from cosmos_framework.model.mot.parallelize import make_selective_ac_policy
+    from cosmos_framework.parallelism.strategies.mot import make_selective_ac_policy
 
     device = torch.device("cuda")
     num_views, frames_per_view, patch_h, patch_w = 3, 2, 2, 3
@@ -2624,7 +2624,7 @@ def test_a_marked_maskless_layer_is_stable_across_steps() -> None:
         enable_marking,
         reset_marking_for_tests,
     )
-    from cosmos_framework.model.mot.parallelize import make_selective_ac_policy
+    from cosmos_framework.parallelism.strategies.mot import make_selective_ac_policy
 
     device = torch.device("cuda")
     num_views, frames_per_view, patch_h, patch_w = 3, 2, 2, 3
@@ -2719,7 +2719,7 @@ def test_marking_costs_less_memory_than_keeping_every_maskless_fold() -> None:
         enable_marking,
         reset_marking_for_tests,
     )
-    from cosmos_framework.model.mot.parallelize import make_selective_ac_policy
+    from cosmos_framework.parallelism.strategies.mot import make_selective_ac_policy
 
     device = torch.device("cuda")
     num_views, frames_per_view, patch_h, patch_w = 3, 2, 2, 3
@@ -2811,7 +2811,7 @@ def test_marking_a_maskless_fold_does_not_change_its_gradients(window: tuple[flo
         enable_marking,
         reset_marking_for_tests,
     )
-    from cosmos_framework.model.mot.parallelize import make_selective_ac_policy
+    from cosmos_framework.parallelism.strategies.mot import make_selective_ac_policy
 
     device = torch.device("cuda")
     num_views, frames_per_view, patch_h, patch_w = 3, 2, 2, 3

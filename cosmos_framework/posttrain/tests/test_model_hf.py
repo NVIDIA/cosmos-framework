@@ -59,6 +59,10 @@ def test_hf_model_llm_load_matches_source_values(tmp_path):
         assert torch.equal(got[k].cpu(), ref_sd[k].cpu()), f"loaded value mismatch on {k}"
     # The tied output head must be re-tied to the LOADED embedding, not left at meta/init.
     assert torch.equal(got["lm_head.weight"].cpu(), got["transformer.wte.weight"].cpu())
+    # Streaming checkpoint names omit the output alias, unlike PyTorch's full state_dict.
+    from cosmos_framework.posttrain.comm.weight_transfer import model_manifest
+
+    assert {name for name, _, _ in model_manifest(m)} == set(got) - {"lm_head.weight"}
 
 
 @pytest.mark.L1
@@ -178,64 +182,8 @@ def test_hf_model_llm_fsdp_setup_shards_and_loads():
 
 
 # ---------------------------------------------------------------------------
-# VLM parity: ported helpers + AutoClass selection / plan construction.
+# VLM parity (Task 9): AutoClass selection / plan construction.
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_tensor_names_to_skip_for():
-    """Ported RADIO buffer skip table: NemotronH_Nano_VL_V2 -> 3 patterns, others -> []."""
-    from cosmos_framework.posttrain.model.hf import _tensor_names_to_skip_for
-
-    skips = _tensor_names_to_skip_for("NemotronH_Nano_VL_V2")
-    assert skips == [
-        r"vision_model\.radio_model\.summary_idxs",
-        r"vision_model\.radio_model\.input_conditioner\.norm_mean",
-        r"vision_model\.radio_model\.input_conditioner\.norm_std",
-    ]
-    assert _tensor_names_to_skip_for("qwen3_vl") == []
-    assert _tensor_names_to_skip_for("gpt2") == []
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_is_moe_vlm_detection():
-    """Ported MoE-VLM predicate: config num_experts OR a `.mlp.experts.` key -> True."""
-    import torch.nn as nn
-
-    from cosmos_framework.posttrain.model.hf import _is_moe_vlm
-
-    class _Cfg:
-        pass
-
-    class _Dense(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.config = _Cfg()
-            self.lin = nn.Linear(4, 4)
-
-    class _MoEByConfig(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.config = _Cfg()
-            self.config.num_experts = 8
-            self.lin = nn.Linear(4, 4)
-
-    class _MoEByKey(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.config = _Cfg()
-            # nested so the state-dict key is `layer.mlp.experts.weight`, which contains the
-            # `.mlp.experts.` substring the predicate matches (a real MoE key is always nested,
-            # e.g. model.layers.0.mlp.experts.0.gate_proj.weight).
-            self.layer = nn.Module()
-            self.layer.mlp = nn.Module()
-            self.layer.mlp.experts = nn.Linear(4, 4)
-
-    assert _is_moe_vlm(_Dense()) is False
-    assert _is_moe_vlm(_MoEByConfig()) is True
-    assert _is_moe_vlm(_MoEByKey()) is True
 
 
 @pytest.mark.L0
