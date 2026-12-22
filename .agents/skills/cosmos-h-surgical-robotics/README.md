@@ -398,8 +398,21 @@ script reports) has the requested metrics in its `metrics.json` and `metrics_agg
 all; otherwise the script exits non-zero and does not mark the split complete. Running the same command
 again repeats this check, skips completed splits and redoes interrupted or partial ones. Existing results
 with other settings (including a checkpoint or normalizer changed in place), or without a manifest, stop
-the script: evaluate into a fresh output directory. `summarize_results.py` stops with an error if the
-runs share no clips.
+the script: evaluate into a fresh output directory.
+
+`summarize_results.py` pairs samples by split, seed and window directory. That directory is the index of
+the window in the evaluated dataset, so it names the same clip only if the runs evaluated the same
+dataset: index 0 of tissue 3 is another clip than index 0 of tissue 4. Before pairing, the script
+therefore compares the manifests of all runs, split by split, and stops with the differing lines unless
+they record the same dataset, dataset split, tissues (training tissues for val, test tissues for test),
+data root, sampling steps, guidance and normalizer digest. The checkpoint, stride and sample count may
+differ: such runs are paired on the windows they share, and the summary counts the others in
+`unpaired_samples_dropped`. The script also stops for a split without a manifest or without
+`complete=1`, if a paired window shows another task in two runs (the data changed between the
+evaluations), and if the runs share no clips. The settings the runs share are written to the summary as
+`shared_settings`. If a data root was copied or moved between two evaluations, pass
+`--allow-different-data-roots`; the script cannot verify that the roots hold the same data, so use it
+only for a copy.
 
 ## Results / expected output
 
@@ -598,6 +611,8 @@ Failure modes:
 | Control split means more than about 0.05 dB from 27.02 dB (val) or 28.13 dB (test)                                                                                                     | Wrong normalizer: `SUTUREBOT_NORMALIZER` must be unset (or the shipped SutureBot file) for the control.                                                                                                                                                                                                                                                           |
 | `ERROR: ... was evaluated with other settings` or `... holds results without run_manifest.txt` from `evaluate.sh`                                                                      | The output directory holds results of another checkpoint or normalizer (also one rewritten at the same path), sample count, stride, seed or metric setting (or of an older script, including one without `normalizer_sha256` in the manifest). Evaluate into a fresh output directory; the script never reuses or overwrites such results.                        |
 | `ERROR: the evaluation of ... is incomplete` from `evaluate.sh`                                                                                                                        | Some selected samples have no metrics, or `metrics_aggregate.json` does not count them all; the line above the error names the split, metric and first sample. Fix the cause in the evaluation log and run the same command again: it redoes that split.                                                                                                          |
+| `ERROR: the runs were not evaluated on the same inputs` from `summarize_results.py`                                                                                                    | The listed `run_manifest.txt` lines differ between the runs (for example `test_tissues: base=3, ft=4`), so equal window indices are different clips. Evaluate every checkpoint with the same `OPENH_DATA_ROOT`, `SUTUREBOT_TRAIN_TISSUES`, `SUTUREBOT_TEST_TISSUES` and `SUTUREBOT_NORMALIZER`, into fresh output directories. Only for a data root that was copied or moved: `--allow-different-data-roots`.|
+| `ERROR: ... holds results without run_manifest.txt`, `... is not a complete evaluation` or `... lacks ...` from `summarize_results.py`                                                 | That split was evaluated with an earlier script, or its evaluation did not finish. Run `scripts/evaluate.sh` for that checkpoint again (same arguments to finish an interrupted run, a fresh output directory for results of an earlier script).                                                                                                                  |
 
 ## Known limitations
 
