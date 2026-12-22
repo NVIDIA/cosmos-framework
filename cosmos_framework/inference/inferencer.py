@@ -3264,15 +3264,17 @@ class Inferencer:
                                 else None
                             )
                             chunk_output: multiview_chunking.MultiviewChunkOutput | None = None
+                            decode_multiview = functools.partial(
+                                multiview_outputs.decode_camera_major_batch,
+                                getattr(executor, "pipeline", executor),
+                                writer_only=loaded_here and _resolved_batch is None,
+                            )
 
-                            def run_caption_chunk_loop() -> multiview_chunking.MultiviewChunkOutput:
+                            def run_caption_chunk_loop() -> multiview_chunking.MultiviewChunkOutput | None:
                                 assert caption_chunk_job is not None
                                 return multiview_chunking.generate_caption_chunks(
                                     executor.generate_latents,
-                                    functools.partial(
-                                        multiview_outputs.decode_camera_major_batch,
-                                        getattr(executor, "pipeline", executor),
-                                    ),
+                                    decode_multiview,
                                     caption_chunk_job,
                                     options,
                                     sample=batch[0],
@@ -3308,9 +3310,7 @@ class Inferencer:
                                             # legacy inference.py:3879 (distribute_multiview_decode=True on every rank):
                                             # the per-camera decode is a replica-wide collective, so this rank joins it
                                             # (MV3-F1).
-                                            multiview_outputs.decode_camera_major_batch(
-                                                getattr(executor, "pipeline", executor), latents, multiview_samples
-                                            )
+                                            decode_multiview(latents, multiview_samples)
                                         if len(latents) != len(batch):
                                             raise ValueError(
                                                 "Inference executor returned an unexpected number of latents."
@@ -3332,14 +3332,13 @@ class Inferencer:
                                     with self._get_timer("OmniMoTModel.generate_samples_from_batch"):
                                         if caption_chunk_job is not None:
                                             chunk_output = run_caption_chunk_loop()
+                                            assert chunk_output is not None  # the writer keeps the clip
                                             result = generated = [
                                                 chunk_output.vision.unsqueeze(0)
                                             ]  # [1,3,V*F_total,H,W]
                                         else:
                                             latents = executor.generate_latents(model_captions, **options)
-                                            result = generated = multiview_outputs.decode_camera_major_batch(
-                                                getattr(executor, "pipeline", executor), latents, multiview_samples
-                                            )
+                                            result = generated = decode_multiview(latents, multiview_samples)
                                         actions = None
                                 else:
                                     with self._get_timer("OmniMoTModel.generate_samples_from_batch"):
