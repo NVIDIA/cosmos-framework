@@ -183,6 +183,10 @@ mirrored under [`.claude/skills/`](./.claude/skills) for Claude Code:
 | [`cosmos3-inference`](./.agents/skills/cosmos3-inference/SKILL.md)               | Running offline or online inference, parallelism, sampling parameters.                                                                   |
 | [`cosmos3-serving`](./.agents/skills/cosmos3-serving/SKILL.md)                   | Building, configuring and troubleshooting the Cosmos3 NIM Recipe container in `nim/`.                                                    |
 | [`cosmos3-post-training`](./.agents/skills/cosmos3-post-training/SKILL.md)       | SFT post-training end-to-end: data prep, DCP conversion, launch, export.                                                                 |
+| [Generation](./.agents/skills/cosmos3-post-train-generation/SKILL.md)            | Edge and Nano video SFT and Super LoRA.                                                                                                  |
+| [Reasoning](./.agents/skills/cosmos3-post-train-reasoning/SKILL.md)              | LLaVA-OneVision alignment and VideoPhy-2 scoring.                                                                                        |
+| [Action](./.agents/skills/cosmos3-post-train-action/SKILL.md)                    | DROID, LIBERO and RoboCasa policies and DROID forward dynamics.                                                                          |
+| [Distillation](./.agents/skills/cosmos3-distillation-generation/SKILL.md)        | Four-step text-to-image and image-to-video students.                                                                                     |
 | [`cosmos-automl`](./.agents/skills/cosmos-automl/SKILL.md)                       | Reasoner hyperparameter search and GEPA prompt optimization; [main/development-branch setup](./docs/automl.md#installation-from-source). |
 | [`cosmos3-env-troubleshoot`](./.agents/skills/cosmos3-env-troubleshoot/SKILL.md) | Diagnosing install/runtime errors (ImportError, CUDA, Docker, checkpoint failures).                                                      |
 

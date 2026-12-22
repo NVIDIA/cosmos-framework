@@ -1,0 +1,19 @@
+{
+  "source": "Synthetic gripper and block trajectories for a training smoke test. No DROID recordings or robot commands.",
+  "task": "Move the orange block to the green target.",
+  "fps": 15,
+  "frames": 36,
+  "radius_m": 0.45,
+  "height_m": 0.25,
+  "fixed_joints_rad": [-0.44, 0, -2.02, 0, 1.58, 0.78],
+  "success": [
+    {"start_rad": -0.38, "goal_rad": 0.38, "end_rad": 0.38},
+    {"start_rad": 0.38, "goal_rad": -0.38, "end_rad": -0.38},
+    {"start_rad": -0.31, "goal_rad": 0.26, "end_rad": 0.26},
+    {"start_rad": 0.26, "goal_rad": -0.31, "end_rad": -0.31}
+  ],
+  "failure": [
+    {"start_rad": -0.38, "goal_rad": 0.38, "end_rad": 0.08},
+    {"start_rad": 0.38, "goal_rad": -0.38, "end_rad": -0.08}
+  ]
+}
