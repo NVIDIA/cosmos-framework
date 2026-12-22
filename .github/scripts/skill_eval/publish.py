@@ -146,19 +146,21 @@ def newer(new, old):
         return True
     if new.status == "skipped":
         return False
-    if new.producer and old.producer:
+    if matrix.comparable_producers((new.producer, new.attempt), (old.producer, old.attempt)):
         # An older workflow finishing last can update its own cells, never a newer selection.
         return (new.producer, new.attempt, new.status != "queued") >= (
             old.producer,
             old.attempt,
             old.status != "queued",
         )
-    # A retry without a trustworthy start date cannot safely be displaced by a cache snapshot.
-    if (new.producer and not new.started) or (old.producer and not old.started):
-        return bool(new.producer)
+    # Protect an undated retry with no report. An undated cached report can yield to a dated one.
+    if new.producer and not new.started and not new.report:
+        return True
+    if old.producer and not old.started and not old.report:
+        return False
     if new.report and new.report == old.report:
-        return bool(new.producer)
-    return (new.started, new.producer) > (old.started, old.producer)
+        return (new.producer, new.attempt) > (old.producer, old.attempt)
+    return (new.started, new.producer, new.attempt) > (old.started, old.producer, old.attempt)
 
 
 def environment(info):
@@ -201,8 +203,10 @@ def render(info, plan, directory, previous, attempts=None, *, prior=None, owner=
         selected = cell["state"] == "queued"
         date = matrix.parse_created_at(plan["started_at"] if selected else cell.get("created_at"))
         started = int(date.timestamp()) if date else 0
-        attempt = int(info.run_attempt)
-        if selected and attempts is not None:
+        producer, attempt = int(info.run_id), int(info.run_attempt)
+        if not selected:
+            producer, attempt = matrix.workflow_producer(cell.get("source_run_id"), cell.get("source_run_attempt"))
+        elif attempts is not None:
             job = attempts.get(label)
             if job is None or job.number > attempt:
                 # A preflight failure can leave an older PASS in both the artifact store and
@@ -210,7 +214,7 @@ def render(info, plan, directory, previous, attempts=None, *, prior=None, owner=
                 started = (job.started or 0) if job else 0
                 attempt = job.number if job else int(os.environ["GITHUB_RUN_ATTEMPT"])
         group = identifier(info.group_for(name[0]))
-        row = Row(started, int(info.run_id) if selected else 0, attempt if selected else 0, status, mark, run, group)
+        row = Row(started, producer, attempt, status, mark, run, group)
         old = (prior or {}).get(label)
         rows[label] = row if newer(row, old) else old._replace(group=group)
     if owner:

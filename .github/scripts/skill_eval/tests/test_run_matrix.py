@@ -19,6 +19,7 @@ import time
 import urllib.error
 import urllib.parse
 from datetime import datetime, timezone
+from itertools import permutations
 from pathlib import Path, PurePosixPath
 
 import pytest
@@ -361,6 +362,10 @@ def run_info(**overrides) -> rm.RunInfo:
     )
     values.update(overrides)
     return rm.RunInfo(**values)
+
+
+def github_run(info, **fields):
+    return dict(repository=info.repo, server_url=info.server_url, pr_number=info.pr_number, run_id=info.run_id) | fields
 
 
 def read_argv(workdir: Path, cell_name: str) -> list[str]:
@@ -2015,7 +2020,7 @@ def test_reconcile_cells_prefers_dashboard_then_own_outcome_then_job_state():
     rm.reconcile_cells(cells, info, stale, {}, final=False, started_at=FIXED_NOW)
     assert cells[2].state is rm.CellState.QUEUED
     mine = catalog_run("r0", SHA, "c", "cursor", "NO-REPORT", "2026-10-18T06:59:00Z")
-    mine["source"] = {"kind": "github-ci", "github": {"run_id": "987"}}  # ... unless THIS run published it
+    mine["source"] = {"kind": "github-ci", "github": github_run(info)}  # ... unless THIS run published it
     rm.reconcile_cells(cells, info, FakeDashboard({SKILL: [mine]}), {}, final=False, started_at=FIXED_NOW)
     assert (cells[2].state, cells[2].status) == (rm.CellState.DONE, "NO-REPORT")
 
@@ -2335,6 +2340,42 @@ def test_ledger_keeps_peer_results_when_the_dashboard_has_not_listed_them(
     assert rm.main(["report", "--config", str(config), "--checkout", str(checkout), "--plan", plan], deps) == 0
     assert github.comments[0]["body"].rstrip().endswith("❌ done — 7/8 passed (1 failed, 0 no report, 0 errors)")
     assert sleeps == []
+
+
+@pytest.mark.parametrize("image", ["example:1", "example:2"])
+def test_gpu_retry_keeps_planned_image_and_records_actual_attempt(
+    tmp_path: Path, checkout: Path, launcher: Path, monkeypatch, capsys, image: str
+):
+    github = FakeGitHub()
+    github.pr["head"]["repo"] = {"full_name": REPO}
+    github.pr["state"] = "open"
+    monkeypatch.setattr(rm, "git_head", lambda checkout: SHA)
+    env = plan_env(
+        tmp_path, GITHUB_SERVER_URL="https://github.com", GITHUB_RUN_ATTEMPT="1", COSMOS_SKILL_EVAL_IMAGE="example:1"
+    )
+    deps = make_deps(env, github, FakeDashboard())
+    config = write_config(tmp_path, launcher)
+    common = ["--config", str(config), "--checkout", str(checkout), "--defer-publish"]
+    plan = tmp_path / "plan.json"
+    assert rm.main(["plan", *common, "--plan-out", str(plan)], deps) == 0
+
+    env.update(GITHUB_RUN_ATTEMPT="2", COSMOS_SKILL_EVAL_IMAGE=image)
+    results = tmp_path / "results"
+    args = ["cell", *common, "--plan", str(plan), "--results-dir", str(results)]
+    args += ["--skill", SKILL, "--backend", "claude", "--case", "hello"]
+    code = rm.main(args, deps)
+    name = f"{SKILL}-claude-hello"
+    if image != "example:1":
+        assert code == 2 and "evaluator image" in capsys.readouterr().out
+        assert not (tmp_path / "work" / SHA7 / f"{name}.argv").exists()
+        assert not (results / f"{name}.json").exists()
+        return
+    assert code == 0
+    argv = read_argv(tmp_path / "work", name)
+    assert argv[argv.index("--image") + 1] == "example:1"
+    assert read_env(tmp_path / "work", name)["GITHUB_RUN_ATTEMPT"] == "2"
+    result = json.loads((results / f"{name}.json").read_text())
+    assert (result["status"], result["run_attempt"], result["job_attempt"]) == ("PASS", "1", "2")
 
 
 def test_cell_mode_writes_its_result_file(tmp_path: Path, checkout: Path, launcher: Path):
@@ -2811,16 +2852,98 @@ def test_apply_cache_modes_and_cells_selection_in_the_comment(checkout: Path):
     assert rm.matrix_entries(cells, canary=False) == []
 
 
+def test_numeric_workflow_attempt_orders_reuse_refresh_and_reportless_streak():
+    info = run_info()
+    old = catalog_run("late", SHA, "c", "codex", "PASS", "2026-10-18T07:30:00Z")
+    retry = catalog_run("retry", SHA, "c", "codex", "NO-REPORT", "2026-10-18T07:20:00Z")
+    old["source"] = {"github": github_run(info, run_attempt="9")}
+    retry["source"] = {"github": github_run(info, run_id=int(info.run_id), run_attempt=10)}
+    runs = [old, retry]
+    assert rm.find_run_result(runs, info, "c", "codex", started_at=None).run_id == "retry"
+    assert rm.reportless_streak(runs, info.version_for(SKILL), "c", "codex", DASH, info=info) == 1
+    cell = rm.Cell(SKILL, "c", "codex", state=rm.CellState.DONE, run_id="late", status="PASS")
+    assert rm.refresh_from_catalog([cell], info, {SKILL: runs}) == 1
+    assert (cell.run_id, cell.producer) == ("retry", (987, 10))
+    # A subsequent partial catalog must not undo the refresh.
+    assert rm.refresh_from_catalog([cell], info, {SKILL: [old]}) == 0
+    plan = rm.plan_to_dict(info, [], [cell], ["codex"], FIXED_NOW, rm.TriggerOptions())
+    rm.public_plan(plan)
+    assert rm.plan_from_dict(plan)[2][0].producer == (987, 10)
+
+
+@pytest.mark.parametrize("attempt", [None, 0, "invalid"])
+def test_mixed_attempts_use_dates_without_reordering_known_attempts(attempt):
+    info = run_info()
+    first = catalog_run("first", SHA, "c", "codex", "PASS", "2026-10-18T07:30:00Z")
+    second = catalog_run("second", SHA, "c", "codex", "ERROR", "2026-10-18T07:10:00Z")
+    unknown = catalog_run("unknown", SHA, "c", "codex", "FAIL", "2026-10-18T07:20:00Z")
+    for run, number in [(first, 1), (second, 2), (unknown, attempt)]:
+        run["source"] = {"github": github_run(info, run_attempt=number)}
+    for ordered in permutations([first, second, unknown]):
+        runs = list(ordered)
+        assert rm.find_run_result(runs, info, "c", "codex", started_at=None).run_id == "unknown"
+        assert rm.reportless_streak(runs, info.version_for(SKILL), "c", "codex", DASH, info=info) == 0
+        cell = rm.Cell(SKILL, "c", "codex")
+        cell.adopt(rm._run_result(second, "c", "codex", DASH, info), rm.CellState.CACHED)
+        assert rm.refresh_from_catalog([cell], info, {SKILL: runs}) == 1
+        assert cell.run_id == "unknown"
+        assert rm.refresh_from_catalog([cell], info, {SKILL: [second]}) == 0
+    # A tie favors the known retry.
+    unknown["created_at"] = second["created_at"]
+    assert rm.find_run_result([unknown, second], info, "c", "codex", started_at=None).run_id == "second"
+
+
+def test_dated_manual_result_supersedes_undated_cached_report():
+    info = run_info()
+    old = catalog_run("old", SHA, "c", "codex", "PASS", None)
+    old["source"] = {"github": github_run(info, run_attempt=1)}
+    manual = catalog_run("manual", SHA, "c", "codex", "FAIL", "2026-10-18T07:20:00Z")
+    cell = rm.Cell(SKILL, "c", "codex")
+    rm.apply_cache([cell], info, None, catalogs={SKILL: [old]})
+    assert rm.refresh_from_catalog([cell], info, {SKILL: [old, manual]}) == 1
+    assert (cell.status, cell.run_id) == ("FAIL", "manual")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        {"run_id": None},
+        {"run_id": "manual-local", "run_attempt": "5"},
+        {"run_id": "9" * 100},
+        {"run_id": 1, "repository": "other/repo"},
+        {"run_id": 1, "repository": None},
+        {"run_id": 1, "pr_number": None},
+        {"run_id": 1, "pr_number": 0},
+        {"run_id": 1, "pr_number": 999},
+        {"run_id": 1, "server_url": "https://elsewhere.example"},
+    ],
+)
+def test_unrelated_or_manual_results_keep_timestamp_fallback(source):
+    info = run_info()
+    early = catalog_run("early", SHA, "c", "codex", "FAIL", "2026-10-18T07:10:00Z")
+    late = catalog_run("late", SHA, "c", "codex", "PASS", "2026-10-18T07:20:00Z")
+    early["source"] = {"github": github_run(info, run_id="22")}
+    late["source"] = {"github": github_run(info, **source)}
+    cell = rm.Cell(SKILL, "c", "codex")
+    rm.apply_cache([cell], info, None, catalogs={SKILL: [early, late]})
+    assert (cell.run_id, cell.producer) == ("late", (0, 0))
+    plan = rm.plan_to_dict(info, [], [cell], ["codex"], FIXED_NOW, rm.TriggerOptions())
+    rm.public_plan(plan)
+    assert "source_run_id" not in plan["cells"][0]
+
+
 def test_find_run_result_prefers_this_runs_publish_then_newer_version_matches():
     info = run_info()  # run id 987, plan started at FIXED_NOW (07:00)
     mine = catalog_run("r-mine", SHA, "c", "codex", "NO-REPORT", "2026-10-18T07:30:00Z")
-    mine["source"] = {"kind": "github-ci", "github": {"run_id": "987"}}
+    mine["source"] = {"kind": "github-ci", "github": github_run(info)}
     foreign = catalog_run("r-foreign", SHA, "c", "codex", "PASS", "2026-10-18T07:40:00Z")
-    foreign["source"] = {"kind": "github-ci", "github": {"run_id": "111"}}
+    foreign["source"] = {"kind": "github-ci", "github": github_run(info, run_id="111")}
     older = catalog_run("r-older", SHA, "c", "codex", "PASS", "2026-10-18T06:00:00Z")  # before the plan started
     other_version = catalog_run("r-other", OTHER_SHA, "c", "codex", "PASS", "2026-10-18T08:00:00Z")
     hit = rm.find_run_result([older, foreign, mine, other_version], info, "c", "codex", started_at=FIXED_NOW)
     assert (hit.run_id, hit.status, hit.source_run_id) == ("r-mine", "NO-REPORT", "987")  # any status, by run id
+    unscoped = dict(mine, source={"github": github_run(info, pr_number=0)})
+    assert rm.find_run_result([unscoped], info, "c", "codex", started_at=None) is None
     # without a publish of this run: the newest version-matching run created since the plan started
     hit = rm.find_run_result([older, foreign, other_version], info, "c", "codex", started_at=FIXED_NOW)
     assert hit.run_id == "r-foreign"

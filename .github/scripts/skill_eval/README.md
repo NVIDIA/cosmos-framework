@@ -249,7 +249,19 @@ group, the planner adds the run ID and attempt. Published reports remain availab
 ## Re-running (cache semantics)
 
 The planner reads `<dashboard>/api/catalog?skill=<skill>` and checks the newest matching result
-by `created_at` for each case and backend. A known change to the evaluator image or configured
+for each case and backend. The planner and publisher compare workflow IDs only when the
+server, repository and PR number match the current PR. A late result from an older workflow
+cannot hide a newer failure from `rerun-failed`. Within a workflow, known attempts keep their
+numeric order. Reports missing an attempt are inserted by `created_at`. Manual results and
+records without a confirmed PR can still be reused by content and date.
+
+A dated report takes precedence over an undated cached report when workflow metadata cannot
+settle the order. A retry that failed before producing a report remains visible even when
+its start time is missing.
+
+GPU retries must use the planned image. Start a new run if the evaluator image changes.
+Each retry reports the executing job's attempt while retaining the plan attempt for validation.
+A known change to the evaluator image or configured
 Codex or Cursor model prevents reuse. Missing legacy environment fields cannot establish which
 image or model was used. Inspect those reports before using them as a baseline.
 

@@ -395,6 +395,120 @@ def test_overlap_reconciles_each_cell_in_either_order(bundle, first_finisher, an
     assert "🔴 `new-hello`" in body and "✅ `new-python`" in body
 
 
+@pytest.mark.parametrize("mode", ["default", "rerun-failed"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_third_plan_keeps_newer_failure_despite_late_pass(bundle, mode, reverse):
+    import test_run_matrix as fixture
+
+    _, path, _ = bundle
+    info, _ = publish.read_plan(path, os.environ)
+    cell = m.Cell("example", "smoke-hello", "codex")
+    # Run 22 finishes before 21. Both selected this cell on the same PR.
+    late = fixture.catalog_run("late-pass", info.head_sha, cell.case, cell.backend, "PASS", "2026-01-01T01:08:00Z")
+    fail = fixture.catalog_run("new-fail", info.head_sha, cell.case, cell.backend, "FAIL", "2026-01-01T01:05:00Z")
+    late["source"] = {"github": fixture.github_run(info, run_id="21", run_attempt="3")}
+    fail["source"] = {"github": fixture.github_run(info, run_id="22", run_attempt="2")}
+    runs = [late, fail] if reverse else [fail, late]
+    info = m.replace(info, run_id="23")
+    options = m.TriggerOptions(mode=mode)
+    m.apply_cache([cell], info, None, catalogs={cell.skill: runs}, options=options)
+    assert cell.is_job == (mode == "rerun-failed")
+    plan = m.plan_to_dict(info, [], [cell], [cell.backend], m.utc_now(), options)
+    m.public_plan(plan)
+    # The bot already recorded the newer workflow's FAIL in the live comment.
+    failure = publish.Row(1, 22, 2, "FAIL", "🔴", "new-fail", info.default_group)
+    assert not publish.newer(failure._replace(producer=21, attempt=3, status="PASS"), failure)
+    body, _ = publish.render(info, plan, None, [], prior={cell.label: failure})
+    row = publish.read_rows(body, info)[cell.label]
+    if mode == "rerun-failed":
+        assert (row.status, row.producer) == ("queued", 23)
+    else:
+        assert (row.status, row.report, row.producer, row.attempt) == ("FAIL", "new-fail", 22, 2)
+        # Even a fresh comment must carry the original producer through the plan.
+        fresh, _ = publish.render(info, plan, None, [])
+        assert publish.read_rows(fresh, info)[cell.label] == row
+
+
+@pytest.mark.parametrize("metadata", ["missing-attempt", "undated-actions", "missing-pr", "zero-pr"])
+@pytest.mark.parametrize(("older", "newer"), [("PASS", "FAIL"), ("FAIL", "PASS")])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_incomplete_catalog_metadata_agrees_with_live_comment_and_rerun_failed(bundle, metadata, older, newer, reverse):
+    import test_run_matrix as fixture
+
+    _, path, _ = bundle
+    info, _ = publish.read_plan(path, os.environ)
+    info = m.replace(info, run_id="23")
+    first = fixture.catalog_run("first", info.head_sha, "demo", "cursor", older, "2026-01-01T01:05:00Z")
+    last = fixture.catalog_run("last", info.head_sha, "demo", "cursor", newer, "2026-01-01T01:08:00Z")
+    first["source"] = {"github": fixture.github_run(info, run_id="22", run_attempt="1")}
+    last["source"] = {"github": fixture.github_run(info, run_id="22", run_attempt="2")}
+    if metadata == "missing-attempt":
+        del last["source"]["github"]["run_attempt"]
+    elif metadata == "undated-actions":
+        # An undated cached report must yield to a dated manual result.
+        del first["created_at"]
+        del last["source"]
+    else:
+        # A higher workflow ID without a matching PR is only evidence of equivalent content.
+        last["source"]["github"]["run_id"] = "21"
+        if metadata == "missing-pr":
+            del first["source"]["github"]["pr_number"]
+        else:
+            first["source"]["github"]["pr_number"] = 0
+
+    def render(runs, prior=None, mode="default"):
+        cell = m.Cell("example", "demo", "cursor")
+        options = m.TriggerOptions(mode=mode)
+        m.apply_cache([cell], info, None, catalogs={cell.skill: runs}, options=options)
+        plan = m.plan_to_dict(info, [], [cell], [cell.backend], m.utc_now(), options)
+        m.public_plan(plan)
+        body, _ = publish.render(info, plan, None, [], prior=prior)
+        return cell, publish.read_rows(body, info)
+
+    # Simulate a comment that already contains the first result when the catalog catches up.
+    first_cell, prior = render([first])
+    assert first_cell.status == older
+    runs = [last, first] if reverse else [first, last]
+    cell, current = render(runs, prior)
+    row = current[cell.label]
+    assert (cell.status, row.status, row.report) == (newer, newer, "last")
+    # A late publisher with a stale catalog must not undo that update.
+    _, stale = render([first], current)
+    assert stale == current
+    retry, rows = render(runs, prior, "rerun-failed")
+    assert retry.is_job == (newer == "FAIL")
+    assert rows[retry.label].status == ("queued" if retry.is_job else "PASS")
+
+
+def test_partial_catalog_cannot_replace_newer_live_failure(bundle):
+    import test_run_matrix as fixture
+
+    _, path, _ = bundle
+    info, _ = publish.read_plan(path, os.environ)
+    info = m.replace(info, run_id="23")
+    cell = m.Cell("example", "smoke-hello", "codex")
+    late = fixture.catalog_run("late-pass", info.head_sha, cell.case, cell.backend, "PASS", "2026-01-01T01:08:00Z")
+    late["source"] = {"github": fixture.github_run(info, run_id="21")}  # Different workflows can still be ordered.
+    m.apply_cache([cell], info, None, catalogs={cell.skill: [late]})
+    plan = m.plan_to_dict(info, [], [cell], [cell.backend], m.utc_now(), m.TriggerOptions())
+    m.public_plan(plan)
+    failure = publish.Row(1, 22, 1, "FAIL", "🔴", "new-fail", info.default_group)
+    body, _ = publish.render(info, plan, None, [], prior={cell.label: failure})
+    assert publish.read_rows(body, info)[cell.label] == failure
+
+
+def test_unknown_attempt_respects_undated_preflight_failure_and_known_attempt_on_ties():
+    retry = publish.Row(0, 22, 2, "missing", "⚠️", None, "group")
+    cached = publish.Row(100, 22, 0, "PASS", "✅", "old-pass", "group")
+    assert not publish.newer(cached, retry)
+    assert publish.newer(retry, cached)
+    known = publish.Row(100, 22, 1, "FAIL", "🔴", "known", "group")
+    assert not publish.newer(cached, known)
+    assert publish.newer(known, cached)
+    assert publish.newer(cached._replace(started=101), known)
+    assert not publish.newer(known, cached._replace(started=101))
+
+
 def test_changed_configuration_or_newer_selection_wins(bundle):
     from dataclasses import replace
 
