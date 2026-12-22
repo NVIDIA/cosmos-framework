@@ -12,6 +12,7 @@ This directory contains the open-source serving code used by the Cosmos3 NIM. Bu
 | Get a first caption or video on my GPU                                      | [Get the serving checkout](#get-the-serving-checkout) · [Check the host](#prerequisites) · [Build the image](#1-build-the-image) · [Run one smoke test](#run-a-smoke-test) |
 | Keep a server running                                                       | [GPU compatibility](#gpu-compatibility) · [Prerequisites](#prerequisites) · [Build the image](#1-build-the-image) · [Start the server](#2-start-the-server)                |
 | Understand or customize the image build                                     | [How the container is built](docs/code-structure.md)                                                                                                                       |
+| Build my own optimized server for another model or API                      | [How the container is built](docs/code-structure.md) · [Serving skill](../.agents/skills/cosmos3-serving/SKILL.md)                                                         |
 | Change Generator caching, attention, offloading, VAE, or multi-GPU settings | [Generator optimizations](docs/generator-optimizations.md)                                                                                                                 |
 | Change Reasoner video pruning, speculative decoding, memory, or batching    | [Reasoner optimizations](docs/reasoner-optimizations.md)                                                                                                                   |
 | Send a request to a server that's already running                           | [Request examples](examples/README.md)                                                                                                                                     |
@@ -47,7 +48,7 @@ Before building, run these checks from the Framework checkout root. For a first 
 
 ## GPU compatibility
 
-We tested the Cosmos3 OSS serving container on the following NVIDIA GPU SKUs.
+We tested the Cosmos3 NIM Recipe container on the following NVIDIA GPU SKUs.
 
 | NVIDIA GPU                            | Linux host | Compute capability | GPU count |
 | ------------------------------------- | ---------- | ------------------ | --------- |

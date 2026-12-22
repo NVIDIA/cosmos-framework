@@ -65,6 +65,15 @@ For a per-subpackage tour with descriptions, see [`docs/code_structure.md`](./do
 | Backend packages         | `packages/{transformers,vllm}-cosmos3/`                                          |
 | Example inputs           | `inputs/omni/*.json`, `inputs/reasoner/*.json`                                   |
 
+### Serving
+
+| What                                     | Where                                                            |
+| ---------------------------------------- | ---------------------------------------------------------------- |
+| Cosmos3 NIM (prebuilt container)         | `.agents/skills/cookbooks/cosmos3/nim/README.md`                 |
+| Cosmos3 NIM Recipe (build your own)      | `nim/README.md`                                                  |
+| Serving skill                            | `.agents/skills/cosmos3-serving/`                                |
+| Adapt the recipe to another model or API | `nim/docs/code-structure.md`, then `nim/docs/*-optimizations.md` |
+
 ## Documentation
 
 | Doc                                                | What it covers                                                    |
