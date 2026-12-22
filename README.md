@@ -118,7 +118,9 @@ Look for five steps with finite losses. This recipe [disables checkpoint saves b
 <div id="transfer-auto-and-sim-auto"></div>
 
 ### Simulation
+
 Train autoregressive video models for closed-loop interactive simulation.
+
 - **Driving** · For new cameras or LiDAR, [fine-tune Transfer-Auto](./.agents/skills/cosmos3-post-train-simulation-auto/SKILL.md#fine-tune-transfer-auto) **before** [distilling Sim-Auto](./.agents/skills/cosmos3-post-train-simulation-auto/SKILL.md#distill-sim-auto). See the [training stages](./docs/training_sim_auto.md) or [run the released model](./docs/inference_sim_auto.md).
 - **Two-arm manipulation** · [Check the data](./docs/bimanual_data_preflight.md) before training [Sim-Bimanual](./.agents/skills/cosmos3-post-train-simulation-bimanual/SKILL.md).
 - **Video from spatial controls** · Train [Sim-Transfer](./.agents/skills/cosmos3-post-train-simulation-transfer/SKILL.md) with inputs such as depth maps.
@@ -157,25 +159,25 @@ To reduce GPU memory use, try [CPU offloading for Cosmos3-Nano](./packages/diffu
 
 <div id="inference-optimization-with-nvidia-nim"></div>
 
+<div id="prebuilt-container"></div>
+
 ### Optimized inference with NVIDIA NIM
 
-[Cosmos3 NIM](./.agents/skills/cookbooks/cosmos3/nim/README.md) serves an HTTP API on NVIDIA GPUs. Choose **Generator** for images, videos or actions and **Reasoner** for visual questions.
+An **NVIDIA NIM** is a production-ready container that runs AI models on NVIDIA GPUs and exposes them through standard APIs. Cosmos3 NIM supports generation and reasoning. Start with a standard model or bring your own checkpoint (BYOC).
 
-On one H20, Cosmos3-Nano generated 480p video **about 3× faster** with NIM in FP8 than with PyTorch in BF16. CPU offloading reduced the BF16 Nano Generator’s GPU memory use from **58 GiB to 31 GiB**.
-
-#### Prebuilt container
-
-[Deploy the NGC image](https://docs.nvidia.com/nim/cosmos/latest/deployment.html) with an NGC API key. [Check GPU and model support](./.agents/skills/cookbooks/cosmos3/nim/support-matrix.md) before you [bring your own checkpoint](./.agents/skills/cookbooks/cosmos3/nim/bring-your-own-checkpoint.md).
+Cosmos3 NIM comes preconfigured with optimizations such as FP8 and NVFP4 precision, speculative decoding, and video token pruning. For example, on a single H20, Cosmos3-Nano generated 480p video **about 3× faster** with NIM in FP8 than with PyTorch in BF16. With CPU offloading, the Nano Generator in BF16 needs **31 GiB of GPU memory instead of 58 GiB**.
 
 Cosmos3 NIM is free to use for development, evaluation, and production deployments, with enterprise support through an NVIDIA AI Enterprise license.
 
-<div id="build-your-own-nim-with-the-cosmos3-nim-recipe"></div>
+[Deploy Cosmos3 NIM](https://docs.nvidia.com/nim/cosmos/latest/deployment.html)
 
-#### Custom container
+<div id="custom-container"></div>
 
-To change the runtime or API, [build the Cosmos3 NIM Recipe](./nim/README.md) from the [NIM source tree](./nim/). [Run a smoke test](./nim/README.md#run-a-smoke-test) on a free GPU before you [start the server](./nim/README.md#2-start-the-server).
+### Build your own NIM with the Cosmos3 NIM Recipe
 
-[Generator optimizations](./nim/docs/generator-optimizations.md) · [Reasoner optimizations](./nim/docs/reasoner-optimizations.md) · [GPU compatibility](./nim/README.md#gpu-compatibility)
+The **Cosmos3 NIM Recipe** makes the serving code behind Cosmos3 NIM available as open source. Inspect how each request runs, change the runtime settings, or use the recipe with a coding agent to adapt the Dockerfile and serving code for your own model, API, or deployment.
+
+[Build your own NIM](./nim/README.md)
 
 ## Quantization
 
@@ -209,4 +211,6 @@ To stream actions from a Cosmos3-Nano or Edge [DROID policy](./docs/action_polic
 
 - **Environment** · [Setup guide](./docs/setup.md) · [CUDA variants](./docs/setup.md#cuda-variants) · [Recommended base image](./docs/setup.md#recommended-base-image) · [Environment variables](./docs/environment_variables.md) · [FAQ](./docs/faq.md)
 - **Development** · [Documentation](https://nvidia.github.io/cosmos-framework/) · [Code structure](./docs/code_structure.md) · [`cosmos_framework/`](./cosmos_framework) · [SFT configuration](./docs/sft_config.md) · [Evaluation](./docs/evaluation.md) · [Posttrain metrics](./docs/posttrain/reference/metrics.md)
+- **Cosmos3 NIM** · [Cookbook](./.agents/skills/cookbooks/cosmos3/nim/README.md) · [GPU and model support](./.agents/skills/cookbooks/cosmos3/nim/support-matrix.md) · [Bring your own checkpoint](./.agents/skills/cookbooks/cosmos3/nim/bring-your-own-checkpoint.md)
+- **Cosmos3 NIM Recipe** · [Source](./nim/) · [GPU compatibility](./nim/README.md#gpu-compatibility) · [Smoke test](./nim/README.md#run-a-smoke-test) · [Start the server](./nim/README.md#2-start-the-server) · [Generator optimizations](./nim/docs/generator-optimizations.md) · [Reasoner optimizations](./nim/docs/reasoner-optimizations.md)
 - **Models** · [NVIDIA Cosmos](https://github.com/nvidia/cosmos) · [Cosmos3 checkpoints](https://huggingface.co/collections/nvidia/cosmos3) · [Architecture](https://research.nvidia.com/labs/cosmos-lab/cosmos3/) · [Technical report](https://research.nvidia.com/labs/cosmos-lab/cosmos3/technical-report.pdf)
