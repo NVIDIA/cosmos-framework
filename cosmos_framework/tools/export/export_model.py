@@ -40,6 +40,7 @@ def _init_export_script() -> None:
         init_script(
             env={"COSMOS_TRAINING": "1"},
             default_env={"COSMOS_DEVICE": "cpu"},
+            cli=__name__ == "__main__",
         )
     finally:
         if torchrun_world_size is None:
