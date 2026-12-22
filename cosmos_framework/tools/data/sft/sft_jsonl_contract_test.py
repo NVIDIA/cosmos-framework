@@ -38,21 +38,30 @@ def _read_back(jsonl: Path, *, min_frames: int) -> list[dict]:
     return sft_dataset._flatten_metadata_by_window(records)
 
 
-def test_captions_to_sft_jsonl_rows_are_read_by_the_sft_loader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    captions, videos, out = tmp_path / "captions", tmp_path / "videos", tmp_path / "out" / "sft.jsonl"
+@pytest.mark.parametrize(
+    ("jsonl_rel", "expected_vision_path"),
+    [
+        ("sft.jsonl", "videos/clip_a.mp4"),  # beside the videos directory, as in the README
+        ("out/sft.jsonl", "../videos/clip_a.mp4"),  # anywhere else
+    ],
+)
+def test_captions_to_sft_jsonl_rows_are_read_by_the_sft_loader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, jsonl_rel: str, expected_vision_path: str
+) -> None:
+    captions, videos, out = tmp_path / "captions", tmp_path / "videos", tmp_path / jsonl_rel
     (captions / "clip_a").mkdir(parents=True)
     (captions / "clip_a" / "caption.txt").write_text("A robot arm picks a pear.\n")
     videos.mkdir()
     (videos / "clip_a.mp4").write_bytes(b"not a real video")
     meta = {"fps": 30.0, "duration": 4.0, "width": 1280, "height": 720, "total_frames": 120}
     monkeypatch.setattr(
-        captions_to_sft_jsonl, "_get_video_metadata", lambda path: dict(meta)
+        captions_to_sft_jsonl, "probe_video_metadata", lambda path: dict(meta)
     )  # ffprobe stays out of the test
     captions_to_sft_jsonl.main(captions, videos, out, caption_key="caption")
     rows = [json.loads(line) for line in out.read_text().splitlines()]
     assert len(rows) == 1
     _check_row(rows[0], caption_key="caption")
-    assert rows[0]["uuid"] == "clip_a" and rows[0]["vision_path"] == "videos/clip_a.mp4"
+    assert rows[0]["uuid"] == "clip_a" and rows[0]["vision_path"] == expected_vision_path
     assert rows[0]["t2w_windows"][0] == {
         "start_frame": 0,
         "end_frame": 119,
@@ -61,9 +70,9 @@ def test_captions_to_sft_jsonl_rows_are_read_by_the_sft_loader(tmp_path: Path, m
     }
     flat = _read_back(out, min_frames=61)
     assert len(flat) == 1 and flat[0]["uuid"] == "clip_a_w0" and flat[0]["t2w_windows"] == rows[0]["t2w_windows"]
-    assert flat[0]["vision_path"] == str(
-        out.parent / "videos/clip_a.mp4"
-    )  # relative paths resolve against the JSONL's directory
+    # relative paths resolve against the JSONL's directory, and land on the video
+    assert flat[0]["vision_path"] == f"{out.parent}/{expected_vision_path}"
+    assert Path(flat[0]["vision_path"]).resolve() == (videos / "clip_a.mp4").resolve()
 
 
 def test_curator_to_sft_jsonl_rows_are_read_by_the_sft_loaders(tmp_path: Path) -> None:
