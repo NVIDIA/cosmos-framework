@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-"""In-process vLLM rollout for OPD and language NFT."""
+"""In-process vLLM rollout for OPD, language NFT and opt-in GRPO."""
 
 from typing import Any
 
@@ -42,11 +42,14 @@ def build_inprocess_rollout(config: Any) -> Any:
 
     def prepare() -> tuple[Any, Any, bool, bool, bool, int]:
         rollout_cfg = instantiate(config.rollout)
-        if getattr(config, "algorithm", None) not in {"opd", "language_nft"}:
-            raise ValueError("in-process online rollout belongs to the OPD and language NFT entries")
-        # Neither entry binds the native IPC receiver used by serving.
+        algorithm = getattr(config, "algorithm", None)
+        if algorithm not in {"opd", "language_nft"} and not (
+            algorithm == "grpo" and getattr(config, "inprocess_rollout", False)
+        ):
+            raise ValueError("in-process online rollout requires OPD, language NFT or opt-in GRPO")
+        # In-process engines do not bind the native IPC receiver used by serving.
         if rollout_cfg.weight_transfer_backend is not None:
-            raise ValueError("OPD and language NFT do not support native vLLM IPC publication")
+            raise ValueError("in-process engines do not support native vLLM IPC publication")
         rl = instantiate(config.rl)
         data_packer_config = instantiate(getattr(config, "data_packer", DataPackerConfig()))
         packer_spec = policy_data_packer_build_spec(config, data_packer_config)

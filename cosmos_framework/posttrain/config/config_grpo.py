@@ -19,6 +19,8 @@ from cosmos_framework.posttrain.config.rl import GridConfig, GRPOConfig, GRPORol
 @attrs.define(slots=False)
 class PosttrainGRPOConfig(PosttrainConfig):
     algorithm: str = "grpo"
+    # Opt in only for synchronous, colocated single-replica training.
+    inprocess_rollout: bool = False
     model_backend: str = "native"
     grid: GridConfig = attrs.field(factory=lambda: GridConfig(backend="ray"))
     # The arithmetic quick-start deliberately demonstrates the minimal policy-gradient objective.
