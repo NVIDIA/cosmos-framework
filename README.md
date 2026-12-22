@@ -118,7 +118,7 @@ Look for five steps with finite losses. This recipe [disables checkpoint saves b
 <div id="transfer-auto-and-sim-auto"></div>
 
 ### Simulation
-
+Train autoregressive video models for closed-loop interactive simulation.
 - **Driving** · For new cameras or LiDAR, [fine-tune Transfer-Auto](./.agents/skills/cosmos3-post-train-simulation-auto/SKILL.md#fine-tune-transfer-auto) **before** [distilling Sim-Auto](./.agents/skills/cosmos3-post-train-simulation-auto/SKILL.md#distill-sim-auto). See the [training stages](./docs/training_sim_auto.md) or [run the released model](./docs/inference_sim_auto.md).
 - **Two-arm manipulation** · [Check the data](./docs/bimanual_data_preflight.md) before training [Sim-Bimanual](./.agents/skills/cosmos3-post-train-simulation-bimanual/SKILL.md).
 - **Video from spatial controls** · Train [Sim-Transfer](./.agents/skills/cosmos3-post-train-simulation-transfer/SKILL.md) with inputs such as depth maps.
