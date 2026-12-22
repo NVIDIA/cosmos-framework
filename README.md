@@ -12,7 +12,7 @@ Fine-tune Cosmos3 to generate videos, answer visual questions or control a robot
 
 ## Table of contents
 
-[Setup](#setup) · [Training](#training-pipelines-and-recipes) · [Support matrix](#support-matrix) · [AutoML](#automl-preview) · [Simulation models](#training-simulation-models) · [Customize](#customize-a-recipe) · [Debug](#run-and-debug-training) · [Inference](#inference) · [Serving](#serving) · [Quantized checkpoint export](#quantized-checkpoint-export) · [Robot policy serving](#robot-policy-serving) · [Agent skills](#agent-skills) · [Reference](#reference)
+[Setup](#setup) · [Training](#training-pipelines-and-recipes) · [Support matrix](#support-matrix) · [AutoML](#automl) · [Simulation models](#training-simulation-models) · [Customize](#customize-a-recipe) · [Debug](#run-and-debug-training) · [Inference](#inference) · [Serving](#serving) · [Quantized checkpoint export](#quantized-checkpoint-export) · [Robot policy serving](#robot-policy-serving) · [Agent skills](#agent-skills) · [Reference](#reference)
 
 ## Setup
 
@@ -75,7 +75,7 @@ Pipeline links open guides. Model links cover recipes and integration requiremen
 
 [Detailed model compatibility](./docs/post_training/model_algorithm_support.md) · [GPU-tested recipes](./docs/posttrain/index.md#qualified-commands) · [Reference hardware and run times](./docs/posttrain/howto/run-posttrain-qa.md)
 
-### AutoML (preview)
+### AutoML
 
 **[AutoML](./docs/automl.md)** searches for settings that improve Reasoner performance on your validation set. Choose SFT hyperparameter optimization to fine-tune model weights or GEPA to tune prompts with a fixed checkpoint.
 
@@ -86,7 +86,7 @@ Pipeline links open guides. Model links cover recipes and integration requiremen
 
 After `uv sync`, [install the AutoML core](./docs/automl.md#installation-from-source). Update the paths and revisions in the [search manifest](./examples/automl/reasoner.yaml), [training recipe](./examples/automl/training.toml) and [evaluation config](./examples/automl/evaluation.toml). Use separate training and validation data.
 
-Preview the SFT search from the repository root without GPUs.
+Plan the SFT search from the repository root without GPUs.
 
 ```bash
 uv run --no-sync cosmos-automl plan --manifest examples/automl/reasoner.yaml --workspace outputs/automl
