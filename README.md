@@ -6,7 +6,7 @@
 
 **Cosmos Framework** is a PyTorch toolkit for training and serving physical AI models.
 
-Fine-tune Cosmos3 to generate videos, answer visual questions or control a robot. Deploy a [supported checkpoint](./.agents/skills/cookbooks/cosmos3/nim/bring-your-own-checkpoint.md) with [NVIDIA NIM](#optimized-inference-with-nvidia-nim). You can also fine-tune Qwen on text and images or train GR00T-N1.7 and π0.5 robot policies in simulation.
+Fine-tune Cosmos to generate videos, answer visual questions or control a robot. Deploy a [supported checkpoint](./.agents/skills/cookbooks/cosmos3/nim/bring-your-own-checkpoint.md) with [NVIDIA NIM](#optimized-inference-with-nvidia-nim). You can also fine-tune Qwen on text and images or train GR00T-N1.7 and π0.5 robot policies in simulation.
 
 <div id="framework-documentation"></div>
 
