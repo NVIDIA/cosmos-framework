@@ -1,0 +1,3 @@
+# Keep the two tiny NIM samples usable in a plain checkout and in the evaluator.
+robot_153.jpg -filter -diff -merge -text
+video_caption.mp4 -filter -diff -merge -text

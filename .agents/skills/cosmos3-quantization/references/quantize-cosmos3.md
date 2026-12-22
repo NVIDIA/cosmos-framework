@@ -12,7 +12,7 @@ quality depends on calibration and the task.
 All three models use the **same recipe on different checkpoints**. We quantize Edge first,
 then Nano and Super.
 
-> **Skill note (not in the source):** this file is the cookbook notebook `quantize_cosmos3.ipynb` (retired into this skill from `.agents/skills/cookbooks/cosmos3/quantization/quantize_cosmos3.ipynb`, cosmos-framework `main` bbd4a67) migrated 1:1: every markdown cell and every code cell in the notebook's order, code cells fenced (`python`; `%%bash` cells as `bash` with the magic line removed), outputs omitted (the committed notebook has none). Paths and links are the notebook's own; SKILL.md says where this skill keeps the assets and what replaces the notebook's working directory.
+> **Skill note (not in the source):** this file is the cookbook notebook `quantize_cosmos3.ipynb` (retired into this skill from the former cookbooks/cosmos3/quantization notebook, cosmos-framework `main` bbd4a67) migrated 1:1: every markdown cell and every code cell in the notebook's order, code cells fenced (`python`; `%%bash` cells as `bash` with the magic line removed), outputs omitted (the committed notebook has none). Paths and links are the notebook's own; SKILL.md says where this skill keeps the assets and what replaces the notebook's working directory.
 
 ## 1. Prerequisites
 

@@ -4,6 +4,8 @@ The Generator builds a vLLM-Omni diffusion pipeline at startup. Choose the check
 
 ## Diffusion caching
 
+Use the [DiT caching skill](../../.agents/skills/optimizations/dit-caching/SKILL.md) to check whether the cache still helps after fine-tuning or distillation.
+
 `COSMOS3_ACCELERATION__CACHE_BACKEND` accepts `sea_cache`, `cache_dit`, or `none`. SeaCache reuses intermediate results across denoising steps when the input has changed little. This can save a transformer pass, but approximation can change the output. The default is `sea_cache` except on `edge-droid`, which defaults to `none`. Multiview accepts `sea_cache` and `none`. To establish an uncached baseline, select `none` and omit `CACHE_CONFIG`. [Generator settings](../cosmos3_serving/configs/generator.py) · [Omni argument mapping](../cosmos3_serving/generator/runtime/diffusion.py)
 
 Set `COSMOS3_ACCELERATION__CACHE_CONFIG` to a JSON object. With SeaCache, omitted keys inherit the defaults below. For example, add `-e 'COSMOS3_ACCELERATION__CACHE_CONFIG={"sea_max_consecutive_cached":1}'` to the launch command to require a full computation after at most one consecutive cached step.
@@ -37,6 +39,12 @@ The following settings use the prefix `COSMOS3_ACCELERATION__`. For example, `EN
 Multiview derives its maskless kernel from the attention backend. To change it, set `COSMOS3_ACCELERATION__ATTENTION_BACKEND`. With automatic selection it uses Sage below compute capability 10.0 and Flash on newer devices. Multiview also exposes `MULTIVIEW_FA3_NUM_SPLITS` (integer ≥ 0, unset by default) and `MULTIVIEW_FUSED_INDEXED_MERGE` (boolean, default `true`) within the acceleration group. [Resolution rules](../cosmos3_serving/configs/generator.py) · [Runtime handling](../cosmos3_serving/generator/runtime/diffusion.py)
 
 ## Precision, memory, and VAE
+
+To create FP8 or NVFP4 weights from a BF16 checkpoint, follow the [quantization skill](../../.agents/skills/cosmos3-quantization/SKILL.md). `COSMOS3_CORE__PRECISION` selects the checkpoint precision. It does not convert the weights.
+
+For a local export, [prepare the workspace](../README.md#run) with the Generator guardrails first. Setting `COSMOS3_MODEL__MODEL_PATH` skips automatic downloads. Point it at the export inside the container, mount the source files its symlinks use, and match `COSMOS3_CORE__MODEL_VARIANT` and `COSMOS3_CORE__PRECISION` to the export.
+
+Use the [offloading skill](../../.agents/skills/optimizations/offloading/SKILL.md#oss-nim-recipe) to choose between component and layer offloading, preview the launch and verify the mode in the server log.
 
 | Environment variable                                                        | Values and defaults                                                                                    | When to use it                                                                                                                                                                                                                                          |
 | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

@@ -15,7 +15,8 @@ This directory contains the open-source serving code used by the Cosmos3 NIM. Bu
 | Change Generator caching, attention, offloading, VAE, or multi-GPU settings | [Generator optimizations](docs/generator-optimizations.md)                                                                                                                 |
 | Change Reasoner video pruning, speculative decoding, memory, or batching    | [Reasoner optimizations](docs/reasoner-optimizations.md)                                                                                                                   |
 | Send a request to a server that's already running                           | [Request examples](examples/README.md)                                                                                                                                     |
-| Ask a coding agent to explain NIM or guide me from build to first request   | [Container usage skill](../.agents/skills/cosmos3-serving/SKILL.md)                                                                                                        |
+| Ask a coding agent to explain NIM or guide me from build to first request   | [Container usage skill](../.agents/skills/inference/nim-serving/SKILL.md)                                                                                                  |
+| Tune inference, evaluate speculative decoding or train a DFlash drafter     | [Optimization skills](../.agents/skills/optimizations/README.md)                                                                                                           |
 
 Use the [OSS request examples](examples/README.md) with this image. The packaged NIM cookbook clients can require a NIM profile ID or manifest. The standalone OSS server reports its selected model and variant.
 

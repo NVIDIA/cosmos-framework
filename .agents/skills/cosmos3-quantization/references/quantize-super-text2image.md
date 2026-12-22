@@ -11,7 +11,7 @@ The two are the *same* network; they are served with a different **sampler** (sc
 number of steps, guidance). Calibration replays the sampler each version actually uses, so
 we quantize each one with its own sampler — spelled out in the distilled section below.
 
-> **Skill note (not in the source):** this file is the cookbook notebook `quantize_super_text2image.ipynb` (retired into this skill from `.agents/skills/cookbooks/cosmos3/quantization/quantize_super_text2image.ipynb`, cosmos-framework `main` bbd4a67) migrated 1:1: every markdown cell and every code cell in the notebook's order, code cells fenced (`python`; `%%bash` cells as `bash` with the magic line removed), outputs omitted (the committed notebook has none). Paths and links are the notebook's own; SKILL.md says where this skill keeps the assets and what replaces the notebook's working directory.
+> **Skill note (not in the source):** this file is the cookbook notebook `quantize_super_text2image.ipynb` (retired into this skill from the former cookbooks/cosmos3/quantization notebook, cosmos-framework `main` bbd4a67) migrated 1:1: every markdown cell and every code cell in the notebook's order, code cells fenced (`python`; `%%bash` cells as `bash` with the magic line removed), outputs omitted (the committed notebook has none). Paths and links are the notebook's own; SKILL.md says where this skill keeps the assets and what replaces the notebook's working directory.
 
 ## 1. Prerequisites
 
