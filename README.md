@@ -4,7 +4,9 @@
 
 # Cosmos Framework
 
-**Cosmos Framework** is a PyTorch toolkit for training and serving physical AI models. Fine-tune Cosmos3 for video generation, visual reasoning or robot control and deploy it with [NVIDIA NIM](#optimized-inference-with-nvidia-nim). You can also train non-Cosmos models, such as Qwen, on text and images, or improve policy models such as GR00T-N1.7 and π0.5 in simulation.
+**Cosmos Framework** is a PyTorch toolkit for training and serving physical AI models. 
+
+Fine-tune Cosmos3 for video generation, visual reasoning or robot control and deploy it with [NVIDIA NIM](#optimized-inference-with-nvidia-nim). You can also train non-Cosmos models, such as Qwen, on text and images, or improve policy models such as GR00T-N1.7 and π0.5 in simulation.
 
 <div id="framework-documentation"></div>
 
