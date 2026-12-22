@@ -99,10 +99,11 @@ cross-view action rules.
 training and for Hugging Face inference loading alike. An explicit `flex_triton`
 or `flex_flash` is kept, and an explicit `flex_cudnn` must have kernels on the
 device. Any other `multiview_attention.backend` (`auto`, or `maskless`, which
-published Sim-Auto configs name) takes cuDNN Flex on SM90, SM100 and SM103, and
-Triton on other CUDA GPUs from SM80, such as the Ada SM89 GPUs Sim-Auto replay
-inference runs on. On a GPU cuDNN Flex covers, a missing cuDNN package still
-raises. Weight conversion and export construct with Triton geometry and never run
+published Sim-Auto configs name) takes cuDNN Flex on SM90, SM100 and SM103
+when the optional dependencies are available. Missing or incompatible packages
+select Triton at construction time, as does other CUDA hardware from SM80.
+An explicit cuDNN request still fails if dependencies are missing. Kernel
+execution errors always propagate. Weight conversion and export construct with Triton geometry and never run
 attention. The network skips the base bidirectional plan for replay packs and
 builds one replay plan per pack in its language-model pre-hook: a cuDNN plan with
 post-Ulysses head counts on `flex_cudnn`, or a block mask on `flex_triton` or
