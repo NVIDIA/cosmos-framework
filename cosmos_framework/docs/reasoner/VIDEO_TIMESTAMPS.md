@@ -68,23 +68,10 @@ Decoder tests compare selected pixels and source indices on generated CFR/VFR
 videos. Wrapper and training augmentor tests exercise metadata propagation and
 cropped audio partitioning.
 
-`cosmos_framework.tools.reasoner.validate_reasoner_video_timestamps` runs a bounded
-one-GPU (or four-GPU) training smoke test with real encoded training videos and
-their SFT annotations. It requires exact full-model checkpoint loading, Qwen timestamp parity,
-unchanged pixel tensors, nonempty assistant supervision, finite loss/gradients, and
-actual optimizer updates on every rank. This checks execution correctness; it does
-not measure reasoning quality.
-
-A minimal GPU execution check uses one GPU, one or two examples, and one optimizer
-step with `--steps 1`. CPU tests cover the timestamp formulas, all three policy
-paths, CFR/VFR decoding, crop offsets, label clocks, and paired audio partitioning;
-this preprocessing change does not require a multi-GPU run. The smoke script
-expects native Edge checkpoint metadata and a JSON list of samples with
-`video_path`, `video_id`, and a two-turn string-content `conversation`.
+Run the timestamp checks from the public repository root.
 
 ```bash
-torchrun --standalone --nproc_per_node=1 -m \
-  cosmos_framework.tools.reasoner.validate_reasoner_video_timestamps \
-  --checkpoint /path/to/native-edge-checkpoint \
-  --samples /path/to/samples.json --output /tmp/timestamp-smoke --steps 1
+python -m pytest cosmos_framework/data/reasoner/processors/video_source_metadata_test.py
 ```
+
+These checks cover preprocessing. They do not exercise a model update.

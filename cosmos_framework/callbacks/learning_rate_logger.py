@@ -2,7 +2,11 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 
 import torch
-import wandb
+
+try:
+    import wandb
+except ImportError:
+    wandb = None  # type: ignore[assignment]
 
 from cosmos_framework.callbacks.base import Callback
 from cosmos_framework.parallelism import context as distributed

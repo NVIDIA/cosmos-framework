@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from transformers import AutoConfig
@@ -84,6 +83,7 @@ def init_data_packer(
     trust_remote_code: bool = False,
     *,
     model_backend: str | None = None,
+    chat_template_kwargs: Mapping[str, Any] | None = None,
 ) -> DataPacker:
     """Build and set up the backend-appropriate packer for one model identity.
 
@@ -103,6 +103,8 @@ def init_data_packer(
             here, and `setup` is declared on `DataPacker`.
         model_backend: ``"hf"`` for the generic HF model/processor path, or ``"native"``/``None`` for
             registered native packers.
+        chat_template_kwargs: extra ``apply_chat_template`` keywords bound after ``setup``; a packer
+            that cannot apply them raises instead of ignoring them.
 
     Returns:
         A `setup`-complete `DataPacker`.
@@ -117,6 +119,8 @@ def init_data_packer(
         hf_config = AutoConfig.from_pretrained(name_or_path, trust_remote_code=trust_remote_code)
         chosen = _select_packer_cls(hf_config, model_backend=model_backend)()
     chosen.setup(name_or_path, trust_remote_code=trust_remote_code)
+    if chat_template_kwargs:
+        chosen.configure_chat_template_kwargs(chat_template_kwargs)
     return chosen
 
 
@@ -147,6 +151,7 @@ def init_data_packer_from_factory(
     trust_remote_code: bool = False,
     *,
     model_backend: str | None = None,
+    chat_template_kwargs: Mapping[str, Any] | None = None,
 ) -> DataPacker:
     """Build and set up a DataPacker from one model-owned factory.
 
@@ -160,6 +165,7 @@ def init_data_packer_from_factory(
             name_or_path,
             trust_remote_code=trust_remote_code,
             model_backend=model_backend,
+            chat_template_kwargs=chat_template_kwargs,
         )
 
     factory = _load_data_packer_factory(factory_path)
@@ -169,7 +175,9 @@ def init_data_packer_from_factory(
         raise RuntimeError(f"DataPacker factory {factory_path!r} failed: {error}") from error
     if not isinstance(packer, DataPacker):
         raise TypeError(f"DataPacker factory {factory_path!r} must return a DataPacker, got {type(packer).__name__}")
-    return init_data_packer(name_or_path, packer=packer, trust_remote_code=trust_remote_code)
+    return init_data_packer(
+        name_or_path, packer=packer, trust_remote_code=trust_remote_code, chat_template_kwargs=chat_template_kwargs
+    )
 
 
 def __getattr__(name: str) -> Any:

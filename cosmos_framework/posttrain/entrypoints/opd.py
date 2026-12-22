@@ -5,7 +5,7 @@
 **Deliberately thin: this entry reuses `entrypoints/grpo.py` rather than forking it.** OPD is GRPO
 with a per-token teacher signal added to the learning objective, so the experience cycle — generate,
 score, replay, train, weight-sync — is the same cycle. What differs is one extra role and one extra
-objective, so that is all this module adds; `grpo.loop` takes an optional `"teacher"` unit and calls
+objective, so that is all this module adds; the shared online loop takes an optional `"teacher"` unit and calls
 it between the reward stage and the replay put. A copied loop would stop tracking the original the
 first time someone fixes a dispatch bug in it.
 
@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING, Any
 from cosmos_framework.posttrain.config.rl import OPDConfig
 from cosmos_framework.posttrain.control import capabilities_builtin  # noqa: F401  (registers descriptors)
 from cosmos_framework.posttrain.control.checkpointing import CheckpointLifecycle
+from cosmos_framework.posttrain.control.lifecycle import build_worker_gates
 from cosmos_framework.posttrain.control.loop.batching import prompts_per_data_cell, validate_batch_divisibility
 from cosmos_framework.posttrain.control.manifest import Edge, Manifest, Plane, RoleDecl
 from cosmos_framework.posttrain.control.placement import (
@@ -51,16 +52,17 @@ from cosmos_framework.posttrain.control.placement.gpu_pair import WeightRelation
 from cosmos_framework.posttrain.entrypoints.grpo import (
     _build_reward_annotators,
     _data_pool_config,
+    _online_loop,
     build_env,
-    build_rollout,
     build_trainer,
-    loop,
 )
+from cosmos_framework.posttrain.entrypoints.online_rollout import build_inprocess_rollout
 from cosmos_framework.posttrain.roles.env.prompt import prompt_source
 from cosmos_framework.posttrain.utils.dist import world_size_or_1
 from cosmos_framework.posttrain.utils.entry import cli, dump_resolved, render_manifest_validation
 from cosmos_framework.posttrain.utils.entry import out_dir as _out_dir
 from cosmos_framework.posttrain.utils.log import info0, logger
+from cosmos_framework.posttrain.utils.provenance import attempt_env
 
 if TYPE_CHECKING:
     from cosmos_framework.posttrain.algorithm.reward import RewardProviderCatalog
@@ -196,6 +198,7 @@ def build_teacher(config: Any) -> Any:
     """
     import torch
 
+    from cosmos_framework.configs.core import instantiate
     from cosmos_framework.posttrain.config.build import (
         build_vllm_teacher,
         policy_data_packer_build_spec,
@@ -249,6 +252,8 @@ def make_setup(config_path: str, opts: list[str], roles: list[str]) -> Callable[
     """GRPO's setup plus the teacher; only strings cross into a Ray actor."""
 
     def _setup() -> dict[str, Any]:
+        from cosmos_framework.configs.base.config import load_config
+        from cosmos_framework.configs.core import instantiate
         from cosmos_framework.posttrain.algorithm.reward import RewardCombiner, resolve_reward_provider_catalog
         from cosmos_framework.posttrain.config.build import effective_model_id
         from cosmos_framework.posttrain.control import ExperienceBuffer
@@ -272,7 +277,7 @@ def make_setup(config_path: str, opts: list[str], roles: list[str]) -> Callable[
                 "OPD data and validation source setup",
             )
         if "rollout" in roles:
-            out["rollout"] = build_rollout(config)
+            out["rollout"] = build_inprocess_rollout(config)
         if "rm" in roles:
             catalog = resolve_reward_provider_catalog(str(getattr(rl, "reward_provider_catalog", "")))
             validate_reward_algorithm_compatibility(rl, catalog)
@@ -319,9 +324,12 @@ def run(config: Any, config_path: str, opts: list[str], out_dir: str) -> None:
     `run` exists to express — the manifest, the role set and the actor/device grouping — while the part they
     share, the loop, is shared by reuse.
     """
+    from cosmos_framework.configs.core import instantiate
     from cosmos_framework.posttrain.algorithm.reward import resolve_reward_provider_catalog
     from cosmos_framework.posttrain.config.build import (
         prefix_filter_enabled,
+        refuse_rounding_or_unavailable_optimizer,
+        require_no_context_parallel,
         resolve_policy_parallelism,
         select_policy_backend,
         validate_opd_runtime,
@@ -349,6 +357,8 @@ def run(config: Any, config_path: str, opts: list[str], out_dir: str) -> None:
     from cosmos_framework.posttrain.utils.entry import pin_run_attempt
 
     rl = instantiate(config.rl)
+    # On the controller, before placement or any model; the policy worker repeats it on its built parameters.
+    refuse_rounding_or_unavailable_optimizer(config, rl.optimizer)
     validate_data_packer_factories(instantiate(getattr(config, "data_packer", DataPackerConfig())))
     catalog = resolve_reward_provider_catalog(str(getattr(rl, "reward_provider_catalog", "")))
     rollout_config = instantiate(config.rollout)
@@ -430,6 +440,7 @@ def run(config: Any, config_path: str, opts: list[str], out_dir: str) -> None:
             "configure HSDP with model dp_replicate and dp_shard inside POLICY_RANKS"
         )
     policy_parallelism = resolve_policy_parallelism(config, policy_shape[1])
+    require_no_context_parallel(config, "on-policy distillation")
 
     # Mesh-derived divisibility and prompt-conservation checks must fail before role placement.
     policy_dp_world = policy_parallelism[0] * policy_parallelism[1]
@@ -476,7 +487,9 @@ def run(config: Any, config_path: str, opts: list[str], out_dir: str) -> None:
     lifecycle = ControllerLifecycleObservers()
     wgs: dict[str, Any] = {}
     try:
-        dump_resolved(config, out_dir)
+        dump_resolved(config, out_dir, provenance=True)
+        # The rollout and teacher engines' vLLM config records land beside this attempt's provenance stamp.
+        provenance_env = attempt_env() or None
         wgs = declare_wgs(
             ranks,
             replicas=rollout_replicas,
@@ -491,11 +504,13 @@ def run(config: Any, config_path: str, opts: list[str], out_dir: str) -> None:
                 members=tuple(wgs[name] for name in OPD_EXPERIENCE),
                 setup=make_setup(config_path, opts_eff, OPD_EXPERIENCE),
                 name="opd_experience",
+                env_vars=provenance_env,
             ),
             ActorGroup(
                 members=(wgs["teacher"],),
                 setup=make_setup(config_path, opts_eff, OPD_TEACHER),
                 name="opd_teacher",
+                env_vars=provenance_env,
             ),
             ActorGroup(
                 members=(wgs["policy"],),
@@ -544,7 +559,8 @@ def run(config: Any, config_path: str, opts: list[str], out_dir: str) -> None:
             app_start_time_ms=app_start_time_ms,
         )
         lifecycle.on_app_start()
-        loop(wgs, config, out_dir, observers=lifecycle)
+        with lifecycle.worker_gates(build_worker_gates(rl, wgs)):
+            _online_loop(wgs, config, out_dir, observers=lifecycle)
     finally:
         # As in grpo.run: the observers' app end (their teardown) runs whether or not the checkpoint
         # drain raises, and the drain's failure still propagates.
@@ -565,6 +581,7 @@ def _validate_and_exit(
     model_config: Any | None = None,
     policy_model_id: str | None = None,
     data_packer_config: Any | None = None,
+    config: Any | None = None,
 ) -> None:
     """Run the GPU-free OPD manifest and rollout/reward source preflight."""
     try:
@@ -581,11 +598,16 @@ def _validate_and_exit(
         output, ok = f"bind_check: error: {exc}", False
     if ok:
         try:
-            from cosmos_framework.posttrain.config.build import validate_opd_runtime
+            from cosmos_framework.posttrain.config.build import (
+                refuse_rounding_or_unavailable_optimizer,
+                validate_opd_runtime,
+            )
             from cosmos_framework.posttrain.config.model import DataPackerConfig
             from cosmos_framework.posttrain.control.validation.rollout import validate_rollout_reward_sources
             from cosmos_framework.posttrain.data.packer import validate_data_packer_factories
 
+            if config is not None:
+                refuse_rounding_or_unavailable_optimizer(config, rl.optimizer)
             resolved_data_packer = data_packer_config if data_packer_config is not None else DataPackerConfig()
             validate_data_packer_factories(resolved_data_packer)
             validate_opd_runtime(
@@ -605,7 +627,7 @@ def _validate_and_exit(
 
 def main() -> None:
     from cosmos_framework.configs.base.config import load_config
-    from cosmos_framework.utils.lazy_config import instantiate
+    from cosmos_framework.configs.core import instantiate
 
     config_path, opts, validate = cli(
         "Cosmos3 on-policy distillation (vLLM rollout + vLLM teacher)",
@@ -625,6 +647,7 @@ def main() -> None:
             policy_selection.model_config,
             policy_selection.model_id,
             instantiate(getattr(config, "data_packer", DataPackerConfig())),
+            config=config,
         )
     run(config, config_path, opts, _out_dir(config))
 

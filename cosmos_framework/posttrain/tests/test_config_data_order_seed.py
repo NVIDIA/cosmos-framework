@@ -28,7 +28,8 @@ from cosmos_framework.posttrain.roles.env.prompt import build_prompt_env
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
-PROMPT_FACTORY = "cosmos_framework.posttrain.tests.helpers.custom_data.build_prompt_dataset"
+# The cursor-seed assertions need a source that declares exact-resume capabilities.
+PROMPT_FACTORY = "cosmos_framework.posttrain.tests.helpers.custom_data.build_checkpointable_prompt_dataset"
 SHARED_ORDER = "all arms share one prompt order"
 FLAG_NEEDS_SEED = "requires an integer rollout.seed"
 

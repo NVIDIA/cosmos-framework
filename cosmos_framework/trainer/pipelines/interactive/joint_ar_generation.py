@@ -85,8 +85,8 @@ def sample_nonrolling_joint_ar(
     )
     persistent_branches = None
     if joint_ar_use_persistent_kv:
-        if pipeline._get_teacher_forcing_kv_implementation() != "multiview_maskless_kv":
-            raise ValueError("Persistent joint K/V requires maskless attention")
+        if pipeline._get_teacher_forcing_kv_implementation() != "multiview_flex_kv":
+            raise ValueError("Persistent joint K/V requires multiview replay attention (multiview_flex_kv)")
         if pipeline.config.kv_cache_inference_size is not None or pipeline.config.attention_sink_size != 0:
             raise ValueError("Persistent joint K/V is unbounded in this phase; leave the window unset and sink at zero")
         _validate_persistent_chunks(chunks, vision_condition, lidar_condition)

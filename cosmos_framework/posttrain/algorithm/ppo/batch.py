@@ -9,12 +9,19 @@ import math
 import random
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 
 from cosmos_framework.posttrain.algorithm.ppo.gae import compute_gae
 from cosmos_framework.posttrain.algorithm.ppo.losses import normalize_advantages, sampled_k3_kl
-from cosmos_framework.posttrain.algorithm.ppo.records import PPOStepTargets, PPOTargetStep
+from cosmos_framework.posttrain.algorithm.ppo.records import PPOStepSource, PPOStepTargets, PPOTargetStep
+from cosmos_framework.posttrain.algorithm.ppo.rows import (
+    PPORowTargets,
+    PPOSequenceRow,
+    RowCriticScore,
+    RowReferenceScore,
+)
 from cosmos_framework.posttrain.algorithm.ppo.views import (
     CriticScore,
     PPOEpisode,
@@ -22,6 +29,7 @@ from cosmos_framework.posttrain.algorithm.ppo.views import (
     ReferenceScore,
     strict_join_ppo_results,
 )
+from cosmos_framework.posttrain.schema.trajectory import Trajectory
 
 
 @dataclass(frozen=True)
@@ -144,6 +152,222 @@ def prepare_ppo_training_batch(
             )
         )
     return tuple(training_episodes)
+
+
+def requires_reference(*, reference_kl_coef: float, jsd_coef: float) -> bool:
+    """Whether a PPO recipe scores a frozen reference: the KL-shaped reward and the JSD term both read it."""
+    return float(reference_kl_coef) > 0.0 or float(jsd_coef) > 0.0
+
+
+def prepare_ppo_row_targets(
+    rows: Sequence[tuple[PPOSequenceRow, RowCriticScore, RowReferenceScore | None]],
+    *,
+    gamma: float,
+    gae_lambda: float,
+    reference_kl_coef: float,
+) -> tuple[PPORowTargets, ...]:
+    """Fixed targets of every row, computed over whole episodes; rows may arrive in any order.
+
+    An episode's responses, read across its rows in row order, form one chain whose GAE runs once
+    (``prepare_sequence_targets``): an observation between two responses is not a time step and a row
+    boundary is not a truncation, so changing how an episode splits into rows changes no target. The
+    episode's verifier reward is its last chain action's reward. With ``reference_kl_coef > 0`` every
+    action's reward is also shaped by ``-reference_kl_coef * k3(reference, behavior)``, and that one
+    shaped reward is what both the advantages and the critic returns read; without it no reference is
+    read at all. Advantages are normalized once over every chain action of the batch (the batch is
+    whole on every rank, so the statistics are global without a collective). Each row's targets carry M_s,
+    its episode's chain actions counted over the episode's rows; a prompt's episodes must add up to the
+    M_p its rows carry.
+    """
+    if not math.isfinite(reference_kl_coef) or reference_kl_coef < 0.0:
+        raise ValueError(f"reference_kl_coef must be finite and >= 0, got {reference_kl_coef}")
+    if not rows:
+        raise ValueError("PPO row targets need at least one row")
+    if len({row.policy_version for row, _critic, _reference in rows}) != 1:
+        raise ValueError("a PPO on-policy batch must contain exactly one policy_version")
+    episodes: dict[str, list[int]] = {}
+    for index, (row, critic, reference) in enumerate(rows):
+        if not isinstance(row, PPOSequenceRow) or not isinstance(critic, RowCriticScore):
+            raise TypeError("PPO row targets need each row with its critic score")
+        if len(critic.values) != len(row.positions) or len(critic.bootstraps) != len(row.responses):
+            raise ValueError(f"PPO row {row.row_id}: critic values do not align with its positions")
+        if reference_kl_coef > 0.0 and (
+            not isinstance(reference, RowReferenceScore) or len(reference.action_logprobs) != len(row.positions)
+        ):
+            raise ValueError(f"PPO row {row.row_id}: reference_kl_coef > 0 needs its reference logprobs")
+        episodes.setdefault(row.episode_id, []).append(index)
+    steps: list[PPOTargetStep] = []
+    owners: list[tuple[int, int]] = []  # (input row index, the response's index in that row)
+    for episode_id, indices in episodes.items():
+        ordered = sorted(indices, key=lambda index: rows[index][0].row)
+        first = rows[ordered[0]][0]
+        if [rows[index][0].row for index in ordered] != list(range(first.rows)):
+            raise ValueError(f"PPO episode {episode_id}: rows {[rows[i][0].row for i in ordered]} of {first.rows}")
+        facts = {
+            (r.group_id, r.rows, r.terminal_reward, r.terminated, r.truncated)
+            for r, _c, _f in (rows[i] for i in ordered)
+        }
+        if len(facts) != 1:
+            raise ValueError(f"PPO episode {episode_id}: its rows disagree on the episode's prompt or outcome")
+        chain = [(index, position) for index in ordered for position in range(len(rows[index][0].responses))]
+        for step, (index, position) in enumerate(chain):
+            row, critic, reference = rows[index]
+            response = row.responses[position]
+            if response.step != step:
+                raise ValueError(
+                    f"PPO episode {episode_id}: response {response.request_id} is step {response.step}, not {step}"
+                )
+            window = slice(response.start, response.start + response.length)
+            rewards = torch.zeros(response.length, dtype=torch.float64)  # [T]
+            if reference_kl_coef > 0.0:
+                old = torch.tensor(row.old_logprobs[window], dtype=torch.float64)  # [T]
+                ref = torch.tensor(reference.action_logprobs[window], dtype=torch.float64)  # [T]
+                rewards = rewards - reference_kl_coef * sampled_k3_kl(ref, old)  # [T]
+            last = step == len(chain) - 1
+            if last:
+                rewards[-1] += row.terminal_reward
+            steps.append(
+                PPOTargetStep(
+                    source=PPOStepSource(
+                        sample_id=f"{row.row_id}#{response.step}",
+                        episode_id=episode_id,
+                        fragment_id=row.row_id,
+                        step_idx=step,
+                    ),
+                    rewards=tuple(rewards.tolist()),
+                    values=(*critic.values[window], critic.bootstraps[position]),
+                    mask=(True,) * response.length,
+                    terminated=last and row.terminated,
+                    truncated=last and row.truncated,
+                    policy_version=row.policy_version,
+                )
+            )
+            owners.append((index, position))
+    # M_s counts each chain action of an episode once, over all its rows; copied history, observations and a
+    # subagent's tokens are no positions. A prompt's samples must add up to the M_p its rows were given.
+    sample_tokens = {
+        episode_id: sum(len(rows[index][0].positions) for index in indices) for episode_id, indices in episodes.items()
+    }
+    prompt_tokens: dict[str, int] = {}
+    for episode_id, indices in episodes.items():
+        group_id = rows[indices[0]][0].group_id
+        prompt_tokens[group_id] = prompt_tokens.get(group_id, 0) + sample_tokens[episode_id]
+    for row, _critic, _reference in rows:
+        if row.prompt_tokens != prompt_tokens[row.group_id]:
+            raise ValueError(
+                f"PPO prompt {row.group_id}: row {row.row_id} carries M_p {row.prompt_tokens}, its episodes in the "
+                f"batch hold {prompt_tokens[row.group_id]} chain actions"
+            )
+    targets = prepare_sequence_targets(steps, gamma=gamma, gae_lambda=gae_lambda)
+    raw = torch.tensor([value for item in targets for value in item.advantages], dtype=torch.float64)  # [N]
+    normalized = normalize_advantages(raw[None], torch.ones_like(raw[None], dtype=torch.bool))[0].tolist()  # [N]
+    parts: dict[int, dict[int, tuple[PPOTargetStep, PPOStepTargets, list[float]]]] = {}
+    offset = 0
+    for step, item, (index, position) in zip(steps, targets, owners, strict=True):
+        width = len(item.advantages)
+        parts.setdefault(index, {})[position] = (step, item, normalized[offset : offset + width])
+        offset += width
+    result: list[PPORowTargets] = []
+    for index, (row, _critic, _reference) in enumerate(rows):
+        pieces = [parts[index][position] for position in range(len(row.responses))]
+        result.append(
+            PPORowTargets(
+                action_rewards=tuple(value for step, _item, _norm in pieces for value in step.rewards),
+                advantages=tuple(value for _step, _item, norm in pieces for value in norm),
+                returns=tuple(value for _step, item, _norm in pieces for value in item.returns),
+                value_advantages=tuple(value for _step, item, _norm in pieces for value in item.advantages),
+                sample_tokens=sample_tokens[row.episode_id],
+            )
+        )
+    return tuple(result)
+
+
+def ppo_row_minibatches(
+    rows: Sequence[Trajectory],
+    *,
+    epochs: int,
+    num_minibatches: int,
+    seed: int,
+    dp_rank: int,
+    dp_world: int,
+) -> tuple[PPOMinibatch, ...]:
+    """Schedule recorded rows: a minibatch is a set of prompts, a forward is one row.
+
+    Each epoch permutes the batch's prompts (``group_id``) with a seed derived from ``seed`` and the
+    epoch, splits them into ``num_minibatches`` near-equal groups, and plans each group's rows over
+    the DP ranks longest-first (``workers/train_order.py::lpt_rank_share``), so a prompt's rows are never
+    split across optimizer steps. Every rank walks the same number of one-row micro-batches; a rank
+    short of rows walks empty ones, which the objective runs as zero-weight probes. The plan is a
+    pure function of the rows, so every rank derives the same one from the whole batch it holds.
+    """
+    from cosmos_framework.posttrain.workers.train_order import lpt_rank_share
+
+    _require_positive_integer(epochs, "epochs")
+    _require_positive_integer(num_minibatches, "num_minibatches")
+    _require_positive_integer(dp_world, "dp_world")
+    if type(dp_rank) is not int or not 0 <= dp_rank < dp_world:
+        raise ValueError(f"dp_rank {dp_rank!r} is outside model data-parallel world {dp_world}")
+    prompts = sorted({str(row.group_id) for row in rows})
+    if not prompts:
+        raise ValueError("cannot schedule an empty PPO row batch")
+    if num_minibatches > len(prompts):
+        raise ValueError(f"num_minibatches={num_minibatches} exceeds the batch's {len(prompts)} prompts")
+    schedule: list[PPOMinibatch] = []
+    for epoch in range(epochs):
+        order = list(prompts)
+        random.Random(_shard_permutation_seed(seed, epoch, 0)).shuffle(order)
+        start = 0
+        for index in range(num_minibatches):
+            size = len(order) // num_minibatches + int(index < len(order) % num_minibatches)
+            chosen = set(order[start : start + size])
+            start += size
+            own_rows, width = lpt_rank_share(
+                [row for row in rows if str(row.group_id) in chosen], dp_rank=dp_rank, dp_world=dp_world
+            )
+            own = [(row.id,) for row in own_rows]
+            schedule.append(PPOMinibatch(epoch, index, tuple(own + [()] * (width - len(own)))))
+    return tuple(schedule)
+
+
+def ppo_row_batch_metrics(
+    rows: Sequence[tuple[PPOSequenceRow, RowCriticScore, RowReferenceScore | None, PPORowTargets]],
+) -> dict[str, float]:
+    """Summarize a recorded-row batch's fixed targets for reporting (``batch/`` keys, chain actions only).
+
+    ``value_explained_variance`` is ``1 - Var(return - old value) / Var(return)`` over the chain actions,
+    reported only when the returns vary (a batch whose episodes all scored alike leaves it undefined).
+    """
+    if not rows:
+        raise ValueError("cannot summarize an empty PPO row batch")
+
+    def joined(select: Callable[[Any], Sequence[float]]) -> torch.Tensor:
+        return torch.tensor([value for item in rows for value in select(item)], dtype=torch.float64)  # [N]
+
+    returns = joined(lambda item: item[3].returns)  # [N]
+    values = joined(lambda item: item[1].values)  # [N]
+    episodes = {row.episode_id: row.terminal_reward for row, _critic, _reference, _targets in rows}
+    metrics = {
+        "batch/reward_mean": sum(episodes.values()) / len(episodes),
+        "batch/episodes": float(len(episodes)),
+        "batch/rows": float(len(rows)),
+        "batch/valid_action_tokens": float(returns.numel()),
+        "batch/advantage_mean": float(joined(lambda item: item[3].advantages).mean()),
+        "batch/value_advantage_mean": float(joined(lambda item: item[3].value_advantages).mean()),
+        "batch/value_advantage_std": float(joined(lambda item: item[3].value_advantages).std(unbiased=False)),
+        "batch/return_mean": float(returns.mean()),
+        "batch/value_mean": float(values.mean()),
+    }
+    spread = float(returns.var(unbiased=False))
+    if spread > 0.0:
+        metrics["batch/value_explained_variance"] = 1.0 - float((returns - values).var(unbiased=False)) / spread
+    referenced = [item for item in rows if item[2] is not None]
+    if referenced:
+        old = torch.tensor([v for item in referenced for v in item[0].old_logprobs], dtype=torch.float64)  # [M]
+        ref = torch.tensor([v for item in referenced for v in item[2].action_logprobs], dtype=torch.float64)  # [M]
+        metrics["batch/reference_kl_mean"] = float(sampled_k3_kl(ref, old).mean())
+    if any(not math.isfinite(value) for value in metrics.values()):
+        raise ValueError("PPO row batch summary contains non-finite metrics")
+    return metrics
 
 
 def _require_positive_integer(value: int, name: str) -> None:
@@ -393,7 +617,11 @@ __all__ = [
     "PPOUpdatePlan",
     "make_ppo_update_plan",
     "ppo_minibatches",
+    "ppo_row_batch_metrics",
+    "ppo_row_minibatches",
     "ppo_training_batch_metrics",
+    "prepare_ppo_row_targets",
     "prepare_ppo_training_batch",
     "prepare_sequence_targets",
+    "requires_reference",
 ]

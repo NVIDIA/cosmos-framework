@@ -43,17 +43,6 @@ def test_build_hf_model_single_device_no_raise(tmp_path):
     assert out.shape[-1] == cfg.vocab_size
 
 
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_current_pdims_default_none():
-    # Outside any Ray actor's run_setup window the module-global accessor is None,
-    # so build_backbone falls through to its pure-FSDP / single-device resolution.
-    pytest.importorskip("ray")  # workers.ray imports ray at module import
-    from cosmos_framework.posttrain.workers.ray import current_pdims
-
-    assert current_pdims() is None
-
-
 @pytest.mark.L1
 @pytest.mark.GPU
 def test_build_backbone_hf_shards_over_actual_dist_world(monkeypatch):
@@ -86,7 +75,7 @@ def test_build_backbone_hf_shards_over_actual_dist_world(monkeypatch):
     # RESOLUTION (the bug) without paying for a real model build. The real mesh is still built over
     # the live process group inside build_backbone before build_hf_model is called.
     captured = {}
-    monkeypatch.setattr("cosmos_framework.utils.lazy_config.instantiate", lambda x: x)
+    monkeypatch.setattr("cosmos_framework.configs.core.instantiate", lambda x: x)
     monkeypatch.setattr(
         "cosmos_framework.posttrain.model.hf.build_hf_model",
         lambda cfg, pdims, *, precision: captured.setdefault("pdims", pdims),

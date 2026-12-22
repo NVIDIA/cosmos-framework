@@ -114,8 +114,8 @@ Audio is unsupported by this Qwen3-VL fused path.
 to disable it. The random choice is pinned to sample epoch zero, so measurement
 and every replay see the same text/media order. Changing it requires new packs.
 
-`data_setting.chat_template_path=None` keeps the model's native template and
-the original reasoning formatting. An explicit path selects the override;
+`data_setting.chat_template_path=None` keeps the model's native template.
+An explicit path selects the override;
 relative paths use the repository root. The epoch plan pins the template bytes,
 and workers reject edits before measurement. Changing the template requires new packs.
 
@@ -141,10 +141,10 @@ Custom training loops must call `prepare_accumulation_window` where required.
 Optimizer-boundary metrics include `window_ce_loss`, `window_aux_loss` and
 `window_total_loss`. Validation reports its CE/objective statistics separately.
 
-Optional fixed-order FP32 expert summation is enabled with
-`model.config.policy.qwen3_vl_moe_fixed_sum=True`. The model's
+Grouped-MM MoE experts always sum each token's top-k expert outputs, and in
+backward its top-k input gradients, in a fixed order in FP32. The model's
 `model.config.deterministic=True` or the native launcher's `--deterministic` mode
-also requests deterministic backend selection for decoder and vision attention.
+requests deterministic backend selection for decoder and vision attention.
 The selected runtime must support that kernel mode; this request alone does not
 qualify whole-model numerical reproducibility. Optional decoder and vision
 attention workspace bounds use `qwen3_vl_decoder_attention_max_padded_tokens`
@@ -194,11 +194,23 @@ Qwen3-VL and Qwen3.5. This option does not add new model implementations or
 training processor routes. Local model directories may identify the family through
 `config.json.model_type`. Set `data_setting.chat_template_path` for ordinary Lance
 and offline packed training. The deprecated WebDataset recipe rejects an explicit
-path instead of silently ignoring it. Keep `None` for the native template and
-legacy reasoning merge.
+path instead of silently ignoring it. Keep `None` for the native template. The
+reasoning is no longer merged into the answer before tokenization: that template
+prints `reasoning_content` itself, and for one that does not name the field
+(stock Qwen3-VL Instruct) the processor puts the reasoning back in front of the
+answer as `<think>\n...\n</think>\n\n` (an empty reasoning is not printed).
 The override retains each assistant turn's separate reasoning, normalizes edge
 LF characters and removes only leading empty thinking prefixes. Answer examples
-containing think tags remain intact. JSON answer rewriters (TL/timestamps,
+containing think tags remain intact. Whatever the template, `TokenizeData` first
+moves a leading inline `<think>...</think>` block of an assistant answer into
+`reasoning_content` (empty blocks and a lone leading `</think>` are dropped), and
+every added-token spelling left in data text is tokenized as plain text
+(`data/reasoner/literal_text_escape.py`). Training removes runs of U+E000
+directly after `<` before checking the template so it sees the text the tokenizer reads.
+This rule requires every added token to start with `<`. Training leaves
+Cosmos3-Edge and Nemotron-VL tokenizers unchanged.
+
+JSON answer rewriters (TL/timestamps,
 subject tracking and Describe Anything) reject matching rows with separate
 reasoning or a leading thinking tag before changing media or targets. This includes empty
 thinking blocks and orphan closing tags that cannot be parsed as JSON. Invalid
@@ -211,27 +223,19 @@ including when no template override is selected. For reasoning inference, prefil
 stock Qwen3-VL Instruct template alone does not supply that prefix. We recommend
 a frozen code snapshot for resumed jobs.
 
-Export the same template with the framework converter:
+For a supported public Reasoner fine-tuning run, set `RUN_DIR` to the
+completed run directory. Use the saved configuration and the latest DCP
+checkpoint. Choose a fresh destination before running the export.
 
 ```bash
-python -m cosmos_framework.tools.reasoner.convert_checkpoint \
-  --checkpoint_path /path/to/checkpoint/model \
-  --output_dir /path/to/hf-export \
-  --model Qwen/Qwen3-VL-235B-A22B-Instruct \
-  --chat_template cosmos_framework/data/reasoner/processors/qwen3vl_presets/chat_templates/qwen3_vl_no_empty_thinking.jinja
+CKPT="$RUN_DIR/checkpoints/$(cat "$RUN_DIR/checkpoints/latest_checkpoint.txt")"
+python -m cosmos_framework.scripts.export_model \
+  --checkpoint-path "$CKPT" --config-file "$RUN_DIR/config.yaml" -o "$RUN_DIR/model"
 ```
 
-The standalone `cosmos_framework.tools.reasoner.deploy_endpoint`
-CLI accepts the same `--chat_template` option. It embeds the selected local file
-in the conversion command and uses the framework converter. The override changes
-the exported processor/tokenizer assets, including an existing audio VLM base
-template; it does not add a vLLM `--chat-template` flag. Training and export use
-the same Qwen3-family eligibility check. The override changes template assets;
-weight conversion still uses the converter's existing model-specific mappings.
-Relative template paths resolve from the repository root in all three entry points.
-Re-exporting without an override restores the downloaded snapshot's native assets,
-removing stale template files left by an earlier override. `--skip_if_exists`
-intentionally reuses the cached export and does not restore native assets.
+Check the processor and chat template against the training inputs before
+serving. This command does not provide a custom template override or convert
+arbitrary packed MoE checkpoints.
 
 Template-byte changes require newly measured packs, even if the path stays the
 same or `allow_augmentor_mismatch=True`. Old packs without the optional template
@@ -243,3 +247,9 @@ Changes to reasoning formatting or JSON-row filtering require newly measured
 catalogs and pack plans for affected data before sealing. Runtime admission checks
 configuration and template artifacts, not arbitrary Python implementation changes;
 an accepted old seal alone does not establish preprocessing equivalence.
+The literal-text rule above is such a change: in a pack measured before it, a row
+that spells a bar-less added token (`<think>`, `<tool_call>`, ...) in data text,
+or whose answer starts with a malformed thinking prefix (whitespace or an empty
+block before the block, a lone `</think>`, an unclosed `<think>`, a second block),
+is a few tokens longer or shorter than measured, and a run without
+`data_setting.offline_pack_allow_length_mismatch=True` stops there.

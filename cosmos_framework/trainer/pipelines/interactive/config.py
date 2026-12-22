@@ -15,6 +15,7 @@ from cosmos_framework.configs.base.defaults.interactive_replay_attention import 
     TEACHER_FORCING_KV_IMPLEMENTATIONS,
     TeacherForcingKVImplementation,
     TeacherForcingReplayPolicyConfig,
+    canonical_teacher_forcing_kv_implementation,
 )
 from cosmos_framework.model.mot.causal.attention_io import AttentionIOLayout
 from cosmos_framework.trainer.pipelines.mot.config import MoTPipelineConfig as OmniMoTModelConfig
@@ -42,10 +43,12 @@ class OmniMoTCausalModelConfig(OmniMoTModelConfig):
 
     # Select the replay implementation through one causal-model input instead
     # of reconstructing it from lower-level attention settings. The model
-    # resolves this selector to the internal two-way Flex/maskless or three-way
+    # resolves this selector to the internal two-way Flex/cuDNN or three-way
     # attention layout while it builds the network.
     teacher_forcing_kv_implementation: TeacherForcingKVImplementation = attrs.field(
         default="singleview_threeway_kv",
+        # Saved and published configs may carry the former name multiview_maskless_kv.
+        converter=canonical_teacher_forcing_kv_implementation,
         validator=attrs.validators.in_(TEACHER_FORCING_KV_IMPLEMENTATIONS),
     )
 

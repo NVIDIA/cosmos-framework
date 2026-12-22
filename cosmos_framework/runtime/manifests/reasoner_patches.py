@@ -33,6 +33,8 @@ from cosmos_framework.model.reasoner.qwen3_vl.single_vision_forward import (
     _TRANSFORMERS_VERSION_PREFIX,
     install_single_vision_forward,
 )
+from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.contracts import MoEBackendConfig
+from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.native import ROUTED_EXPERTS_MARK
 from cosmos_framework.runtime.logging import log
 
 # The one Transformers pin ("4.57.") for every installer here, shared with the single-vision-forward
@@ -122,7 +124,7 @@ def patch_qwen3_vl_moe_grouped_mm_experts(model: torch.nn.Module) -> int:
     calls.
 
     Patched in place, per MoE block:
-    - ``block.experts.forward`` (and its ``_reorder_tokens`` helper) is bound from
+    - ``block.experts.forward`` is bound from
       ``Qwen3VLMoeTextExpertsGroupedMm``. Those methods read ``gate_up_proj``
       ``[num_experts,2*moe_intermediate_size,hidden_size]``, ``down_proj``
       ``[num_experts,hidden_size,moe_intermediate_size]``, ``act_fn`` and ``top_k`` (the
@@ -181,9 +183,15 @@ def patch_qwen3_vl_moe_grouped_mm_experts(model: torch.nn.Module) -> int:
 
     for block in blocks:
         experts = block.experts
-        # top_k is the only attribute the bound methods need that HF's experts module lacks
-        # (HF keeps it on the block); the parameters and act_fn already match by name.
+        # top_k and backend_config are the attributes the bound methods need that HF's experts module
+        # lacks (HF keeps top_k on the block); the parameters and act_fn already match by name. The
+        # bound forward runs its routes through ``_compute_routes``, bound alongside it below.
         experts.top_k = block.top_k
+        # The bound forward reads the native grouped GEMM (``backend_config.grouped_gemm``) off the
+        # experts module. The mark lets ``configure_moe_grouped_gemm`` find these HF objects, whose class is
+        # not ``NativeMoEExperts``.
+        experts.backend_config = MoEBackendConfig()
+        setattr(experts, ROUTED_EXPERTS_MARK, True)
         # Seeded here so the attribute always exists: the patched forward reads it on every
         # call, and a first trace that saw no attribute at all would bake in the unmasked
         # branch and only notice the mask on a later recompile.
@@ -195,7 +203,7 @@ def patch_qwen3_vl_moe_grouped_mm_experts(model: torch.nn.Module) -> int:
             # Usually still on meta here; transposing keeps any values already loaded.
             setattr(experts, name, torch.nn.Parameter(weight.detach().mT.contiguous(), weight.requires_grad))
         experts.forward = Qwen3VLMoeTextExpertsGroupedMm.forward.__get__(experts, type(experts))
-        experts._reorder_tokens = Qwen3VLMoeTextExpertsGroupedMm._reorder_tokens.__get__(experts, type(experts))
+        experts._compute_routes = Qwen3VLMoeTextExpertsGroupedMm._compute_routes.__get__(experts, type(experts))
         block.forward = forward_with_lbl_metadata.__get__(block, type(block))
 
     log.info(f"Patched {len(blocks)} Qwen3VLMoeTextSparseMoeBlock instance(s) with grouped_mm experts")

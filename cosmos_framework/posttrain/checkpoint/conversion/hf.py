@@ -4,9 +4,12 @@
 
 ``overlay_consolidated_onto_hf`` memory-maps a consolidated checkpoint (``torch.save({"net": state_dict})``,
 Hugging Face key names), overlays it onto the HF base with strict key accounting, saves model and processor with
-``save_pretrained`` and rewrites the fused MoE expert tensors in the saved shards back to the CHECKPOINT layout: the
-rollout publishes exactly those tensors into vLLM every step without a transpose, so the checkpoint layout is what
-vLLM expects on disk, while the HF module only accepts the (1, 2)-transposed layout in memory.
+``save_pretrained`` and writes fused MoE experts in the base safetensors layout. Native output-first checkpoints and earlier
+input-first checkpoints are projected through the same base-header contract; fitting the HF module in memory
+is separate from the expert layout written to disk.
+With an output ``dtype`` (``OUTPUT_DTYPES``; the materializer's ``--dtype``) every floating-point tensor is cast first
+(``cast_state_dict``), and ``verify_with_torch`` holds the shards to ``source.to(dtype)``, bitwise; without it the
+tensors keep the source's dtypes.
 
 The remaining functions verify such a directory without a model. ``sync_sidecars`` / ``verify_sidecars`` make the
 tokenizer, processor and generation sidecars byte-identical to the base: transformers >= 5 re-serializes them and
@@ -44,6 +47,7 @@ if TYPE_CHECKING:
     import torch
 
 INDEX_FILE = "model.safetensors.index.json"
+_FUSED_EXPERT_SUFFIXES = (".mlp.experts.gate_up_proj", ".mlp.experts.down_proj")
 # What an OPD teacher directory must carry (the OPD launcher probes these) plus the tokenizer config.
 REQUIRED_FILES = (
     "config.json",
@@ -137,6 +141,8 @@ MODEL_IDENTITY_FIELDS = (
 )
 REQUIRED_MODEL_IDENTITY_FIELDS = ("vocab_size", "hidden_size", "num_hidden_layers")
 _MAX_HEADER_BYTES = 256 * 2**20
+# Output dtypes of an export (the materializer's --dtype). None everywhere means the source's own dtypes.
+OUTPUT_DTYPES = ("bfloat16", "float16", "float32")
 
 
 class ConversionError(RuntimeError):
@@ -509,7 +515,7 @@ def unified_template_directory_conflict(root: str, name: str = SIDECAR_DIRS[0]) 
     its direct entries as ``{name, kind, sha256}`` (``kind`` ``file`` with the sha256 of the bytes, ``directory``, or
     ``other``), or ``None`` when no such directory exists.
 
-    Loader facts, read on the two pinned versions (``docker/posttrain/environment/pyproject.toml:64-65``): both loaders
+    Loader facts, read on the two pinned versions (``cosmos_framework/posttrain/pyproject.toml:64-65``): both loaders
     discover named templates of a local path with ``Path(root, "additional_chat_templates").is_dir()`` followed by
     ``glob("*.jinja")`` (tokenization_utils_base.py 4.57.6:2030-2037 and 5.8.1:1665-1670; processing_utils.py
     4.57.6:953-958 and 5.8.1:968-973), so an EMPTY directory, one holding sub-directories only, and files without the
@@ -698,7 +704,7 @@ def service_processor_config(base: str) -> dict[str, Any]:
     Scope of record (this helper's output was measured against the file served beside the A1a export): a unit-tested
     helper with NO production caller. The materializer CLI copies the base's sidecars verbatim and removes a
     ``processor_config.json`` the base lacks (``sync_sidecars``; ``verify_sidecars`` refuses any sidecar the base
-    lacks), so an export of the Cosmos 3.5 Super base carries none; the file served beside the A1a export was placed
+    lacks), so an export of the next-generation Super base carries none; the file served beside the A1a export was placed
     by hand (a byte-copy of another export's) and differs from this helper's output in the image processor class
     (``Qwen2VLImageProcessor`` served vs ``Qwen2VLImageProcessorFast`` from the base's sidecar) and in 17
     explicit-default fields it spells out (``do_*``,
@@ -737,14 +743,75 @@ def maybe_transpose_expert(
 ) -> torch.Tensor | None:  # tensor: [*source_shape], returns: [*want] or None
     """Return ``tensor`` when its shape is ``want``, its (1, 2)-transpose when the two are exact transposes, else None.
 
-    The consolidated checkpoint stores fused expert weights as ``[experts, in, out]`` while the HF module holds
-    ``[experts, out, in]``; only that exact relation is bridged, any other mismatch is left for strict accounting.
+    This adapts only the in-memory HF module: current native experts can already match it, while older
+    input-first checkpoints need the transpose. The base-header projection below owns the disk layout.
     """
     if tuple(tensor.shape) == tuple(want):
         return tensor  # [*want]
     if tensor.dim() == 3 and len(want) == 3 and (tensor.shape[0], tensor.shape[2], tensor.shape[1]) == tuple(want):
         return tensor.transpose(1, 2).contiguous()  # [experts,out,in]
     return None
+
+
+def hf_expert_tensors(
+    state: Mapping[str, torch.Tensor], base: str
+) -> dict[str, torch.Tensor]:  # state/returns: expert values [E,A,B]
+    """Project fused experts into the real base headers' layout, preserving one checkpoint orientation.
+
+    Non-square heads determine the orientation for every fused expert, including square gate/up matrices.
+    Mixed layouts, unknown shapes and a checkpoint with only square heads have no supported interpretation.
+    Transposed results are views; the shard writer makes only the shard being written contiguous.
+    """
+    source_names = {name for name in state if name.endswith(_FUSED_EXPERT_SUFFIXES)}
+    if not source_names:
+        return {}
+    index_path = os.path.join(base, INDEX_FILE)
+    if os.path.isfile(index_path):
+        weight_map = _read_weight_map(index_path)
+    else:
+        header, _ = safetensors_header(os.path.join(base, "model.safetensors"))
+        weight_map = dict.fromkeys(header, "model.safetensors")
+    # A base subtree the source has no tensor under (Qwen3.5/3.6 ``mtp.*``: Transformers does not build it, so a
+    # trained HF state never carries it) is not the source's to supply; only the source's own subtrees are projected.
+    roots = {name.split(".", 1)[0] for name in state}
+    base_names = {
+        name for name in weight_map if name.endswith(_FUSED_EXPERT_SUFFIXES) and name.split(".", 1)[0] in roots
+    }
+    expected: dict[str, tuple[int, ...]] = {}
+    for shard in sorted({weight_map[name] for name in base_names}):
+        header, _ = safetensors_header(os.path.join(base, shard))
+        for name in base_names:
+            if weight_map[name] == shard and len(header[name]["shape"]) == 3:
+                expected[name] = tuple(header[name]["shape"])
+    if not expected:
+        return {}
+    transpose = _expert_layout_transposed(state, expected)
+    return {name: state[name].transpose(1, 2) if transpose else state[name] for name in expected}  # each [E,A,B]
+
+
+def _expert_layout_transposed(
+    state: Mapping[str, torch.Tensor], expected: Mapping[str, tuple[int, ...]]
+) -> bool:  # state values: [E,A,B]
+    """Resolve one orientation against the same base headers for checkpoint or HF-memory tensors."""
+    source_names = {name for name in state if name.endswith(_FUSED_EXPERT_SUFFIXES)}
+    if source_names != set(expected):
+        raise ConversionError(
+            f"fused MoE expert keys differ from base: missing={sorted(set(expected) - source_names)} "
+            f"unexpected={sorted(source_names - set(expected))}"
+        )
+    orientations: set[bool] = set()
+    for name, want in expected.items():
+        actual = tuple(state[name].shape)
+        if actual == want:
+            if want[1] != want[2]:
+                orientations.add(False)
+        elif actual == (want[0], want[2], want[1]):
+            orientations.add(True)
+        else:
+            raise ConversionError(f"fused MoE expert {name} shape {actual} is not base {want} or its transpose")
+    if len(orientations) != 1:
+        raise ConversionError("fused MoE experts have mixed layouts or no non-square base-header orientation anchor")
+    return orientations.pop()
 
 
 def open_file_reference(payload: BinaryIO) -> str | None:
@@ -800,12 +867,37 @@ def load_consolidated_state_dict(
     return state_dict  # values: [*shape]
 
 
+def output_torch_dtype(dtype: str | None) -> torch.dtype | None:
+    """The torch dtype of an output dtype name, None for None; ``ConversionError`` names a value outside ``OUTPUT_DTYPES``."""
+    if dtype is None:
+        return None
+    if dtype not in OUTPUT_DTYPES:
+        raise ConversionError(f"output dtype {dtype!r} is not one of {', '.join(OUTPUT_DTYPES)}")
+    import torch
+
+    return getattr(torch, dtype)
+
+
+def cast_state_dict(
+    state_dict: Mapping[str, torch.Tensor], dtype: str | None
+) -> Mapping[str, torch.Tensor]:  # values: [*shape]
+    """The export's tensors: every floating-point tensor cast to ``dtype`` with ``Tensor.to`` (round to nearest even, as
+    the trainer's weight sync casts floating parameters to ``rl.transfer_dtype``), every other tensor unchanged;
+    ``state_dict`` itself when ``dtype`` is None. The cast copies are held in memory (the source stays mapped)."""
+    target = output_torch_dtype(dtype)
+    if target is None:
+        return state_dict
+    return {
+        key: tensor.to(target) if tensor.is_floating_point() else tensor for key, tensor in state_dict.items()
+    }  # values: [*shape]
+
+
 def rewrite_expert_shards(staging_dir: str, tensors: Mapping[str, torch.Tensor]) -> int:  # tensors: [*shape] per key
     """Replace the named tensors inside the saved safetensors shards and return how many were rewritten.
 
     Shards are located through the index when present, else every ``*.safetensors`` file is scanned. Each shard is
     rewritten through a same-directory temporary and renamed, so a crash leaves the previous complete shard. A name
-    that no shard holds raises ``ConversionError``: a silently missing rewrite would ship the HF layout to vLLM.
+    that no shard holds raises ``ConversionError``: a silently missing rewrite would ship noncanonical expert bytes.
     """
     from safetensors.torch import load_file, save_file
 
@@ -822,7 +914,7 @@ def rewrite_expert_shards(staging_dir: str, tensors: Mapping[str, torch.Tensor])
         hit = False
         for name in list(loaded):
             if name in tensors:
-                loaded[name] = tensors[name].to(loaded[name].dtype).contiguous()  # [*checkpoint_shape]
+                loaded[name] = tensors[name].to(loaded[name].dtype).contiguous()  # [*hf_disk_shape]
                 rewritten += 1
                 hit = True
         if hit:
@@ -836,17 +928,38 @@ def rewrite_expert_shards(staging_dir: str, tensors: Mapping[str, torch.Tensor])
     return rewritten
 
 
+def ensure_hf_shard_index(directory: str) -> None:
+    """Normalize Transformers' legal single-file save to the indexed layout the materializer verifies."""
+    index = os.path.join(directory, INDEX_FILE)
+    if os.path.isfile(index):
+        return
+    with os.scandir(directory) as entries:
+        shards = sorted(entry.name for entry in entries if entry.is_file() and entry.name.endswith(".safetensors"))
+    if len(shards) != 1:
+        raise ConversionError(f"an unindexed HF export must hold exactly one safetensors shard, found {shards}")
+    header, _ = safetensors_header(os.path.join(directory, shards[0]))
+    total_bytes = sum(tensor["data_offsets"][1] - tensor["data_offsets"][0] for tensor in header.values())
+    with open(index, "w") as handle:
+        json.dump({"metadata": {"total_size": total_bytes}, "weight_map": dict.fromkeys(header, shards[0])}, handle)
+        handle.write("\n")
+
+
 def overlay_consolidated_onto_hf(
-    ckpt_dir: str, model_id: str, staging_dir: str, payload: BinaryIO | None = None
+    ckpt_dir: str, model_id: str, staging_dir: str, payload: BinaryIO | None = None, dtype: str | None = None
 ) -> str:
     """Overlay ``<ckpt_dir>/model.pt`` onto the HF base ``model_id`` and write an HF directory into ``staging_dir``.
 
     Strict key accounting: after the overlay only ``lm_head.weight`` may be missing or unexpected, and only when the
-    base ties word embeddings. Fused expert tensors are transposed for the in-memory module and written back to the
-    saved shards in the checkpoint layout. Returns ``staging_dir``. Peak memory is the bf16 base plus the transposed
+    base ties word embeddings. Fused experts are adapted separately for the in-memory module and the base-header
+    disk layout. Returns ``staging_dir``. Peak memory is the bf16 base plus the transposed
     expert copies; the mmap'd checkpoint pages are reclaimable. With ``payload`` (an open ``model.pt``)
     the state dict is loaded from that file object, so the caller's identity of the bytes is the identity of what is
-    overlaid, whatever ``<ckpt_dir>/model.pt`` names by the time the load runs.
+    overlaid, whatever ``<ckpt_dir>/model.pt`` names by the time the load runs. With ``dtype`` (``OUTPUT_DTYPES``) every
+    floating-point tensor is cast before the overlay (``cast_state_dict``), so the shards hold ``source.to(dtype)``; the
+    cast copies, not the mapped source, are then in memory.
+
+    The explicit 5GB shard bound preserves indexed exports for larger checkpoints across Transformers versions;
+    smaller single-file exports receive an index derived from the saved safetensors header before strict verification.
     """
     import torch
     from transformers import AutoModelForImageTextToText, AutoProcessor
@@ -857,6 +970,9 @@ def overlay_consolidated_onto_hf(
     )
     state_dict = load_consolidated_state_dict(model_pt, payload)  # values: [*shape]
     _log(f"checkpoint state dict has {len(state_dict)} keys")
+    if dtype is not None:
+        state_dict = dict(cast_state_dict(state_dict, dtype))  # values: [*shape]
+        _log(f"cast every floating-point tensor to {dtype} for the export")
 
     _log(f"loading HF base model {model_id}")
     try:
@@ -865,14 +981,35 @@ def overlay_consolidated_onto_hf(
         model = AutoModelForImageTextToText.from_pretrained(
             model_id, torch_dtype=torch.bfloat16, low_cpu_mem_usage=True
         )
+    expert_disk: dict[str, torch.Tensor] = {}  # values: [E,A,B], base-header layout
+    if any(name.endswith(_FUSED_EXPERT_SUFFIXES) for name in state_dict):
+        from transformers.utils.hub import cached_file
+
+        # Direct overlay callers also accept single-file HF bases; keep a Hub model's loaded revision.
+        revision = getattr(model.config, "_commit_hash", None)
+        header_source = cached_file(
+            model_id, INDEX_FILE, revision=revision, _raise_exceptions_for_missing_entries=False
+        )
+        if header_source is None:
+            header_source = cached_file(model_id, "model.safetensors", revision=revision)
+        if header_source is None:
+            raise ConversionError(f"HF base {model_id} has no indexed or single-file safetensors weights")
+        expert_disk = hf_expert_tensors(state_dict, os.path.dirname(header_source))  # values: [E,A,B]
     params = dict(model.named_parameters())  # values: [*shape]
+    memory_transposed = bool(expert_disk) and _expert_layout_transposed(
+        params, {name: tuple(tensor.shape) for name, tensor in expert_disk.items()}
+    )
     # A trained checkpoint should move these; bitwise equality to the base afterwards is only a warning.
     probe_keys = [k for k in ("lm_head.weight", "model.language_model.norm.weight") if k in state_dict and k in params]
     base_probe = {k: params[k].detach().clone() for k in probe_keys}  # values: [*shape]
 
-    expert_orig: dict[str, torch.Tensor] = {}  # values: [experts,in,out]
     for key in list(state_dict):
-        if ".mlp.experts." in key and key in params:
+        if key in expert_disk:
+            tensor = expert_disk[key]  # [E,A,B], canonical HF disk layout
+            state_dict[key] = (
+                tensor.transpose(1, 2) if memory_transposed else tensor
+            ).contiguous()  # HF-memory [E,B,A] or [E,A,B]
+        elif ".mlp.experts." in key and key in params:
             fixed = maybe_transpose_expert(state_dict[key], tuple(params[key].shape))  # [experts,out,in] or None
             if fixed is None:
                 raise ConversionError(
@@ -880,12 +1017,7 @@ def overlay_consolidated_onto_hf(
                     f"(1,2)-transpose of the model's {tuple(params[key].shape)}"
                 )
             if fixed is not state_dict[key]:
-                expert_orig[key] = state_dict[key]  # [experts,in,out]; the layout the saved shards get back
                 state_dict[key] = fixed  # [experts,out,in]
-    if expert_orig:
-        _log(
-            f"transposed {len(expert_orig)} fused MoE expert tensors for the in-memory overlay (shards keep the checkpoint layout)"
-        )
 
     result = model.load_state_dict(state_dict, strict=False, assign=True)
     tied = bool(getattr(model.config, "tie_word_embeddings", False))
@@ -913,14 +1045,13 @@ def overlay_consolidated_onto_hf(
 
     _log(f"writing HF-format directory: {staging_dir}")
     os.makedirs(staging_dir, exist_ok=True)
-    # 5 GB shards (the Transformers 4 default): Transformers 5 defaults to 50 GB and writes a smaller model as one file
-    # without the INDEX_FILE that verify_index requires, so an 8B export failed its own verification.
     model.save_pretrained(staging_dir, safe_serialization=True, max_shard_size="5GB")
+    ensure_hf_shard_index(staging_dir)
     AutoProcessor.from_pretrained(model_id).save_pretrained(staging_dir)
-    if expert_orig:
-        rewritten = rewrite_expert_shards(staging_dir, expert_orig)
-        _log(f"rewrote {rewritten} fused MoE expert tensors in the saved shards to the checkpoint layout")
-    del model, state_dict, expert_orig
+    if expert_disk:
+        rewritten = rewrite_expert_shards(staging_dir, expert_disk)
+        _log(f"rewrote {rewritten} fused MoE expert tensors in the base safetensors layout")
+    del model, state_dict, expert_disk
     gc.collect()
     return staging_dir
 
@@ -1228,9 +1359,10 @@ def verify_with_torch(
     compare_base: bool = True,
     unified_chat_template: bool = False,
     payload: BinaryIO | None = None,
+    dtype: str | None = None,
 ) -> dict[str, Any]:
     """Run-time-relevant checks on the OUTPUT directory: config identity with the base, on-disk expert layout equal to
-    the checkpoint layout, EVERY tensor of ``model.pt`` bitwise equal to its shard tensor (with per-tensor sha256
+    the canonical base-header projection, EVERY projected ``model.pt`` tensor bitwise equal to its shard tensor (with sha256
     digests kept in the report), optionally which tensors are bitwise equal to the base's, and the processor /
     tokenizer identity ``build_vllm_teacher`` demands (processor type, chat templates, full vocabulary, special ids,
     image and video processor dicts).
@@ -1239,6 +1371,10 @@ def verify_with_torch(
     (``load_consolidated_state_dict``; the same one the materializer hashed under its lock and the overlay consumed), never
     from a fresh resolution of ``model_pt``: a path replaced by the merge tool meanwhile can neither fail a correct build
     nor pass a wrong one. Without it the path is loaded, for standalone callers.
+
+    With ``dtype`` (the export's output dtype) the reference of every floating-point tensor is ``source.to(dtype)``,
+    computed here with ``Tensor.to`` and not through the producer's ``cast_state_dict``, so a wrong cast in the overlay
+    fails this check; the per-tensor digests are of that reference, i.e. of what the shards must hold.
 
     The earlier single-tensor probe (``model.language_model.norm.weight``) was the one tensor a bf16 run does not move,
     so it passed against the base too; the full comparison runs before any caller deletes
@@ -1251,6 +1387,7 @@ def verify_with_torch(
     from transformers import AutoConfig, AutoProcessor
 
     report: dict[str, Any] = {}
+    target = output_torch_dtype(dtype)
     config, base_config = AutoConfig.from_pretrained(out), AutoConfig.from_pretrained(base)
     if config.architectures != base_config.architectures or config.model_type != base_config.model_type:
         raise ConversionError(
@@ -1280,20 +1417,22 @@ def verify_with_torch(
     base_has_experts = any(".mlp.experts." in key for key in _read_weight_map(os.path.join(base, INDEX_FILE)))
     if base_has_experts and not expert_keys:
         raise ConversionError(f"verify: no fused MoE expert tensors in {model_pt} (base {base} contains experts)")
+    expert_disk = hf_expert_tensors(state_dict, base)  # values: [E,A,B], same projection as the writer
     step = max(1, len(expert_keys) // n_expert_samples)
     checked = 0
     for key in expert_keys[::step][:n_expert_samples]:
         shard = os.path.join(out, weight_map[key])
         with safe_open(shard, framework="pt") as handle:
             disk_shape = list(handle.get_slice(key).get_shape())
-        if disk_shape != list(state_dict[key].shape):
+        expected_shape = list(expert_disk.get(key, state_dict[key]).shape)
+        if disk_shape != expected_shape:
             raise ConversionError(
-                f"verify: {shard}: expert {key} shape {disk_shape} != checkpoint shape {list(state_dict[key].shape)}; "
+                f"verify: {shard}: expert {key} shape {disk_shape} != checkpoint shape projected to base {expected_shape}; "
                 f"the vLLM layout rewrite did not land"
             )
         checked += 1
     report["expert_shape_checks"] = checked
-    # Every tensor of the checkpoint against the shard that holds it, shard by shard, bitwise; the digests stay.
+    # Every canonical checkpoint tensor against its shard, bitwise; expert views share the writer's projection.
     digests: dict[str, str] = {}
     unequal: list[str] = []
     by_shard: dict[str, list[str]] = {}
@@ -1304,7 +1443,9 @@ def verify_with_torch(
         with safe_open(shard, framework="pt") as handle:
             for key in sorted(keys):
                 disk = handle.get_tensor(key)  # [*shape]
-                expected = state_dict[key]  # [*shape]
+                expected = expert_disk.get(key, state_dict[key])  # [*hf_disk_shape]
+                if target is not None and expected.is_floating_point():
+                    expected = expected.to(target)  # [*hf_disk_shape] the export's contract: source.to(dtype)
                 if (
                     tuple(disk.shape) != tuple(expected.shape)
                     or disk.dtype != expected.dtype
@@ -1313,11 +1454,14 @@ def verify_with_torch(
                     unequal.append(key)
                 digests[key] = tensor_sha256(expected)
     if unequal:
+        cast = f" cast to {dtype}" if dtype is not None else ""
         raise ConversionError(
-            f"verify: {len(unequal)} of {len(state_dict)} tensors differ bitwise between {model_pt} and the shards under "
-            f"{out}; each listed tensor differs bitwise from the checkpoint: {unequal[:10]}"
+            f"verify: {len(unequal)} of {len(state_dict)} tensors differ bitwise between {model_pt}{cast} and the shards "
+            f"under {out}; each listed tensor differs bitwise from the checkpoint{cast}: {unequal[:10]}"
         )
     report["bitwise_equal_tensors"] = len(digests)
+    if dtype is not None:
+        report["dtype"] = dtype
     report["tensor_sha256"] = digests
     # The classic probe name is kept for readers of older markers; it now names the whole comparison.
     report["bitwise_probe"] = "all_tensors"
@@ -1333,7 +1477,9 @@ def verify_with_torch(
             with safe_open(os.path.join(base, shard_name), framework="pt") as handle:
                 for key in sorted(keys):
                     reference = handle.get_tensor(key)  # [*shape]
-                    expected = state_dict[key]  # [*shape] (the checkpoint layout, as the base's)
+                    expected = expert_disk.get(key, state_dict[key])  # [*hf_disk_shape], as the base's
+                    if target is not None and expected.is_floating_point():
+                        expected = expected.to(target)  # [*hf_disk_shape] what the export holds
                     compared += 1
                     if (
                         tuple(reference.shape) == tuple(expected.shape)
@@ -1345,7 +1491,7 @@ def verify_with_torch(
         report["tensors_equal_to_base"] = len(equal_to_base)
         report["tensors_equal_to_base_names"] = equal_to_base
         report["tensors_moved_vs_base"] = compared - len(equal_to_base)
-    del state_dict
+    del state_dict, expert_disk
 
     # Shared-vocabulary identity (config/build.py) must hold or build_vllm_teacher refuses the teacher: processor type,
     # tokenizer chat_template (exact string), full vocab, the special-id fields, component types and to_dict().

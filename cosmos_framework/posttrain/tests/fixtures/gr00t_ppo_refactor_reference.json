@@ -59,7 +59,7 @@
         "__dataclass_type__": "cosmos_framework.posttrain.config.rl.CheckpointStoreConfig",
         "fields": {
           "backend": "local",
-          "bucket": "<checkpoint-experiments-bucket>",
+          "bucket": "bucket",
           "credentials": "credentials/<credential>.secret",
           "prefix": ""
         }
@@ -68,7 +68,7 @@
         "__dataclass_type__": "cosmos_framework.posttrain.config.rl.CheckpointUploadConfig",
         "fields": {
           "enabled": false,
-          "bucket": "<checkpoint-experiments-bucket>",
+          "bucket": "bucket",
           "credentials": "credentials/<credential>.secret",
           "prefix": ""
         }

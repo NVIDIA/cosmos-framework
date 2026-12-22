@@ -235,7 +235,7 @@ def test_collate_attention_mask_is_int64_and_feeds_the_native_eager_mask(text_pa
     ``main``'s test refused it (its six parametrizations failed on both heads and passed on main)."""
     from types import SimpleNamespace
 
-    from cosmos_framework.posttrain.model.qwen3_vl import _qwen3_vl_causal_mask
+    from cosmos_framework.model.reasoner.qwen3_vl.utils import create_causal_mask
 
     samples = [
         text_packer.sft_process_sample(
@@ -251,7 +251,7 @@ def test_collate_attention_mask_is_int64_and_feeds_the_native_eager_mask(text_pa
     assert batch["attention_mask"].dtype == torch.int64
     assert batch["attention_mask"].sum().item() == sum(len(sample.input_ids) for sample in samples)
     length = batch["input_ids"].shape[1]
-    mask = _qwen3_vl_causal_mask(
+    mask = create_causal_mask(
         SimpleNamespace(_attn_implementation="eager"),
         torch.zeros(len(samples), length, 8, dtype=torch.bfloat16),
         batch["attention_mask"],
@@ -446,16 +446,17 @@ def test_builder_loads_local_vlm_metadata(tmp_path: Path) -> None:
     assert result.mm_kwargs and result.mm_kwargs["image_grid_thw"].prod() == 4
 
 
-@pytest.mark.parametrize("model_type", ["llama", "qwen2_vl", "qwen3_5_moe"])
+@pytest.mark.parametrize("model_type", ["llama", "qwen2_vl"])
 def test_builder_rejects_unsupported_family(tmp_path: Path, model_type: str) -> None:
     (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
     with pytest.raises(ValueError, match="only Qwen"):
         build_sft_packer(str(tmp_path), max_length=10)
 
 
-@pytest.mark.parametrize("model_type", ["qwen3_vl", "qwen3_vl_moe"])
+@pytest.mark.parametrize("model_type", ["qwen3_vl", "qwen3_vl_moe", "qwen3_5_moe"])
 def test_builder_accepts_qwen3_vl_families_with_saved_processor_sidecars(tmp_path: Path, model_type: str) -> None:
-    """Qwen3-VL / Qwen3-VL-MoE ship Qwen3VLProcessor; the builder selects the VLM packer from the sidecars."""
+    """Qwen3-VL / Qwen3-VL-MoE / Qwen3.5-MoE ship Qwen3VLProcessor; the builder selects the VLM packer from the
+    sidecars."""
     local_processor(local_tokenizer()).save_pretrained(tmp_path)
     (tmp_path / "config.json").write_text(json.dumps({"model_type": model_type}))
     packer = build_sft_packer(

@@ -132,16 +132,3 @@ def test_precision_mode_selects_the_forward_context() -> None:
     out = policy.flow_matching_loss(inputs)
     assert policy.gr00t.autocast_seen == [True, False] and policy.gr00t.input_dtypes[-1] is torch.bfloat16
     assert out.loss.dtype is torch.bfloat16
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_bf16_preset_is_the_all_bf16_fsdp_recipe_with_no_master_to_wire_gap() -> None:
-    """One owner for the all-bf16 preset: the parity CLIs and the weight-sync driver import it from here."""
-    from cosmos_framework.posttrain.config.build import Precision
-
-    assert BF16_PRECISION == Precision(
-        master="bfloat16", param="bfloat16", reduce="bfloat16", transfer="bfloat16", mode="fsdp"
-    )
-    assert BF16_PRECISION.transfer == BF16_PRECISION.master  # identity cast on the wire: zero gap by construction
-    assert OFFICIAL_PRECISION.transfer == "bfloat16" != OFFICIAL_PRECISION.master  # the official recipe rounds

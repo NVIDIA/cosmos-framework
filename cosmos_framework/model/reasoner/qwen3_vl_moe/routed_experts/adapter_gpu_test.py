@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
-"""Opt-in B200 checks against Cosmos 3.5 expert dimensions and production routing.
+"""Opt-in B200 checks against Cosmos MoE expert dimensions and production routing.
 
 Set COSMOS_MOE_GPU_TEST=1 with the pinned DeepGEMM / FlashInfer environments.
 These tests use synthetic weights; no checkpoint or generation-quality claim.
@@ -25,9 +25,11 @@ from cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe import (
     Qwen3VLMoeTextSparseMoeBlock,
     _weighted_expert_counts,
 )
-from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.interface import (
+from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.contracts import (
     BackendUnavailable,
     MoEBackendConfig,
+)
+from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.interface import (
     MoEExperts,
     configure_moe,
     prepare_moe,
@@ -83,7 +85,7 @@ def _inputs(
         logits[:, : config.num_experts_per_tok].add_(8)  # [T,K]
     ids = logits.topk(config.num_experts_per_tok, dim=-1).indices  # [T,K]
     scores = torch.rand(tokens, config.num_experts_per_tok, device="cuda")  # [T,K]
-    scores = (scores / scores.sum(dim=-1, keepdim=True)).bfloat16()  # [T,K]
+    scores = scores / scores.sum(dim=-1, keepdim=True)  # [T,K] fp32, as the routers produce them
     counts = _weighted_expert_counts(ids, config.num_experts, None)  # [E]
     return x, scores, ids, counts
 
@@ -372,7 +374,7 @@ def test_cutlass_custom_op_contract() -> None:
         prepared = module._prepared
         assert isinstance(prepared, CutlassExperts)
         checks = torch.library.opcheck(
-            flashinfer_cutlass_moe, (x, ids.int(), scores.float(), prepared.weights, prepared.handle)
+            flashinfer_cutlass_moe, (x, ids.int(), scores, prepared.weights, prepared.handle)
         )
         assert all(value == "SUCCESS" for value in checks.values())
     finally:

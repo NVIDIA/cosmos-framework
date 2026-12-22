@@ -13,6 +13,7 @@ from typing import Any
 # temporal_compression_factor_{vision,sound}, which no legacy training document carries, so the projection is unchanged); the two model
 # classes are stand-ins whose ``__module__`` keeps the legacy target string, and ``legacy_target_string`` keeps the legacy ``_type``
 # strings for the config classes -- the projected documents therefore keep exactly the targets public_model_config.py aliases.
+from cosmos_framework.tools.export.public_model_config import strip_internal_context_parallel
 from cosmos_framework.trainer.pipelines.interactive.config import OmniMoTCausalModelConfig
 from cosmos_framework.trainer.pipelines.mot.config import MoTPipelineConfig as OmniMoTModelConfig
 
@@ -229,6 +230,7 @@ def sanitize_student_public_model_config(
     if not isinstance(config, dict):
         raise TypeError("Expected model config to be a dictionary.")
 
+    strip_internal_context_parallel(config)
     for tokenizer_key in ("tokenizer", "sound_tokenizer", "lidar_tokenizer"):
         tokenizer_config = config.get(tokenizer_key)
         if not isinstance(tokenizer_config, dict):

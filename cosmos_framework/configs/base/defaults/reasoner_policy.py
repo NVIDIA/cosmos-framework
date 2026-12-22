@@ -9,7 +9,7 @@ Moved unchanged from ``configs/base/reasoner/freeze_config.py`` (``VLMFreezeConf
 (OWNERSHIP_MAP M-2.16). The reasoner pipeline/executor schemas reuse these classes.
 """
 
-from typing import Union
+from typing import Any, Union
 
 import attrs
 
@@ -18,10 +18,14 @@ from cosmos_framework.configs.base.defaults.activation_checkpointing import (
 )
 from cosmos_framework.configs.base.defaults.compile import CompileConfig
 from cosmos_framework.configs.base.defaults.ema import EMAConfig
+from cosmos_framework.configs.base.defaults.moe import MoEConfig
 from cosmos_framework.configs.base.defaults.parallelism import ParallelismConfig
 from cosmos_framework.configs.base.defaults.reasoner_schema import VLMConfig
 from cosmos_framework.configs.base.defaults.sound_understanding import SoundUnderstandingConfig
 from cosmos_framework.configs.core.config import make_freezable
+from cosmos_framework.contracts.offline_kd import OfflineKDConfig
+
+_KD = OfflineKDConfig()  # Megatron's recipe of record
 
 
 @make_freezable
@@ -69,6 +73,10 @@ class PolicyConfig:
     # Opt-in objective change: normalize CE once over the full gradient-accumulation window
     # instead of averaging independently normalized microbatch ratios.
     normalize_weighted_ce_over_accumulation_window: bool = False
+    # Divide each worker's training loss by its supervised token count before averaging gradients across workers and microbatches.
+    normalize_loss_per_local_microbatch: bool = False
+    # Deprecated override for saved configs and launch commands, including explicit False.
+    production_microbatch_mean: bool | None = None
 
     # Parameter-efficient fine-tuning.  These fields intentionally live on
     # the VLM policy instead of reusing the VFM/MoT model config: the two
@@ -95,7 +103,9 @@ class PolicyConfig:
     qwen3_vl_accumulate_head_grad_fp32: bool = True
     # The recurrent precision option is specific to dense Qwen3.5 caption models.
     qwen35_fp32_recurrent_a_log: bool = False
-    # Experimental numerical stabilization; preserves expert parameter/checkpoint layouts.
+    # Deprecated, no effect: the grouped-MM experts now always sum each token's top-k outputs and
+    # input gradients in a fixed order in FP32. Kept so saved commands and config.yaml files that set
+    # it still load; True logs a warning that the numerics changed (fp32 routing scores and weighting).
     qwen3_vl_moe_fixed_sum: bool = False
     # Experimental CP: replicate vision encoding, then shard merged decoder inputs.
     qwen3_vl_cp_multimodal: bool = False
@@ -124,6 +134,22 @@ class PolicyConfig:
     )
     fused_weighted_ce_chunk_size: int = attrs.field(default=4096, validator=attrs.validators.gt(0))
     # Chunked ignores the segmented-only recompute and qwen3_vl_accumulate_head_grad_fp32 flags.
+
+    # Offline KD: Megatron's --kd-* settings (contracts/offline_kd.OfflineKDConfig), defaults = the recipe of record.
+    # Needs data_train=text_pretrain_pack_plan_kd and the chunked fused CE with exponent 0.
+    offline_kd: bool = False
+    kd_alpha: float = _KD.alpha
+    kd_top_k: int = _KD.top_k
+    kd_temperature: float = _KD.temperature
+    kd_tail: str = _KD.tail
+    kd_tail_samples: int = _KD.tail_samples
+    kd_exact_y: bool = _KD.exact_y
+    kd_data_draw_calib: str | None = _KD.data_draw_calibration
+    kd_verify_tokens: bool = _KD.verify_tokens
+    kd_max_token_mismatch: int = _KD.max_token_mismatch
+    kd_min_coverage: float | None = _KD.min_coverage
+    kd_off_recipe: str | None = None
+    kd_change_at_resume: str | None = None
 
     def __attrs_post_init__(self) -> None:
         if self.lora_rank <= 0:
@@ -174,6 +200,9 @@ class VLMModelConfig:
 
     # MoE load-balancing auxiliary loss (Qwen3-VL-MoE only), disabled by default.
     lbl: LBLConfig = LBLConfig()
+    # Routed MoE expert options (the native experts' grouped GEMM). Applied in ``parallelize()``.
+    # A factory, so setting one config's grouped GEMM does not change every other config's.
+    moe: MoEConfig = attrs.field(factory=MoEConfig)
 
     # Optional audio inputs for standalone Reasoner CE/SFT, disabled by default.
     sound_und: bool = False

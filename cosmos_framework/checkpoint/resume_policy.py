@@ -12,7 +12,7 @@ from botocore.exceptions import ClientError
 ResumeMode = bool | Literal["Auto"]
 
 _CHECKPOINT_BUCKET = "bucket"
-_CHECKPOINT_CREDENTIALS = "credentials/gcp_checkpoint.secret"
+_CHECKPOINT_CREDENTIALS = "credentials/<credential>.secret"
 _JOB_PROJECT = "cosmos_reason2"
 _REMOTE_MISSING_MARKER_EXIT_CODE = 3
 _REMOTE_MARKER_READ_SCRIPT = """\

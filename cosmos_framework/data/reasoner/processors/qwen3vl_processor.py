@@ -8,11 +8,13 @@ from typing import Any, Optional
 import numpy as np
 import torch
 
+from cosmos_framework.data.reasoner.chat_template import supports_reasoning_effort
 from cosmos_framework.data.reasoner.processors.base import (
     BaseVLMProcessor,
     convert_string_content_to_list_content,
     maybe_get_max_pixels_from_images_kwargs,
     maybe_parse_video_content,
+    prepend_reasoning_content_unless_named,
 )
 from cosmos_framework.data.reasoner.structured_conversation import (
     REASONING_PREFILL_KEY,
@@ -87,13 +89,22 @@ class Qwen3VLProcessor(BaseVLMProcessor):
         # Note: this tokenizer does not support "content": str, it always expect "content" entry to be a list of dicts
         messages, stored_tools = restore_agentic_messages(messages)
         messages = convert_string_content_to_list_content(messages)
+        # A template that does not name reasoning_content (stock Qwen3-VL Instruct) gets it as the thinking block.
+        messages = prepend_reasoning_content_unless_named(messages, self.processor.chat_template)
         tools = kwargs.pop("tools", stored_tools)
         if stored_tools is not None and tools != stored_tools:
             raise ValueError("Explicit tools disagree with the stored tool menu")
         # ``add_vision_id`` is a chat-template variable ("Picture N: " / "Video N: " labels). TokenizeData requests it
         # only when its opt-in ``add_vision_id`` is set, so existing checkpoints keep seeing unlabeled media; it is
         # forwarded only when set because HF warns about it on calls without media.
-        template_kwargs = {"add_vision_id": True} if kwargs.pop("add_vision_id", False) else {}
+        template_kwargs: dict[str, Any] = {"add_vision_id": True} if kwargs.pop("add_vision_id", False) else {}
+        # Keep Jinja variables out of Transformers 5 processor_kwargs, including for the text-only adapter.
+        if ("reasoning_effort" in kwargs or "enable_thinking" in kwargs) and supports_reasoning_effort(
+            getattr(self.processor, "chat_template", None)
+        ):
+            for key in ("reasoning_effort", "enable_thinking"):
+                if key in kwargs:
+                    template_kwargs[key] = kwargs.pop(key)
         max_pixels, min_pixels = maybe_get_max_pixels_from_images_kwargs(messages)
         if max_pixels is not None:
             min_pixels = min_pixels if min_pixels is not None else self.processor.image_processor.size["shortest_edge"]

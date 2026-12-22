@@ -6,7 +6,7 @@ import os
 from dataclasses import asdict
 from pathlib import Path
 
-from cosmos_framework.utils.lazy_config import LazyCall as L
+from cosmos_framework.configs.core import LazyCall as L
 from cosmos_framework.posttrain.config.config import build_root
 from cosmos_framework.posttrain.config.config_joint_ppo import PosttrainJointPPOConfig
 from cosmos_framework.posttrain.config.model import Gr00tN1d7ModelConfig
@@ -63,5 +63,5 @@ def make_config() -> PosttrainJointPPOConfig:
     )
     config.job.project = "cosmos3_action"
     config.job.name = "libero_spatial"
-    config.job.wandb_mode = "disabled"
+    config.job.wandb_mode = "online"
     return config

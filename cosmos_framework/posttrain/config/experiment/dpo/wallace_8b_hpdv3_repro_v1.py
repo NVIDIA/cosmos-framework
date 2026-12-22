@@ -21,7 +21,7 @@ Optimizer MUST be fusedadam (fp32 master + fp32 moments): the first repro attemp
 net — bf16 moments + bf16 updates round away most of lr=5e-6, giving ~7x slower
 loser-side drift and a margin plateau at ~3 vs the reference's climb to 48. Same
 trainable set (14.53B, everything but lm_head), same data, same objective — the
-optimizer numerics alone did that. See utils/fused_adam.py.
+optimizer numerics alone did that. See the framework's `trainer/optimization/fused_adam.py` (fp32 masters + moments).
 
 Run (8 nodes, ray backend; init_from must point at a LOCAL copy of the base DCP):
     python3 cosmos_framework/posttrain/utils/launch_multinode.py --mode torchrun \\
@@ -32,7 +32,7 @@ Run (8 nodes, ray backend; init_from must point at a LOCAL copy of the base DCP)
 
 from hydra.core.config_store import ConfigStore
 
-from cosmos_framework.utils.lazy_config import LazyDict
+from cosmos_framework.configs.core import LazyDict
 from cosmos_framework.posttrain.config.rl import DPOConfig, OptimizerConfig, PreferenceEnvConfig, RefConfig
 
 _AGOKUL = "/path/to/shared-storage"

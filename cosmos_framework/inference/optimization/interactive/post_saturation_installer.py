@@ -7,6 +7,9 @@ from typing import Any
 
 from loguru import logger as log
 
+from cosmos_framework.configs.base.defaults.interactive_replay_attention import (
+    canonical_teacher_forcing_kv_implementation,
+)
 from cosmos_framework.inference.optimization.interactive.post_saturation_runtime import (
     AR_POST_SATURATION_CUDA_GRAPH_MODE,
     AR_POST_SATURATION_STATIC_COMPILE_MODES,
@@ -22,18 +25,22 @@ def install_ar_post_saturation_mode(model: Any) -> None:
     mode = model.pipeline.config.compile.ar_post_saturation_mode
     if mode == "default":
         return
-    implementation = getattr(model.pipeline.config, "teacher_forcing_kv_implementation", None)
-    # Reject multiview Flex explicitly rather than falling through to the single-view installer.
+    implementation = canonical_teacher_forcing_kv_implementation(
+        getattr(model.pipeline.config, "teacher_forcing_kv_implementation", None)
+    )
+    # Handle multiview replay here rather than falling through to the single-view installer.
     if implementation == "multiview_flex_kv":
-        raise ValueError(
-            "Multiview FlexAttention does not support post-saturation modes. "
-            "Use --ar-post-saturation-mode default or bounded multiview_maskless_kv inference."
-        )
-    if implementation == "multiview_maskless_kv":
         if mode != "static-compile":
             raise ValueError("Causal multiview post-saturation inference supports only static-compile.")
-        if model.pipeline.config.rolling_kv_cache_chunks is None or not model.pipeline.net.teacher_forcing_maskless:
-            raise ValueError("Multiview post-saturation static compile requires bounded rolling maskless inference.")
+        if model.pipeline.config.rolling_kv_cache_chunks is None:
+            raise ValueError("Multiview post-saturation static compile requires bounded rolling replay inference.")
+        if model.pipeline.net.multiview_backend != "flex_cudnn":
+            # Its layer routers were validated on the cuDNN replay kernel only. Replay on Triton or
+            # FlashAttention-4 (for example on Ada SM89, which cuDNN Flex has no kernel for) supports the default mode.
+            raise ValueError(
+                "Multiview post-saturation static compile requires the cuDNN Flex replay kernel (SM90/SM100/SM103); "
+                f"this GPU runs replay on {model.pipeline.net.multiview_backend}. Use --ar-post-saturation-mode default."
+            )
         if model.pipeline.config.compile.enabled or model.pipeline.config.compile.use_cuda_graphs:
             raise ValueError(
                 "Multiview post-saturation static compile requires --no-use-torch-compile and --no-use-cuda-graphs."

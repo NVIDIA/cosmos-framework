@@ -97,3 +97,63 @@ def test_a_model_that_declares_no_padding_is_untouched():
 
     model = torch.nn.Linear(3, 4, bias=False)
     assert model_manifest(model) == [("weight", (4, 3), str(model.weight.dtype))]
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_hf_tied_embedding_stream_and_receiver_coverage() -> None:
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    from cosmos_framework.posttrain.comm.transfer.movers import CopyMover
+    from cosmos_framework.posttrain.comm.weight_transfer import WeightSync, _strict_plan_coverage
+    from cosmos_framework.posttrain.model.hf import HFWeightMapper
+
+    source = Qwen3ForCausalLM(
+        Qwen3Config(
+            vocab_size=16,
+            hidden_size=8,
+            intermediate_size=16,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=4,
+            tie_word_embeddings=True,
+        )
+    )
+    target = deepcopy(source)
+    with torch.no_grad():
+        for parameter in target.parameters():
+            parameter.fill_(float("nan"))  # [*weight]
+    producer = SimpleNamespace(net=source)
+    backend = WeightSync(CopyMover(), mapper=HFWeightMapper(), bucket_bytes=512)
+    backend.ensure_plan(producer)
+    names = {name for bucket in backend.plan() for name, _, _ in bucket}
+    assert names == set(source.state_dict()) - {"lm_head.weight"}
+    assert backend.bucket_count() > 1
+    receiver = SimpleNamespace(model=target)
+    _strict_plan_coverage(receiver, backend)
+    for index in range(backend.bucket_count()):
+        state = backend.materialize_bucket(producer, index)  # values: [*weight]
+        target.load_state_dict(state, strict=False)
+    for name, expected in source.state_dict().items():
+        torch.testing.assert_close(target.state_dict()[name], expected, rtol=0, atol=0)
+
+    # Equal values and a tied config flag cannot excuse a missing, independently owned head.
+    target.lm_head.weight = torch.nn.Parameter(target.lm_head.weight.detach().clone())  # [V,H]
+    with pytest.raises(ValueError, match="lm_head.weight"):
+        _strict_plan_coverage(receiver, backend)
+    untied_names = {name for name, _, _ in HFWeightMapper().wire_manifest(SimpleNamespace(net=target))}
+    assert untied_names == set(target.state_dict())
+
+    # Omitting the canonical embedding too must fail even when the receiver really is tied.
+    target.tie_weights()
+    incomplete = SimpleNamespace(
+        plan=lambda: [
+            entry for entry in backend.plan() if all(name != "model.embed_tokens.weight" for name, _, _ in entry)
+        ]
+    )
+    with pytest.raises(ValueError, match="model.embed_tokens.weight"):
+        _strict_plan_coverage(receiver, incomplete)

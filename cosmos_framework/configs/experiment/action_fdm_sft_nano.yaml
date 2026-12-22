@@ -282,7 +282,7 @@ model:
         _type: cosmos_framework.configs.base.defaults.reasoner_schema.PretrainedWeightsConfig
         backbone_path: s3://bucket/cosmos3/pretrained/huggingface/Qwen/Qwen3-VL-8B-Instruct/
         checkpoint_format: null
-        credentials_path: credentials/gcp_checkpoint.secret
+        credentials_path: credentials/<credential>.secret
         enable_gcs_patch_in_boto3: true
         enabled: false
       qk_norm: false

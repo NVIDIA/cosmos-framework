@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """Test that _Host.run_setup constructs bodies INSIDE the actor and they share a
 resource constructed there."""
 
@@ -9,9 +8,11 @@ from __future__ import annotations
 import ctypes
 import os
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock, call, patch
 
 import pytest
 import torch
@@ -19,6 +20,7 @@ import torch
 ray = pytest.importorskip("ray")
 
 import cosmos_framework.posttrain.workers.ray as workers_ray  # noqa: E402
+from cosmos_framework.posttrain.tests.helpers.ray_runtime import kill_actors, module_ray_runtime  # noqa: E402
 from cosmos_framework.posttrain.workers.ray import (  # noqa: E402
     PEER_GPUS_ENV,
     RayBackend,
@@ -27,6 +29,12 @@ from cosmos_framework.posttrain.workers.ray import (  # noqa: E402
     _HostImpl,
     _prepend_actor_pythonpath,
 )
+
+
+@pytest.fixture(scope="module")
+def ray_cluster() -> Iterator[None]:
+    with module_ray_runtime(num_cpus=4):
+        yield
 
 
 def _setup():
@@ -52,10 +60,9 @@ def _setup():
 
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_run_setup_builds_shared_bodies_in_actor():
-    ray.init(ignore_reinit_error=True, num_cpus=2, include_dashboard=False, log_to_driver=False, _temp_dir="/tmp/rcray")
+def test_run_setup_builds_shared_bodies_in_actor(ray_cluster: None):
+    host = _Host.remote()
     try:
-        host = _Host.remote()
         names = ray.get(host.run_setup.remote(_setup))
         assert set(names) == {"a", "b"}
         be = RayBackend(host)
@@ -64,20 +71,19 @@ def test_run_setup_builds_shared_bodies_in_actor():
         # b reads the SAME shared dict mutated via a -> proves shared construction
         assert be.submit("b", None, "read", (), {}).result() == 2
     finally:
-        ray.shutdown()
+        kill_actors([host])
 
 
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_rendezvous_endpoint_returns_ip_and_free_port():
-    ray.init(ignore_reinit_error=True, num_cpus=2, include_dashboard=False, log_to_driver=False, _temp_dir="/tmp/rcray")
+def test_rendezvous_endpoint_returns_ip_and_free_port(ray_cluster: None):
+    h = _Host.remote()
     try:
-        h = _Host.remote()
         ip, port = ray.get(h.rendezvous_endpoint.remote())  # per-replica TP/FSDP MASTER_ADDR:PORT
         assert isinstance(ip, str) and ip
         assert isinstance(port, int) and 1024 < port < 65536
     finally:
-        ray.shutdown()
+        kill_actors([h])
 
 
 def _two_model_body_setup():
@@ -92,6 +98,15 @@ def _two_model_body_setup():
         def has_backend(self) -> bool:
             return hasattr(self, "_weight_backend")
 
+        def backend_overlap(self) -> bool:
+            return self._weight_backend.overlap
+
+        def backend_tp_shards(self) -> bool:
+            return self._weight_backend.tp_shards
+
+        def backend_mover_name(self) -> str:
+            return type(self._weight_backend.mover).__name__
+
         def backend_uses_single_buffer_ipc(self) -> bool:
             return bool(getattr(self._weight_backend.mover, "_single_buffer", False))
 
@@ -100,12 +115,11 @@ def _two_model_body_setup():
 
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_set_weight_backend_is_per_body_not_shared():
+def test_set_weight_backend_is_per_body_not_shared(ray_cluster: None):
     # Guard: each model-bearing body must get its OWN backend instance. A shared instance would let
     # one body's IpcMover.stage() free another's pinned snapshot (GPU use-after-free).
-    ray.init(ignore_reinit_error=True, num_cpus=2, include_dashboard=False, log_to_driver=False, _temp_dir="/tmp/rcray")
+    host = _Host.remote()
     try:
-        host = _Host.remote()
         ray.get(host.run_setup.remote(_two_model_body_setup))
         ray.get(host.set_weight_backend.remote({"kind": "copy"}))
         be = RayBackend(host)
@@ -113,53 +127,60 @@ def test_set_weight_backend_is_per_body_not_shared():
         idy = be.submit("y", None, "backend_id", (), {}).result()
         assert idx != idy  # distinct instances per body
     finally:
-        ray.shutdown()
+        kill_actors([host])
 
 
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_set_weight_backend_scopes_to_declared_body_names() -> None:
-    ray.init(ignore_reinit_error=True, num_cpus=2, include_dashboard=False, log_to_driver=False, _temp_dir="/tmp/rcray")
+def test_set_weight_backend_scopes_to_declared_body_names(ray_cluster: None) -> None:
+    host = _Host.remote()
     try:
-        host = _Host.remote()
         ray.get(host.run_setup.remote(_two_model_body_setup))
         ray.get(host.set_weight_backend.remote({"kind": "copy"}, ("x",)))
         backend = RayBackend(host)
         assert backend.submit("x", None, "has_backend", (), {}).result() is True
         assert backend.submit("y", None, "has_backend", (), {}).result() is False
     finally:
-        ray.shutdown()
+        kill_actors([host])
 
 
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_set_weight_backend_same_gpu_always_uses_single_buffer_ipc() -> None:
-    ray.init(ignore_reinit_error=True, num_cpus=2, include_dashboard=False, log_to_driver=False, _temp_dir="/tmp/rcray")
+def test_set_weight_backend_same_gpu_always_uses_single_buffer_ipc(ray_cluster: None) -> None:
+    host = _Host.remote()
     try:
-        host = _Host.remote()
         ray.get(host.run_setup.remote(_two_model_body_setup))
-        ray.get(host.set_weight_backend.remote({"relationship": "same_gpu"}, ("x", "y")))
+        ray.get(host.set_weight_backend.remote({"relationship": "same_gpu", "overlap": True}, ("x", "y")))
         backend = RayBackend(host)
         assert backend.submit("x", None, "backend_uses_single_buffer_ipc", (), {}).result() is True
         assert backend.submit("y", None, "backend_uses_single_buffer_ipc", (), {}).result() is True
+        assert backend.submit("x", None, "backend_overlap", (), {}).result() is True
+        assert backend.submit("x", None, "backend_tp_shards", (), {}).result() is False
+        ray.get(
+            host.set_weight_backend.remote({"relationship": "same_gpu", "hint": "vllm_ipc", "tp_shards": True}, ("x",))
+        )
+        assert backend.submit("x", None, "backend_tp_shards", (), {}).result() is True
+        assert backend.submit("x", None, "backend_mover_name", (), {}).result() == "NativeIpcMover"
+        ray.get(host.set_weight_backend.remote({"relationship": "same_gpu", "overlap": False}, ("x",)))
+        assert backend.submit("x", None, "backend_overlap", (), {}).result() is False
+        assert backend.submit("x", None, "backend_mover_name", (), {}).result() == "IpcMover"
     finally:
-        ray.shutdown()
+        kill_actors([host])
 
 
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_node_id_answered_by_host_not_body():
+def test_node_id_answered_by_host_not_body(ray_cluster: None):
     # node_id is host/placement introspection: _Host.invoke routes it to the ACTOR, so a body with
     # NO node_id method still answers it (role bodies stay Ray-agnostic — they must not know Ray
     # node placement). The multinode value test relies on this to check mesh span / co-location.
-    ray.init(ignore_reinit_error=True, num_cpus=2, include_dashboard=False, log_to_driver=False, _temp_dir="/tmp/rcray")
+    host = _Host.remote()
     try:
-        host = _Host.remote()
         ray.get(host.run_setup.remote(_two_model_body_setup))  # bodies "x"/"y" have no node_id
         nid = ray.get(host.invoke.remote("x", "node_id", (), {}))
         assert isinstance(nid, str) and nid  # host answered; no AttributeError on the body
     finally:
-        ray.shutdown()
+        kill_actors([host])
 
 
 def _peer_body_setup():
@@ -175,16 +196,15 @@ def _peer_body_setup():
 
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_peer_client_call_async_fires_without_blocking():
+def test_peer_client_call_async_fires_without_blocking(ray_cluster: None):
     # PeerClient.call_async → future with .result() (the COLLECTIVE branch of pull_stream_from_peer
     # fires the producer's push before entering its own recv — a synchronous call would deadlock).
     # Also pin the shadowing rule: call_async is a REAL method, so it wins attribute lookup and is
     # never routed to a peer-body method of the same name; the sync __getattr__ path still works.
     from cosmos_framework.posttrain.workers.ray import PeerClient
 
-    ray.init(ignore_reinit_error=True, num_cpus=2, include_dashboard=False, log_to_driver=False, _temp_dir="/tmp/rcray")
+    host = _Host.remote()
     try:
-        host = _Host.remote()
         ray.get(host.run_setup.remote(_peer_body_setup))
         peer = PeerClient(host, "p")
         fut = peer.call_async("echo", 7)  # non-blocking fire
@@ -193,7 +213,7 @@ def test_peer_client_call_async_fires_without_blocking():
         # the client's real method won lookup; the body's same-named method is reachable only via it
         assert peer.call_async("call_async").result() == "body-call_async"
     finally:
-        ray.shutdown()
+        kill_actors([host])
 
 
 class _FakeRemoteMethod:
@@ -238,6 +258,28 @@ def test_routed_weight_peer_submits_every_target_before_waiting(monkeypatch: pyt
 
     assert [call[0][1] for call in calls] == ["apply_bucket", "apply_bucket"]
     assert all(call[0][2] == (payload, 3) for call in calls)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("same_tp_rank", [False, True])
+def test_routed_weight_peer_negotiates_only_identical_tp_slices(
+    monkeypatch: pytest.MonkeyPatch, same_tp_rank: bool
+) -> None:
+    from cosmos_framework.posttrain.comm.weight_shards import WeightShardPlan
+    from cosmos_framework.posttrain.workers.ray import RoutedWeightPeerClient
+
+    calls: list = []
+    refs: list = []
+    targets = (((0, 0), _FakeWeightHost(calls, refs)), ((1, 0), _FakeWeightHost(calls, refs)))
+    plans = [
+        WeightShardPlan({"weight": {"parts": [{"ops": [["narrow", [0, start, 2], []]]}]}})
+        for start in (0, 0 if same_tp_rank else 2)
+    ]
+    monkeypatch.setattr(ray, "wait", lambda values, **kwargs: (list(values), []))
+    monkeypatch.setattr(ray, "get", lambda ref: plans[refs.index(ref)])
+    result = RoutedWeightPeerClient(targets, "rollout").negotiate_weight_shards([])
+    assert result == (plans[0] if same_tp_rank else None)
 
 
 @pytest.mark.L0
@@ -310,7 +352,7 @@ def _declaring_body_setup():
 @pytest.mark.L0
 @pytest.mark.CPU
 @pytest.mark.parametrize("spec", [{"relationship": "host"}, {"kind": "copy"}], ids=["relationship", "kind"])
-def test_bind_carries_the_body_transfer_dtype_into_the_backend(spec: dict):
+def test_bind_carries_the_body_transfer_dtype_into_the_backend(ray_cluster: None, spec: dict):
     """Bind is the ONE crossing from the body's declaration to the backend that builds the plan.
 
     The wire dtype lives on the body (`LLMTrainer.transfer_dtype`), while `ensure_plan` receives
@@ -328,15 +370,14 @@ def test_bind_carries_the_body_transfer_dtype_into_the_backend(spec: dict):
     restatement it enables is pinned separately by
     `test_comm_weight_producer_driven.py::test_producer_push_plan_declares_the_transfer_dtype_not_the_model_dtype`.
     """
-    ray.init(ignore_reinit_error=True, num_cpus=2, include_dashboard=False, log_to_driver=False, _temp_dir="/tmp/rcray")
+    host = _Host.remote()
     try:
-        host = _Host.remote()
         ray.get(host.run_setup.remote(_declaring_body_setup))
         ray.get(host.set_weight_backend.remote(spec))
         backend = RayBackend(host)
         assert backend.submit("x", None, "backend_transfer_dtype", (), {}).result() == "bfloat16"
     finally:
-        ray.shutdown()
+        kill_actors([host])
 
 
 @pytest.mark.L0
@@ -452,6 +493,22 @@ def test_host_exposes_peer_gpus_only_when_asked(monkeypatch: pytest.MonkeyPatch)
 
     assert host.expose_peer_gpus() == "2,0,1,3"
     assert os.environ[PEER_GPUS_ENV] == "1"
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("backend", ["nccl", "cpu:gloo,cuda:nccl", "gloo"])
+def test_host_binds_cuda_before_nccl_rendezvous(monkeypatch: pytest.MonkeyPatch, backend: str) -> None:
+    events = Mock()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "set_device", events.set_device)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    monkeypatch.setattr(torch.distributed, "init_process_group", events.init_process_group)
+    with patch.dict(os.environ):
+        _HostImpl().init_distributed("localhost", 29500, 0, 2, backend)
+    expected = [] if backend == "gloo" else [call.set_device(0)]
+    expected.append(call.init_process_group(backend=backend, init_method="env://", rank=0, world_size=2))
+    assert events.mock_calls == expected
 
 
 class _FakeCudaDriver:

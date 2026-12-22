@@ -158,6 +158,14 @@ def _packer_semantics_identity(packer: Any) -> dict[str, Any]:
     }
 
 
+def rollout_packer_semantics_identity(packer: Any) -> dict[str, Any]:
+    """The packer code, configured processor and tokenizer that produce rollout inputs."""
+    return {
+        "packer": _packer_semantics_identity(packer),
+        "tokenizer": _tokenizer_semantics_identity(getattr(packer, "tokenizer", None)),
+    }
+
+
 def rollout_validation_semantics_identity(
     *,
     backend: str,
@@ -184,8 +192,7 @@ def rollout_validation_semantics_identity(
                 context=f"{backend} backend config",
             ),
             "sampling": normalized_sampling,
-            "packer": _packer_semantics_identity(packer),
-            "tokenizer": _tokenizer_semantics_identity(getattr(packer, "tokenizer", None)),
+            **rollout_packer_semantics_identity(packer),
             "extra": {}
             if extra is None
             else normalize_validation_semantics_identity(extra, context=f"{backend} extra"),

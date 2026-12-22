@@ -2,9 +2,7 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 """Outcome-only sink -- the SHAPE evaluation has, though not the sink it builds.
 
-Eval builds `sinks/evaljsonl.py`, which is on an archive branch and **not in this series** -- neither the
-sink nor the `policy_eval.py` line that selects it is in this tree, so do not go looking for
-them. This module is the minimal outcome-only sink and what the contract tests drive.
+The contract tests use this sink to exercise outcome handling without writing a trajectory.
 
 This is the whole of the difference between the eval path and the collection path. Eval
 keeps the outcome and throws the trajectory away; collection keeps every frame. Making that

@@ -135,6 +135,7 @@ class TrainerConfig:
     validation_freq_in_epoch: int = 0
     # Keep a bounded validation iterator alive so its worker can prefetch between validation calls.
     prefetch_validation: bool = False
+    preserve_validation_rng: bool = False
     # Whether to run the validation on the start of the training.
     run_validation_on_start: bool = False
     # Kill the process after N seconds since the last iteration (usually means dead job).
@@ -143,6 +144,9 @@ class TrainerConfig:
     memory_format: torch.memory_format = torch.preserve_format
     # Gradient accumulation (update step every N iteration).
     grad_accum_iter: int = 1
+    # Keep every microbatch synchronized when reused FSDP groups change their gradient set (e.g. LOOP).
+    # Accumulation and optimizer/scheduler update counts remain unchanged.
+    sync_gradients_every_microbatch: bool = False
     # Debug dataloading without training forward/backward or optimizer/scheduler updates.
     skip_model_update: bool = False
     # Sampling-only re-sample at learning rate 0 (e.g. fixed-clip KPI draws from a loaded checkpoint): every iteration
@@ -260,17 +264,6 @@ def load_config(
     else:
         config = _load_py_config(config_path, opts, validate=False, experiment_module=experiment_module)
 
-    if enable_one_logger:
-        try:
-            # pyrefly: ignore  # missing-import
-            from cosmos_framework.callbacks.one_logger import override_one_logger_callback
-
-            ol_t1 = time.monotonic_ns()
-            config = override_one_logger_callback(config)
-            ol_t2 = time.monotonic_ns()
-            logging.debug(f"override_one_logger_callback: took {(ol_t2 - ol_t1) / 1e6:.2f}ms")
-        except ImportError:
-            pass
 
     if TRAINING:
         # Imported here for the same reason ``TrainerConfig.callbacks`` is declared under
@@ -473,7 +466,7 @@ def import_module(full_module_name: str, reload: bool = False):
         importlib.import_module(full_module_name)
 
 
-FIRST_PARTY_IMPORT_ROOTS: tuple[str, ...] = ("projects", "imaginaire")
+FIRST_PARTY_IMPORT_ROOTS: tuple[str, ...] = ("cosmos_framework",)
 
 
 def missing_third_party_dependency(

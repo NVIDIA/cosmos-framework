@@ -31,8 +31,6 @@ def test_floating_numbers_include_separate_and_merged_reasoning(family: str, tem
     assert augmentor(sample) is sample
     assert sample["conversation"][0]["content"][0]["text"] == "The first distance is 1.23 m."
     assistant = sample["conversation"][-1]
-    if template:
-        assert assistant["content"] == "2.35 m"
-        assert assistant["reasoning_content"] == "From 1.23 to 2.35 m."
-    else:
-        assert assistant["content"] == "<think>\nFrom 1.23 to 2.35 m.\n</think>\n\n2.35 m"
+    # With or without a template override the reasoning stays separate from the answer.
+    assert assistant["content"] == "2.35 m"
+    assert assistant["reasoning_content"] == "From 1.23 to 2.35 m."

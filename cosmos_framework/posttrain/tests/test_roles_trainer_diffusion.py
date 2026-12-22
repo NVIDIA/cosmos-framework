@@ -20,7 +20,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Iterator, cast
+from typing import Any, Iterator, Literal, cast
 from unittest.mock import Mock
 
 import pytest
@@ -1655,6 +1655,161 @@ def test_disabled_diffusion_validation_identity_has_no_inert_fields() -> None:
 
 @pytest.mark.L0
 @pytest.mark.CPU
+@pytest.mark.parametrize("checkpoint_format", ["consolidated", "dcp"])
+def test_online_continuation_identity_round_trip_and_rejection_before_mutation(
+    tmp_path: Path,
+    checkpoint_format: str,
+) -> None:
+    trainer = _trainer(seed=5)
+    trainer.checkpoint_format = checkpoint_format
+    context = {"rollout": {"steps": 4}, "reward": {"revision": "fixture-v1"}}
+    trainer.configure_continuation(context)
+    trainer.train(SyntheticPreferenceEnv(dim=8, seed=1).get_samples(2))
+    checkpoint = tmp_path / "iter_000001"
+    trainer.save(str(checkpoint))
+    trainer.finalize_checkpoints()
+    saved = load_component(str(checkpoint), "trainer")
+    assert saved["validation"]["identity"] == {"enabled": False}
+
+    restored = _trainer(seed=5)
+    restored.configure_continuation(context)
+    assert restored.load(str(checkpoint)) == 1
+    assert _sd_close(restored.model.net.state_dict(), trainer.model.net.state_dict())
+
+    for failure in ("objective", "collection", "missing", "version"):
+        candidate = _trainer(seed=5)
+        candidate.configure_continuation(context)
+        payload = deepcopy(saved)
+        if failure == "objective":
+            candidate.objective.identity["beta"] = 200.0
+        elif failure == "collection":
+            candidate.configure_continuation({"rollout": {"steps": 5}, "reward": {"revision": "fixture-v1"}})
+        elif failure == "missing":
+            payload.pop("continuation_identity")
+        else:
+            payload["continuation_identity"]["version"] = 2
+        torch.save(payload, checkpoint / "trainer.pt")
+        before = {key: value.clone() for key, value in candidate.model.net.state_dict().items()}  # [*parameter]
+        optimizer_before = deepcopy(candidate.opt.state_dict())
+        with pytest.raises(RuntimeError, match="continuation identity"):
+            candidate.load(str(checkpoint))
+        assert _sd_close(candidate.model.net.state_dict(), before)
+        assert candidate.opt.state_dict() == optimizer_before
+        assert candidate.iteration() == 0
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_online_continuation_folds_the_fusedadam_implementation_spelling(tmp_path: Path) -> None:
+    """A checkpoint whose objective identity recorded `fusedadam` with an explicit spelling (`impl="te"`, as an
+    online NFT run that selected it wrote) resumes under a run that records the default, and the other way round;
+    a changed optimizer hyperparameter inside the same record is still refused."""
+    from dataclasses import asdict
+
+    from cosmos_framework.posttrain.config.rl import OptimizerConfig, continuation_optimizer_identity
+
+    context = {"rollout": {"steps": 4}, "reward": {"revision": "fixture-v1"}}
+    trainer = _trainer(seed=5)
+    trainer.objective.identity["optimizer"] = asdict(OptimizerConfig(name="fusedadam", impl="te", lr=1e-5))
+    trainer.configure_continuation(context)
+    trainer.train(SyntheticPreferenceEnv(dim=8, seed=1).get_samples(2))
+    checkpoint = tmp_path / "iter_000001"
+    trainer.save(str(checkpoint))
+    trainer.finalize_checkpoints()
+
+    for impl in ("", "apex"):
+        restored = _trainer(seed=5)
+        restored.objective.identity["optimizer"] = continuation_optimizer_identity(
+            OptimizerConfig(name="fusedadam", impl=impl, lr=1e-5)
+        )
+        restored.configure_continuation(context)
+        assert restored.load(str(checkpoint)) == 1
+        assert restored.continuation_resume_summary() is None
+
+    candidate = _trainer(seed=5)
+    candidate.objective.identity["optimizer"] = continuation_optimizer_identity(
+        OptimizerConfig(name="fusedadam", lr=2e-5)
+    )
+    candidate.configure_continuation(context)
+    with pytest.raises(RuntimeError, match="continuation identity.*optimizer"):
+        candidate.load(str(checkpoint))
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("checkpoint_format", ["consolidated", "dcp"])
+def test_online_continuation_allow_keeps_training_state_and_records_changes(
+    tmp_path: Path,
+    checkpoint_format: str,
+) -> None:
+    def trainer_for(context: dict[str, Any], changes: Literal["reject", "allow"] = "reject") -> DiffusionTrainer:
+        built = _trainer(seed=5)
+        built.checkpoint_format = checkpoint_format
+        built.configure_continuation(context, changes=changes)
+        return built
+
+    def continue_and_save(trainer: DiffusionTrainer, path: Path) -> dict[str, Any]:
+        trainer.train(SyntheticPreferenceEnv(dim=8, seed=2).get_samples(2))
+        trainer.save(str(path))
+        trainer.finalize_checkpoints()
+        return load_component(str(path), "trainer")
+
+    context = {"rollout": {"steps": 4}, "reward": {"revision": "fixture-v1"}}
+    changed = {"rollout": {"steps": 5}, "reward": {"revision": "fixture-v1"}}
+    original = trainer_for(context)
+    original.train(SyntheticPreferenceEnv(dim=8, seed=1).get_samples(2))
+    checkpoint = tmp_path / "iter_000001"
+    original.save(str(checkpoint))
+    original.finalize_checkpoints()
+
+    with pytest.raises(RuntimeError, match=r"collection\.rollout\.steps: 4 -> 5.*rl\.continuation_changes=allow"):
+        trainer_for(changed).load(str(checkpoint))
+
+    allowed = trainer_for(changed, "allow")
+    assert allowed.load(str(checkpoint)) == 1
+    assert _sd_close(allowed.model.net.state_dict(), original.model.net.state_dict())
+    torch.testing.assert_close(allowed.opt.state_dict()["state"], original.opt.state_dict()["state"])
+    continued = continue_and_save(allowed, tmp_path / "allowed" / "iter_000002")
+    change = {"path": "collection.rollout.steps", "saved": 4, "configured": 5}
+    assert continued["continuation_identity"]["collection"] == changed
+    assert continued["continuation_history"] == [{"iteration": 1, "kind": "changed", "changes": [change]}]
+
+    # The changed identity is now the run's identity; a later strict resume keeps the history.
+    strict = trainer_for(changed)
+    assert strict.load(str(tmp_path / "allowed" / "iter_000002")) == 2
+    resaved = continue_and_save(strict, tmp_path / "strict" / "iter_000003")
+    assert resaved["continuation_history"] == continued["continuation_history"]
+
+    # A checkpoint without an identity can continue only under the opt-in, recorded as unverified.
+    legacy = deepcopy(load_component(str(checkpoint), "trainer"))
+    legacy.pop("continuation_identity")
+    torch.save(legacy, checkpoint / "trainer.pt")
+    with pytest.raises(RuntimeError, match="compatibility is unverifiable"):
+        trainer_for(context).load(str(checkpoint))
+    unverified = trainer_for(context, "allow")
+    assert unverified.load(str(checkpoint)) == 1
+    recorded = continue_and_save(unverified, tmp_path / "unverified" / "iter_000002")
+    assert recorded["continuation_history"] == [{"iteration": 1, "kind": "unverified"}]
+
+    # A malformed or unsupported-version identity is never accepted, even under the opt-in.
+    legacy["continuation_identity"] = ["not", "an", "identity"]
+    torch.save(legacy, checkpoint / "trainer.pt")
+    with pytest.raises(TypeError, match="continuation identity must return a JSON-compatible dict"):
+        trainer_for(context, "allow").load(str(checkpoint))
+    well_formed = load_component(str(tmp_path / "allowed" / "iter_000002"), "trainer")["continuation_identity"]
+    for malformed in (
+        {**well_formed, "version": 2},
+        {key: value for key, value in well_formed.items() if key != "objective"},
+        {**well_formed, "collection": "fixture"},
+    ):
+        legacy["continuation_identity"] = malformed
+        torch.save(legacy, checkpoint / "trainer.pt")
+        with pytest.raises(RuntimeError, match="malformed or has an unsupported version"):
+            trainer_for(changed, "allow").load(str(checkpoint))
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
 def test_validation_journal_v1_loads_v2_rejects_and_disabled_legacy_resets() -> None:
     enabled = _trainer_with_validation(seed=5)
     v1_state = copy.deepcopy(enabled._trainer_state())
@@ -1961,7 +2116,7 @@ def test_direct_dcp_resume_rejects_unexpected_network_key_before_loading(
     before = {name: value.detach().clone() for name, value in trainer.model.net.state_dict().items()}  # [*state]
 
     with pytest.raises(RuntimeError, match="found 1 unexpected tensors: net.retired_state"):
-        trainer.load("s3://checkpoints/run/checkpoints/iter_000000")
+        trainer.load("s3://bucket/run/checkpoints/iter_000000")
 
     assert loaded == []
     assert _sd_close(trainer.model.net.state_dict(), before)

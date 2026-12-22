@@ -516,3 +516,36 @@ def test_sensor_item_frame_timestamps_must_be_finite(device: str) -> None:
     for bad in (float("nan"), float("inf"), float("-inf")):
         with pytest.raises(ValueError, match="frame_timestamps must be finite"):
             dataclasses.replace(item, frame_timestamps=torch.tensor([0.0, bad, 0.2], device=device))
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("missing", ["cross_view_action", "cross_view_instant"])
+def test_semantic_cross_view_requires_fields_without_legacy_flags(missing: str) -> None:
+    metadata = _cross_view_action_metadata((-0.67, 0.67), sensor_attends=False, action_attends=False)
+    with pytest.raises(ValueError, match="does not carry"):
+        dataclasses.replace(metadata, action_pattern="cross_view", **{missing: None})
+
+
+@pytest.mark.L0
+@pytest.mark.parametrize("pattern", ["legacy", "cross_view", "own_view"])
+def test_public_block_mask_preserves_action_pattern(monkeypatch, pattern: str) -> None:
+    from cosmos_framework.model.mot.attention import multiview_mask as masks
+
+    # Inspect the real metadata and dense predicate without compiling a GPU mask.
+    monkeypatch.setattr(masks, "build_block_mask", lambda metadata, device, block_size: metadata)
+    kwargs = dict(
+        gen_seq_len=8,
+        full_q_offsets=torch.tensor([0, 8]),
+        und_seq_len=0,
+        causal_offsets=None,
+        attention_scope="decomposed",
+        decomposed_temporal_window_seconds=(-0.5, 0.5),
+        sensor_mask_items=[[_item(2, 2), _item(2, 2, control=True)]],
+        caption_mask_items=None,
+        device=torch.device("cpu"),
+        action_pattern=pattern,
+    )
+    actual = masks.build_multiview_block_mask(**kwargs, block_size=(128, 128))
+    expected = masks.build_multiview_flex_metadata(**kwargs)
+    assert actual.action_pattern == pattern
+    torch.testing.assert_close(_dense_predicate(actual), _dense_predicate(expected))

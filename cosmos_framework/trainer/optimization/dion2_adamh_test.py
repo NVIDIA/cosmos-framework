@@ -12,6 +12,7 @@ import torch
 import torch.distributed.checkpoint as dcp
 from hydra.core.config_store import ConfigStore
 from torch import nn
+from torch._inductor import config as inductor
 
 from cosmos_framework.configs.base.defaults.optimizer import register_optimizers
 from cosmos_framework.configs.core import instantiate

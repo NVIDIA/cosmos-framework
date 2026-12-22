@@ -2,12 +2,9 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 """The finite set of cosmos_framework.trainer modules the inference route shares with training (RF-030 shared runtime).
 
-One registry for three consumers: the wheel probe configs/core/package_test.py (installs the inference surface
-and imports it in a fresh interpreter that rejects every other cosmos_framework.trainer import) and the two shadow-side
-parity recorders (parity_check/inference_e2e/run_current.py, run_current_multirank.py, whose import guard
-rejects the same). Adding a shared module (RF-031-b's sampling_batches, RF-032-3's action_generation) is one
-edit here plus the VTC row of the item that adds it; the RF-030 shared-runtime gate pins the two shared files'
-training projections separately.
+The wheel probe configs/core/package_test.py installs the inference surface and imports it in a fresh
+interpreter that rejects every trainer import outside this registry. The former shadow-side parity recorders
+were retired with the migration workspace. Add shared execution modules here when the inference route needs them.
 """
 
 from __future__ import annotations

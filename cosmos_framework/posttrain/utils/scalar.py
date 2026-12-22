@@ -30,6 +30,10 @@ TORCH-FREE AT IMPORT, deliberately. `workers/replica.py` runs driver-side alongs
 pull torch into that process, so tensors are recognized by duck-typing (`.item()` / `.numel()` /
 `.dtype`) rather than by `isinstance`. This also means the module works unchanged for any
 tensor-like that follows the same protocol.
+
+`is_plain_scalar_sequence` answers the neighbouring question for payload walkers (`comm/codec.py`,
+`workers/data_pool.py`): whether a list/tuple is only plain Python scalars, so it holds nothing to
+externalize and need not be visited element by element.
 """
 
 from __future__ import annotations
@@ -113,3 +117,22 @@ def as_report_scalar(x: Any) -> int | float | bool | None:
     if type(item) in (bool, int, float):
         return item
     return None
+
+
+_PLAIN_SCALARS = frozenset((int, float, str, bool, type(None)))
+
+
+def is_plain_scalar_sequence(v: Any) -> bool:
+    """Whether ``v`` is a non-empty plain ``list``/``tuple`` whose elements are all exactly
+    ``int``/``float``/``str``/``bool``/``None`` (per-token ids, logprobs).
+
+    Such a sequence holds no tensor, bulk handle or pool slice, so payload walkers copy or skip it
+    instead of visiting every element. Exact types are deliberate: subclasses (NamedTuple, numpy
+    scalars) keep the element-wise walk.
+    """
+    return (
+        type(v) in (list, tuple)
+        and bool(v)
+        and type(v[0]) in _PLAIN_SCALARS
+        and _PLAIN_SCALARS.issuperset(map(type, v))
+    )

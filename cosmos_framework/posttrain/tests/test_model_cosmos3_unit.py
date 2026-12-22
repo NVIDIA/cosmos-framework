@@ -4,6 +4,9 @@
 
 from __future__ import annotations
 
+import hashlib
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 
@@ -113,12 +116,11 @@ def test_cosmos3_cold_lora_inventory_rejects_unsupported_schemas(
         )
 
 
-class _DiffusionForcingOmniMot:
-    """Minimal OmniMoT surface whose scheduler returns per-frame noise levels."""
+class _DiffusionForcingExecutor:
+    """Minimal MoT executor whose training noise schedule returns per-frame noise levels."""
 
     def __init__(self, latent_frames: int) -> None:
-        self.net: torch.nn.Module = torch.nn.Linear(1, 1, bias=False)  # weight: [1,1]
-        self.net_ema: None = None
+        self.pipeline: Any = SimpleNamespace(net=torch.nn.Linear(1, 1, bias=False), net_ema=None)  # weight: [1,1]
         self._latent_frames: int = latent_frames
 
     def _get_train_noise_level_vision(
@@ -135,85 +137,76 @@ class _DiffusionForcingOmniMot:
         return timesteps, sigmas
 
 
-class _StochasticVisionOmniMot:
-    """Tiny OmniMoT surface with a stochastic vision-tokenizer posterior."""
+class _SeededEncodePipeline:
+    """MoT pipeline surface that records the per-item seeds of one seeded vision encode."""
 
-    input_image_key: str = "image"
-    input_video_key: str = "video"
-
-    def __init__(self) -> None:
+    def __init__(self, batch_size: int) -> None:
         self.net: torch.nn.Module = torch.nn.Linear(1, 1, bias=False)  # weight: [1,1]
-        self.fail_on_value: float | None = None
+        self.batch_size: int = batch_size
+        self.item_seed: Callable[[int, int], int] | None = None
+        self.seeds: list[int] = []
 
-    def is_image_batch(self, batch: dict[str, Any]) -> bool:
-        return self.input_image_key in batch
+    @contextmanager
+    def seeded_vision_item_encode(self, item_seed: Callable[[int, int], int]) -> Iterator[None]:
+        self.item_seed = item_seed
+        try:
+            yield
+        finally:
+            self.item_seed = None
 
-    def _encode_vision_item(
-        self,
-        state: torch.Tensor,
-        *,
-        num_views: int,
-    ) -> torch.Tensor:  # state: [1,C,T,H,W], returns [1,C,T,H,W]
-        del num_views
-        posterior_sample = torch.randn_like(state.float())  # [1,C,T,H,W]
-        if self.fail_on_value is not None and float(state.item()) == self.fail_on_value:
-            raise RuntimeError("synthetic tokenizer failure")
-        return state.float() + posterior_sample  # [1,C,T,H,W]
-
-    def get_data_and_condition(self, batch: dict[str, Any]) -> list[torch.Tensor]:
-        media_key = self.input_image_key if self.is_image_batch(batch) else self.input_video_key
-        encoded: list[torch.Tensor] = []
-        for sample in batch[media_key]:
-            items = sample if isinstance(sample, (list, tuple)) else [sample]
-            for item in items:
-                encoded_item = self._encode_vision_item(
-                    item,
-                    num_views=1,
-                )  # [1,C,T,H,W]
-                encoded.append(encoded_item)
-        return encoded
+    def get_data_and_condition(self, batch: dict[str, Any]) -> SimpleNamespace:
+        assert self.item_seed is not None
+        self.seeds = [
+            self.item_seed(sample_index, item_index)
+            for sample_index, count in enumerate(batch["item_counts"])
+            for item_index in range(count)
+        ]
+        return SimpleNamespace(batch_size=self.batch_size)
 
 
-class _StatefulValidationOmniMot:
-    """Minimal OmniMoT surface containing mutable model/tokenizer validation state."""
+class _StatefulValidationPipeline:
+    """Minimal MoT pipeline surface containing mutable model/tokenizer validation state."""
 
     def __init__(self) -> None:
         self.net: torch.nn.Module = torch.nn.Linear(1, 1)
         self.tokenizer_vision_gen: Any = SimpleNamespace(keep_encoder_cache=False)
 
 
-class _MoeCallbackModule(torch.nn.Module):
-    """Minimal inherited Qwen MoE callback surface."""
+class _MoeStatisticsBlock(torch.nn.Module):
+    """Module holding one nonpersistent Qwen MoE callback-window statistic."""
+
+    total_tokens: torch.Tensor
 
     def __init__(self) -> None:
         super().__init__()
-        self.callback_calls: int = 0
-
-    def _update_moe_callback_stats(self) -> None:
-        self.callback_calls += 1
+        self.register_buffer("total_tokens", torch.tensor([3]), persistent=False)  # [1]
 
 
-class _TelemetryValidationOmniMot:
-    """OmniMoT surface whose encode path drives training-only MoE callback stats."""
+class _TelemetryValidationPipeline:
+    """MoT pipeline surface whose encode path accumulates MoE callback-window statistics."""
 
     def __init__(self) -> None:
-        self.net: _MoeCallbackModule = _MoeCallbackModule()
-        self.net_ema: _MoeCallbackModule = _MoeCallbackModule()
+        self.net: _MoeStatisticsBlock = _MoeStatisticsBlock()
+        self.net_ema: _MoeStatisticsBlock = _MoeStatisticsBlock()
         self.net_ema_worker: Any = SimpleNamespace(update_average=lambda *_args, **_kwargs: None)
-        self.ema_beta: Any = lambda _iteration: 0.999
         self.config: Any = SimpleNamespace(ema=SimpleNamespace(enabled=True))
         self.tokenizer_vision_gen: Any = SimpleNamespace(keep_encoder_cache=False)
         self.fail: bool = False
 
     def get_data_and_condition(self, _batch: dict[str, Any]) -> str:
-        self.net._update_moe_callback_stats()
+        self.net.total_tokens.add_(5)  # [1]
         if self.fail:
             raise RuntimeError("synthetic encode failure")
         return "encoded"
 
 
+def _mot_executor(pipeline: Any, **executor_members: Any) -> Any:
+    """Executor stand-in bound to ``pipeline``; executor-owned members are passed explicitly."""
+    return SimpleNamespace(pipeline=pipeline, **executor_members)
+
+
 class _ReferenceSemanticsConfig:
-    """Minimal config surface that varies OmniMoT's non-tensor timestep scale."""
+    """Minimal config surface that varies the pipeline's non-tensor timestep scale."""
 
     def __init__(self, num_train_timesteps: int) -> None:
         self.rectified_flow_inference_config: dict[str, int] = {
@@ -224,24 +217,13 @@ class _ReferenceSemanticsConfig:
         return None
 
 
-class _ReferenceSemanticsOmniMot:
-    """Minimal policy target for reference-semantics identity tests."""
+class _ReferenceSemanticsPipeline:
+    """Minimal pipeline for reference-semantics identity tests."""
 
     def __init__(self, num_train_timesteps: int) -> None:
         self.net: torch.nn.Module = torch.nn.Linear(1, 1, bias=False)  # weight: [1,1]
         self.net_ema: None = None
         self.config: _ReferenceSemanticsConfig = _ReferenceSemanticsConfig(num_train_timesteps)
-
-
-def _group_vision_items(items: list[torch.Tensor], counts: list[int]) -> list[list[torch.Tensor]]:
-    """Undo OmniMoT's sample-major flattened vision-item layout."""
-    grouped: list[list[torch.Tensor]] = []
-    offset = 0
-    for count in counts:
-        grouped.append(items[offset : offset + count])
-        offset += count
-    assert offset == len(items)
-    return grouped
 
 
 @pytest.mark.L0
@@ -250,7 +232,7 @@ def _group_vision_items(items: list[torch.Tensor], counts: list[int]) -> list[li
 def test_draw_sigma_epsilon_rejects_diffusion_forcing_per_frame_sigma(
     sample_seeds: list[int] | None,
 ) -> None:
-    policy = Cosmos3FlowPolicy(_DiffusionForcingOmniMot(latent_frames=3), build_ref=False)
+    policy = Cosmos3FlowPolicy(_DiffusionForcingExecutor(latent_frames=3), build_ref=False)
     x0_shape = torch.Size((2, 4, 3, 8, 8))  # [B,C,T,H,W]
     condition = _flow_condition()
 
@@ -262,8 +244,8 @@ def test_draw_sigma_epsilon_rejects_diffusion_forcing_per_frame_sigma(
 @pytest.mark.CPU
 def test_reference_identity_binds_inference_timestep_scale_config() -> None:
     """Changing RF inference timesteps changes reference forward semantics and identity."""
-    policy_1000 = Cosmos3FlowPolicy(_ReferenceSemanticsOmniMot(1000), build_ref=False)
-    policy_2000 = Cosmos3FlowPolicy(_ReferenceSemanticsOmniMot(2000), build_ref=False)
+    policy_1000 = Cosmos3FlowPolicy(_mot_executor(_ReferenceSemanticsPipeline(1000)), build_ref=False)
+    policy_2000 = Cosmos3FlowPolicy(_mot_executor(_ReferenceSemanticsPipeline(2000)), build_ref=False)
 
     assert policy_1000.reference_semantics_identity() != policy_2000.reference_semantics_identity()
 
@@ -273,7 +255,7 @@ def test_reference_identity_binds_inference_timestep_scale_config() -> None:
 def test_seeded_validation_noise_does_not_seed_every_visible_cuda_device(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    policy = Cosmos3FlowPolicy(_DiffusionForcingOmniMot(latent_frames=1), build_ref=False)
+    policy = Cosmos3FlowPolicy(_DiffusionForcingExecutor(latent_frames=1), build_ref=False)
     x0_shape = torch.Size((2, 4, 1, 8, 8))  # [B,C,T,H,W]
     condition = _flow_condition()
 
@@ -300,11 +282,11 @@ def test_validation_context_restores_dynamic_rope_after_nested_failure() -> None
             self.original_inv_freq: torch.Tensor = self.inv_freq
 
     for rope_type in ("dynamic", "longrope"):
-        omnimot = _StatefulValidationOmniMot()
+        pipeline = _StatefulValidationPipeline()
         policy_rope = _RotaryEmbedding(rope_type)
         reference_rope = _RotaryEmbedding(rope_type)
-        omnimot.net = torch.nn.Sequential(policy_rope)
-        non_fsdp_policy = Cosmos3FlowPolicy(omnimot, build_ref=False)
+        pipeline.net = torch.nn.Sequential(policy_rope)
+        non_fsdp_policy = Cosmos3FlowPolicy(_mot_executor(pipeline), build_ref=False)
         non_fsdp_policy.net_ref = torch.nn.Sequential(reference_rope)
         rotary_modules = [policy_rope, reference_rope]
         with pytest.raises(RuntimeError, match="validation failed"), non_fsdp_policy.validation_context():
@@ -328,29 +310,27 @@ def test_validation_context_restores_dynamic_rope_after_nested_failure() -> None
 
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_validation_context_suppresses_and_restores_moe_callback_stats() -> None:
-    omnimot = _TelemetryValidationOmniMot()
-    policy = Cosmos3FlowPolicy(omnimot, build_ref=False)
-    reference = _MoeCallbackModule()
-    policy.net_ref = reference
+def test_validation_context_restores_moe_callback_statistics() -> None:
+    pipeline = _TelemetryValidationPipeline()
+    policy = Cosmos3FlowPolicy(_mot_executor(pipeline, ema_beta=lambda _iteration: 0.999), build_ref=False)
+    policy.net_ref = _MoeStatisticsBlock()
+    total_tokens = pipeline.net.total_tokens  # [1]
 
     with policy.validation_context():
         with policy.validation_context():
             assert policy._get_data_and_condition({}) == "encoded"
             assert policy._validation_depth == 2
-            assert omnimot.net.callback_calls == 0
-            assert all(
-                "_update_moe_callback_stats" in vars(module) for module in (omnimot.net, reference, omnimot.net_ema)
-            )
+            assert torch.equal(pipeline.net.total_tokens, torch.tensor([8]))
     assert policy._validation_depth == 0
-    assert all("_update_moe_callback_stats" not in vars(module) for module in (omnimot.net, reference, omnimot.net_ema))
+    assert pipeline.net.total_tokens is total_tokens
+    assert torch.equal(total_tokens, torch.tensor([3]))
 
-    omnimot.fail = True
+    pipeline.fail = True
     with pytest.raises(RuntimeError, match="synthetic encode failure"), policy.validation_context():
         policy._get_data_and_condition({})
     assert policy._validation_depth == 0
-    omnimot.net._update_moe_callback_stats()
-    assert omnimot.net.callback_calls == 1
+    assert pipeline.net.total_tokens is total_tokens
+    assert torch.equal(total_tokens, torch.tensor([3]))
 
 
 @pytest.mark.L0
@@ -366,12 +346,12 @@ def test_validation_context_rejects_incompatible_runtime_state(
     incompatibility: str,
     message: str,
 ) -> None:
-    omnimot = _StatefulValidationOmniMot()
+    pipeline = _StatefulValidationPipeline()
     if incompatibility == "retained_encoder_cache":
-        omnimot.tokenizer_vision_gen.keep_encoder_cache = True
+        pipeline.tokenizer_vision_gen.keep_encoder_cache = True
     else:
-        omnimot.net.pad_for_cuda_graphs = True
-    policy = Cosmos3FlowPolicy(omnimot, build_ref=False)
+        pipeline.net.pad_for_cuda_graphs = True
+    policy = Cosmos3FlowPolicy(_mot_executor(pipeline), build_ref=False)
 
     with pytest.raises(ValueError, match=message):
         with policy.validation_context():
@@ -381,80 +361,26 @@ def test_validation_context_rejects_incompatible_runtime_state(
 
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_seeded_stochastic_encoder_is_reorder_and_split_invariant() -> None:
-    """Each logical sample/item owns its posterior RNG stream, independent of batching."""
-    omnimot = _StochasticVisionOmniMot()
-    policy = Cosmos3FlowPolicy(omnimot, build_ref=False)
-    samples = [
-        [
-            torch.full((1, 1, 1, 1, 1), 10.0),  # [1,C,T,H,W]
-            torch.full((1, 1, 1, 1, 1), 11.0),  # [1,C,T,H,W]
-        ],
-        [torch.full((1, 1, 1, 1, 1), 20.0)],  # 1 x [1,C,T,H,W]
-        [
-            torch.full((1, 1, 1, 1, 1), 30.0),  # [1,C,T,H,W]
-            torch.full((1, 1, 1, 1, 1), 31.0),  # [1,C,T,H,W]
-            torch.full((1, 1, 1, 1, 1), 32.0),  # [1,C,T,H,W]
-        ],
-    ]
-    seeds = [101, 202, 303]
-    counts = [2, 1, 3]
+def test_seeded_validation_encode_derives_stable_item_seeds_from_root_seeds() -> None:
+    """The pipeline seeds each vision item; posttrain owns the seed stream and the sample alignment."""
+    pipeline = _SeededEncodePipeline(batch_size=2)
+    policy = Cosmos3FlowPolicy(_mot_executor(pipeline), build_ref=False)
+    root_seeds = [7, 2**64 - 1]
 
-    torch.random.default_generator.manual_seed(999)
-    rng_before = torch.random.get_rng_state().clone()  # [RNG]
-    full_flat = policy._get_data_and_condition(
-        {"video": samples},
-        sample_encode_seeds=seeds,
-    )
-    rng_after = torch.random.get_rng_state()  # [RNG]
-    assert torch.equal(rng_after, rng_before)
-    full = _group_vision_items(full_flat, counts)
+    policy._get_data_and_condition({"item_counts": [2, 1]}, sample_encode_seeds=root_seeds)
 
-    order = [2, 0, 1]
-    reordered_flat = policy._get_data_and_condition(
-        {"video": [samples[index] for index in order]},
-        sample_encode_seeds=[seeds[index] for index in order],
-    )
-    reordered = _group_vision_items(reordered_flat, [counts[index] for index in order])
-    for reordered_index, original_index in enumerate(order):
-        assert all(
-            torch.equal(actual, expected)
-            for actual, expected in zip(reordered[reordered_index], full[original_index], strict=True)
+    # Changing this stream changes held-out validation latents for sampling tokenizers.
+    domain = b"posttrain.cosmos3.vision-item-encode.v1\0"
+    assert pipeline.seeds == [
+        int.from_bytes(
+            hashlib.sha256(domain + root.to_bytes(8, "big") + item.to_bytes(8, "big")).digest()[:8],
+            "big",
         )
-
-    split = [
-        policy._get_data_and_condition(
-            {"video": [sample]},
-            sample_encode_seeds=[seed],
-        )
-        for sample, seed in zip(samples, seeds, strict=True)
+        for root, item in ((root_seeds[0], 0), (root_seeds[0], 1), (root_seeds[1], 0))
     ]
-    for actual_items, expected_items in zip(split, full, strict=True):
-        assert all(torch.equal(actual, expected) for actual, expected in zip(actual_items, expected_items, strict=True))
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_seeded_stochastic_encoder_restores_rng_and_hook_after_failure() -> None:
-    """A tokenizer exception cannot leak its seeded RNG or temporary item hook."""
-    omnimot = _StochasticVisionOmniMot()
-    omnimot.fail_on_value = 2.0
-    policy = Cosmos3FlowPolicy(omnimot, build_ref=False)
-    samples = [
-        [torch.full((1, 1, 1, 1, 1), 1.0)],  # 1 x [1,C,T,H,W]
-        [torch.full((1, 1, 1, 1, 1), 2.0)],  # 1 x [1,C,T,H,W]
-    ]
-
-    torch.random.default_generator.manual_seed(1234)
-    rng_before = torch.random.get_rng_state().clone()  # [RNG]
-    with pytest.raises(RuntimeError, match="synthetic tokenizer failure"):
-        policy._get_data_and_condition({"video": samples}, sample_encode_seeds=[10, 20])
-    rng_after = torch.random.get_rng_state()  # [RNG]
-
-    assert torch.equal(rng_after, rng_before)
-    assert not policy._seeded_vision_active
-    assert "_encode_vision_item" not in vars(omnimot)
-
-    omnimot.fail_on_value = None
-    unseeded = policy._get_data_and_condition({"video": samples})
-    assert len(unseeded) == 2
+    with pytest.raises(ValueError, match="got 2 seeds for sample index 2"):
+        policy._get_data_and_condition({"item_counts": [1, 1, 1]}, sample_encode_seeds=root_seeds)
+    with pytest.raises(ValueError, match="got 3 seeds for 2 samples"):
+        policy._get_data_and_condition({"item_counts": [1, 1]}, sample_encode_seeds=[*root_seeds, 9])
+    with pytest.raises(ValueError, match="unsigned 64-bit"):
+        policy._get_data_and_condition({"item_counts": [1, 1]}, sample_encode_seeds=[-1, 9])

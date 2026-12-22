@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from cosmos_framework.utils.lazy_config import instantiate
+from cosmos_framework.configs.core import instantiate
 from cosmos_framework.posttrain.embodied.sims.libero.protocol import load_partition
 from cosmos_framework.posttrain.entrypoints.joint_ppo import validation_identity
 from cosmos_framework.posttrain.tests.pi05_integration_cli import ensure_manifests, make_integration_config

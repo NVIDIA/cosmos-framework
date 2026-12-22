@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 from collections.abc import Mapping
 from typing import Any
 
@@ -55,16 +56,35 @@ def fsync_directory(path: str) -> None:
         os.close(directory_fd)
 
 
-def atomic_write_json(path: str, payload: Mapping[str, Any]) -> None:
-    """Durably replace one JSON file through a same-directory temporary."""
-    temporary = path + ".tmp"
-    with open(temporary, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, sort_keys=True, separators=(",", ":"))
-        handle.write("\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temporary, path)
-    fsync_directory(os.path.dirname(path))
+def atomic_write_json(
+    path: str,
+    payload: Mapping[str, Any],
+    *,
+    sync_dir: bool = True,
+    mode: int | None = None,
+    allow_nan: bool = True,
+) -> None:
+    """Durably replace JSON; unique temporary files allow independent concurrent publishers.
+
+    ``mode`` optionally restricts controller/credential records without changing
+    existing checkpoint callers' umask-based permissions or JSON behavior.
+    """
+    temporary = f"{path}.{uuid.uuid4().hex}.tmp"
+    try:
+        opener = None if mode is None else lambda name, flags: os.open(name, flags, mode)
+        with open(temporary, "x", encoding="utf-8", opener=opener) as handle:
+            json.dump(payload, handle, sort_keys=True, separators=(",", ":"), allow_nan=allow_nan)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        if sync_dir:
+            fsync_directory(os.path.dirname(path) or ".")
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
 
 
 def atomic_write_bytes(path: str, payload: bytes) -> None:
@@ -82,7 +102,10 @@ def update_latest(iter_dir: str) -> None:
     """Durably point a checkpoint root at one complete iteration directory."""
     root = os.path.dirname(os.path.abspath(iter_dir))
     pointer = os.path.join(root, LATEST_FILE)
-    temporary = pointer + ".tmp"
+    # Two publishers may point the root at the same checkpoint at once (the winner of an external-copy promotion and
+    # the peer that reuses it): each writes its own same-directory temporary, so the second rename cannot find the
+    # first one's name already consumed. fsync, then replace, as before.
+    temporary = f"{pointer}.{os.getpid()}-{uuid.uuid4().hex}.tmp"
     with open(temporary, "w") as handle:
         handle.write(os.path.basename(iter_dir) + "\n")
         handle.flush()
@@ -96,11 +119,35 @@ def write_component_files(iter_dir: str, components: dict[str, dict | None]) -> 
     import torch
 
     wrote = False
-    for name, state in components.items():
+    # trainer.pt is also the pointer-less completion witness: write it only after data and weights.
+    ordered = sorted(components, key=lambda name: name == "trainer")
+    witness = os.path.join(iter_dir, "trainer.pt")
+    rewrites_other_components = any(state for name, state in components.items() if name != "trainer")
+    if components.get("trainer") and rewrites_other_components and os.path.exists(witness):
+        # A save retried into an existing directory must not leave the earlier witness vouching for
+        # components it is about to replace; an interruption then leaves the directory incomplete.
+        os.unlink(witness)
+        fsync_directory(iter_dir)
+    for name in ordered:
+        state = components[name]
         if not state:
             continue
         os.makedirs(iter_dir, exist_ok=True)
-        torch.save(state, os.path.join(iter_dir, f"{name}.pt"))
+        path = os.path.join(iter_dir, f"{name}.pt")
+        if name == "trainer":
+            temporary = os.path.join(iter_dir, ".trainer.pt.tmp")
+            try:
+                with open(temporary, "wb") as handle:
+                    torch.save(state, handle)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temporary, path)
+                fsync_directory(iter_dir)
+            finally:
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
+        else:
+            torch.save(state, path)
         wrote = True
     return wrote
 
@@ -136,8 +183,13 @@ def save_component_dcp(iter_dir: str, name: str, state: dict) -> None:
     from cosmos_framework.posttrain.checkpoint.worker import wait_for_pending
 
     wait_for_pending()
+    import torch
     import torch.distributed.checkpoint as dcp
 
+    # DCP may initialize a separate NCCL communicator. Its CUDA allocations bypass PyTorch's
+    # allocator, so release unused blocks left by long-sequence training/full-model gathering.
+    if torch.cuda.is_initialized():
+        torch.cuda.empty_cache()
     dcp.save(state, checkpoint_id=os.path.join(iter_dir, name))
 
 
@@ -148,19 +200,35 @@ def load_component_dcp(iter_dir: str, name: str, state: dict, *, allow_partial: 
     path = os.path.join(iter_dir, name)
     if not os.path.isdir(path):
         return False
-    if allow_partial:
-        from torch.distributed.checkpoint.default_planner import DefaultLoadPlanner
+    from cosmos_framework.checkpoint.expert_layout import ExpertLayoutLoadPlanner
 
-        dcp.load(state, checkpoint_id=path, planner=DefaultLoadPlanner(allow_partial_load=True))
-    else:
-        dcp.load(state, checkpoint_id=path)
+    dcp.load(state, checkpoint_id=path, planner=ExpertLayoutLoadPlanner(allow_partial_load=allow_partial))
     return True
+
+
+#: The framework checkpointer's in-progress mark (``cosmos_framework.checkpoint.dcp.SAVING_MARKER``), spelled here so
+#: this light module does not import the framework writer (which pulls its runtime/profiling stack); the store tests
+#: assert the two names agree.
+FRAMEWORK_SAVING_MARKER = "checkpoint_saving.json"
+#: Written by the manager when it retires a complete directory's ``trainer.pt`` for a same-directory rewrite, removed
+#: when the rewrite's control files land: the posttrain-side counterpart of the framework's saving mark.
+REWRITE_MARKER = "checkpoint_rewriting.json"
+
+
+def mid_rewrite(iter_dir: str) -> bool:
+    """Whether a save into ``iter_dir`` is still in progress (the framework writer's saving mark or the manager's
+    rewrite mark is there): nothing in it is resumable yet, whatever else it holds."""
+    return os.path.isfile(os.path.join(iter_dir, FRAMEWORK_SAVING_MARKER)) or os.path.isfile(
+        os.path.join(iter_dir, REWRITE_MARKER)
+    )
 
 
 def is_complete_iter_dir(iter_dir: str) -> bool:
     """Return whether a pointer-less ``iter_*`` directory is minimally resumable."""
     # DCP creates model/ before the final trainer.pt commit. Requiring both prevents pointer-loss
     # fallback from choosing a higher interrupted save over the preceding complete checkpoint.
+    if mid_rewrite(iter_dir):
+        return False
     trainer_exists = os.path.isfile(os.path.join(iter_dir, "trainer.pt"))
     model_exists = os.path.isfile(os.path.join(iter_dir, "model.pt")) or os.path.isdir(os.path.join(iter_dir, "model"))
     return trainer_exists and model_exists
@@ -218,7 +286,10 @@ def latest_dir(ckpt_root: str) -> str | None:
         with open(pointer) as handle:
             name = handle.read().strip()
         candidate = os.path.join(ckpt_root, name)
-        if os.path.isdir(candidate) or os.path.isfile(candidate):
+        # A pointer to a directory left mid-rewrite (the manager retired its witness, or the framework writer's saving
+        # mark is still there) is not a resumable checkpoint: fall back to the newest complete one, as without a
+        # pointer. Anything else the pointer names (a model-only save, a legacy single file) is taken as before.
+        if os.path.isfile(candidate) or (os.path.isdir(candidate) and not mid_rewrite(candidate)):
             return candidate
     if not os.path.isdir(ckpt_root):
         return None
@@ -275,10 +346,12 @@ def resolve_resume(resume: str, ckpt_root: str) -> str | None:
     )
 
 
-def rename_directory_noreplace(source: str, target: str) -> None:
-    """Atomically rename a directory without replacing an existing target."""
-    # A check followed by os.rename is unsafe: a competing process can create target between them.
-    # Filesystems without RENAME_NOREPLACE fail closed and leave staging available for retry.
+def _renameat2_noreplace(source: str, target: str) -> None:
+    """``renameat2(RENAME_NOREPLACE)``: the kernel primitive, where the filesystem implements it.
+
+    Raises ``OSError(ENOTSUP)`` when the host or the filesystem does not (Lustre reports ``EOPNOTSUPP`` for a
+    directory rename with the flag), ``EEXIST``/``ENOTEMPTY`` when ``target`` exists.
+    """
     import ctypes
     import errno
 
@@ -298,3 +371,43 @@ def rename_directory_noreplace(source: str, target: str) -> None:
                 target,
             )
         raise OSError(error_number, os.strerror(error_number), target)
+
+
+def is_empty_directory(path: str) -> bool:
+    """Whether ``path`` is an empty directory. A checkpoint directory is never empty, so an empty target is treated
+    as absent by the external-copy preparation and is what POSIX ``rename(2)`` may replace during promotion."""
+    try:
+        with os.scandir(path) as entries:
+            return next(entries, None) is None
+    except NotADirectoryError:
+        return False
+    except FileNotFoundError:
+        return False
+
+
+def rename_directory_noreplace(source: str, target: str) -> None:
+    """Rename a directory into place without replacing an existing checkpoint there.
+
+    A check followed by ``os.rename`` is unsafe: a competing process can create ``target`` between them. The kernel
+    primitive ``renameat2(RENAME_NOREPLACE)`` is used where the filesystem implements it; where it does not (Lustre,
+    the shared filesystem the training runs sit on, rejects it for directories), plain POSIX ``rename(2)`` gives the
+    guarantee that matters here: it replaces only an EMPTY target directory, atomically, and fails with
+    ``EEXIST``/``ENOTEMPTY`` for anything else, so of two promotions into one target exactly one wins and the other
+    keeps its ``source`` in place. A checkpoint directory is never empty, so an empty target is never a checkpoint
+    that could be replaced (:func:`is_empty_directory`); on the kernel-primitive path, which refuses even an empty
+    target, the same plain rename replaces it.
+    """
+    import errno
+
+    try:
+        _renameat2_noreplace(source, target)
+        return
+    except OSError as error:
+        if error.errno == errno.ENOTSUP:
+            os.rename(source, target)
+            return
+        if error.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not is_empty_directory(target):
+            raise
+    # The kernel primitive refuses any existing target, an empty directory included; that is not a checkpoint, so
+    # it is replaced the way the fallback replaces it (and a peer that filled it meanwhile makes this fail too).
+    os.rename(source, target)

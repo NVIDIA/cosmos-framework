@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """User-facing role factory.
 
 `roles.env(...)`, `roles.rollout(...)`, `roles.trainer(...)`, `roles.reference(...)`,
@@ -58,6 +57,7 @@ def trainer(
     needs_bulk: bool = True,
     model_parallelism: tuple[int, int] | None = None,
     dispatch_profile: str | None = None,
+    context_parallel: int = 1,
     **placement: Any,
 ) -> WorkerGroup:
     return WorkerGroup(
@@ -69,6 +69,7 @@ def trainer(
         needs_bulk,
         model_parallelism=model_parallelism,
         dispatch_profile=dispatch_profile,
+        context_parallel=context_parallel,
         **placement,
     )
 
@@ -80,6 +81,8 @@ def reference(
     ranks: int = 1,
     needs_bulk: bool = True,
     model_parallelism: tuple[int, int] | None = None,
+    dispatch_profile: str | None = None,
+    context_parallel: int = 1,
     **placement: Any,
 ) -> WorkerGroup:
     """Declare a frozen evaluation-only reference model role."""
@@ -91,6 +94,8 @@ def reference(
         ranks,
         needs_bulk,
         model_parallelism=model_parallelism,
+        dispatch_profile=dispatch_profile,
+        context_parallel=context_parallel,
         **placement,
     )
 
@@ -102,6 +107,8 @@ def critic(
     ranks: int = 1,
     needs_bulk: bool = True,
     model_parallelism: tuple[int, int] | None = None,
+    dispatch_profile: str | None = None,
+    context_parallel: int = 1,
     **placement: Any,
 ) -> WorkerGroup:
     """Declare an independently trainable PPO value-model role."""
@@ -113,6 +120,8 @@ def critic(
         ranks,
         needs_bulk,
         model_parallelism=model_parallelism,
+        dispatch_profile=dispatch_profile,
+        context_parallel=context_parallel,
         **placement,
     )
 

@@ -47,7 +47,7 @@ BF16_PRECISION = Precision(master="bfloat16", param="bfloat16", reduce="bfloat16
 """The all-bf16 recipe: bf16 parameters (`load_bf16` for the backbone, the head cast), FSDP2 parameter cast, bf16
 gradient reduction, and a wire dtype equal to storage. The same PRECISION recipe as RLinf's GR00T PPO
 (`rollout.precision: ${actor.model.precision}`); it aligns nothing else -- not the sampler, the dropout policy or
-the objective. Documented, not gated: `operator GR00T training documentation` records 9/539 rows bitwise against its own
+the objective. Documented, not gated: `docs/guides/gr00t-training.md` records 9/539 rows bitwise against its own
 single-GPU golden at dp_shard=4."""
 
 PRECISION_PRESETS: dict[str, Precision] = {"autocast": OFFICIAL_PRECISION, "fsdp": BF16_PRECISION}

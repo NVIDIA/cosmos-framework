@@ -78,3 +78,6 @@ class CompileConfig:
     # config and explores nearby configs by adjusting one parameter at a time.
     # Requires max_autotune_pointwise=True to have effect on reduction kernels.
     coordinate_descent_tuning: bool = False
+
+    # Preserve eager BF16 rounding points in compiled Reasoner decoder blocks.
+    emulate_precision_casts: bool = False

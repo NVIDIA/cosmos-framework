@@ -19,10 +19,15 @@ from cosmos_framework.model.attention.masks import CausalType
 from cosmos_framework.model.common.load_balancing_stats import LBLConfig, LBLMetadata
 from cosmos_framework.model.common.numerics import native_rms_norm
 from cosmos_framework.model.mot.attention.mot_attention import AttentionMaskType, dispatch_attention
-from cosmos_framework.model.mot.complementary_kv import ComplementaryKVLinear
+from cosmos_framework.model.mot.complementary_kv import (
+    ComplementaryKVLinear,
+    complementary_basis_for_target,
+    delta_seed,
+    split_kv_delta_name,
+)
 from cosmos_framework.model.mot.kv_head_expansion import (
-    GEN_KV_PROJECTION_SUFFIXES,
     find_gen_attention_head_dim,
+    is_gen_kv_projection_key,
     repeat_kv_heads,
 )
 from cosmos_framework.model.mot.sequence_pack import (
@@ -38,7 +43,7 @@ from cosmos_framework.model.mot.sequence_pack import (
     zeros_like,
 )
 
-# Nemotron 3 Dense VL imports
+# dense vision-language backbone imports
 from cosmos_framework.model.reasoner.nemotron.configuration_nemotron_3_dense_vl import (
     Nemotron3DenseVLTextConfig,
 )
@@ -117,7 +122,7 @@ def _pad_packed_tokens_by_sample(
 
 # -----------------------------------------------------------------------------
 # Unified MoT (Mixture of Transformers) implementation supporting:
-#   - Qwen3-VL Dense, Qwen3-VL MoE, and Nemotron 3 Dense VL
+#   - Qwen3-VL Dense, Qwen3-VL MoE, and dense vision-language backbone
 #
 # Shared components:
 #   - PackedAttentionMoT (config-driven QK norm and RoPE)
@@ -175,7 +180,17 @@ def _copy_und_param_into_gen(model: nn.Module, name: str, param: torch.Tensor, u
     receives the und heads repeated per GQA group, so the gen tower starts out computing the
     same attention as the und tower.
     """
-    if und_value.shape != param.shape and name.endswith(GEN_KV_PROJECTION_SUFFIXES):
+    delta = split_kv_delta_name(name)
+    if delta is not None:
+        prefix, kind = delta
+        if kind == "a":
+            param.data.zero_()
+        else:
+            base = model.get_parameter(prefix + "weight")
+            heads = base.shape[0] // find_gen_attention_head_dim(model)
+            param.data.copy_(complementary_basis_for_target(und_value, param, heads, delta_seed(prefix + "delta_b")))
+        return
+    if und_value.shape != param.shape and is_gen_kv_projection_key(name):
         head_dim = find_gen_attention_head_dim(model)
         und_value = repeat_kv_heads(und_value, head_dim, param.shape[0] // und_value.shape[0])
     param.data.copy_(und_value.data)

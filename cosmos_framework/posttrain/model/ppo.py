@@ -10,6 +10,7 @@ from typing import Any
 import torch
 
 from cosmos_framework.posttrain.algorithm.ppo.views import PPOEpisode
+from cosmos_framework.posttrain.algorithm.primitives.policy_forward import validate_policy_padding
 
 _PPO_FORCE_TRAIN_FORWARD_MODULES = frozenset(
     {
@@ -75,8 +76,10 @@ def episode_model_inputs(
     episode: PPOEpisode,
     device: torch.device,
     inputs_by_episode: Mapping[str, Mapping[str, Any]] | None,
+    *,
+    model: Any,
 ) -> dict[str, Any]:
-    """Materialize one role input and verify its exact prompt/action token identity."""
+    """Materialize one role input, verify its exact prompt/action token identity and check its padding on CPU."""
     expected_ids = episode.prompt_token_ids + episode.action_token_ids
     if inputs_by_episode is None:
         if episode.media:
@@ -96,6 +99,7 @@ def episode_model_inputs(
     expected = torch.tensor([expected_ids], dtype=torch.long, device=input_ids.device)  # [1,P+T]
     if input_ids.shape != expected.shape or not torch.equal(input_ids.to(dtype=torch.long), expected):
         raise ValueError(f"processor input_ids mismatch for episode {episode.episode_id!r}")
+    validate_policy_padding(model, raw_inputs)
     return {
         key: value.to(device=device) if isinstance(value, torch.Tensor) else value for key, value in raw_inputs.items()
     }

@@ -12,13 +12,13 @@ import attrs
 import pytest
 import torch
 
+from cosmos_framework.model.attention.flex.torch_backend import FlexBackend
 from cosmos_framework.configs.base.defaults.interactive_replay_attention import TeacherForcingReplayPolicyConfig
 from cosmos_framework.data.sequence_packing import ModalityData, PackedSequence, SequencePlan
 from cosmos_framework.model.generator.distillation.self_forcing_dmd_joint_test import AnalyticJointModel
 from cosmos_framework.model.mot.causal.network import build_interactive_multiview_mask_items
 from cosmos_framework.model.mot.causal.flex_attention import build_teacher_forcing_multiview_flex_metadata
 from cosmos_framework.model.mot.attention.multiview_mask import CaptionMaskItem
-from cosmos_framework.model.mot.causal.maskless_attention import build_replay_maskless_plan
 from cosmos_framework.trainer.pipelines.interactive.pipeline import InteractiveMoTPipeline as OmniMoTCausalModel
 from cosmos_framework.data.generator.conditioning.data_and_condition import GenerationDataClean
 from cosmos_framework.model.mot.causal.kv_cache import (
@@ -28,7 +28,7 @@ from cosmos_framework.model.mot.causal.kv_cache import (
     TFNoisyMemoryValue,
 )
 from cosmos_framework.trainer.pipelines.interactive.multiview_ar import JointARCache, _build_replay_branch
-from cosmos_framework.model.generator.utils.multiview_test_utils import _dense_reference, _pass_weights
+from cosmos_framework.model.generator.utils.multiview_test_utils import _dense_reference, _metadata_weights
 
 _WIDTH = 8
 _HEADS = 2
@@ -50,9 +50,9 @@ class _DenseStudent(torch.nn.Module):
     qkv: torch.nn.ModuleList
     output: torch.nn.ModuleList
     num_hidden_layers: int = _LAYERS
-    num_kv_heads: int = _HEADS
+    num_und_kv_heads: int = _HEADS
     head_dim: int = _WIDTH // _HEADS
-    teacher_forcing_maskless: bool = True
+    flex_backend: FlexBackend = FlexBackend(name="flex_cudnn", block_size=(1, 1), kernel_options=None)
 
     def __init__(self) -> None:
         super().__init__()
@@ -86,7 +86,7 @@ class _DenseJointModel(AnalyticJointModel):
         self.last_clean_kv = []
 
     def _get_teacher_forcing_kv_implementation(self) -> str:
-        return "multiview_maskless_kv"
+        return "multiview_flex_kv"
 
     def _get_teacher_forcing_replay_policy(self) -> TeacherForcingReplayPolicyConfig:
         return TeacherForcingReplayPolicyConfig(
@@ -189,7 +189,7 @@ class _DenseJointModel(AnalyticJointModel):
             if clean:
                 self.clean_frames.append(cache.rgb_frames)
         metadata = replace(metadata, teacher_forcing_replay_policy=policy)
-        weights = sum(_pass_weights(build_replay_maskless_plan(metadata, items)).values())  # [G,U+G+M]
+        weights = _metadata_weights(metadata, items)  # [G,U+G+M]
         modalities = [modality for modality in (pack.vision, pack.lidar) if modality is not None]
         tensors = [token for modality in modalities for token in modality.tokens]  # each [1,C,V*T,H,W]
         sensors = torch.cat([token.flatten(2).transpose(1, 2)[0] for token in tensors])  # [G,C]
@@ -253,6 +253,7 @@ class _DenseJointModel(AnalyticJointModel):
         return predictions
 
 
+@pytest.mark.L0
 @pytest.mark.level(0)
 @pytest.mark.gpus(0)
 @pytest.mark.parametrize(

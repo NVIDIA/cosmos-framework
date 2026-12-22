@@ -10,10 +10,12 @@ from typing import Any
 import pytest
 import torch
 
+from cosmos_framework.configs.base.defaults.moe import MoEConfig
 from cosmos_framework.configs.base.defaults.parallelism import ParallelismConfig
 from cosmos_framework.configs.core.flags import Device
 from cosmos_framework.model.mot.network import Cosmos3VFMNetwork
 from cosmos_framework.model.mot.network_construction_test import _high_level_config, _TinyLanguageModel
+from cosmos_framework.parallelism.strategies.ep_backends import ExpertParallelBackendConfig
 from cosmos_framework.runtime.assembly import build_from_manifest
 from cosmos_framework.runtime.manifests.mot import MOT_MANIFEST
 from cosmos_framework.trainer.pipelines.mot.pipeline_scope_test import MOT_DIR, _source_class
@@ -36,9 +38,10 @@ def test_pipeline_uses_registered_factory_before_transforms_and_materialization(
     config.quantization = SimpleNamespace(modelopt_fp8_checkpoint_path="fp8", modelopt_fp8_target_fqns=["proj"])
     # The default resident placement; CPU initialization is the offloading frontend's opt-in.
     config.parallelism = ParallelismConfig()
+    config.moe = MoEConfig()  # default torch._grouped_mm; this tiny network has no routed experts
     config.activation_checkpointing = object()
     pipeline.config = config
-    pipeline.parallel_dims = object()
+    pipeline.parallel_dims = SimpleNamespace(ep_enabled=False)  # no expert parallelism
     mp_policy = torch.distributed.fsdp.MixedPrecisionPolicy(param_dtype=torch.bfloat16)
     events: list[str] = []
     parameter_ids: list[int] = []
@@ -90,6 +93,8 @@ def test_pipeline_uses_registered_factory_before_transforms_and_materialization(
             "ac_config": config.activation_checkpointing,
             "attention_io_layout": "sequence_sharded",
             "mp_policy": mp_policy,
+            # Without expert parallelism no EP backend config is built.
+            "ep_backend_config": None,
         }
         assert [id(p) for p in net.parameters()] == parameter_ids
         assert all(p.device.type == "meta" and p.dtype == torch.bfloat16 for p in net.parameters())
@@ -107,6 +112,7 @@ def test_pipeline_uses_registered_factory_before_transforms_and_materialization(
         timer=lambda _: nullcontext(),
         DEVICE=device,
         Device=Device,
+        ExpertParallelBackendConfig=ExpertParallelBackendConfig,
     )
     pipeline.add_lora = lora
     pipeline.install_attention_dispatch = attention

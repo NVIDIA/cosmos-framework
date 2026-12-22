@@ -8,7 +8,11 @@ from typing import TYPE_CHECKING
 
 import matplotlib.pyplot as plt
 import torch
-import wandb
+
+try:
+    import wandb
+except ImportError:
+    wandb = None  # type: ignore[assignment]
 from torch.distributed.tensor import DTensor, Partial
 
 from cosmos_framework.callbacks.every_n import EveryN

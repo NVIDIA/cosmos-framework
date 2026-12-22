@@ -7,7 +7,7 @@ from __future__ import annotations
 import attrs
 from omegaconf import DictConfig, OmegaConf
 
-from cosmos_framework.utils.lazy_config import LazyDict, instantiate
+from cosmos_framework.configs.core import LazyDict, instantiate
 from cosmos_framework.posttrain.config.config import PosttrainConfig
 from cosmos_framework.posttrain.config.rl import JointPPOConfig
 
@@ -24,9 +24,7 @@ class PosttrainJointPPOConfig(PosttrainConfig):
 
 
 def validate_joint_ppo_config(config: PosttrainJointPPOConfig, ranks: int) -> None:
-    from cosmos_framework.utils.launch_defaults import (
-        get_wandb_project,
-    )
+    from cosmos_framework.runtime.launch.defaults import get_wandb_project, validate_wandb_project
     from cosmos_framework.posttrain.config.rl import require_full_emergency_plan
 
     config = resolve_joint_config(config)
@@ -60,6 +58,7 @@ def validate_joint_ppo_config(config: PosttrainJointPPOConfig, ranks: int) -> No
         spec = getattr(config, name)
         if spec is None or "_target_" not in spec:
             raise ValueError(f"config.{name} must declare a LazyCall builder")
+    validate_wandb_project(get_wandb_project(str(config.job.project)))
     environment = instantiate(config.environment)
     environment.validate_configuration()
     if config.recipe_check is not None:

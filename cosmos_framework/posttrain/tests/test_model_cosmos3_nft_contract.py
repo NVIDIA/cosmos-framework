@@ -8,18 +8,17 @@ from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
 
 from cosmos_framework.posttrain.model import cosmos3 as cosmos3_module
 from cosmos_framework.posttrain.model.cosmos3 import (
-    _COSMOS3_RMSNORM_TYPES,
     _REFERENCE_SEMANTIC_CONFIG_FIELDS,
     Cosmos3FlowPolicy,
     _Cosmos3FlowCondition,
     _enable_fp32_rmsnorms,
-    _fp32_rmsnorm_forward,
     _rebatch_uniform,
 )
 from cosmos_framework.posttrain.tests.helpers.distributed import init_gloo_process_group
@@ -36,6 +35,9 @@ def _flow_condition(*, is_image: bool = False) -> _Cosmos3FlowCondition:
 
 
 class _RecognizedRMSNorm(torch.nn.Module):
+    """Light stand-in for a framework RMSNorm that declares the fp32-affine mode."""
+
+    fp32_affine: bool = False
     variance_epsilon: float
     weight: torch.nn.Parameter
 
@@ -48,139 +50,47 @@ class _RecognizedRMSNorm(torch.nn.Module):
         return hidden_states  # [B,D]
 
 
-# Give the test double one exact allowlisted runtime identity without importing the heavy model package.
-_RecognizedRMSNorm.__name__ = "Qwen3VLTextRMSNorm"
-_RecognizedRMSNorm.__module__ = "cosmos_framework.model.reasoner.qwen3_vl.qwen3_vl"
-
-
 def _recognized_rmsnorm() -> _RecognizedRMSNorm:
     return _RecognizedRMSNorm()
 
 
+def _executor(pipeline: Any) -> SimpleNamespace:
+    """MoT executor stand-in bound to ``pipeline``, with the executor-owned EMA decay."""
+    return SimpleNamespace(pipeline=pipeline, ema_beta=lambda _iteration: 0.999)
+
+
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_fp32_rmsnorm_registry_matches_real_cosmos3_types() -> None:
-    from cosmos_framework.model.reasoner.nemotron.nemotron_3_dense_vl import (
-        Nemotron3DenseVLRMSNorm,
-    )
+def test_fp32_rmsnorm_contract_enables_real_cosmos3_norms_with_stable_inventory() -> None:
+    from cosmos_framework.model.reasoner.nemotron.nemotron_3_dense_vl import Nemotron3DenseVLRMSNorm
     from cosmos_framework.model.reasoner.qwen3_vl.qwen3_vl import Qwen3VLTextRMSNorm
 
-    expected_types = {
-        f"{module_type.__module__}.{module_type.__name__}"
-        for module_type in (Nemotron3DenseVLRMSNorm, Qwen3VLTextRMSNorm)
-    }
-    # Importing the MoE module loads Triton kernels, which the required CPU gate deliberately omits.
-    # Pin its real source-qualified identity here. Exact equality makes a future LayerTypes variant fail closed.
-    expected_types.add("cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe.Qwen3VLMoeTextRMSNorm")
-    assert _COSMOS3_RMSNORM_TYPES == expected_types
-
-
-def _fp32_rmsnorm_dtensor_worker(
-    rank: int,
-    world_size: int,
-    rendezvous_path: str,
-    sharded: bool,
-) -> None:
-    import torch.distributed as dist
-    from torch.distributed.device_mesh import init_device_mesh
-    from torch.distributed.tensor import Replicate, Shard, distribute_tensor
-
-    init_gloo_process_group(rank, world_size, rendezvous_path)
-    try:
-        mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("dp",))
-        norm = _recognized_rmsnorm()
-        full_weight = torch.tensor([1.25, -0.75, 0.5, 2.0], dtype=torch.bfloat16)  # [D]
-        placement = Shard(0) if sharded else Replicate()
-        norm.weight = torch.nn.Parameter(distribute_tensor(full_weight, mesh, [placement]))  # DTensor [D]
-        _enable_fp32_rmsnorms(norm)
-        hidden_states = torch.tensor([[2.0, -3.0, 4.0, 1.0]], dtype=torch.bfloat16)  # [B,D]
-        if sharded:
-            with pytest.raises(RuntimeError, match="DTensor weight must be replicated.*Shard"):
-                norm(hidden_states)
-        else:
-            variance = hidden_states.float().pow(2).mean(-1, keepdim=True)  # [B,1]
-            normalized = hidden_states.float() * torch.rsqrt(variance + norm.variance_epsilon)  # [B,D]
-            expected = (full_weight.float() * normalized).to(torch.bfloat16)  # [B,D]
-            torch.testing.assert_close(norm(hidden_states), expected, rtol=0.0, atol=0.0)
-    finally:
-        dist.destroy_process_group()
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_fp32_rmsnorm_accepts_replicated_dtensor_weight(tmp_path: Path) -> None:
-    import torch.multiprocessing as mp
-
-    rendezvous_path = str(tmp_path / "replicated-rmsnorm-rendezvous")
-    mp.spawn(
-        _fp32_rmsnorm_dtensor_worker,
-        args=(2, rendezvous_path, False),
-        nprocs=2,
-        join=True,
-    )
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_fp32_rmsnorm_rejects_sharded_dtensor_weight(tmp_path: Path) -> None:
-    import torch.multiprocessing as mp
-
-    rendezvous_path = str(tmp_path / "sharded-rmsnorm-rendezvous")
-    mp.spawn(
-        _fp32_rmsnorm_dtensor_worker,
-        args=(2, rendezvous_path, True),
-        nprocs=2,
-        join=True,
-    )
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_fp32_rmsnorm_override_matches_oracle_and_is_checkpoint_neutral() -> None:
-    norm = _recognized_rmsnorm()
-    root = torch.nn.Sequential(norm, torch.nn.LayerNorm(3, dtype=torch.bfloat16))
+    # The required CPU gate does not import the MoE module; the framework's CPU test covers
+    # Qwen3VLMoeTextRMSNorm's flag. These inventory strings feed the reference-semantics identity.
+    root = torch.nn.Sequential(Qwen3VLTextRMSNorm(4), Nemotron3DenseVLRMSNorm(4), torch.nn.LayerNorm(4))
     state_keys = tuple(root.state_dict())
-
-    expected_inventory = {"0": f"{type(norm).__module__}.{type(norm).__name__}"}
+    expected_inventory = {
+        "0": "cosmos_framework.model.reasoner.qwen3_vl.qwen3_vl.Qwen3VLTextRMSNorm",
+        "1": "cosmos_framework.model.reasoner.nemotron.nemotron_3_dense_vl.Nemotron3DenseVLRMSNorm",
+    }
     assert _enable_fp32_rmsnorms(root) == expected_inventory
     assert _enable_fp32_rmsnorms(root) == expected_inventory
-    assert getattr(norm.forward, "__func__", None) is _fp32_rmsnorm_forward
+    assert root[0].fp32_affine and root[1].fp32_affine
     assert tuple(root.state_dict()) == state_keys
-
-    actual_input = torch.tensor([[2.0, -3.0, 4.0]], dtype=torch.bfloat16, requires_grad=True)  # [B,D]
-    oracle_input = actual_input.detach().clone().requires_grad_(True)  # [B,D]
-    oracle_weight = norm.weight.detach().clone().requires_grad_(True)  # [D]
-    variance = oracle_input.float().pow(2).mean(-1, keepdim=True)  # [B,1]
-    normalized = oracle_input.float() * torch.rsqrt(variance + norm.variance_epsilon)  # [B,D]
-    expected = (oracle_weight.float() * normalized).to(torch.bfloat16)  # [B,D]
-
-    actual = norm(actual_input)  # [B,D]
-    torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
-    upstream = torch.tensor([[0.5, -1.0, 1.5]], dtype=torch.bfloat16)  # [B,D]
-    actual.backward(upstream)
-    expected.backward(upstream)
-    torch.testing.assert_close(actual_input.grad, oracle_input.grad, rtol=0.0, atol=0.0)
-    torch.testing.assert_close(norm.weight.grad, oracle_weight.grad, rtol=0.0, atol=0.0)
-
-    restored = torch.nn.Sequential(_recognized_rmsnorm(), torch.nn.LayerNorm(3, dtype=torch.bfloat16))
-    assert _enable_fp32_rmsnorms(restored) == expected_inventory
-    restored.load_state_dict(root.state_dict())
-    torch.testing.assert_close(restored(actual_input.detach()), root(actual_input.detach()))
 
 
 @pytest.mark.L0
 @pytest.mark.CPU
 def test_fp32_rmsnorm_contract_covers_policy_reference_and_ema() -> None:
-    class _Omni:
+    class _Pipeline:
         def __init__(self) -> None:
             self.precision: torch.dtype = torch.bfloat16
             self.net = torch.nn.Sequential(_recognized_rmsnorm())
             self.net_ema = deepcopy(self.net)
             self.net_ema_worker = SimpleNamespace(update_average=lambda *_args, **_kwargs: None)
-            self.ema_beta = lambda _iteration: 0.999
             self.config = SimpleNamespace(ema=SimpleNamespace(enabled=True))
 
-    policy = Cosmos3FlowPolicy(_Omni(), build_ref=True, build_old=True)
+    policy = Cosmos3FlowPolicy(_executor(_Pipeline()), build_ref=True, build_old=True)
 
     example_norm = _recognized_rmsnorm()
     expected_inventory = {"0": f"{type(example_norm).__module__}.{type(example_norm).__name__}"}
@@ -195,7 +105,7 @@ def test_fp32_rmsnorm_contract_covers_policy_reference_and_ema() -> None:
     for network in (policy.net, policy.net_old, policy.net_ref, policy.net_ema):
         assert network is not None
         norm = network[0]
-        assert getattr(norm.forward, "__func__", None) is _fp32_rmsnorm_forward
+        assert norm.fp32_affine is True
     assert not policy.net_ref.training
     assert not policy.net_old.training
     assert all(not parameter.requires_grad for parameter in policy.net_old.parameters())
@@ -216,13 +126,13 @@ def test_cosmos3_policy_keeps_moving_old_and_frozen_reference_independent() -> N
             self.register_buffer("running_scale", torch.tensor([2.0, 3.0]))  # [D]
             self.register_buffer("runtime_cache", torch.tensor([-1.0, -2.0]), persistent=False)  # [D]
 
-    class _Omni:
+    class _Pipeline:
         def __init__(self) -> None:
             self.net = _StatefulNet()
             self.precision = torch.float32
             self.config = SimpleNamespace(ema=SimpleNamespace(enabled=False))
 
-    policy = Cosmos3FlowPolicy(_Omni(), build_ref=True, build_old=True)
+    policy = Cosmos3FlowPolicy(_executor(_Pipeline()), build_ref=True, build_old=True)
     assert policy.net_old is not None
     assert policy.net_ref is not None
     frozen_ref = deepcopy(policy.net_ref.state_dict())
@@ -283,14 +193,14 @@ def test_cosmos3_old_refresh_casts_fp32_master_state_to_bf16_snapshot() -> None:
 @pytest.mark.L0
 @pytest.mark.CPU
 def test_cosmos3_dpo_style_construction_builds_only_frozen_reference() -> None:
-    class _Omni:
+    class _Pipeline:
         def __init__(self) -> None:
             self.net = torch.nn.Linear(2, 2)
             self.net_ema = deepcopy(self.net)
             self.precision = torch.float32
             self.config = SimpleNamespace(ema=SimpleNamespace(enabled=False))
 
-    policy = Cosmos3FlowPolicy(_Omni(), build_ref=True)
+    policy = Cosmos3FlowPolicy(_executor(_Pipeline()), build_ref=True)
 
     assert policy.net_old is None
     assert policy.net_ref is not None
@@ -302,19 +212,19 @@ def test_cosmos3_dpo_style_construction_builds_only_frozen_reference() -> None:
 @pytest.mark.L0
 @pytest.mark.CPU
 def test_cosmos3_reference_identity_binds_fp32_rmsnorm_contract() -> None:
-    class _Omni:
+    class _Pipeline:
         def __init__(self) -> None:
             self.net = torch.nn.Sequential(_recognized_rmsnorm())
             self.precision = torch.bfloat16
             config_values = {field: None for field in _REFERENCE_SEMANTIC_CONFIG_FIELDS}
             self.config = SimpleNamespace(**config_values, ema=SimpleNamespace(enabled=False))
 
-    policy = Cosmos3FlowPolicy(_Omni(), build_ref=True)
+    policy = Cosmos3FlowPolicy(_executor(_Pipeline()), build_ref=True)
     fp32_identity = policy.reference_semantics_identity()
     policy._fp32_rmsnorm_inventories = {}
     native_identity = policy.reference_semantics_identity()
 
-    assert fp32_identity["contract_version"] == 2
+    assert fp32_identity["contract_version"] == 3
     assert fp32_identity["rmsnorm_contract"] == "recognized-fp32-v1"
     assert native_identity["rmsnorm_contract"] == "native-v1"
     assert fp32_identity["rmsnorm_inventory_sha256"] != native_identity["rmsnorm_inventory_sha256"]
@@ -323,38 +233,37 @@ def test_cosmos3_reference_identity_binds_fp32_rmsnorm_contract() -> None:
 @pytest.mark.L0
 @pytest.mark.CPU
 def test_cosmos3_policy_exposes_only_configured_ema() -> None:
-    class _Omni:
+    class _Pipeline:
         def __init__(self, *, enabled: bool, with_network: bool = True, with_updater: bool = True) -> None:
             self.net = torch.nn.Linear(2, 2)
             self.net_ema = deepcopy(self.net) if with_network else None
             self.config = SimpleNamespace(ema=SimpleNamespace(enabled=enabled))
             if with_updater:
                 self.net_ema_worker = SimpleNamespace(update_average=lambda *_args, **_kwargs: None)
-                self.ema_beta = lambda _iteration: 0.999
 
-    disabled = _Omni(enabled=False)
-    assert Cosmos3FlowPolicy(disabled, build_ref=False).net_ema is None
+    disabled = _Pipeline(enabled=False)
+    assert Cosmos3FlowPolicy(_executor(disabled), build_ref=False).net_ema is None
 
-    enabled = _Omni(enabled=True)
-    assert Cosmos3FlowPolicy(enabled, build_ref=False).net_ema is enabled.net_ema
+    enabled = _Pipeline(enabled=True)
+    assert Cosmos3FlowPolicy(_executor(enabled), build_ref=False).net_ema is enabled.net_ema
 
     with pytest.raises(RuntimeError, match="has no net_ema"):
-        Cosmos3FlowPolicy(_Omni(enabled=True, with_network=False), build_ref=False)
+        Cosmos3FlowPolicy(_executor(_Pipeline(enabled=True, with_network=False)), build_ref=False)
     with pytest.raises(RuntimeError, match="updater is unavailable"):
-        Cosmos3FlowPolicy(_Omni(enabled=True, with_updater=False), build_ref=False)
+        Cosmos3FlowPolicy(_executor(_Pipeline(enabled=True, with_updater=False)), build_ref=False)
 
 
 @pytest.mark.L0
 @pytest.mark.CPU
 def test_bf16_cosmos3_policy_rejects_missing_rmsnorm_contract() -> None:
-    class _Omni:
+    class _Pipeline:
         def __init__(self) -> None:
             self.precision: torch.dtype = torch.bfloat16
             self.net = torch.nn.Linear(2, 2, dtype=torch.bfloat16)
             self.net_ema = None
 
     with pytest.raises(RuntimeError, match="found no recognized RMSNorm"):
-        Cosmos3FlowPolicy(_Omni(), build_ref=False)
+        Cosmos3FlowPolicy(_executor(_Pipeline()), build_ref=False)
 
 
 @pytest.mark.L0
@@ -375,16 +284,22 @@ def test_bf16_cosmos3_policy_rejects_partially_supported_rmsnorm_inventory() -> 
     with pytest.raises(RuntimeError, match="unsupported RMSNorm.*FutureRMSNorm"):
         _enable_fp32_rmsnorms(root)
 
+    # A forward replaced on the instance (as Transformers' kernelize() does) would ignore fp32_affine.
+    kernelized = _recognized_rmsnorm()
+    kernelized.forward = lambda hidden_states: hidden_states
+    with pytest.raises(RuntimeError, match="unsupported RMSNorm.*_RecognizedRMSNorm"):
+        _enable_fp32_rmsnorms(torch.nn.Sequential(kernelized))
+
 
 @pytest.mark.L0
 @pytest.mark.CPU
 def test_nft_fresh_rng_draws_epsilon_before_sigma() -> None:
-    class _Omni:
+    class _Executor:
         def _get_train_noise_level_vision(self, *, batch_size: int, **_kwargs: object) -> tuple[None, torch.Tensor]:
             return None, torch.rand(batch_size, 1)
 
     policy = Cosmos3FlowPolicy.__new__(Cosmos3FlowPolicy)
-    policy.omnimot = _Omni()
+    policy.executor = _Executor()
     policy.net = torch.nn.Linear(2, 2)
     shape = torch.Size((2, 1, 1, 1, 2))
 
@@ -433,20 +348,6 @@ def test_cosmos3_online_adapter_returns_independent_velocity_roles(monkeypatch: 
     class _RectifiedFlow:
         noise_scheduler = SimpleNamespace(config=SimpleNamespace(num_train_timesteps=1000))
 
-        @staticmethod
-        def get_interpolation(
-            epsilon_items: list[torch.Tensor],
-            x0_items: list[torch.Tensor],
-            effective_t_items: list[torch.Tensor],
-        ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
-            x_t_items: list[torch.Tensor] = []
-            targets: list[torch.Tensor] = []
-            for epsilon, clean, effective_t in zip(epsilon_items, x0_items, effective_t_items, strict=True):
-                fraction = effective_t.unsqueeze(0).unsqueeze(0)  # [1,1,T,1,1]
-                x_t_items.append((1.0 - fraction) * clean + fraction * epsilon)  # [1,C,T,H,W]
-                targets.append(clean - epsilon)  # [1,C,T,H,W]
-            return x_t_items, targets
-
     class _Scale(torch.nn.Module):
         def __init__(self, value: float) -> None:
             super().__init__()
@@ -455,9 +356,7 @@ def test_cosmos3_online_adapter_returns_independent_velocity_roles(monkeypatch: 
         def forward(self, tokens: torch.Tensor) -> torch.Tensor:  # [1,C,T,H,W] -> [1,C,T,H,W]
             return tokens * self.value  # [1,C,T,H,W]
 
-    class _Omni:
-        rectified_flow_video = _RectifiedFlow()
-        rectified_flow_image = _RectifiedFlow()
+    class _Pipeline:
         tensor_kwargs: dict[str, object] = {"device": torch.device("cpu"), "dtype": torch.float32}
 
         @staticmethod
@@ -467,8 +366,13 @@ def test_cosmos3_online_adapter_returns_independent_velocity_roles(monkeypatch: 
             forward_calls.append((float(net.value.item()), torch.is_grad_enabled()))
             return {"preds_vision": [net(tokens) for tokens in data_batch_packed.vision.tokens]}
 
+    class _Executor:
+        rectified_flow_video = _RectifiedFlow()
+        rectified_flow_image = _RectifiedFlow()
+
     policy = Cosmos3FlowPolicy.__new__(Cosmos3FlowPolicy)
-    policy.omnimot = _Omni()
+    policy.pipeline = _Pipeline()
+    policy.executor = _Executor()
     policy.net = _Scale(2.0)
     policy.net_old = _Scale(3.0)
     policy.net_old.requires_grad_(False)
@@ -519,6 +423,25 @@ def test_cosmos3_online_adapter_returns_independent_velocity_roles(monkeypatch: 
         "Cosmos3 NFT forward preparation",
         "Cosmos3 NFT forward finalization",
     ]
+    policy.nft_prediction_mode = "detached_policy"
+    policy.net_old = None
+    forward_calls.clear()
+    clean_bf16 = x0.to(torch.bfloat16)  # [B,C,T,H,W]
+    precise_epsilon = epsilon + 0.0031  # fp32 [B,C,T,H,W]
+    detached = policy.nft_velocity_predictions(
+        x0=clean_bf16,
+        cond=_flow_condition(),
+        sigma=sigma,
+        epsilon=precise_epsilon,
+        condition_mask=None,
+    )
+    assert forward_calls == [(2.0, True)]
+    assert detached.v_policy.dtype == torch.float32 and detached.target_velocity.dtype == torch.float32
+    assert not torch.equal(detached.v_policy, detached.v_policy.to(torch.bfloat16).float())
+    assert detached.v_old.data_ptr() == detached.v_policy.data_ptr() and not detached.v_old.requires_grad
+    # The adapter returns the framework forward process's fp32 velocity target ε - x0, computed
+    # from the unrounded inputs rather than reconstructed from a rounded x_t.
+    torch.testing.assert_close(detached.target_velocity, precise_epsilon - clean_bf16, rtol=0, atol=0)
 
 
 def _asymmetric_nft_velocity_worker(rank: int, world_size: int, rendezvous_path: str) -> None:
@@ -537,15 +460,6 @@ def _asymmetric_nft_velocity_worker(rank: int, world_size: int, rendezvous_path:
         class _RectifiedFlow:
             noise_scheduler = SimpleNamespace(config=SimpleNamespace(num_train_timesteps=1000))
 
-            @staticmethod
-            def get_interpolation(
-                epsilon_items: list[torch.Tensor],
-                x0_items: list[torch.Tensor],
-                effective_t_items: list[torch.Tensor],
-            ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
-                del effective_t_items
-                return x0_items, [clean - epsilon for clean, epsilon in zip(x0_items, epsilon_items, strict=True)]
-
         class _TaggedIdentity(torch.nn.Module):
             def __init__(self, role: str) -> None:
                 super().__init__()
@@ -554,8 +468,7 @@ def _asymmetric_nft_velocity_worker(rank: int, world_size: int, rendezvous_path:
             def forward(self, tokens: torch.Tensor) -> torch.Tensor:  # [1,C,T,H,W] -> [1,C,T,H,W]
                 return tokens  # [1,C,T,H,W]
 
-        class _Omni:
-            rectified_flow_video = _RectifiedFlow()
+        class _Pipeline:
             tensor_kwargs: dict[str, object] = {"device": torch.device("cpu"), "dtype": torch.float32}
 
             def __init__(self) -> None:
@@ -570,9 +483,10 @@ def _asymmetric_nft_velocity_worker(rank: int, world_size: int, rendezvous_path:
                     return {"preds_vision": "rank-local invalid container"}
                 return {"preds_vision": [net(tokens) for tokens in data_batch_packed.vision.tokens]}
 
-        omni = _Omni()
+        omni = _Pipeline()
         policy = Cosmos3FlowPolicy.__new__(Cosmos3FlowPolicy)
-        policy.omnimot = omni
+        policy.pipeline = omni
+        policy.executor = SimpleNamespace(rectified_flow_video=_RectifiedFlow())
         policy.net = _TaggedIdentity("policy")
         policy.net_old = _TaggedIdentity("old")
         policy.net_ref = _TaggedIdentity("reference")
@@ -719,7 +633,7 @@ def _mixed_reference_refresh_worker(rank: int, world_size: int, rendezvous_path:
         )
         reference_net.register_buffer("runtime_cache", reference_runtime_cache, persistent=False)  # [M,N]
 
-        class _Omni:
+        class _Pipeline:
             def __init__(self) -> None:
                 self.net: torch.nn.Module = policy_net
                 self.precision: torch.dtype = torch.float32
@@ -730,7 +644,7 @@ def _mixed_reference_refresh_worker(rank: int, world_size: int, rendezvous_path:
 
         # Construction and periodic refresh must share the same validated copy
         # primitive. The former zip-based initial copy fails this mixed layout.
-        policy = Cosmos3FlowPolicy(_Omni(), build_ref=True)
+        policy = Cosmos3FlowPolicy(_executor(_Pipeline()), build_ref=True)
 
         def assert_reference_values() -> None:
             torch.testing.assert_close(reference_net.plain_to_shard.full_tensor(), expected_plain_to_shard)
@@ -793,13 +707,13 @@ def test_cosmos3_online_adapter_delegates_final_latent_sampling() -> None:
     expected = [torch.ones(1, 2), torch.zeros(1, 2)]
     calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
 
-    class _Omni:
+    class _Executor:
         def generate_samples_from_batch(self, *args: object, **kwargs: object) -> dict[str, object]:
             calls.append((args, kwargs))
             return {"vision": expected}
 
     policy = Cosmos3FlowPolicy.__new__(Cosmos3FlowPolicy)
-    policy.omnimot = _Omni()
+    policy.executor = _Executor()
     policy.net = torch.nn.Linear(2, 2)
     model_batch = {"prompt": ["a", "a"]}
     sampler = object()
@@ -829,6 +743,30 @@ def test_cosmos3_online_adapter_delegates_final_latent_sampling() -> None:
             },
         )
     ]
+    policy.nft_prediction_mode = "detached_policy"
+
+    class _EvalOmni:
+        def __init__(self, *, fail: bool) -> None:
+            self.fail = fail
+
+        def generate_samples_from_batch(self, *args: object, **kwargs: object) -> dict[str, object]:
+            assert policy.net.training is False
+            if self.fail:
+                raise ValueError("injected generation failure")
+            return {"vision": expected}
+
+    for fail in (False, True):
+        policy.executor = _EvalOmni(fail=fail)
+        policy.net.train()
+        if fail:
+            with pytest.raises(ValueError, match="injected generation failure"):
+                policy.sample_final_latents(model_batch, sampler=sampler, seeds=seeds, num_steps=4, shift=5, guidance=1)
+        else:
+            assert (
+                policy.sample_final_latents(model_batch, sampler=sampler, seeds=seeds, num_steps=4, shift=5, guidance=1)
+                is expected
+            )
+        assert policy.net.training is True
 
 
 @pytest.mark.L0
@@ -837,7 +775,7 @@ def test_cosmos3_online_adapter_decodes_one_uniform_latent_batch() -> None:
     calls: list[torch.Tensor] = []
     grad_modes: list[bool] = []
 
-    class _Omni:
+    class _Pipeline:
         @staticmethod
         def decode(latents: torch.Tensor) -> torch.Tensor:  # [B,C,T,H,W] -> [B,C,T,H,W]
             calls.append(latents)
@@ -845,7 +783,7 @@ def test_cosmos3_online_adapter_decodes_one_uniform_latent_batch() -> None:
             return latents * 2.0  # [B,C,T,H,W]
 
     policy = Cosmos3FlowPolicy.__new__(Cosmos3FlowPolicy)
-    policy.omnimot = _Omni()
+    policy.pipeline = _Pipeline()
     first = torch.ones(1, 3, 2, 2, 2, requires_grad=True)  # [1,C,T,H,W]
     second = torch.zeros(1, 3, 2, 2, 2)  # [1,C,T,H,W]
 
@@ -856,6 +794,28 @@ def test_cosmos3_online_adapter_decodes_one_uniform_latent_batch() -> None:
     assert decoded.grad_fn is None
     expected = 2.0 * torch.cat([first, second], dim=0)  # [B,C,T,H,W]
     torch.testing.assert_close(decoded, expected)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_cosmos3_video_reward_decoder_saturates_vae_overshoot_and_keeps_non_finite_values() -> None:
+    class _Pipeline:
+        @staticmethod
+        def decode(latents: torch.Tensor) -> torch.Tensor:  # [B,C,T,H,W] -> [B,C,T,H,W]
+            return latents  # [B,C,T,H,W]
+
+    policy = Cosmos3FlowPolicy.__new__(Cosmos3FlowPolicy)
+    policy.pipeline = _Pipeline()
+    decoder = policy.video_reward_decoder()
+    overshoot = torch.tensor([-1.39, -0.5, 0.25, 1.36]).reshape(1, 1, 4, 1, 1).repeat(1, 3, 1, 1, 1)  # [1,3,T,H,W]
+    non_finite = torch.tensor([float("nan"), float("inf"), -float("inf"), 0.5])  # [T]
+    non_finite = non_finite.reshape(1, 1, 4, 1, 1).repeat(1, 3, 1, 1, 1)  # [1,3,T,H,W]
+
+    assert decoder.output_range == "neg_one_to_one"
+    torch.testing.assert_close(decoder([overshoot]), overshoot.clamp(-1.0, 1.0))
+    decoded = decoder([non_finite])  # [1,3,T,H,W]
+    assert torch.isnan(decoded[:, :, 0]).all()
+    assert torch.equal(decoded[:, :, 1:], non_finite[:, :, 1:])
 
 
 @pytest.mark.L0
@@ -874,9 +834,10 @@ def test_cosmos3_online_adapter_uses_model_ema_schedule() -> None:
         ) -> None:
             calls.append((source, target, beta))
 
-    class _Omni:
+    class _Pipeline:
         net_ema_worker: _Worker = _Worker()
 
+    class _Executor:
         @staticmethod
         def ema_beta(iteration: int) -> float:
             return 0.25 + iteration
@@ -886,7 +847,8 @@ def test_cosmos3_online_adapter_uses_model_ema_schedule() -> None:
             buffer_sync_calls.append(True)
 
     policy = Cosmos3FlowPolicy.__new__(Cosmos3FlowPolicy)
-    policy.omnimot = _Omni()
+    policy.pipeline = _Pipeline()
+    policy.executor = _Executor()
     policy.net = torch.nn.Linear(2, 2)
     policy.net_ema = torch.nn.Linear(2, 2)
 

@@ -1832,7 +1832,7 @@ class TeacherForcingMemoryState(KVCacheTrainMemoryState):
     ) -> None:
         """Reuse detached, selected clean sensor K/V without running the clean pass.
 
-        This is the maskless multiview replay path: text and controls are still
+        This is the cuDNN multiview replay path: text and controls are still
         recomputed with gradients in the full-prefix noisy forward.
         """
         if self.selected_clean_gen_token_indexes is None or self.target_only_no_text_pass2:
@@ -2062,7 +2062,7 @@ class TeacherForcingMemoryState(KVCacheTrainMemoryState):
 
 @dataclass
 class JointARMemoryValue(MemoryValue):
-    """Read-only sensor K/V for joint maskless AR."""
+    """Read-only sensor K/V for joint cuDNN-replay AR."""
 
     cached_gen_k: torch.Tensor | None  # [1,S,H_kv/CP,D] or None before the first clean-chunk cache write
     cached_gen_v: torch.Tensor | None  # [1,S,H_kv/CP,D] or None before the first clean-chunk cache write
@@ -2125,7 +2125,7 @@ class JointChunkMemory(MemoryState):
 
 @dataclass
 class MultiviewARMemoryValue(MemoryValue):
-    """Read-only fixed-capacity K/V suffix for Flex or maskless multiview AR inference."""
+    """Read-only fixed-capacity K/V suffix for Flex or cuDNN multiview AR inference."""
 
     cached_gen_k: torch.Tensor | None  # [1,S_memory,H_kv,D] or None during prefill
     cached_gen_v: torch.Tensor | None  # [1,S_memory,H_kv,D] or None during prefill

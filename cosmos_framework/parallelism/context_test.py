@@ -504,3 +504,27 @@ def test_ensure_world_communicator_skips_single_rank(monkeypatch: pytest.MonkeyP
     distributed.ensure_world_communicator()
 
     all_reduce.assert_not_called()
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_pre_destroy_hooks_run_once_in_order_before_the_process_group_goes(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[str] = []
+    monkeypatch.setattr(distributed, "_PRE_DESTROY_HOOKS", [])
+    monkeypatch.setattr(distributed.dist, "is_available", lambda: True)
+    monkeypatch.setattr(distributed.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(distributed.dist, "destroy_process_group", lambda: events.append("destroy"))
+
+    def first() -> None:
+        events.append("first")
+
+    def second() -> None:
+        events.append("second")
+
+    distributed.register_pre_destroy_hook(first)
+    distributed.register_pre_destroy_hook(second)
+    distributed.register_pre_destroy_hook(first)  # duplicate registration is ignored
+    distributed.destroy_process_group()
+    assert events == ["first", "second", "destroy"]
+    distributed.destroy_process_group()  # hooks were consumed by the first teardown
+    assert events == ["first", "second", "destroy", "destroy"]

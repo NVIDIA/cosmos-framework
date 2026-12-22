@@ -112,6 +112,8 @@ class _Consumer:
                 self.peer.reject(observation)
         except Exception as error:
             self.retained_error = error
+        else:
+            raise AssertionError("expected a new injected peer rejection, not a retained error from the previous mode")
         finally:
             values, observation = None, None
         gc.collect()
@@ -128,12 +130,9 @@ def _setup(names: tuple[str, ...]) -> dict:
 
 @pytest.mark.L1
 @pytest.mark.CPU
-@pytest.mark.parametrize(
-    ("asynchronous", "topology"),
-    [(False, "local"), (True, "colocated"), (False, "separate"), (True, "separate")],
-)
+@pytest.mark.parametrize("topology", ["local", "colocated", "separate"])
 def test_bound_peers_preserve_bulk_and_actor_alignment(
-    topology: str, asynchronous: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    topology: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import ray
 
@@ -159,30 +158,37 @@ def test_bound_peers_preserve_bulk_and_actor_alignment(
         )
         resolve_all(consumer.bind_peer(producer))
         initial_states = resolve_all(producer.bulk_state())
-        result = consumer.exercise(asynchronous=asynchronous)
-        if topology != "local":
-            ray.get(list(result._refs.values()), timeout=30)
-        rows = resolve_all(result)
-        assert {row["replica"] for row in rows} == set(range(replicas))
-        assert all((row["producer_pid"] == row["consumer_pid"]) == (topology != "separate") for row in rows)
-        assert all(row["same_storage"] == (topology != "separate") for row in rows)
-        assert all(row["live_bulk"] == 0 for row in rows)
-        states = resolve_all(producer.bulk_state())
-        for (initial_live, initial_fetches), (live, fetches) in zip(initial_states, states, strict=True):
-            assert live == initial_live
-            assert (fetches > initial_fetches) == (topology == "separate")
-        if topology != "local":
-            values = torch.arange(1024, dtype=torch.float32)
-            payload = producer.transform(ObsBundle(representations={"values": values}))
-            forwarded = resolve_all(consumer.forward(payload, producer))
-            assert forwarded == [float((values + replica + 1).sum()) for replica in range(replicas)]
-        with pytest.raises(Exception, match="injected peer failure"):
-            resolve_all(consumer.fail(asynchronous=asynchronous))
-        assert [live for live, _ in resolve_all(producer.bulk_state())] == [live for live, _ in initial_states]
-        if topology == "separate":
-            failures = resolve_all(consumer.reject_and_retain(asynchronous=asynchronous))
-            assert all("injected rejection before bulk consumption" in row["error"] for row in failures)
-            assert all(row["source_released"] and row["live_bulk"] == 0 for row in failures)
+        # Both remote call modes use the same fresh actors, but each must return
+        # to the original live-bulk baseline; a leak cannot become the next baseline.
+        modes = (False, True) if topology == "separate" else (topology == "colocated",)
+        for asynchronous in modes:
+            before_mode = resolve_all(producer.bulk_state())
+            result = consumer.exercise(asynchronous=asynchronous)
+            if topology != "local":
+                ray.get(list(result._refs.values()), timeout=30)
+            rows = resolve_all(result)
+            assert {row["replica"] for row in rows} == set(range(replicas))
+            assert all((row["producer_pid"] == row["consumer_pid"]) == (topology != "separate") for row in rows)
+            assert all(row["same_storage"] == (topology != "separate") for row in rows)
+            assert all(row["live_bulk"] == 0 for row in rows)
+            states = resolve_all(producer.bulk_state())
+            for (initial_live, _), (_, initial_fetches), (live, fetches) in zip(
+                initial_states, before_mode, states, strict=True
+            ):
+                assert live == initial_live
+                assert (fetches > initial_fetches) == (topology == "separate")
+            if topology != "local":
+                values = torch.arange(1024, dtype=torch.float32)  # [1024]
+                payload = producer.transform(ObsBundle(representations={"values": values}))
+                forwarded = resolve_all(consumer.forward(payload, producer))
+                assert forwarded == [float((values + replica + 1).sum()) for replica in range(replicas)]
+            with pytest.raises(Exception, match="injected peer failure"):
+                resolve_all(consumer.fail(asynchronous=asynchronous))
+            assert [live for live, _ in resolve_all(producer.bulk_state())] == [live for live, _ in initial_states]
+            if topology == "separate":
+                failures = resolve_all(consumer.reject_and_retain(asynchronous=asynchronous))
+                assert all("injected rejection before bulk consumption" in row["error"] for row in failures)
+                assert all(row["source_released"] and row["live_bulk"] == 0 for row in failures)
     finally:
         if topology != "local":
             ray.shutdown()

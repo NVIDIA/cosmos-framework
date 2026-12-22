@@ -10,7 +10,11 @@ from typing import Any
 import torch
 import torch.distributed as dist
 import torch.utils.data
-import wandb
+
+try:
+    import wandb
+except ImportError:
+    wandb = None  # type: ignore[assignment]
 from einops import rearrange
 
 from cosmos_framework.callbacks.interactive.wandb_log_base import WandBCallback as WandBCallbackBase

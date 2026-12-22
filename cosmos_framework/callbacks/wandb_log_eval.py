@@ -9,7 +9,11 @@ from typing import Tuple
 import torch
 import torch.distributed as dist
 import torch.utils.data
-import wandb
+
+try:
+    import wandb
+except ImportError:
+    wandb = None  # type: ignore[assignment]
 
 from cosmos_framework.callbacks.base import Callback
 from cosmos_framework.parallelism import context as distributed

@@ -136,7 +136,11 @@ def test_background_cleanup_collects_once_after_releasing_mapped_state(
         monkeypatch.setenv("LOCAL_RANK", "0")
         monkeypatch.setenv("RANK", "0")
         monkeypatch.setenv("WORLD_SIZE", "1")
-        monkeypatch.setattr(torch.cuda, "set_device", lambda *_: None)
+
+        def no_cuda_device(*_: object) -> None:
+            raise AssertionError("The CPU checkpoint writer must not initialize a CUDA device")
+
+        monkeypatch.setattr(torch.cuda, "set_device", no_cuda_device)
         monkeypatch.setattr(dcp_module, "build_background_store", lambda *_: None)
         monkeypatch.setattr(dist, "init_process_group", lambda **_: None)
         monkeypatch.setattr(dist, "destroy_process_group", lambda: None)

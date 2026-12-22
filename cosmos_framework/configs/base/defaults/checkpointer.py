@@ -42,7 +42,7 @@ s3_east2_object_store = config.ObjectStoreConfig(
 
 gcp_object_store = config.ObjectStoreConfig(
     enabled=True,
-    credentials="credentials/gcp_checkpoint.secret",
+    credentials="credentials/<credential>.secret",
     bucket="bucket",
 )
 

@@ -3,12 +3,20 @@
 
 """Packed-sequence and conditioning views used across component boundaries."""
 
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
 
 import torch
 
 RawBatch = dict[str, Any]
 PreparedBatch = dict[str, Any]
+
+
+class SampleCameraPoses(NamedTuple):
+    caption: torch.Tensor  # [4,4]
+    views: torch.Tensor  # [V,4,4] in vision-item (camera-major view) order
+    streams: torch.Tensor  # [S,4,4] in action-block order
+    lidar: torch.Tensor | None = None  # [1,4,4]
+    radar: torch.Tensor | None = None  # [1,4,4]
 
 
 class ModalityDataPort(Protocol):
@@ -71,6 +79,10 @@ class PackedSequencePort(Protocol):
     vision_view_ids: list[torch.Tensor] | None
     sample_has_sensor_layout: list[bool] | None
     rotary_cape_poses_per_sample: list[torch.Tensor] | None  # each [V + has_lidar,4,4]
+    # Per sample, the mount view of each action stream (data/generator/conditioning/action_stream_views.py).
+    action_stream_views: list[tuple[int, ...]] | None
+    # Per sample, its camera start poses for pose CaPE (data/generator/conditioning/camera_pose_sets.py).
+    camera_pose_sets: list[SampleCameraPoses | None] | None
 
     @property
     def vision(self) -> ModalityDataPort | None: ...

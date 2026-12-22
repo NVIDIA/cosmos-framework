@@ -91,6 +91,24 @@ def _check_overlapping_parameter_updates(mesh: DeviceMesh) -> None:
                 )  # local [2,2]
 
 
+def _check_graph_kept_across_a_step_is_rejected(mesh: DeviceMesh) -> None:
+    """Backward through a graph that saved a sharded parameter fails once a step has changed that parameter.
+
+    The step writes the parameter through its local shard; without advancing the sharded tensor's own version,
+    backward would differentiate through the updated weight without an error.
+    """
+    placements = (Replicate(), Shard(0))
+    generator = torch.Generator().manual_seed(7)
+    weight = torch.nn.Parameter(distribute_tensor(torch.randn(6, 4, generator=generator), mesh, placements))  # [6,4]
+    with torch.enable_grad():
+        loss = (weight * weight).sum()  # []
+    weight.grad = distribute_tensor(torch.randn(6, 4, generator=generator), mesh, placements)  # [6,4]
+    AdamH([weight], lr=0.1).step()
+    weight.grad = None
+    with torch.enable_grad(), pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        loss.backward()
+
+
 @torch.no_grad()
 def _check_batched_router_norms(rank: int, rendezvous_uri: str) -> None:
     dist.init_process_group(
@@ -128,8 +146,9 @@ def _check_batched_router_norms(rank: int, rendezvous_uri: str) -> None:
             with CommDebugMode() as comm:
                 candidate.step()
             # Each pair takes two reductions. Allow one setup reduction per mesh axis on the first step.
-            # The missing gradient on step 2 leaves one singleton (three reductions).
-            limit = (4 + mesh.ndim, 5, 4)[step]
+            # The missing gradient on step 2 leaves one singleton, which also packs its weight and
+            # direction norms into one reduction (two reductions).
+            limit = (4 + mesh.ndim, 4, 4)[step]
             count = comm.get_total_counts()
             assert 0 < count <= limit, f"update {step + 1}: expected at most {limit} collectives, got {count}"
             reference.step()
@@ -141,6 +160,7 @@ def _check_batched_router_norms(rank: int, rendezvous_uri: str) -> None:
                     torch.testing.assert_close(actual[key].full_tensor(), expected[key], rtol=1e-5, atol=0)  # [R,4]
         _check_packed_and_singleton_cancelled_step()
         _check_overlapping_parameter_updates(mesh)
+        _check_graph_kept_across_a_step_is_rejected(mesh)
     finally:
         dist.destroy_process_group()
 

@@ -8,6 +8,7 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+from torch.autograd.function import once_differentiable
 
 from cosmos_framework.posttrain.algorithm.primitives.objective import (
     OBJECTIVE_WEIGHT_SUM,
@@ -23,12 +24,15 @@ from cosmos_framework.posttrain.algorithm.primitives.policy_forward import (
 )
 from cosmos_framework.posttrain.config.sft import SFT_SERVE_CONTRACT_DEFAULT, SFT_SERVE_CONTRACTS
 from cosmos_framework.posttrain.data.packer.base import DataPacker, PackerSemanticsIdentity
-from cosmos_framework.posttrain.model.protocol import LoadBalancingPolicy
-from cosmos_framework.posttrain.schema import SFTTarget, Trajectory
+from cosmos_framework.posttrain.model.protocol import FusedCrossEntropyPolicy, LoadBalancingPolicy
+from cosmos_framework.posttrain.schema import RecordedSFTTarget, SFTTarget, Trajectory
 from cosmos_framework.posttrain.utils.dist import rank_sum_count, run_rank_converged, world_size_or_1
 from cosmos_framework.posttrain.utils.identity import normalize_json_dict
 
 _IGNORE_LABEL = -100
+# Bound each FP32 token-by-vocabulary work tensor independently of the model's vocabulary.
+# CE may hold several such tensors; this is not a bound on total loss/model memory.
+_CE_CHUNK_BYTES = 256 * 1024 * 1024
 _METRIC_ADAPTER = MetricAdapter(
     internal_prefix="sft_",
     names={
@@ -77,6 +81,62 @@ def load_balancing_loss(per_layer: list[Any], *, coeff: float, method: str) -> t
     return lbl * float(coeff), (shares.max() * num_experts).detach()  # [], []
 
 
+class _MaskedCrossEntropy(torch.autograd.Function):
+    """First-order FP32 CE with chunk-local recomputation and one dense logits gradient.
+
+    Saving the original logits does not copy them. No selected logits or softmax buffers survive
+    forward. Backward writes disjoint supervised positions into one zero-initialized buffer rather
+    than asking indexing autograd to allocate and add a full [B,L,V] gradient for every chunk.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any, logits: torch.Tensor, positions: torch.Tensor, targets: torch.Tensor, chunk_size: int
+    ) -> torch.Tensor:  # [B,L,V], [N,2], [N] -> [N]
+        ctx.chunk_size = chunk_size
+        ctx.save_for_backward(logits, positions, targets)
+        losses = torch.empty(targets.shape, dtype=torch.float32, device=logits.device)  # [N]
+        for start in range(0, targets.numel(), chunk_size):
+            part = positions[start : start + chunk_size]  # [C,2]
+            selected = logits[part[:, 0], part[:, 1]].float()  # [C,V]
+            losses[start : start + chunk_size] = F.cross_entropy(
+                selected, targets[start : start + chunk_size], reduction="none"
+            )
+        return losses
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx: Any, grad_losses: torch.Tensor) -> tuple[torch.Tensor, None, None, None]:  # [N]
+        logits, positions, targets = ctx.saved_tensors
+        grad_logits = torch.zeros_like(logits, memory_format=torch.contiguous_format)  # [B,L,V]
+        for start in range(0, targets.numel(), ctx.chunk_size):
+            part = positions[start : start + ctx.chunk_size]  # [C,2]
+            ids = targets[start : start + ctx.chunk_size]  # [C]
+            upstream = grad_losses[start : start + ctx.chunk_size].float()  # [C]
+            selected = logits[part[:, 0], part[:, 1]].float()  # [C,V]
+            gradient = torch.log_softmax(selected, dim=-1).exp_()  # [C,V]
+            gradient.mul_(upstream[:, None])
+            gradient[torch.arange(ids.numel(), device=ids.device), ids] -= upstream
+            grad_logits[part[:, 0], part[:, 1]] = gradient.to(logits.dtype)
+        return grad_logits, None, None, None
+
+
+def _masked_cross_entropy(
+    logits: torch.Tensor, labels: torch.Tensor, valid: torch.Tensor
+) -> torch.Tensor:  # [B,L,V], [B,L-1], [B,L-1] -> [N]
+    """FP32 causal CE; only local loss work is recomputed, never model forwards.
+
+    Each FP32 work tensor fits the byte budget unless a single vocabulary row exceeds it.
+    Chunking is model-independent and leaves the objective's weighting/identity unchanged.
+    An empty local selection keeps a zero-gradient edge for DP dummy tails.
+    """
+    positions = valid.nonzero()  # [N,2], row-major order matches labels[valid]
+    if positions.shape[0] == 0:
+        return logits[:, :0, 0].reshape(-1).float()
+    chunk_size = max(1, _CE_CHUNK_BYTES // (logits.shape[-1] * torch.float32.itemsize))
+    return _MaskedCrossEntropy.apply(logits, positions, labels[valid], chunk_size)
+
+
 def make_objective(
     packer: DataPacker,
     *,
@@ -84,6 +144,8 @@ def make_objective(
     moe_lbl_coeff: float = 0.0,
     moe_lbl_method: str = "global",
     serve_contract: str = SFT_SERVE_CONTRACT_DEFAULT,
+    ce_backend: str = "logits",
+    fused_ce_chunk_size: int = 1024,
 ) -> Objective:
     """Bind packer masking semantics to masked causal CE (labels are unshifted).
 
@@ -97,6 +159,9 @@ def make_objective(
     of the same forward, read through the model's ``LoadBalancingPolicy`` capability (``model/protocol.py``:
     ``begin_lbl_collection`` before the forward, ``collect_lbl_metadata`` after it); a policy without the
     capability is refused with ``TypeError`` before any forward, and this module imports no model module.
+
+    ``ce_backend="fused"`` obtains the per-row CE sums from the model's ``FusedCrossEntropyPolicy`` capability
+    instead of [B,L,V] logits; the same masking, row weighting, denominator and metrics apply to both backends.
 
     ``{train,val}/loss_avg`` is a LOCAL token mean, weighted by
     ``{train,val}/valid_token_count``. Both valid counts are LOCAL sums, to be summed
@@ -125,6 +190,15 @@ def make_objective(
         raise ValueError(f"SFT moe_lbl_method={moe_lbl_method!r} must be 'local' or 'global'")
     if serve_contract not in SFT_SERVE_CONTRACTS:
         raise ValueError(f"SFT serve_contract={serve_contract!r} must be one of {SFT_SERVE_CONTRACTS}")
+    if ce_backend not in ("logits", "fused"):
+        raise ValueError(f"SFT ce_backend={ce_backend!r} must be 'logits' or 'fused'")
+    if type(fused_ce_chunk_size) is not int or fused_ce_chunk_size < 1:
+        raise ValueError(f"SFT fused_ce_chunk_size={fused_ce_chunk_size!r} must be an integer >= 1")
+    fused = ce_backend == "fused"
+    if fused and moe_lbl_coeff > 0:
+        raise ValueError(
+            "SFT ce_backend='fused' does not implement MoE load-balancing auxiliary loss; set moe_lbl_coeff=0"
+        )
     ce_exponent, moe_lbl_coeff = float(ce_exponent), float(moe_lbl_coeff)
     weighted = ce_exponent != 0.0
     identity = normalize_json_dict(
@@ -143,6 +217,9 @@ def make_objective(
             # The serve contract the run declared (``rl.serve_contract``): present
             # only when it is not the default, so every existing run's identity is unchanged.
             **({"serve_contract": serve_contract} if serve_contract != SFT_SERVE_CONTRACT_DEFAULT else {}),
+            # Present only for the fused backend, so the default logits identity is unchanged. The chunk size only
+            # reorders rounding, so it stays out: an OOM-ed run may resume with smaller chunks.
+            **({"ce_backend": "fused"} if fused else {}),
             "packer_class": f"{type(packer).__module__}.{type(packer).__qualname__}",
             "packer": packer.validation_semantics_identity(),
         },
@@ -162,8 +239,8 @@ def make_objective(
                 if len(trajectory.transitions) != 1:
                     raise ValueError("SFT requires exactly one transition per trajectory")
                 target = trajectory.transitions[0].targets
-                if not isinstance(target, SFTTarget):
-                    raise TypeError("SFT requires Transition.targets to be an SFTTarget")
+                if not isinstance(target, (SFTTarget, RecordedSFTTarget)):
+                    raise TypeError("SFT requires Transition.targets to be an SFTTarget or RecordedSFTTarget")
                 samples.append(packer.sft_process_sample(target))
             batch = dict(packer.sft_collate_fn(samples, packer.sft_compute_max_len(samples), _IGNORE_LABEL))
             for key in ("input_ids", "labels", "attention_mask"):
@@ -190,6 +267,11 @@ def make_objective(
             valid = (labels[:, 1:] != _IGNORE_LABEL) & attention[:, 1:].bool() & attention[:, :-1].bool() & active
             token_count = int(valid.sum().item())
             sequence_count = int(valid.any(dim=1).sum().item())
+            if fused and not isinstance(model, FusedCrossEntropyPolicy):
+                raise TypeError(
+                    "SFT ce_backend='fused' requires a policy with the FusedCrossEntropyPolicy capability "
+                    f"(model/protocol.py); {type(model).__module__}.{type(model).__qualname__} provides none"
+                )
             net = getattr(model, "net", model)
             device = next(net.parameters()).device
             batch["input_ids"] = input_ids.to(device)  # [B,L]
@@ -224,7 +306,11 @@ def make_objective(
                     "(LoadBalancingPolicy.begin_lbl_collection switched 0 blocks)"
                 )
         # Collective-bearing forwards are not wrapped in a recoverable-error consensus.
-        output = forward_policy(model, net, prepared)
+        if fused:
+            targets = torch.where(valid, labels, torch.full_like(labels, _IGNORE_LABEL))  # [B,L-1]
+            output = model.forward_row_ce(prepared, targets, chunk_size=fused_ce_chunk_size)  # [B]
+        else:
+            output = forward_policy(model, net, prepared)
         lbl_term: torch.Tensor | None = None
         load_max_rel: torch.Tensor | None = None
         if moe_lbl_coeff > 0:
@@ -235,18 +321,23 @@ def make_objective(
             lbl_term, load_max_rel = load_balancing_loss(per_layer, coeff=moe_lbl_coeff, method=moe_lbl_method)
 
         def finalize() -> tuple[torch.Tensor, dict[str, Any]]:
-            logits = policy_logits(output, input_ids, owner="SFT policy")  # [B,L,V]
-            selected_logits = logits[:, :-1][valid].float()  # [N,V]
-            selected_labels = labels[valid]  # [N]
-            # Sum reduction on an empty local selection yields a graph-connected zero.
-            per_token = F.cross_entropy(selected_logits, selected_labels, reduction="none")  # [N]
-            numerator = per_token.sum()  # []
+            if fused:
+                if not isinstance(output, torch.Tensor) or tuple(output.shape) != (valid.shape[0],):
+                    raise ValueError(f"SFT fused CE must return [B] row sums, got {getattr(output, 'shape', output)}")
+                row_sums = output.float()  # [B]; an all-ignored row is a graph-connected zero
+                numerator = row_sums.sum()  # []
+            else:
+                logits = policy_logits(output, input_ids, owner="SFT policy")  # [B,L,V]
+                # Sum reduction on an empty local selection yields a graph-connected zero.
+                per_token = _masked_cross_entropy(logits, labels, valid)  # [N]
+                numerator = per_token.sum()  # []
+                if weighted:
+                    rows = torch.nonzero(valid)[:, 0]  # [N] the row of every selected token, in selection order
+                    row_sums = torch.zeros(valid.shape[0], dtype=per_token.dtype, device=per_token.device).scatter_add(
+                        0, rows, per_token
+                    )  # [B]
             if weighted:
-                rows = torch.nonzero(valid)[:, 0]  # [N] the row of every selected token, in selection order
-                row_sums = torch.zeros(valid.shape[0], dtype=per_token.dtype, device=per_token.device).scatter_add(
-                    0, rows, per_token
-                )  # [B]
-                counts = row_counts.to(per_token.dtype)  # [B]
+                counts = row_counts.to(row_sums.dtype)  # [B]
                 objective_value = (row_sums / counts.clamp(min=1).pow(ce_exponent) * (counts > 0)).sum() / denominator
             else:
                 objective_value = numerator / denominator

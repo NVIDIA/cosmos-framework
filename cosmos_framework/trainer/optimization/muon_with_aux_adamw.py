@@ -309,6 +309,19 @@ class MuonWithAuxAdamW(torch.optim.Optimizer):
         # stacked 3-D MoE experts ([E, M, N] -> orthogonalized per expert slice).
         self.muon_params = [p for p in orthogonalizable if p.ndim == 2]
         self.stacked_muon_params = [p for p in orthogonalizable if p.ndim >= 3]
+        # Muon orthogonalizes whole local expert matrices, so its stacked experts may be sharded on the
+        # expert dim only; expert parallelism with expert FSDP shards their rows as well (DION2 supports
+        # that). The step rejects such a layout; reject it here too, before the model loads.
+        for p in self.stacked_muon_params:
+            if not isinstance(p, DTensor):
+                continue
+            for placement in p.placements:
+                if placement.is_shard() and placement.dim != 0:
+                    raise NotImplementedError(
+                        "MuonWithAuxAdamW orthogonalizes stacked experts sharded on the expert dim (0) only; "
+                        f"got placement {placement} for '{self.param_to_name.get(p, 'unknown')}'. "
+                        "Use Dion2WithAuxAdamW for expert parallelism with expert FSDP."
+                    )
 
         # Sort Muon params by size (largest first) for distributed load balancing
         self.muon_params = sorted(self.muon_params, key=lambda x: x.numel(), reverse=True)

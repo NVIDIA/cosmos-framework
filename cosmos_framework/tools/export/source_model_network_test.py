@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import contextlib
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -311,8 +314,12 @@ def test_radar_weights_stream_to_diffusers(tmp_path: Path, checkpoint_format: st
     )
 
 
-@pytest.mark.parametrize("checkpoint_format", ["dcp", "hf"])
-def test_complementary_kv_stream_to_diffusers(tmp_path: Path, checkpoint_format: str) -> None:
+@pytest.mark.parametrize(
+    ("checkpoint_format", "stream_fragments"),
+    [("dcp", False), ("dcp", True), ("hf", False)],
+    ids=["dcp", "dcp-fragments", "hf"],
+)
+def test_complementary_kv_stream_to_diffusers(tmp_path: Path, checkpoint_format: str, stream_fragments: bool) -> None:
     dtype = torch.bfloat16
     scale = 0.5
     generator = torch.Generator().manual_seed(7)
@@ -341,21 +348,155 @@ def test_complementary_kv_stream_to_diffusers(tmp_path: Path, checkpoint_format:
         save_file({f"model.net.{name}": tensor for name, tensor in state.items()}, checkpoint / "model.safetensors")
 
     output = tmp_path / "diffusers"
-    _stream_transformer_weights(
-        checkpoint_path=checkpoint,
-        output_dir=output,
-        target_state_dict=targets,
-        dtype=dtype,
-        reasoner_path=None,
-        use_ema_weights=True,
-        max_shard_size=1 << 20,
-        max_load_size=1 << 20,
-        gen_kv_delta_rank=2,
-        gen_kv_delta_lambda=scale,
-    )
+    with patch.object(torch.distributed.checkpoint, "load", wraps=torch.distributed.checkpoint.load) as load:
+        _stream_transformer_weights(
+            checkpoint_path=checkpoint,
+            output_dir=output,
+            target_state_dict=targets,
+            dtype=dtype,
+            reasoner_path=None,
+            use_ema_weights=True,
+            max_shard_size=1 << 20,
+            max_load_size=1 << 20,
+            gen_kv_delta_rank=2,
+            gen_kv_delta_lambda=scale,
+            stream_fragments=stream_fragments,
+        )
+    assert load.call_count == (2 if stream_fragments else 1)
     exported = load_file(output / "diffusion_pytorch_model.safetensors")
     assert exported.keys() == expected.keys()
     for name, tensor in exported.items():
         torch.testing.assert_close(torch.nn.functional.linear(inputs, tensor), expected[name], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("indexed", [False, True], ids=["single-file", "indexed"])
+def test_direct_vision_reads_the_flat_export_reasoner_weights(tmp_path: Path, indexed: bool) -> None:
+    name = "model.visual.patch_embed.weight" if indexed else "visual.patch_embed.weight"
+    filename = "model-00001-of-00001.safetensors" if indexed else "model.safetensors"
+    weight = torch.tensor([2.0], dtype=torch.bfloat16)
+    save_file({name: weight, "model.language_model.embed_tokens.weight": torch.ones(1)}, tmp_path / filename)
+    if indexed:
+        (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {name: filename}}))
+    torch.testing.assert_close(converter._load_reasoner_vision_state_dict(tmp_path), {"patch_embed.weight": weight})
+
+
+@pytest.mark.parametrize("stream_fragments", [False, True], ids=["stream", "copy-und-and-stream-gen"])
+@pytest.mark.parametrize("legacy_experts", [False, True], ids=["native-gen", "legacy-gen"])
+def test_direct_dcp_preserves_flat_export_reasoner_and_ema_weights(
+    tmp_path: Path, stream_fragments: bool, legacy_experts: bool
+) -> None:
+    checkpoint = tmp_path / "dcp"
+    reasoner = tmp_path / "reasoner"
+    reasoner.mkdir()
+    stage1 = tmp_path / "hf"
+    stage1.mkdir()
+    generator = torch.full((2, 2), 5, dtype=torch.float32)
+    bias = torch.tensor([0.010033, -0.026017], dtype=torch.float32)
+    bias_name = "layers.0.mlp_moe_gen.expert_bias"
+    expert_name = "layers.0.mlp_moe_gen.experts.gate_up_proj"
+    expert = torch.arange(24, dtype=torch.float32).reshape(2, 4, 3) / 3
+    und_norm = torch.tensor([1.3, 2.7], dtype=torch.float32)
+    lm_embed = torch.full((2, 2), 7, dtype=torch.bfloat16)
+    save(
+        {
+            "net.vae2llm.weight": torch.zeros_like(generator),
+            "net_ema.vae2llm.weight": generator,
+            f"net_ema.language_model.model.{bias_name}": bias,
+            f"net_ema.language_model.model.{expert_name}": expert.mT.contiguous() if legacy_experts else expert,
+            "net_ema.language_model.model.embed_tokens.weight": torch.zeros_like(lm_embed),
+        },
+        checkpoint_id=checkpoint,
+        no_dist=True,
+    )
+    save_file(
+        {
+            "model.embed_tokens.weight": torch.zeros_like(lm_embed),
+            "model.language_model.embed_tokens.weight": lm_embed,
+            "model.language_model.norm.weight": und_norm,
+            "sound_und_model.fixture": torch.ones(1),
+        },
+        reasoner / "model.safetensors",
+    )
+    _stream_model_weights(
+        storage_reader=FileSystemReader(checkpoint),
+        output_dir=stage1,
+        use_ema_weights=True,
+        reasoner_path=reasoner,
+        checkpoint_format=None,
+        include_reasoner=True,
+        include_vision=False,
+        max_load_size=1 << 20,
+        rank=0,
+        world_size=1,
+    )
+    options = dict(
+        target_state_dict={
+            "proj_in.weight": torch.empty_like(generator, device="meta"),
+            bias_name: torch.empty_like(bias, device="meta", dtype=torch.bfloat16),
+            expert_name: torch.empty_like(expert, device="meta"),
+            "norm.weight": torch.empty_like(und_norm, device="meta"),
+            "embed_tokens.weight": torch.empty_like(lm_embed, device="meta"),
+            "lm_head.weight": torch.empty_like(lm_embed, device="meta"),
+        },
+        dtype=torch.bfloat16,
+        use_ema_weights=True,
+        max_shard_size=1 << 20,
+        max_load_size=1 << 20,
+    )
+    standard = tmp_path / "standard"
+    direct = tmp_path / "direct"
+    source_shard = reasoner / "model.safetensors"
+    source_bytes = source_shard.read_bytes()
+    _stream_transformer_weights(checkpoint_path=stage1, output_dir=standard, reasoner_path=None, **options)
+
+    sidecar_calls = []
+
+    def save_sidecar(component: str) -> None:
+        assert submit.call_count == 1
+        sidecar_calls.append(component)
+
+    pipeline_exports = (lambda: save_sidecar("pipeline"), lambda: save_sidecar("vision")) if stream_fragments else ()
+
+    with (
+        patch.object(ThreadPoolExecutor, "submit", autospec=True, side_effect=ThreadPoolExecutor.submit) as submit,
+        patch.object(converter, "copy_safetensors_shard", wraps=converter.copy_safetensors_shard) as copy_shard,
+    ):
+        _stream_transformer_weights(
+            checkpoint_path=checkpoint,
+            output_dir=direct,
+            reasoner_path=reasoner,
+            use_stage1_reasoner_mapping=True,
+            stream_fragments=stream_fragments,
+            pipeline_exports=pipeline_exports,
+            **options,
+        )
+    assert sidecar_calls == (["pipeline", "vision"] if stream_fragments else [])
+    assert copy_shard.call_count == int(stream_fragments)
+    assert source_shard.read_bytes() == source_bytes
+
+    expected = {
+        "proj_in.weight": generator.bfloat16(),
+        bias_name: bias,
+        expert_name: expert.bfloat16(),
+        "embed_tokens.weight": lm_embed,
+        "lm_head.weight": lm_embed,
+        "norm.weight": und_norm.bfloat16(),
+    }
+    torch.testing.assert_close(load_file(standard / "diffusion_pytorch_model.safetensors"), expected, rtol=0, atol=0)
+    if stream_fragments:
+        index = json.loads((direct / "diffusion_pytorch_model.safetensors.index.json").read_text())
+        assert index["weight_map"].keys() == expected.keys()
+        assert index["metadata"]["total_size"] == sum(tensor.nbytes for tensor in expected.values())
+        filenames = [f"diffusion_pytorch_model-{i:05d}-of-00002.safetensors" for i in (1, 2)]
+        assert set(index["weight_map"].values()) == set(filenames)
+        for filename in filenames:
+            torch.testing.assert_close(
+                load_file(direct / filename),
+                {name: expected[name] for name, shard in index["weight_map"].items() if shard == filename},
+                rtol=0,
+                atol=0,
+            )
+    else:
+        torch.testing.assert_close(load_file(direct / "diffusion_pytorch_model.safetensors"), expected, rtol=0, atol=0)
 
 

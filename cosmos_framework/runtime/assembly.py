@@ -20,7 +20,10 @@ from cosmos_framework.configs.core.flags import TRAINING
 from cosmos_framework.configs.core.registry import locate
 from cosmos_framework.configs.core.serialization import serialize_config, unstructure_config
 from cosmos_framework.contracts.inference import InferenceConfigView
-from cosmos_framework.inference.config.caption_layout import separate_view_text_caption_streams
+from cosmos_framework.inference.config.caption_layout import (
+    separate_view_text_caption_streams,
+    uses_generation_geometry_captions,
+)
 from cosmos_framework.parallelism.mesh import ParallelDims
 from cosmos_framework.runtime.launch.script_init import is_rank0
 from cosmos_framework.runtime.logging import log
@@ -30,6 +33,7 @@ if TYPE_CHECKING:
     # Type-only: importing the training schema at module level would run the `TrainerConfig` class body (Trainer + training
     # callbacks under TRAINING) for every consumer of the generic assembly module (Liang Feng, tracked change 2026-09-21).
     from cosmos_framework.configs.base.config import Config
+    from cosmos_framework.parallelism.strategies.ep_backends import ExpertParallelBackendConfig
 
 
 def build_from_manifest(config: Any, manifest_target: str) -> nn.Module:
@@ -45,8 +49,13 @@ def parallelize_model(
     ac_config: ActivationCheckpointingConfig,
     attention_io_layout: str = "sequence_sharded",
     mp_policy: MixedPrecisionPolicy | None = None,
+    ep_backend_config: "ExpertParallelBackendConfig | None" = None,
 ) -> nn.Module:
-    """Select the raw model's registered family before any execution wrapping."""
+    """Select the raw model's registered family before any execution wrapping.
+
+    ``ep_backend_config`` selects the expert-parallel communication backend; ``None`` keeps the
+    family's default.
+    """
     manifest = get_model_manifest(type(model))
     return manifest["parallelize"](
         model,
@@ -55,6 +64,7 @@ def parallelize_model(
         ac_config=ac_config,
         attention_io_layout=attention_io_layout,
         mp_policy=mp_policy,
+        ep_backend_config=ep_backend_config,
     )
 
 
@@ -103,6 +113,8 @@ def project_inference_config(config: "Config") -> InferenceConfigView:
     # The dataloaders do not travel with this view. Preserve the trained caption layout.
     if separate_view_text_caption_streams(config):
         view["per_view_captions"] = True
+        if uses_generation_geometry_captions(config):
+            view["generation_geometry_captions"] = True
     return view
 
 

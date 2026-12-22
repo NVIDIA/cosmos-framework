@@ -244,3 +244,82 @@ def test_token_limited_thresholds_measure_time_utilization() -> None:
     assert metrics["token_limited/time_utilization_mean"] == pytest.approx((0.6 + 0.75 + 0.9 + 0.95) / 4)
     assert metrics["token_limited/time_utilization_min"] == 0.6
     assert metrics["token_limited/time_utilization_max"] == 0.95
+
+
+def test_length_bucket_metrics_use_bucketed_batches_as_denominator() -> None:
+    first, second = PackingBudgetMetrics(), PackingBudgetMetrics()
+
+    def bucketed(tokens: int, projected: float, bucket: str, long_queued_tokens: int) -> dict[str, Any]:
+        batch = _batch(tokens, projected)
+        batch["_packing_budget"]["length_bucket"] = {
+            "bucket": bucket,
+            "rerouted_samples": 3 if bucket == "short" else 1,
+            "short_pending_samples": 2,
+            "long_pending_samples": 6,
+            "long_queued_tokens": long_queued_tokens,
+            "long_queued_sec": long_queued_tokens / 50_000,
+            # The long payload topped up with two fresh draws because a peer's queue was over its cap.
+            "topped_up": bucket == "long",
+            "top_up_samples": 2 if bucket == "long" else 0,
+        }
+        return batch
+
+    first.record_batch(None, bucketed(400_000, 18.0, "short", 900_000))
+    first.record_batch(None, bucketed(300_000, 12.0, "long", 300_000))
+    second.record_batch(None, bucketed(200_000, 10.0, "short", 1_500_000))
+    # A payload of an unbucketed child does not enter the bucket denominator.
+    second.record_batch(None, _batch(100_000, 4.0))
+
+    metrics = _metrics(first, second)
+
+    assert metrics["length_bucket/long_batches"] == 1
+    assert metrics["length_bucket/long_fraction"] == pytest.approx(1 / 3)
+    assert metrics["length_bucket/short_tokens_mean"] == pytest.approx(300_000)
+    assert metrics["length_bucket/long_tokens_mean"] == pytest.approx(300_000)
+    assert metrics["length_bucket/short_projected_sec_max"] == pytest.approx(18.0)
+    assert metrics["length_bucket/long_projected_sec_mean"] == pytest.approx(12.0)
+    assert metrics["length_bucket/rerouted_samples_mean"] == pytest.approx(7 / 3)
+    assert metrics["length_bucket/long_pending_samples_max"] == pytest.approx(6)
+    assert metrics["length_bucket/long_queued_tokens_mean"] == pytest.approx(900_000)
+    assert metrics["length_bucket/long_queued_sec_max"] == pytest.approx(30.0)
+    assert metrics["length_bucket/long_top_up_fraction"] == pytest.approx(1 / 3)
+    assert metrics["length_bucket/long_top_up_samples_mean"] == pytest.approx(2)
+    assert "length_bucket_batches" not in metrics
+
+
+def test_length_bucket_step_times_are_split_by_bucket_and_compared_with_projection() -> None:
+    first, second = PackingBudgetMetrics(), PackingBudgetMetrics()
+
+    def bucketed(bucket: str, projected: float | None) -> dict[str, Any]:
+        batch = _batch(100_000, projected)
+        batch["_packing_budget"]["length_bucket"] = {
+            "bucket": bucket,
+            "rerouted_samples": 0,
+            "short_pending_samples": 0,
+            "long_pending_samples": 0,
+            "long_queued_tokens": 0,
+            "long_queued_sec": 0.0,
+        }
+        return batch
+
+    # Only a recorded, projected, length-bucketed batch is returned for step timing.
+    assert first.record_batch(None, bucketed("long", 32.0)) == ("long", 32.0)
+    assert first.record_batch(None, bucketed("short", None)) is None
+    assert first.record_batch(None, _batch(100_000, 8.0)) is None
+    assert first.record_batch(None, {}) is None
+
+    first.record_step("short", 10.0, 8.0)
+    first.record_step("long", 40.0, 32.0)
+    second.record_step("short", 6.0, 8.0)
+    second.record_step("long", 28.0, 32.0)
+
+    metrics = _metrics(first, second)
+
+    assert metrics["length_bucket/short_step_sec_mean"] == pytest.approx(8.0)
+    assert metrics["length_bucket/short_step_sec_min"] == pytest.approx(6.0)
+    assert metrics["length_bucket/short_step_sec_max"] == pytest.approx(10.0)
+    assert metrics["length_bucket/long_step_sec_mean"] == pytest.approx(34.0)
+    assert metrics["length_bucket/short_actual_over_projected_mean"] == pytest.approx(1.0)
+    assert metrics["length_bucket/short_actual_over_projected_max"] == pytest.approx(1.25)
+    assert metrics["length_bucket/long_actual_over_projected_min"] == pytest.approx(0.875)
+    assert metrics["length_bucket/long_actual_over_projected_max"] == pytest.approx(1.25)

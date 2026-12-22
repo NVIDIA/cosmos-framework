@@ -34,7 +34,14 @@ from cosmos_framework.posttrain.algorithm.ppo.records import (
     validate_reference_score,
 )
 from cosmos_framework.posttrain.algorithm.reward.contract import RewardContractError, _completion_action_token_ids
-from cosmos_framework.posttrain.schema.trajectory import FINAL_REWARD_KEY, ObsBundle, Status, Trajectory, Transition
+from cosmos_framework.posttrain.schema.trajectory import (
+    FINAL_REWARD_KEY,
+    WIRE_OMIT_WHEN_DEFAULT,
+    ObsBundle,
+    Status,
+    Trajectory,
+    Transition,
+)
 
 PPO_WIRE_SCHEMA_VERSION = 1
 PPO_PROCESS_REWARD_KEY = "ppo/process"
@@ -141,6 +148,7 @@ def _canonical_parts(value: Any) -> list[bytes | memoryview]:
         payload = _canonical_parts(identity) + [
             part
             for field in dataclasses.fields(value)
+            if not (field.metadata.get(WIRE_OMIT_WHEN_DEFAULT) and getattr(value, field.name) == field.default)
             for part in _digest_parts(field.name, _canonical_parts(getattr(value, field.name)))
         ]
         return _digest_parts("dataclass", payload)
@@ -935,19 +943,27 @@ def trajectory_to_training_episode(trajectory: Trajectory) -> PPOTrainingEpisode
 def prepared_batch_receipt(
     batch_id: str,
     local_training: Sequence[PPOTrainingEpisode],
+    *,
+    context_parallel: int = 1,
 ) -> PPOPreparedBatchReceipt:
-    """All-gather local algorithm views and emit identical global metadata on every rank."""
+    """All-gather local algorithm views and emit identical global metadata on every rank.
+
+    The ranks of one context-parallel group hold the same shard, which the receipt counts once.
+    """
     local = tuple(local_training)
     if not local:
         raise ValueError("cannot summarize an empty local PPO training shard")
     import torch.distributed as dist
+
+    from cosmos_framework.posttrain.utils.dist import context_parallel_groups
 
     if dist.is_available() and dist.is_initialized():
         gathered: list[tuple[PPOTrainingEpisode, ...] | None] = [None] * dist.get_world_size()
         dist.all_gather_object(gathered, local)
         if any(shard is None for shard in gathered):
             raise RuntimeError("prepared PPO batch all-gather returned an incomplete shard set")
-        global_training = tuple(item for shard in gathered if shard is not None for item in shard)
+        shards = context_parallel_groups(gathered, context_parallel, "prepared PPO batch")
+        global_training = tuple(item for shard in shards if shard is not None for item in shard)
     else:
         global_training = local
     episode_ids = tuple(item.scored.episode.episode_id for item in global_training)
@@ -1091,7 +1107,7 @@ def batch_digest(trajectories: Sequence[Trajectory]) -> str:
     return canonical_digest(_validated_rollout_digests(trajectories))
 
 
-def global_batch_digest(local_trajectories: Sequence[Trajectory]) -> str:
+def global_batch_digest(local_trajectories: Sequence[Trajectory], *, context_parallel: int = 1) -> str:
     """Digest the COMPLETE batch from one model-DP shard of it.
 
     ``batch_digest`` names exactly the trajectories it is handed. Under model DP the trainable
@@ -1104,13 +1120,14 @@ def global_batch_digest(local_trajectories: Sequence[Trajectory]) -> str:
 
     Gathering in rank order reproduces the batch exactly, because the ingress split is contiguous
     and ``concat_batches`` preserves producer order: this returns the same value ``batch_digest``
-    would return over the unsharded batch. Without a process group it degrades to that call.
+    would return over the unsharded batch. Without a process group it degrades to that call. The
+    ranks of one context-parallel group share a shard, which counts once.
     """
     import torch.distributed as dist
 
     if not (dist.is_available() and dist.is_initialized()):
         return canonical_digest(_validated_rollout_digests(local_trajectories))
-    from cosmos_framework.posttrain.utils.dist import run_rank_converged
+    from cosmos_framework.posttrain.utils.dist import context_parallel_groups, run_rank_converged
 
     # Converge on the stamp check BEFORE the gather: a payload fault on one rank would otherwise
     # leave its peers blocked in `all_gather_object` until the process group times out.
@@ -1122,7 +1139,8 @@ def global_batch_digest(local_trajectories: Sequence[Trajectory]) -> str:
     dist.all_gather_object(gathered, local)
     if any(shard is None for shard in gathered):
         raise RuntimeError("PPO batch identity all-gather returned an incomplete shard set")
-    digests = tuple(digest for shard in gathered if shard is not None for digest in shard)
+    shards = context_parallel_groups(gathered, context_parallel, "PPO batch identity")
+    digests = tuple(digest for shard in shards if shard is not None for digest in shard)
     if len(set(digests)) != len(digests):
         raise ValueError(
             "PPO batch identity all-gather saw the same trajectory on more than one model-DP rank; "

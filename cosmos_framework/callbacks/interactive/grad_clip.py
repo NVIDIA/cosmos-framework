@@ -5,10 +5,18 @@ from dataclasses import dataclass
 from typing import cast
 
 import torch
-import wandb
-from torch.nn.utils.clip_grad import clip_grad_norm_
+
+try:
+    import wandb
+except ImportError:
+    wandb = None  # type: ignore[assignment]
 
 from cosmos_framework.callbacks.base import Callback
+from cosmos_framework.callbacks.grad_clip import (
+    _clip_grads_with_global_norm,
+    _group_params_by_mesh,
+    _total_norm_by_mesh,
+)
 from cosmos_framework.trainer.pipelines.base import PipelineBase
 
 __all__: tuple[str, ...] = ("GradClip",)
@@ -29,12 +37,20 @@ def _to_scalar(value: torch.Tensor | float) -> float:
     return t.detach().float().item()
 
 
-def _replicate_norm(value: torch.Tensor | float) -> torch.Tensor | float:
-    """Materialize a DTensor norm partial before logging it as a global scalar."""
-    full_tensor = getattr(value, "full_tensor", None)
-    if callable(full_tensor):
-        return cast(torch.Tensor, full_tensor())  # []
-    return value
+def _clip_by_global_norm(params: list[torch.nn.Parameter], clip_norm: float) -> torch.Tensor:  # []
+    """Clip ``params``' gradients by their global norm, and return that norm.
+
+    Under expert parallelism the expert and dense gradients live on different device meshes, which
+    ``clip_grad_norm_`` cannot stack into one norm. Like ``callbacks.grad_clip.GradClip``, the norm is
+    taken per mesh, the per-mesh norms are combined, and each mesh's gradients are scaled separately.
+    """
+    with_grads = [param for param in params if param.grad is not None]
+    if not with_grads:
+        return torch.zeros(())  # [], as clip_grad_norm_ reports no gradients
+    by_mesh = _group_params_by_mesh(with_grads)
+    total_norm, _ = _total_norm_by_mesh(by_mesh)  # []
+    _clip_grads_with_global_norm(by_mesh, clip_norm, total_norm)
+    return total_norm
 
 
 def _clip_scale(total_norm: torch.Tensor | float, clip_norm: float) -> float:
@@ -120,7 +136,7 @@ class GradClip(Callback):
             _fused_nan_to_num(params)
 
         clip_norm = 1e12 if not getattr(model.config, "grad_clip", True) else self.clip_norm
-        total_norm = _replicate_norm(clip_grad_norm_(clip_params, clip_norm))  # []
+        total_norm = _clip_by_global_norm(clip_params, clip_norm)  # []
         grad_norm = _to_scalar(total_norm)
         clip_scale = _clip_scale(total_norm, clip_norm)
         grad_metrics: dict[str, float] | None = getattr(model, "_distillation_parity_grad_metrics", None)
@@ -151,5 +167,5 @@ class GradClip(Callback):
             for key, record in self.phase_clip_scale_logs.items():
                 if record.iter_count > 0:
                     metrics[f"clip_grad_norm/{key}_selected_clip_scale"] = record.get_stat()
-            if wandb.run:
+            if wandb is not None and wandb.run:
                 wandb.log(metrics, step=iteration)

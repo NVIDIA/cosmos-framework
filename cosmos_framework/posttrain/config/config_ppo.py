@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from typing import Any
 
 import attrs
 
@@ -70,11 +71,15 @@ def _validate_optimizer(optimizer: object, role: str) -> None:
 
 
 def _model_dp_worlds(config: PosttrainPPOConfig) -> tuple[int, int]:
-    """Return policy and critic model-DP widths from the selected model backend."""
+    """Return policy and critic model-DP widths from the selected model backend.
+
+    A context-parallel group holds one shard, so the width counts CP groups, not ranks.
+    """
     from cosmos_framework.posttrain.config.build import (
         native_policy_build_spec,
         normalize_model_backend,
         resolve_hf_model_parallelism,
+        resolve_policy_context_parallel,
         resolve_policy_parallelism,
     )
 
@@ -99,11 +104,53 @@ def _model_dp_worlds(config: PosttrainPPOConfig) -> tuple[int, int]:
     if spec is None or not str(getattr(spec, "value_builder", "")):
         raise ValueError("PPO model_backend='native' requires a native policy and value builder")
     policy = resolve_policy_parallelism(config, policy_ranks)
-    return policy[0] * policy[1], critic_ranks
+    context_parallel = resolve_policy_context_parallel(config)
+    for role, ranks, dp_shard in (
+        ("policy", policy_ranks, policy[1]),
+        ("reference", int(config.grid.reference_ranks), int(config.grid.reference_ranks)),
+        ("critic", critic_ranks, critic_ranks),
+    ):
+        if dp_shard % context_parallel:
+            raise ValueError(
+                f"config.model.parallelism.cp={context_parallel} must divide the {role} dp_shard={dp_shard} "
+                f"(ranks={ranks}): each context-parallel group is a run of adjacent ranks"
+            )
+    return policy[0] * policy[1] // context_parallel, critic_ranks // context_parallel
+
+
+def _validate_context_parallel_runtime(config: PosttrainPPOConfig) -> None:
+    """Reject runtime settings the context-parallel attention cannot honour."""
+    from cosmos_framework.posttrain.config.build import resolve_policy_context_parallel
+
+    if resolve_policy_context_parallel(config) > 1 and bool(getattr(config.rl, "deterministic", False)):
+        raise ValueError(
+            "config.model.parallelism.cp > 1 requires rl.deterministic=false: the cosmos attention's NATTEN "
+            "Blackwell backward fails under torch.use_deterministic_algorithms"
+        )
+
+
+def refuse_rounding_or_unavailable_ppo_optimizers(config: PosttrainPPOConfig, rl: Any) -> None:
+    """The storage/optimizer preflight of both trained PPO roles, before any model is built: the policy, and on the HF
+    seat the critic, through the view ``entrypoints/ppo.py::_build_model_role`` resolves its precision with. A native
+    critic's storage is known only once built; ``build_critic`` judges its parameters."""
+    from types import SimpleNamespace
+
+    from cosmos_framework.posttrain.config.build import (
+        normalize_model_backend,
+        refuse_rounding_or_unavailable_optimizer,
+    )
+
+    refuse_rounding_or_unavailable_optimizer(config, rl.optimizer)
+    if normalize_model_backend(str(config.model_backend)) == "hf":
+        critic = SimpleNamespace(
+            rl=rl, model_config=config.critic_model_hf, model_hf=config.critic_model_hf, model_backend="hf"
+        )
+        refuse_rounding_or_unavailable_optimizer(critic, rl.critic_optimizer)
 
 
 def validate_ppo_config(config: PosttrainPPOConfig) -> None:
     """Validate only constraints spanning independently owned config sections."""
+    from cosmos_framework.configs.core import instantiate
     from cosmos_framework.posttrain.config.build import normalize_model_backend, resolve_precision
     from cosmos_framework.posttrain.config.rl import require_full_emergency_plan
     from cosmos_framework.posttrain.control.placement import (
@@ -116,8 +163,24 @@ def validate_ppo_config(config: PosttrainPPOConfig) -> None:
 
     if config.algorithm != "ppo":
         raise ValueError(f"PPO requires algorithm='ppo', got {config.algorithm!r}")
+    # Text PPO schedules whole episodes in fixed-size microbatches (`algorithm/ppo/batch.py::ppo_minibatches`)
+    # and reduces every action token alike; recorded rows have their own schedule and reduction.
+    batch_divisor = config.rl.num_minibatches * config.rl.microbatch_size
+    if config.rl.prompts_per_iteration % batch_divisor != 0:
+        raise ValueError(
+            f"prompts_per_iteration={config.rl.prompts_per_iteration} must be divisible by "
+            f"num_minibatches * microbatch_size ({batch_divisor})"
+        )
+    if config.rl.loss_reduction != "token_mean":
+        raise ValueError(f"text PPO reduces 'token_mean', got rl.loss_reduction={config.rl.loss_reduction!r}")
+    if config.rl.old_logprob_source != "bypass":
+        raise ValueError(
+            "text PPO episodes train on their rollout logprobs as π_old: set rl.old_logprob_source='bypass', "
+            f"got {config.rl.old_logprob_source!r}"
+        )
     normalize_model_backend(config.model_backend)
     resolve_precision(config)
+    refuse_rounding_or_unavailable_ppo_optimizers(config, config.rl)
     validate_data_packer_factories(instantiate(config.data_packer))
     if config.grid.backend != "ray" or config.grid.grouping != "per_role":
         raise ValueError("PPO requires grid.backend='ray' and grid.grouping='per_role'")
@@ -166,6 +229,7 @@ def validate_ppo_config(config: PosttrainPPOConfig) -> None:
                 f"rl.prompts_per_iteration={prompts} must be divisible by {role} "
                 f"dp_world * num_minibatches * microbatch_size ({divisor})"
             )
+    _validate_context_parallel_runtime(config)
 
     _validate_sampling(config.rollout)
     _validate_optimizer(config.rl.optimizer, "policy")
@@ -205,4 +269,7 @@ def validate_ppo_config(config: PosttrainPPOConfig) -> None:
 
 
 def make_config() -> PosttrainPPOConfig:
-    return build_root(PosttrainPPOConfig, "posttrain_ppo", register_experiment_configs=False)
+    config = build_root(PosttrainPPOConfig, "posttrain_ppo", register_experiment_configs=False)
+    # The text PPO root: its episodes train on their rollout logprobs as π_old (`validate_ppo_config`).
+    config.rl.old_logprob_source = "bypass"
+    return config

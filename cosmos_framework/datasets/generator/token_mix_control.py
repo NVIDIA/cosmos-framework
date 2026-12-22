@@ -33,7 +33,8 @@ packer's ceilings that does not depend on how often that source is drawn. It has
 feedback path into the quantity it measures. Estimator noise is traded against
 tracking speed by ``half_life_batches``.
 
-The mixed loader also enables best-effort feedback: multiply the size correction
+The mixed loader always enables best-effort feedback, and the random and hybrid
+loaders enable it by default: multiply the size correction
 by target token share / observed token share since this controller was created.
 Overrepresented sources get smaller weights on subsequent draws. Its observations
 count accepted tokens only, so deferral does not charge a source before acceptance.
@@ -81,6 +82,11 @@ class TokenMixControlConfig:
         warmup_batches_per_source: Batches every source must have produced before
             the draw is adapted at all. Until then the configured ratios stand,
             since one batch of an unlucky shape is a poor estimate of a source.
+            The default of one matches the sample-level default: the configured
+            ratios ignore how many tokens a batch carries, so even a one-batch
+            estimate is usually closer to the target shares than warmup's draws.
+            A synchronized controller counts every rank's batches, and rows drawn
+            rarely can otherwise stay in warmup for several fetches.
         max_weight_ratio: Widest factor by which a draw probability may depart from
             its configured share, in either direction, and equivalently the widest
             spread in tokens per batch the default correction will fully invert.
@@ -95,13 +101,15 @@ class TokenMixControlConfig:
             count accepted samples in ``RandomMixedJointDataLoader``.
             This history is independent of the EMA half-life.
             It provides soft feedback without excluding overrepresented sources.
+            On by default, so the random and hybrid loaders pay back an early skew
+            (during warmup, for example) instead of only diluting it.
     """
 
     enabled: bool = True
     half_life_batches: float = 50.0
-    warmup_batches_per_source: int = 8
+    warmup_batches_per_source: int = 1
     max_weight_ratio: float | None = 8.0
-    feedback: bool = False
+    feedback: bool = True
 
     def build(self, dataset_names: Sequence[str], target_shares: Sequence[float]) -> TokenMixController | None:
         """Resolve into a controller, or ``None`` when there is nothing to control.

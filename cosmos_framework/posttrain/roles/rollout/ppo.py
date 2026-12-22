@@ -151,9 +151,19 @@ class PPOVLLMRollout(VLLMRollout):
         # max_logprobs: refuse construction unless the engine identity proves it (shared contract with GRPO's
         # score-centering head; `roles/rollout/sampler_head.py`).
         SamplerHeadSpec(behavior_top_k).validate_engine_config(engine_config, owner="PPOVLLMRollout(behavior_top_k)")
-        super().__init__(model, packer=packer, sampling=normalized_sampling, engine_config=engine_config)
+        # Set before the base constructor, whose vLLM config record reads them (`_vllm_config_request`).
         self.behavior_top_k = behavior_top_k
         self.seed = seed
+        super().__init__(model, packer=packer, sampling=normalized_sampling, engine_config=engine_config)
+
+    def _vllm_config_request(self) -> tuple[dict[str, Any], dict[str, str]]:
+        """PPO's one-completion request with the behavior head, and how its per-request seed is chosen."""
+        seed = (
+            "unset (the engine seed governs)"
+            if self.seed is None
+            else f"derived per episode from seed={self.seed}, policy_version and episode_id"
+        )
+        return {"n": 1, "logprobs": self.behavior_top_k, **self.sampling}, {"seed": seed}
 
     def generate(
         self,

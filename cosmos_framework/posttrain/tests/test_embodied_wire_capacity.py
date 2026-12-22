@@ -4,7 +4,7 @@
 
 Nothing guarded this. `segment_bytes()` sizes the segment from the capabilities handshake with
 `channels=3`, while an `ObsBundle` carries 4 -- the renderer emits RGBA and
-`the external simulator backend::detach_frames` does not narrow it. `wire.py` documents that gap and calls
+`sims/behavior1k.py::detach_frames` does not narrow it. `wire.py` documents that gap and calls
 the thing that absorbs it "a 0.17 margin, not a design", which is exactly the kind of statement
 that should be executable rather than prose.
 
@@ -114,3 +114,11 @@ def test_a_write_that_exactly_fills_the_region_is_allowed():
         assert descriptors[0].nbytes == capacity
     finally:
         seg.close()
+
+
+@pytest.mark.parametrize("lanes", [2, 4, 8])
+def test_a_v_lane_query_gets_a_region_per_lane(lanes):
+    """A lockstep batch of V lanes sends V observations in one query; one lane is unchanged."""
+    single = segment_bytes(B1K_SHAPES, B1K_PROPRIO)
+    assert segment_bytes(B1K_SHAPES, B1K_PROPRIO, lanes=1) == single
+    assert segment_bytes(B1K_SHAPES, B1K_PROPRIO, lanes=lanes) == single * lanes >= MEASURED_OBS_BYTES * lanes

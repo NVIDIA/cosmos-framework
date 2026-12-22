@@ -1,13 +1,15 @@
 ---
 name: cosmos3-serving
 description: >-
-  Use when someone asks what NVIDIA NIM is in Cosmos3, where to start with the OSS container in nim/,
+  Use when someone asks what NVIDIA NIM is in Cosmos3, where to start with the Cosmos3 NIM Recipe in nim/,
   which runtime to use, or how to go from a checkout to a first response. Also use it to build the
-  shared image, call a running Generator or Reasoner, or configure and troubleshoot an OSS deployment.
+  shared image, call a running Generator or Reasoner, or configure and troubleshoot a Cosmos3 NIM Recipe deployment.
+  Also use it when someone wants to build their own optimized inference server for a custom model,
+  a changed API or specific deployment requirements, starting from this recipe.
 license: OpenMDW-1.1
 ---
 
-# Get started with the Cosmos3 OSS serving container
+# Get started with the Cosmos3 NIM Recipe
 
 Start with the [main container README](../../../nim/README.md). It is the operator’s guide to the container under `nim/`. For a question about how the container fits into the wider training and inference repository, also point to the [Cosmos Framework README](../../../README.md).
 
@@ -20,7 +22,7 @@ NVIDIA NIM packages optimized inference software as a microservice. An applicati
 | Generate images, video, or actions     | Generator            | A text prompt produces a saved video.       |
 | Ask a question about an image or video | Reasoner             | A photo of a robot produces a text caption. |
 
-For “What is this?” or “Where do I start?”, explain the service in those terms, recommend the runtime that matches the user’s input and desired output, and share the relevant README section. An overview only needs the documentation. If the user supplies a running URL, go directly to [Call an existing endpoint](#call-an-existing-endpoint). For training a model, use the framework training workflow. For deploying NVIDIA’s prepackaged NIM, use its NGC deployment instructions.
+For “What is this?” or “Where do I start?”, explain the service in those terms, recommend the runtime that matches the user’s input and desired output, and share the relevant README section. An overview only needs the documentation. If the user supplies a running URL, go directly to [Call an existing endpoint](#call-an-existing-endpoint). For training a model, use the framework training workflow. For the prebuilt Cosmos3 NIM from NGC, use the [Cosmos3 NIM docs](../cookbooks/cosmos3/nim/README.md).
 
 ## Go from a checkout to a first request
 

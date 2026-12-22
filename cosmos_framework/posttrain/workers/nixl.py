@@ -16,9 +16,16 @@ import resolved via `sys.modules` inside the actor, so there is exactly one copy
 
 from __future__ import annotations
 
+import ctypes
 import importlib
 import threading
-from typing import Any
+import time
+from typing import TYPE_CHECKING, Any, ClassVar
+
+if TYPE_CHECKING:
+    import torch
+
+    from cosmos_framework.posttrain.comm.transfer.mover import MoveHandle
 
 MIN_RAY = (2, 56, 1)  # adds safe deregistration to the register/target/wait RDT surface
 
@@ -86,20 +93,53 @@ def nixl_available() -> tuple[bool, str]:
     return True, ""
 
 
-def _fabric_buffer(nbytes: int):
-    """A uint8 tensor over fabric-exportable VMM memory. Returns `(tensor, keepalive)`.
+def _in_nvlink_fabric(dev: int) -> bool:
+    """Does NVML place GPU `dev` in a multi-node NVLink domain? The same test NCCL and UCX apply
+    before using MNNVL: fabric state COMPLETED with a non-zero cluster UUID.
 
-    Plain cudaMalloc memory — what `torch.empty` returns — exports only LEGACY node-local CUDA
-    IPC handles, so cross-node `cuda_ipc` SILENTLY falls back to RDMA: measured 143 GB/s vs
-    1686 GB/s, with no error and no warning. Cross-node NVLink requires
-    CU_MEM_HANDLE_TYPE_FABRIC + gpuDirectRDMACapable. Mirrors nixlbench's `--enable_vmm` path.
+    The driver attribute HANDLE_TYPE_FABRIC_SUPPORTED cannot answer this: H200 HGX nodes report
+    it while having no NVLink beyond the node.
+    """
+    import pynvml
+    import torch
+
+    # By UUID, not index: `dev` is CUDA_VISIBLE_DEVICES-relative, NVML indices are not.
+    uuid = str(torch.cuda.get_device_properties(dev).uuid)
+    if not uuid.startswith("GPU-"):
+        uuid = f"GPU-{uuid}"
+    pynvml.nvmlInit()
+    try:
+        handle = pynvml.nvmlDeviceGetHandleByUUID(uuid.encode())
+        # The versioned call: nvidia-ml-py 13.590's v1 struct declares an 80-byte clusterUuid
+        # (C has 16), so every later field is read at the wrong offset.
+        info = pynvml.c_nvmlGpuFabricInfoV_t()
+        info.version = pynvml.nvmlGpuFabricInfo_v2
+        try:
+            pynvml.nvmlDeviceGetGpuFabricInfoV(handle, ctypes.byref(info))
+        except pynvml.NVMLError_NotSupported:
+            return False
+        return info.state == pynvml.NVML_GPU_FABRIC_STATE_COMPLETED and any(info.clusterUuid)
+    finally:
+        pynvml.nvmlShutdown()
+
+
+def _fabric_buffer(nbytes: int):
+    """A uint8 tensor over fabric-exportable VMM memory where the GPU is in a multi-node NVLink
+    domain, plain device memory otherwise. Returns `(tensor, keepalive)`.
+
+    Inside a multi-node NVLink domain plain cudaMalloc memory — what `torch.empty` returns — is the
+    wrong choice: it exports only LEGACY node-local CUDA IPC handles, so cross-node `cuda_ipc`
+    SILENTLY falls back to RDMA: measured 143 GB/s vs 1686 GB/s, with no error and no warning
+    (design §2.3). Cross-node NVLink requires CU_MEM_HANDLE_TYPE_FABRIC + gpuDirectRDMACapable.
+    Mirrors nixlbench's `--enable_vmm` path. Outside such a domain (H200 HGX, PCIe) cross-node
+    traffic is RDMA either way, and plain memory is the right choice: see `_plain()` below.
 
     Args:
-        nbytes: buffer size; rounded up to the allocation granularity.
+        nbytes: buffer size; a fabric allocation is rounded up to the allocation granularity.
 
     Returns:
-        `(tensor, keepalive)` — the keepalive MUST outlive the tensor or `cuMemUnmap` tears the
-        mapping down underneath it.
+        `(tensor, keepalive)` — the keepalive MUST outlive the tensor or `_release_fabric` frees
+        the memory underneath it.
     """
     import cupy
     import torch
@@ -125,22 +165,37 @@ def _fabric_buffer(nbytes: int):
         return ret[1] if len(ret) == 2 else None
 
     # Fabric handles are what a MULTI-NODE NVLink domain (GB200/MNNVL) needs to export memory
-    # across nodes, and they require the IMEX daemon. Ask the driver rather than assume: on a
-    # PCIe/SXM node with no /dev/nvidia-caps-imex-channels, cuMemCreate rejects a fabric request
-    # with a bare CUDA_ERROR_INVALID_VALUE that names neither fabric nor IMEX. A POSIX file
-    # descriptor is shareable within the node, which is all a single-node bind needs.
+    # across nodes, and they require the IMEX daemon. Ask NVML whether the GPU is in such a domain
+    # and the driver whether it can export fabric handles, rather than assume: on a PCIe/SXM node
+    # with no /dev/nvidia-caps-imex-channels, cuMemCreate rejects a fabric request with an error
+    # that names neither fabric nor IMEX.
+    in_fabric = _in_nvlink_fabric(dev)
     fabric_ok = _chk(
         driver.cuDeviceGetAttribute(driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, dev),
         "cuDeviceGetAttribute(HANDLE_TYPE_FABRIC_SUPPORTED)",
     )
+    if in_fabric and not fabric_ok:
+        raise RuntimeError(
+            "GPU is in a multi-node NVLink domain but the driver reports no fabric handle support "
+            "(CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED=0); plain memory would move weights "
+            "over RDMA instead of NVLink"
+        )
 
+    def _plain():
+        # Without a fabric domain, plain device memory is the fast choice: UCX's cuda_ipc moves it
+        # over NVLink within the node (legacy IPC handles) and RDMA reaches it across nodes. A
+        # POSIX-handle VMM allocation is no substitute: cuda_ipc cannot map it, so even a same-node
+        # peer reads it through the NIC (measured on H200: 49 GB/s against 270 GB/s for plain memory).
+        ptr = _chk(driver.cuMemAlloc(nbytes), "cuMemAlloc")
+        mem = cupy.cuda.UnownedMemory(int(ptr), nbytes, owner=None)
+        arr = cupy.ndarray((nbytes,), dtype=cupy.uint8, memptr=cupy.cuda.MemoryPointer(mem, 0))
+        return torch.as_tensor(arr, device=f"cuda:{dev}"), (None, ptr, nbytes)
+
+    if not in_fabric:
+        return _plain()
     prop = driver.CUmemAllocationProp()
     prop.type = driver.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
-    prop.requestedHandleTypes = (
-        driver.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
-        if fabric_ok
-        else driver.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
-    )
+    prop.requestedHandleTypes = driver.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
     prop.location.type = driver.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
     prop.location.id = dev
     prop.allocFlags.gpuDirectRDMACapable = 1
@@ -152,7 +207,16 @@ def _fabric_buffer(nbytes: int):
         "cuMemGetAllocationGranularity",
     )
     padded = ((nbytes + gran - 1) // gran) * gran
-    handle = _chk(driver.cuMemCreate(padded, prop, 0), "cuMemCreate")
+    created = driver.cuMemCreate(padded, prop, 0)
+    if created[0] == driver.CUresult.CUDA_ERROR_NOT_PERMITTED:
+        # The GPU is in an NVLink domain, yet the request is refused: the container has no IMEX
+        # channel. Plain memory would work but silently drop cross-node transfers to RDMA.
+        raise RuntimeError(
+            "GPU is in a multi-node NVLink domain but cuMemCreate refused fabric memory "
+            "(CUDA_ERROR_NOT_PERMITTED): the container likely has no IMEX channel "
+            "(/dev/nvidia-caps-imex-channels); plain memory would move weights over RDMA instead of NVLink"
+        )
+    handle = _chk(created, "cuMemCreate")
     ptr = _chk(driver.cuMemAddressReserve(padded, gran, 0, 0), "cuMemAddressReserve")
     _chk(driver.cuMemMap(ptr, padded, 0, handle, 0), "cuMemMap")
 
@@ -168,7 +232,7 @@ def _fabric_buffer(nbytes: int):
 
 
 def _release_fabric(keepalive: tuple[Any, int, int]) -> None:
-    """Release a fabric VMM mapping after its tensor registration and ObjectRefs are gone."""
+    """Release a `_fabric_buffer` allocation after its tensor registration and ObjectRefs are gone."""
     import torch
     from cuda.bindings import driver
 
@@ -179,6 +243,9 @@ def _release_fabric(keepalive: tuple[Any, int, int]) -> None:
         if result[0] != driver.CUresult.CUDA_SUCCESS:
             raise RuntimeError(f"{operation} failed: {result[0]}")
 
+    if handle is None:  # plain device memory (no fabric domain)
+        _check(driver.cuMemFree(ptr), "cuMemFree")
+        return
     _check(driver.cuMemUnmap(ptr, padded), "cuMemUnmap")
     _check(driver.cuMemAddressFree(ptr, padded), "cuMemAddressFree")
     _check(driver.cuMemRelease(handle), "cuMemRelease")
@@ -212,8 +279,7 @@ class NixlTransport:
             # Derive the floor from MIN_RAY rather than hardcoding it: a stale literal here would
             # contradict the check above and send someone on a pointless upgrade — e.g. a user
             # whose ray already satisfies MIN_RAY, and whose real problem is a missing nixl
-            # package, being told to upgrade ray. Enforced by
-            # tests/test_workers_nixl.py::test_version_guidance_derives_from_min_ray.
+            # package, being told to upgrade ray. Keep the guidance derived from the same floor.
             raise RuntimeError(
                 f"NIXL transport unavailable: {reason}. Weight sync with hint='nixl' needs "
                 f"ray>={'.'.join(map(str, MIN_RAY))} + nixl (BOTH the `nixl` dispatch shim and the "
@@ -329,22 +395,49 @@ class NixlWeightMover:
     per-descriptor (~0.31 ms/tensor measured) and a real 512 MiB bucket holds 100-200 tensors.
     The layout rides `handle.meta["plan"]`, which is also exactly what a
     TP-sharded sink needs — so there is no separate `recv_plan` seam.
+
+    Overlapped publication gathers buckets straight into a ring of equal slots inside the
+    registered buffer (`stage_target` / `publish_slot`, the `IpcMover` slot contract). The ring is
+    ONE registration of `slots` strides, the stride being the installed plan's largest bucket, so
+    it is allocated once and never grows. Each slot keeps the view it last published: a slot is
+    handed out again only after that publication's RDT object is freed, which bounds the one-sided
+    read window per slot the way `_wait_free` bounds it for `stage` (design §4). The receiver is
+    unchanged: it lands every bucket in its own buffer and loads it before the next fetch.
     """
 
-    lifetime = "staged"
-    tensors_only = True
+    lifetime: ClassVar[str] = "staged"
+    tensors_only: ClassVar[bool] = True
+    gathers_into_slots = True
+    supports_weight_shards: bool = True
 
     def __init__(self):
-        # PERSISTENT across syncs: `wait_tensor_freed` keys on id(tensor), and `_wait_free`
-        # must target the object published LAST sync.
+        # PERSISTENT across buckets: `wait_tensor_freed` keys on id(tensor), and `_wait_free`
+        # must target the object published by the previous `stage` (design §4.1).
         self._views: list = []
         # This mover's OWN staging buffer — not shared with any other mover in the process, so
-        # `_wait_free()` reasoning over `self._views` covers every publication that can touch
-        # these bytes. See NixlTransport.new_buffer for why, and for the lifecycle TODO.
+        # `_wait_free()` reasoning over its published views covers every publication that can
+        # touch these bytes. See NixlTransport.new_buffer for why, and for the lifecycle TODO.
         self._buf = None
         self._keep = None  # fabric mapping keepalive; must outlive self._buf
+        self._stride = 0  # largest bucket in the installed plan, the slot stride; see reserve()
+        self._slot_plans: dict[int, list] = {}  # slot -> layout of the bucket being gathered into it
+        self._slot_views: dict[int, Any] = {}  # slot -> the view it last published, kept for _wait_free
         self._recv = None  # receive buffer (parent allocation)
         self._target = None  # the VIEW handed to set_target_for_ref; must persist (weak refs)
+        # Scalar snapshots only: the stream owner records each successful publication / receive once.
+        self.last_published_bytes: int | None = None
+        self.last_received_bytes: int | None = None
+        self.last_nixl_fetch_s: float | None = None
+
+    def _publish(self, flat: torch.Tensor, plan: list) -> MoveHandle:  # flat: [payload_bytes], uint8
+        import ray
+
+        from cosmos_framework.posttrain.comm.transfer.mover import MoveHandle
+
+        ref = ray.put([flat], _tensor_transport="nixl")
+        # Measure the published view, including alignment padding but not unused registration / slot capacity.
+        self.last_published_bytes = flat.nbytes
+        return MoveHandle(kind="nixl", payload=ref, meta={"plan": plan})
 
     def stage(self, obj: dict) -> Any:
         """Copy a bucket into the registered staging buffer and publish it as one tensor.
@@ -355,20 +448,18 @@ class NixlWeightMover:
         `WeightSync.stage_bucket` runs inside `_Host` — but it means any test must too.
 
         Args:
-            obj: `{param_name: full tensor}` for one bucket, as `bucket_full_tensors` returns.
+            obj: `{param_name: tensor}` for one bucket, full tensors or projected TP slices.
 
         Returns:
             A `MoveHandle` carrying the RDT `ObjectRef` and the flat layout.
         """
-        import ray
-
         from cosmos_framework.posttrain.comm.transfer.flat import flat_nbytes, flat_plan, pack
-        from cosmos_framework.posttrain.comm.transfer.mover import MoveHandle
 
-        # MUST precede the self._views reassignment below: it waits on the PREVIOUS sync's
-        # published object, and nothing else bounds the window in which a one-sided peer may
-        # still be reading the buffer we are about to overwrite.
+        # MUST precede the self._views reassignment below: it waits on the PREVIOUS published
+        # object (and on any slot publication), and nothing else bounds the window in which a
+        # one-sided peer may still be reading the buffer we are about to overwrite (design §4).
         self._wait_free()
+        self._slot_views.clear()
 
         plan = flat_plan(obj)
         need = flat_nbytes(plan)
@@ -396,7 +487,68 @@ class NixlWeightMover:
                 "live parameter would expose it to one-sided reads during training"
             )
         self._views = [flat]
-        return MoveHandle(kind="nixl", payload=ray.put([flat], _tensor_transport="nixl"), meta={"plan": plan})
+        return self._publish(flat, plan)
+
+    def stage_target(self, entries: list, slot: int, slots: int, device: Any) -> dict:
+        """Typed writable views of one bucket inside slot `slot` of the registered `slots`-deep ring.
+
+        Waits first for the RDT object this slot last published to be freed. The pipeline drains
+        that bucket's ACK before it gets here, and a receiver's fetch is complete when it ACKs, but
+        Ray frees the RDT object asynchronously after the ACK; the wait covers that gap, so it
+        normally returns at once. It also covers a lane that timed out in a routed fan-out and may
+        still hold the reference when a later stream reuses the slot.
+
+        Args:
+            entries: the bucket's `[(name, shape, dtype_str), ...]` plan entries.
+            slot: ring position, `0 <= slot < slots`.
+            slots: ring depth, fixed for the run.
+            device: device of the producer's tensors; the ring lives on this actor's GPU.
+
+        Returns:
+            `{name: view}` with each view contiguous at its entry's shape and dtype.
+        """
+        from cosmos_framework.posttrain.comm.transfer.flat import carve, flat_nbytes, flat_plan_for_manifest
+
+        if not 0 <= slot < slots:
+            raise ValueError(f"slot {slot} outside a ring of {slots}")
+        plan = flat_plan_for_manifest(entries)
+        if flat_nbytes(plan) > self._stride:
+            raise ValueError(f"bucket needs {flat_nbytes(plan)} bytes but slots hold {self._stride}; call reserve")
+        previous = self._slot_views.get(slot)
+        self._wait_views([*self._views, *([previous] if previous is not None else [])])
+        self._views = []
+        self._slot_views.pop(slot, None)
+        ring = slots * self._stride
+        if self._buf is None:
+            transport = NixlTransport.get()
+            # Raise the process reservation first: it releases an idle probe allocation too small to
+            # back the ring, which would otherwise stay registered for the process lifetime unused.
+            transport.reserve(ring)
+            self._buf, self._keep = transport.new_buffer(ring)
+        elif self._buf.numel() < ring:
+            raise RuntimeError(
+                f"staging buffer is {self._buf.numel()} bytes but a {slots}-slot ring needs {ring}; it is "
+                "registered and pinned for the process lifetime, so it cannot grow"
+            )
+        self._slot_plans[slot] = plan
+        start = slot * self._stride
+        return carve(self._buf[start : start + self._stride], plan)
+
+    def publish_slot(self, slot: int) -> Any:
+        """Publish the bucket already gathered into `slot` as one flat RDT tensor.
+
+        Ray's NIXL put synchronizes the device before it takes the descriptor, so the gather's
+        writes have landed when the receiver can first read them.
+        """
+        from cosmos_framework.posttrain.comm.transfer.flat import flat_nbytes
+
+        plan = self._slot_plans.pop(slot)
+        start = slot * self._stride
+        # A fresh view object per publication: `wait_tensor_freed` keys on id(tensor), and the next
+        # gather into this slot must wait for exactly this publication.
+        flat = self._buf[start : start + flat_nbytes(plan)]
+        self._slot_views[slot] = flat
+        return self._publish(flat, plan)
 
     def prepare_fetch(self, handle: Any) -> int:
         """Allocate and persist the receive target before a timed capability transfer."""
@@ -439,8 +591,14 @@ class NixlWeightMover:
         plan = handle.meta["plan"]
         self.prepare_fetch(handle)
         set_target_for_ref(handle.payload, [self._target])
-        (flat,) = ray.get(handle.payload)
-        return carve(flat, plan)
+        # RDT waits for transfer completion here. Time neither allocation, carving nor the replica fetch guard.
+        started = time.perf_counter()
+        (flat,) = ray.get(handle.payload)  # [payload_bytes], uint8
+        elapsed = time.perf_counter() - started
+        state = carve(flat, plan)  # values: [*wire_shape]
+        self.last_received_bytes = flat.nbytes
+        self.last_nixl_fetch_s = elapsed
+        return state
 
     def reserve(self, buckets: list) -> None:
         """Check the plan fits the buffer bind already registered; this mover cannot size one.
@@ -463,6 +621,7 @@ class NixlWeightMover:
                 f"bucket plan needs a {need} B staging buffer but bind registered {have} B; a "
                 "registered NIXL buffer cannot grow, so init_nixl must see this same plan"
             )
+        self._stride = need
 
     def release_staged(self) -> None:
         """No-op: a registered NIXL buffer is pinned for the process lifetime.
@@ -515,20 +674,26 @@ class NixlWeightMover:
         self._buf = None
         self._keep = None
         self._views = []
+        self._slot_views.clear()
+        self._slot_plans.clear()
 
     def _wait_free(self) -> None:
-        """Block until the previous sync's `ObjectRef`s are gone.
+        """Block until every `ObjectRef` published from this mover's buffer is gone.
 
         NIXL is one-sided and the sender is passive — `send_multiple_tensors` raises
         `NotImplementedError` and the producer never learns its data was read — so overwriting
         the staging buffer mid-read corrupts weights with no error on either side.
         Under the sequential stream this is nearly always already satisfied (~1 ms measured).
         """
-        if not self._views:
+        self._wait_views([*self._views, *self._slot_views.values()])
+
+    @staticmethod
+    def _wait_views(views: list) -> None:
+        if not views:
             return
         from ray.experimental import wait_tensor_freed
 
-        for v in self._views:
+        for v in views:
             wait_tensor_freed(v, timeout=60)
 
 
