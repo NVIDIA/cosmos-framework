@@ -1,102 +1,36 @@
 <p align="center">
-    <img src="https://github.com/user-attachments/assets/28f2d612-bbd6-44a3-8795-833d05e9f05f" width="274" alt="NVIDIA Cosmos"/>
+    <a href="https://github.com/NVIDIA/Cosmos"><img src="https://github.com/user-attachments/assets/28f2d612-bbd6-44a3-8795-833d05e9f05f" width="274" alt="NVIDIA Cosmos"/></a>
 </p>
 
-<p align="center">
-    <a href="https://github.com/NVIDIA/Cosmos">NVIDIA Cosmos</a> |
-    🤗 <a href="https://huggingface.co/collections/nvidia/cosmos3">Cosmos 3 </a>
-</p>
+# Cosmos Framework
 
-<p align="center">
-    Part of the <a href="https://github.com/NVIDIA/Cosmos">NVIDIA Cosmos</a> project family — the training and serving framework repository.
-</p>
+**Cosmos Framework** is a PyTorch toolkit for training and serving physical AI models.
 
-# Cosmos-Framework
+Fine-tune Cosmos to generate videos, answer visual questions or control a robot. Deploy a [supported checkpoint](./.agents/skills/cookbooks/cosmos3/nim/bring-your-own-checkpoint.md) with [NVIDIA NIM](#optimized-inference-with-nvidia-nim). You can also fine-tune Qwen on text and images or train GR00T-N1.7 and π0.5 robot policies in simulation.
 
-**Cosmos-Framework** is an end-to-end framework for training and serving world models, including the **Cosmos3** model family. You can run Cosmos3 directly with the core Python package [`cosmos_framework/`](./cosmos_framework) or deploy it as an API with [**NVIDIA NIM**](#optimized-inference-with-nvidia-nim), a production-ready container optimized for faster inference and lower GPU memory use.
+<div id="framework-documentation"></div>
 
-- **Training** — distributed FSDP / TP / CP / PP trainer, native DCP checkpoints with HuggingFace `safetensors` import/export, JSONL / WebDataset / LeRobot dataset adapters. Entry point: `cosmos_framework.scripts.train`. See [`docs/training.md`](./docs/training.md).
-- **Inference** — Diffusers / Transformers / vLLM backends with offline batch generation and online serving (Ray + Gradio). Entry point: `cosmos_framework.scripts.inference`. Ecosystem-facing shim libraries (lightweight standalone wrappers for downstream projects) live under [`packages/`](./packages). For Cosmos3-Nano generation on GPUs with limited VRAM, see the standalone [Diffusers CPU-GPU offloading adapter](./packages/diffusers-cpu-offloading/README.md).
-- **Serving**
-  - **Prebuilt container** — Deploy [Cosmos3 NIM](#optimized-inference-with-nvidia-nim) from NGC for faster inference and lower GPU memory use.
-  - **Custom container** — Build from source with the [Cosmos3 NIM Recipe](./nim/README.md).
-- **Policy serving** — a server-client pipeline for deploying Cosmos3 policies. See [`docs/action_policy_droid_server.md`](./docs/action_policy_droid_server.md).
-- **Post-training and RL** — supervised, preference-based, reinforcement-learning, distillation, diffusion, and embodied-policy optimization under `cosmos_framework.posttrain`. See [`docs/posttrain/`](./docs/posttrain/index.md).
+## Table of contents
 
-## Cosmos 3
-
-**Cosmos 3** is our newest model family [[Report]](https://research.nvidia.com/labs/cosmos-lab/cosmos3/technical-report.pdf) [[Website]](https://research.nvidia.com/labs/cosmos-lab/cosmos3/). It is a suite of omnimodal world models designed to jointly process and generate language, images, video, audio, and action sequences within a unified Mixture-of-Transformers architecture. By supporting highly flexible input-output configurations, it seamlessly unifies critical modalities for Physical AI — effectively subsuming vision-language models, video generators, world simulators, and world-action models into a single framework. For a guided experience to test out Cosmos3, please visit [[Cosmos]](https://github.com/nvidia/cosmos).
-
-## Framework Documentation
-
-- [Quickstart](./docs/get_started/quickstart.md)
-- [Documentation site](https://nvidia.github.io/cosmos-framework/)
-- [Setup](./docs/setup.md)
-- [Training (Supervised Fine-Tuning)](./docs/training.md)
-  - [JSONL Dataset](./docs/dataset_jsonl.md)
-- [Inference](./docs/inference.md)
-  - [Evaluation](./docs/evaluation.md)
-- [Serving](#serving)
-  - [Optimized inference with NVIDIA NIM](./.agents/skills/cookbooks/cosmos3/nim/README.md)
-  - [Build your own NIM with the Cosmos3 NIM Recipe](./nim/README.md)
-- [Policy Server](./docs/action_policy_droid_server.md)
-- [Post-training and RL](./docs/posttrain/index.md)
-  - [Step-by-step container run guide](./docs/posttrain/howto/run-posttrain.md)
-- [Agent Skills](#agent-skills)
-- Reference
-  - [Code Structure](./docs/code_structure.md)
-  - [Environment Variables](./docs/environment_variables.md)
-  - [FAQ](./docs/faq.md)
-  - [AGENTS.md — repo map for coding agents](./AGENTS.md)
+[Setup](#setup) · [Training](#training-pipelines-and-recipes) · [Support matrix](#support-matrix) · [AutoML](#automl) · [Simulation models](#training-simulation-models) · [Customize](#customize-a-recipe) · [Debug](#run-and-debug-training) · [Inference](#inference) · [Serving](#serving) · [Quantized checkpoint export](#quantized-checkpoint-export) · [Robot policy serving](#robot-policy-serving) · [Agent skills](#agent-skills) · [Reference](#reference)
 
 ## Setup
 
-For more details and alternative installation methods, see [Setup](./docs/setup.md#installation). Before installing, make sure your machine meets the [System Requirements](./docs/setup.md#system-requirements). If you want a curated PyTorch + CUDA environment, start from the [recommended NVIDIA NGC base image](./docs/setup.md#recommended-base-image).
+Use [`uv` 0.11.29](./docs/get_started/quickstart.md#install) and the environment for your workload.
 
-Install system dependencies:
+| Workload                                                                       | Start here                                                                                                                                                                                  |
+| ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Cosmos3 fine-tuning or inference                                               | [NGC container](./docs/setup.md#quickstart-from-the-recommended-base-image) or [local installation](./docs/get_started/quickstart.md#install)                                               |
+| Qwen supervised fine-tuning (SFT) on conversations                             | [Install the SFT environment](./docs/posttrain/guides/sft.md#2-quick-start)                                                                                                                 |
+| Reinforcement learning (RL), preference optimization or on-policy distillation | [Start the container](./docs/posttrain/howto/run-posttrain.md#1-start-the-container) and [install the Posttrain runtime](./docs/posttrain/howto/run-posttrain.md#2-install-the-environment) |
 
-```shell
-sudo apt-get install -y --no-install-recommends curl ffmpeg git-lfs libgl1 libglib2.0-0 libx11-dev tree wget
-```
+### Generate a video on one GPU
 
-Install the package with the required `uv` version, `0.11.29` (pick a dependency group supported by your driver — see [CUDA Variants](./docs/setup.md#cuda-variants)):
+Allow about 150 GiB of disk space for the [Cosmos3-Nano quickstart](./docs/get_started/quickstart.md). Weights alone use about 32 GB of GPU memory.
 
-```shell
-# CUDA 13.0 (recommended)
-uv sync --all-extras --group=cu130-train
-# Or, for CUDA 12.8:
-# uv sync --all-extras --group=cu128-train
-source .venv/bin/activate
-```
+Check the [system requirements](./docs/setup.md#system-requirements), [verify GPU access and video decoding](./docs/setup.md#verify-the-gpu-and-media-runtime), then [sign in to Hugging Face](./docs/get_started/quickstart.md#sign-in-to-hugging-face).
 
-Run the [GPU and media checks](./docs/setup.md#verify-the-gpu-and-media-runtime)
-before downloading weights. Preserve any CUDA compatibility libraries required
-by your driver; do not clear `LD_LIBRARY_PATH` unconditionally.
-
-If you are starting from the recommended NGC image (`nvcr.io/nvidia/pytorch:26.06-py3`), see the [one-shot quickstart](./docs/setup.md#quickstart-from-the-recommended-base-image).
-
-## Training
-
-For the full guide (data preparation, base-checkpoint conversion, parallelism strategies, mixed precision, resuming), see [Training](./docs/training.md). The number of GPUs required depends on the recipe; the shipped recipes under [`examples/`](./examples/README.md) are 8-GPU configurations (tested on 8× H100 80 GB) launched via their paired launch shells, e.g.:
-
-```shell
-bash examples/launch_sft_vision_nano.sh
-```
-
-Users may adjust the GPU count to match their model and underlying hardware architecture — tune `NPROC_PER_NODE` and the parallelism degrees (DP/CP/FSDP shard) in the recipe accordingly.
-
-### Transfer-Auto and Sim-Auto
-
-- **Cosmos3-Nano-Transfer-Auto:** Start from **Cosmos3-Nano** to reproduce the training curriculum, or directly fine-tune the **released Transfer-Auto checkpoint** on your own data. See the [Transfer-Auto training skill](./.agents/skills/cosmos3-post-train-simulation-auto/SKILL.md#fine-tune-transfer-auto) for both paths.
-- **Cosmos3-Nano-Sim-Auto:** For domain or sensor adaptation, fine-tune Transfer-Auto first, then distill that adapted checkpoint through **TF → TF-dCM → SF-DMD**. See the [Sim-Auto training skill](./.agents/skills/cosmos3-post-train-simulation-auto/SKILL.md#distill-sim-auto) and [training guide](./docs/training_sim_auto.md).
-
-We recommend completing adaptation before distillation, rather than applying ordinary supervised fine-tuning (SFT) to the released distilled Sim-Auto checkpoint, to preserve its few-step generation behavior. The released Sim-Auto checkpoint can be used directly for [inference](./docs/inference_sim_auto.md).
-
-## Inference
-
-See [Inference](./docs/inference.md) for the full guide — launch commands, supported modes, parallelism presets, and troubleshooting.
-
-Quick single-GPU launch:
+Activate the Cosmos3 environment and run this command from the repository root.
 
 ```shell
 python -m cosmos_framework.scripts.inference \
@@ -107,7 +41,149 @@ python -m cosmos_framework.scripts.inference \
     --seed=0
 ```
 
+Open `outputs/omni_nano/t2v/vision.mp4`. To compare prompts, edit [`t2v.json`](./inputs/omni/t2v.json), keep the seed and GPU settings fixed and choose a new output directory.
+
+<div id="training"></div>
+
+## Training pipelines and recipes
+
+Use the [native Cosmos3 trainer](#cosmos3-supervised-fine-tuning) to fine-tune generators, reasoners and robot policies. Use [Posttrain](#posttrain-recipes) for conversation SFT on Qwen and compatible models, preference optimization, reinforcement learning and on-policy distillation.
+
+<div id="supported-models-by-training-pipeline"></div>
+
+### Support matrix
+
+Pipeline links open guides. Model links cover recipes and integration requirements. A dash means no documented combination.
+
+| Training pipeline                                                              | Reasoning                                                                                                       | Generation                                                                                      | Action                                                                                                                                                                            |
+| :----------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **[SFT](./docs/post_training/model_algorithm_support.md#supervised-training)** | [Cosmos3](./examples/README.md#recipe--launch-shell), [Qwen](./docs/posttrain/guides/sft.md), HF\*              | [Cosmos3](./docs/training.md#step-3--run-training) · Full or [LoRA](./docs/sft_config.md#model) | [Cosmos3-Nano](./docs/post_training/choose_path.md#sft), [GR00T-N1.7](./docs/post_training/model_algorithm_support.md#gr00t-choosing-a-repository-and-handing-off-a-checkpoint)\* |
+| **[Flow-DPO](./docs/posttrain/guides/dpo.md)**                                 | —                                                                                                               | [Cosmos3-Nano](./docs/posttrain/howto/run-posttrain.md#4-dpo)                                   | —                                                                                                                                                                                 |
+| **[GRPO](./docs/posttrain/guides/grpo.md)**                                    | [Cosmos3](./docs/post_training/choose_path.md#rl)†, [Qwen](./docs/posttrain/guides/grpo.md#2-quick-start), HF\* | —                                                                                               | —                                                                                                                                                                                 |
+| **[Token PPO](./docs/posttrain/guides/ppo.md)**                                | [Cosmos3](./docs/post_training/choose_path.md#rl)†, [Qwen](./docs/posttrain/howto/run-posttrain.md#5-ppo), HF\* | —                                                                                               | —                                                                                                                                                                                 |
+| **[Joint PPO](./docs/posttrain/howto/run-posttrain.md#8-embodied-ppo)**        | —                                                                                                               | —                                                                                               | [GR00T-N1.7](./docs/posttrain/guides/joint-ppo-gr00t-public.md), [π0.5](./docs/posttrain/guides/joint-ppo-pi05-public.md)                                                         |
+| **[OPD](./docs/posttrain/guides/opd.md)**                                      | [Cosmos3](./docs/post_training/choose_path.md#rl)†, [Qwen](./docs/posttrain/howto/run-posttrain.md#6-opd), HF\* | —                                                                                               | —                                                                                                                                                                                 |
+| **[DiffusionNFT](./docs/posttrain/guides/nft.md)**                             | —                                                                                                               | [Cosmos3-Nano](./docs/posttrain/howto/run-posttrain.md#7-nft)                                   | —                                                                                                                                                                                 |
+
+\* Requires integration. HF covers other compatible Hugging Face decoders and vision-language models. GR00T SFT trains only the action head and requires your own data and training loop.
+
+† For token-based RL and OPD, [export the Cosmos3-Nano or Cosmos3-Super Reasoner as Qwen3-VL](./docs/post_training/choose_path.md#rl).
+
+[Dr-GRPO](./cosmos_framework/posttrain/configs/dr_grpo_qwen3b_gsm8k.py) and [GSPO](./cosmos_framework/posttrain/configs/gspo_qwen3b_gsm8k.py) require a [separate rollout service](./cosmos_framework/posttrain/config/grpo_serving.py) with `inprocess_rollout=False`. The [four-GPU GRPO example](#posttrain-recipes) supports only standard GRPO.
+
+[Alpamayo](./docs/post_training/model_algorithm_support.md#scope-and-adaptation-notes) uses AlpaGym and AlpaSim for closed-loop driving with GRPO-like updates.
+
+[Detailed model compatibility](./docs/post_training/model_algorithm_support.md) · [GPU-tested recipes](./docs/posttrain/index.md#qualified-commands) · [Reference hardware and run times](./docs/posttrain/howto/run-posttrain-qa.md)
+
+### AutoML
+
+**[AutoML](./docs/automl.md)** searches for settings that improve Reasoner performance on your validation set. Choose SFT hyperparameter optimization to fine-tune model weights or GEPA to tune prompts with a fixed checkpoint.
+
+| Workflow                                                               | Search space                                                      | Example                                                                           |
+| :--------------------------------------------------------------------- | :---------------------------------------------------------------- | :-------------------------------------------------------------------------------- |
+| [SFT hyperparameter optimization](./docs/automl.md#prepare-and-review) | Learning rate, weight decay, batch size and gradient accumulation | [Try up to four learning rates](./examples/automl/reasoner.yaml)                  |
+| [GEPA Auto-Prompter](./docs/automl-prompts.md)                         | System prompt, optionally with frame count and pixel budget       | [Tune the prompt and try 8 or 16 frames](./examples/automl/reasoner-prompts.yaml) |
+
+After `uv sync`, [install the AutoML core](./docs/automl.md#installation-from-source). Update the paths and revisions in the [search manifest](./examples/automl/reasoner.yaml), [training recipe](./examples/automl/training.toml) and [evaluation config](./examples/automl/evaluation.toml). Use separate training and validation data.
+
+Plan the SFT search from the repository root without GPUs.
+
+```bash
+uv run --no-sync cosmos-automl plan --manifest examples/automl/reasoner.yaml --workspace outputs/automl
+```
+
+<div id="supervised-fine-tuning"></div>
+
+### Cosmos3 supervised fine-tuning
+
+[Choose a Cosmos3 recipe and launch script](./examples/README.md). For eight-GPU Cosmos3-Nano Vision SFT, complete steps 1 and 2 of the [training guide](./docs/training.md). Run `bash examples/launch_sft_vision_nano.sh` from the repository root, then [check the saved configuration and checkpoints](./docs/training.md#outputs).
+
+For Reasoner SFT, start with [ShareGPT or LLaVA video conversations](./examples/README.md#video-sft-recipes), [streaming image-text data](./docs/custom_dataset.md#reasoner-vlm--huggingface-image-text-dataset-streaming) or the [DAFT and Cosmos video Q&A recipe](./docs/training.md#hybrid-video-reasoning-sft).
+
+<div id="post-training-and-rl"></div>
+
+### Posttrain recipes
+
+[Qwen conversation SFT](./docs/posttrain/guides/sft.md) · [Single-host walkthrough](./docs/posttrain/howto/run-posttrain.md) · [All Posttrain guides](./docs/posttrain/index.md)
+
+The [four-GPU GRPO recipe](./docs/posttrain/howto/run-posttrain.md#3-grpo) trains `Qwen/Qwen2.5-3B-Instruct` on GSM8K. Training and vLLM generation share the same four GPUs.
+
+<details>
+<summary>Validate the GRPO recipe and run five training steps on four GPUs</summary>
+
+[Container setup steps 1 and 2](./docs/posttrain/howto/run-posttrain.md#1-start-the-container) assume four GPUs and set `POSTTRAIN_PY`. Run both commands from the repository root inside the container. The manifest check itself needs no GPUs.
+
+```bash
+"$POSTTRAIN_PY" -m cosmos_framework.posttrain.entrypoints.grpo \
+  --config cosmos_framework/posttrain/configs/grpo_qwen3b_gsm8k_public_4gpu.py \
+  --validate-manifest
+```
+
+`bind_check: ok` means the [declared worker inputs and outputs match](./docs/posttrain/howto/preflight.md). Placement and data checks follow. Wait for exit status 0 before training on four GPUs.
+
+```bash
+"$POSTTRAIN_PY" -m cosmos_framework.posttrain.entrypoints.grpo \
+  --config cosmos_framework/posttrain/configs/grpo_qwen3b_gsm8k_public_4gpu.py -- \
+  job.name=grpo_public_4gpu rl.max_steps=5
+```
+
+Look for five steps with finite losses. This recipe [disables checkpoint saves by default](./docs/posttrain/howto/run-posttrain-qa.md#how-often-do-the-recipes-write-checkpoints).
+
+</details>
+
+<div id="transfer-auto-and-sim-auto"></div>
+
+<div id="simulation"></div>
+
+### Training simulation models
+
+Train video models that predict how an environment changes in response to robot actions, vehicle movement or spatial controls. To train a robot policy in a simulator, use [Joint PPO](./docs/posttrain/howto/run-posttrain.md#8-embodied-ppo).
+
+- **Driving** · For new cameras or LiDAR, [fine-tune Transfer-Auto](./.agents/skills/cosmos3-post-train-simulation-auto/SKILL.md#fine-tune-transfer-auto) **before** [distilling Sim-Auto](./.agents/skills/cosmos3-post-train-simulation-auto/SKILL.md#distill-sim-auto). See the [training stages](./docs/training_sim_auto.md) or [run the released model](./docs/inference_sim_auto.md).
+- **Two-arm manipulation** · [Check the data](./docs/bimanual_data_preflight.md), then train [Sim-Bimanual](./.agents/skills/cosmos3-post-train-simulation-bimanual/SKILL.md) to predict video from robot actions.
+- **Video from spatial controls** · Train [Sim-Transfer](./.agents/skills/cosmos3-post-train-simulation-transfer/SKILL.md) with inputs such as depth maps.
+
+<div id="shared-components-and-infrastructure"></div>
+
+## Customizing and debugging training
+
+### Customize a recipe
+
+[Choose a training path](./docs/post_training/choose_path.md), then adapt the closest example. Cosmos3 SFT uses [TOML](./docs/sft_config.md#toml-at-a-glance). Posttrain uses [Python recipes](./cosmos_framework/posttrain/configs/grpo_qwen3b_gsm8k_public_4gpu.py) and [command-line overrides](./docs/posttrain/reference/config.md#selecting-and-overriding).
+
+| Change              | Where to start                                                                                                                                                                                                                                                                                                                    |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Model or checkpoint | [Load all or selected weights](./docs/sft_config.md#checkpoint) or [adapt a compatible Hugging Face model](./docs/post_training/model_algorithm_support.md#adding-or-qualifying-another-combination).                                                                                                                             |
+| Training data       | Follow the [caption format](./docs/dataset_jsonl.md#format) for [video SFT datasets](./docs/dataset_jsonl.md), [map prompts and references](./docs/posttrain/howto/custom-reward.md#data-contract) for GRPO or [load preference pairs](./docs/posttrain/howto/custom-data.md#select-a-custom-dpo-preference-source) for Flow-DPO. |
+| Reward              | [Score a group of responses](./docs/posttrain/howto/custom-reward.md#group-native-online-provider-contract), [test an image reward service](./docs/posttrain/howto/run-posttrain.md#7-nft) or [connect the DanceGRPO video scorer](./docs/posttrain/howto/custom-reward.md#rank-local-decoded-video-adapter).                     |
+| Validation          | Check [Posttrain SFT loss and gradient norms](./docs/posttrain/guides/sft.md#6-metrics-and-validation) or [schedule DPO accuracy and GRPO or OPD reward checks](./docs/posttrain/howto/train-time-validation.md#schedule-and-metrics).                                                                                            |
+| OPD teacher         | [Prepare the teacher checkpoint](./docs/posttrain/howto/checkpoint-artifacts.md#materialize-an-opd-teacher) and [configure the teacher runtime](./docs/posttrain/reference/config.md#opd-additions-rl).                                                                                                                           |
+| Simulator           | [Implement `EmbodimentMap`, `Simulator` and `SimSession`](./docs/posttrain/howto/sim-integration.md#0-the-ownership-boundary) to reuse the rollout loop.                                                                                                                                                                          |
+
+### Run and debug training
+
+| Problem                        | What to check                                                                                                                                                                                                                                                                                                                                                                         |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Cosmos3 SFT runs out of memory | [Check allocator fragmentation and activation checkpointing](./docs/faq.md#q-i-get-torchcudaoutofmemoryerror-during-training-sft) before adding GPUs.                                                                                                                                                                                                                                 |
+| GRPO runs out of memory        | On shared GPUs, [reduce the vLLM memory reservation or microbatch size](./docs/posttrain/troubleshooting.md#out-of-memory). [CPU offloading](./docs/posttrain/howto/batching.md#colocated-offload-what-the-trainer-holds-while-the-rollout-runs) is on by default. [Separate rollout GPUs](./docs/posttrain/guides/grpo.md#4-topology-and-launch) require a rollout service and NIXL. |
+| GRPO loss stays flat           | Check [`train/grpo_informative_group_count`](./docs/posttrain/guides/grpo.md#6-is-it-training-correctly). If the count stays near zero, inspect the scorer. Equal rewards within a group give zero group-relative advantage.                                                                                                                                                          |
+| Posttrain starts over          | Check the [save interval](./docs/posttrain/howto/run-posttrain-qa.md#how-often-do-the-recipes-write-checkpoints). [`rl.resume=auto`](./docs/posttrain/howto/run-posttrain.md#9-outputs-and-resume) needs a complete checkpoint under the same output root, project, group and job name.                                                                                               |
+
+## Inference
+
+[Run batch inference](./docs/inference.md) locally, [serve requests with Ray Serve](./docs/faq.md#q-how-do-i-run-online-inference-with-ray) and an optional Gradio UI, or deploy [NVIDIA NIM](#serving) for optimized containerized inference.
+
+For application integration, see [backend options](./docs/deploy/serving.md) such as Diffusers, Transformers and vLLM, plus the [standalone wrappers](./packages).
+
+To reduce Cosmos3-Nano GPU memory use, try [CPU offloading in the framework CLI](./docs/inference.md#component-cpu-offloading) or the [Diffusers adapter](./packages/diffusers-cpu-offloading/README.md).
+
+For [load-time quantization](./docs/inference.md#model-arguments), turn off CPU offloading, set `--dp-shard-size 1` and choose `fp8`, `mxfp8` or `nvfp4` with `--quantization-method`. MXFP8 and NVFP4 require Blackwell GPUs.
+
 ## Serving
+
+<div id="inference-optimization-with-nvidia-nim"></div>
+
+<div id="prebuilt-container"></div>
 
 ### Optimized inference with NVIDIA NIM
 
@@ -119,85 +195,50 @@ Cosmos3 NIM is free to use for development, evaluation, and production deploymen
 
 [Deploy Cosmos3 NIM](https://docs.nvidia.com/nim/cosmos/latest/deployment.html)
 
+<div id="custom-container"></div>
+
 ### Build your own NIM with the Cosmos3 NIM Recipe
 
 The **Cosmos3 NIM Recipe** makes the serving code behind Cosmos3 NIM available as open source. Inspect how each request runs, change the runtime settings, or use the recipe with a coding agent to adapt the Dockerfile and serving code for your own model, API, or deployment.
 
 [Build your own NIM](./nim/README.md)
 
-## Policy Server
+## Quantized checkpoint export
 
-See [Policy Server](./docs/action_policy_droid_server.md) for the full guide.
+<div id="quantization"></div>
 
-## Post-training and RL
+To export a reusable checkpoint with NVIDIA ModelOpt, choose [FP8 for Edge, Nano or Super](./.agents/skills/cosmos3-quantization/SKILL.md), [NVFP4 for Nano or Super video](./.agents/skills/cosmos3-quantization/references/nvfp4.md) or [FP8 for Transfer-Auto](./.agents/skills/cosmos3-quantization/references/quantize-transfer-auto.md).
 
-`cosmos_framework.posttrain` provides a common runtime for offline and online post-training, from
-single-host recipes to distributed Ray execution. Start with the
-[Posttrain documentation](./docs/posttrain/index.md) or follow the
-[step-by-step container run guide](./docs/posttrain/howto/run-posttrain.md).
+<div id="policy-server"></div>
 
-See the [model and algorithm support matrix](./docs/post_training/model_algorithm_support.md)
-for supported combinations and reference recipes marked **R**. Support includes reusable training
-cores that may still need configuration, launch scripts or data wiring.
+## Robot policy serving
 
-For an unlisted combination, start from the closest linked example and adapt its model/data
-wiring. Many compatible models can reuse the existing objective and trainer. Follow the
-[adaptation steps and customization guides](./docs/post_training/model_algorithm_support.md#adding-or-qualifying-another-combination)
-for model inputs, datasets, objectives, rewards and simulators.
+To stream actions from a Cosmos3-Nano or Edge [DROID policy](./docs/action_policy_droid_server.md), [start the server](./docs/action_policy_droid_server.md#policy-server) and [connect a RoboLab client](./docs/action_policy_droid_server.md#simulation-client).
 
-For SFT, use the main [Training](./docs/training.md) path for Cosmos3 generator, reasoner and
-policy recipes. Use [Posttrain SFT](./docs/posttrain/guides/sft.md) for Qwen and compatible
-Hugging Face models; the matrix explains model-specific training scope and adaptation needs.
+## Agent skills
 
-| Algorithm    | Description                                                         | Guide                                                                                                                   |
-| ------------ | ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| DPO          | Offline preference optimization                                     | [DPO](./docs/posttrain/guides/dpo.md)                                                                                   |
-| GRPO         | Group-relative online policy optimization                           | [GRPO](./docs/posttrain/guides/grpo.md)                                                                                 |
-| PPO          | Actor-critic policy optimization, including embodied-agent training | [PPO](./docs/posttrain/guides/ppo.md) · [Embodied PPO examples](./docs/posttrain/howto/run-posttrain.md#8-embodied-ppo) |
-| OPD          | On-policy distillation from a teacher model                         | [OPD](./docs/posttrain/guides/opd.md)                                                                                   |
-| DiffusionNFT | Online reinforcement learning for diffusion generators              | [DiffusionNFT](./docs/posttrain/guides/nft.md)                                                                          |
-| SFT          | Supervised fine-tuning                                              | [Model-specific SFT paths](./docs/post_training/model_algorithm_support.md#supervised-training)                         |
+[`AGENTS.md`](./AGENTS.md) maps the repository. Framework skills live in [`.agents/skills/`](./.agents/skills). [`.claude/skills/`](./.claude/skills) points to the same directory. For model-specific inference workflows, see the [Cosmos skills directory](https://github.com/NVIDIA/cosmos/tree/main/skills).
 
-Model integrations include Cosmos3, GR00T-N1.7, π0.5, Alpamayo through AlpaGym, Qwen and
-Qwen-VL families, and general Hugging Face text and vision-language backends. Algorithm support
-is defined by runtime and data contracts rather than a fixed model allowlist; shipped recipes
-demonstrate qualified combinations, while additional compatible models can use the documented
-model, DataPacker, reward, and simulator extension interfaces.
+<details>
+<summary>Find a skill by task</summary>
 
-## Agent Skills
+| Task                                         | Framework skill                                                                                                                     |
+| -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| Install dependencies or download checkpoints | [`cosmos3-setup`](./.agents/skills/cosmos3-setup/SKILL.md)                                                                          |
+| Find a feature or setting                    | [`cosmos3-codebase-nav`](./.agents/skills/cosmos3-codebase-nav/SKILL.md)                                                            |
+| Prepare data, train and export weights       | [`cosmos3-post-training`](./.agents/skills/cosmos3-post-training/SKILL.md)                                                          |
+| Tune Reasoner hyperparameters or prompts     | [`cosmos-automl`](./.agents/skills/cosmos-automl/SKILL.md)                                                                          |
+| Run inference or serve with NIM              | [`cosmos3-inference`](./.agents/skills/cosmos3-inference/SKILL.md) · [`cosmos3-serving`](./.agents/skills/cosmos3-serving/SKILL.md) |
+| Debug CUDA, Docker or checkpoint errors      | [`cosmos3-env-troubleshoot`](./.agents/skills/cosmos3-env-troubleshoot/SKILL.md)                                                    |
 
-Coding agents (Claude Code, Codex CLI, Cursor, and other AGENTS.md-aware
-tools) can load task-specific instructions for this repo from the bundled
-AgentSkills. Each skill is a self-contained `SKILL.md` that the agent
-invokes automatically when the user's request matches its description.
+</details>
 
-Find Generate Media, Reasoning, Transfer, NIM, Action and Simulation inference recipes in [the Cosmos skills directory](https://github.com/NVIDIA/cosmos/tree/main/skills). Framework setup and Simulation post-training recipes live in this repository.
-
-Framework skills live in [`.agents/skills/`](./.agents/skills) (canonical) and are
-mirrored under [`.claude/skills/`](./.claude/skills) for Claude Code:
-
-| Skill                                                                            | When it activates                                                                                                                        |
-| -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| [`cosmos3-setup`](./.agents/skills/cosmos3-setup/SKILL.md)                       | Installation, environment setup, checkpoint downloads, Docker.                                                                           |
-| [`cosmos3-codebase-nav`](./.agents/skills/cosmos3-codebase-nav/SKILL.md)         | "Where is X" / "where do I change parameter Y" questions across `cosmos_framework/`.                                                     |
-| [`cosmos3-inference`](./.agents/skills/cosmos3-inference/SKILL.md)               | Running offline or online inference, parallelism, sampling parameters.                                                                   |
-| [`cosmos3-serving`](./.agents/skills/cosmos3-serving/SKILL.md)                   | Building, configuring and troubleshooting the Cosmos3 NIM Recipe container in `nim/`.                                                    |
-| [`cosmos3-post-training`](./.agents/skills/cosmos3-post-training/SKILL.md)       | SFT post-training end-to-end: data prep, DCP conversion, launch, export.                                                                 |
-| [`cosmos-automl`](./.agents/skills/cosmos-automl/SKILL.md)                       | Reasoner hyperparameter search and GEPA prompt optimization; [main/development-branch setup](./docs/automl.md#installation-from-source). |
-| [`cosmos3-env-troubleshoot`](./.agents/skills/cosmos3-env-troubleshoot/SKILL.md) | Diagnosing install/runtime errors (ImportError, CUDA, Docker, checkpoint failures).                                                      |
-
-See [`AGENTS.md`](./AGENTS.md) for the canonical repo map that agents load
-first; the skills above are referenced from there.
+<div id="cosmos-3"></div>
 
 ## Reference
 
-| Topic                                                        | What it covers                                                                                                                            |
-| ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| [Setup](./docs/setup.md)                                     | Hardware/software prerequisites, `uv` install paths, CUDA variants, Docker base image, and base-checkpoint downloading.                   |
-| [Code Structure](./docs/code_structure.md)                   | Repository layout and a per-subpackage tour of `cosmos_framework/` — where each concern lives and where to add new code.                  |
-| [Training](./docs/training.md)                               | Launching multi-GPU and multi-node runs; parallelism strategies; mixed precision; resuming.                                               |
-| [Inference (from a trained checkpoint)](./docs/inference.md) | Loading a trained checkpoint into one of the inference backends.                                                                          |
-| [Policy Server](./docs/action_policy_droid_server.md)        | Running the server-client pipeline for Cosmos3-Policy-DROID.                                                                              |
-| [Post-training and RL](./docs/posttrain/index.md)            | SFT, preference optimization, online RL, distillation, diffusion RL, embodied policies, and extension guides.                             |
-| [FAQ](./docs/faq.md)                                         | Troubleshooting (OOM, NCCL hangs, slow training), environment variables, and common pitfalls.                                             |
-| [AGENTS.md](./AGENTS.md) + [Agent Skills](#agent-skills)     | Repo map and task-specific `SKILL.md` files loaded automatically by AGENTS.md-aware coding agents (Claude Code, Codex CLI, Cursor, etc.). |
+- **Environment** · [Setup guide](./docs/setup.md) · [Installation options](./docs/setup.md#installation) · [CUDA variants](./docs/setup.md#cuda-variants) · [Recommended base image](./docs/setup.md#recommended-base-image) · [Environment variables](./docs/environment_variables.md) · [FAQ](./docs/faq.md)
+- **Development** · [Documentation](https://nvidia.github.io/cosmos-framework/) · [Code structure](./docs/code_structure.md) · [`cosmos_framework/`](./cosmos_framework) · [SFT configuration](./docs/sft_config.md) · [Evaluation](./docs/evaluation.md) · [Posttrain metrics](./docs/posttrain/reference/metrics.md)
+- **Cosmos3 NIM** · [Cookbook](./.agents/skills/cookbooks/cosmos3/nim/README.md) · [GPU and model support](./.agents/skills/cookbooks/cosmos3/nim/support-matrix.md) · [Bring your own checkpoint](./.agents/skills/cookbooks/cosmos3/nim/bring-your-own-checkpoint.md) · [NIM license terms](https://docs.nvidia.com/nim/cosmos/latest/license.html)
+- **Cosmos3 NIM Recipe** · [Source](./nim/) · [GPU compatibility](./nim/README.md#gpu-compatibility) · [Smoke test](./nim/README.md#run-a-smoke-test) · [Start the server](./nim/README.md#2-start-the-server) · [Generator optimizations](./nim/docs/generator-optimizations.md) · [Reasoner optimizations](./nim/docs/reasoner-optimizations.md)
+- **Models** · [NVIDIA Cosmos](https://github.com/nvidia/cosmos) · [Cosmos3 checkpoints](https://huggingface.co/collections/nvidia/cosmos3) · [Architecture](https://research.nvidia.com/labs/cosmos-lab/cosmos3/) · [Technical report](https://research.nvidia.com/labs/cosmos-lab/cosmos3/technical-report.pdf)
