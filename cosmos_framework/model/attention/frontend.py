@@ -29,9 +29,11 @@ from cosmos_framework.model.attention.flash3 import flash3_attention
 from cosmos_framework.model.attention.flash4 import flash4_attention
 from cosmos_framework.model.attention.masks import CausalType
 from cosmos_framework.model.attention.natten import natten_attention, natten_multi_dim_attention
+from cosmos_framework.model.attention.sdpa import sdpa_attention
 from cosmos_framework.model.attention.support.environment import (
     filter_attention_merge_backends,
     is_torch_compiling,
+    is_torch_exporting,
 )
 from cosmos_framework.model.attention.support.safe_ops import log
 
@@ -42,6 +44,7 @@ BACKEND_MAP = {
     "flash2": flash2_attention,
     "flash3": flash3_attention,
     "flash4": flash4_attention,
+    "sdpa": sdpa_attention,
 }
 
 MULTI_DIM_BACKEND_MAP = {
@@ -143,7 +146,8 @@ def attention(
 
     Other Parameters:
         backend (str | None): Backend to run with. If unspecified (default), it will try to
-            select the best available.
+            select the best available. Under ``torch.export`` the portable ``sdpa`` backend is
+            preferred, since the fused backends have no ONNX translation.
 
         return_lse (bool): Whether to return the logsumexp values. Default is False.
 
@@ -224,6 +228,7 @@ def attention(
         deterministic=deterministic,
         return_lse=return_lse,
         is_compiling=is_torch_compiling(),
+        is_exporting=is_torch_exporting(),
         backend=backend,
         raise_error=False,
     )
