@@ -28,6 +28,12 @@ Notice:
 File:
   cosmos_framework/data/reasoner/processors/tokenization_qwen2.py
 
+Qwen VL Utils
+Source: https://github.com/QwenLM/Qwen3-VL/tree/0dcc180d854f4b132f8059b10bbf0b5fd5dae9ed/qwen-vl-utils
+License: Apache-2.0
+File:
+  cosmos_framework/inference/reasoner/decoded_video_frames.py
+
 HuggingFace Diffusers UniPC scheduler
 Source: https://github.com/huggingface/diffusers
 License: Apache-2.0
