@@ -36,13 +36,8 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from cosmos_framework.utils import log
 from cosmos_framework.callbacks.base import Callback
-
-try:  # ImaginaireModel is only needed for type hints.
-    from cosmos_framework.model._base import ImaginaireModel
-except Exception:  # pragma: no cover - typing convenience only
-    ImaginaireModel = Any  # type: ignore[assignment,misc]
+from cosmos_framework.utils import log
 
 
 def _real_optimizers(optimizer: Any) -> list[torch.optim.Optimizer]:
@@ -166,7 +161,7 @@ class LossSpikeRollback(Callback):
     @torch.no_grad()
     def on_before_optimizer_step(
         self,
-        model: "ImaginaireModel",
+        model: torch.nn.Module,
         optimizer: Any,
         scheduler: Any,
         grad_scaler: Any,
@@ -217,7 +212,7 @@ class LossSpikeRollback(Callback):
     # ------------------------------------------------------------ snapshot/undo
 
     @torch.no_grad()
-    def _capture(self, model: "ImaginaireModel", optimizer: torch.optim.Optimizer) -> None:
+    def _capture(self, model: torch.nn.Module, optimizer: torch.optim.Optimizer) -> None:
         params = {name: p.detach().clone() for name, p in model.named_parameters() if p.requires_grad}
         moments: dict[tuple[int, int], dict[str, torch.Tensor]] = {}
         for opt_index, opt in enumerate(_real_optimizers(optimizer)):
@@ -231,7 +226,7 @@ class LossSpikeRollback(Callback):
         self._ring.append({"params": params, "moments": moments})
 
     @torch.no_grad()
-    def _restore(self, model: "ImaginaireModel", optimizer: torch.optim.Optimizer) -> bool:
+    def _restore(self, model: torch.nn.Module, optimizer: torch.optim.Optimizer) -> bool:
         if not self._ring:
             return False
         snapshot = self._ring[0]
@@ -311,7 +306,7 @@ class LossSpikeRollback(Callback):
 
     def on_before_zero_grad(
         self,
-        model: "ImaginaireModel",
+        model: torch.nn.Module,
         optimizer: torch.optim.Optimizer,
         scheduler: torch.optim.lr_scheduler.LRScheduler,
         iteration: int = 0,
