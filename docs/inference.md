@@ -381,7 +381,12 @@ prompts, and fixed four-step sampling schedule.
 
 Examples: [`inputs/reasoner/reasoner.json`](../inputs/reasoner/reasoner.json) (text), [`inputs/reasoner/reasoner_image.json`](../inputs/reasoner/reasoner_image.json) (image), [`inputs/reasoner/reasoner_video.json`](../inputs/reasoner/reasoner_video.json) (video).
 
-**Cosmos3-Edge vision tower:** with a local `--checkpoint-path`, the vision tower and processor load from the checkpoint itself (`vision_encoder/` + processor files, bundled by default by [`export_model`](./training.md#vit--vision-tower-cosmos3-edge)) — such exports run fully offline (add `--no-guardrails`, since [guardrails](#guardrails) download their own models). If the checkpoint has no bundle (e.g. a `--no-vit` export), the tower is fetched from `nvidia/Cosmos3-Edge` on the Hub instead; when that fails (offline, missing `HF_TOKEN`), the error says so and suggests re-exporting with the default `--vit`. Nano/Super checkpoints without a vision tower (`include_visual=false`) reject reasoner image/video samples up front with a clear error.
+**Cosmos3-Edge vision tower.** The [flat Edge export](./training.md#vit--vision-tower-cosmos3-edge)
+requires a pinned reasoner and includes its vision assets under
+`edge_reasoner/`. For offline inference, also cache the matching Diffusers
+snapshot for the frozen components and the [guardrail models](#guardrails).
+Nano and Super exports without a vision tower (`include_visual=false`)
+cannot process image or video prompts in reasoner mode.
 
 ### Custom Defaults
 

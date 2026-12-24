@@ -12,8 +12,8 @@
 # not_on_site  Repo paths (globs allowed) never rendered; links to them go to GitHub.
 #
 # Every docs/**/*.md must be covered by nav, extra_pages, hold or not_on_site, or the
-# build fails. Exception: docs/posttrain/** is synced from upstream; an unlisted file there
-# only warns and is treated as not_on_site. Never edit files under docs/posttrain/.
+# build fails. Unlisted docs/posttrain/** pages only warn and are treated as not_on_site.
+# See docs/README.md for how to check page ownership before editing.
 
 nav:
   - Get Started:

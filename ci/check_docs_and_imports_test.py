@@ -164,6 +164,186 @@ class CheckDocsAndImportsTest(unittest.TestCase):
             with mock.patch.dict("os.environ", {"LIDAR_TOKENIZER_CREDENTIAL_PATH": ""}):
                 self.assertEqual(module["resolve_credential_path"](asset.name), str(asset))
 
+    def test_claude_skills_and_package_docs_are_scanned(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = {
+                ".claude/skills/run/SKILL.md": "python -m cosmos_framework.absent_cli",
+                ".claude/skills/run/demo.py": "from cosmos_framework.absent_lib import run",
+                "cosmos_framework/docs/data.md": "See `cosmos_framework/io/missing.py`",
+                "packages/demo/README.md": "See `cosmos_framework/io/missing.py`",
+                "cosmos_framework/tools/export/README.md": "python -m cosmos_framework.old_export",
+                "cookbooks/demo/run.sh": "python -m cosmos_framework.missing_book",
+            }
+            for path, text in files.items():
+                dest = root / path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(text, encoding="utf-8")
+            self.assertEqual({f.path for f in check_docs_and_imports.scan_repo(root)}, set(files))
+
+    def test_skill_links_and_claude_mirror(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            doc = root / "docs/start.md"
+            doc.parent.mkdir()
+            doc.write_text("[Guide](../.claude/skills/demo/SKILL.md#start)", encoding="utf-8")
+            skill = root / ".agents/skills/demo/SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text("[Script](run.py)", encoding="utf-8")
+            mirror = root / ".claude/skills"
+            mirror.parent.mkdir()
+            mirror.symlink_to("../.agents/skills")
+            self.assertEqual([f.target for f in check_docs_and_imports.scan_repo(root)], ["run.py"])
+            (skill.parent / "run.py").touch()
+            self.assertEqual(check_docs_and_imports.scan_repo(root), [])
+            mirror.unlink()
+            mirror.symlink_to("../missing")
+            self.assertEqual(
+                {f.rule for f in check_docs_and_imports.scan_repo(root)}, {"broken-skill-mirror", "missing-skill-link"}
+            )
+
+    def test_declared_claude_mirror_requires_a_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "AGENTS.md").write_text("[Skills](./.claude/skills)", encoding="utf-8")
+            mirror = root / ".claude/skills"
+            mirror.parent.mkdir()
+            self.assertEqual([f.rule for f in check_docs_and_imports.scan_repo(root)], ["broken-skill-mirror"])
+            mirror.write_text("../.agents/skills", encoding="utf-8")
+            self.assertEqual([f.rule for f in check_docs_and_imports.scan_repo(root)], ["broken-skill-mirror"])
+            mirror.unlink()
+            mirror.mkdir()
+            (mirror / "SKILL.md").write_text("Agent setup", encoding="utf-8")
+            self.assertEqual(check_docs_and_imports.scan_repo(root), [])
+
+    def test_distillation_launchers_check_quoted_modules_and_distinct_parser_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / "cosmos_framework/scripts"
+            (scripts / "training").mkdir(parents=True)
+            (scripts / "training/train_yaml.py").write_text(
+                'class Args:\n    output_dir: Annotated[str, tyro.conf.arg(aliases=("-o",))]\n'
+                "    config_file: str\n    resume: bool = True\n",
+                encoding="utf-8",
+            )
+            (scripts / "export_vlm_dcp.py").write_text(
+                'parser.add_argument("--output-dir")\nparser.add_argument("--checkpoint-path")\n',
+                encoding="utf-8",
+            )
+            script = root / ".agents/skills/cookbooks/example/common.sh"
+            script.parent.mkdir(parents=True)
+            script.write_text(
+                'run_command "${TORCHRUN_BIN}" \\\n  "--nnodes=${NNODES}" -m "cosmos_framework.scripts.training.train_yaml" '
+                "-o out --config-file x.yaml --no-resume --sft-toml=x\n"
+                '"${PYTHON_BIN}" -m cosmos_framework.scripts.export_vlm_dcp --checkpoint-path dir --output-dir out -o typo\n'
+                "python -m torch.distributed.run --nproc-per-node 2 --module 'cosmos_framework.scripts.missing'\n"
+                '"${PYTHON_BIN}" -m "cosmos_framework.bad_python"\n'
+                '"${TORCHRUN_BIN}" --standalone -m cosmos_framework.bad_torchrun\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                {f.target for f in check_docs_and_imports.scan_repo(root)},
+                {
+                    "cosmos_framework.scripts.training.train_yaml --sft-toml",
+                    "cosmos_framework.scripts.export_vlm_dcp -o",
+                    "cosmos_framework.scripts.missing",
+                    "cosmos_framework.bad_python",
+                    "cosmos_framework.bad_torchrun",
+                },
+            )
+
+    def test_cli_flags_follow_declared_training_and_inference_schemas(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = {
+                "scripts/train.py": 'p.add_argument("--sft-toml")',
+                "scripts/inference.py": "",
+                "inference/__main__.py": "",
+                "inference/runner.py": "class InferenceArgs:\n    resume: bool = False",
+                "inference/preprocessing/omni_requests.py": "class OmniSampleOverrides(SampleOverrides): pass",
+                "inference/preprocessing/requests.py": "class SampleOverrides:\n    num_steps: int",
+                "scripts/eval.py": "class EvalArgs:\n    predictions_dir: Path",
+                "inference/preprocessing/dataset_requests.py": "class DatasetArgs:\n    model_mode: str",
+            }
+            for name, text in files.items():
+                path = root / "cosmos_framework" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+            doc = root / "README.md"
+            doc.write_text(
+                "torchrun --module cosmos_framework.scripts.train --sft-toml=a --bad-train -- --override\n"
+                "python3.13 -u -m cosmos_framework.scripts.inference --resume --num-steps 2 --bad-mode\n"
+                "python -m cosmos_framework.scripts.eval --predictions-dir p --dataset.model-mode vision --bad-dir\n"
+                "python -m cosmos_framework.inference --no-resume --num-steps=1\n"
+                "python -m cosmos_framework.scripts.<name>\n"
+                "python -m cosmos_framework.scripts\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                {f.target for f in check_docs_and_imports.scan_repo(root)},
+                {
+                    "cosmos_framework.scripts.train --bad-train",
+                    "cosmos_framework.scripts.inference --bad-mode",
+                    "cosmos_framework.scripts.eval --bad-dir",
+                    "cosmos_framework.scripts",
+                },
+            )
+
+    def test_multiline_module_commands_and_removed_export_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / "cosmos_framework/scripts"
+            scripts.mkdir(parents=True)
+            (scripts / "export_model.py").touch()
+            module = "cosmos_framework.scripts.export_model"
+            continuation = " " + chr(92) + "\n  "
+            (root / "AGENTS.md").write_text(
+                f"`python -m {module} --src <dcp> --dst <hf>`\n"
+                f"python3{continuation}-m cosmos_framework.missing_py\n"
+                f"torchrun --nproc-per-node=2{continuation}-m{continuation}cosmos_framework.missing_dist\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                {(f.rule, f.target) for f in check_docs_and_imports.scan_repo(root)},
+                {
+                    ("missing-doc-module-cli", "cosmos_framework.missing_py"),
+                    ("missing-doc-module-cli", "cosmos_framework.missing_dist"),
+                    ("invalid-doc-cli-flag", f"{module} --src"),
+                    ("invalid-doc-cli-flag", f"{module} --dst"),
+                },
+            )
+            (root / "AGENTS.md").write_text(
+                f"torchrun --standalone{continuation}-m {module}{continuation}--src=x --dst=y\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                {f.target for f in check_docs_and_imports.scan_repo(root)}, {f"{module} --src", f"{module} --dst"}
+            )
+
+    def test_export_flags_are_scoped_to_the_current_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / "cosmos_framework/scripts"
+            scripts.mkdir(parents=True)
+            (scripts / "export_model.py").touch()
+            impl = root / "cosmos_framework/tools/export/export_model.py"
+            impl.parent.mkdir(parents=True)
+            impl.write_text(
+                "class Args:\n    checkpoint_path: str\n    config_file: str\n"
+                '    output_dir: Annotated[str, tyro.conf.arg(aliases=("-o",))]\n',
+                encoding="utf-8",
+            )
+            (scripts / "copy.py").touch()
+            export = "python -m cosmos_framework.scripts.export_model"
+            (root / "README.md").write_text(
+                f"{export} --checkpoint-path dcp --config-file config.yaml -o model\n"
+                f"{export} --help # migrate --src and --dst\n"
+                f"`{export}` does not support `--src` or `--dst`.\n"
+                f"{export} --help && python -m cosmos_framework.scripts.copy --src one --dst two\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(check_docs_and_imports.scan_repo(root), [])
+
     def test_cookbook_and_dotted_doc_refs_and_converter_sha_are_checked(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

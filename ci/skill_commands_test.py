@@ -7,12 +7,15 @@ import hashlib
 import json
 import os
 import re
+import runpy
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import tomllib
 
@@ -25,6 +28,56 @@ def guide(name):
 
 
 class SkillCommandsTest(unittest.TestCase):
+    def test_nano_walkthrough_passes_export_and_predictions_to_next_command(self):
+        # Parse the published commands without executing shell code from the pull request.
+        def command(page, heading, script):
+            section = (ROOT / "docs" / page).read_text().split(heading, 1)[1]
+            example = section.split("```", 2)[1].replace("\\\n", "")
+            module = f"cosmos_framework.scripts.{script}"
+            return shlex.split(next(line for line in example.splitlines() if f"-m {module} " in line))
+
+        def value(args, key):
+            self.assertEqual(args.count(key), 1, args)
+            return args[args.index(key) + 1]
+
+        export = command("training.md", "## Export checkpoint to Hugging Face safetensors", "export_model")
+        heading = "### From a Nano training run to a video score"
+        infer = command("evaluation.md", heading, "inference")
+        score = command("evaluation.md", heading, "eval")
+        self.assertEqual(value(export, "--checkpoint-path"), "$CHECKPOINT_PATH")
+        self.assertEqual(value(export, "--config-file"), "$RUN_DIR/config.yaml")
+        self.assertEqual(value(export, "-o"), "$RUN_DIR/model")
+        self.assertEqual(value(infer, "--checkpoint-path"), value(export, "-o"))
+        self.assertEqual(value(infer, "-i"), "$REQUEST")
+        self.assertEqual(value(score, "--predictions-dir"), value(infer, "-o"))
+        self.assertEqual(value(score, "--dataset.model-mode"), "vision")
+        self.assertEqual(value(score, "--checkpoint-path"), "")
+        self.assertEqual(value(score, "--gt-dir"), "$GT_DIR")
+        self.assertNotEqual(value(score, "-o"), value(infer, "-o"))
+
+    def test_vlm_training_uses_the_reasoner_exporter(self):
+        guide = (ROOT / "docs/training.md").read_text()
+        example = guide.split("**Reasoner-only runs.**", 1)[1].split("```", 2)[1]
+        args = shlex.split(example.replace("\\\n", "").split("python ", 1)[1])
+        self.assertEqual(args[:2], ["-m", "cosmos_framework.scripts.export_vlm_dcp"])
+        self.assertIn('CKPT="$RUN_DIR/checkpoints/$(cat "$RUN_DIR/checkpoints/latest_checkpoint.txt")"', example)
+        # Run the real CLI parser. Only the heavyweight checkpoint conversion is replaced.
+        entry = runpy.run_path(str(ROOT / "cosmos_framework/scripts/export_vlm_dcp.py"))["main"]
+        convert = Mock()
+        with patch.dict(entry.__globals__, export_vlm_dcp=convert), patch.object(sys, "argv", args[1:]):
+            self.assertEqual(entry(), 0)
+        convert.assert_called_once()
+        self.assertEqual(convert.call_args.args, ("$CKPT",))
+        self.assertEqual(convert.call_args.kwargs["config_file"], "$RUN_DIR/config.yaml")
+        self.assertEqual(convert.call_args.kwargs["output_dir"], "$RUN_DIR/model")
+
+    def test_edge_export_keeps_the_required_vision_assets(self):
+        guide = (ROOT / "docs/training.md").read_text()
+        section = guide.split("### ViT / vision tower (Cosmos3-Edge)", 1)[1].split("## Convert to Diffusers", 1)[0]
+        args = shlex.split(section.split("```", 2)[1])
+        self.assertIn("--edge-reasoner-path", args)
+        self.assertNotIn("--no-vit", section)
+
     def test_droid_cookbook_starts_torchrun_only_with_packaged_config(self):
         script = SKILLS / "cookbooks/cosmos3/generator/action/finetune/launch_sft_action_fd_droid_posttrain.sh"
         config = Path("cosmos_framework/model/reasoner/qwen3_vl/configs/Qwen3-VL-8B-Instruct.json")
