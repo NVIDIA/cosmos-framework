@@ -4,6 +4,25 @@ This directory holds the Cosmos-Framework docs. The doc site at <https://nvidia.
 
 Coding agents: the [`cosmos-framework-docs`](../.agents/skills/cosmos-framework-docs/SKILL.md) skill covers editing pages and checking the build.
 
+## Find a guide
+
+Start with the [quickstart](get_started/quickstart.md) and [model catalog](models/README.md).
+For a video fine-tuning run, follow these steps in order.
+
+1. [Install the training environment](setup.md#installation) and [prepare the dataset and run training](training.md).
+2. [Export the checkpoint](training.md#export-checkpoint-to-hugging-face-safetensors) and pass the exported model directory to [inference](inference.md#quick-start) with `--checkpoint-path`.
+3. [Score the generated videos](evaluation.md#scoring-pre-generated-videos). Keep the sample metadata beside each video and use a fresh scoring directory.
+
+For other tasks, use the links below. The [site navigation](../tools/docs/nav.yml) groups topics without moving files or breaking links to existing guides.
+
+- **Choose a training path.** Start in `post_training/` for the [method chooser](post_training/choose_path.md) and [model support matrix](post_training/model_algorithm_support.md). For RL, continue to the [Posttrain runtime overview](posttrain/index.md) and [launch guide](posttrain/howto/run-posttrain.md) in `posttrain/`.
+- **Prepare data.** See [JSONL datasets](dataset_jsonl.md), [custom datasets](custom_dataset.md) and the [SFT configuration reference](sft_config.md).
+- **Train and run simulation models.** Follow [Transfer-Auto training](training_transfer_auto.md) and [inference](inference_auto.md), [Sim-Auto training](training_sim_auto.md) and [inference](inference_sim_auto.md), or [Sim-Transfer teacher training](training_sim_transfer_stage0.md) and [inference](inference_transfer.md). For Sim-Bimanual, [check the data](bimanual_data_preflight.md) before running [inference](inference_bimanual.md) or [interactive sessions](bimanual_sessions.md).
+- **Adapt and evaluate generation.** See [multi-control transfer LoRA](transfer_multicontrol_lora_nano.md), [prompt upsampling](prompt_upsampling.md) and [custom-rig adherence evaluation](auto_rig_adherence_evaluation.md).
+- **Train or serve robot policies.** See [DROID policy](action_policy_droid_posttrain.md), [DROID forward dynamics](action_fd_droid_posttrain.md), [LIBERO-10](action_policy_libero_posttrain.md) and [DROID serving](action_policy_droid_server.md).
+- **Deploy and troubleshoot.** See [serving options](deploy/serving.md), [environment variables](environment_variables.md) and the [FAQ](faq.md).
+- **Develop or extend the framework.** See the [package map](code_structure.md), [AutoML](automl.md) and [cookbook migration record](cookbook_to_skill_migration.md).
+
 ## Change a page
 
 1. Edit the Markdown source. Pages stay plain GitHub-flavored Markdown; the build adapts a copy of them for the site.
@@ -21,7 +40,7 @@ Coding agents: the [`cosmos-framework-docs`](../.agents/skills/cosmos-framework-
 ## Rules
 
 - Write sources as GitHub-flavored Markdown that also reads well on GitHub. Use relative links to files in the repository; the build turns them into site links, GitHub links or plain text.
-- Never edit `docs/posttrain/`. It is synced from another repository, so problems there only warn: a page added upstream stays off the site until it is listed, a page removed upstream drops out of the nav, and links to it become plain text.
+- For `docs/posttrain/`, check the page's repository-relative path against the `destination` entries in [the active file mapping](../.file_mapping.json). Edit unmapped pages here. For mapped pages, update the listed source and regenerate the export. The site builder warns about unlisted pages in this directory regardless of ownership. Add new guides to the navigation to publish them.
 - Every page under `docs/` needs a line in `nav.yml`: in `nav`, `extra_pages`, `hold` or `not_on_site`. Otherwise the build fails.
 - Keep pages concise: conclusion first, then steps.
 
@@ -65,7 +84,7 @@ To stop deploying, set `DOCS_DEPLOY` to `false`; the site stays as last deployed
 ## TODO
 
 - Before the first public deploy: confirm NVIDIA web compliance for the site (cookie consent and analytics, as on the Cosmos Cookbook site) and where the docs should be hosted.
-- Restructure `docs/` so directories mirror the site hierarchy. This needs the upstream sync destination for `docs/posttrain` changed to `docs/post_training/rl/`, about 140 inbound references updated, and redirects.
+- Before moving any guide, update inbound links, check the active file mapping and plan redirects for published URLs.
 - Unify heading levels and writing style across existing pages, and write a style guide.
 - Link each page to its matching agent skill, for example `training_transfer_auto.md` to `cosmos3-post-train-simulation-auto`.
 - AI Q&A assistant (researched separately).
