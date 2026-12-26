@@ -245,6 +245,8 @@
     "cosmos_framework/data/reasoner/local_sft_dataset.py",
     "cosmos_framework/data/reasoner/processors/__init__.py",
     "cosmos_framework/data/reasoner/qa_dataset.py",
+    "cosmos_framework/datasets/generator/local_datasets/sft_recipes/lancedb_sft_image.py",
+    "cosmos_framework/datasets/generator/local_datasets/sft_recipes/lancedb_sft_image_test.py",
     "cosmos_framework/datasets/generator/local_simulation/auto_bundle.py",
     "cosmos_framework/inference/action.py",
     "cosmos_framework/inference/args.py",

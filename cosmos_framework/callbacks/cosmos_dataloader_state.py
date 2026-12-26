@@ -87,9 +87,11 @@ class CosmosDataLoaderStateCallback(Callback):
     def _update_state_from_batch(self, data_batch: dict[str, torch.Tensor]) -> None:
         if "sample_worker_id" not in data_batch:
             return  # IterableDistributor / no position metadata
-        worker_ids = data_batch["sample_worker_id"].tolist()
-        epochs = data_batch["sample_epoch"].tolist()
-        indices = data_batch["sample_index"].tolist()
+        # PackingDataLoader keeps one tensor per packed sample instead of one per batch.
+        worker_ids, epochs, indices = (
+            (torch.cat(value) if isinstance(value, list) else value).tolist()
+            for value in (data_batch[key] for key in ("sample_worker_id", "sample_epoch", "sample_index"))
+        )
         for worker_id, epoch, index in zip(worker_ids, epochs, indices, strict=True):
             cur = self.state.get(worker_id)
             if cur is None:
