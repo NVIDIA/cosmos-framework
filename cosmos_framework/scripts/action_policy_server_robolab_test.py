@@ -450,6 +450,75 @@ def _load_http_policy_servers() -> tuple[Any, Any]:
     return libero_server, robocasa_server
 
 
+def _http_policy_service(server_mod: Any, *, action_chunk_size: int) -> Any:
+    """A LIBERO / RoboCasa service holding only what ``_prep_policy_item`` reads; no model is loaded."""
+    service = object.__new__(server_mod.ActionModelService)
+    service.cfg = server_mod.ActionServerConfig(
+        seed=0,
+        guidance=1.0,
+        num_steps=4,
+        fps=20,
+        action_chunk_size=action_chunk_size,
+        max_action_dim=64,
+        raw_action_dim=10,
+        dump_dir=None,
+        dump_every=1,
+        http_400_on_error=False,
+        action_stats_path=None,
+        action_normalization="minmax",
+        experiment_name="exp",
+        checkpoint_dir="/unused/model",
+    )
+    service._prompt_json_formatter = None
+    service.append_duration_fps = True
+    service.append_resolution_info = True
+    service.raw_action_dim = 10
+    service.requires_state = False
+    return service
+
+
+@pytest.mark.parametrize("server_index", [0, 1], ids=["libero", "robocasa"])
+def test_http_policy_servers_resize_the_repeated_observation_once(
+    server_index: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The clip is one observation repeated T times: one frame is resized, with the result of resizing all T."""
+    import base64
+    import io
+
+    from PIL import Image
+
+    server_mod = _load_http_policy_servers()[server_index]
+    service = _http_policy_service(server_mod, action_chunk_size=4)
+
+    # A 256x512 concat view snaps to the 192x320 canvas, so it is both resized and reflection-padded.
+    image = np.random.default_rng(0).integers(0, 256, size=(256, 512, 3), dtype=np.uint8)
+    buffer = io.BytesIO()
+    Image.fromarray(image).save(buffer, format="PNG")
+    request = {
+        "image": base64.b64encode(buffer.getvalue()).decode("ascii"),
+        "prompt": "open the drawer",
+        "domain_name": "libero",
+        "image_size": 256,
+    }
+
+    resize_and_pad = server_mod.reflection_pad_to_target
+    resized_shapes: list[tuple[int, ...]] = []
+
+    def spy(data_dict: dict[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
+        resized_shapes.append(tuple(data_dict["video"].shape))
+        return resize_and_pad(data_dict, *args, **kwargs)
+
+    monkeypatch.setattr(server_mod, "reflection_pad_to_target", spy)
+    prep = server_mod.ActionModelService._prep_policy_item(service, request)
+
+    clip = torch.from_numpy(image).permute(2, 0, 1).unsqueeze(1).repeat(1, 5, 1, 1)  # [3,T,H,W]
+    expected = resize_and_pad({"video": clip}, ["video"], True, 320, 192)
+    assert resized_shapes == [(3, 1, 256, 512)]
+    assert prep["video_padded"].shape == (3, 5, 192, 320)
+    assert torch.equal(prep["video_padded"], expected["video"])
+    assert torch.equal(prep["padded_image_size"], expected["image_size"])
+
+
 def test_policy_server_cli_cudnn_deterministic_defaults_and_opt_out(tmp_path: Path) -> None:
     from cosmos_framework.inference.common.args import tyro_cli
 

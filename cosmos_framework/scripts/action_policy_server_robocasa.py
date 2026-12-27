@@ -988,11 +988,13 @@ class ActionModelService:
 
         t_frames = self.cfg.action_chunk_size + 1
         _, final_h, final_w = img_chw_uint8.shape
-        video_c_t_h_w_uint8 = img_chw_uint8.unsqueeze(1).repeat(1, t_frames, 1, 1)  # [3,T,H,W]
         resolution = get_vision_data_resolution((final_h, final_w))
         target_w, target_h = find_closest_target_size(final_h, final_w, resolution)
-        pad_dict: dict[str, Any] = {"video": video_c_t_h_w_uint8}
+        # The clip is the observation repeated T times. Resize and reflection pad are per-frame,
+        # so resizing one frame and repeating the result is identical to resizing all T.
+        pad_dict: dict[str, Any] = {"video": img_chw_uint8.unsqueeze(1)}  # [3,1,H,W]
         reflection_pad_to_target(pad_dict, ["video"], True, target_w, target_h)
+        pad_dict["video"] = pad_dict["video"].repeat(1, t_frames, 1, 1)  # [3,T,H_pad,W_pad]
         action_length = self.cfg.action_chunk_size + (1 if state_token is not None else 0)
         sequence_plan = build_sequence_plan_from_mode(
             mode="wam",
