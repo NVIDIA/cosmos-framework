@@ -75,6 +75,7 @@ from cosmos_framework.datasets.generator.action.utils.transforms import (
     reflection_pad_to_target,
     remove_reflection_padding,
 )
+from cosmos_framework.datasets.generator.action.utils.viewpoint_utils import DEFAULT_VIEWPOINT_TEMPLATES
 from cosmos_framework.inference.args import OmniSetupArgs, OmniSetupOverrides
 from cosmos_framework.inference.common.args import (
     CheckpointOverrides,
@@ -868,10 +869,17 @@ class ActionModelService:
         spatial resize/pad), then ``json.dumps`` the dict exactly as
         ``TextTokenizerTransform`` does before tokenization. ``idle_frames=0`` matches the
         modal active-manipulation chunk (the policy should keep moving); ``viewpoint`` and
-        the zero ``action`` (total-frame count) mirror the LIBERO concat_view dataset."""
+        the zero ``action`` (total-frame count) mirror the LIBERO concat_view dataset.
+
+        The eval client sends the plain-caption form ``"<task>. <concat_view sentence> <camera
+        layout>"``. A JSON training prompt keeps the task alone as the action description and
+        carries the layout in ``cinematography.framing`` (the dataset's
+        ``additional_view_description``), so the caption is split back the same way."""
+        task, viewpoint_sentence, layout = prompt.partition(DEFAULT_VIEWPOINT_TEMPLATES[_LIBERO_JSON_VIEWPOINT])
         data_dict: dict[str, Any] = {
-            "ai_caption": prompt,
+            "ai_caption": task.rstrip() if viewpoint_sentence else prompt,
             "viewpoint": _LIBERO_JSON_VIEWPOINT,
+            "additional_view_description": layout.strip(),
             "video": video,  # post-pad [C,T,H,W]; formatter reads T for duration
             "image_size": image_size,  # post-pad [H,W]; formatter reads resolution
             "conditioning_fps": torch.tensor(self.cfg.fps, dtype=torch.long),
