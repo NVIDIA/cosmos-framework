@@ -493,6 +493,68 @@ def test_policy_server_cli_cudnn_deterministic_defaults_and_opt_out(tmp_path: Pa
         assert srv_opt_out.build_setup_overrides().cudnn_deterministic is False
 
 
+@pytest.mark.parametrize("server_index", [0, 1], ids=["libero", "robocasa"])
+@pytest.mark.parametrize("format_prompt_as_json", [False, True])
+def test_http_policy_servers_honor_append_duration_fps_timestamps(
+    server_index: int, format_prompt_as_json: bool, tmp_path: Path
+) -> None:
+    """A recipe trained with append_duration_fps_timestamps=False is served without duration/FPS text."""
+    import base64
+    import io
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from cosmos_framework.inference.common.args import tyro_cli
+
+    server_mod = _load_http_policy_servers()[server_index]
+    ckpt_dir = tmp_path / "hf_ckpt"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "config.json").write_text('{"model": {"config": {}}}', encoding="utf-8")
+    (ckpt_dir / "model.safetensors").write_bytes(b"")
+
+    def fake_create(setup_args: Any) -> Any:
+        model = SimpleNamespace(eval=lambda: None, config=SimpleNamespace(max_action_dim=64))
+        return SimpleNamespace(model=model, setup_args=setup_args)
+
+    def serve_prompt(**prompt_kwargs: Any) -> tuple[Any, str]:
+        # The dataset node of a recipe, where the SFT dataset builders take the prompt flags.
+        dataset = {"chunk_length": 4, "use_base_action": True, "base_encoding": "raw", **prompt_kwargs}
+        config = {"dataloader_train": {"dataloader": {"datasets": {"task": {"dataset": dataset}}}}}
+        args = tyro_cli(
+            server_mod.ActionServerArgs,
+            args=["--checkpoint-path", str(ckpt_dir), "--output-dir", str(tmp_path / "out")],
+        )
+        with (
+            patch.object(server_mod.torch.cuda, "is_available", return_value=True),
+            patch("cosmos_framework.inference.args._get_device_memory_bytes", return_value=128 * 1024**3),
+            patch.object(server_mod, "maybe_init_distributed"),
+            patch.object(server_mod.OmniInference, "create", side_effect=fake_create),
+            patch.object(server_mod, "_load_introspection_config_dict", return_value=config),
+        ):
+            service = server_mod.ActionModelService(args)
+        buffer = io.BytesIO()
+        Image.fromarray(np.zeros((256, 256, 3), dtype=np.uint8)).save(buffer, format="PNG")
+        request = {
+            "image": base64.b64encode(buffer.getvalue()).decode("ascii"),
+            "prompt": "open the drawer",
+            "domain_name": "libero",
+            "image_size": 256,
+        }
+        return service, service._prep_policy_item(request)["augmented_prompt"]
+
+    duration_text = ('"duration"', '"fps"', '"time"') if format_prompt_as_json else ("seconds long",)
+
+    service, prompt = serve_prompt(format_prompt_as_json=format_prompt_as_json, append_duration_fps_timestamps=False)
+    assert service.append_duration_fps is False
+    assert not any(text in prompt for text in duration_text)
+
+    # The flag defaults to True in the dataset builders, so a recipe that does not set it keeps the text.
+    service, prompt = serve_prompt(format_prompt_as_json=format_prompt_as_json)
+    assert service.append_duration_fps is True
+    assert all(text in prompt for text in duration_text)
+
+
 def test_policy_servers_report_effective_post_load_cudnn_flags(tmp_path: Path) -> None:
     from types import SimpleNamespace
 
