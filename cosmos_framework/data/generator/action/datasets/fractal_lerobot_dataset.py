@@ -107,8 +107,10 @@ class FractalLeRobotDataset(ActionBaseDataset):
         )
 
         # Drop rows belonging to known-bad episodes (base motion outliers).
+        # ``_rows`` is a read-only lazy property on the base class, so replace
+        # the cache behind it rather than assigning to the property.
         n_before = len(self._rows)
-        self._rows = [row for row in self._rows if int(row["episode_index"]) not in _SKIPPED_EPISODE_IDS]
+        self._rows_cache = [row for row in self._rows if int(row["episode_index"]) not in _SKIPPED_EPISODE_IDS]
         n_dropped = n_before - len(self._rows)
         if n_dropped:
             import logging
