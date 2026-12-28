@@ -61,3 +61,17 @@ If reporting a potential vulnerability via email, please encrypt it using NVIDIA
 5. Potential impact of the vulnerability, including how an attacker could exploit the vulnerability
 
 See <https://www.nvidia.com/en-us/security/> for past NVIDIA Security Bulletins and Notices.
+
+## Training and deployment
+
+- Resume training only from trusted checkpoints. Verify the origin of the
+  checkpoint and its metadata before loading either. Restrict write access
+  to the producing job and trusted operators. Dataloader cursor checks
+  validate resume state after loading and cannot establish its provenance.
+- Review imported trial configurations and referenced files before running
+  them. Restrict write access to trial directories and run preflight checks
+  with the submitting user's permissions.
+- Check the effective user and group in each container. Limit writable mounts
+  to the directories needed by the workload.
+- Bind local inference services to loopback. For remote clients, restrict
+  network access and authenticate requests at the service boundary.
