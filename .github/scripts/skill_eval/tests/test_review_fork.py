@@ -5,6 +5,8 @@
 
 import hashlib
 import json
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -132,6 +134,58 @@ def test_malformed_grouped_config_fails_review(github):
     api.side_effect = [pr, files, raw, pr]
     with pytest.raises(SystemExit):
         rf.main([])
+
+
+def test_standalone_and_reserved_group_roots(github, tmp_path):
+    import run_matrix as rm
+
+    assert rf.SKILL_GROUPS == rm.SKILL_GROUPS
+    standalone = tmp_path / "review_fork.py"
+    shutil.copy2(rf.__file__, standalone)
+    assert subprocess.run([sys.executable, "-I", str(standalone), "--help"], capture_output=True).returncode == 0
+    api, pr, files, summary = github
+    for bad in (".agents/skills/inference/eval/eval.config", ".agents/skills/optimizations/SKILL.md"):
+        api.reset_mock()
+        files[0]["filename"] = bad
+        api.side_effect = [pr, files, RAW, pr]
+        with pytest.raises(SystemExit):
+            rf.main([])
+        assert api.call_count == 2
+    for argv, batch, replies, expected in (
+        (
+            [],
+            [
+                {"filename": ".agents/skills/optimizations/README.md", "status": "modified"},
+                {"filename": ".agents/skills/inference/eval/eval.config", "status": "removed"},
+            ],
+            [pr],
+            "| 2 | 0 | 1 | 0 | 0 | 0 |",
+        ),
+        (
+            [],
+            [
+                {
+                    "filename": ".agents/skills/inference/serve/eval/eval.config",
+                    "previous_filename": ".agents/skills/inference/eval/eval.config",
+                    "status": "renamed",
+                    "sha": BLOB,
+                }
+            ],
+            [RAW, pr],
+            "| 1 | 1 | 1 | 2 | 1 | 4 |",
+        ),
+        (
+            ["--skills-dir", "skills"],
+            [{"filename": "skills/inference/eval/eval.config", "status": "modified", "sha": BLOB}],
+            [RAW, pr],
+            "| 1 | 1 | 0 | 2 | 1 | 4 |",
+        ),
+    ):
+        summary.unlink(missing_ok=True)
+        pr["changed_files"] = len(batch)
+        api.side_effect = [pr, batch, *replies]
+        rf.main(argv)
+        assert expected in summary.read_text()
 
 
 def test_no_config_changes_make_no_blob_requests(github):

@@ -4,6 +4,7 @@
 """Offline runner checks with no real Docker daemon, GPU, or network."""
 
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -25,10 +26,12 @@ def runner(tmp_path, monkeypatch):
     return tmp_path
 
 
-def config(root, name=".agents/skills/demo", **extra):
+def config(root, name=".agents/skills/demo", *, skill_md=True, **extra):
     path = root / name / "eval/eval.config"
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps({"evals": [{"id": "cpu", "gpus": 0}, {"id": "gpu"}], **extra}))
+    if skill_md:
+        (path.parents[1] / "SKILL.md").touch()
     return path
 
 
@@ -44,12 +47,39 @@ def config(root, name=".agents/skills/demo", **extra):
 )
 def test_gpu_selection(runner, directory, name, skill):
     path = config(runner, name, gpus=4)
-    (path.parents[1] / "SKILL.md").touch()
     assert rp.requested_gpus(runner, directory, skill, "cpu") == 0
     assert rp.requested_gpus(runner, directory, skill, "gpu") == 4
     path.write_text(json.dumps({"evals": [{"id": "gpu", "gpus": 2}, {"id": "cpu"}]}))
     assert rp.requested_gpus(runner, directory, skill, "gpu") == 2
     assert rp.requested_gpus(runner, directory, skill, "cpu") == 0
+
+
+def test_standalone_and_group_rules(runner):
+    import run_matrix as rm
+
+    assert rp.SKILL_GROUPS == rm.SKILL_GROUPS
+    standalone = runner / "runner_preflight.py"
+    shutil.copy2(rp.__file__, standalone)
+    assert subprocess.run([sys.executable, "-I", str(standalone), "--help"], capture_output=True).returncode == 0
+    # Valid config without SKILL.md is rejected; unrelated README-only namesake does not block a valid skill.
+    config(runner / "incomplete", ".agents/skills/inference/demo", skill_md=False, gpus=2)
+    with pytest.raises(ValueError, match="SKILL.md"):
+        rp.requested_gpus(runner / "incomplete", ".agents/skills", "demo", "gpu")
+    config(runner / "readme_only", ".agents/skills/demo", gpus=2)
+    (runner / "readme_only/.agents/skills/inference/demo").mkdir(parents=True)
+    (runner / "readme_only/.agents/skills/inference/demo/README.md").write_text("notes\n")
+    assert rp.requested_gpus(runner / "readme_only", ".agents/skills", "demo", "gpu") == 2
+    for valid, other in (("demo", "inference/demo"), ("inference/demo", "demo")):
+        root = runner / valid.replace("/", "_")
+        config(root, f".agents/skills/{valid}", gpus=2)
+        config(root, f".agents/skills/{other}", skill_md=False, gpus=4)
+        with pytest.raises(ValueError, match="Ambiguous skill demo"):
+            rp.requested_gpus(root, ".agents/skills", "demo", "gpu")
+    config(runner, ".agents/skills/inference", gpus=1)
+    with pytest.raises(ValueError, match="reserved skill group"):
+        rp.requested_gpus(runner, ".agents/skills", "inference", "gpu")
+    config(runner, "skills/inference", gpus=1)
+    assert rp.requested_gpus(runner, "skills", "inference", "gpu") == 1
 
 
 def test_reject_invalid_or_escaped_config(runner):

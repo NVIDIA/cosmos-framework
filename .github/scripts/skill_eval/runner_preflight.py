@@ -21,7 +21,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-import run_matrix as matrix
+SKILL_GROUPS = ("inference", "optimizations")
 
 
 class Busy(RuntimeError):
@@ -35,17 +35,37 @@ def setting(name, default):
     return value
 
 
+def eval_config_path(root, skills_dir, skill):
+    if skill == "cosmos3-ci-smoke":
+        return root / ".github/scripts/skill_eval" / skill / "eval/eval.config"
+    direct = root / skills_dir / skill
+    if skills_dir != ".agents/skills":
+        return direct / "eval/eval.config"
+    if skill in SKILL_GROUPS:
+        raise ValueError(f"{skills_dir}/{skill} is a reserved skill group directory")
+    matches = [
+        p
+        for p in (direct, *(root / skills_dir / g / skill for g in SKILL_GROUPS))
+        if (p / "SKILL.md").is_file() or (p / "eval/eval.config").is_file()
+    ]
+    if len(matches) > 1:
+        raise ValueError(f"Ambiguous skill {skill}: {', '.join(str(p.relative_to(root)) for p in matches)}")
+    return (matches[0] if matches else direct) / "eval/eval.config"
+
+
 def requested_gpus(checkout, skills_dir, skill, case):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", skill):
         raise ValueError("Invalid skill name")
-    root = checkout.resolve()
-    canary = skill == matrix.CANARY_SKILL
-    if canary or skills_dir == str(matrix.SKILLS_DIR):
-        path = matrix.eval_config_path(root, skill, canary=canary)
-    else:
-        path = root / skills_dir / skill / "eval/eval.config"
-    if path.resolve() != path or not path.is_file() or path.stat().st_size > 4 * 1024**2:
-        raise ValueError("Expected a regular eval.config inside the checkout")
+    path = eval_config_path(checkout.resolve(), skills_dir, skill)
+    skill_md = path.parents[1] / "SKILL.md"
+    if (
+        path.resolve() != path
+        or not path.is_file()
+        or path.stat().st_size > 4 * 1024**2
+        or skill_md.resolve() != skill_md
+        or not skill_md.is_file()
+    ):
+        raise ValueError("Expected a regular SKILL.md and eval.config inside the checkout")
     config = json.loads(path.read_text(encoding="utf-8"))
     allowed = {"GITHUB_TOKEN", "HF_TOKEN"}
     if skills_dir == "skills":
@@ -166,5 +186,5 @@ def main(argv=None):
 if __name__ == "__main__":
     try:
         main()
-    except (Busy, OSError, KeyError, TypeError, ValueError, matrix.OrchestrationError) as exc:
+    except (Busy, OSError, KeyError, TypeError, ValueError) as exc:
         sys.exit(f"Runner preflight failed: {exc}")

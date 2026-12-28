@@ -634,6 +634,10 @@ def validate_definition(path: Path) -> None:
         raise OrchestrationError("expected a regular skill definition of at most 4 MiB without symlinks")
 
 
+def skill_groups() -> tuple[str, ...]:
+    return SKILL_GROUPS if SKILLS_DIR == PurePosixPath(".agents/skills") else ()
+
+
 def validate_skill_sources(checkout: Path) -> None:
     """Check the shipped roots before reading definitions or hashing candidate scripts and shared assets."""
     root = checkout.resolve()
@@ -652,6 +656,10 @@ def validate_skill_sources(checkout: Path) -> None:
                 raise OrchestrationError("symlink in candidate skill inputs")
             for name in {"SKILL.md", "eval.config"}.intersection(dirs + files):
                 validate_definition(Path(parent) / name)
+    for group in skill_groups():
+        group_dir = root / SKILLS_DIR / group
+        if (group_dir / "SKILL.md").exists() or (group_dir / "eval").exists():
+            raise OrchestrationError(f"{SKILLS_DIR / group} is a reserved skill group directory")
 
 
 def skill_dir(skill: str, *, checkout: Path | None = None, canary: bool = False) -> PurePosixPath:
@@ -659,11 +667,18 @@ def skill_dir(skill: str, *, checkout: Path | None = None, canary: bool = False)
     if canary:
         return CANARY_DIR
     name = matrix_identifier(skill)
+    groups = skill_groups()
+    if name in groups:
+        raise OrchestrationError(f"{SKILLS_DIR / name} is a reserved skill group directory")
     direct = SKILLS_DIR / name
     if checkout is None:
         return direct
-    candidates = [direct, *(SKILLS_DIR / group / name for group in SKILL_GROUPS)]
-    matches = [path for path in candidates if (checkout / path / "SKILL.md").is_file()]
+    candidates = [direct, *(SKILLS_DIR / group / name for group in groups)]
+    matches = [
+        path
+        for path in candidates
+        if (checkout / path / "SKILL.md").is_file() or (checkout / path / "eval" / "eval.config").is_file()
+    ]
     if len(matches) > 1:
         raise OrchestrationError(f"Ambiguous skill {name}: {', '.join(map(str, matches))}")
     return matches[0] if matches else direct
@@ -673,8 +688,13 @@ def eval_config_path(checkout: Path, skill: str, *, canary: bool = False) -> Pat
     return checkout / skill_dir(skill, checkout=checkout, canary=canary) / "eval" / "eval.config"
 
 
-def load_skill_plan(checkout: Path, skill: str, *, canary: bool = False) -> SkillPlan:
-    path = eval_config_path(checkout, skill, canary=canary)
+def load_skill_plan(
+    checkout: Path, skill: str, *, canary: bool = False, expected_dirs: set[PurePosixPath] | None = None
+) -> SkillPlan:
+    resolved = skill_dir(skill, checkout=checkout, canary=canary)
+    if expected_dirs and resolved not in expected_dirs:
+        resolved = min(expected_dirs)
+    path = checkout / resolved / "eval" / "eval.config"
     validate_definition(path)
     relative = path.relative_to(checkout)
     if not path.parent.parent.is_dir():
@@ -682,6 +702,10 @@ def load_skill_plan(checkout: Path, skill: str, *, canary: bool = False) -> Skil
         return SkillPlan(skill, canary=canary, skipped_reason=reason)
     if not path.is_file():
         return SkillPlan(skill, canary=canary, skipped_reason=f"eval.config not found at `{relative}`")
+    skill_md = path.parent.parent / "SKILL.md"
+    validate_definition(skill_md)
+    if not skill_md.is_file():
+        raise OrchestrationError(f"{relative.parent.parent}: missing SKILL.md alongside eval/eval.config")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -717,12 +741,17 @@ def scoped_plan(plan: SkillPlan, patterns: set[str]) -> SkillPlan:
 
 
 def load_skill_plans(
-    checkout: Path, skills: list[str] | Mapping[str, set[str]], *, smoke: bool = True
+    checkout: Path,
+    skills: list[str] | Mapping[str, set[str]],
+    *,
+    smoke: bool = True,
+    skill_dirs: Mapping[str, set[PurePosixPath]] | None = None,
 ) -> list[SkillPlan]:
     """Plans for the canary (first, when it runs) followed by the given shipped skills, in order."""
     plans = [load_skill_plan(checkout, CANARY_SKILL, canary=True)] if smoke else []
     for skill in skills:
-        plan = load_skill_plan(checkout, skill)
+        expected = skill_dirs.get(skill) if skill_dirs else None
+        plan = load_skill_plan(checkout, skill, expected_dirs=expected)
         plans.append(scoped_plan(plan, skills[skill]) if isinstance(skills, Mapping) else plan)
     for plan in plans:
         label = f"canary {plan.name}" if plan.canary else f"skill {plan.name}"
@@ -1448,9 +1477,10 @@ class GitHubApi:
 # ---------------------------------------------------------------------------
 
 
-def targets_in_paths(paths: Iterable[str]) -> dict[str, set[str]]:
+def targets_in_paths(paths: Iterable[str], *, dirs: dict[str, set[PurePosixPath]] | None = None) -> dict[str, set[str]]:
     """Union the cases affected by the changed paths. An ordinary in-skill edit covers the whole skill."""
     targets: dict[str, set[str]] = {}
+    groups = skill_groups()
     shared = set()
     for path in paths:
         file = PurePosixPath(path)
@@ -1458,23 +1488,33 @@ def targets_in_paths(paths: Iterable[str]) -> dict[str, set[str]]:
             continue
         relative = file.relative_to(SKILLS_DIR)
         # Group indexes do not own an eval. Use the skill's leaf name for dashboard and case IDs.
-        depth = 1 if relative.parts and relative.parts[0] in SKILL_GROUPS else 0
-        owner = matrix_identifier(relative.parts[depth]) if len(relative.parts) > depth + 1 else None
+        depth = 1 if relative.parts and relative.parts[0] in groups else 0
+        if len(relative.parts) > depth + 1 and not (depth and relative.parts[1] == "eval"):
+            owner = matrix_identifier(relative.parts[depth])
+            folder: PurePosixPath | None = SKILLS_DIR.joinpath(*relative.parts[: depth + 1])
+        else:
+            owner = folder = None
         for source in (relative, *relative.parents):
             consumers = SKILL_DEPENDENCIES.get(str(source))
             if consumers:
                 shared.add(str(source))
                 if owner in consumers:  # the rule also specifies which of the owner's cases use this helper
-                    owner = None
-        if owner:
+                    owner = folder = None
+        if owner and folder:
             targets.setdefault(owner, set()).add("*")
+            if dirs is not None:
+                dirs.setdefault(owner, set()).add(folder)
     for source in sorted(shared):
         consumers = SKILL_DEPENDENCIES[source]
         log(f"shared input {SKILLS_DIR / source} affects {', '.join(consumers)}")
         for name, globs in consumers.items():
             targets.setdefault(name, set()).update(globs)
+            if dirs is not None:
+                dirs.pop(name, None)
     if CANARY_SKILL in targets:
         del targets[CANARY_SKILL]
+        if dirs is not None:
+            dirs.pop(CANARY_SKILL, None)
         warn(f"ignoring {SKILLS_DIR / CANARY_SKILL}: the canary lives in {CANARY_DIR} and is never a shipped skill")
     return dict(sorted(targets.items()))
 
@@ -1580,7 +1620,13 @@ def detect_changed_skills(info: RunInfo, checkout: Path, api: GitHubApi | None) 
 
 
 def select_targets(
-    config: Config, info: RunInfo, checkout: Path, api: GitHubApi | None, *, with_smoke: bool = False
+    config: Config,
+    info: RunInfo,
+    checkout: Path,
+    api: GitHubApi | None,
+    *,
+    with_smoke: bool = False,
+    skill_dirs: dict[str, set[PurePosixPath]] | None = None,
 ) -> tuple[dict[str, set[str]], bool]:
     """(shipped skills and case patterns to evaluate, run the canary?).
 
@@ -1590,7 +1636,7 @@ def select_targets(
     """
     if config.skills is None:
         paths = changed_paths(info, checkout, api)
-        targets = targets_in_paths(paths)
+        targets = targets_in_paths(paths, dirs=skill_dirs)
         touched = "yes" if canary_touched(paths) else "no"
         log(f"skills touched: {', '.join(targets) or 'none'}; canary touched: {touched} (informational)")
     else:
@@ -3397,12 +3443,15 @@ def prepare_matrix(
     if options.invalid_selection:
         raise OrchestrationError(invalid_selection_message(options))
     validate_skill_sources(checkout)
+    skill_dirs: dict[str, set[PurePosixPath]] = {}
     if options.scope == "smoke":
         log(f"scope smoke (smoke-only): only the canary {CANARY_SKILL} runs, skill detection skipped")
         targets, run_canary = {}, True
     else:
-        targets, run_canary = select_targets(config, info, checkout, api, with_smoke=options.with_smoke)
-    plans = load_skill_plans(checkout, targets, smoke=run_canary)
+        targets, run_canary = select_targets(
+            config, info, checkout, api, with_smoke=options.with_smoke, skill_dirs=skill_dirs
+        )
+    plans = load_skill_plans(checkout, targets, smoke=run_canary, skill_dirs=skill_dirs)
     cells = build_cells(plans, config.backends)
     for backend in config.backends:
         matrix_identifier(backend)
