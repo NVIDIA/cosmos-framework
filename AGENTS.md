@@ -37,33 +37,37 @@ A `justfile` is provided at the root with longer recipes (`just install`, `just 
 
 ### Training (`cosmos_framework/`)
 
-| What                                     | Where                                                  |
-| ---------------------------------------- | ------------------------------------------------------ |
-| Post-training algorithms and rewards     | `cosmos_framework/posttrain/algorithm/`                |
-| Training loop                            | `cosmos_framework/trainer/`                            |
-| Models + parallelism                     | `cosmos_framework/model/`                              |
-| Data loading                             | `cosmos_framework/data/`, `cosmos_framework/datasets/` |
-| Checkpoint I/O                           | `cosmos_framework/checkpoint/`                         |
-| Callbacks (logging, eval)                | `cosmos_framework/callbacks/`                          |
-| Post-training worker groups and dispatch | `cosmos_framework/posttrain/workers/`                  |
-| Post-training orchestration              | `cosmos_framework/posttrain/control/`                  |
-| Post-training launchers                  | `cosmos_framework/posttrain/launcher/`                 |
-| Evaluation harness                       | `cosmos_framework/evaluation/`                         |
-| CLI tools                                | `cosmos_framework/tools/`, `tools/` (repo root)        |
+| What                                     | Where                                           |
+| ---------------------------------------- | ----------------------------------------------- |
+| Post-training algorithms and rewards     | `cosmos_framework/posttrain/algorithm/`         |
+| Training loop                            | `cosmos_framework/trainer/`                     |
+| Models + parallelism                     | `cosmos_framework/model/`                       |
+| Data processing                          | `cosmos_framework/data/`                        |
+| Generator and Reasoner loaders           | `cosmos_framework/datasets/`                    |
+| Checkpoint I/O                           | `cosmos_framework/checkpoint/`                  |
+| Callbacks (logging, eval)                | `cosmos_framework/callbacks/`                   |
+| Post-training worker groups and dispatch | `cosmos_framework/posttrain/workers/`           |
+| Post-training orchestration              | `cosmos_framework/posttrain/control/`           |
+| Post-training launchers                  | `cosmos_framework/posttrain/launcher/`          |
+| Evaluation harness                       | `cosmos_framework/evaluation/`                  |
+| CLI tools                                | `cosmos_framework/tools/`, `tools/` (repo root) |
 
 For a per-subpackage tour with descriptions, see [`docs/code_structure.md`](./docs/code_structure.md).
 
 ### Inference (`cosmos_framework/inference/`)
 
-| What                     | Where                                                                            |
-| ------------------------ | -------------------------------------------------------------------------------- |
-| CLI entry point          | `cosmos_framework/scripts/inference.py`                                          |
-| Args / param definitions | `cosmos_framework/inference/args.py`                                             |
-| Per-modality defaults    | `cosmos_framework/defaults/<mode>/sample_args.json`                              |
-| Model / inference core   | `cosmos_framework/inference/model.py`, `cosmos_framework/inference/inference.py` |
-| Ray serving              | `cosmos_framework/inference/ray/`                                                |
-| Backend packages         | `packages/{transformers,vllm}-cosmos3/`                                          |
-| Example inputs           | `inputs/omni/*.json`, `inputs/reasoner/*.json`                                   |
+| What                   | Where                                                                                                     |
+| ---------------------- | --------------------------------------------------------------------------------------------------------- |
+| CLI entry point        | `cosmos_framework/scripts/inference.py`                                                                   |
+| CLI flags and sampling | `cosmos_framework/inference/runner.py`, `cosmos_framework/inference/preprocessing/omni_requests.py`       |
+| Per-modality defaults  | `cosmos_framework/defaults/<mode>/sample_args.json`                                                       |
+| Model execution        | `cosmos_framework/inference/inferencer.py`, `cosmos_framework/inference/pipelines/`                       |
+| Ray serving            | `cosmos_framework/inference/services/` (implementation), `cosmos_framework/inference/ray/` (CLI wrappers) |
+| Backend packages       | `packages/{transformers,vllm}-cosmos3/`                                                                   |
+| Example inputs         | `inputs/omni/*.json`, `inputs/reasoner/*.json`                                                            |
+
+Use `cosmos_framework/inference2/` for checkpoint mapping and conversion.
+Start with [the inference package map](./docs/code_structure.md#cosmos_frameworkinference) for the CLI and its defaults.
 
 ### Serving
 
@@ -104,8 +108,10 @@ execution assets, not a second AutoML entrypoint.
 | Single-GPU train (smoke) | `python -m cosmos_framework.scripts.train --sft-toml=examples/toml/sft_config/<recipe>.toml`                                                           |
 | Multi-GPU train          | `IMAGINAIRE_OUTPUT_ROOT=outputs/train torchrun --nproc-per-node=8 -m cosmos_framework.scripts.train --sft-toml=examples/toml/sft_config/<recipe>.toml` |
 | Resume from checkpoint   | Re-run the same `train --sft-toml=<recipe>.toml` against the same `IMAGINAIRE_OUTPUT_ROOT` (auto-resume from latest DCP).                              |
-| Export DCP → HF          | `python -m cosmos_framework.scripts.export_model --checkpoint-path "$CHECKPOINT_PATH" --config-file "$RUN_DIR/config.yaml" -o "$RUN_DIR/model"`        |
+| Export Generator DCP     | `python -m cosmos_framework.scripts.export_model --checkpoint-path "$CHECKPOINT_PATH" --config-file "$RUN_DIR/config.yaml" -o "$RUN_DIR/model"`        |
 | Run a config sweep       | `just run python -m cosmos_framework.scripts.train --sft-toml=examples/toml/sft_config/<recipe>.toml -- key.path=value ...`                            |
+
+For pure VLM checkpoints, follow the [VLM export instructions](./docs/training.md) using the run’s saved configuration.
 
 ### Inference
 
