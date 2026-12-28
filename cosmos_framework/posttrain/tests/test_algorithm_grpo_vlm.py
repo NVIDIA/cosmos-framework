@@ -4,16 +4,25 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
+from unittest.mock import patch
 
 import pytest
 
 torch = pytest.importorskip("torch")
+from torch import distributed as dist  # noqa: E402
 from torch import nn  # noqa: E402
 
 from cosmos_framework.posttrain.algorithm.grpo import make_clipped_objective, make_objective  # noqa: E402
+from cosmos_framework.posttrain.algorithm.primitives.objective import (  # noqa: E402
+    OBJECTIVE_INPUT_POSITIONS,
+    OBJECTIVE_INPUT_PREPARE_S,
+)
 from cosmos_framework.posttrain.config.rl import GRPOConfig  # noqa: E402
+from cosmos_framework.posttrain.data.packer.base import DataPacker  # noqa: E402
 from cosmos_framework.posttrain.data.packer.decoder_only_llm import RLPolicyInput  # noqa: E402
 from cosmos_framework.posttrain.model.protocol import VLMPolicyOutput  # noqa: E402
 from cosmos_framework.posttrain.schema import ObsBundle, Trajectory, Transition  # noqa: E402
@@ -99,7 +108,7 @@ class _TinyNet(nn.Module):
 
 class _VLMPolicy:
     def __init__(self) -> None:
-        self.net: _TinyNet = _TinyNet()
+        self.net: nn.Module = _TinyNet()
         self.seen: dict[str, Any] = {}
         self.prepared: bool = False
 
@@ -172,9 +181,17 @@ def _config() -> GRPOConfig:
 def test_clipped_grpo_forwards_the_complete_collated_batch_to_a_vlm_policy() -> None:
     policy = _VLMPolicy()
 
-    loss, _ = make_clipped_objective(_MediaPacker(), _config())(policy, _trajectories())  # loss: []
+    config = _config()
+    config.trainer_backend = "framework"
+    config.train_phase_timing = True
+    objective = make_clipped_objective(_MediaPacker(), config)
+    loss, metrics = objective(policy, _trajectories())  # loss: []
 
     assert torch.isfinite(loss)
+    assert metrics[OBJECTIVE_INPUT_PREPARE_S] > 0
+    assert metrics[OBJECTIVE_INPUT_POSITIONS] == policy.seen["input_ids"].numel()
+    assert OBJECTIVE_INPUT_POSITIONS not in objective.adapt_metrics(metrics, "train")
+    assert OBJECTIVE_INPUT_PREPARE_S not in objective.adapt_metrics(metrics, "train")
     assert policy.prepared is True
     assert set(policy.seen) >= {"input_ids", "attention_mask", "pixel_values"}
     assert tuple(policy.seen["pixel_values"].shape) == (2, 3)
@@ -219,3 +236,106 @@ def test_empty_completion_probe_preserves_media_for_the_vlm_policy() -> None:
     assert policy.prepared is True
     assert "pixel_values" in policy.seen
     assert tuple(policy.seen["pixel_values"].shape) == (1, 3)
+
+
+class _ReplayPolicy(_VLMPolicy):
+    pinned: bool = False
+
+    def replay_pinned(self) -> bool:
+        return self.pinned
+
+    def replay_identity(self) -> dict[str, Any]:
+        return {}
+
+    def replay_pinned_extent(self) -> tuple[int, int]:
+        return 0, 0
+
+    def validate_policy_batch(self, batch: dict[str, Any]) -> None:
+        # An empty shard forwards a two-token text probe.
+        if "pixel_values" in batch:
+            super().validate_policy_batch(batch)
+
+
+def _distributed_window(rank: int, rendezvous: str) -> None:
+    from cosmos_framework.posttrain.integrations.framework_trainer.trainer import FrameworkTrainer
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=45))
+    try:
+        results = []
+        for deferred in (False, True):
+            torch.manual_seed(57)
+            policy = _ReplayPolicy()
+            policy.net = nn.parallel.DistributedDataParallel(policy.net)
+            optimizer = torch.optim.AdamW(policy.net.parameters(), lr=0.003)
+            # The fixture implements the three policy packing methods used by clipped GRPO.
+            objective = make_clipped_objective(cast(DataPacker, _MediaPacker()), _config())
+            trainer = FrameworkTrainer(policy, objective, optimizer, grad_accum=3, defer_window_metrics=deferred)
+            reports = []
+            for micro in range(3):
+                rows = _trajectories()[: 1 + (rank + micro) % 2]
+                if rank == 1 and micro == 0:
+                    rows = []
+                with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as vote:
+                    report = trainer.train(rows)
+                if micro == 0:
+                    assert vote.call_count == (6 if deferred else 9)
+                prior = report.pop("_prior_train_metrics", ())
+                if prior:
+                    for earlier, values in zip(reports, prior, strict=True):
+                        earlier.update(values)
+                reports.append(report)
+            state = optimizer.state_dict()
+            results.append(
+                (reports, state["param_groups"], policy.net.state_dict(), state["state"], trainer.iteration())
+            )
+        assert results[0][:2] == results[1][:2]  # All public scalars, outcome labels and optimizer settings.
+        torch.testing.assert_close(results[0][2:], results[1][2:], rtol=0, atol=0)
+
+        # A rank-local cache mode must not add a vote. Model a peer that missed begin_record.
+        configured = _config()
+        configured.batch_per_replica = 4
+        configured.mini_batch_per_replica = 2
+        cached = make_clipped_objective(cast(DataPacker, _MediaPacker()), configured)
+        assert cached.old_logp_cache is not None
+        if rank == 0:
+            cached.old_logp_cache.begin_record()
+        cached(policy, _trajectories() if rank == 0 else [])
+
+        with pytest.raises(ValueError, match="empty batch"):
+            objective(policy, [])
+        rows = _trajectories()
+        if rank == 1:
+            rows[0].transitions[0].advantage = None
+        with pytest.raises(RuntimeError, match="rank 1.*advantage"):
+            objective(policy, rows)
+        rows = _trajectories()
+        if rank == 1:
+            rows[0].transitions[0].policy_info["rollout_logprobs"] = []
+        with pytest.raises(RuntimeError, match="rank 1.*rollout_logprobs"):
+            objective(policy, rows)
+        policy.pinned = rank == 1
+        with pytest.raises(RuntimeError, match="routing_replay is off"):
+            trainer._replay_pinned(active=True)
+        trainer.forward_replay = "rollout"
+        with pytest.raises(RuntimeError, match="NATURAL"):
+            trainer._replay_pinned(active=True)
+        assert trainer._replay_pinned(active=rank == 1)
+
+        policy.pinned = False
+        trainer.forward_replay = None
+        assert trainer.train(_trajectories())["optim/update_outcome"] == "accumulating"
+        if rank == 1:
+            with torch.no_grad():
+                next(policy.net.parameters()).fill_(float("nan"))
+        rejected = trainer.train(_trajectories())
+        assert rejected["optim/skip_reason"] == "nonfinite_loss"
+        assert trainer.iteration() == 1
+        assert trainer.train(_trajectories())["optim/update_outcome"] == "discarded"
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.L1
+@pytest.mark.CPU
+def test_distributed_grpo_window_and_rank_failures(tmp_path: Path) -> None:
+    torch.multiprocessing.spawn(_distributed_window, args=((tmp_path / "gloo").as_uri(),), nprocs=2)

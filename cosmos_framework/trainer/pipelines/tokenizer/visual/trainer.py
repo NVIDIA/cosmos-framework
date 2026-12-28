@@ -28,6 +28,10 @@ from cosmos_framework.checkpoint.uniae.checkpointer import (
 from cosmos_framework.configs.core import instantiate
 from cosmos_framework.parallelism import context as distributed
 from cosmos_framework.runtime import device
+from cosmos_framework.runtime.launch.one_logger.one_logger_utils import (
+    one_logger_train_step_timer_end,
+    one_logger_train_step_timer_start,
+)
 from cosmos_framework.runtime.logging import log
 from cosmos_framework.runtime.profiling.profilers import (
     maybe_enable_memory_snapshot,
@@ -385,6 +389,11 @@ class TokenizerTrainer(Trainer):
                             accumulation_slot=self.grad_accum_iter,
                         )
                         data_batch = _move_training_batch_to_cuda(host_batch)
+                        # OneLogger times the whole optimizer iteration (every accumulation microbatch, the update,
+                        # the step-end callbacks and the checkpoint save) as ``Trainer.train`` does. Repeated starts
+                        # inside one accumulation window keep the running timer. Without this pair OneLogger reports
+                        # zero train iterations, which the cluster goodput report reads as 0% goodput.
+                        one_logger_train_step_timer_start()
                         self.callbacks.on_training_step_start(pipeline, data_batch, iteration=iteration)
                         self.callbacks.on_training_step_batch_start(pipeline, data_batch, iteration=iteration)
                         if batch_normalizers:
@@ -415,6 +424,7 @@ class TokenizerTrainer(Trainer):
                             iteration=iteration,
                         )
                         self._poll_async_checkpoint_completion()
+                        one_logger_train_step_timer_end()
                         if (
                             self.config.trainer.run_validation
                             and dataloader_val is not None

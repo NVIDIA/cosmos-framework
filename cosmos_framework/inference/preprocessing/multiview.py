@@ -113,7 +113,14 @@ def _loaders(video_loader: MediaLoader | None, image_loader: MediaLoader | None)
 
 
 def _load_view_pixels(
-    path: Any, *, height: int, width: int, max_frames: int, keep: str, loaders: tuple[MediaLoader, MediaLoader]
+    path: Any,
+    *,
+    height: int,
+    width: int,
+    max_frames: int,
+    keep: str,
+    loaders: tuple[MediaLoader, MediaLoader],
+    allow_mkv: bool = False,
 ) -> torch.Tensor:  # [3,T,H,W] uint8
     video_loader, image_loader = loaders
     return load_multiview_media_pixels(
@@ -124,7 +131,7 @@ def _load_view_pixels(
         keep=keep,
         video_loader=video_loader,
         image_loader=image_loader,
-        video_extensions=VIDEO_EXTENSIONS,
+        video_extensions=frozenset(VIDEO_EXTENSIONS) | ({".mkv"} if allow_mkv else set()),
         image_extensions=IMAGE_EXTENSIONS,
     )
 
@@ -199,9 +206,25 @@ def multiview_control_frames(
         view = views[view_index]
         if view.control_path is None:
             raise ValueError("Multiview transfer inference requires control_path for every view.")
-        return _load_view_pixels(
-            view.control_path, height=height, width=width, max_frames=num_frames, keep="first", loaders=loaders
+        frames = _load_view_pixels(
+            view.control_path,
+            height=height,
+            width=width,
+            max_frames=num_frames,
+            keep="first",
+            loaders=loaders,
+            allow_mkv=True,
         )
+        # Midtraining decodes persisted controls as uint8 pixels and broadcasts
+        # a one-channel depth decode to the VAE's three channels. It does not
+        # apply the Gray12 calibration sidecar to model input. Palette semantic
+        # video is already RGB; preserve its pixels, including black unlabeled.
+        if frames.ndim != 4 or frames.shape[0] not in (1, 3) or frames.dtype != torch.uint8:
+            raise ValueError(
+                f"Multiview control for {view.camera_key} must decode as one or three uint8 channels, "
+                f"got shape={tuple(frames.shape)} dtype={frames.dtype}"
+            )
+        return frames.expand(3, -1, -1, -1) if frames.shape[0] == 1 else frames
 
     return load_multiview_media_units(
         [WorkUnit(run=partial(load_view, index)) for index in range(len(views))], label="camera control media load"

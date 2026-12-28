@@ -8,9 +8,14 @@ from typing import Any
 import pytest
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
+from cosmos_framework.data.reasoner.literal_text_escape import (
+    LITERAL_ESCAPE,
+    canonicalize_assistant_thinking,
+)
 from cosmos_framework.data.reasoner.structured_conversation import REASONING_PREFILL_KEY
 from cosmos_framework.datasets.generator.augmentors.reasoner.format_hot_fixes import FormatHotFixes
 from cosmos_framework.datasets.generator.augmentors.reasoner.prompt_format import PromptFormat
+from cosmos_framework.datasets.generator.augmentors.reasoner.tokenize_data import escape_conversation
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
@@ -202,50 +207,56 @@ def test_chat_template_keeps_reasoning_in_its_own_turn() -> None:
 
 
 @pytest.mark.parametrize(
-    ("content", "expected"),
+    ("content", "expected", "trained"),
     [
-        pytest.param("<think></think>ANSWER", "ANSWER", id="sheet-row-15"),
-        pytest.param("<think></think>\n\nANSWER", "ANSWER", id="sheet-row-16"),
-        pytest.param("<think>\n</think>", "", id="sheet-row-57"),
-        pytest.param("<think>\n</think>\n\nANSWER", "ANSWER", id="sheet-row-96"),
-        pytest.param("<think></think>", "", id="sheet-row-127"),
-        pytest.param("<think>\n\n</think>\n\nANSWER", "ANSWER", id="sheet-row-193"),
-        pytest.param("<think>  </think>ANSWER", "ANSWER", id="sheet-row-291"),
-        pytest.param("</think>\nANSWER", "ANSWER", id="sheet-current-row-25"),
-        pytest.param("</think> \n\\n  \nANSWER", "ANSWER", id="leading-close-mixed-whitespace"),
+        pytest.param("<think></think>ANSWER", "ANSWER", None, id="sheet-row-15"),
+        pytest.param("<think></think>\n\nANSWER", "ANSWER", None, id="sheet-row-16"),
+        pytest.param("<think>\n</think>", "", None, id="sheet-row-57"),
+        pytest.param("<think>\n</think>\n\nANSWER", "ANSWER", None, id="sheet-row-96"),
+        pytest.param("<think></think>", "", None, id="sheet-row-127"),
+        pytest.param("<think>\n\n</think>\n\nANSWER", "ANSWER", None, id="sheet-row-193"),
+        pytest.param("<think>  </think>ANSWER", "ANSWER", None, id="sheet-row-291"),
+        pytest.param("</think>\nANSWER", "ANSWER", None, id="sheet-current-row-25"),
+        pytest.param("</think> \n\\n  \nANSWER", "ANSWER", " \n\\n  \nANSWER", id="leading-close-mixed-whitespace"),
         pytest.param(
             "<think>\nREASONING<think>\n</think>\n\nANSWER",
             "<think>\nREASONING<think>\n</think>\n\nANSWER",
+            None,
             id="sheet-row-1958",
         ),
         pytest.param(
             "<think>\nREASONING</think>\n\nANSWER <think> </think> ANSWER\n</think>\n\nANSWER\n\n</think>\n\nANSWER",
             "<think>\nREASONING</think>\n\nANSWER <think> </think> ANSWER\n</think>\n\nANSWER\n\n</think>\n\nANSWER",
+            "<think>\nREASONING\n</think>\n\nANSWER <think> </think> ANSWER\n</think>\n\nANSWER\n\n</think>\n\nANSWER",
             id="sheet-row-2628",
         ),
         pytest.param(
             "<think>\n\\n</think>\n\nANSWER\n</think>\n\nANSWER",
             "ANSWER\n</think>\n\nANSWER",
+            "<think>\n\\n\n</think>\n\nANSWER\n</think>\n\nANSWER",
             id="sheet-row-2827",
         ),
         pytest.param(
             "<think>\n\\n\\n</think>\n\nANSWER\n</think>\n\nANSWER",
             "ANSWER\n</think>\n\nANSWER",
+            "<think>\n\\n\\n\n</think>\n\nANSWER\n</think>\n\nANSWER",
             id="sheet-row-2829",
         ),
         pytest.param(
             "<think>\n\\n\\n</think>\n\n\\n\\nANSWER</think>ANSWER\n</think>\n\nANSWER",
             "ANSWER</think>ANSWER\n</think>\n\nANSWER",
+            "<think>\n\\n\\n\n</think>\n\n\\n\\nANSWER</think>ANSWER\n</think>\n\nANSWER",
             id="sheet-current-row-53",
         ),
         pytest.param(
             "<think></think>\n\n\\n  \n\\n  \nANSWER",
             "ANSWER",
+            "\\n  \n\\n  \nANSWER",
             id="sheet-original-row-2449",
         ),
     ],
 )
-def test_chat_template_strips_baked_empty_traces_from_sheet(content: str, expected: str) -> None:
+def test_chat_template_strips_baked_empty_traces_from_sheet(content: str, expected: str, trained: str | None) -> None:
     """Use observed patterns from the experiment sheet's Trace pattens tab."""
     template_path = (
         Path(__file__).resolve().parents[4]
@@ -260,6 +271,21 @@ def test_chat_template_strips_baked_empty_traces_from_sheet(content: str, expect
         add_generation_prompt=False,
     )
     assert rendered == (f"<|im_start|>user\nQuestion<|im_end|>\n<|im_start|>assistant\n{expected}<|im_end|>\n")
+    # Training and the export move or drop the leading thinking prefix before the template sees the answer
+    # (canonicalize_assistant_thinking), so the template's own clean-up then finds nothing to remove. ``trained`` is
+    # that rendering where it differs from ``expected``, kept that way on purpose: an inline block is printed in the
+    # canonical spacing, a block holding only a literal backslash-n is reasoning, and whitespace or backslash-n after
+    # a dropped empty block or lone closing tag stays in the answer.
+    assistant: dict[str, Any] = {"role": "assistant", "content": content}
+    canonicalize_assistant_thinking(assistant)
+    escape_conversation([assistant])
+    rendered = template.render(
+        messages=[{"role": "user", "content": "Question"}, assistant], add_generation_prompt=False
+    )
+    assert rendered.replace(LITERAL_ESCAPE, "") == (
+        "<|im_start|>user\nQuestion<|im_end|>\n"
+        f"<|im_start|>assistant\n{expected if trained is None else trained}<|im_end|>\n"
+    )
 
 
 @pytest.mark.parametrize(
@@ -331,9 +357,11 @@ def test_chat_template_removes_repeated_empty_prefixes_only(leading: str) -> Non
 
 @pytest.mark.parametrize("reasoning", ["R", [{"type": "text", "text": "R"}]])
 @pytest.mark.parametrize("template_path", [None, TEMPLATE_PATH])
-def test_default_preserves_legacy_reasoning_merge(
+def test_reasoning_stays_structured_with_and_without_a_template_override(
     reasoning: str | list[dict[str, str]], template_path: str | None
 ) -> None:
+    """Without an override reasoning_content is no longer merged into content here: the model's own template prints it,
+    or the processor puts it back in front of the answer for a template that does not name it."""
     result = PromptFormat(chat_template_path=template_path)(
         {
             "texts": [
@@ -344,17 +372,9 @@ def test_default_preserves_legacy_reasoning_merge(
     )
     assert result is not None
     message = result["conversation"][1]
-    if template_path is None:
-        assert "reasoning_content" not in message
-        assert message["content"] == [
-            {"type": "text", "text": "<think>\n"},
-            {"type": "text", "text": "R"},
-            {"type": "text", "text": "\n</think>\n\n"},
-            {"type": "text", "text": "A"},
-        ]
-    else:
-        assert message["reasoning_content"] == "R"
-        assert message["content"] == [{"type": "text", "text": "A"}]
+    # Without an override it stays the list of text items that the augmentors after PromptFormat saw before.
+    assert message["reasoning_content"] == ("R" if template_path else [{"type": "text", "text": "R"}])
+    assert message["content"] == [{"type": "text", "text": "A"}]
 
 
 @pytest.mark.parametrize("content", ["A", "", None, [{"type": "text", "text": "A"}]])

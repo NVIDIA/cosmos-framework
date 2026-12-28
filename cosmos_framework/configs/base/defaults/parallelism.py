@@ -3,6 +3,7 @@
 
 """User-facing parallelism degrees shared by VFM and VLM trainers."""
 
+
 import attrs
 import torch
 
@@ -17,6 +18,8 @@ PRECISION_TO_TORCH_DTYPE: dict[str, torch.dtype] = {
     "float16": torch.float16,
     "float32": torch.float32,
 }
+
+
 
 
 @attrs.define(slots=False)
@@ -39,6 +42,43 @@ class ParallelismConfig:
 
     # Number of ranks for context parallelism.
     context_parallel_shard_degree: int = 1
+
+
+    # Number of ranks for expert parallelism (MoE models only). Shards each
+    # MoE layer's expert weights across this many ranks; tokens are routed to
+    # the owning rank with all-to-all dispatch/combine. The remaining
+    # world_size // expert_parallel_shard_degree ranks FSDP-shard the expert
+    # weights on their input-feature dim. Must divide world_size and num_experts. 1 disables EP.
+
+    expert_parallel_shard_degree: int = 1
+
+    # EP communication backend (used only when expert_parallel_shard_degree > 1). Both are dropless
+    # unless expert_parallel_capacity_factor caps the receive capacity:
+    #   "all_to_all" (default): torch all_to_all_single with a host sync for split sizes.
+    #   "hybrid_ep": NVIDIA HybridEP from DeepEP's hybrid-ep branch (deep_ep.HybridEPBuffer).
+    #     Its kernels take bfloat16 activations only; other compute dtypes raise before dispatch.
+    # See parallelism/strategies/ep_backends.py for what HybridEP needs installed.
+    expert_parallel_backend: str = "all_to_all"
+
+    # Largest token count one rank passes to one MoE call: the longest per-rank shard of the und
+    # or gen token stream after sequence packing, CP sharding and padding. Required (> 0) for
+    # "hybrid_ep", which sizes its buffer from it; a call with more tokens raises. Unused by
+    # "all_to_all".
+    expert_parallel_max_tokens_per_rank: int = 0
+
+    # Dispatch without reading token counts back to the host ("hybrid_ep"). Dropless static
+    # buffers must cover the worst-case routing, min(EP, num_experts / top_k) times the balanced
+    # load (4x at EP4, 16x at EP16+ for 128 experts / top-8): fine for small EP groups. Set False
+    # for large EP to size buffers from each step's actual counts (one host sync per MoE call).
+    expert_parallel_sync_free: bool = True
+
+    # Sync-free "hybrid_ep" only: size the static receive capacity to this multiple of the balanced
+    # load, max_tokens_per_rank * top_k rows per rank (the GShard per-expert capacity summed over a
+    # rank's experts, as Megatron's HybridEP moe_expert_rank_capacity_factor). Rows routed past it are
+    # dropped. None, or a factor at or above the worst-case imbalance (16 for 128 experts, top-8, at
+    # EP16+), keeps the dropless worst case. Dropping dispatches are counted on the device
+    # (ep_backends.hybrid_ep_token_drop_counts; logged by the hybrid_ep_token_drops callback).
+    expert_parallel_capacity_factor: float | None = None
 
     # Number of ranks for CFG parallelism.
     cfg_parallel_shard_degree: int = 1

@@ -2,16 +2,16 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 
 """Original image resize, crop, quantization and normalization for I2V, and the original conditioning
-video/audio loaders and media readers of ``packages/cosmos3/cosmos3/vision.py`` (M-10.6)."""
+video/audio loaders and media readers of ``packages/cosmos3/cosmos3/vision.py`` (M-10.6), with
+:func:`read_video_frames`, the TorchCodec decode in place of the ``torchvision.io.read_video`` those readers call."""
 
 import math
+from importlib import import_module
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
-import av
 import numpy as np
 import torch
-import torchvision.io
 from PIL import Image
 from torchvision.transforms import functional as TF
 
@@ -20,8 +20,38 @@ from cosmos_framework.runtime.io.torchcodec_dependencies import load_torchcodec
 from cosmos_framework.runtime.logging import log
 
 
+def _video_decoder_class() -> Any:
+    return load_torchcodec().decoders.VideoDecoder
+
+
+def _first_video_stream_index(path: Path) -> int | None:
+    """Return the container stream index of the first video stream (matching PyAV's ``streams.video[0]``)."""
+    torchcodec = load_torchcodec()
+    get_header = getattr(getattr(torchcodec, "decoders", None), "get_container_metadata", None)
+    try:
+        metadata_module = import_module("torchcodec._core._metadata")
+    except ImportError:
+        metadata_module = None
+    if get_header is None:
+        if metadata_module is None:
+            raise RuntimeError("TorchCodec exposes no container metadata reader")
+        get_header = metadata_module.get_container_metadata_from_header
+    video_types: tuple[type[Any], ...] = ()
+    if metadata_module is not None:
+        video_types = tuple(
+            cls
+            for name in ("VideoStreamMetadata", "VideoStreamHeaderMetadata")
+            if (cls := getattr(metadata_module, name, None)) is not None
+        )
+    container = get_header(path)
+    for stream in container.streams:
+        if getattr(stream, "media_type", None) == "video" or (video_types and isinstance(stream, video_types)):
+            return int(stream.stream_index)
+    return None
+
+
 def _open_video_decoder(path: Path, **kwargs: Any) -> Any:
-    return load_torchcodec().decoders.VideoDecoder(path, **kwargs)
+    return _video_decoder_class()(path, **kwargs)
 
 
 def _open_audio_decoder(path: Path) -> Any:
@@ -198,6 +228,48 @@ _VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
 _IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 
 
+def read_video_frames(path: str) -> tuple[torch.Tensor, dict[str, float]]:
+    """Decode every frame of a video's first video stream into a uint8 ``[T,H,W,3]`` RGB tensor with TorchCodec.
+
+    Stands in for ``torchvision.io.read_video(path, pts_unit="sec")`` over the whole clip, which the original readers
+    call and torchvision 0.26 removed. It selects the container's first video stream (matching :func:`probe_media_hw`
+    even when another track is marked default or audio precedes video), keeps frames in their stored orientation, and
+    returns no frames for a file TorchCodec cannot open or a container with no video stream, as in the original.
+    TorchCodec's RGB conversion differs from ``read_video``'s PyAV decode by a few levels, and an error while decoding
+    raises instead of keeping the frames decoded so far. ``info`` holds ``video_fps``, the stream's average rate over
+    its frames, when TorchCodec reports one.
+    """
+    # Resolve TorchCodec outside the open-error guard so a broken libtorchcodec load still raises RuntimeError.
+    video_decoder = _video_decoder_class()
+    media_path = Path(path)
+    try:
+        stream_index = _first_video_stream_index(media_path)
+        if stream_index is None:
+            return torch.empty((0, 1, 1, 3), dtype=torch.uint8), {}
+        decoder = video_decoder(
+            media_path,
+            stream_index=stream_index,
+            device="cpu",
+            dimension_order="NHWC",
+            num_ffmpeg_threads=host_threads_per_local_rank(),
+        )
+    except RuntimeError:
+        return torch.empty((0, 1, 1, 3), dtype=torch.uint8), {}
+    except ValueError as error:
+        if "video stream" not in str(error).lower():
+            raise
+        return torch.empty((0, 1, 1, 3), dtype=torch.uint8), {}
+    frames = decoder.get_frames_in_range(0, len(decoder)).data  # [T,H,W,3]
+    # TorchCodec 0.11+ applies display rotation and exposes ``metadata.rotation``; TorchCodec 0.10 omits the field and
+    # returns stored orientation directly, matching probe_media_hw and the direct Transfer reader.
+    rotation = getattr(decoder.metadata, "rotation", None)
+    if rotation:
+        frames = torch.rot90(frames, -round(rotation / 90), dims=(1, 2)).contiguous()  # [T,H,W,3]
+    average_fps = decoder.metadata.average_fps
+    info = {} if average_fps is None else {"video_fps": float(average_fps)}
+    return frames, info
+
+
 def read_media_frames(path: Path, max_frames: int) -> tuple[torch.Tensor, float]:
     """Read an image or video into a uint8 tensor of shape (C, T, H, W)."""
     ext = path.suffix.lower()
@@ -208,7 +280,7 @@ def read_media_frames(path: Path, max_frames: int) -> tuple[torch.Tensor, float]
         return frames, 1.0
     if ext not in _VIDEO_EXTENSIONS:
         raise ValueError(f"Unsupported media extension: {ext}")
-    frames, _, info = torchvision.io.read_video(str(path), pts_unit="sec")
+    frames, info = read_video_frames(str(path))
     frames = frames[:max_frames].permute(0, 3, 1, 2).permute(1, 0, 2, 3)
     fps = float(info.get("video_fps", 24.0))
     return frames, fps
@@ -218,7 +290,7 @@ def probe_media_hw(path: Path) -> tuple[int, int]:
     """Return ``(height, width)`` of a media file, decoding as little as possible.
 
     Images read the header only; videos decode up to the first presentable frame
-    (``pts >= 0``, the same filter ``torchvision.io.read_video`` applies) and return
+    (``pts >= 0``, the same filter ``torchvision.io.read_video`` applied) and return
     its RGB shape, which is exactly the shape every frame of
     :func:`read_media_frames` has, without decoding the whole clip.
     """
@@ -229,6 +301,9 @@ def probe_media_hw(path: Path) -> tuple[int, int]:
         return height, width
     if ext not in _VIDEO_EXTENSIONS:
         raise ValueError(f"Unsupported media extension: {ext}")
+    # PyAV bundles FFmpeg. Import it only to read a video, so that a deployment without PyAV can import this module.
+    import av
+
     with av.open(str(path), metadata_errors="ignore") as container:
         if not container.streams.video:
             raise ValueError(f"No video stream found in {path}")

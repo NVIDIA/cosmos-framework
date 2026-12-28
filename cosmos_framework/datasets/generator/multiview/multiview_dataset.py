@@ -159,9 +159,11 @@ from cosmos_framework.datasets.generator.multiview.surround_radar import (
     SURROUND_RADAR_SOURCE_KEY,
     SURROUND_RAW_RADAR_KEY,
     ExtractSurroundRadarWindows,
+    ScanTimeReferenceMismatch,
     SurroundRadarSource,
     SurroundSensorClip,
     resolve_surround_sensors,
+    scan_seconds_from_camera_frames,
     surround_ego_speed_rows,
     surround_radar_items,
 )
@@ -256,8 +258,9 @@ RADAR_SCAN_VIDEO_FRAME_KEY = "radar_scan_video_frame"
 # model places each scan on the shared time axis (mRoPE and the cross-view capture-time window) at
 # this time instead of at ``index / radar_fps``. Absent unless ``radar_scan_time_positions``.
 RADAR_ITEM_SCAN_SECONDS_KEY = "radar_scan_seconds"
-# Surround radar writes its corners' measured scan times into this same per-item row (None for the front, which stays
-# on the radar_fps grid), so the packer reads every timed radar item through GenerationDataClean.temporal_seconds_radar.
+# Surround radar writes its corners' measured scan times into this same per-item row (and the front's, under
+# ``radar_scan_time_positions``, on by default for surround; None for a front kept on the radar_fps grid), so
+# the packer reads every timed radar item through GenerationDataClean.temporal_seconds_radar.
 assert SURROUND_RADAR_ITEM_SCAN_SECONDS_KEY == RADAR_ITEM_SCAN_SECONDS_KEY
 # A :class:`RadarDecodePlan` that ``ExtractRadarTransferWindow(defer_decode=True)`` writes in place of
 # ``map_grid`` / ``radar_grid``, for a formatter that decodes only the scans its sample keeps.
@@ -2061,6 +2064,44 @@ class ExtractHdmapRange(_ExtractRangeVideo):
         )
 
 
+class UseHdmapSweepsAsLidarClock(Augmentor):
+    """Stand the HD-map sweeps in for the LiDAR sweeps when no sample of the run keeps LiDAR.
+
+    The joint camera + LiDAR packer opens its window on a source frame the LiDAR sweeps share with the
+    cameras, and reads the sweep count in that window, even for a sample that then withholds LiDAR. When
+    every sensor combination of the run is LiDAR-free (see :func:`lidar_range_needed`), the LiDAR tar is
+    never downloaded; the HD-map tar, which is sampled on the same sweep clock, supplies the frame IDs and
+    a same-shape tensor instead. That tensor is never packed: a sample that keeps no LiDAR drops it
+    together with the HD-map control.
+
+    Intended difference from reading the LiDAR tar: ``AlignLidarClips`` then intersects the HD-map
+    sweeps with themselves, so the window follows the HD-map sweeps alone. When the LiDAR file would
+    have lacked a sweep the HD-map has, main opens a later or shorter window, or drops the sample when
+    the two share no frame; this path does neither, because the file is never read. In a fixed or exact
+    window the packer is told to skip window starts whose sweeps do not fill the window
+    (``skip_uncovered_window_starts``), so such a sweep cannot win the start ranking and then reject a
+    sample main keeps. That filter also applies when the two files agree: with an off-grid sweep in both
+    (frame 1 of ``[1, 3, 6, ...]``), main opens on it and drops the row, and this path opens on the first
+    covered start and keeps it. With two sweep phases in the HD-map file and one in the LiDAR file the
+    window can open on the other phase. Telling these apart from a clean row needs the LiDAR sweep IDs.
+    Recipes that can keep LiDAR never use this augmentor. The cases are pinned in
+    ``multiview_dataset_test.py``.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(input_keys=[], output_keys=[])
+
+    def __call__(self, data: dict[str, Any]) -> dict[str, Any] | None:
+        hdmap = data.get("hdmap_range")
+        hdmap_ids = data.get("hdmap_frame_indices")
+        if not isinstance(hdmap, torch.Tensor) or not isinstance(hdmap_ids, torch.Tensor):
+            _drop_sample(self, "missing hdmap_range/hdmap_frame_indices for the LiDAR-free sweep clock", data)
+            return None
+        data["lidar_range"] = hdmap  # [C,T,H,W], aliases the HD-map clip; never packed
+        data["lidar_frame_indices"] = torch.clone(hdmap_ids)  # [T]
+        return data
+
+
 class NormalizeNestedRangemapKeys(Augmentor):
     """Undo WebDataset's slash-to-underscore flattening of the nested range keys."""
 
@@ -2513,6 +2554,7 @@ def _rgb_anchored_radar_start(
     camera_fps: float,
     radar_fps: float,
     frames_kept: Callable[[int], int],
+    start_allowed: Callable[[int, int], bool] | None = None,
 ) -> tuple[int, int, int] | None:
     """Where camera, LiDAR and radar open, anchored to RGB time: ``(camera_offset, sweep_offset, scan_offset)``.
 
@@ -2523,7 +2565,8 @@ def _rgb_anchored_radar_start(
     cannot fill the window. The opening that keeps the most frames wins, then the smallest lag, so
     a frame all three sensors share is chosen when it costs no frames; the earliest breaks a tie.
     A lag over one radar period (``camera_fps / radar_fps`` frames, rounded down) disqualifies an
-    opening. Returns ``None`` when none qualifies or an ID tensor is missing.
+    opening. ``start_allowed(camera_offset, sweep_offset)``, when given, also disqualifies the openings
+    it rejects. Returns ``None`` when none qualifies or an ID tensor is missing.
     """
     camera_ids = data_dict.get("frame_indices")
     lidar_ids = data_dict.get("lidar_frame_indices")
@@ -2541,6 +2584,8 @@ def _rgb_anchored_radar_start(
         kept = frames_kept(camera_offset)
         scan_offset = next((index for index, scan_id in enumerate(scan_ids) if scan_id >= frame_id), None)
         if kept < 1 or scan_offset is None:
+            continue
+        if start_allowed is not None and not start_allowed(camera_offset, sweep_offset):
             continue
         lag = int(scan_ids[scan_offset]) - int(frame_id)
         candidate = (-kept, lag, camera_offset, sweep_offset, scan_offset)
@@ -2677,6 +2722,25 @@ class JointCamLidarToTrainingFormat(Augmentor):
     kept frames; LiDAR and radar keep their own rates. ``fps`` and ``conditioning_fps`` (and with
     them the caption and the camera's mRoPE spacing) follow the kept rate. The extractor must
     decode every source frame (``fps_downsample_factor=1``).
+
+    ``radar_scan_time_positions`` (surround radar only) places the front radar's scans at their
+    measured times, as the corners' already are, instead of on the ``radar_fps`` grid from the
+    window opening. The grid is exact only to the rounding of ``camera_frame_id`` (a scan sits up to
+    half a camera frame, 17 ms, from the frame it is filed under, and the later scans inherit the
+    first one's rounding through ``index / radar_fps``), and the RGB-anchored radar start it needs
+    can open the window up to one sweep later than the camera + LiDAR sync, which costs camera frames
+    after the ``1 + 4k`` trim (29 -> 25 on a real clip). With the flag on, the window opens where the
+    camera + LiDAR sync opens it (as on a sample without radar), the front keeps every scan whose
+    camera-frame id falls inside that window (the corners' rule; with a camera frame stride, a kept
+    scan's id need not itself be a kept frame), and each front item carries its scans' times in
+    seconds from the first kept camera frame as ``RADAR_ITEM_SCAN_SECONDS_KEY``, computed with the
+    corners' formula (:func:`scan_seconds_from_camera_frames`) and checked against the same reference.
+    The clean radar prefix keeps its count (one scan per clean camera latent). Requires
+    ``RADAR_SCAN_VIDEO_FRAME_KEY`` (``ExtractRadarTransferWindow(scan_video_frames=True)``). A row
+    without it, or whose camera + LiDAR window keeps no front scan, is withheld from radar like any
+    other unusable radar row: it trains as a combination without radar, or is dropped when the recipe
+    weighs none. Off reproduces the samples of the runs made before it existed. On by default for surround radar
+    (``MultiviewAugmentationConfig.radar_scan_time_positions=None``).
     """
 
     def __init__(
@@ -2706,6 +2770,8 @@ class JointCamLidarToTrainingFormat(Augmentor):
         radar_attends_captions: bool | None = None,
         rgb_to_sensor_probability: float = 0.0,
         camera_frame_stride_weights: Mapping[int, float] | None = None,
+        radar_scan_time_positions: bool = False,
+        skip_uncovered_window_starts: bool = False,
     ) -> None:
         super().__init__([], {})
         if camera_temporal_compression_factor < 1:
@@ -2796,6 +2862,7 @@ class JointCamLidarToTrainingFormat(Augmentor):
             if max_camera_frames is not None and fixed_camera_frames > max_camera_frames:
                 raise ValueError("fixed_camera_frames cannot exceed max_camera_frames")
         self.fixed_camera_frames: int | None = fixed_camera_frames
+        self.skip_uncovered_window_starts = skip_uncovered_window_starts
         self.exact_camera_frames: int | None = exact_camera_frames
         self.enable_per_camera_vae_encoding = enable_per_camera_vae_encoding
         self.rgb_view_completion_probability: float = rgb_view_completion_probability
@@ -2823,6 +2890,11 @@ class JointCamLidarToTrainingFormat(Augmentor):
         self.surround_radar_sensors: tuple[str, ...] | None = (
             tuple(surround_radar_sensors) if surround_radar_sensors else None
         )
+        # Front radar scans at their measured times (see the class docstring). Surround only: the per-item time rows
+        # it writes ride on the surround per-item rows, which a front-only sample does not carry.
+        if radar_scan_time_positions and not self.surround_radar_sensors:
+            raise ValueError("radar_scan_time_positions on the joint camera + LiDAR formatter needs surround radar")
+        self.radar_scan_time_positions: bool = radar_scan_time_positions
         # Partly camera-conditioned radar (the research recipe's camera_clean_probability, user 2026-11-07): a sample
         # that keeps radar has its whole camera clean (given) with this probability and is generated otherwise. Drawn
         # once per radar sample after every other draw, so the window, the camera prefix and the radar prefix are the
@@ -2849,6 +2921,91 @@ class JointCamLidarToTrainingFormat(Augmentor):
         if self.fixed_camera_frames is None:
             return kept
         return self.fixed_camera_frames if kept >= self.fixed_camera_frames else 0
+
+    def _covered_start_period(self, data_dict: dict[str, Any]) -> tuple[int, int, int] | None:
+        """``(window_frames, source frames per sweep, sweeps in the window)`` when covered starts apply, else None.
+
+        They apply when ``skip_uncovered_window_starts`` is set, the window length is fixed or exact, and
+        the sample carries the camera fps and ID tensors the check reads.
+        """
+        window_frames = self.fixed_camera_frames if self.fixed_camera_frames is not None else self.exact_camera_frames
+        if not self.skip_uncovered_window_starts or window_frames is None:
+            return None
+        camera_fps = data_dict.get("fps")
+        if camera_fps is None or not all(
+            isinstance(data_dict.get(key), torch.Tensor) for key in ("frame_indices", "lidar_frame_indices")
+        ):
+            return None  # the checks after the trim report what is missing
+        fps = float(camera_fps.reshape(-1)[0].item() if isinstance(camera_fps, torch.Tensor) else camera_fps)
+        source_stride = round(fps / self.lidar_fps) if fps > 0 else 0
+        if source_stride < 1:
+            return None
+        return window_frames, source_stride, round((window_frames - 1) * self.lidar_fps / fps) + 1
+
+    def _window_start_is_covered(self, data_dict: dict[str, Any], camera_offset: int, sweep_offset: int) -> bool:
+        """Whether a fixed or exact window opened here finds every sweep it needs.
+
+        The packer's own check after trimming needs ``expected_sweeps`` sweeps inside the window, one
+        sweep period apart. Here that is: each ID ``first + k * period`` is a sweep, and the last lies
+        inside the window. Sweeps off that grid, or past the last needed one, do not count against the
+        start: main's LiDAR file would have left them out by the intersection, and
+        ``_keep_start_phase_sweeps`` removes them once the start is chosen. Always True unless
+        ``skip_uncovered_window_starts`` applies (see ``_covered_start_period``); the recipe that sets it
+        reads no LiDAR file, so an HD-map sweep the file would not have held can otherwise win the
+        ranking and then fail the packer's check.
+        """
+        covered = self._covered_start_period(data_dict)
+        if covered is None:
+            return True
+        window_frames, source_stride, expected_sweeps = covered
+        camera_ids = data_dict["frame_indices"]
+        if camera_offset + window_frames > camera_ids.numel():
+            return True
+        first_sweep_id = int(data_dict["lidar_frame_indices"][sweep_offset].item())
+        needed = [first_sweep_id + k * source_stride for k in range(expected_sweeps)]
+        if needed[-1] > int(camera_ids[camera_offset + window_frames - 1].item()):
+            return False
+        return set(needed) <= set(data_dict["lidar_frame_indices"][sweep_offset:].tolist())
+
+    def _keep_start_phase_sweeps(
+        self, data_dict: dict[str, Any], lidar_control: torch.Tensor, lidar_target: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Keep only the sweeps the window needs from the opening sweep, in both rangemap clips and the IDs.
+
+        Applied after the start is chosen and the sweeps trimmed to it, so the sweeps the packer then counts
+        are the ones ``_window_start_is_covered`` checked: the opening sweep and its successors one period
+        apart. A no-op without ``skip_uncovered_window_starts``.
+        """
+        covered = self._covered_start_period(data_dict)
+        sweep_ids = data_dict.get("lidar_frame_indices")
+        if covered is None or not isinstance(sweep_ids, torch.Tensor) or sweep_ids.numel() == 0:
+            return lidar_control, lidar_target
+        _, source_stride, expected_sweeps = covered
+        first_sweep_id = int(sweep_ids[0].item())
+        needed = torch.tensor(
+            [first_sweep_id + k * source_stride for k in range(expected_sweeps)], dtype=sweep_ids.dtype
+        )  # [T_win]
+        keep = torch.isin(sweep_ids, needed)  # [T]
+        if bool(keep.all()):
+            return lidar_control, lidar_target
+        for sweep_id_key in ("lidar_frame_indices", "hdmap_frame_indices"):
+            ids = data_dict.get(sweep_id_key)
+            if isinstance(ids, torch.Tensor) and ids.numel() == keep.numel():
+                data_dict[sweep_id_key] = ids[keep]
+        return lidar_control[:, keep], lidar_target[:, keep]
+
+    def _first_covered_window_start(self, data_dict: dict[str, Any], window_start: tuple[int, int]) -> tuple[int, int]:
+        """The first shared camera/sweep start whose fixed or exact window is covered, else ``window_start``."""
+        camera_ids = data_dict.get("frame_indices")
+        sweep_ids = data_dict.get("lidar_frame_indices")
+        if not (isinstance(camera_ids, torch.Tensor) and isinstance(sweep_ids, torch.Tensor)):
+            return window_start
+        camera_index_of_id = {int(frame_id): index for index, frame_id in enumerate(camera_ids.tolist())}
+        for sweep_offset, sweep_id in enumerate(sweep_ids.tolist()):
+            camera_offset = camera_index_of_id.get(int(sweep_id))
+            if camera_offset is not None and self._window_start_is_covered(data_dict, camera_offset, sweep_offset):
+                return camera_offset, sweep_offset
+        return window_start
 
     def _draw_sensor_combination(self, radar_available: bool) -> str | None:
         """One of :data:`SENSOR_COMBINATIONS`, among those this sample can carry; None if none weighs anything."""
@@ -2957,8 +3114,9 @@ class JointCamLidarToTrainingFormat(Augmentor):
         camera_control = data_dict.get(self.control_key)
         lidar_control = data_dict.get("hdmap_range")
         lidar_target = data_dict.get("lidar_range")
-        items = (camera_control, camera_target, lidar_control, lidar_target)
-        if not all(isinstance(value, torch.Tensor) for value in items):
+        if not all(
+            isinstance(value, torch.Tensor) for value in (camera_control, camera_target, lidar_control, lidar_target)
+        ):
             _drop_sample(self, f"missing one of video/{self.control_key}/hdmap_range/lidar_range", data_dict)
             return None
         if camera_control.shape[1] != camera_target.shape[1]:
@@ -2987,9 +3145,17 @@ class JointCamLidarToTrainingFormat(Augmentor):
             )
         radar_available = self.carries_radar and isinstance(radar_plan, RadarDecodePlan)
         scan_ambiguity: torch.Tensor | None = None
+        scan_video_frames: torch.Tensor | None = None
         if radar_available:
             assert isinstance(radar_plan, RadarDecodePlan)
             scan_ambiguity = _radar_scan_ambiguity(data_dict, radar_plan.num_scans)  # [T] or None
+            if self.radar_scan_time_positions:
+                scan_video_frames = JointCamRadarToTrainingFormat._scan_video_frames(
+                    data_dict, radar_plan.num_scans
+                )  # [T] or None
+                if scan_video_frames is None:
+                    self._skip_radar(f"radar_scan_time_positions needs {RADAR_SCAN_VIDEO_FRAME_KEY}", data_dict)
+                    radar_available = False
 
         n_views = self._num_camera_views(data_dict)
         if n_views < 1:
@@ -3023,18 +3189,31 @@ class JointCamLidarToTrainingFormat(Augmentor):
         if camera_fps <= 0:
             _drop_sample(self, f"nonpositive camera fps {camera_fps}", data_dict)
             return None
+        if self.skip_uncovered_window_starts:
+            window_start = self._first_covered_window_start(data_dict, window_start)
         camera_offset, sweep_offset = window_start
         # Drawn once the window can open; ``camera_fps`` stays the decoded source rate below, which
         # the radar anchor's lag bound is measured in.
         stride = self._draw_camera_frame_stride()
         scan_offset = 0
-        if radar_available:
+        if radar_available and self.radar_scan_time_positions:
+            # Each scan carries its own time, so radar needs no shared opening: the window opens where the camera +
+            # LiDAR sync opens it, and the front keeps its scans from the first one filed under that frame on.
+            opening_id = int(data_dict["frame_indices"][camera_offset].item())
+            scan_offset = int((data_dict["radar_frame_indices"] < opening_id).sum().item())
+            if scan_offset >= int(data_dict["radar_frame_indices"].numel()):
+                self._skip_radar("no front radar scan on or after the camera + LiDAR opening", data_dict)
+                radar_available = False
+        elif radar_available:
             radar_start = _rgb_anchored_radar_start(
                 data_dict,
                 camera_fps,
                 self.radar_fps,
                 frames_kept=lambda camera_index: self._camera_frames_kept(
                     _strided_frame_count(frames_per_view - camera_index, stride)
+                ),
+                start_allowed=lambda camera_index, sweep_index: self._window_start_is_covered(
+                    data_dict, camera_index, sweep_index
                 ),
             )
             if radar_start is None:
@@ -3050,8 +3229,6 @@ class JointCamLidarToTrainingFormat(Augmentor):
         # Frames each view keeps from the opening on; a stride keeps every stride-th of them, so
         # the window spans the same source frames at either rate.
         remaining = _strided_frame_count(frames_per_view - camera_offset, stride)
-        camera_control = slice_camera_major_frames(camera_control, n_views, camera_offset, remaining, stride=stride)
-        camera_target = slice_camera_major_frames(camera_target, n_views, camera_offset, remaining, stride=stride)
         lidar_control = lidar_control[:, sweep_offset:]
         lidar_target = lidar_target[:, sweep_offset:]
         # The ID tensors define the window the tail trim measures, so they move first.
@@ -3066,9 +3243,12 @@ class JointCamLidarToTrainingFormat(Augmentor):
             sweep_ids = data_dict.get(sweep_id_key)
             if isinstance(sweep_ids, torch.Tensor):
                 data_dict[sweep_id_key] = sweep_ids[sweep_offset:]
+        lidar_control, lidar_target = self._keep_start_phase_sweeps(data_dict, lidar_control, lidar_target)
         if radar_available:
             if scan_ambiguity is not None:
                 scan_ambiguity = scan_ambiguity[scan_offset:]  # [T]
+            if scan_video_frames is not None:
+                scan_video_frames = scan_video_frames[scan_offset:]  # [T]
             data_dict["radar_frame_indices"] = data_dict["radar_frame_indices"][scan_offset:]  # [T]
             # The per-scan ego speed moves with the scans it describes (the surround rows below read it on these IDs).
             ego_speed = data_dict.get(RADAR_EGO_SPEED_KEY)
@@ -3088,8 +3268,12 @@ class JointCamLidarToTrainingFormat(Augmentor):
         if exact_window_error is not None:
             _drop_sample(self, exact_window_error, data_dict)
             return None
-        camera_control = slice_camera_major_frames(camera_control, n_views, 0, camera_frames)
-        camera_target = slice_camera_major_frames(camera_target, n_views, 0, camera_frames)
+        # Keep camera_frames frames of every view, every stride-th from camera_offset. Each trimmed clip replaces its
+        # decoded clip in data_dict right away, so the decoded clip can be freed before the next one is cut.
+        camera_control = slice_camera_major_frames(camera_control, n_views, camera_offset, camera_frames, stride=stride)
+        data_dict[self.control_key] = camera_control
+        camera_target = slice_camera_major_frames(camera_target, n_views, camera_offset, camera_frames, stride=stride)
+        data_dict["video"] = camera_target
         lidar_control = lidar_control[:, :lidar_frames]
         lidar_target = lidar_target[:, :lidar_frames]
         radar_frames = 0
@@ -3100,6 +3284,14 @@ class JointCamLidarToTrainingFormat(Augmentor):
             )
             if scan_ambiguity is not None:
                 scan_ambiguity = scan_ambiguity[:radar_frames]  # [T]
+            if scan_video_frames is not None:
+                scan_video_frames = scan_video_frames[:radar_frames]  # [T]
+                # The window count keeps at least one scan; under measured times it must be filed under a kept frame.
+                last_kept_id = int(data_dict["frame_indices"][camera_frames - 1].item())
+                if int(data_dict["radar_frame_indices"][radar_frames - 1].item()) > last_kept_id:
+                    self._skip_radar("no front radar scan inside the kept camera window", data_dict)
+                    radar_available = False
+                    radar_frames = 0
         # Describe the final aligned camera clip before packing changes ``video``
         # and ``image_size`` into per-modality item lists. Apply metadata once so
         # string captions retain the established duration-then-resolution order.
@@ -3148,8 +3340,9 @@ class JointCamLidarToTrainingFormat(Augmentor):
         # whatever their exact capture times: an image-to-video sample gets the first image, the
         # first sweep and the first scan. ``k`` causal-VAE camera latents hold frames 0 .. 4(k - 1);
         # ``k`` sweeps span 3(k - 1) frames and ``k`` scans about 1.5(k - 1) after the first, so
-        # neither runs past the clean cameras. The exception is a first scan up to one frame late,
-        # which grid timing places at the window's first instant anyway.
+        # neither runs past the clean cameras. The exception is a first scan that lands after the
+        # window opening (up to one frame on the grid, which places it at the first instant anyway;
+        # up to about two frames under radar_scan_time_positions, where it keeps its measured time).
         num_lidar_condition_sweeps = min(num_camera_condition_latents, max(lidar_frames - 1, 0))
         num_radar_condition_scans = min(num_camera_condition_latents, max(radar_frames - 1, 0))
 
@@ -3330,9 +3523,26 @@ class JointCamLidarToTrainingFormat(Augmentor):
                     )
                     return None
                 front_ids = data_dict["radar_frame_indices"][:radar_frames]  # [T]
-                surround = surround_radar_items(
-                    radar_items, scan_ambiguity, front_ids, surround_clips, keep_control=keep_control
-                )
+                front_scan_seconds: torch.Tensor | None = None
+                first_camera_frame_id: float | None = None
+                if self.radar_scan_time_positions:
+                    assert scan_video_frames is not None
+                    # The reference the corners were built from: the first kept camera frame.
+                    first_camera_frame_id = float(data_dict["frame_indices"][0].item())
+                    front_scan_seconds = scan_seconds_from_camera_frames(scan_video_frames, first_camera_frame_id)
+                try:
+                    surround = surround_radar_items(
+                        radar_items,
+                        scan_ambiguity,
+                        front_ids,
+                        surround_clips,
+                        keep_control=keep_control,
+                        front_scan_seconds=front_scan_seconds,
+                        first_camera_frame_id=first_camera_frame_id,
+                    )
+                except ScanTimeReferenceMismatch as error:  # the radars' times disagree on the reference: drop it
+                    _drop_sample(self, f"surround radar: {error}", data_dict)
+                    return None
                 front_speed = data_dict.get(RADAR_EGO_SPEED_KEY)
                 surround[RADAR_ITEM_EGO_SPEED_KEY_SURROUND] = surround_ego_speed_rows(
                     front_ids, front_speed[:radar_frames] if isinstance(front_speed, torch.Tensor) else None, surround
@@ -3353,6 +3563,7 @@ class JointCamLidarToTrainingFormat(Augmentor):
             "radar_grid",
             RADAR_DECODE_PLAN_KEY,
             RADAR_SCAN_AMBIGUITY_KEY,
+            RADAR_SCAN_VIDEO_FRAME_KEY,
             SURROUND_RADAR_SOURCE_KEY,
         ):
             data_dict.pop(consumed_key, None)
@@ -3540,9 +3751,12 @@ class ExtractRadarTransferWindow(Augmentor):
         if self.scan_video_frames:
             # Read off the scan records the plan decodes, so each time belongs to its grid.
             video_frames = [scan.get("video_frame") for scan in scans]
-            scan_video_frames = torch.tensor(
-                [math.nan if value is None else float(value) for value in video_frames], dtype=torch.float64
-            )  # [T]
+            try:
+                scan_video_frames = torch.tensor(
+                    [math.nan if value is None else float(value) for value in video_frames], dtype=torch.float64
+                )  # [T]
+            except (TypeError, ValueError) as error:
+                return self._unusable(f"radar manifest has a non-numeric video_frame ({error})", data)
             if not bool(torch.isfinite(scan_video_frames).all()):
                 return self._unusable("radar manifest has no finite video_frame for every scan", data)
         plan = RadarDecodePlan(
@@ -4309,12 +4523,15 @@ class CameraPoseActionToTrainingFormat(Augmentor):
     ``camera_action_layout="unified_wrist_slots"`` (and ``"compact_wrist_slots"``, its rows gathered
     to one 9-wide slot) reads the sample's ``CAMERA_ACTION_SLOTS_KEY`` (see
     ``build_camera_pose_action``); ``per_view_ego`` ignores and drops it.
+    ``compact_wrist_gripper_streams`` adds a separate scalar stream per measured wrist. The
+    existing CAM UVA stream router requires ``action_pattern="cross_view"`` or ``"own_view"``
+    to timestamp the first action at frame 1.
 
     ``emit_camera_start_poses`` (off by default) adds CAM UVA's CaPE inputs to every sample it gives
     camera-pose actions, from the same sampled poses: ``CAMERA_START_POSE_KEY`` [V,4,4], each view's
     camera-to-world pose at the first sampled frame (the I2V conditioning frame, CAM UVA's start pose)
     rebased on the views' mean (``rebase_camera_start_poses_on_mean``); ``ACTION_STREAM_CAMERA_POSE_KEY``
-    [V,4,4], the same poses, since the action item holds one camera-major block per view;
+    [S,4,4], the start pose of each action stream's camera (grippers share their wrist's pose);
     ``CAPTION_POSE_KEY``, the identity (the mean after the rebase); ``CAMERA_POSE_AVAILABLE_KEY`` True.
     Every other sample (unposed, a rig without a mean frame, or a plan conditioning on more than the
     first latent frame) gets ``CAMERA_POSE_AVAILABLE_KEY`` False and no poses, and trains with plain mRoPE.
@@ -4472,7 +4689,8 @@ class CameraPoseActionToTrainingFormat(Augmentor):
                 camera_rotation_scale=self.camera_rotation_scale,
                 action_slots=action_slots,
                 camera_keys=camera_keys_selection,
-                compact_slots=self.camera_action_layout == "compact_wrist_slots",
+                compact_slots=self.camera_action_layout in ("compact_wrist_slots", "compact_wrist_gripper_streams"),
+                include_gripper_streams=self.camera_action_layout == "compact_wrist_gripper_streams",
                 camera_to_world=camera_to_world,
             )
         except Exception as error:
@@ -4481,13 +4699,31 @@ class CameraPoseActionToTrainingFormat(Augmentor):
             _drop_sample(self, f"pose action build failed ({error})", data_dict)
             return None
 
-        data_dict["action_raw"] = pose_action.action_raw  # [V*(T-1),D_raw]
-        data_dict["action"] = pose_action.action  # [V*(T-1),D_model]
+        data_dict["action_raw"] = pose_action.action_raw  # [S*(T-1),D_raw]
+        data_dict["action"] = pose_action.action  # [S*(T-1),D_model]
         data_dict["raw_action_dim"] = pose_action.raw_action_dim  # []
         data_dict["action_valid_mask"] = pose_action.action_valid_mask  # [D_model]
         data_dict["action_processing_record"] = pose_action.action_processing_record
         data_dict["domain_id"] = torch.tensor(self.domain_id, dtype=torch.long)  # []
-        data_dict["num_views_per_action_item"] = torch.tensor(num_views, dtype=torch.int64)  # []
+        stream_views = pose_action.action_stream_view_index
+        stream_types = pose_action.action_stream_type
+        num_streams = num_views
+        if stream_views is not None and stream_types is not None:
+            num_streams = stream_views.numel()
+            steps_per_stream = len(frame_indices) - 1
+            data_dict["action_stream_view_index"] = stream_views  # [S], pose streams then wrist grippers
+            data_dict["action_stream_type"] = stream_types  # [S], camera=0 / gripper=1
+            # Unified geometry runs before this augmentor and already chose the rig
+            # frame or fallback. Expand that decision to every stream without rebasing.
+            view_poses = data_dict.get(CAMERA_START_POSE_KEY)
+            if view_poses is not None:
+                data_dict[ACTION_STREAM_CAMERA_POSE_KEY] = view_poses[stream_views]  # [S,4,4]
+            # Keep the existing camera-pose domain alias; the scalar streams route
+            # through the already-trained gripper projector, not the pose projector.
+            data_dict["domain_id"] = torch.where(stream_types == 0, self.domain_id, 1).repeat_interleave(
+                steps_per_stream
+            )  # [S*(T-1)]
+        data_dict["num_views_per_action_item"] = torch.tensor(num_streams, dtype=torch.int64)  # []
         data_dict["num_frames"] = int(video.shape[1])
         data_dict["mode"] = self.mode
         data_dict.setdefault("dataset_name", "multicamvideo")
@@ -4515,7 +4751,10 @@ class CameraPoseActionToTrainingFormat(Augmentor):
             if start_poses is not None:
                 view_poses = torch.from_numpy(start_poses)  # [V,4,4]
                 data_dict[CAMERA_START_POSE_KEY] = view_poses
-                data_dict[ACTION_STREAM_CAMERA_POSE_KEY] = view_poses  # [V,4,4]: action block v is view v's
+                # Gripper blocks use their wrist camera's start pose, like CAM UVA's Action child.
+                data_dict[ACTION_STREAM_CAMERA_POSE_KEY] = (
+                    view_poses if stream_views is None else view_poses[stream_views]
+                )  # [S,4,4]
                 data_dict[CAPTION_POSE_KEY] = torch.eye(4, dtype=torch.float32)  # [4,4]
                 data_dict[CAMERA_POSE_AVAILABLE_KEY] = True
         return data_dict
@@ -4574,8 +4813,21 @@ def multiview_collate_fn(batch: list[dict[str, Any]]) -> dict[str, Any]:
         entries = merged.get(sensor_stream_key)
         if entries is not None and all(isinstance(entry, (list, tuple)) and not entry for entry in entries):
             del merged[sensor_stream_key]
-    if "camera_geometry" in merged:
-        merged["camera_geometry"] = [row.get("camera_geometry") for row in batch]
+    # Pose availability and optional carriers must stay aligned even when a
+    # sample has no usable geometry or a different number of camera views.
+    for key in (
+        "camera_geometry",
+        "camera_pose_metadata",
+        "caption_pose_se3",
+        "camera_start_pose_se3",
+        "action_stream_camera_pose_se3",
+        "lidar_start_pose_se3",
+        "radar_start_pose_se3",
+        "camera_pose_available",
+    ):
+        if key in merged:
+            merged[key] = [row.get(key) for row in batch]
+            is_tensor[key] = False
     for key, values in merged.items():
         if is_tensor.get(key, False):
             if len(batch) == 1 and key in ("video", MULTIVIEW_CONTROL_KEY) and values[0].is_contiguous():
@@ -5049,8 +5301,12 @@ class MultiviewAugmentationConfig:
     # Place each radar scan at its real (manifest ``video_frame``) time rather than at
     # ``index / radar_fps`` from a shared camera frame, and keep the whole camera window; see
     # :class:`JointCamRadarToTrainingFormat`. Off reproduces the runs made before it existed.
-    # Only ``joint_cam_radar_transfer`` supports it.
-    radar_scan_time_positions: bool = False
+    # Supported by ``joint_cam_radar_transfer`` and by surround radar (``radar_surround_sensors``),
+    # where it times the front's scans as the corners' are; see :class:`JointCamLidarToTrainingFormat`.
+    # None (the default) turns it on exactly for surround radar, where the front's grid placement is a bug; the
+    # front-only camera + radar recipes choose it themselves (``_make_cam_radar_transfer_experiment``). False keeps the
+    # grid placement by name, for continuing a run that trained with it.
+    radar_scan_time_positions: bool | None = None
     # Dtype of the joint radar and HD-map grids, by torch name; see ``ExtractRadarTransferWindow``.
     radar_grid_dtype: str = attrs.field(default="float32", validator=attrs.validators.in_(("float32", "bfloat16")))
     # Roll the radar and HD-map rasters upright on the clips whose radar is mounted upside
@@ -5156,8 +5412,10 @@ class MultiviewAugmentationConfig:
             self.camera_sampler = None
         if self.radar_exclude_drives is not None and not self.radar_tokenizer_training:
             raise ValueError("radar_exclude_drives applies only to radar_tokenizer_training")
-        if self.radar_scan_time_positions and not self.joint_cam_radar_transfer:
-            raise ValueError("radar_scan_time_positions applies only to joint_cam_radar_transfer")
+        if self.radar_scan_time_positions is None:
+            self.radar_scan_time_positions = bool(self.radar_surround_sensors)
+        if self.radar_scan_time_positions and not (self.joint_cam_radar_transfer or self.radar_surround_sensors):
+            raise ValueError("radar_scan_time_positions applies only to joint_cam_radar_transfer or surround radar")
         if self.lidar_transfer:
             self.load_lidar = True
         if self.joint_cam_lidar_transfer:
@@ -5267,6 +5525,28 @@ def optional_radar_enabled(augmentation_config: MultiviewAugmentationConfig) -> 
         and weights is not None
         and any(weight > 0 for name, weight in weights.items() if name.endswith("radar"))
     )
+
+
+def lidar_range_needed(augmentation_config: MultiviewAugmentationConfig) -> bool:
+    """Whether any sample of this recipe can keep LiDAR, so the LiDAR range tar must be read.
+
+    Derived from the sensor combinations, not set per experiment: a joint camera + LiDAR recipe whose
+    ``sensor_combination_weights`` give every combination that carries LiDAR (``camera_lidar``,
+    ``camera_lidar_radar``) zero weight never packs a LiDAR sweep, so its tar is dead weight. Every other
+    recipe that loads LiDAR (no weights, any weighted LiDAR combination, transfer and tokenizer modes)
+    keeps reading it. So does a recipe with ``skip_missing_lidar=False``: it asks for a raise on a missing
+    LiDAR member, which only reading the member can detect.
+    """
+    if not augmentation_config.load_lidar:
+        return False
+    weights = augmentation_config.sensor_combination_weights
+    if (
+        not augmentation_config.joint_cam_lidar_transfer
+        or weights is None
+        or not augmentation_config.skip_missing_lidar
+    ):
+        return True
+    return any(weight > 0 for name, weight in weights.items() if "lidar" in name)
 
 
 def radar_mount_correction_enabled(augmentation_config: MultiviewAugmentationConfig) -> bool:
@@ -5400,7 +5680,9 @@ def make_augmentations(
                 "proven multiview statically. Single-view samples fall back to temporal conditioning, "
                 "so the realized completion rate may be lower than rgb_view_completion_probability."
             )
-    rangemap_keys = [LIDAR_RANGEMAP_KEY]
+    # A recipe whose sensor combinations never keep LiDAR does not read the LiDAR tar at all.
+    skip_lidar_tar = augmentation_config.load_lidar and not lidar_range_needed(augmentation_config)
+    rangemap_keys = [] if skip_lidar_tar else [LIDAR_RANGEMAP_KEY]
     if lidar_transfer or joint_cam_lidar or joint_cam_lidar_radar:
         rangemap_keys.append(HDMAP_RANGEMAP_KEY)
     lidar_passthrough_keys = list(rangemap_keys) + [RANGEMAP_COMPAT_CLIP_KEY]
@@ -5510,7 +5792,7 @@ def make_augmentations(
         # still the plain target tensor when edge/blur are derived from it.
         augmentations["add_selected_control"] = AddMultiviewSelectedControl(control_key=control_key)
 
-    if augmentation_config.load_lidar:
+    if augmentation_config.load_lidar and not skip_lidar_tar:
         augmentations["extract_lidar_range"] = ExtractLidarRange(
             tokenizer_v1=augmentation_config.lidar_tokenizer_v1,
             range_projection=augmentation_config.lidar_range_projection,
@@ -5520,6 +5802,8 @@ def make_augmentations(
             tokenizer_v1=augmentation_config.lidar_tokenizer_v1,
             range_projection=augmentation_config.lidar_range_projection,
         )
+        if skip_lidar_tar:
+            augmentations["use_hdmap_sweeps_as_lidar_clock"] = UseHdmapSweepsAsLidarClock()
         augmentations["align_lidar_clips"] = AlignLidarClips()
     if lidar_transfer or lidar_only:
         augmentations["describe_lidar_target_clip"] = DescribeLidarTargetClip()
@@ -5529,7 +5813,7 @@ def make_augmentations(
         # whether a sample keeps radar, so it decodes the grids itself, for the scans it keeps.
         augmentations["extract_radar_transfer_window"] = ExtractRadarTransferWindow(
             mount_correction=correct_radar_mount,
-            scan_video_frames=augmentation_config.radar_scan_time_positions,
+            scan_video_frames=augmentation_config.radar_scan_time_positions is True,
             optional=optional_radar,
             defer_decode=optional_radar,
             grid_dtype=getattr(torch, augmentation_config.radar_grid_dtype),
@@ -5641,6 +5925,7 @@ def make_augmentations(
             lidar_dropout_rate=augmentation_config.lidar_dropout_rate,
             lidar_prefix_dropout_rate=augmentation_config.lidar_prefix_dropout_rate,
             control_dropout_rate=augmentation_config.control_dropout_rate,
+            skip_uncovered_window_starts=skip_lidar_tar,
             caption_augmentors=(
                 augmentations.pop("duration_fps_timestamps"),
                 augmentations.pop("resolution_info"),
@@ -5653,6 +5938,7 @@ def make_augmentations(
             radar_attends_captions=augmentation_config.radar_attends_captions,
             rgb_to_sensor_probability=augmentation_config.rgb_to_sensor_probability,
             camera_frame_stride_weights=augmentation_config.camera_frame_stride_weights,
+            radar_scan_time_positions=augmentation_config.radar_scan_time_positions is True,
         )
     elif joint_cam_radar:
         # Runs after duration/resolution for the same reason as the joint LiDAR branch: the
@@ -5667,7 +5953,7 @@ def make_augmentations(
             radar_conditioning_probability=radar_conditioning_probability,
             enable_per_camera_vae_encoding=enable_per_camera_vae_encoding,
             radar_dropout_rate=augmentation_config.radar_dropout_rate,
-            radar_scan_time_positions=augmentation_config.radar_scan_time_positions,
+            radar_scan_time_positions=augmentation_config.radar_scan_time_positions is True,
         )
     elif camera_transfer:
         augmentations["transfer_to_training_format"] = MultiviewTransferToTrainingFormat(
@@ -5776,7 +6062,7 @@ def make_augmentations(
             for cam in selected_cameras
             if cam in augmentation_config.camera_control_key_mapping
         )
-    if augmentation_config.load_lidar:
+    if augmentation_config.load_lidar and not skip_lidar_tar:
         dataset_keys.append(LIDAR_RANGEMAP_STORAGE_KEY)
     if lidar_transfer or joint_cam_lidar or joint_cam_lidar_radar:
         dataset_keys.append(HDMAP_RANGEMAP_STORAGE_KEY)
@@ -6138,9 +6424,10 @@ def get_multiview_transfer_dataset(
         correct_radar_mount: Roll the radar and HD-map rasters upright on clips whose
             radar is mounted upside down. Binds the rig sibling shard and drops clips
             whose mount cannot be determined. Ignored outside the joint radar recipes.
-        radar_scan_time_positions: Place each ``joint_cam_radar_transfer`` scan at its real
-            time and keep the whole camera window, rather than syncing both streams to their
-            first shared camera frame; see :class:`JointCamRadarToTrainingFormat`.
+        radar_scan_time_positions: Place each scan at its real time and keep the whole camera
+            window, rather than syncing both streams to their first shared camera frame.
+            Supported by ``joint_cam_radar_transfer`` (see :class:`JointCamRadarToTrainingFormat`)
+            and by surround radar (see :class:`JointCamLidarToTrainingFormat`).
     """
     if (
         load_lidar

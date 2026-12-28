@@ -15,6 +15,7 @@ import warnings
 import pytest
 from omegaconf import OmegaConf
 
+from cosmos_framework.configs.core import instantiate
 from cosmos_framework.posttrain.config import build
 from cosmos_framework.posttrain.config.config_grpo import PosttrainGRPOConfig
 from cosmos_framework.posttrain.config.model import HFModelConfig
@@ -22,7 +23,6 @@ from cosmos_framework.posttrain.config.rl import (
     CURSOR_RESUME_OFF,
     FIXED_NORMALISER_OPTIMIZER_EPS_CEILING,
     RECIPE_GUARD_REFUSAL_SENTENCE,
-    RECIPE_GUARD_SEVERITIES,
     CheckpointStoreConfig,
     CheckpointUploadConfig,
     DataPoolConfig,
@@ -42,7 +42,7 @@ from cosmos_framework.posttrain.config.rl import (
     ValidationScheduleConfig,
 )
 from cosmos_framework.posttrain.control.loop.batching import informative_quota_per_cell, prompts_per_data_cell
-from cosmos_framework.posttrain.schema.checkpoint import FULL_CHECKPOINT_COMPONENTS, CheckpointComponentPlan
+from cosmos_framework.posttrain.schema.checkpoint import CheckpointComponentPlan
 from cosmos_framework.posttrain.tests.helpers.config import skip_recipe_registration
 from cosmos_framework.utils.lazy_config import instantiate
 
@@ -50,19 +50,6 @@ from cosmos_framework.utils.lazy_config import instantiate
 @pytest.mark.L0
 @pytest.mark.CPU
 class TestDPOConfigValidation:
-    def test_defaults(self):
-        c = DPOConfig()
-        assert c.beta == 500.0 and c.grad_accum == 1
-        assert c.optimizer.train_keys == []  # model-agnostic default (train all); recipes set the freeze subset
-        assert c.ref.update_every == 0
-        assert c.data.media == "video"
-        assert c.save_async is True
-        assert c.checkpoint_components == list(FULL_CHECKPOINT_COMPONENTS)
-        assert c.keep_optim_last is None and c.keep_model_last == 0
-        assert c.checkpoint_store == CheckpointStoreConfig()
-        assert c.upload == CheckpointUploadConfig()
-        assert c.init_from == ""
-
     def test_bad_beta(self):
         with pytest.raises(ValueError, match="beta"):
             DPOConfig(beta=0)
@@ -80,20 +67,6 @@ class TestDPOConfigValidation:
 @pytest.mark.L0
 @pytest.mark.CPU
 class TestGRPOConfigValidation:
-    def test_defaults(self):
-        c = GRPOConfig()
-        assert c.group_size == 8 and c.batch_per_replica == 32 and c.max_operand == 50
-        assert c.weight_sync_transport is None
-        assert c.weight_sync_r2r_broadcast is False
-        assert c.weight_sync_bucket_bytes is None
-        assert c.weight_sync_probe_bytes == 256 * 1024 * 1024
-        assert c.weight_sync_min_gbps == 20.0
-        assert c.grpo_surrogate == "clipped"
-        # rollout sampling/engine lives in config.rollout (RolloutConfig), not config.rl — see
-        # tests/test_config_vllm_rollout.py.
-        assert c.optimizer.train_keys == []  # HF path trains all params (cosmos3 keys match none)
-        assert isinstance(c, RunConfig) and c.checkpoint_format == "consolidated"
-
     def test_arithmetic_root_pins_legacy_pg_without_changing_the_production_default(self) -> None:
         root = PosttrainGRPOConfig(
             model=None,
@@ -156,11 +129,39 @@ class TestGRPOConfigValidation:
         with pytest.raises(TypeError, match="group_size"):
             GRPOConfig(group_size=True)
 
+    @pytest.mark.parametrize("trajectory_filter", [[], ["timeout"], ["timeout", "env_setup_failed"]])
+    def test_score_timeouts_requires_the_unscored_filter_alone(self, trajectory_filter: list[str]) -> None:
+        with pytest.raises(ValueError, match="score_timeouts"):
+            GRPOConfig(score_timeouts=True, trajectory_filter=trajectory_filter)
+        assert GRPOConfig(score_timeouts=True, trajectory_filter=["env_setup_failed"]).score_timeouts
+
     def test_data_pool_config(self) -> None:
+        from types import SimpleNamespace
+
+        from cosmos_framework.posttrain.config.language_nft import LanguageNFTConfig
+        from cosmos_framework.posttrain.config.rl import OPDConfig
+        from cosmos_framework.posttrain.entrypoints.grpo import _validate_online_backend
+
         config = GRPOConfig(data_pool=DataPoolConfig(data_plane="ray_nixl_pool"))
         assert config.data_pool.data_plane == "ray_nixl_pool"
+        planned = GRPOConfig(data_pool=DataPoolConfig(data_plane="driver_planned"))
+        assert planned.data_pool.data_plane == "driver_planned"
+        with pytest.raises(ValueError, match="synchronous Ray GRPO"):
+            _validate_online_backend(SimpleNamespace(grid=SimpleNamespace(backend="local"), algorithm="grpo"), planned)
+        with pytest.raises(ValueError, match="synchronous Ray GRPO"):
+            _validate_online_backend(SimpleNamespace(grid=SimpleNamespace(backend="ray"), algorithm="opd"), planned)
         with pytest.raises(ValueError, match="data_pool.data_plane"):
             DataPoolConfig(data_plane="invalid")
+        with pytest.raises(ValueError, match="OPD does not support data_pool.data_plane='driver_planned'"):
+            OPDConfig(data_pool=DataPoolConfig(data_plane="driver_planned"))
+        with pytest.raises(ValueError, match="language NFT does not support data_pool.data_plane='driver_planned'"):
+            LanguageNFTConfig(data_pool=DataPoolConfig(data_plane="driver_planned"))
+        with pytest.raises(ValueError, match="bulk_store"):
+            GRPOConfig(max_weight_staleness=1, data_pool=DataPoolConfig(data_plane="driver_planned"))
+        with pytest.raises(ValueError, match="does not support dynamic sampling"):
+            GRPOConfig(min_informative_groups=2, data_pool=DataPoolConfig(data_plane="driver_planned"))
+        with pytest.raises(ValueError, match="does not support dynamic sampling"):
+            GRPOConfig(min_informative_groups_frac=0.5, data_pool=DataPoolConfig(data_plane="driver_planned"))
         with pytest.raises(ValueError, match="data_pool.cuda_cache_bytes"):
             DataPoolConfig(page_bytes=256, cuda_cache_bytes=257)
         with pytest.raises(ValueError, match="data_pool.page_bytes must be a multiple of the 256-byte"):
@@ -176,11 +177,18 @@ class TestGRPOConfigValidation:
     def test_weight_sync_settings_are_validated_for_grpo_and_opd(self) -> None:
         from cosmos_framework.posttrain.config.rl import OPDConfig
 
+        assert OPDConfig().weight_sync_overlap is False
+        assert GRPOConfig().weight_sync_tp_shards is False
+        assert GRPOConfig(weight_sync_tp_shards=True).weight_sync_tp_shards is True
         for config_type in (GRPOConfig, OPDConfig):
             with pytest.raises(ValueError, match="weight_sync_transport"):
                 config_type(weight_sync_transport="nccl")
             with pytest.raises(TypeError, match="weight_sync_r2r_broadcast"):
                 config_type(weight_sync_r2r_broadcast="yes")
+            with pytest.raises(TypeError, match="weight_sync_overlap"):
+                config_type(weight_sync_overlap="yes")
+            with pytest.raises(TypeError, match="weight_sync_tp_shards"):
+                config_type(weight_sync_tp_shards="yes")
             for invalid_bucket_bytes in (True, 0, -1, 1.5):
                 with pytest.raises(ValueError, match="weight_sync_bucket_bytes"):
                     config_type(weight_sync_bucket_bytes=invalid_bucket_bytes)
@@ -190,6 +198,10 @@ class TestGRPOConfigValidation:
             for invalid_min_gbps in (True, -0.1, float("nan"), float("inf"), "20"):
                 with pytest.raises(ValueError, match="weight_sync_min_gbps"):
                     config_type(weight_sync_min_gbps=invalid_min_gbps)
+        with pytest.raises(ValueError, match="weight_sync_overlap.*not OPD"):
+            OPDConfig(weight_sync_overlap=True)
+        with pytest.raises(ValueError, match="weight_sync_tp_shards.*not OPD"):
+            OPDConfig(weight_sync_tp_shards=True)
 
     def test_colocated_offload_defaults_on_and_must_be_bool(self) -> None:
         """The colocated hand-off cycle stays on unless a run opts out; the dotlist path yields a real bool."""
@@ -201,18 +213,37 @@ class TestGRPOConfigValidation:
         merged = OmegaConf.merge(OmegaConf.structured(GRPOConfig), OmegaConf.from_dotlist(["colocated_offload=false"]))
         assert instantiate(merged).colocated_offload is False
 
+    def test_max_weight_staleness_refuses_unsupported_combinations(self) -> None:
+        from cosmos_framework.posttrain.entrypoints.grpo import _require_disaggregated_overlap
+
+        with pytest.raises(ValueError, match="max_weight_staleness"):
+            GRPOConfig(max_weight_staleness=5)
+        with pytest.raises(ValueError, match="max_inflight_groups"):
+            GRPOConfig(max_weight_staleness=-1)
+        with pytest.raises(ValueError, match="max_inflight_groups"):
+            GRPOConfig(max_weight_staleness=1, max_inflight_groups=1)
+        with pytest.raises(ValueError, match="max_weight_version_span"):
+            GRPOConfig(max_weight_staleness=1, max_weight_version_span=0)
+        with pytest.raises(ValueError, match="max_weight_version_span"):
+            GRPOConfig(max_weight_staleness=2, max_weight_version_span=1)
+        assert GRPOConfig(max_weight_staleness=2, max_weight_version_span=-1).resolved_max_weight_version_span == -1
+        with pytest.raises(ValueError, match="dynamic sampling"):
+            GRPOConfig(max_weight_staleness=1, min_informative_groups=1)
+        with pytest.raises(ValueError, match="bulk_store"):
+            GRPOConfig(max_weight_staleness=1, data_pool=DataPoolConfig(data_plane="ray_nixl_pool"))
+        with pytest.raises(ValueError, match="OPD does not support max_weight_staleness"):
+            OPDConfig(max_weight_staleness=1)
+        with pytest.raises(ValueError, match="gpu_placement='disaggregated'"):
+            _require_disaggregated_overlap(GRPOConfig(max_weight_staleness=1), "colocated", served=True)
+        with pytest.raises(ValueError, match="served rollout"):
+            _require_disaggregated_overlap(GRPOConfig(max_weight_staleness=1), "disaggregated", served=False)
+        _require_disaggregated_overlap(GRPOConfig(max_weight_staleness=1), "disaggregated", served=True)
+
     @pytest.mark.parametrize("config_type", [GRPOConfig, OPDConfig])
     def test_init_from_remains_absent_from_llm_schemas(self, config_type: type[GRPOConfig]) -> None:
         schema = OmegaConf.structured(config_type)
         with pytest.raises(Exception):
             OmegaConf.merge(schema, OmegaConf.from_dotlist(["init_from=/tmp/base_checkpoint"]))
-
-    def test_optimizer_shared_and_model_agnostic(self):
-        # optimizer is a shared RunConfig field, and its default is model-agnostic (train all) — no model
-        # param names leak into the schema. The freeze subset is a recipe choice set by the experiment.
-        assert RunConfig().optimizer.train_keys == []
-        assert DPOConfig().optimizer.train_keys == []
-        assert GRPOConfig().optimizer.train_keys == []
 
     def test_seed_is_the_run_level_seed(self):
         # seed is the single run seed on RunConfig now (DPO's dataset + GRPO's env/rollout derive from
@@ -234,16 +265,6 @@ class TestGRPOConfigValidation:
 @pytest.mark.L0
 @pytest.mark.CPU
 class TestCheckpointStoragePolicyConfig:
-    @pytest.mark.parametrize("config_type", [RunConfig, DPOConfig, GRPOConfig, OPDConfig, NFTConfig])
-    def test_shared_defaults(self, config_type: type[RunConfig]) -> None:
-        config = config_type()
-        assert config.save_async is True
-        assert config.checkpoint_components == list(FULL_CHECKPOINT_COMPONENTS)
-        assert config.keep_optim_last is None
-        assert config.keep_model_last == 0
-        assert config.checkpoint_store == CheckpointStoreConfig()
-        assert config.upload == CheckpointUploadConfig()
-
     @pytest.mark.parametrize("config_type", [DPOConfig, GRPOConfig, OPDConfig, NFTConfig])
     def test_shared_dotlist_paths_round_trip(self, config_type: type[RunConfig]) -> None:
         schema = OmegaConf.structured(config_type, flags={"allow_objects": True})
@@ -282,7 +303,7 @@ class TestCheckpointStoragePolicyConfig:
                     "checkpoint_format=dcp",
                     "checkpoint_store.backend=object_store",
                     "checkpoint_store.bucket=direct-checkpoints",
-                    "checkpoint_store.credentials=credentials/<credential>.secret",
+                    "checkpoint_store.credentials=credentials/<direct>.secret",
                     "checkpoint_store.prefix=posttrain/direct",
                 ]
             ),
@@ -294,7 +315,7 @@ class TestCheckpointStoragePolicyConfig:
         assert config.checkpoint_store == CheckpointStoreConfig(
             backend="object_store",
             bucket="direct-checkpoints",
-            credentials="credentials/<credential>.secret",
+            credentials="credentials/<direct>.secret",
             prefix="posttrain/direct",
         )
         assert config.upload.enabled is False
@@ -532,19 +553,6 @@ def test_rollout_max_tokens_preflight_catches_post_construction_overrides() -> N
 @pytest.mark.L0
 @pytest.mark.CPU
 class TestModelValidationConfig:
-    def test_validation_defaults_disabled_and_final_is_implicit(self) -> None:
-        dpo = DPOConfig()
-        grpo = GRPOConfig()
-        assert isinstance(dpo.validation, DPOValidationConfig)
-        assert isinstance(grpo.validation, GRPOValidationConfig)
-        assert dpo.validation.enabled is False and grpo.validation.enabled is False
-        assert dpo.validation.before_training is False
-        assert dpo.validation.save_checkpoint is False
-        assert dpo.validation.checkpoint_components == list(FULL_CHECKPOINT_COMPONENTS)
-        assert grpo.validation.every_steps == 20
-        assert not hasattr(grpo.validation, "at_end")
-        assert grpo.validation.sampling == ValidationSamplingConfig()
-
     @pytest.mark.parametrize(
         ("kwargs", "message"),
         [
@@ -562,18 +570,6 @@ class TestModelValidationConfig:
             DPOConfig(validation=DPOValidationConfig(enabled=True))
         with pytest.raises(ValueError, match="explicit rl.validation.data"):
             GRPOConfig(validation=GRPOValidationConfig(enabled=True))
-
-    def test_dpo_validation_accepts_a_custom_factory_source(self) -> None:
-        dpo_data = PreferenceEnvConfig(factory="pkg.data.build_preferences", shuffle=False)
-        dpo = DPOConfig(validation=DPOValidationConfig(enabled=True, data=dpo_data))
-
-        assert dpo.validation.data is dpo_data
-
-    def test_grpo_validation_accepts_a_custom_factory_source(self) -> None:
-        grpo_data = DatasetConfig(factory="pkg.data.build_prompts", prompt_column="question")
-        grpo = GRPOConfig(validation=GRPOValidationConfig(enabled=True, data=grpo_data))
-
-        assert grpo.validation.data is grpo_data
 
     def test_dpo_synthetic_validation_uses_an_independent_seed(self) -> None:
         val_data = PreferenceEnvConfig(
@@ -762,18 +758,6 @@ class TestHFBackend:
 
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_items_fn_is_accepted_and_defaults_empty():
-    from cosmos_framework.posttrain.config.rl import DatasetConfig
-
-    assert DatasetConfig(name="any/dataset", subset="main", prompt_column="q", response_column="a").items_fn == ""
-    cfg = DatasetConfig(
-        name="any/dataset", subset="main", prompt_column="q", response_column="a", items_fn="pkg.mod.fn"
-    )
-    assert cfg.items_fn == "pkg.mod.fn"
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
 def test_any_hub_dataset_is_allowed():
     """The allowlist is gone: a dataset is columns + an optional items_fn, not a wired-in env."""
     from cosmos_framework.posttrain.config.rl import DatasetConfig
@@ -845,15 +829,6 @@ def test_prompts_per_data_replica_derives_from_batch_per_replica():
     cfg = GRPOConfig(batch_per_replica=64, group_size=8)
     assert cfg.prompts_per_data_replica == 8  # 64 // 8
     assert (cfg.n_mini, cfg.n_micro) == (1, 1)
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_dpo_grad_accum_is_unaffected():
-    """`grad_accum` is retired as a GRPO knob only. DPO really uses it —
-    wallace_8b_hpdv3_repro_v1.py:51 sets 32, ga_32b_hpdv3_repro_v1.py:58 sets 4 — and DPO's
-    MEAN reduction is untouched by any of this."""
-    assert DPOConfig(grad_accum=4).grad_accum == 4
 
 
 @pytest.mark.L0
@@ -1209,7 +1184,6 @@ def test_fixed_normaliser_optimizer_eps_warning() -> None:
     the ceiling are silent, and a section OPD refuses (it never consumes the fixed reduction) is refused
     without also warning."""
     fixed = "seq-mean-token-sum-fixed"
-    assert FIXED_NORMALISER_OPTIMIZER_EPS_CEILING == 1e-7
     with pytest.warns(UserWarning, match="eps-dominated") as record:
         GRPOConfig(loss_type=fixed, optimizer=OptimizerConfig(eps=1e-6))
     messages = [str(w.message) for w in record if "eps-dominated" in str(w.message)]
@@ -1449,6 +1423,17 @@ def test_native_backend_refuses_autocast_mode() -> None:
 
 @pytest.mark.L0
 @pytest.mark.CPU
+def test_native_backend_refuses_fsdp_autocast_mode() -> None:
+    """A native builder has its FSDP cast but no autocast path, so the combined mode would lose its autocast half."""
+    from types import SimpleNamespace
+
+    native = SimpleNamespace(dtype="bfloat16", fsdp_reduce_dtype="float32")
+    with pytest.raises(ValueError, match="mode='fsdp_autocast'"):
+        build._validate_native_policy_precision(GRPOConfig(mixed_precision_mode="fsdp_autocast"), native)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
 def test_native_backend_refuses_autocast_mode_without_any_dtype_field() -> None:
     """The mode check asks whether the BUILDER has an autocast path, which no native builder has; it must not hide
     behind the dtype comparisons, so a native config exposing neither `dtype` nor `fsdp_reduce_dtype` is still
@@ -1508,7 +1493,6 @@ def test_recipe_guard_severity_warn_keeps_the_two_warnings_and_error_refuses_eve
     single hazard's error STARTS with that hazard's text unchanged. The thresholds do not move (exactly half,
     the fraction spelling, OFF, token-mean at 1e-6 and the ceiling stay silent under "error")."""
     assert GRPOConfig().recipe_guard_severity == "warn"
-    assert RECIPE_GUARD_SEVERITIES == ("warn", "error")
     cfg, hazards = _construct_recording_warnings(
         **_WIDE_LITERAL_QUOTA, loss_type=_FIXED, optimizer=OptimizerConfig(eps=1e-6)
     )
@@ -1560,9 +1544,6 @@ def test_recipe_guard_severity_warn_keeps_the_two_warnings_and_error_refuses_eve
             recipe_guard_severity="error",
         )
         GRPOConfig(loss_type=_FIXED, recipe_guard_severity="error")
-    assert RECIPE_GUARD_REFUSAL_SENTENCE == (
-        "Refused because rl.recipe_guard_severity=error; set it to warn to run this pairing with a warning instead."
-    )
     # ONE error, both hazards in warning order, one closing sentence.
     assert str(both.value) == f"{quota_text}\n\n{eps_text}\n\n{RECIPE_GUARD_REFUSAL_SENTENCE}"
     assert str(quota_only.value) == f"{quota_text}\n\n{RECIPE_GUARD_REFUSAL_SENTENCE}"

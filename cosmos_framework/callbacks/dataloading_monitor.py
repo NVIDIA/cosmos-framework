@@ -8,7 +8,11 @@ from typing import Any
 import psutil
 import torch
 import torch.distributed as dist
-import wandb
+
+try:
+    import wandb
+except ImportError:
+    wandb = None  # type: ignore[assignment]
 
 from cosmos_framework.callbacks.base import Callback
 from cosmos_framework.parallelism import context as distributed
@@ -502,7 +506,8 @@ class DetailedDataLoadingSpeedMonitor(Callback):
         Section 1 – dl_worker_batch_time/
             Every individual batch time from every worker from every rank, all
             thrown into one pool. One data point = one batch produced by one
-            worker at one step. Computes p50/p90/p99/max/mean of that pool.
+            worker at one step. Reports max and mean, plus p50/p90/p99 when
+            the pool fits within PyTorch's float32 quantile limit.
             Answers: What is the tail latency to produce a batch?
 
         Section 2 – dl_worker_balance_per_dataset/
@@ -537,8 +542,9 @@ class DetailedDataLoadingSpeedMonitor(Callback):
         # Section 1: global batch time percentiles
         _BATCH_PREFIX = "dl_worker_batch_time"
         if all_bt.numel() > 0:
-            for pval, pname in zip(_PERCENTILES, _PNAMES):
-                wandb_info[f"{_BATCH_PREFIX}/{pname}"] = all_bt.quantile(pval).item()
+            if all_bt.numel() <= 2**24:  # Largest input torch.quantile accepts for float32.
+                for pval, pname in zip(_PERCENTILES, _PNAMES):
+                    wandb_info[f"{_BATCH_PREFIX}/{pname}"] = all_bt.quantile(pval).item()
             wandb_info[f"{_BATCH_PREFIX}/max"] = all_bt.max().item()
             wandb_info[f"{_BATCH_PREFIX}/mean"] = all_bt.mean().item()
 

@@ -141,7 +141,11 @@ ENTROPY_EPSILON = 1e-9
 from typing import TYPE_CHECKING
 
 import torch
-import wandb
+
+try:
+    import wandb
+except ImportError:
+    wandb = None  # type: ignore[assignment]
 from torch.distributed.tensor import DTensor, Partial
 
 from cosmos_framework.callbacks.every_n import EveryN

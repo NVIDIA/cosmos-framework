@@ -5,15 +5,18 @@
 Delete this module once vLLM accepts canonical checkpoint-format updates directly. Until then it
 owns the vLLM-version-specific mechanics needed by the rollout weight sink: live-model application,
 receive-buffer ownership for deferred MoE reloads, the official routed-expert reload lifecycle, the
-live routed-expert layout (``VllmMoeLayout``), and the packed-QKV live-weight witness. The rollout
-body keeps only sync transaction orchestration.
+live routed-expert layout (``VllmMoeLayout``), the packed-QKV live-weight witness, and the reload of
+a frozen speculative draft model from its checkpoint. The rollout body keeps only sync transaction
+orchestration.
 
 This module is intentionally internal and has no registry or public backend-selection surface.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import glob
+import os
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -22,6 +25,7 @@ import torch
 
 from cosmos_framework.posttrain.comm.weight_digest import tensor_digest_metadata
 from cosmos_framework.posttrain.comm.weight_transfer import WeightWitnessSpec
+from cosmos_framework.posttrain.config.speculative import WEIGHTLESS_SPECULATIVE_METHODS
 
 # Module-level callables keep the vLLM compatibility boundary explicit and work with both the V1
 # in-process client used by Posttrain and the V0 direct-model fallback below.
@@ -172,11 +176,13 @@ def _vllm_load_weights(
         named: list of ``(hf_name, full_tensor)`` pairs; vLLM slices each into this rank's TP shard.
 
     Returns:
-        Set of ENGINE param names actually loaded (post fusion mapping), or ``None`` if the engine's
-        ``load_weights`` doesn't report them — the coverage-check input.
+        Loader-reported parameter names (post fusion mapping), or ``None`` if the engine does not
+        report them. The rollout resolves checkpoint-container names onto its live MoE layout
+        before coverage accounting; vLLM 0.29's MoERunner omits the routed-expert child prefix.
     """
     # vLLM maps each (name, full tensor) → its param and slices per TP rank; returns the set of
-    # ENGINE param names it actually loaded (post fusion mapping) — the coverage-check input.
+    # parameter names it actually loaded (post fusion mapping) — the coverage-check input, with
+    # routed-expert container names resolved by the rollout as described above.
     return model.load_weights(_owned_checkpoint_weights(named))
 
 
@@ -316,3 +322,102 @@ def _vllm_initialize_weight_broadcast(model: Any, spec: Any) -> None:
     from cosmos_framework.posttrain.comm.weight_broadcast import initialize_replica_broadcast
 
     initialize_replica_broadcast(model, spec)
+
+
+_WEIGHTLESS_SPECULATIVE_METHODS = WEIGHTLESS_SPECULATIVE_METHODS
+
+
+def _vllm_reloadable_draft_checkpoint(speculative_config: Any) -> str | None:
+    """The checkpoint a level-2 wake reloads the speculative draft from, or None when there is no draft.
+
+    ``speculative_config`` is the engine's resolved ``SpeculativeConfig`` (``llm_engine.vllm_config``),
+    which also names drafts vLLM infers without a configured ``model``. Refuses drafts that
+    `_vllm_reload_draft_weights` cannot restore after a level-2 sleep discarded them:
+
+    - a draft inside the target checkpoint (``method=mtp``, or ``dspark`` without ``model``, which vLLM
+      resolves to the target's path): the weight sync writes only the target's weights;
+    - a quantized or MLA draft: vLLM converts their checkpoint tensors after loading (requantization,
+      MLA weight absorption), which a direct ``load_weights`` into the live module does not repeat.
+    """
+    if speculative_config is None or speculative_config.method in _WEIGHTLESS_SPECULATIVE_METHODS:
+        return None
+    draft = speculative_config.draft_model_config
+    target = speculative_config.target_model_config
+    if draft.model in {target.model, target.model_weights}:
+        raise ValueError(
+            f"rollout.speculative_config (method={speculative_config.method!r}) uses draft weights from the target "
+            f"checkpoint {draft.model!r}; sleep_level=2 discards them and the weight sync does not restore them. "
+            "Use sleep_level=1, or set speculative_config.model to a separate draft checkpoint"
+        )
+    if draft.quantization is not None or draft.use_mla:
+        raise ValueError(
+            f"rollout.speculative_config.model {draft.model!r} is a quantized or MLA draft "
+            f"(quantization={draft.quantization!r}, use_mla={draft.use_mla}); its reload after a level-2 wake "
+            "would skip vLLM's post-load weight processing. Use sleep_level=1 or an unquantized non-MLA draft"
+        )
+    return str(draft.model)
+
+
+def _draft_checkpoint_files(path: str) -> list[str]:
+    """The draft checkpoint files a level-2 wake reloads from ``path``; refuses a draft that reload cannot restore.
+
+    The reload reads only top-level ``*.safetensors`` files and loads them directly into the live draft module,
+    so it refuses a directory without them (e.g. only ``pytorch_model.bin``) and a draft with routed-expert
+    tensors: vLLM repacks routed experts into backend kernel layouts after loading, which a direct load does
+    not repeat. Reads only the safetensors headers.
+    """
+    from safetensors import safe_open
+
+    files = sorted(glob.glob(os.path.join(path, "*.safetensors")))
+    if not files:
+        raise ValueError(
+            f"speculative draft directory {path!r} holds no top-level *.safetensors files, the only format its "
+            "level-2 reload reads; convert the draft to safetensors or use sleep_level=1"
+        )
+    for file in files:
+        with safe_open(file, framework="pt") as checkpoint:
+            expert = next((name for name in checkpoint.keys() if "experts" in name.split(".")), None)
+        if expert is not None:
+            raise ValueError(
+                f"speculative draft {path!r} has routed-expert tensors ({expert!r} in {file!r}); its level-2 reload "
+                "loads the checkpoint directly and would skip vLLM's post-load expert repacking. Use sleep_level=1"
+            )
+    return files
+
+
+def _vllm_reload_draft_weights(worker: Any) -> int:
+    """Load the speculative draft model's checkpoint into one vLLM worker's live draft module.
+
+    Runs through ``LLM.collective_rpc`` on each worker. The draft has no trainer-side copy, so the
+    weight sync never writes it; its checkpoint is the only source after a level-2 sleep discarded
+    its weights. The draft must have been built from its checkpoint (``load_format=auto``): only then
+    does vLLM keep the draft's own embedding and LM head instead of aliasing the target's, which
+    this load would otherwise overwrite. Returns the number of tensors loaded, or 0 when the worker
+    has no draft module.
+    """
+    get_draft_model = getattr(worker, "get_draft_model", None)
+    draft = get_draft_model() if get_draft_model is not None else None
+    if draft is None:
+        return 0
+    path = worker.vllm_config.speculative_config.draft_model_config.model
+    files = _draft_checkpoint_files(path)
+    # The live module is the authority: a routed-expert layer whose checkpoint names escaped the header check.
+    routed = _vllm_routed_expert_owner_names(draft)
+    if routed:
+        raise ValueError(
+            f"speculative draft {path!r} has routed-expert modules ({routed[0]!r}); its level-2 reload would skip "
+            "vLLM's post-load expert repacking. Use sleep_level=1"
+        )
+    from vllm.model_executor.model_loader.weight_utils import safetensors_weights_iterator
+
+    loaded = 0
+
+    def counted() -> Iterator[tuple[str, torch.Tensor]]:
+        nonlocal loaded
+        for name, tensor in safetensors_weights_iterator(files, use_tqdm_on_load=False):
+            loaded += 1
+            yield name, tensor
+
+    with torch.no_grad():
+        draft.load_weights(counted())
+    return loaded

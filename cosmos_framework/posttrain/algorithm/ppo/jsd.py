@@ -540,18 +540,36 @@ def topk_residual_jsd(
     if bool(duplicates.any().item()):
         raise ValueError("support_ids must be unique along the final dimension")
 
+    coarse_policy_logs = _coarse_policy_log_probs(policy_logits, ids, temperature=temperature)
+    return topk_residual_jsd_from_logs(
+        coarse_policy_logs, reference_support_probs, reference_residual_mass, beta, vocabulary_size=vocabulary_size
+    )
+
+
+def topk_residual_jsd_from_logs(
+    coarse_policy_logs: torch.Tensor,
+    reference_support_probs: torch.Tensor,
+    reference_residual_mass: torch.Tensor,
+    beta: float,
+    *,
+    vocabulary_size: int,
+) -> torch.Tensor:
+    """Score a detached target against precomputed support and complement log masses."""
+    prefix = tuple(coarse_policy_logs.shape[:-1])
+    support_size = coarse_policy_logs.shape[-1] - 1
+    support_shape = prefix + (support_size,)
     if not reference_support_probs.is_floating_point() or not reference_residual_mass.is_floating_point():
         raise TypeError("reference_support_probs and reference_residual_mass must be floating point")
     reference_input = reference_support_probs.detach().to(
-        device=policy_logits.device,
+        device=coarse_policy_logs.device,
         dtype=torch.float64,
     )  # [...,K]
     reference_support = _broadcast_to(reference_input, support_shape, "reference_support_probs")  # [...,K]
     residual_input = reference_residual_mass.detach().to(
-        device=policy_logits.device,
+        device=coarse_policy_logs.device,
         dtype=torch.float64,
     )  # [...] or [...,1]
-    if residual_input.ndim == policy_logits.ndim and residual_input.shape[-1] == 1:
+    if residual_input.ndim == coarse_policy_logs.ndim and residual_input.shape[-1] == 1:
         residual_input = residual_input.squeeze(-1)  # [...]
     reference_residual = _broadcast_to(residual_input, prefix, "reference_residual_mass")  # [...]
     validate_finite(reference_support, "reference_support_probs")
@@ -579,12 +597,10 @@ def topk_residual_jsd(
         (normalized_reference_support, normalized_reference_residual.unsqueeze(-1)),
         dim=-1,
     )  # [...,K+1]
-    coarse_policy_logs = _coarse_policy_log_probs(policy_logits, ids, temperature=temperature)  # [...,K+1]
     divergence_work = _generalized_jsd_from_log_policy(  # [...]
         coarse_policy_logs,
         coarse_reference,
         beta,
         "normalized",
     )
-    result_dtype = torch.float64 if policy_logits.dtype == torch.float64 else torch.float32
-    return divergence_work.to(dtype=result_dtype)  # [...]
+    return divergence_work.to(dtype=coarse_policy_logs.dtype)  # [...]

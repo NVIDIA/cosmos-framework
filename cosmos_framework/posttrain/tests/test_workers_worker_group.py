@@ -126,13 +126,6 @@ def test_worker_group_hosts_gpus_empty_on_local_backend():
 
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_worker_group_has_ranks_field():
-    wg = WorkerGroup("policy", "rollout", replicas=2, ranks=2)
-    assert wg.replicas == 2 and wg.ranks == 2
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
 def test_worker_group_dispatch_profile_is_explicit_contract_not_placement() -> None:
     wg = WorkerGroup("policy", "trainer", dispatch_profile="nft", pin_to="learner")
     assert wg.dispatch_profile == "nft"

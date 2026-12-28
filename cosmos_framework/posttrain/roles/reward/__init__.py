@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """roles.reward — reward WG body variants. `worker` (in-process);
 an external reward service (body=(b)) drops in as a sibling."""
 

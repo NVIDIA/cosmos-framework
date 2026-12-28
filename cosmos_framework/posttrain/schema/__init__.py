@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """Unified sample/trajectory and metric schemas."""
 
 from cosmos_framework.posttrain.schema.metrics import (
@@ -35,6 +34,8 @@ from cosmos_framework.posttrain.schema.trajectory import (
     EnvironmentFeedback,
     ObsBundle,
     Preference,
+    RecordedSegment,
+    RecordedSFTTarget,
     SampleSource,
     SFTTarget,
     Status,
@@ -72,6 +73,8 @@ __all__ = [
     "Moments",
     "ObsBundle",
     "Preference",
+    "RecordedSegment",
+    "RecordedSFTTarget",
     "Reduction",
     "SampleSource",
     "SFTTarget",

@@ -9,7 +9,11 @@ import tempfile
 from typing import TYPE_CHECKING, Literal
 
 import torch
-import wandb
+
+try:
+    import wandb
+except ImportError:
+    wandb = None  # type: ignore[assignment]
 from einops import rearrange
 
 if TYPE_CHECKING:

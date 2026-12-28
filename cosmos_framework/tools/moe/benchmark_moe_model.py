@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
-"""Measure full-depth Cosmos 3.5 denoising forwards with persistent MoE buffers.
+"""Measure full-depth Cosmos MoE denoising forwards with persistent MoE buffers.
 
 Random BF16 weights; production Cosmos3VFMNetwork, router, attention, shared
 experts, text-KV cache, and input/output projections. Text prefill, initialization,
@@ -52,8 +52,8 @@ from cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe import (
     AuxLossFreeLoadBalancingConfig,
     CosineRouterConfig,
 )
+from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.contracts import MoEBackendConfig
 from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.interface import (
-    MoEBackendConfig,
     MoEExperts,
     configure_moe,
 )

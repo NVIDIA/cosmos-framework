@@ -6,11 +6,14 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import os
 import shutil
 import struct
 import sys
 from collections.abc import Iterator
+from contextlib import nullcontext
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -24,6 +27,8 @@ from cosmos_framework.checkpoint.formats.diffusers_export import (
     REASONER_AUDIO_SUBFOLDER,
     export_reasoner_audio,
 )
+from cosmos_framework.checkpoint.loading import sanitize_uri
+from cosmos_framework.checkpoint.tokenizer_lidar import resolve_artifact_path
 from cosmos_framework.configs.core.serialization import (
     deserialize_config_dict,
     serialize_config_dict,
@@ -242,6 +247,8 @@ def _converter_namespace() -> dict[str, Any]:
     source = Path(__file__).with_name("convert_model_to_diffusers.py")
     names = {
         "convert_model_to_diffusers",
+        "_local_tokenizer_file",
+        "_prepare_tokenizers",
         "_is_edge_model_config",
         "_refuse_existing_weights",
         "_copy_bundled_lidar_vae",
@@ -260,10 +267,15 @@ def _converter_namespace() -> dict[str, Any]:
     namespace = {
         "Any": Any,
         "Path": Path,
+        "TemporaryDirectory": TemporaryDirectory,
+        "nullcontext": nullcontext,
         "pydantic": pydantic,
         "json": json,
+        "os": os,
         "shutil": shutil,
         "struct": struct,
+        "resolve_artifact_path": resolve_artifact_path,
+        "sanitize_uri": sanitize_uri,
         "log": Mock(),
         "register_checkpoints": lambda: None,
         "_initialize_distributed_conversion": lambda _: (0, 1),
@@ -280,6 +292,7 @@ def _converter_namespace() -> dict[str, Any]:
         "LIDAR_VAE_WEIGHTS": LIDAR_VAE_WEIGHTS,
         "RADAR_VAE_SUBFOLDER": RADAR_VAE_SUBFOLDER,
         "RADAR_VAE_WEIGHTS": RADAR_VAE_WEIGHTS,
+        "export_lidar_vae": lidar_vae_export.export_lidar_vae,
         "validate_lidar_vae": validate_lidar_vae,
         "validate_lidar_vae_destination": validate_lidar_vae_destination,
         "carry_exported_caption_metadata": carry_exported_caption_metadata,
@@ -293,6 +306,72 @@ def _converter_namespace() -> dict[str, Any]:
     exec(compile(tree, str(source), "exec"), namespace)
     namespace["SafetensorsIndex"].model_rebuild(_types_namespace=namespace)
     return namespace
+
+
+@pytest.mark.parametrize(
+    ("internal", "credential", "error"),
+    [
+        pytest.param(False, "tokenizer.secret", None, id="public"),
+        pytest.param(True, None, None, id="no-credential"),
+        pytest.param(True, "tokenizer.secret", FileNotFoundError, id="missing-file"),
+        pytest.param(True, "tokenizer.secret", ValueError, id="missing-env"),
+        pytest.param(True, "tokenizer.secret", RuntimeError, id="denied"),
+    ],
+)
+def test_conversion_uses_hf_mirrors_when_s3_is_unavailable(
+    tmp_path: Path, internal: bool, credential: str | None, error: type[Exception] | None
+) -> None:
+    namespace = _converter_namespace()
+    namespace["INTERNAL"] = internal
+    copy = Mock(side_effect=error)
+    namespace["easy_io"] = SimpleNamespace(copyfile_to_local=copy)
+    sound_path = tmp_path / "diffusion_pytorch_model.safetensors"
+    sound_config = tmp_path / "config.json"
+    sound_path.touch()
+    sound_config.touch()
+    lookup = Mock(return_value=SimpleNamespace(hf=SimpleNamespace(download=lambda: tmp_path)))
+    namespace["CheckpointConfig"] = SimpleNamespace(maybe_from_uri=lookup)
+    storage = {"bucket_name": "bucket", "object_store_credential_path_pretrained": credential}
+    sources = {
+        "tokenizer": {**storage, "vae_path": "pretrained/tokenizers/video/wan2pt2/Wan2.2_VAE.pth"},
+        "sound_tokenizer": {**storage, "avae_path": "s3://bucket/pretrained/tokenizers/audio/avae/model_unwrap.ckpt"},
+    }
+
+    paths = namespace["_prepare_tokenizers"](sources, {**sources, "sound_gen": True}, str(tmp_path))
+
+    assert paths == (None, sound_path, sound_config)
+    lookup.assert_called_once_with("s3://bucket/pretrained/tokenizers/audio/avae")
+    assert copy.call_count == (2 if error else 0)
+
+
+@pytest.mark.parametrize("source", ["local", "hf", "s3"])
+def test_conversion_resolves_configured_tokenizer(tmp_path: Path, source: str) -> None:
+    namespace = _converter_namespace()
+    namespace["INTERNAL"] = source == "s3"
+    video_path = tmp_path / "Wan2.2_VAE.pth"
+    video_path.touch()
+    copy = Mock(return_value=video_path)
+    download = Mock(return_value=video_path)
+    namespace["easy_io"] = SimpleNamespace(copyfile_to_local=copy)
+    namespace["_download_hf_checkpoint"] = download
+    vae_path = {
+        "local": str(video_path),
+        "hf": "hf://org/repo/Wan2.2_VAE.pth",
+        "s3": video_path.name,
+    }[source]
+    tokenizer = {
+        "vae_path": vae_path,
+        "bucket_name": "training-bucket",
+        "object_store_credential_path_pretrained": "tokenizer.secret",
+    }
+
+    assert namespace["_prepare_tokenizers"]({"tokenizer": tokenizer}, {"sound_gen": False}, str(tmp_path)) == (
+        video_path,
+        None,
+        None,
+    )
+    assert download.call_count == (1 if source == "hf" else 0)
+    assert copy.call_count == (1 if source == "s3" else 0)
 
 
 @pytest.mark.parametrize("layer_module", ["Qwen3VLTextMoTDecoderLayer", "Qwen3VLMoeTextMoTDecoderLayer"])
@@ -320,7 +399,10 @@ def _conversion(
     *,
     config_only: bool = False,
     carry_lidar_vae: bool = False,
+    direct_dcp: bool = False,
     radar_config: dict[str, Any] | None = None,
+    tokenizer_sources: dict[str, Any] | None = None,
+    sensor_tokenizer_sources: dict[str, Any] | None = None,
 ) -> tuple[Any, Mock]:
     source.mkdir(parents=True, exist_ok=True)
     training = _training_config()
@@ -365,15 +447,55 @@ def _conversion(
         },
         source / "config.json",
     )
-    (source / "checkpoint.json").write_text("{}")
+    checkpoint_path = source
     vlm = source.parent / "vlm"
     vlm.mkdir(exist_ok=True)
     (vlm / "config.json").write_text("{}")
+    checkpoint_metadata = {}
+    if direct_dcp:
+        checkpoint_path = source.parent / "dcp"
+        checkpoint_path.mkdir()
+        (checkpoint_path / ".metadata").touch()
+        checkpoint_metadata = {"checkpoint_path": str(checkpoint_path), "use_ema_weights": False}
+        (source / "deployment_source.json").write_text(
+            json.dumps(
+                {
+                    "checkpoint_path": str(checkpoint_path),
+                    "exclude_reasoner_weights_from_checkpoint": True,
+                    "reasoner_checkpoint_path": str(vlm),
+                    **({"tokenizer_sources": tokenizer_sources} if tokenizer_sources is not None else {}),
+                    **(
+                        {"sensor_tokenizer_sources": sensor_tokenizer_sources}
+                        if sensor_tokenizer_sources is not None
+                        else {}
+                    ),
+                }
+            )
+        )
+    (source / "checkpoint.json").write_text(json.dumps(checkpoint_metadata))
     namespace = _converter_namespace()
+    namespace["_prepare_tokenizers"] = lambda *_: (None, None, None)
     namespace["load_model_config_from_hf_config"] = lambda _: model_dict
     namespace["CheckpointDirHf"] = lambda **_: SimpleNamespace(include=("*.json",), download=lambda: vlm)
+    if direct_dcp:
+        namespace["CheckpointDirHf"] = Mock(side_effect=AssertionError("use the Reasoner recorded in Phase 1"))
+    if tokenizer_sources is not None:
+        namespace["_load_training_config_with_experiment_discovery"] = Mock(
+            side_effect=AssertionError("Tokenizer resolution must not reload the experiment config")
+        )
+
+        def prepare_tokenizers(sources: dict[str, Any], *_: Any) -> tuple[Path | None, None, None]:
+            assert sources == tokenizer_sources
+            video_path = Path(sources["tokenizer"]["vae_path"]) if "tokenizer" in sources else None
+            return video_path, None, None
+
+        namespace["_prepare_tokenizers"] = prepare_tokenizers
 
     def convert(args: Any, **kwargs: Any) -> None:
+        if kwargs.get("prepare_tokenizers") is not None:
+            backend.tokenizer_paths = kwargs["prepare_tokenizers"]()
+        for export_sensor_vae in kwargs.get("sensor_vae_exports", ()):
+            export_sensor_vae()
         transformer = Path(args.output) / "transformer"
         transformer.mkdir()
         (transformer / "config.json").write_text("{}")
@@ -402,8 +524,9 @@ def _conversion(
     monkeypatch.setattr(tools_export, "_convert_model_to_diffusers", inner, raising=False)
     checkpoint = SimpleNamespace(
         build_checkpoint=lambda **_: SimpleNamespace(
-            download_checkpoint=lambda: source,
-            config_file_type="file",
+            download_checkpoint=lambda: checkpoint_path,
+            config_file_type="module" if tokenizer_sources is not None else "file",
+            experiment="fixture",
             load_model_config_dict=lambda: model_dict,
         )
     )
@@ -417,6 +540,7 @@ def _conversion(
         repo_id=None,
         vlm_checkpoint_path=None,
         reasoner_checkpoint_cache_root=None,
+        deployment_metadata_dir=source if direct_dcp else None,
         max_load_size_gib=1.0,
         max_shard_size_gib=1.0,
     )
@@ -433,12 +557,24 @@ def test_conversion_carries_a_legacy_lidar_bundle(tmp_path: Path, monkeypatch: p
     assert (output / LIDAR_VAE_SUBFOLDER / LIDAR_VAE_WEIGHTS).read_bytes() == (bundle / LIDAR_VAE_WEIGHTS).read_bytes()
 
 
+@pytest.mark.parametrize(
+    "direct_dcp",
+    [
+        pytest.param(False, id="flat-hf"),
+    ],
+)
 def test_conversion_copies_vae_and_excludes_it_from_indexes(
-    artifact: tuple[Path, dict[str, Any]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    artifact: tuple[Path, dict[str, Any]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, direct_dcp: bool
 ) -> None:
     source, config = artifact
     output = tmp_path / "diffusers"
-    run, backend = _conversion(source, output, config, monkeypatch)
+    run, backend = _conversion(
+        source,
+        output,
+        config,
+        monkeypatch,
+        direct_dcp=direct_dcp,
+    )
     run()
     backend.assert_called_once()
     for name in ("config.json", LIDAR_VAE_WEIGHTS):

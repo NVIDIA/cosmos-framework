@@ -954,14 +954,15 @@ def test_prepare_video_zero_placeholder_frames_match_full_resize(
 
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_prepare_video_nonzero_tail_takes_full_path(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("real_frame", [1, 5, -1])
+def test_prepare_video_nonzero_tail_takes_full_path(monkeypatch: pytest.MonkeyPatch, real_frame: int) -> None:
     """A clip with a non-zero frame after the first resizes all frames and matches the full resize."""
     pipeline = ActionTransformPipeline()
     full_resize = pipeline.video_resize
     seen = _spy_video_resize(monkeypatch, pipeline)
 
     video = _zero_tail_video()
-    video[:, 5] = 1
+    video[:, real_frame] = 1  # [C,T,H,W]
     result, _ = pipeline._prepare_video({"video": video}, "256")
     expected = full_resize({"video": video.clone()}, "256")
     assert seen[0][1] == video.shape[1]

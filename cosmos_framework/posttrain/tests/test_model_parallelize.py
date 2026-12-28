@@ -106,6 +106,82 @@ def test_autocast_plan_wraps_without_casting_forward_inputs(tmp_path: Path) -> N
     )
 
 
+class _ObservingBlock(torch.nn.Module):
+    """Records, per forward, the dtype of its weight as the forward sees it (FSDP's all-gathered parameter), of its
+    input, and whether autocast is active."""
+
+    def __init__(self, n=16):
+        super().__init__()
+        self.lin = torch.nn.Linear(n, n, bias=False)
+        self.seen: list = []
+
+    def forward(self, x):
+        self.seen.append((self.lin.weight.dtype, x.dtype, torch.is_autocast_enabled("cpu")))
+        return self.lin(x)
+
+
+class _ObservedModel(torch.nn.Module):
+    def __init__(self, n=16):
+        super().__init__()
+        self.b1 = _ObservingBlock(n)
+        self.b2 = _ObservingBlock(n)
+
+    def forward(self, x):
+        return self.b2(self.b1(x))
+
+
+def _mode_delivery_worker(rank: int, world_size: int, rendezvous_path: str) -> None:
+    import torch.distributed as dist
+
+    from cosmos_framework.posttrain.model.parallel_dims import ParallelDims
+    from cosmos_framework.posttrain.model.precision import compute_context, fsdp_param_dtype
+    from cosmos_framework.posttrain.tests.helpers.distributed import init_gloo_process_group
+
+    init_gloo_process_group(rank, world_size, rendezvous_path)
+    try:
+        pd = ParallelDims(world_size=world_size, dp_shard=world_size)
+        pd.build_device_mesh("cpu")
+        bf16, fp32 = torch.bfloat16, torch.float32
+        expected = {  # (weight seen in forward, block input, autocast on)
+            "fsdp": (bf16, bf16, False),
+            "autocast": (fp32, fp32, True),
+            "fsdp_autocast": (bf16, bf16, True),
+        }
+        for mode, seen_by_b1 in expected.items():
+            torch.manual_seed(0)
+            model = _ObservedModel()  # fp32 storage
+            parallelize(model, ShardPlan((_ObservingBlock,), fsdp_param_dtype(mode, bf16), fp32), pd)
+            optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+            with compute_context(mode, bf16, "cpu"):
+                out = model(torch.ones(2, 16))
+            out.float().sum().backward()
+            optimizer.step()
+            assert model.b1.seen == [seen_by_b1], (mode, model.b1.seen)
+            # Storage, the reduced gradient and the Adam moments stay fp32 whatever the forward computed in.
+            for parameter in model.parameters():
+                assert parameter.dtype is fp32 and parameter.grad.dtype is fp32, mode
+                assert optimizer.state[parameter]["exp_avg"].dtype is fp32, mode
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_each_precision_mode_delivers_its_parameter_cast_and_autocast(tmp_path: Path) -> None:
+    """Through the production plan (`fsdp_param_dtype`), context (`compute_context`) and wrap (dp_shard=2, CPU gloo):
+    "fsdp" all-gathers bf16 weights and casts block inputs without autocast, "autocast" leaves weights and inputs in
+    fp32 under autocast, and "fsdp_autocast" does both."""
+    import torch.multiprocessing as mp
+
+    world_size = 2
+    mp.spawn(
+        _mode_delivery_worker,
+        args=(world_size, str(tmp_path / "mode-rendezvous")),
+        nprocs=world_size,
+        join=True,
+    )
+
+
 @pytest.mark.L1
 @pytest.mark.GPU
 def test_shards_blocks_to_dtensor():

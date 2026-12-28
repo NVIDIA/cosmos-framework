@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -16,12 +17,50 @@ torch = pytest.importorskip("torch")
 from cosmos_framework.posttrain.data.packer import BaseDataPacker
 from cosmos_framework.posttrain.data.packer.decoder_only_llm import shape_policy_input
 from cosmos_framework.posttrain.data.packer.qwen3_vl import Qwen3VLDataPacker, Qwen3VLPolicyInput
+from cosmos_framework.posttrain.roles.vllm_request import vllm_request_media_identity
 from cosmos_framework.posttrain.schema import ObsBundle, Transition
+from cosmos_framework.posttrain.tests.helpers.frame_video import frame_manifest
 
 
 class _TokenizerResult:
     def __init__(self, input_ids: list[int]) -> None:
         self.input_ids = input_ids
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_frozen_video_request_and_policy_share_verified_source_clock(tmp_path: Path) -> None:
+    manifest = frame_manifest(tmp_path)
+    obs = ObsBundle(
+        representations={
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [{"type": "video", "video": manifest}, {"type": "text", "text": "question"}],
+                }
+            ]
+        }
+    )
+    packer = _packer(processor=_Processor(video_t=2))
+    request = packer.get_rollout_input(obs)
+    video, metadata = request["multi_modal_data"]["video"][0]
+    assert video.shape == (2, 8, 8, 3)
+    assert metadata["frames_indices"] == [10, 12]
+    assert request["mm_processor_kwargs"]["do_sample_frames"] is False
+    identity = vllm_request_media_identity(request, context="test", require_all_content_uuids=True)
+    assert identity
+    processed = packer.get_policy_input(obs, [7])
+    assert list(processed.frozen_video_uuids) == request["multi_modal_uuids"]["video"]
+    kwargs = packer.processor.last_kwargs
+    assert kwargs["videos_kwargs"]["video_metadata"] == metadata
+    transition = Transition(obs=obs, action=[7], policy_info={"frozen_video_uuids": processed.frozen_video_uuids})
+    assert shape_policy_input(transition, packer).frozen_video_uuids == processed.frozen_video_uuids
+    transition.policy_info["frozen_video_uuids"] = ["changed"]
+    with pytest.raises(ValueError, match="delivered rollout observation"):
+        shape_policy_input(transition, packer)
+    manifest["format"] = "unknown"
+    with pytest.raises(ValueError, match="unsupported frozen"):
+        packer.get_rollout_input(obs)
 
 
 class _Tokenizer:
@@ -65,6 +104,7 @@ class _Processor:
         self.bad_image_patch_count = bad_image_patch_count
         self.video_t = video_t
         self.last_messages: list[dict[str, Any]] | None = None
+        self.last_kwargs: dict[str, Any] = {}
 
     def apply_chat_template(
         self,
@@ -78,6 +118,7 @@ class _Processor:
     ) -> Any:
         assert add_generation_prompt is True
         self.last_messages = messages
+        self.last_kwargs = _kwargs
         if not tokenize:
             return "<rendered>"
         assert return_dict is True and return_tensors == "pt"
@@ -118,6 +159,98 @@ class _Processor:
             )
             result["second_per_grid_ts"] = torch.ones(video_count, dtype=torch.float32)  # [N_vid]
         return result
+
+
+class _TokenReplacingVideoProcessor(_Processor):
+    """Native token-hook contract: only video_pad is replaced, preserving surrounding text."""
+
+    video_token: str = "<video>"
+    vision_start_token: str = "<vision_start>"
+    vision_end_token: str = "<vision_end>"
+
+    def __init__(self, *, wrapped: bool) -> None:
+        super().__init__(video_t=2)
+        self.wrapped = wrapped
+        self.received_text = ""
+        self.received_videos: Any = None
+
+    def replace_video_token(self) -> str:
+        return "<time><vision_start><video><video><vision_end>" * self.video_t
+
+    def apply_chat_template(self, messages: list[dict[str, Any]], **kwargs: Any) -> Any:
+        self.last_messages = messages
+        logical_video = (
+            self.vision_start_token + self.video_token + self.vision_end_token if self.wrapped else self.video_token
+        )
+        text = "<user>" + logical_video + "<question>"
+        if not kwargs["tokenize"]:
+            return text
+        return self(text=text, videos=[], return_tensors="pt", **kwargs.get("videos_kwargs", {}))
+
+    def __call__(self, *, text: str, videos: Any, return_tensors: str, **kwargs: Any) -> dict[str, torch.Tensor]:
+        assert self.last_messages is not None
+        result = super().apply_chat_template(
+            self.last_messages,
+            tokenize=True,
+            add_generation_prompt=True,
+            return_dict=True,
+            return_tensors=return_tensors,
+            **kwargs,
+        )
+        self.received_text = text
+        self.received_videos = videos
+        expanded = text.replace(self.video_token, self.replace_video_token())
+        vocabulary = {
+            "<user>": 10,
+            "<question>": 11,
+            "<time>": 12,
+            "<vision_start>": 90,
+            "<video>": 92,
+            "<vision_end>": 93,
+        }
+        ids = [vocabulary[token] for token in re.findall(r"<[^>]+>", expanded)]
+        result["input_ids"] = torch.tensor([ids], dtype=torch.long)  # [1,P]
+        result["attention_mask"] = torch.ones(1, len(ids), dtype=torch.bool)  # [1,P]
+        return result
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("wrapped", [True, False])
+def test_video_token_hook_normalizes_logical_placeholder_before_processing(tmp_path: Path, wrapped: bool) -> None:
+    processor = _TokenReplacingVideoProcessor(wrapped=wrapped)
+    packer = _packer(processor=processor)
+    obs = _video_obs(frame_manifest(tmp_path))
+    # Frozen manifests own sampling, so discard the opaque-video fixture's block override.
+    del obs.representations["messages"][0]["content"][0]["fps"]
+    request = packer.get_rollout_input(obs)
+    rollout_ids = [10, *([12, 90, 92, 92, 93] * processor.video_t), 11]
+    policy = packer.get_policy_input(obs, [7], prompt_ids=rollout_ids)
+    assert processor.received_text == "<user><video><question>"
+    if wrapped:
+        current_ids = [10, 90, *rollout_ids[1:-1], 93, 11]
+        current = packer.get_policy_input(obs, [7], prompt_ids=current_ids)
+        assert processor.received_text == "<user><vision_start><video><vision_end><question>"
+        assert current.input_ids == current_ids + [7]
+        assert current.frozen_video_uuids == policy.frozen_video_uuids
+        with pytest.raises(ValueError, match="stored rollout prompt_ids differ"):
+            packer.get_policy_input(obs, [7], prompt_ids=[1, *current_ids[1:]])
+    assert policy.input_ids == [*rollout_ids, 7]
+    assert policy.attention_mask == [True] * len(policy.input_ids)
+    assert policy.logprob_masks == [0] * (len(rollout_ids) - 1) + [1, 0]
+    assert processor.last_kwargs["videos_kwargs"] == {
+        "do_sample_frames": False,
+        "video_metadata": request["multi_modal_data"]["video"][0][1],
+    }
+    assert torch.equal(  # [T,H,W,3] exact decoded video reaches both processors
+        torch.from_numpy(processor.received_videos[0][0]),
+        torch.from_numpy(request["multi_modal_data"]["video"][0][0]),
+    )
+    assert policy.model_inputs["video_grid_thw"].tolist() == [[processor.video_t, 2, 4]]
+    assert policy.model_inputs["pixel_values_videos"].shape == (8 * processor.video_t, 3)
+    assert policy.frozen_video_uuids == tuple(request["multi_modal_uuids"]["video"])
+    with pytest.raises(ValueError, match="stored rollout prompt_ids differ"):
+        packer.get_policy_input(obs, [7], prompt_ids=[*rollout_ids[:-1], 13])
 
 
 def _config() -> SimpleNamespace:

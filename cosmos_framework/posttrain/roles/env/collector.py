@@ -64,6 +64,8 @@ _IDLE_POLL_MAX_S = 120.0
 class CollectorBody:
     """Runs work units on one cell, recording through a sink."""
 
+    _store: Any = None
+
     def __init__(
         self,
         *,
@@ -74,6 +76,7 @@ class CollectorBody:
         sink_options: dict | None = None,
         force_render: bool = True,
         render_every: int = 1,
+        store: dict | None = None,
     ) -> None:
         # SINK FIRST, AND THE ORDER IS LOAD-BEARING: the simulator is built with a flag read
         # off the sink, so the sink has to exist. `sink_wants_extrinsics` carries what
@@ -83,7 +86,13 @@ class CollectorBody:
         # is for the one case the declaration cannot express: forcing extrinsics on under a
         # dropping sink to time or debug their cost. Turning them OFF under a sink that
         # CONSUMES them is refused below rather than honoured.
-        self._sink = build_sink(sink, **(sink_options or {}))
+        # A campaign store is built HERE, in the process that runs the sink and the source --
+        # the simulator's own under the gateway -- and handed to both, so they share one store.
+        self._store = None if store is None else _build_store(**store)
+        sink_options = dict(sink_options or {})
+        if self._store is not None:
+            sink_options.setdefault("store", self._store)
+        self._sink = build_sink(sink, **sink_options)
         sim_options = dict(sim_options or {})
         wanted = sink_wants_extrinsics(self._sink)
         if "emit_extrinsics" in sim_options and wanted and not sim_options["emit_extrinsics"]:
@@ -243,11 +252,9 @@ class CollectorBody:
         # reads as "this cell finished its bin" to every consumer above it.
         if skipped:
             print(f"[collector] wall_s={wall_s} reached; {skipped} unit(s) not started", flush=True)
-        # `unit_faults` is a DISTINCT key and never a top-level `error`. `entrypoints/collect.py`
-        # does `if r.get("error"): errors.append(r); continue` and `live = [r for r in results
-        # if not r.get("error")]`, so one `error` key on a cell that DID return episodes drops
-        # every one of them from the census -- trading a silent eval failure for a silent
-        # collection one. Nor `unit_errors`, which is already an int on the pull path.
+        # `unit_faults` is a DISTINCT key and never a top-level `error`: a consumer that drops
+        # every result carrying `error` would also drop the episodes a faulted cell DID return.
+        # Nor `unit_errors`, which is already an int on the pull path.
         #
         # Why it exists at all: on this push path `run_unit` catches a fault into
         # `UnitResult.error` and the colocation reports DONE, so a failed eval unit is
@@ -341,22 +348,10 @@ class CollectorBody:
 
         plan = [_as_unit(u) for u in units]
         opts = dict(source_options or {})
-        sink_root = getattr(self._sink, "root", None)
-        if "root" in opts and sink_root is not None and os.path.abspath(opts["root"]) != os.path.abspath(sink_root):
-            raise ValueError(
-                f"source root {opts['root']!r} != sink root {sink_root!r}. The claim plane "
-                f"lives under the campaign root because `.done` attests to packages in it: "
-                f"split them and `already_landed` looks in one campaign for episodes claimed "
-                f"in another, so every re-dispatch re-runs work that is already on disk."
-            )
-        opts.setdefault("root", sink_root)
-        if opts["root"] is None:
-            raise ValueError(
-                f"no campaign root: sink {type(self._sink).__name__} exposes none and "
-                f"source_options carries none. `str(None)` would give every pod a claim "
-                f"directory called 'None' in its own container, so 40 pods would each claim "
-                f"and run the entire plan."
-            )
+        if self._store is not None:
+            opts.setdefault("store", self._store)
+        else:
+            self._bind_source_root(opts)
         src = build_source(source, units=plan, owner=self._owner, **opts)
 
         reserve_s = 60.0 * (
@@ -490,6 +485,25 @@ class CollectorBody:
             "gpu": self._sim.gpu_uuid(),
         }
 
+    def _bind_source_root(self, opts: dict) -> None:
+        """A directory source claims under the sink's campaign root, so `.done` attests to its packages."""
+        sink_root = getattr(self._sink, "root", None)
+        if "root" in opts and sink_root is not None and os.path.abspath(opts["root"]) != os.path.abspath(sink_root):
+            raise ValueError(
+                f"source root {opts['root']!r} != sink root {sink_root!r}. The claim plane "
+                f"lives under the campaign root because `.done` attests to packages in it: "
+                f"split them and `already_landed` looks in one campaign for episodes claimed "
+                f"in another, so every re-dispatch re-runs work that is already on disk."
+            )
+        opts.setdefault("root", sink_root)
+        if opts["root"] is None:
+            raise ValueError(
+                f"no campaign root: sink {type(self._sink).__name__} exposes none and "
+                f"source_options carries none. `str(None)` would give every pod a claim "
+                f"directory called 'None' in its own container, so 40 pods would each claim "
+                f"and run the entire plan."
+            )
+
     def _run_leased(self, lease: Lease, policy: Any, deadline_s: float | None) -> UnitResult:
         """One unit, with ``_heartbeat`` renewing every held lease while it runs.
 
@@ -585,27 +599,10 @@ class CollectorBody:
     def _retired_as(self, src: Any, lease: Lease, res: UnitResult) -> RetireDisposition:
         """Retire through the source and report what it DID.
 
-        The typed answer is authoritative. The counter fallback below is the migration
-        affordance described on ``UnitSource.complete``: a source written before this return
-        existed yields ``None``, and is read through the two counters it does publish rather
-        than being reported as completing everything.
-
-        **The fallback cannot distinguish all three answers, and that is the argument for the
-        return value rather than against the fallback.** ``revoked`` and ``incomplete`` are
-        separate attributes on ``DirLeaseSource``, so both are reachable by counter -- but only
-        because that one source happens to publish both. Any other implementation is read as
-        COMPLETED by default, which is the failure this return type removes.
+        Coerced through the enum because a disposition that crossed a JSON boundary arrives as
+        its string value; anything outside the enum raises rather than being guessed at.
         """
-        before_revoked = int(getattr(src, "revoked", 0))
-        before_incomplete = int(getattr(src, "incomplete", 0))
-        disposition = src.complete(lease, res)
-        if disposition is not None:
-            return RetireDisposition(disposition)
-        if int(getattr(src, "revoked", 0)) > before_revoked:
-            return RetireDisposition.REVOKED
-        if int(getattr(src, "incomplete", 0)) > before_incomplete:
-            return RetireDisposition.INCOMPLETE
-        return RetireDisposition.COMPLETED
+        return RetireDisposition(src.complete(lease, res))
 
     def _drop(self, lease: Lease) -> None:
         self._held = [ln for ln in self._held if ln.unit.unit_id != lease.unit.unit_id]
@@ -745,6 +742,12 @@ class CollectorBody:
         # teardown path's reach, and a lease we still believe we own is exactly what the
         # teardown has to hand back -- `abandon` on a lease someone else owns is a no-op,
         # because it only expires markers we created.
+
+
+def _build_store(**store: Any) -> Any:
+    from cosmos_framework.posttrain.roles.env.campaign_store import build_campaign_store
+
+    return build_campaign_store(**store)
 
 
 def _as_unit(raw: Any) -> WorkUnit:

@@ -1,77 +1,18 @@
 # Reasoner offline sequence packing
 
-This tool turns a cached Reasoner recipe into **segmented, length-exact sequence
-packs** that the packed Lance training loader consumes. It runs on CPU nodes and
-can start long before training: training may begin as soon as the first segments
-are published while later segments are still being prepared.
+This reference describes the structure of segmented Reasoner packs. Building
+and publishing packs from a Lance cache requires a separate preparation
+pipeline. The public checkout includes a CPU planning tool for estimating
+batch sizes. Run it at the repository root to compare candidate settings
+with synthetic lengths.
 
-The tool only reads the existing Lance cache. It assumes the recipe has already
-been exported to a local cache (`recipe_cache_manifest*.json`, row-index caches,
-`conversations.lance` and `media.shards`).
+```bash
+python -m cosmos_framework.tools.reasoner.packing_mbs_advisor --synthetic --num-steps 100 --mbs-grid 1,2,4
+```
 
-## Quick start (for people)
-
-You need:
-
-- the recipe's local Lance cache (its `recipe_cache_manifest*.json`);
-- your training settings: the experiment and overrides you will train with, a
-  local model directory and the container image file;
-- the pack length (for example `32768`) and your training topology:
-  `LOGICAL_DP,WORKERS,CP`, where `LOGICAL_DP = GPUs / CP` and `WORKERS` is the
-  number of dataloader workers.
-
-Then:
-
-1. **Plan once** on one CPU node ([step 1](#1-plan)). A full recipe takes a few minutes.
-2. **Run** the same `run` job on as many CPU nodes as you like ([step 2](#2-measure-and-pack)).
-   If a job stops, submit it again; it continues where it stopped.
-3. **Check progress** with `status` ([step 3](#3-monitor-and-publish)). Training can start as soon
-   as `<root>/schedules/<topology>/LATEST.json` exists. The validation set is measured and
-   packed first, so `<root>/schedules/<topology>/validation/LATEST.json` appears before it.
-4. **Train** with `data_setting.offline_pack_schedule_path=<schedule_path from LATEST.json>`
-   (the packed loader comes with the packed-training merge request).
-
-By default 1% of the recipe is held out as a validation set before packing
-([Train/validation split](#trainvalidation-split)); training packs never contain it.
-
-Good to know:
-
-- Keep the Lance cache. Training still reads the samples from it.
-- `Permission denied` on a shared cache: submit with that group as your primary
-  group, for example `sg <group> -c "sbatch job.sh"`.
-- Different settings (pack length, model, overrides, image, validation ratio or seed)?
-  Use a new `--root`. Never edit files inside a root.
-- Packs built before the validation split (or with another ratio or seed) cannot be
-  used with a validation set from a new plan; plan and pack again. The Lance cache is reused.
-
-## Instructions for agents
-
-Follow these rules when you run this tool for someone:
-
-1. **Ask, do not guess.** Before `plan`, confirm the recipe name, cache manifest
-   path, training overrides (experiment and `model.config.policy.backbone.model_name`),
-   container image file, pack length and every training topology (`LOGICAL_DP,WORKERS,CP`).
-2. **Use a clean checkout at a fixed commit**, inside the training container, with
-   `CONTAINER_IMAGE` exported. For real runs never pass `--allow-dirty-repo`,
-   `--streams` or `--max-draws-per-stream`.
-3. **Change preprocessing only through `data_setting.*` and `model.*` overrides.**
-   Keep the default `data_setting.offline_pack_text_media_shuffle_ratio` (0.01) unless
-   the user asks for the earlier no-swap behavior (`0`).
-4. **Set `--pack-count-multiple`** to a common multiple of `LOGICAL_DP * WORKERS`
-   for every topology (for example `8192` covers `1024,8,1` and `512,8,1`).
-   Keep the default `--validation-ratio 0.01` and `--split-seed` unless the user asks
-   otherwise; `--validation-ratio 0` disables the validation set.
-5. **Never delete, move or edit anything inside `--root`.** To resume, submit the
-   same command again.
-6. **On failures** (`status` lists them under `failed`), read the records in
-   `<root>/failures/`. For video decode timeouts, rerun with `--retry-failed` and
-   fewer `--workers`. Do not use `--exclude-persistent-timeouts` unless the user
-   agrees; it changes which samples are trained on.
-7. **Done** means `status` shows every segment with `"packed": true`, `"failed": []`,
-   and both `LATEST.json` files (training and `validation/`) have `"full_epoch": true`.
-   Report both `schedule_path`s, their `total_batches`, the `split_id`, the train and
-   validation sample counts (`status` → `split` and `accepted_samples_in_packed_segments`)
-   and the excluded rows by reason (`drop_reasons` in each segment's `PACKED.json`).
+The report estimates utilization. It does not write a training dataset.
+For real samples, replace `--synthetic` with `--lengths-file lengths.txt`
+and supply one token count per line.
 
 ## What is produced
 
@@ -253,98 +194,11 @@ checks, including artifact integrity and chat-template/model-file checks, remain
 in effect. Preprocessing failures still fail under the normal strict drop policy;
 these flags do not make a changed configuration equivalent to the old one.
 
-## Step by step
+## Reading a prepared catalog
 
-All commands run inside the training container from the repository root, with
-the same container image that training will use.
-
-### 1. Plan
-
-Pass the **training command's Hydra overrides** after `--`. They determine the
-processor, the length limits and every augmentor setting; packs are only valid for
-training that resolves the same augmentors. Packing builds its augmentors from
-`create_offline_pack_augmentor_config()` resolved against `data_setting.*` and
-`model.*`, so change preprocessing through those fields (for example
-`data_setting.custom_system_prompt=...`). Overrides that target a loader's
-`augmentor_config` are rejected, since packing would otherwise ignore them.
-
-```bash
-python -m cosmos_framework.datasets.generator.lance.cli_build_offline_packs plan \
-  --root /lustre/.../offline_packs/cosmos35_midtrain_run4_32k \
-  --recipe cosmos35_midtrain_1011_run4 \
-  --cache-manifest /lustre/.../cosmos35_midtrain_1011_run4_local_20261015/recipe_cache_manifest.lustre.json \
-  --context-budget 32768 --num-segments 64 --first-segment-weight 0.1 \
-  --pack-count-multiple 8192 \
-  -- experiment=pre_exp021_003_qwen3_vl_235b_a22b_instruct_vit2k8k_mbs1_flop3s \
-     data_setting.recipe_name=cosmos35_midtrain_1011_run4 \
-     model.config.policy.backbone.model_name=/lustre/.../Qwen3-VL-235B-A22B-Instruct-Nemo-Chat
-```
-
-- `--context-budget`: the packed sequence length.
-- `--num-segments` / `--first-segment-weight`: more segments let training start
-  earlier; a small first segment starts it sooner still. Keep segments at a few
-  million draws (for example 64 segments for the 153M-draw run4 recipe): packing and
-  its validation work on one whole segment at a time, using node memory and `/tmp`.
-- `--pack-count-multiple`: every segment's pack count is rounded up to this
-  multiple by splitting complete conversations into extra packs. Training consumes
-  one pack per logical data-parallel rank per step and needs complete worker
-  rounds, so it must be divisible by `logical_dp * dataloader_workers`, where
-  `logical_dp = WORLD_SIZE / context_parallel_size`. For example 1024 ranks, CP1
-  and 8 workers need a multiple of 8192.
-- `data_setting.offline_pack_text_media_shuffle_ratio`: probability of swapping a
-  user turn's media and text, as the ordinary loader does. The default `0.01` is
-  recommended for training; set `0` explicitly to reproduce packs built without the
-  swap (the earlier packed runs). The value is part of the packing contract, so
-  changing it needs a new plan under a new `--root`; the Lance cache is reused.
-- `model.config.policy.backbone.model_name` must be a local directory; its
-  tokenizer and processor files are hashed into the contract.
-- `--container-image` (default `$CONTAINER_IMAGE`) must be the image file that
-  training will run. Its file identity and the TorchCodec version are pinned in
-  the plan; every later step checks that it runs in the same environment.
-- Video streams get smaller measurement tasks (`--video-block-rows`); they are
-  recognized by `--video-stream-pattern` on the stream name and URL root.
-
-The plan step reads row-index metadata for every stream and writes the draw
-ledgers; for a large recipe give it a CPU node and `--threads 32`.
-
-### 2. Measure and pack
-
-Every node runs one `run`; workers claim measurement tasks atomically, so any
-number of nodes can join or restart at any time. With `--pack`, one node at a time
-seals and packs each segment once all of its measurements exist, replays a few
-packs to confirm their lengths, and publishes the requested topologies.
-
-```bash
-#!/bin/bash
-#SBATCH --partition=cpu --nodes=16 --ntasks-per-node=1 --cpus-per-task=64 --mem=0 --time=04:00:00
-export CONTAINER_IMAGE=/lustre/.../cosmos-framework_v12.0.0.sqsh   # the image training will run
-srun --container-image="$CONTAINER_IMAGE" --container-mounts=/lustre:/lustre \
-  --container-workdir="$REPO" \
-  python -m cosmos_framework.datasets.generator.lance.cli_build_offline_packs run \
-    --root "$ROOT" --workers 32 --pack --publish 1024,8,1
-```
-
-Export `CONTAINER_IMAGE` (the image file passed to `--container-image`) in the
-job: every `run` and `pack` refuses to start unless that image, the TorchCodec
-version, the code revision, the processor files and the resolved augmentors all
-match the plan. Re-submitting the same command resumes where it stopped. Workers refresh the
-claim of the task they are measuring; claims of stopped workers are released
-after `--stale-claim-minutes` and measured again by any worker. A packing error
-is logged and retried while measurement continues.
-
-Observed per-process measurement cost on GB200 CPU nodes is about 0.1–0.6 s per
-text row, 0.4 s per image row and several seconds per video row; video dominates.
-Measurement tasks are ordered by segment, so early segments complete first.
-
-### 3. Monitor and publish
-
-```bash
-python -m cosmos_framework.datasets.generator.lance.cli_build_offline_packs status --root "$ROOT"
-python -m cosmos_framework.datasets.generator.lance.cli_build_offline_packs publish --root "$ROOT" --publish 512,8,1
-```
-
-Publishing is cheap and can be repeated for other training topologies, as long as
-the pack-count multiple is divisible by their worker rounds.
+Use a catalog produced with the same tokenizer, processor and media settings
+as training. Keep its manifest and segment indices together. Check the
+[compatibility contract](#compatibility-contract) before reusing any pack.
 
 ## Drops and exclusions
 

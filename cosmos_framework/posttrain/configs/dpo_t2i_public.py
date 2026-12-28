@@ -33,6 +33,7 @@ def build_config() -> PosttrainDPOConfig:
     config.grid.ranks = 4
 
     config.trainer.distributed_parallelism = "fsdp"
+    config.executor = deepcopy(MOT_FSDP_CONFIG["executor"])
     config.model = deepcopy(MOT_FSDP_CONFIG["model"])
     model = config.model.config
     model.sound_gen = False

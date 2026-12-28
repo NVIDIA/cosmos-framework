@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """Python multinode launcher: submit a self-contained slurm (sbatch) job that starts a Ray cluster
 across >=2 nodes (reusing utils/launch_multinode.sh for the in-allocation bringup) and runs a
 target command on the head. By default, poll to completion and return the exit code + log;
@@ -15,12 +14,12 @@ Env-specific values resolve arg -> env -> default (see resolve_config); the cont
 default (set POSTTRAIN_CONTAINER_IMAGE or pass --container-image). Example:
 
     python3 cosmos_framework/posttrain/utils/launch_multinode.py \
-      --nodes 2 --gpus-per-node 8 \
+      --nodes 2 --gpus-per-node 8 --log-dir /path/to/shared-logs \
       --run "python -m cosmos_framework.posttrain.entrypoints.grpo \\
              --config cosmos_framework/posttrain/configs/grpo_qwen3b_gsm8k.py"
 
 Full tutorial (launcher->entry contract, plugging in your own training entry, caveats):
-operator-provided multinode documentation
+cosmos_framework/posttrain/docs/howto/multinode.md
 """
 
 from __future__ import annotations
@@ -95,7 +94,7 @@ def check_partition_time(partition: str, time_limit: str) -> str:
 
 
 def _default_repo_root() -> str:
-    # utils -> posttrain -> cosmos_framework -> <repo root>
+    # utils -> posttrain -> cosmos3 -> projects -> <repo root>
     return str(Path(__file__).resolve().parents[3])
 
 
@@ -196,18 +195,31 @@ def build_sbatch_script(
     env: dict[str, str] | None = None,
     job_name: str = "",
     qos: str = "",
+    reservation: str = "",
     cpus_per_task: int | None = None,
+    memory_mb: int | None = None,
+    segment_size: int | None = None,
+    cleanup_failed_container: bool = True,
+    host_path: str | None = None,
+    ray_owns_container: bool = False,
 ) -> str:
     """Return the sbatch script text. The container bring-up is identical for both modes; only the
     in-allocation launcher differs — launch_multinode.sh (Ray cluster) or launch_multinode_torchrun.sh
     (one torchrun per node, c10d rendezvous). RUN_CMD is passed through to it. Pure function (the
-    unit-test seam)."""
+    unit-test seam). `ray_owns_container` lets each daemon hold its own namespace,
+    with no keeper/probe startup race; it requires a preinstalled remapped-root Ray image."""
+    if ray_owns_container and (mode != "ray" or pip_install or preflight_cmd or not container_remap_root):
+        raise ValueError("ray_owns_container requires Ray, no_pip, remapped root and no separate preflight command")
     if type(signal_seconds) is not int or signal_seconds <= 0:
         raise ValueError("signal_seconds must be a positive integer")
     if container_workdir is not None and not Path(container_workdir).is_absolute():
         raise ValueError("container_workdir must be an absolute in-image path")
     directives = []
-    for key, value in (("job-name", job_name), ("qos", qos)):
+    if segment_size is not None:
+        if type(segment_size) is not int or not 1 <= segment_size <= nodes:
+            raise ValueError("segment_size must be between one and the requested node count")
+        directives.append(f"#SBATCH --segment={segment_size}")
+    for key, value in (("job-name", job_name), ("qos", qos), ("reservation", reservation)):
         if value:
             if not re.fullmatch(r"[A-Za-z0-9_.-]+", value):
                 raise ValueError(f"{key} must contain only letters, digits, '_', '.', or '-'")
@@ -216,6 +228,12 @@ def build_sbatch_script(
         if type(cpus_per_task) is not int or cpus_per_task <= 0:
             raise ValueError("cpus_per_task must be a positive integer")
         directives.append(f"#SBATCH --cpus-per-task={cpus_per_task}")
+    if memory_mb is not None:
+        if type(memory_mb) is not int or memory_mb < 1:
+            raise ValueError("memory_mb must be a positive integer")
+        directives.append(f"#SBATCH --mem={memory_mb}M")
+    host_path_export = f"export PATH={shlex.quote(host_path)}" if host_path else ""
+    gpu_directive = f"#SBATCH --gpus-per-node={gpus_per_node}" if gpus_per_node else ""
     exports = []
     for key, value in (env or {}).items():
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or not isinstance(value, str) or "\0" in value:
@@ -223,6 +241,15 @@ def build_sbatch_script(
         exports.append(f"export {key}={shlex.quote(value)}")
     extra_directives = "\n".join(directives)
     env_exports = "\n".join(exports)
+    # The visibility barrier runs on the batch host before container runtime exports are applied.
+    if env and "SIGNAL_PATH_TIMEOUT_SECONDS" in env:
+        if not re.fullmatch(r"[1-9][0-9]*", env["SIGNAL_PATH_TIMEOUT_SECONDS"]):
+            raise ValueError("SIGNAL_PATH_TIMEOUT_SECONDS must be a positive integer")
+    signal_path_timeout_export = (
+        f"export SIGNAL_PATH_TIMEOUT_SECONDS={shlex.quote(env['SIGNAL_PATH_TIMEOUT_SECONDS'])}"
+        if env and "SIGNAL_PATH_TIMEOUT_SECONDS" in env
+        else ""
+    )
     root_flag = " --container-remap-root" if container_remap_root else ""
     driver_export = (
         f"export NVIDIA_DRIVER_CAPABILITIES={shlex.quote(driver_capabilities)}" if driver_capabilities else ""
@@ -231,16 +258,17 @@ def build_sbatch_script(
     preflight_export = (
         f"export PREFLIGHT_CMD={shlex.quote(preflight_cmd)} PREFLIGHT_TIMEOUT_SECONDS={preflight_timeout_s}"
     )
-    effective_wckey = wckey or "p1"
-    if partition == "batch_long" and effective_wckey != "p0":
-        raise ValueError("batch_long requires wckey p0 on GCP; omitted wckey is treated as p1")
 
     launcher_name = "launch_multinode_torchrun.sh" if mode == "torchrun" else "launch_multinode.sh"
     bash_launcher = f"{repo_root}/cosmos_framework/posttrain/utils/{launcher_name}"
+    visibility_probe = shlex.quote(f"{repo_root}/cosmos_framework/posttrain/utils/verify_signal_path.sh")
     # Quote every interpolated shell word (paths may contain spaces on other clusters).
     cn = shlex.quote(container_name)
     img = shlex.quote(container_image)
     mounts = shlex.quote(container_mounts)
+    mount_export = (
+        f" CONTAINER_IMAGE={img} CONTAINER_MOUNTS={mounts} RAY_OWNS_CONTAINER=1" if ray_owns_container else ""
+    )
     root = shlex.quote(repo_root)
     workdir = shlex.quote(container_workdir if container_workdir is not None else repo_root)
     mount_probe = _mount_probe(container_mounts)
@@ -249,9 +277,16 @@ def build_sbatch_script(
     # venv (an `activate` script path inside the image) is sourced for the pip step here AND by
     # launch_multinode.sh's run() for every in-container command — one python/ray everywhere.
     venv_prefix = f"source {shlex.quote(venv)} && " if venv else ""
+    # Every installed distribution except Ray is a constraint at its installed version, so the step only adds
+    # what is missing, or fails. pip already keeps a satisfied `transformers`, but when the newest release of
+    # a missing package requires a newer one, pip upgrades the image's locked Transformers to install it.
+    # Ray is left out: installing its exact pin over another Ray is the step's purpose. awk, unlike grep, also
+    # succeeds when nothing else is installed.
     pip_step = (
         f"if ! srun --overlap --ntasks-per-node=1 --container-name {cn} \\\n"
-        f"  bash -c \"{venv_prefix}${{POSTTRAIN_RUNTIME_ENV:+$POSTTRAIN_RUNTIME_ENV; }}pip install --no-cache-dir 'ray[default]==2.56.1' transformers accelerate\"; then\n"
+        f'  bash -c "{venv_prefix}${{POSTTRAIN_RUNTIME_ENV:+$POSTTRAIN_RUNTIME_ENV; }}set -o pipefail && '
+        "pins=\\$(mktemp) && pip list --format=freeze | awk 'tolower(\\$0) !~ /^ray==/' > \\$pins && "
+        "pip install --no-cache-dir -c \\$pins 'ray[default]==2.56.1' transformers accelerate\"; then\n"
         '  echo "ERROR: multinode dependency installation failed" >&2\n'
         "  exit 1\n"
         "fi\n"
@@ -263,9 +298,14 @@ def build_sbatch_script(
     # Cluster priority tag (e.g. wckey=p0): without it, batch-partition jobs may be preempted
     # (and requeued) repeatedly while higher-priority work sweeps the nodes.
     wckey_line = f"#SBATCH --wckey={wckey}\n" if wckey else ""
+    failed_import_action = (
+        f'srun --ntasks-per-node=1 bash -c "enroot remove -f pyxis_\\${{SLURM_JOB_ID}}_{cn} >/dev/null 2>&1; true"'
+        if cleanup_failed_container
+        else 'echo "ERROR: container import failed; retained partial rootfs for diagnosis" >&2; exit 1'
+    )
     return f"""#!/usr/bin/env bash
 #SBATCH -N {nodes}
-#SBATCH --gpus-per-node={gpus_per_node}
+{gpu_directive}
 #SBATCH -A {account}
 #SBATCH -p {partition}
 #SBATCH --time={time_limit}
@@ -275,7 +315,10 @@ def build_sbatch_script(
 {wckey_line}{extra_directives}
 set -uo pipefail
 umask 077
+{host_path_export}
+{signal_path_timeout_export}
 # Apply literal environment values inside the container, after image/venv defaults.
+export POSTTRAIN_CONTAINER_IMAGE={img}
 export POSTTRAIN_RUNTIME_ENV={shlex.quote(env_exports)}
 {driver_export}
 {preflight_export}
@@ -285,7 +328,13 @@ export POSTTRAIN_RUNTIME_ENV={shlex.quote(env_exports)}
 # an emergency checkpoint, then exits cleanly.
 export SLURM_LOG_DIR="{sig_dir}/sig_${{SLURM_JOB_ID}}"
 mkdir -p "$SLURM_LOG_DIR"
+# A Slurm requeue preserves the job ID and shared directory. Remove only the
+# previous allocation's signal before arming this allocation's trap.
+rm -f "$SLURM_LOG_DIR/SIGUSR1_RECEIVED"
 trap 'touch "$SLURM_LOG_DIR/SIGUSR1_RECEIVED"' USR1
+export POSTTRAIN_SIGNAL_PROBE_DIR="$SLURM_LOG_DIR/.visibility_$$"
+export POSTTRAIN_SIGNAL_PROBE_TOKEN="${{SLURM_JOB_ID}}_$$_${{RANDOM}}"
+trap 'rm -rf "$POSTTRAIN_SIGNAL_PROBE_DIR"' EXIT
 # Two-step container bring-up per node. Both steps are needed and the ORDER matters — this exact
 # shape was arrived at empirically (see the two failure modes below).
 #
@@ -297,11 +346,12 @@ trap 'touch "$SLURM_LOG_DIR/SIGUSR1_RECEIVED"' USR1
 #     slurm re-fires the launch on one node (duplicate enroot create -> "File exists"), so retry
 #     after removing that node's partial rootfs; nodes that imported cleanly just reuse theirs.
 import_ok=0
+if [ {int(ray_owns_container)} = 0 ]; then
 for attempt in 1 2 3; do
   if srun --ntasks-per-node=1 --container-image {img} --container-mounts {mounts}{root_flag} \\
        --container-name {cn} --container-workdir {workdir} true; then import_ok=1; break; fi
-  echo "WARN: container import attempt $attempt failed; removing partial rootfs and retrying" >&2
-  srun --ntasks-per-node=1 bash -c "enroot remove -f pyxis_\\${{SLURM_JOB_ID}}_{cn} >/dev/null 2>&1; true"
+  echo "WARN: container import attempt $attempt failed" >&2
+  {failed_import_action}
 done
 [ "$import_ok" = 1 ] || {{ echo "ERROR: container image import failed on one or more nodes" >&2; exit 1; }}
 # (2) Start a long-lived instance that HOLDS THE MOUNTS. --container-image is repeated but the rootfs
@@ -324,7 +374,11 @@ for i in $(seq 1 60); do
   sleep 5
 done
 [ "$ready" = 1 ] || {{ echo "ERROR: container not ready with its mounts on all nodes" >&2; exit 1; }}
-{pip_step}export CONTAINER_NAME={cn} GPUS_PER_NODE={gpus_per_node} RAY_PORT={ray_port} REPO_ROOT={root} CONTAINER_WORKDIR={workdir}{venv_export}{runtime_export}
+fi
+# Named containers are checked now, before dependencies or preflight. Ray-owned namespaces do not
+# exist yet: prepare host nonces now, then check inside each daemon step before releasing Ray.
+bash {visibility_probe} prepare {cn} {int(ray_owns_container)} || exit $?
+{pip_step}export CONTAINER_NAME={cn} GPUS_PER_NODE={gpus_per_node} RAY_PORT={ray_port} REPO_ROOT={root} CONTAINER_WORKDIR={workdir}{venv_export}{runtime_export}{mount_export}
 export RUN_CMD={shlex.quote(run)}
 # Run the launcher in the BACKGROUND and `wait`: bash defers traps while a foreground
 # child runs, but `wait` is interruptible — the first wait returns when SIGUSR1 fires
@@ -334,6 +388,154 @@ _lp=$!
 wait $_lp
 wait $_lp
 """
+
+
+#: Redirections leave the words after their target in the same command, so appended overrides still reach it.
+_REDIRECTIONS = ("&>>", "<<<", "<<-", "<<", "<>", "<&", ">>", ">|", ">&", "&>", "<", ">")
+#: Unquoted bash operators, longest first; all but the redirections end the command or open a subshell.
+_OPERATORS = sorted((*_REDIRECTIONS, "||", "|&", "&&", ";;", "|", "&", ";", "(", ")", "\n"), key=len, reverse=True)
+#: Opening -> (closing character, what nests inside: 0 nothing, 1 escapes, 2 escapes and expansions, 3 everything).
+_CONSTRUCTS = {
+    "'": ("'", 0),
+    "$'": ("'", 1),
+    "`": ("`", 1),
+    '"': ('"', 2),
+    "${": ("}", 3),
+    "$(": (")", 3),
+    "<(": (")", 3),
+    ">(": (")", 3),
+}
+_ENV_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+#: A dotlist override starts with a literal key; `$(...)`, `--flag=value` and the like are not overrides.
+_OVERRIDE = re.compile(r"[^-=$`(][^=$`(]*=")
+
+
+@dataclass(frozen=True)
+class _ShellToken:
+    text: str  # source text, quotes and expansions included
+    start: int
+    operator: bool
+
+
+def _construct_end(command: str, i: int) -> int:
+    """Index just past the escape, quote or expansion starting at ``command[i]``; a plain character spans one."""
+    if command[i] == "\\":
+        return i + 2
+    opening = next((o for o in _CONSTRUCTS if command.startswith(o, i)), None)
+    if opening is None:
+        return i + 1
+    closing, nests = _CONSTRUCTS[opening]
+    depth, j = 1, i + len(opening)
+    while j < len(command):
+        c = command[j]
+        if c == closing and depth == 1:
+            return j + 1
+        if nests and c == "\\":
+            j += 2
+        elif closing == ")" and c in "()":  # $((...)) and bare parentheses inside $(...)
+            depth += 1 if c == "(" else -1
+            j += 1
+        elif nests >= 2 and any(command.startswith(o, j) for o in (_CONSTRUCTS if nests == 3 else ("$(", "${", "`"))):
+            j = _construct_end(command, j)
+        else:
+            j += 1
+    raise ValueError(f"--run has an unterminated {opening!r}")
+
+
+def _shell_tokens(command: str) -> list[_ShellToken]:
+    """Split ``command`` into its top-level bash words and operators, keeping each one's source text.
+
+    Quotes, escapes and expansions (``$(...)``, ``$((...))``, ``${...}``, backticks, ``<(...)``) stay inside their
+    word, so a ``|`` inside ``$(...)`` or ``'...'`` is not an operator. An unquoted ``#`` starting a word makes the
+    rest of its line one comment operator; a line continuation neither ends nor starts a word.
+    """
+    tokens, word, i = [], None, 0
+    while i < len(command):
+        if command.startswith("\\\n", i):
+            i += 2
+            continue
+        operator = None
+        if command[i] == "#" and word is None:
+            operator = command[i:].split("\n", 1)[0]
+        elif not command.startswith(("<(", ">("), i):
+            operator = next((o for o in _OPERATORS if command.startswith(o, i)), None)
+        if operator is None and command[i] not in " \t":
+            word = i if word is None else word
+            i = _construct_end(command, i)
+            continue
+        if word is not None:
+            tokens.append(_ShellToken(command[word:i], word, False))
+            word = None
+        if operator is not None:
+            tokens.append(_ShellToken(operator, i, True))
+        i += len(operator or " ")
+    if word is not None:
+        tokens.append(_ShellToken(command[word:], word, False))
+    return tokens
+
+
+def _is_separator(token: _ShellToken) -> bool:
+    """Whether ``token`` is a ``--`` that is plain, quoted or escaped (``--``, ``"--"``, ``'--'``, ``\\--``).
+
+    ``$'--'`` and ``$"--"`` are not recognised; append_overrides then refuses instead of misplacing overrides.
+    """
+    if token.operator:
+        return False
+    try:
+        return shlex.split(token.text) == ["--"]
+    except ValueError:  # e.g. an escaped quote inside $(...); such a word is never a bare separator
+        return False
+
+
+def append_overrides(run: str, overrides: list[str]) -> str:
+    """Append ``overrides`` to the dotlist after ``--`` in ``run``, or refuse when they would not take effect.
+
+    Once a ``--`` is present, entrypoints read only the KEY=VALUE words after it (``utils/entry.py:cli_flags``),
+    so adding one here would silently drop the overrides ``run`` passes without it. The overrides go at the end
+    of the shell string, so a pipe, command separator or comment there would hand them to another command, or
+    to none, instead of the entrypoint.
+    """
+    tokens = _shell_tokens(run)
+    appended = shlex.join(overrides)
+    separator = next((n for n, token in enumerate(tokens) if _is_separator(token)), None)
+    for token in tokens if separator is None else tokens[separator + 1 :]:
+        if token.operator and token.text not in _REDIRECTIONS:
+            where = (
+                f"--run has no '--' and contains the shell syntax {token.text!r}, so the launcher cannot tell which "
+                f"command is the entrypoint that should get the appended '-- {appended}'"
+                if separator is None
+                else f"the launcher appends {appended!r} at the end of --run, after the shell syntax {token.text!r} "
+                "that follows its '--', so they would reach another command (or a comment), not the entrypoint"
+            )
+            raise ValueError(
+                f"{where}. Make the entrypoint the last command in --run and end it with '--' and any KEY=VALUE "
+                "overrides of its own; the launcher appends after them. The job log already captures stdout and stderr."
+            )
+    if separator is not None:
+        return f"{run} {appended}"
+    position = 0
+    while position < len(tokens) and _ENV_ASSIGNMENT.match(tokens[position].text):
+        position += 1  # NAME=value words before the command set its environment
+    dropped = [
+        token
+        for n, token in enumerate(tokens[position:], position)
+        if not token.operator and _OVERRIDE.match(token.text) and not (n and tokens[n - 1].text in _REDIRECTIONS)
+    ]
+    if dropped:
+        # Cut the dropped words (and the blanks after them) out of the caller's own text, so expansions, quotes and
+        # redirections in the suggested --run stay exactly as written.
+        kept, cursor = "", 0
+        for token in dropped:
+            kept += run[cursor : token.start]
+            cursor = len(run) - len(run[token.start + len(token.text) :].lstrip(" \t"))
+        moved = " ".join(token.text for token in dropped)
+        suggestion = (kept + run[cursor:]).rstrip(" \t") + " -- " + moved
+        raise ValueError(
+            f"--run has no '--', so the launcher would append '-- {appended}' and the entrypoint, which reads only "
+            f"the overrides after a '--', would silently drop {moved}. Put them after '--' at the end of --run: "
+            f"--run {shlex.quote(suggestion)}"
+        )
+    return f"{run} -- {appended}"
 
 
 def parse_sacct(sacct_stdout: str) -> tuple[str, int]:
@@ -357,7 +559,7 @@ def submit_multinode(
     ray_port: int = 6379,
     poll_interval: float = 15.0,
     timeout_s: float = 3600.0,
-    log_dir: str = "/tmp",
+    log_dir: str | None = None,
     pip_install: bool = True,
     mode: str = "ray",
     venv: str | None = None,
@@ -374,6 +576,7 @@ def submit_multinode(
     env: dict[str, str] | None = None,
     job_name: str = "",
     qos: str = "",
+    reservation: str = "",
     cpus_per_task: int | None = None,
     submit_only: bool = False,
 ) -> SlurmRunResult | None:
@@ -389,6 +592,8 @@ def submit_multinode(
         partition=partition,
         repo_root=repo_root,
     )
+    if not log_dir:
+        raise ValueError("log_dir is required: choose a shared directory mounted at the same path in every container")
     log_path = os.path.join(log_dir, "posttrain_mn_%j.out")  # %j -> slurm job id
     script = build_sbatch_script(
         run=run,
@@ -418,6 +623,7 @@ def submit_multinode(
         env=env,
         job_name=job_name,
         qos=qos,
+        reservation=reservation,
         cpus_per_task=cpus_per_task,
     )
     os.makedirs(log_dir, exist_ok=True)
@@ -431,7 +637,12 @@ def submit_multinode(
     check_partition_time(cfg.partition, time_limit)
     # sbatch environment variables override script directives; explicit launcher values must win.
     command = ["sbatch", "--parsable"]
-    for key, value in (("job-name", job_name), ("qos", qos), ("cpus-per-task", cpus_per_task)):
+    for key, value in (
+        ("job-name", job_name),
+        ("qos", qos),
+        ("reservation", reservation),
+        ("cpus-per-task", cpus_per_task),
+    ):
         if value:
             command.append(f"--{key}={value}")
     proc = subprocess.run([*command, script_path], capture_output=True, text=True, check=True)
@@ -470,9 +681,8 @@ def submit_multinode(
     return SlurmRunResult(job_id, "TIMEOUT", -1, resolved_log)
 
 
-def _launch_config_defaults(parser: argparse.ArgumentParser, path: str) -> None:
-    """A selected deployment file supplies CLI defaults, ahead of ambient environment values."""
-    import math
+def read_launch_config(path: str | Path) -> dict[str, object]:
+    """Read launch values without silently overwriting duplicate resource declarations."""
 
     def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
         result = {}
@@ -482,8 +692,18 @@ def _launch_config_defaults(parser: argparse.ArgumentParser, path: str) -> None:
             result[key] = value
         return result
 
+    values = json.loads(Path(path).read_text(), object_pairs_hook=unique_object)
+    if not isinstance(values, dict):
+        raise ValueError("launch configuration must contain a JSON object")
+    return values
+
+
+def _launch_config_defaults(parser: argparse.ArgumentParser, path: str) -> None:
+    """A selected deployment file supplies CLI defaults, ahead of ambient environment values."""
+    import math
+
     try:
-        values = json.loads(Path(path).read_text(), object_pairs_hook=unique_object)
+        values = read_launch_config(path)
     except (OSError, ValueError) as error:
         parser.error(f"--launch-config {path}: {error}")
     if not isinstance(values, dict):
@@ -492,6 +712,12 @@ def _launch_config_defaults(parser: argparse.ArgumentParser, path: str) -> None:
         action.dest: action for action in parser._actions if action.dest not in {"help", "launch_config", "overrides"}
     }
     for key, value in values.items():
+        if key == "training_overrides":
+            if not isinstance(value, list) or any(
+                not isinstance(item, str) or "=" not in item or not item.split("=", 1)[0] for item in value
+            ):
+                parser.error("--launch-config: training_overrides requires a list of KEY=VALUE strings")
+            continue
         if key not in actions:
             parser.error(f"--launch-config: unknown key {key!r}")
         action = actions[key]
@@ -519,7 +745,8 @@ def main(argv: list[str] | None = None) -> None:
     import argparse
 
     p = argparse.ArgumentParser(description="Submit a multinode Ray or torchrun posttrain job via sbatch.")
-    p.add_argument("--launch-config", help="JSON defaults for these CLI arguments; explicit CLI values win")
+    p.add_argument("--launch-config", help="JSON CLI defaults and training_overrides dotlist; explicit CLI values win")
+    p.set_defaults(training_overrides=[])
     p.add_argument("--run", help="command to run on the head once Ray is up")
     p.add_argument("--nodes", type=int, default=2)
     p.add_argument("--gpus-per-node", type=int, default=8)
@@ -534,10 +761,15 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--ray-port", type=int, default=6379)
     p.add_argument("--poll-interval", type=float, default=15.0, help="seconds between sacct polls")
     p.add_argument("--timeout", type=float, default=3600.0, help="max seconds to wait before scancel")
-    p.add_argument("--log-dir", default=None, help="shared log dir; defaults to <output-root>/logs/<job-name> or /tmp")
+    p.add_argument(
+        "--log-dir",
+        default=None,
+        help="shared, container-mounted log and signal dir; required without --output-root",
+    )
     p.add_argument("--output-root", help="IMAGINAIRE_OUTPUT_ROOT; relative paths resolve against the checkout")
     p.add_argument("--job-name", default="", help="Slurm name and training job.name override (training payloads only)")
     p.add_argument("--qos", default="", help="Slurm QOS")
+    p.add_argument("--reservation", default="", help="existing Slurm reservation for this allocation")
     p.add_argument("--cpus-per-task", type=int, help="Slurm CPUs per task")
     p.add_argument(
         "--env", action="append", default=[], metavar="KEY=VALUE", help="literal runtime environment; repeatable"
@@ -568,7 +800,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument(
         "--ray-runtime-env",
         default=None,
-        help="trusted shell fragment exported before every Ray daemon and driver; env: POSTTRAIN_RAY_RUNTIME_ENV",
+        help="trusted same-shell setup fragment run separately before every Ray daemon and driver; "
+        "env: POSTTRAIN_RAY_RUNTIME_ENV",
     )
     p.add_argument(
         "--until-iter",
@@ -615,10 +848,18 @@ def main(argv: list[str] | None = None) -> None:
         ):
             p.error("use --job-name or job.name in the payload, not both")
         overrides = [*overrides, f"job.name={a.job_name}"]
+    if a.training_overrides:
+        # Preset training defaults fill missing keys without rewriting the caller's shell command.
+        # Overrides after the -- in --run and after the launcher's own -- both take precedence over the preset.
+        run_tokens = shlex.split(a.run)
+        payload_overrides = run_tokens[run_tokens.index("--") + 1 :] if "--" in run_tokens else []
+        explicit_keys = {item.split("=", 1)[0] for item in [*payload_overrides, *overrides]}
+        overrides = [item for item in a.training_overrides if item.split("=", 1)[0] not in explicit_keys] + overrides
     if overrides:
-        if "--" not in shlex.split(a.run):
-            a.run += " --"
-        a.run += " " + shlex.join(overrides)
+        try:
+            a.run = append_overrides(a.run, overrides)
+        except ValueError as error:
+            p.error(str(error))
     env = {}
     for item in a.env:
         key, separator, value = item.partition("=")
@@ -630,14 +871,16 @@ def main(argv: list[str] | None = None) -> None:
         a.output_root = str((root / a.output_root).resolve())
         env["IMAGINAIRE_OUTPUT_ROOT"] = a.output_root
     if a.log_dir is None:
-        a.log_dir = str(Path(a.output_root) / "logs" / a.job_name) if a.output_root else "/tmp"
+        if not a.output_root:
+            p.error("--log-dir is required without --output-root; choose a shared, container-mounted directory")
+        a.log_dir = str(Path(a.output_root) / "logs" / a.job_name)
     if a.dry_run and a.until_iter:
         p.error("--dry-run cannot be combined with relay --until-iter")
     if a.until_iter and not a.watch_dir:
         p.error("--until-iter requires --watch-dir")
 
     def _reached() -> bool:
-        from cosmos_framework.posttrain.checkpoint import latest_dir, resolve_run_ts
+        from cosmos_framework.posttrain.checkpoint.io import latest_dir, resolve_run_ts
 
         ts = resolve_run_ts(a.watch_dir, "auto")  # adopts the newest attempt; legacy -> ""
         latest = latest_dir(os.path.join(a.watch_dir, ts, "checkpoints"))
@@ -684,6 +927,7 @@ def main(argv: list[str] | None = None) -> None:
             env=env,
             job_name=a.job_name,
             qos=a.qos,
+            reservation=a.reservation,
             cpus_per_task=a.cpus_per_task,
             submit_only=a.submit_only,
         )

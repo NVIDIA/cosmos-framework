@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-"""Qwen3.5-family dense SFT adaptation for Transformers 5.8.1 (including Qwen3.8).
+"""Qwen3.5-family SFT adaptation, dense and MoE (Qwen3.8, Qwen3.6), for Transformers 5.8.1 and 5.17.
 
 Each rank executes image vision, video vision, then language blocks, even for text-only
 inputs. Empty-slice sums retain zero-gradient edges without multiplying possibly nonfinite
@@ -14,12 +14,14 @@ stay unchanged. This is a training adapter, not a new model or an MTP implementa
 
 from __future__ import annotations
 
+import sys
 from types import MethodType
 from typing import Any
 
 import torch
 from transformers.cache_utils import Cache
-from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5Model, Qwen3_5ModelOutputWithPast
+from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5Model
+from transformers.utils import ModelOutput
 from transformers.utils.generic import can_return_tuple
 
 
@@ -48,7 +50,7 @@ def _forward(
     video_grid_thw: torch.Tensor | None = None,
     mm_token_type_ids: torch.Tensor | None = None,
     **kwargs: Any,
-) -> Qwen3_5ModelOutputWithPast:
+) -> ModelOutput:
     """Upstream multimodal assembly, with unconditional, backward-ordered vision calls."""
     if (input_ids is None) == (inputs_embeds is None):
         raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
@@ -99,7 +101,9 @@ def _forward(
         inputs_embeds=inputs_embeds,
         **kwargs,
     )
-    return Qwen3_5ModelOutputWithPast(**outputs, rope_deltas=self.rope_deltas)
+    # The backbone's own output class: the MoE variant (not a Qwen3_5Model subclass) adds router_logits.
+    output_class = getattr(sys.modules[type(self).__module__], type(self).__name__ + "OutputWithPast")
+    return output_class(**outputs, rope_deltas=self.rope_deltas)
 
 
 def patch_qwen3_5_forward(model: Qwen3_5Model) -> None:

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import os
 import tempfile
@@ -13,8 +14,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from cosmos_framework.posttrain.checkpoint.archive.publisher import archive_checkpoint, publish_artifact
+from cosmos_framework.posttrain.checkpoint.io import REWRITE_MARKER, atomic_write_json, write_component_files
 from cosmos_framework.posttrain.checkpoint.io import update_latest as _update_latest
-from cosmos_framework.posttrain.checkpoint.io import write_component_files
 from cosmos_framework.posttrain.checkpoint.manifest import iteration_name
 from cosmos_framework.posttrain.checkpoint.provenance import load_with_stable_provenance as _load_with_stable_provenance
 from cosmos_framework.posttrain.checkpoint.retention import (
@@ -32,6 +33,7 @@ from cosmos_framework.posttrain.schema.checkpoint import CheckpointComponent, Ch
 from cosmos_framework.posttrain.utils.dist import (
     broadcast_from_rank0,
     raise_if_any_rank_failed,
+    rank_any,
     rank_identical,
     run_rank_converged,
 )
@@ -236,6 +238,15 @@ class CheckpointManager:
     _store: CheckpointStore = field(init=False, repr=False)
     _component_plan: CheckpointComponentPlan = field(init=False, repr=False)
     _warned_partial_plans: set[tuple[str, ...]] = field(init=False, repr=False)
+    # The control tail (control files, pointer, retention, upload) of a save whose shards a store's background
+    # writer still holds: committed by `poll_async` once every rank's write has reported, or by the next save.
+    _deferred_tail: tuple[str, Callable[[], None]] | None = field(init=False, repr=False, default=None)
+    # Callbacks for the deferred save's commit (`on_committed`): the coordinator's save-success event waits here so
+    # a job killed before the shards are durable is not credited with a checkpoint resume would reject.
+    _commit_callbacks: list[Callable[[str], None]] = field(init=False, repr=False, default_factory=list)
+    # The location whose deferred tail was discarded because its background write failed: a terminal verdict, so a
+    # later drain (SFT's `finalize_units` after the failure) can neither commit that tail nor credit the save.
+    _failed_commit_location: str | None = field(init=False, repr=False, default=None)
 
     def __post_init__(self) -> None:
         self.save_async = bool(self.save_async)
@@ -351,18 +362,190 @@ class CheckpointManager:
         """Write the selected DCP components of one save as collective, rank-converged shard writes.
 
         Shared by ``save_dcp`` and ``save_consolidated``: one store write per component in ``names``
-        order, each under the operation label ``f"{context} component write ({name})"``. Pending-write
+        order, each under the operation label ``f"{context} component write ({name})"`` -- or, for a store
+        that writes a save's components as one unit (``save_dcp_components``, the framework-backed store,
+        whose completion marker lists every component of the save), one write for all of them. Pending-write
         joins, artifact collision checks, committed-checkpoint recovery and the manifest/latest
         publication stay with the callers, in their existing order.
         """
+        names = list(names)
+        states: dict[str, dict[str, Any]] = {}
         for name in names:
             state = selected[name]
             if state is None:
                 raise AssertionError(f"DCP component plan retained absent component {name!r}")
+            states[name] = state
+        # A rewrite into a directory that already holds a complete checkpoint (a fallback resume re-saving the same
+        # iteration) must not look complete while the new shards land and the control tail is still to come (a
+        # background write defers it): retire the old completion witness first; the tail writes the new one. Any
+        # earlier control writer or upload of this process (the previous save's deferred tail, its retention and
+        # upload in the background slot) is drained first, so it neither loses its input under the rewrite nor
+        # recreates the witness after it was retired.
+        run_rank0_converged(join_pending_rank0, f"{context} previous control writer and upload")
+        run_rank0_converged(lambda: _retire_completion_witness(location), f"{context} completion witness")
+        batch = getattr(self.store, "save_dcp_components", None)
+        if callable(batch) and names:
             run_rank_converged(
-                lambda name=name, state=state: self.store.save_dcp_component(location, name, state),
+                lambda: batch(location, states),
+                f"{context} component write ({', '.join(names)})",
+            )
+            return
+        for name in names:
+            run_rank_converged(
+                lambda name=name: self.store.save_dcp_component(location, name, states[name]),
                 f"{context} component write ({name})",
             )
+
+    # ---------------------------------------------------------------- background shard writes ------------------
+    # A store may hand a save's shards to a background writer (`store_framework.py`: the framework's per-rank writer
+    # process) and return before they are durable. The transaction then cannot commit yet: `trainer.pt`, the pointer,
+    # retention and upload wait for every rank's receipt. Rank convergence is what makes the wait safe -- the receipt
+    # lands at a different step on each rank, so the tail runs only where all ranks meet: the trainer's microbatch
+    # path (`poll_async`), the next save, or finalization.
+
+    def _write_in_flight(self) -> bool:
+        probe = getattr(self.store, "write_in_flight", None)
+        return callable(probe) and probe() is not None
+
+    def _commit_or_defer(
+        self,
+        location: str,
+        tail: Callable[[bool], None],
+        *,
+        snapshot_is_stable: bool,
+        stabilize: Callable[[], None] | None = None,
+    ) -> None:
+        """Run a save's control tail now, or hold it until the store's background write of ``location`` reports.
+
+        ``tail(deferred)`` writes the control files; ``deferred=True`` tells it that it runs at a later commit (from
+        the trainer's per-step poll), where the credit-bearing part -- ``trainer.pt`` and the pointer -- must be on
+        disk when the commit returns while retention and upload may still overlap training in the background slot.
+
+        Deferring is only safe when the tail's payload cannot change in the meantime: ``snapshot_is_stable`` is the
+        caller's ``async_safe_snapshot`` verdict (the control state is an immutable CPU snapshot). Otherwise the
+        payload still aliases live training state, and committing it after training advanced would pair this step's
+        shards with a later step's control state. ``stabilize`` takes a stable copy where that is cheap (the small
+        control components of a DCP save); without one the tail is completed before returning, as before.
+        """
+        if not self._write_in_flight():
+            tail(False)
+            return
+        if not snapshot_is_stable:
+            if stabilize is None:
+                self._finish_deferred_tail()  # drains this save's shards, then commits the tail synchronously
+                tail(False)
+                return
+            stabilize()
+        self._deferred_tail = (location, lambda: tail(True))
+        logger.info(f"checkpoint {location}: shards handed to the background writer; control tail deferred")
+
+    def commit_pending(self) -> None:
+        """Make the last save durable before anything consumes or amends it (collective; a no-op when nothing waits).
+
+        Every operation on a checkpoint directory other than writing one -- publication records, control-component
+        replacement, provenance -- goes through here, so a consumer never sees a checkpoint whose shards are still in
+        the background writer. The next save and `finalize` call it as well.
+        """
+        self._finish_deferred_tail()
+
+    def _finish_in_flight_everywhere(self) -> None:
+        """Block for this rank's in-flight write and agree on the verdict across ranks before anything else happens.
+
+        A receipt is rank-local: rank 0 alone writes the completion marker after the shard barrier, so it can fail
+        where its peers succeeded. Run converged, a failure on any rank raises on every rank here, instead of one
+        rank raising while the others enter the control-file commit (a collective) and hang.
+        """
+        if not self._write_in_flight():
+            return
+        run_rank_converged(self.store.finish_in_flight, "checkpoint background write completion")  # type: ignore[attr-defined]
+
+    def _finish_deferred_tail(self) -> None:
+        """Block for the in-flight write on every rank, agree on its verdict, then commit the deferred tail.
+
+        A failed verdict discards the tail and its callbacks before propagating: the store clears its in-flight
+        state in the same drain, so without this the next drain (SFT finalizes its units in its own ``finally`` after
+        the failure surfaced) would find no write in flight and commit the failed save's ``trainer.pt`` and pointer.
+        The failed save stays what it is on disk, shards without control files, which resume rejects; ``latest``
+        keeps naming the previous complete checkpoint (review of 1cd37fd95c7).
+        """
+        try:
+            self._finish_in_flight_everywhere()
+        except BaseException:
+            self._discard_deferred_tail()
+            raise
+        if self._deferred_tail is None:
+            return
+        location, tail = self._deferred_tail
+        try:
+            # Run as a deferred commit: `trainer.pt` and the pointer are written here, synchronously, so the credit
+            # given below is for a checkpoint that resume can use; retention and upload go to the background slot
+            # and keep overlapping training (the next save or `finalize` joins them). A failed control write
+            # propagates before anything is credited.
+            tail()
+        except BaseException:
+            self._discard_deferred_tail()
+            raise
+        self._deferred_tail = None
+        logger.info(f"checkpoint {location}: background write complete; control tail committed")
+        callbacks, self._commit_callbacks = self._commit_callbacks, []
+        for callback in callbacks:
+            callback(location)
+
+    def _discard_deferred_tail(self) -> None:
+        """Drop the deferred tail and its commit callbacks after its background write failed; record the verdict."""
+        if self._deferred_tail is None:
+            return
+        location, _tail = self._deferred_tail
+        self._deferred_tail = None
+        self._commit_callbacks = []
+        self._failed_commit_location = location
+        logger.error(
+            f"checkpoint {location}: background write failed; control tail discarded, the pointer stays on the "
+            "previous complete checkpoint"
+        )
+
+    def pending_commit_location(self) -> str | None:
+        """The location whose control tail is still deferred behind a background write, or ``None``."""
+        return self._deferred_tail[0] if self._deferred_tail is not None else None
+
+    def commit_status(self, location: str) -> str:
+        """The transaction state of a save written through this manager: ``"pending"`` while its control tail waits
+        behind a background write, ``"failed"`` once that write (or the tail's own control-file write) failed and
+        the tail was discarded, else ``"committed"`` (``trainer.pt`` and the pointer are on disk; retention and
+        upload may still be running in the background slot). The coordinator credits a
+        save on ``"committed"`` only, asking the trainer ranks that performed the save (their manager holds the tail,
+        not the controller's)."""
+        if self.pending_commit_location() == location:
+            return "pending"
+        if self._failed_commit_location == location:
+            return "failed"
+        return "committed"
+
+    def on_committed(self, location: str, callback: Callable[[str], None]) -> None:
+        """Run ``callback(location)`` once ``location`` is durable: now, unless its tail is the deferred one, in which
+        case when that tail commits (`poll_async`, the next save or `finalize`). The save-success event rides on this
+        so credit for a checkpoint is given when resume could use it."""
+        if self.pending_commit_location() == location:
+            self._commit_callbacks.append(callback)
+            return
+        callback(location)
+
+    def poll_async(self) -> bool:
+        """Commit a deferred control tail once every rank's background write has reported; never blocks while any
+        rank is still writing.
+
+        Called where all ranks are converged (the trainer's microbatch path). Each rank reads its own writer's
+        verdict; one all-reduce decides whether any rank is still writing. Once every rank has a verdict the ranks
+        agree on it (a failure anywhere raises everywhere) and only then run the tail, itself collective, in the same
+        call. Returns True when a tail was committed.
+        """
+        if self._deferred_tail is None and not self._write_in_flight():
+            return False
+        outcome = self.store.write_outcome()  # type: ignore[attr-defined]
+        if rank_any(outcome is None):
+            return False
+        self._finish_deferred_tail()
+        return True
 
     def reader_for_initialization(self, path: str) -> CheckpointManager:
         """Return the manager that reads one model-initialization artifact.
@@ -411,6 +594,7 @@ class CheckpointManager:
         component_plan = self.component_plan(component_plan)
         if component_plan.is_full and publish and not update_latest:
             raise ValueError("a checkpoint cannot be published before its latest pointer is enabled")
+        self._finish_deferred_tail()  # the previous save's shards and tail are durable before this one begins
         location = run_rank_converged(
             lambda: self.save_location(iter_dir, component_plan),
             "consolidated checkpoint location",
@@ -446,6 +630,7 @@ class CheckpointManager:
                 "consolidated checkpoint artifact collision check",
             )
             self._write_dcp_components(location, selected_dcp, dcp_names, context="consolidated checkpoint DCP")
+            self._finish_deferred_tail()  # an artifact's manifest must not precede its shards
             args = (
                 self.store,
                 location,
@@ -471,17 +656,23 @@ class CheckpointManager:
                 )
             return location
         # Shards first, then the rank-0 files and the latest pointer: an interrupted save leaves at
-        # most a pointer-less directory that ``is_complete_iter_dir`` rejects.
+        # most a pointer-less directory that ``is_complete_iter_dir`` rejects. Shards a background writer
+        # still holds defer the files and the pointer until every rank's write has reported.
         self._write_dcp_components(location, selected_dcp, dcp_names, context="consolidated checkpoint DCP")
         keep_optim_last, keep_model_last, upload = self._local_archive_retention_policy(publish)
-        save_components(
+        # The consolidated model is too large to copy for a deferral; an unstable snapshot completes the tail now.
+        self._commit_or_defer(
             location,
-            selected,
-            async_write=bool(publish and self.save_async and async_safe_snapshot),
-            keep_optim_last=keep_optim_last,
-            keep_model_last=keep_model_last,
-            upload=upload,
-            update_latest=update_latest,
+            lambda deferred: save_components(
+                location,
+                selected,
+                async_write="policy" if deferred else bool(publish and self.save_async and async_safe_snapshot),
+                keep_optim_last=keep_optim_last,
+                keep_model_last=keep_model_last,
+                upload=upload,
+                update_latest=update_latest,
+            ),
+            snapshot_is_stable=async_safe_snapshot,
         )
         return location
 
@@ -523,6 +714,7 @@ class CheckpointManager:
             raise RuntimeError("DCP checkpoint requires model and optimizer components")
         control_names = sorted(name for name, state in selected_control.items() if state is not None)
         run_rank0_converged(join_pending_rank0, "DCP checkpoint write preparation")
+        self._finish_deferred_tail()  # the previous save's shards and tail are durable before this one begins
         location = run_rank_converged(
             lambda: self.save_location(iter_dir, component_plan),
             "DCP checkpoint iteration location",
@@ -548,6 +740,7 @@ class CheckpointManager:
                 return location
         self._write_dcp_components(location, selected_dcp, names, context="DCP checkpoint")
         if not component_plan.is_full:
+            self._finish_deferred_tail()  # an artifact's manifest must not precede its shards
             args = (
                 self.store,
                 location,
@@ -567,16 +760,30 @@ class CheckpointManager:
             return location
         if not self.store.is_object_store:
             keep_optim_last, keep_model_last, upload = self._local_archive_retention_policy(publish)
-            save_components(
+            controls = dict(selected_control)
+
+            def stabilize_controls() -> None:
+                # The control components are small (trainer clock, data cursor): a deep copy taken now is the
+                # checkpoint boundary, however far training advances before the tail commits.
+                controls.update(copy.deepcopy(controls))
+
+            self._commit_or_defer(
                 location,
-                dict(selected_control),
-                # DCP tensor writes are already complete. Only this immutable local tail can overlap
-                # training, independently of the consolidated ``save_async`` setting.
-                async_write=bool(publish and async_safe_snapshot),
-                keep_optim_last=keep_optim_last,
-                keep_model_last=keep_model_last,
-                upload=upload,
-                update_latest=update_latest,
+                lambda deferred: save_components(
+                    location,
+                    controls,
+                    # DCP tensor writes are complete by the time this runs (immediately, or once a background
+                    # writer has reported). Only this immutable local tail can overlap training, independently
+                    # of the consolidated ``save_async`` setting; at a deferred commit the control files are
+                    # written synchronously (the credit needs them) and only retention/upload stay in the slot.
+                    async_write="policy" if deferred else bool(publish and async_safe_snapshot),
+                    keep_optim_last=keep_optim_last,
+                    keep_model_last=keep_model_last,
+                    upload=upload,
+                    update_latest=update_latest,
+                ),
+                snapshot_is_stable=async_safe_snapshot,
+                stabilize=stabilize_controls,
             )
             return location
         run_rank0_converged(
@@ -646,6 +853,7 @@ class CheckpointManager:
 
     def checkpoint_provenance(self, iter_dir: str) -> dict[str, int | str]:
         """Return the selected store's stable checkpoint identity."""
+        self.commit_pending()
         return self.store.checkpoint_provenance(iter_dir)
 
     def load_with_stable_provenance(
@@ -678,6 +886,7 @@ class CheckpointManager:
 
     def replace_component(self, iter_dir: str, name: str, state: dict[str, Any]) -> None:
         """Atomically advance one control component through the selected primary backend."""
+        self.commit_pending()
         if self.store.is_object_store:
             run_rank0_converged(
                 lambda: self.store.replace_component(iter_dir, name, state),
@@ -688,6 +897,7 @@ class CheckpointManager:
 
     def publication_identity(self, iter_dir: str) -> dict[str, Any]:
         """Return the non-secret checkpoint generation and publication destination."""
+        self.commit_pending()
         if self.store.is_object_store:
             return dict(self.store.publication_identity(iter_dir))
         provenance = self.checkpoint_provenance(iter_dir)
@@ -772,7 +982,45 @@ class CheckpointManager:
         process being joined, not in the controller that asked for the join.
         """
         _log_host_memory("checkpoint finalize")
-        finalize()
+        try:
+            self._finish_deferred_tail()
+            finalize()
+        finally:
+            store_finalize = getattr(self.store, "finalize", None)
+            if callable(store_finalize):
+                # Stops a store's background writer (the framework's per-rank process) even when the drain above
+                # raised for a failed write: the failure propagates, the writer does not outlive the trainer.
+                store_finalize()
+
+
+def _retire_completion_witness(location: str) -> None:
+    """Remove the control component that makes a local ``iter_*`` directory count as complete (``trainer.pt``, see
+    :func:`~cosmos_framework.posttrain.checkpoint.io.is_complete_iter_dir`) before its shards are rewritten, so a
+    stop between the new shards and the new control tail leaves a directory resume rejects rather than one that pairs
+    new shards with the previous attempt's trainer state. The tail of the rewrite writes the new one."""
+    if location.startswith("s3://"):
+        return
+    witness = os.path.join(location, "trainer.pt")
+    if os.path.isfile(witness):
+        os.remove(witness)
+        # The mark tells `latest_dir` / `is_complete_iter_dir` that this directory is mid-rewrite (a model-only save
+        # has no witness either and must stay resumable); the control-file write of the rewrite removes it.
+        atomic_write_json(os.path.join(location, REWRITE_MARKER), {"retired": "trainer.pt"})
+
+
+def _write_control_files(iter_dir: str, components: dict[str, dict | None], update_latest: bool) -> bool:
+    """Write consolidated components and, last, their pointer; False when nothing was written."""
+    if not write_component_files(iter_dir, components):
+        return False
+    # The rewrite's witness is back (trainer.pt is written last by write_component_files): the rewrite mark a retired
+    # witness left comes down, then the pointer. Interrupted component writes leave auto-resume on the preceding
+    # complete checkpoint.
+    mark = os.path.join(iter_dir, REWRITE_MARKER)
+    if os.path.isfile(mark):
+        os.remove(mark)
+    if update_latest:
+        _update_latest(iter_dir)
+    return True
 
 
 def _write_files(
@@ -784,11 +1032,8 @@ def _write_files(
     update_latest: bool = True,
 ) -> None:
     """Write consolidated components, publish their pointer, then apply archive policy."""
-    if not write_component_files(iter_dir, components):
+    if not _write_control_files(iter_dir, components, update_latest):
         return
-    # Pointer last: interrupted component writes leave auto-resume on the preceding complete checkpoint.
-    if update_latest:
-        _update_latest(iter_dir)
     _apply_local_archive_retention(
         iter_dir,
         keep_optim_last,
@@ -803,17 +1048,34 @@ def _write_files(
 def save_components(
     iter_dir: str,
     components: dict[str, dict | None],
-    async_write: bool = False,
+    async_write: bool | str = False,
     keep_optim_last: int = 0,
     keep_model_last: int = 0,
     upload: dict[str, Any] | None = None,
     update_latest: bool = True,
 ) -> None:
-    """Save consolidated components on rank zero, optionally in the async slot."""
+    """Save consolidated components on rank zero, optionally in the async slot.
+
+    ``async_write=True`` hands the whole tail (files, pointer, retention, upload) to the background slot;
+    ``"policy"`` writes the files and the pointer synchronously and hands only retention and upload to the slot --
+    the deferred-commit form, where the caller credits the checkpoint as soon as this returns and training must not
+    wait for an upload.
+    """
     if not update_latest and (keep_optim_last > 0 or keep_model_last > 0 or upload is not None):
         raise ValueError("checkpoint staging cannot run retention or upload before atomic promotion")
 
     run_rank0_converged(join_pending_rank0, "checkpoint write preparation")
+    if async_write == "policy":
+        run_rank0_converged(
+            lambda: _write_control_files(iter_dir, components, update_latest), "checkpoint control write"
+        )
+        if keep_optim_last > 0 or keep_model_last > 0 or upload is not None:
+            start_background_write(
+                _apply_local_archive_retention,
+                (iter_dir, keep_optim_last, keep_model_last, upload, False, None, None),
+                context="checkpoint archive/retention async launch",
+            )
+        return
     args = (iter_dir, components, keep_optim_last, keep_model_last, upload, update_latest)
     if async_write:
         start_background_write(_write_files, args, context="checkpoint async write launch")
@@ -854,11 +1116,11 @@ def _apply_local_archive_retention(
     prune_local_optimizer_state(
         root,
         keep_optim_last,
-        require_uploaded=bool(upload),
+        upload=upload,
         optimizer_subdirs=optimizer_subdirs,
     )
     if keep_model_last > 0:
-        prune_local_iterations(root, keep_model_last, require_uploaded=bool(upload))
+        prune_local_iterations(root, keep_model_last, upload=upload)
 
 
 def apply_local_archive_retention(

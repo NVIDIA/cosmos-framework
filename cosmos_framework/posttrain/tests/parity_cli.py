@@ -43,7 +43,6 @@ _COSMOS3_OVERRIDES = [
     "rl.ref.update_every=0",
     "rl.checkpoint_format=consolidated",
     "rl.data.synthetic_pairs=8",
-    "rl.data.seed=0",
 ]
 
 
@@ -95,7 +94,7 @@ def _cosmos3_config(extra_overrides: list[str] | None = None):
 def _cosmos3_build_trainer(grad_accum: int = 1):
     """The real 8B stack (build_backbone -> Cosmos3FlowPolicy -> fusedadam) via the DPO entry's own
     assembly under the pinned config. GPU-only; exercised by the @L1 tier and the golden capture."""
-    from cosmos_framework.utils.lazy_config import instantiate
+    from cosmos_framework.configs.core import instantiate
     from cosmos_framework.posttrain.entrypoints.dpo import build_trainer
     from cosmos_framework.posttrain.utils.dist import world_size_or_1
 
@@ -104,7 +103,7 @@ def _cosmos3_build_trainer(grad_accum: int = 1):
 
 
 def _cosmos3_build_env():
-    from cosmos_framework.utils.lazy_config import instantiate
+    from cosmos_framework.configs.core import instantiate
     from cosmos_framework.posttrain.entrypoints.dpo import build_env
 
     return build_env(instantiate(_cosmos3_config().rl))
@@ -115,7 +114,7 @@ def _cosmos3_build_fixed_env():
     (`synthetic_pairs == world`, so the DistributedSampler-style shard gives each rank exactly one, and
     `shuffle=false` keeps it fixed across steps). The loop memorizes that tiny set, so the loss must
     collapse — a reference-free "does it learn" check (no golden; N- and torch-agnostic)."""
-    from cosmos_framework.utils.lazy_config import instantiate
+    from cosmos_framework.configs.core import instantiate
     from cosmos_framework.posttrain.entrypoints.dpo import build_env
     from cosmos_framework.posttrain.utils.dist import world_size_or_1
 

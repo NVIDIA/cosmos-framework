@@ -12,6 +12,9 @@ from typing import Any, cast
 
 import torch
 
+from cosmos_framework.configs.base.defaults.interactive_replay_attention import (
+    canonical_teacher_forcing_kv_implementation,
+)
 from cosmos_framework.contracts.inference import ARGenerationInputs
 from cosmos_framework.data.generator.conditioning.data_and_condition import GenerationDataClean
 from cosmos_framework.data.generator.conditioning.replica_partition import (
@@ -56,19 +59,21 @@ def _codec_idle(codec: WanVideoCodec) -> bool:
 
 @dataclass(frozen=True)
 class SimulationChunk:
-    """CPU outputs in input camera order; RGB is float [0, 1]."""
+    """Outputs in input camera order; RGB is float [0, 1], on CPU unless the session keeps it on the device."""
 
     rgb: torch.Tensor  # [V,3,F,H,W]; the first step also includes the opening frame.
-    latent: torch.Tensor  # [1,C,V*T,h,w]; generated latents, excluding the opening frame.
+    latent: torch.Tensor  # [1,C,V*T,h,w]; latents this step generated, excluding the opening frame.
 
 
 class SimulationSession:
     """Advance a loaded multiview model with fresh conditioning per request.
 
-    Supports RGB-only distilled multiview rolling inference with exactly one
-    transfer hint, one opening image and a fixed caption per camera, in one
-    process or in one context-parallel group that spans every process (see
-    below). Editing, CFG parallelism and sharded weights are unsupported. The resolved
+    Supports RGB-only distilled multiview rolling inference in one process or
+    in one context-parallel group that spans every process (see below). Each
+    scene has exactly one transfer hint and a fixed caption per camera. Pass
+    an opening image for each camera or let start() generate the images from
+    the captions and first controls. Editing, CFG parallelism and sharded
+    weights are unsupported. The resolved
     sample supplies camera IDs, sampling settings and the frame limit;
     unbounded=True removes the limit, so step() never completes the rollout.
     caption_frames optionally sets the caption-formatting span independently;
@@ -120,6 +125,9 @@ class SimulationSession:
     differently, so frames match one process only to within that rounding,
     which the autoregressive rollout then compounds. Every rank returns the
     same frames either way.
+
+    step() returns RGB on the CPU; with host_rgb=False it stays on the model
+    device, for callers that post-process frames there. The values are equal.
     """
 
     def __init__(
@@ -131,6 +139,7 @@ class SimulationSession:
         unbounded: bool = False,
         emit_latents: int | None = None,
         split_codec: bool = False,
+        host_rgb: bool = True,
     ) -> None:
         pipeline = cast(InteractiveMoTPipeline, executor.pipeline)
         config = cast(OmniMoTCausalModelConfig, pipeline.config)
@@ -145,10 +154,11 @@ class SimulationSession:
         ):
             raise ValueError(
                 "Sessions require RGB-only multiview AR transfer inference with exactly one transfer hint, "
-                "one opening frame per camera and no editing instructions."
+                "num_conditional_frames=1 (an opening frame per camera, supplied or generated) and no editing "
+                "instructions."
             )
         if (
-            config.teacher_forcing_kv_implementation != "multiview_maskless_kv"
+            canonical_teacher_forcing_kv_implementation(config.teacher_forcing_kv_implementation) != "multiview_flex_kv"
             or config.rolling_kv_cache_chunks is None
             or config.rolling_prompt_policy != "segmented"
             or config.fixed_step_sampler_config is None
@@ -158,7 +168,8 @@ class SimulationSession:
             or sample.ar_use_text_cache
         ):
             raise ValueError(
-                "Sessions require eager distilled rolling maskless inference with guidance=1 and no text cache."
+                "Sessions require eager distilled rolling multiview_flex_kv replay inference with "
+                "guidance=1 and no text cache."
             )
         # The rolling loop also refuses this, but only after start() has replaced the scene.
         if unbounded and config.compile.ar_post_saturation_mode != "default":
@@ -190,6 +201,8 @@ class SimulationSession:
             if split_codec and cp_size > 1 and partitioner is not None and partitioner.group_size > 1
             else None
         )
+        # Whether step() returns RGB on the CPU; False leaves it on the model device.
+        self._host_rgb: bool = host_rgb
         self.sample: OmniSampleArgs = sample.model_copy(deep=True)
         self.num_views: int = len(sample.multiview.views)
         device = torch.device(pipeline.tensor_kwargs["device"])
@@ -442,7 +455,7 @@ class SimulationSession:
     @torch.no_grad()
     def start(
         self,
-        opening_frames: Sequence[torch.Tensor],  # one uint8 [3,1,H,W] image per camera, on one shared device
+        opening_frames: Sequence[torch.Tensor] | None,  # one uint8 [3,1,H,W] image per camera, on one shared device
         initial_controls: torch.Tensor,  # uint8 [V,3,1,H,W], on CPU or the model CUDA device
         *,
         view_prompts: Sequence[str],
@@ -450,13 +463,15 @@ class SimulationSession:
         """Validate inputs, then replace the scene and prefill from the opening inputs.
 
         Opening frames must share one device; controls may use CPU or the model
-        CUDA device independently. Tensor and count validation errors leave the
-        current scene unchanged.
+        CUDA device independently. With opening_frames=None the model generates
+        the opening frames, so this call runs one denoising step. Tensor and
+        count validation errors leave the current scene unchanged.
         """
         self._check_pixels(initial_controls, 1)
-        if len(opening_frames) != self.num_views:
-            raise ValueError("Supply one opening frame per camera.")
-        self._check_pixels(torch.stack(list(opening_frames)), 1)
+        if opening_frames is not None:
+            if len(opening_frames) != self.num_views:
+                raise ValueError("Supply one opening frame per camera, or none.")
+            self._check_pixels(torch.stack(list(opening_frames)), 1)
         if len(view_prompts) != self.num_views:
             raise ValueError("Supply one caption per camera in the input camera order.")
         self.close()
@@ -485,7 +500,7 @@ class SimulationSession:
     def _start(
         self,
         tokenizer: Wan2pt2VAEInterface | WanVideoCodec,
-        opening_frames: Sequence[torch.Tensor],
+        opening_frames: Sequence[torch.Tensor] | None,
         initial_controls: torch.Tensor,
         view_prompts: Sequence[str],
     ) -> None:
@@ -499,8 +514,10 @@ class SimulationSession:
             # As the batch multiview route does, every CP shard reads the first rank's opening latents.
             context_parallel_broadcast_tensor_list(prefix.x0_tokens_vision, self._parallel_dims)  # each [1,C,V,h,w]
 
-            # Rolling backing buffers: slot 0 holds the opening latent, slots 1..R one
-            # chunk. Each step's controls overwrite their chunk's slots before it runs.
+            # Rolling backing buffers: slot 0 holds the opening latent (encoded, or
+            # generated by the first native step when there is no opening frame),
+            # slots 1..R one chunk. Each step's controls overwrite their chunk's
+            # slots before it runs.
             slots = 1 + self.chunk_size
             expanded: list[torch.Tensor] = []
             for item in prefix.x0_tokens_vision:  # each [1,C,V,h,w]
@@ -544,25 +561,31 @@ class SimulationSession:
                     emit_latents=self.emit_latents,
                 ),
             )
-            self._opening_rgb = self._decode(next(self._iterator)["vision"])
+            opening = next(self._iterator)
+            # Without opening frames, latent 0 is generated, and in emit mode its
+            # chunk yields a KV commit; step() settles it before advancing.
+            self._pending_commit = opening.get("commit")
+            self._opening_rgb = self._decode(opening["vision"])
         except BaseException:
             self.close()
             raise
 
     def _prepare_inputs(
         self,
-        opening_frames: Sequence[torch.Tensor],
+        opening_frames: Sequence[torch.Tensor] | None,
         initial_controls: torch.Tensor,
         view_prompts: Sequence[str],
     ) -> ARGenerationInputs:
         # Build only a one-frame prefix through the native input path. No future
         # control video or future target pixels are submitted for VAE encoding.
-        # Mark the supplied opening frame as observed in every camera view.
-        prefix_sample = self.sample.model_copy(update={"num_frames": 1, "condition_frame_indexes_vision": [0]})
+        # Mark the supplied opening frame as observed in every camera view, or
+        # none of them when the opening frame is to be generated.
+        condition = [0] if opening_frames is not None else []
+        prefix_sample = self.sample.model_copy(update={"num_frames": 1, "condition_frame_indexes_vision": condition})
         pipeline = self.pipeline
         pixels = multiview_sample_inputs(
             prefix_sample,
-            condition_frames=opening_frames,
+            condition_frames=opening_frames if opening_frames is not None else [None] * self.num_views,
             control_frames=list(initial_controls.unbind(0)),
             num_view_embeddings=pipeline.config.diffusion_expert_config.num_view_embeddings,
             device=pipeline.tensor_kwargs["device"],
@@ -587,7 +610,7 @@ class SimulationSession:
             num_frames=1,
             fps=float(self.sample.fps),
             system_prompt=captions.system_prompt,
-            condition_frame_indexes_vision=[0],
+            condition_frame_indexes_vision=pixels.condition_frame_indexes_vision,
             control=control_entry(pixels, prefix_sample),
             multiview=multiview_entry(pixels, frames_per_view=1, captions=captions),
             caption_chunk=caption_chunk,
@@ -605,13 +628,14 @@ class SimulationSession:
         )
         return replace(prepared, rolling_prompt_schedule=schedule, caption_chunk_metadata=metadata)
 
-    def _decode(self, latent: torch.Tensor) -> torch.Tensor:  # latent: [1,C,V*T,h,w]; returns CPU [V,3,F,H,W]
+    def _decode(self, latent: torch.Tensor) -> torch.Tensor:  # latent: [1,C,V*T,h,w]; returns [V,3,F,H,W]
         return decode_rgb_chunk(
             self.pipeline.decode,
             latent,
             num_views=self.num_views,
             output_range=self._tokenizer.get_output_range(),
             partitioner=self._partitioner,
+            to_host=self._host_rgb,
         )
 
     @torch.no_grad()
@@ -667,10 +691,11 @@ class SimulationSession:
     def settle(self) -> None:
         """Run a finished chunk's deferred KV commit; do nothing when none is pending.
 
-        A commit is pending only after an emit step that finished a chunk, until
-        the next step() or settle(). A commit that raises closes the session and
-        propagates; later steps then raise. A call refused because another
-        caller holds the codec keeps the commit pending, so it can be retried.
+        A commit is pending only after an emit step that finished a chunk, including
+        start(None) in emit mode, which generates chunk 0, until the next step() or
+        settle(). A commit that raises closes the session and propagates; later steps
+        then raise. A call refused because another caller holds the codec keeps the
+        commit pending, so it can be retried.
         """
         if self._pending_commit is None:
             return

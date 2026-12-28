@@ -71,6 +71,7 @@ class InferenceConfigView(TypedDict):
     cudnn_deterministic: bool
     cudnn_benchmark: bool
     job_name: str
+    generation_geometry_captions: NotRequired[bool]
     per_view_captions: NotRequired[bool]
     """Whether captions are tokenized separately per camera, derived before discarding training dataloaders."""
 

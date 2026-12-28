@@ -19,6 +19,10 @@ def make_config() -> PosttrainOPDConfig:
     config.rollout.tensor_parallel_size = 1
     config.rl.teacher.tensor_parallel_size = 1
     config.rl.weight_sync_transport = "nixl"
+    # Torch AdamW requires FP32 master weights on the HF seat while keeping BF16 compute/transfer.
+    config.rl.master_dtype = "float32"
+    config.rl.param_dtype = "bfloat16"
+    config.rl.transfer_dtype = "bfloat16"
     config.rl.optimizer.name = "adamw"
     config.job.name = "qwen1p5b_countdown_public_4gpu"
     config.job.wandb_mode = "disabled"

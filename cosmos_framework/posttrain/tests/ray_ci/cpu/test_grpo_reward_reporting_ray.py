@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -95,19 +96,23 @@ def _batch(replica: int) -> list[Trajectory]:
     return trajectories
 
 
+@pytest.fixture(scope="module")
+def ray_cluster() -> Iterator[None]:
+    from cosmos_framework.posttrain.tests.helpers.ray_runtime import module_ray_runtime
+
+    with module_ray_runtime(num_cpus=3, temp_dir="/tmp/c3-grpo-report"):
+        yield
+
+
 @pytest.mark.L0
 @pytest.mark.CPU
 @pytest.mark.parametrize("idle_first", [False, True])
-def test_reward_report_is_barrier_without_materializing_scored_batches_on_driver(idle_first: bool) -> None:
+def test_reward_report_is_barrier_without_materializing_scored_batches_on_driver(
+    ray_cluster: None, idle_first: bool
+) -> None:
     from cosmos_framework.posttrain.control.placement import ActorGroup, DeviceGroup, bind_device_groups
+    from cosmos_framework.posttrain.tests.helpers.ray_runtime import kill_ray_resources
 
-    ray.init(
-        address="local",
-        num_cpus=3,
-        include_dashboard=False,
-        log_to_driver=True,
-        _temp_dir="/tmp/c3-grpo-report",
-    )
     # Production GSM8K enables shared-prefix filtering, which makes the reward WG bulk-consuming.
     # This stronger shape proves reporting does not re-ingress and consume the scored BulkRefs.
     rm = roles.reward("rm", replicas=2, needs_bulk=True)
@@ -143,21 +148,15 @@ def test_reward_report_is_barrier_without_materializing_scored_batches_on_driver
             {"ids": ["r1-t0", "r1-t1"], "actions": [[1, 0], [1, 1]]},
         ]
     finally:
-        ray.shutdown()
+        kill_ray_resources(rm, replay, sink)
 
 
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_one_bad_reward_replica_fails_the_report_barrier_before_replay() -> None:
+def test_one_bad_reward_replica_fails_the_report_barrier_before_replay(ray_cluster: None) -> None:
     from cosmos_framework.posttrain.control.placement import ActorGroup, DeviceGroup, bind_device_groups
+    from cosmos_framework.posttrain.tests.helpers.ray_runtime import kill_ray_resources
 
-    ray.init(
-        address="local",
-        num_cpus=3,
-        include_dashboard=False,
-        log_to_driver=True,
-        _temp_dir="/tmp/c3-grpo-report-bad",
-    )
     rm = roles.reward("rm", replicas=2, needs_bulk=True)
     replay = roles.buffer("replay", replicas=2)
     try:
@@ -179,4 +178,4 @@ def test_one_bad_reward_replica_fails_the_report_barrier_before_replay() -> None
         # The driver stops at the report barrier, so no replica receives a replay write.
         assert replica_lead_values(replay.get_samples(2)) == [[], []]
     finally:
-        ray.shutdown()
+        kill_ray_resources(rm, replay)

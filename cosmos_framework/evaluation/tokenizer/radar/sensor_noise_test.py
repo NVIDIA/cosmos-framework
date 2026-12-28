@@ -295,6 +295,46 @@ def test_osnr_sd_doppler_gate_widens_with_ego_speed_and_stays_wrap_aware() -> No
     assert tp(np.nan, 0.0, 15.0) == 0  # undefined Doppler phase never matches
 
 
+def test_osnr_sd_vector_sigma_d_reduces_to_the_scalar_form_for_boresight_motion() -> None:
+    r, az = np.array([0.5, 10.0, 50.0, 150.0]), np.array([0.0, 30.0, -45.0, 60.0])
+    np.testing.assert_allclose(sn.sigma_doppler_fit_vec(r, az, 15.0, 0.0), sn.sigma_doppler_fit(r, az, 15.0))
+    gt = _osnr_gt(list(r), list(az), [20.0] * 4, 15.0)
+    plain = sn.OSNR_SD_GATES.per_gt(gt)["doppler_mps"]
+    np.testing.assert_allclose(sn.OSNR_SD_GATES.per_gt({**gt, "ego_vxy": np.array([15.0, 0.0])})["doppler_mps"], plain)
+    # a 3-vector (vx, vy, vz) is read as its planar part
+    np.testing.assert_allclose(
+        sn.OSNR_SD_GATES.per_gt({**gt, "ego_vxy": np.array([15.0, 0.0, 0.3])})["doppler_mps"], plain
+    )
+
+
+def test_osnr_sd_halfwidths_reject_a_non_finite_ego_speed_or_sensor_velocity() -> None:
+    gt = _osnr_gt([10.0], [0.0], [20.0], 15.0)
+    with pytest.raises(ValueError, match=r"ego_mps'\] must be finite"):
+        sn.halfwidths_osnr_sd({**gt, "ego_mps": np.float64("nan")})
+    with pytest.raises(ValueError, match=r"ego_vxy'\] must be finite"):
+        sn.halfwidths_osnr_sd({**gt, "ego_vxy": np.array([np.inf, 0.0])})
+
+
+def test_osnr_sd_doppler_gate_follows_the_sensors_own_sideways_motion() -> None:
+    """A front radar in a turn: its mount slides sideways at vy = 1.5 m/s (yaw rate x lever arm) while driving 12 m/s.
+    A near point straight ahead then sweeps across the beam (tangential speed 1.5 m/s), so its Doppler scatters more
+    than the boresight-only model allows."""
+    vx, vy, r = 12.0, 1.5, 1.4
+    s0, s_az, s_v, e = sn.OSNR_SD["sd_params"]
+    by_hand = np.sqrt(s0**2 + (vy * s_az) ** 2 + (vx * s_v) ** 2 + (vy * e / r) ** 2)  # az = 0: v_r = vx, v_t = vy
+    assert sn.sigma_doppler_fit_vec(np.array([r]), np.array([0.0]), vx, vy)[0] == pytest.approx(by_hand)
+
+    def tp(vxy: np.ndarray | None) -> int:
+        gt = _osnr_gt([r], [0.0], [30.0], float(np.hypot(vx, vy)), doppler=[-vx])
+        if vxy is not None:
+            gt["ego_vxy"] = vxy
+        pred = _points([r], [0.0], doppler=[-vx + 0.4])
+        return sn.score_scan_primary(pred, gt, 20.0, metric=sn.OSNR_SD_METRIC).get(f"{sn.OSNR_SD_METRIC}_tp", 0)
+
+    # boresight-only reading: half-width 4 x 0.063 = 0.25 m/s, the 0.4 m/s offset misses; sensor velocity: 0.55 m/s
+    assert (tp(None), tp(np.array([vx, vy]))) == (0, 1)
+
+
 def test_osnr_sd_summary_uses_its_own_key_prefix_and_leaves_the_default_untouched() -> None:
     gt = _osnr_gt([10.0, 40.0, 100.0], [0.0] * 3, [20.0] * 3, 10.0)
     pred = _points([10.5, 40.0, 103.0], [0.0] * 3)

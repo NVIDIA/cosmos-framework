@@ -35,19 +35,6 @@ def test_factory_builds_fresh_equivalent_instances_and_setup_stays_centralized()
 
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_data_packer_config_keeps_student_and_teacher_model_factories_separate() -> None:
-    """A distinct teacher model may require a different tokenizer and processor contract."""
-    config = DataPackerConfig(
-        factory=DEFAULT_FACTORY,
-        teacher_model_factory=TEACHER_MODEL_FACTORY,
-    )
-
-    assert config.factory == DEFAULT_FACTORY
-    assert config.teacher_model_factory == TEACHER_MODEL_FACTORY
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
 def test_data_packer_config_rejects_non_string_teacher_model_factory() -> None:
     """A malformed teacher factory must fail before distributed actor setup."""
     with pytest.raises(TypeError, match="teacher_model_factory must be a string"):

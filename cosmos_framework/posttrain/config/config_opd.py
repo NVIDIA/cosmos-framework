@@ -19,15 +19,18 @@ import attrs
 
 from cosmos_framework.posttrain.config.config import build_root
 from cosmos_framework.posttrain.config.config_grpo import PosttrainGRPOConfig
-from cosmos_framework.posttrain.config.rl import OPDConfig
+from cosmos_framework.posttrain.config.rl import GridConfig, OPDConfig, RolloutConfig
 
 
 @attrs.define(slots=False)
 class PosttrainOPDConfig(PosttrainGRPOConfig):
     algorithm: str = "opd"
+    grid: GridConfig = attrs.field(factory=GridConfig)
     # Preserve the established text-only OPD demo/default. Native OPD recipes select the native backend explicitly.
     model_backend: str = "hf"
     rl: OPDConfig = attrs.field(factory=OPDConfig)
+    # OPD keeps its existing runtime; the GRPO image upgrade does not change its rollout default.
+    rollout: RolloutConfig = attrs.field(factory=RolloutConfig)
 
 
 def make_config(*, register_experiment_configs: bool = True) -> PosttrainOPDConfig:

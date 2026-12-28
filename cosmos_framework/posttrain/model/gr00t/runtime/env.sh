@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: OpenMDW-1.1
+# SPDX-License-Identifier: Apache-2.0
 # Sourced by the shared launcher before Ray and the driver; no OCI ENV is required.
 source /opt/venv/posttrain/bin/activate
-export PYTHONPATH=/workspace/cosmos-framework
+export PYTHONPATH=/workspace/cosmos-framework:/workspace/cosmos-framework/packages/cosmos3:/workspace/cosmos-framework/packages/cosmos-rl
 export POSTTRAIN_RESOURCE_ROOT=/resources
 export POSTTRAIN_SIM_PYTHON=/opt/venv/libero/bin/python
 export LIBERO_CONFIG_PATH=/opt/posttrain/libero/config
@@ -20,9 +20,9 @@ export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
 if [[ -z "${WANDB_API_KEY:-}" && -f /run/secrets/wandb_api_key ]]; then
     export WANDB_API_KEY="$(< /run/secrets/wandb_api_key)"
 fi
-export IMAGINAIRE_OUTPUT_ROOT=/path/to/resource
-export SLURM_LOG_DIR="/path/to/resource}"
-export GR00T_RUNTIME_DIR="/path/to/resource}/$(hostname)"
+export COSMOS_OUTPUT_ROOT=/path/to/runs
+export SLURM_LOG_DIR="/p/launch/sig_${SLURM_JOB_ID}"
+export GR00T_RUNTIME_DIR="/p/r/${SLURM_JOB_ID}/$(hostname)"
 mkdir -p "$GR00T_RUNTIME_DIR"/{tmp,cache,triton,inductor,numba,ray,plasma,shm,ipc,wandb-cache,wandb-config,matplotlib,cuda,torch-extensions,flashinfer,vllm}
 export TMPDIR="$GR00T_RUNTIME_DIR/tmp"
 export XDG_CACHE_HOME="$GR00T_RUNTIME_DIR/cache"

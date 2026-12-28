@@ -51,7 +51,7 @@ def test_all_none_signal_is_rejected():
 
     That failure is silent by construction — the objective would read four Nones, contribute
     nothing, and report a healthy loss — so it has to be refused where the object is built."""
-    with pytest.raises(ValueError, match="all four fields are None"):
+    with pytest.raises(ValueError, match="all fields are None"):
         TeacherSignal()
 
 
@@ -159,3 +159,26 @@ def test_reserved_chunk_payload_also_round_trips():
     assert torch.equal(got.chunk_bounds, bounds)
     assert torch.equal(got.chunk_teacher_logprob, chunk_logprob)
     assert got.topk_ids is None
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_sampled_payload_survives_the_codec_round_trip() -> None:
+    """The realized token logprobs ride alone or align with the top-k positions."""
+    from cosmos_framework.posttrain.comm.transfer.movers import resolve_mover
+
+    ids, logprobs = _topk(n_tokens=3, k=2)
+    sampled = logprobs[:, 0].clone()  # [T]
+    with pytest.raises(ValueError, match="same T positions"):
+        TeacherSignal(topk_ids=ids, topk_logprobs=logprobs, sampled_logprobs=sampled[:-1])
+    rows = [
+        _traj(TeacherSignal(sampled_logprobs=sampled)),
+        _traj(TeacherSignal(topk_ids=ids, topk_logprobs=logprobs, sampled_logprobs=sampled)),
+    ]
+    store = BulkStore()
+    packed = pack_payload(rows, store, threshold=0)
+    assert isinstance(packed[0].transitions[0].targets.sampled_logprobs, BulkRef)
+    restored = materialize_payload(packed, resolve_mover(relationship="same_process"))
+    alone, both = (item.transitions[0].targets for item in restored)
+    assert torch.equal(alone.sampled_logprobs, sampled) and alone.topk_ids is None
+    assert torch.equal(both.sampled_logprobs, sampled) and torch.equal(both.topk_ids, ids)

@@ -12,9 +12,9 @@ from typing import Any
 
 import torch
 
-from cosmos_framework.posttrain.algorithm.ppo.jsd import topk_residual_jsd
+from cosmos_framework.posttrain.algorithm.ppo.jsd import topk_residual_jsd, topk_residual_jsd_from_logs
 from cosmos_framework.posttrain.algorithm.ppo.losses import (
-    categorical_entropy,
+    categorical_entropy_per_token,
     masked_mean,
     ppo_policy_loss,
     ppo_value_loss,
@@ -30,12 +30,22 @@ from cosmos_framework.posttrain.algorithm.primitives.objective import (
     Objective,
     Reduction,
 )
+from cosmos_framework.posttrain.algorithm.primitives.policy_forward import (
+    prepare_policy_capability,
+    project_policy,
+    row_projection_request,
+    tiled_policy_vocab_size,
+    validate_policy_padding,
+)
+from cosmos_framework.posttrain.model.context_parallel import context_parallel_group, shard_episode_inputs
+from cosmos_framework.posttrain.model.tiled_projection import ProjectionRequest, ProjectionScores
 from cosmos_framework.posttrain.model.value import (
     action_state_values,
     extract_causal_logits,
     forward_causal_model,
     model_device,
     response_action_logits,
+    response_logits_to_keep,
     sampled_action_logprobs,
 )
 from cosmos_framework.posttrain.schema import Trajectory
@@ -85,24 +95,29 @@ _VALUE_METRIC_ADAPTER = MetricAdapter(
 class _PreparedEpisode:
     item: PPOTrainingEpisode
     inputs: dict[str, Any]
+    # Under context parallelism, the response offsets this rank's slice holds and the slice
+    # positions that score them (`model/context_parallel.py`). None scores every offset.
+    offsets: tuple[int, ...] | None = None
+    positions: tuple[int, ...] = ()
 
 
+# M below is the number of response offsets a rank scores: T without context parallelism.
 @dataclass(frozen=True)
 class _PolicyTerms:
-    current_logprobs: torch.Tensor  # [T]
-    old_logprobs: torch.Tensor  # [T]
-    advantages: torch.Tensor  # [T]
-    action_mask: torch.Tensor  # [T]
-    entropy_logits: torch.Tensor | None  # [T,V] or None
-    jsd_values: torch.Tensor | None  # [T] or None
+    current_logprobs: torch.Tensor  # [M]
+    old_logprobs: torch.Tensor  # [M]
+    advantages: torch.Tensor  # [M]
+    action_mask: torch.Tensor  # [M]
+    entropy: torch.Tensor | None  # [M] or None
+    jsd_values: torch.Tensor | None  # [M] or None
 
 
 @dataclass(frozen=True)
 class _ValueTerms:
-    current_values: torch.Tensor  # [T]
-    old_values: torch.Tensor  # [T]
-    returns: torch.Tensor  # [T]
-    action_mask: torch.Tensor  # [T]
+    current_values: torch.Tensor  # [M]
+    old_values: torch.Tensor  # [M]
+    returns: torch.Tensor  # [M]
+    action_mask: torch.Tensor  # [M]
 
 
 def _require_finite_coefficient(name: str, value: float, *, positive: bool = False) -> float:
@@ -128,10 +143,33 @@ def _require_finite_outputs(loss: torch.Tensor, metrics: Mapping[str, Any]) -> N
             raise ValueError(f"PPO objective metric {name!r} is non-finite: {value!r}")
 
 
+def _context_parallel_idle_loss(
+    scored: torch.Tensor,
+    metric_names: tuple[str, ...],
+    mean_valid_tokens: float,
+) -> tuple[torch.Tensor, dict[str, Any]]:  # scored: [N], returns loss: []
+    """The zero loss of a context-parallel rank whose slices hold no valid response token.
+
+    It stays connected to this rank's forward: the attention all-to-all backward is a collective,
+    so every CP rank must backpropagate through its slice. Zero-weight metrics leave the
+    token-weighted means of the other ranks unchanged.
+    """
+    loss = scored.sum() * 0.0  # []
+    metrics: dict[str, Any] = dict.fromkeys(metric_names, loss.detach())
+    metrics.update({"ppo_valid_tokens": 0, OBJECTIVE_WEIGHT_SUM: mean_valid_tokens})
+    return loss, metrics
+
+
 def _prepare_episodes(
     model: Any, trajectories: list[Trajectory], role: str
 ) -> tuple[list[_PreparedEpisode], int, float, torch.device]:
-    """Validate already-prepared annotations and materialize model inputs before forward."""
+    """Validate already-prepared annotations and materialize model inputs before forward.
+
+    Under context parallelism each rank keeps its slice of every episode and counts only the valid
+    response tokens that slice scores, so the usual ``local / mean`` token scaling still yields the
+    full-batch gradient once FSDP averages over all ranks.
+    """
+    group = context_parallel_group(model)
 
     def prepare() -> tuple[list[_PreparedEpisode], int, torch.device]:
         device = model_device(model)
@@ -147,13 +185,28 @@ def _prepare_episodes(
                 raise ValueError("PPO objective trajectory is missing policy-computed training targets")
             item = trajectory_to_training_episode(trajectory)
             raw_inputs = processor_inputs_for_role(trajectory, role)
+            validate_policy_padding(model, raw_inputs)
             inputs = {
                 name: value.to(device=device) if isinstance(value, torch.Tensor) else value
                 for name, value in raw_inputs.items()
             }
-            prepared.append(_PreparedEpisode(item=item, inputs=inputs))
-            valid_tokens += sum(item.scored.episode.action_mask)
-        if valid_tokens < 1:
+            episode = item.scored.episode
+            if group is None:
+                prepared.append(_PreparedEpisode(item=item, inputs=inputs))
+                valid_tokens += sum(episode.action_mask)
+                continue
+            # Both objectives read positions P-1 ... P+T-2: the policy's logits there predict the
+            # T actions and the critic's values there estimate the T action states.
+            local_inputs, shard = shard_episode_inputs(inputs, group)
+            positions, offsets = shard.owned(len(episode.prompt_token_ids) - 1, len(episode.action_token_ids))
+            if role == "policy":
+                local_inputs["logits_to_keep"] = torch.tensor(positions, dtype=torch.long, device=device)  # [M]
+            prepared.append(
+                _PreparedEpisode(item=item, inputs=local_inputs, offsets=tuple(offsets), positions=tuple(positions))
+            )
+            valid_tokens += sum(episode.action_mask[offset] for offset in offsets)
+        # A context-parallel slice holding only prompt positions legitimately has no action token.
+        if valid_tokens < 1 and group is None:
             raise ValueError(f"PPO {role} objective rank-local batch contains no valid action tokens")
         return prepared, valid_tokens, device
 
@@ -165,6 +218,94 @@ def _prepare_episodes(
     return prepared, valid_tokens, mean_valid_tokens, device
 
 
+def _policy_request(
+    prepared: _PreparedEpisode, temperature: float, entropy_coef: float, jsd_coef: float, device: torch.device
+) -> ProjectionRequest:
+    item = prepared.item
+    episode = item.scored.episode
+    start = len(episode.prompt_token_ids) - 1
+    targets = torch.tensor(episode.action_token_ids, device=device, dtype=torch.long)
+    positions = torch.arange(start, start + targets.numel(), device=device)
+    support = None
+    if jsd_coef > 0.0:
+        rows = item.scored.reference.support_token_ids
+        if len(rows) != targets.numel() or any(not row or min(row) < 0 or len(set(row)) != len(row) for row in rows):
+            raise ValueError("PPO JSD requires one nonempty, unique vocabulary support per action")
+        width = max(map(len, rows))
+        support = torch.tensor([list(row) + [-1] * (width - len(row)) for row in rows], dtype=torch.long, device=device)
+    return row_projection_request(
+        positions, targets, temperature=temperature, entropy=entropy_coef > 0.0, support=support
+    )
+
+
+def forward_episode_policy(
+    model: Any,
+    item: PPOTrainingEpisode,
+    inputs: dict[str, Any],
+    *,
+    temperature: float,
+    entropy_coef: float,
+    jsd_coef: float,
+    device: torch.device,
+    vocab_size: int | None,
+    episode_index: int,
+    offsets: Sequence[int] | None = None,
+) -> Any:
+    """Run the same aligned action projection for PPO training and on-policy scoring.
+
+    ``offsets`` marks a context-parallel slice, which reaches only the dense path: tiled and fused
+    projection reject cp > 1 (`model/policy_projection.py`), so ``vocab_size`` is None there.
+    """
+    if vocab_size is None:
+        # A context-parallel slice already carries its response positions as ``logits_to_keep``.
+        return forward_causal_model(
+            model,
+            inputs,
+            logits_to_keep=(
+                None if offsets is not None else response_logits_to_keep(len(item.scored.episode.action_token_ids))
+            ),
+        )
+    prepared, request = run_rank_converged(
+        lambda: (
+            prepare_policy_capability(model, inputs),
+            _policy_request(_PreparedEpisode(item, inputs), temperature, entropy_coef, jsd_coef, device),
+        ),
+        f"PPO tiled policy preparation episode {episode_index}",
+    )
+    (output,) = project_policy(model, prepared, request)
+    return output
+
+
+def episode_policy_logprobs(
+    item: PPOTrainingEpisode,
+    output: Any,
+    temperature: float,
+    device: torch.device,
+    offsets: Sequence[int] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Extract the same selected actions, whether the policy returned scores or logits.
+
+    ``offsets`` names the response offsets a dense context-parallel slice scored at its
+    ``logits_to_keep`` positions; None scores all T. Returns ``[M]`` log-probabilities and the
+    ``[M,V]`` dense action logits, or None for projection scores.
+    """
+    if isinstance(output, ProjectionScores):
+        return output.selected[:, 0], None
+    episode = item.scored.episode
+    # [1,P+T,V] or [1,T+1,V], or [1,M,V] at a CP slice's response positions
+    logits = extract_causal_logits(output)
+    if offsets is None:
+        actions = response_action_logits(logits, len(episode.prompt_token_ids), len(episode.action_token_ids))[0]
+        action_ids: Sequence[int] = episode.action_token_ids
+    else:
+        actions = logits[0]  # [M,V]
+        if actions.shape[0] != len(offsets):
+            raise ValueError(f"CP slice returned {actions.shape[0]} logit rows for {len(offsets)} positions")
+        action_ids = [episode.action_token_ids[offset] for offset in offsets]
+    ids = torch.tensor(action_ids, dtype=torch.long, device=device)  # [M]
+    return sampled_action_logprobs(actions, ids, temperature=temperature), actions
+
+
 def _policy_terms(
     prepared: _PreparedEpisode,
     output: Any,
@@ -174,25 +315,27 @@ def _policy_terms(
     jsd_beta: float,
     temperature: float,
     device: torch.device,
+    vocab_size: int | None = None,
 ) -> _PolicyTerms:
     item = prepared.item
     episode = item.scored.episode
-    logits = extract_causal_logits(output)  # [1,P+T,V]
-    action_logits = response_action_logits(  # [T,V]
-        logits,
-        len(episode.prompt_token_ids),
-        len(episode.action_token_ids),
-    )[0]
-    action_ids = torch.tensor(episode.action_token_ids, dtype=torch.long, device=device)  # [T]
-    current_logprobs = sampled_action_logprobs(
-        action_logits,
-        action_ids,
-        temperature=temperature,
-    )  # [T]
-    old_logprobs = torch.tensor(episode.old_logprobs, dtype=torch.float32, device=device)  # [T]
-    advantages = torch.tensor(item.advantages, dtype=torch.float32, device=device)  # [T]
-    action_mask = torch.tensor(episode.action_mask, dtype=torch.bool, device=device)  # [T]
-    entropy_logits = action_logits.float() / temperature if entropy_coef > 0.0 else None  # [T,V] or None
+    offsets: Sequence[int] = range(len(episode.action_token_ids)) if prepared.offsets is None else prepared.offsets
+
+    def owned(values: Sequence[Any]) -> list[Any]:
+        return [values[offset] for offset in offsets]
+
+    # [M], with [M,V] dense action logits or None for projection scores
+    current_logprobs, action_logits = episode_policy_logprobs(item, output, temperature, device, prepared.offsets)
+    entropy = None
+    if entropy_coef > 0.0:
+        if isinstance(output, ProjectionScores):
+            entropy = output.entropy
+        else:
+            assert action_logits is not None
+            entropy = categorical_entropy_per_token(action_logits.float() / temperature)  # [M]
+    old_logprobs = torch.tensor(owned(episode.old_logprobs), dtype=torch.float32, device=device)  # [M]
+    advantages = torch.tensor(owned(item.advantages), dtype=torch.float32, device=device)  # [M]
+    action_mask = torch.tensor(owned(episode.action_mask), dtype=torch.bool, device=device)  # [M]
     jsd_values: torch.Tensor | None = None
     if jsd_coef > 0.0:
         if not episode.behavior_topk_token_ids:
@@ -201,9 +344,9 @@ def _policy_terms(
         token_values: list[torch.Tensor] = []
         for token_index, (support_ids_row, support_probabilities_row, residual_probability) in enumerate(
             zip(
-                reference.support_token_ids,
-                reference.support_probabilities,
-                reference.residual_probabilities,
+                owned(reference.support_token_ids),
+                owned(reference.support_probabilities),
+                owned(reference.residual_probabilities),
                 strict=True,
             )
         ):
@@ -214,8 +357,17 @@ def _policy_terms(
                 device=device,
             )
             residual = torch.tensor(residual_probability, dtype=torch.float64, device=device)  # []
-            token_values.append(
-                topk_residual_jsd(
+            if isinstance(output, ProjectionScores):
+                if vocab_size is None:
+                    raise RuntimeError("PPO tiled JSD needs the policy vocabulary size")
+                selected = output.selected[token_index, 1 : 1 + support_ids.numel()]
+                coarse = torch.cat((selected, output.other[token_index : token_index + 1]))
+                divergence = topk_residual_jsd_from_logs(
+                    coarse, support_probabilities, residual, jsd_beta, vocabulary_size=vocab_size
+                )
+            else:
+                assert action_logits is not None
+                divergence = topk_residual_jsd(
                     action_logits[token_index],
                     support_ids,
                     support_probabilities,
@@ -223,14 +375,18 @@ def _policy_terms(
                     beta=jsd_beta,
                     temperature=temperature,
                 )
-            )
-        jsd_values = torch.stack(token_values)  # [T]
+            token_values.append(divergence)
+        jsd_values = (  # [M]
+            torch.stack(token_values)
+            if token_values
+            else torch.zeros((0,), dtype=torch.float64, device=current_logprobs.device)
+        )
     return _PolicyTerms(
         current_logprobs=current_logprobs,
         old_logprobs=old_logprobs,
         advantages=advantages,
         action_mask=action_mask,
-        entropy_logits=entropy_logits,
+        entropy=entropy,
         jsd_values=jsd_values,
     )
 
@@ -239,6 +395,7 @@ def _policy_loss(
     terms: list[_PolicyTerms],
     *,
     policy_clip: float,
+    dual_clip: float | None,
     entropy_coef: float,
     jsd_coef: float,
     valid_tokens: int,
@@ -248,20 +405,34 @@ def _policy_loss(
     old = torch.cat([term.old_logprobs for term in terms]).detach()  # [N]
     advantages = torch.cat([term.advantages for term in terms]).detach()  # [N]
     action_mask = torch.cat([term.action_mask for term in terms])  # [N]
+    if valid_tokens == 0:
+        return _context_parallel_idle_loss(
+            current,
+            (
+                "ppo_policy_total_loss",
+                "ppo_policy_loss",
+                "ppo_clip_fraction",
+                "ppo_ratio_mean",
+                "ppo_entropy",
+                "ppo_jsd_loss",
+            ),
+            mean_valid_tokens,
+        )
     surrogate, policy_metrics = ppo_policy_loss(
         current,
         old,
         advantages,
         action_mask,
         policy_clip=policy_clip,
+        dual_clip=dual_clip,
     )
     entropy = current.new_zeros(())  # []
     if entropy_coef > 0.0:
-        entropy_inputs = [term.entropy_logits for term in terms]
+        entropy_inputs = [term.entropy for term in terms]
         if any(value is None for value in entropy_inputs):
             raise RuntimeError("PPO policy entropy terms are incomplete")
-        entropy = categorical_entropy(  # []
-            torch.cat([value for value in entropy_inputs if value is not None]),  # [N,V]
+        entropy = masked_mean(  # []
+            torch.cat([value for value in entropy_inputs if value is not None]),  # [N]
             action_mask,
         )
     jsd_loss = current.new_zeros(())  # []
@@ -296,11 +467,17 @@ def make_ppo_policy_objective(
     jsd_coef: float = 0.0,
     jsd_beta: float = 0.5,
     temperature: float = 1.0,
+    dual_clip: float | None = None,
 ) -> Objective:
-    """Bind PPO policy coefficients to the shared trainer Objective contract."""
+    """Bind PPO policy coefficients to the shared trainer Objective contract; ``dual_clip`` bounds a
+    negative-advantage token's loss (``ppo_policy_loss``), ``None`` keeps the plain clipped surrogate."""
     policy_clip = _require_finite_coefficient("policy_clip", policy_clip, positive=True)
     if not math.isfinite(policy_clip) or not 0.0 < policy_clip < 1.0:
         raise ValueError(f"policy_clip must be finite and in (0, 1), got {policy_clip!r}")
+    if dual_clip is not None:
+        dual_clip = _require_finite_coefficient("dual_clip", dual_clip, positive=True)
+        if dual_clip <= 1.0:
+            raise ValueError(f"dual_clip must be finite and > 1 or None, got {dual_clip!r}")
     entropy_coef = _require_finite_coefficient("entropy_coef", entropy_coef)
     jsd_coef = _require_finite_coefficient("jsd_coef", jsd_coef)
     jsd_beta = _require_finite_coefficient("jsd_beta", jsd_beta)
@@ -311,8 +488,20 @@ def make_ppo_policy_objective(
     def objective(model: Any, trajectories: list[Trajectory]) -> tuple[torch.Tensor, dict[str, Any]]:
         prepared, valid_tokens, mean_valid_tokens, device = _prepare_episodes(model, trajectories, "policy")
         terms: list[_PolicyTerms] = []
+        vocab_size = tiled_policy_vocab_size(model)
         for episode_index, item in enumerate(prepared):
-            output = forward_causal_model(model, item.inputs)
+            output = forward_episode_policy(
+                model,
+                item.item,
+                item.inputs,
+                temperature=temperature,
+                entropy_coef=entropy_coef,
+                jsd_coef=jsd_coef,
+                device=device,
+                vocab_size=vocab_size,
+                episode_index=episode_index,
+                offsets=item.offsets,
+            )
             term = run_rank_converged(
                 lambda item=item, output=output: _policy_terms(
                     item,
@@ -322,6 +511,7 @@ def make_ppo_policy_objective(
                     jsd_beta=jsd_beta,
                     temperature=temperature,
                     device=device,
+                    vocab_size=vocab_size,
                 ),
                 f"PPO policy objective post-forward episode {episode_index}",
             )
@@ -330,6 +520,7 @@ def make_ppo_policy_objective(
             lambda: _policy_loss(
                 terms,
                 policy_clip=policy_clip,
+                dual_clip=dual_clip,
                 entropy_coef=entropy_coef,
                 jsd_coef=jsd_coef,
                 valid_tokens=valid_tokens,
@@ -338,18 +529,22 @@ def make_ppo_policy_objective(
             "PPO policy objective finalization",
         )
 
+    identity: dict[str, Any] = {
+        "algorithm": "ppo_policy",
+        "policy_clip": policy_clip,
+        "entropy_coef": entropy_coef,
+        "jsd_coef": jsd_coef,
+        "jsd_beta": jsd_beta,
+        "temperature": temperature,
+    }
+    # Named only when set, so a checkpoint of the plain surrogate keeps its identity.
+    if dual_clip is not None:
+        identity["dual_clip"] = dual_clip
     return Objective(
         objective,
         reduction=Reduction.TOKEN_SUM,
         metric_adapter=_POLICY_METRIC_ADAPTER,
-        identity={
-            "algorithm": "ppo_policy",
-            "policy_clip": policy_clip,
-            "entropy_coef": entropy_coef,
-            "jsd_coef": jsd_coef,
-            "jsd_beta": jsd_beta,
-            "temperature": temperature,
-        },
+        identity=identity,
     )
 
 
@@ -358,15 +553,25 @@ def _value_terms(prepared: _PreparedEpisode, output: Any, *, device: torch.devic
         raise TypeError(f"PPO value model must return a tensor, got {type(output).__name__}")
     item = prepared.item
     episode = item.scored.episode
-    aligned = action_state_values(  # [T+1]
-        output,
-        len(episode.prompt_token_ids),
-        len(episode.action_token_ids),
-    )[0]
-    current_values = aligned[:-1]  # [T]
-    old_values = torch.tensor(item.scored.critic.values[:-1], dtype=torch.float32, device=device)  # [T]
-    returns = torch.tensor(item.returns, dtype=torch.float32, device=device)  # [T]
-    action_mask = torch.tensor(episode.action_mask, dtype=torch.bool, device=device)  # [T]
+    if prepared.offsets is None:
+        aligned = action_state_values(  # [T+1]
+            output,
+            len(episode.prompt_token_ids),
+            len(episode.action_token_ids),
+        )[0]
+        current_values = aligned[:-1]  # [T]
+        offsets: Sequence[int] = range(len(episode.action_token_ids))
+    else:
+        positions = torch.tensor(prepared.positions, dtype=torch.long, device=output.device)  # [M]
+        current_values = output[0, positions]  # [M]
+        offsets = prepared.offsets
+
+    def owned(values: Sequence[Any]) -> list[Any]:
+        return [values[offset] for offset in offsets]
+
+    old_values = torch.tensor(owned(item.scored.critic.values[:-1]), dtype=torch.float32, device=device)  # [M]
+    returns = torch.tensor(owned(item.returns), dtype=torch.float32, device=device)  # [M]
+    action_mask = torch.tensor(owned(episode.action_mask), dtype=torch.bool, device=device)  # [M]
     return _ValueTerms(
         current_values=current_values,
         old_values=old_values,
@@ -387,6 +592,12 @@ def _value_loss(
     old = torch.cat([term.old_values for term in terms]).detach()  # [N]
     returns = torch.cat([term.returns for term in terms]).detach()  # [N]
     action_mask = torch.cat([term.action_mask for term in terms])  # [N]
+    if valid_tokens == 0:
+        return _context_parallel_idle_loss(
+            current,
+            ("ppo_value_loss", "ppo_critic_loss", "ppo_value_clip_fraction"),
+            mean_valid_tokens,
+        )
     value_loss, value_metrics = ppo_value_loss(
         current,
         old,

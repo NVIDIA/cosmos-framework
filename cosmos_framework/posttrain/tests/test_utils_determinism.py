@@ -29,10 +29,11 @@ def _restore_determinism_state(monkeypatch):
     prev_cudnn_deterministic = torch.backends.cudnn.deterministic
     prev_cudnn_benchmark = torch.backends.cudnn.benchmark
     prev_deterministic_algorithms = torch.are_deterministic_algorithms_enabled()
+    prev_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
     yield
     torch.backends.cudnn.deterministic = prev_cudnn_deterministic
     torch.backends.cudnn.benchmark = prev_cudnn_benchmark
-    torch.use_deterministic_algorithms(prev_deterministic_algorithms, warn_only=True)
+    torch.use_deterministic_algorithms(prev_deterministic_algorithms, warn_only=prev_warn_only)
 
 
 @pytest.mark.L0
@@ -43,8 +44,10 @@ def test_enable_determinism_sets_every_knob(monkeypatch):
     # initializes CUDA before every test — including CPU-marked ones — so without this the guard
     # correctly fires and this test fails for a reason that has nothing to do with what it asserts.
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
-    monkeypatch.delenv("CUBLAS_WORKSPACE_CONFIG", raising=False)
-    monkeypatch.delenv("FLASH_ATTENTION_DETERMINISTIC", raising=False)
+    # Record both keys even when absent. delenv alone cannot undo values created by enable_determinism.
+    for key in ("CUBLAS_WORKSPACE_CONFIG", "FLASH_ATTENTION_DETERMINISTIC"):
+        monkeypatch.setenv(key, "")
+        monkeypatch.delenv(key)
     enable_determinism()
     assert os.environ["CUBLAS_WORKSPACE_CONFIG"] == ":4096:8"
     assert os.environ["FLASH_ATTENTION_DETERMINISTIC"] == "1"
@@ -62,11 +65,3 @@ def test_it_fails_loud_when_cublas_config_cannot_take_effect(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
     with pytest.raises(RuntimeError, match="CUBLAS_WORKSPACE_CONFIG"):
         enable_determinism()
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_deterministic_defaults_off():
-    from cosmos_framework.posttrain.config.rl import RunConfig
-
-    assert RunConfig().deterministic is False

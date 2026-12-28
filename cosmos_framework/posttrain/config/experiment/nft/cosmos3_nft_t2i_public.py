@@ -6,8 +6,8 @@ from __future__ import annotations
 
 from hydra.core.config_store import ConfigStore
 
-from cosmos_framework.utils.lazy_config import LazyCall as L
-from cosmos_framework.utils.lazy_config import LazyDict
+from cosmos_framework.configs.core import LazyCall as L
+from cosmos_framework.configs.core import LazyDict
 from cosmos_framework.posttrain.config.experiment.nft import NFT_T2I_PUBLIC_HPSV3_CONTRACT
 from cosmos_framework.posttrain.config.rl import (
     ImageRewardConfig,

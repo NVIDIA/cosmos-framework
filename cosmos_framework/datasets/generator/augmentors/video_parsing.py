@@ -914,11 +914,26 @@ class VideoParsingChunkedFrames(VideoParsingWithFullFrames):
     augmentor via ``data_dict["chunk_start_frame"]`` and ``data_dict["chunk_end_frame"]``.
     Only frames in ``[chunk_start_frame, chunk_end_frame)`` (and the matching audio range)
     are decoded.
+
+    With ``fit_stride_to_max_num_frames=True``, use the smallest integer stride that fits the
+    caption window into ``max_num_frames``. Causal VAE alignment drops up to three trailing
+    samples while preserving that stride.
     """
 
     def __init__(self, input_keys: list, output_keys: Optional[list] = None, args: Optional[dict] = None) -> None:
         super().__init__(input_keys, output_keys, args)
         self.keep_metas: bool = self.args.get("keep_metas", False)
+        self.fit_stride_to_max_num_frames: bool = bool((args or {}).get("fit_stride_to_max_num_frames", False))
+        self.max_num_frames: int = int((args or {}).get("max_num_frames", 1000))
+        if self.fit_stride_to_max_num_frames and self.max_num_frames < 1:
+            raise ValueError(f"max_num_frames must be >= 1 to fit the stride, got {self.max_num_frames}.")
+
+    def _chunk_stride(self, chunk_num_frames: int) -> int:
+        """Stride for a chunk of ``chunk_num_frames`` frames: fitted to ``max_num_frames``, or sampled."""
+        if self.fit_stride_to_max_num_frames:
+            # ceil(n / s) <= max_num_frames for s = ceil(n / max_num_frames), and no smaller s satisfies it.
+            return max(1, -(-chunk_num_frames // self.max_num_frames))
+        return self._sample_stride_with_bias(self.max_stride, self.min_stride)
 
     def __call__(self, data_dict: dict) -> dict | None:
 
@@ -1005,13 +1020,13 @@ class VideoParsingChunkedFrames(VideoParsingWithFullFrames):
                 del video_decoder
                 return None
 
-            stride = self._sample_stride_with_bias(self.max_stride, self.min_stride)
+            stride = self._chunk_stride(chunk_end_clamped - chunk_start_clamped)
             frame_indices = np.arange(chunk_start_clamped, chunk_end_clamped, stride).tolist()
 
             # Align frame count to the active VAE temporal contract.
             # causal_vae=True: 1+4N (causal VAE, e.g. Wan 2.2).
             # causal_vae=False: UniAE chunk/pad alignment if configured; otherwise 4N.
-            num_video_frames = min(len(frame_indices), self.args.get("max_num_frames", 1000))
+            num_video_frames = min(len(frame_indices), self.max_num_frames)
             if self.causal_vae:
                 N = (num_video_frames - 1) // 4
                 num_video_frames = 1 + 4 * N
@@ -1030,10 +1045,7 @@ class VideoParsingChunkedFrames(VideoParsingWithFullFrames):
                 )
                 del video_decoder
                 return None
-            frame_indices = frame_indices[0:num_video_frames]
-            if len(frame_indices) == 0:
-                del video_decoder
-                return None
+            frame_indices = frame_indices[:num_video_frames]
 
             frame_batch = video_decoder.get_frames_at(frame_indices)
             video_frames = frame_batch.data  # [T,C,H,W]

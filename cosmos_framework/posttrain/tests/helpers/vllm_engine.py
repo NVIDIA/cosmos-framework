@@ -1,10 +1,32 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-"""Release in-process vLLM engines between GPU tests."""
+"""Runtime checks and cleanup for vLLM tests."""
 
 from __future__ import annotations
 
 import gc
+import importlib.util
+from pathlib import Path
+
+
+def require_routed_offload_patch() -> None:
+    """Base-only images pass --check but lack the optional routing and retract hooks."""
+    import pytest
+
+    from cosmos_framework.posttrain.roles.rollout.serving.runtime import patch_vllm
+
+    spec = importlib.util.find_spec("vllm")
+    if spec is None or spec.origin is None:
+        pytest.skip("Requires vLLM with the routed-offload patch")
+    try:
+        patch_vllm._apply_patch_set(
+            Path(spec.origin).parent.parent,
+            Path(patch_vllm.__file__).parent,
+            "vllm-0.30.0-routed-offload",
+            check=True,
+        )
+    except (FileNotFoundError, RuntimeError) as exc:
+        pytest.skip(f"Requires the vLLM 0.30.0 routed-offload patch: {exc}")
 
 
 def release_in_process_engines() -> None:

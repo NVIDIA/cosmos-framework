@@ -56,6 +56,7 @@ try:
 
     HAS_WANDB = True
 except ImportError:
+    wandb = None  # type: ignore[assignment]
     HAS_WANDB = False
 
 

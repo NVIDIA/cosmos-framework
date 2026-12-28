@@ -6,6 +6,7 @@ from torch import nn
 
 from cosmos_framework.contracts.state import MemoryStatePort as MemoryState
 from cosmos_framework.model.common.load_balancing_stats import LBLConfig, LBLMetadata
+from cosmos_framework.model.mot.complementary_kv import split_kv_delta_name
 from cosmos_framework.model.mot.sequence_pack import SequencePack
 from cosmos_framework.model.mot.unified_mot import (
     LayerTypes,
@@ -142,8 +143,13 @@ class Qwen3VLMoeTextForCausalLM(Qwen3VLMoePreTrainedModel):
         for name, param in self.named_parameters():
             if "moe_gen" not in name:
                 continue
-            if name.endswith((".delta_a.weight", ".delta_b.weight")):
-                # These factors belong to the generation pathway. DCP restores their checkpoint values.
+            delta = split_kv_delta_name(name)
+            if delta is not None:
+                # Initialize from the full und GQA projection. DCP warm start will
+                # replace this basis using the actual midtraining GQA checkpoint.
+                weight_name = delta[0].replace("_moe_gen", "") + "weight"
+                weight_name = weight_name.replace("_checkpoint_wrapped_module.", "")
+                _copy_und_param_into_gen(self, name, param, state_dict[weight_name])
                 continue
             original_name = name.replace("_moe_gen", "").replace("_checkpoint_wrapped_module.", "")
             if original_name in state_dict:

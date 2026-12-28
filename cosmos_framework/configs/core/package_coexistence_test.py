@@ -31,7 +31,12 @@ import pytest
 pytestmark = [pytest.mark.L1, pytest.mark.CPU]
 
 _PACKAGE_ROOT = Path(__file__).resolve().parents[2]
-_REPOSITORY_ROOT = _PACKAGE_ROOT.parents[2]
+_REPOSITORY_ROOT = next(
+    (p for p in _PACKAGE_ROOT.parents if (p / ".git").exists()),
+    _PACKAGE_ROOT.parents[2]
+    if _PACKAGE_ROOT.parent.name == "cosmos3" and len(_PACKAGE_ROOT.parents) > 2
+    else _PACKAGE_ROOT.parent,
+)
 _LEGACY_PROJECT = _REPOSITORY_ROOT / "packages/cosmos3"
 _LEGACY = "cosmos3"
 _NEW = "cosmos-framework"

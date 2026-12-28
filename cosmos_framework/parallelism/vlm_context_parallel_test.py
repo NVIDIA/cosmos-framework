@@ -31,6 +31,58 @@ def _scalar_ce(hidden: torch.Tensor, weight: torch.Tensor, labels: torch.Tensor,
     return F.cross_entropy(F.linear(hidden, weight), labels, ignore_index=ignore_index, reduction="sum")
 
 
+def _check_pack_plan_ce(
+    hidden: torch.Tensor, weight: torch.Tensor, group: dist.ProcessGroup, backend: str
+) -> None:  # hidden: [1,T,H], weight: [V,H]
+    rank, size = dist.get_rank(group), dist.get_world_size(group)
+    length = hidden.shape[1]
+    split = min(3, length - 1)
+    boundaries = torch.tensor([0, split, length], dtype=torch.int32)  # [K+1]
+    ids = torch.arange(length).unsqueeze(0)  # [1,T]
+    # The final input can predict a token outside the row. The first shard may have no targets.
+    targets = ids + 1  # [1,T]
+    targets[:, 0] = -100
+    packed = shard_text_batch(
+        {
+            "input_ids": ids,
+            "attention_mask": torch.ones_like(ids),  # [1,T]
+            "labels": targets,
+            "labels_are_next_token_targets": True,
+            "position_ids": torch.cat((torch.arange(split), torch.arange(length - split))).expand(3, 1, -1),  # [3,1,T]
+            "cu_seq_lens_q": boundaries,
+            "cu_seq_lens_k": boundaries,
+            "context_parallel_size": size,
+        },
+        group,
+        position_axes=3,
+    )
+    width = length // size
+    owned = slice(rank * width, (rank + 1) * width)
+    torch.testing.assert_close(packed["labels"], targets[:, owned])
+    head = weight.detach().requires_grad_()  # [V,H]
+    dense_loss = F.cross_entropy(F.linear(hidden[0], head), targets[0])  # []
+    (dense_head_grad,) = torch.autograd.grad(dense_loss, head)  # [V,H]
+    with patch.object(ce, "_fused_linear_ce_sum", _scalar_ce):
+        local_loss, stats = ce.fused_weighted_cross_entropy_loss(
+            hidden[:, owned],
+            packed["labels"],
+            head,
+            exponent=0,
+            labels_are_next_token_targets=True,
+            context_parallel_group=group,
+            cu_seq_lens=boundaries,
+            backend=backend,
+        )
+        (head_grad,) = torch.autograd.grad(local_loss, head)  # [V,H]
+    loss_sum = local_loss.detach().clone()  # []
+    counts = stats.per_sample_objective_denominator.clone()  # [K]
+    for value in (loss_sum, head_grad, counts):
+        dist.all_reduce(value, group=group)
+    torch.testing.assert_close(loss_sum / size, dense_loss.detach())
+    torch.testing.assert_close(head_grad / size, dense_head_grad)
+    torch.testing.assert_close(counts, torch.tensor([split - 1, length - split]))
+
+
 def _check_distributed_contract(rank: int, size: int, rendezvous: str, backend: str) -> None:
     torch.set_num_threads(1)
     torch.manual_seed(917 + rank)
@@ -100,6 +152,9 @@ def _check_distributed_contract(rank: int, size: int, rendezvous: str, backend: 
         torch.testing.assert_close(batch["position_ids"], positions[:, :, section])
         full_hidden = torch.sin(torch.arange(80).float()).reshape(1, 16, 5)
         full_weight = torch.cos(torch.arange(85).float()).reshape(17, 5)
+        for length in (size, 16):
+            _check_pack_plan_ce(full_hidden[:, :length], full_weight, group, backend)
+
         for exponent in (0.0, 0.5, 1.0):
             for recompute in (False, True):
                 reference_hidden = full_hidden.clone().requires_grad_()

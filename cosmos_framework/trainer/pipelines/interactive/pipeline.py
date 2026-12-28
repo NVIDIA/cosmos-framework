@@ -45,6 +45,8 @@ from cosmos_framework.configs.base.defaults.interactive_replay_attention import 
     TEACHER_FORCING_KV_IMPLEMENTATIONS,
     TeacherForcingKVImplementation,
     TeacherForcingReplayPolicyConfig,
+    canonical_teacher_forcing_kv_implementation,
+    upgrade_saved_replay_policy,
 )
 from cosmos_framework.contracts.inference import InferencePipelineConstruction
 from cosmos_framework.contracts.state import MemoryStatePort as MemoryState
@@ -55,11 +57,14 @@ from cosmos_framework.data.sequence_packing.generator.packers import make_teache
 from cosmos_framework.data.sequence_packing.interactive.packers import (
     pack_input_sequence_autoregressive_batch,
 )
+from cosmos_framework.model.mot.causal.cudnn_replay import (
+    require_replay_cross_view_supported,
+    resolve_replay_backend,
+)
 from cosmos_framework.model.mot.causal.flex_attention import (
     build_teacher_forcing_clean_target_token_indexes,
 )
 from cosmos_framework.model.mot.causal.kv_cache import TeacherForcingMemoryState
-from cosmos_framework.model.mot.causal.maskless_attention import require_gapped_replay
 from cosmos_framework.model.mot.causal.multiview_ar import JointARCache
 from cosmos_framework.model.mot.causal.network import build_interactive_multiview_mask_items
 from cosmos_framework.runtime.manifests.interactive.mot import DualKVCache
@@ -72,7 +77,9 @@ from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline
 _TEACHER_FORCING_REPLAY_STRATEGIES: tuple[str, ...] = ("teacher_forcing", "teacher_forcing_dcm")
 
 
-def _resolve_teacher_forcing_replay_policy(value: Any) -> TeacherForcingReplayPolicyConfig:
+def _resolve_teacher_forcing_replay_policy(
+    value: Any, *, implementation: str = "multiview_flex_kv"
+) -> TeacherForcingReplayPolicyConfig:
     """Canonicalize LazyConfig policy values and revalidate all policy invariants."""
     if OmegaConf.is_config(value):
         # ``to_object`` preserves an unstructured exported mapping as another
@@ -85,7 +92,8 @@ def _resolve_teacher_forcing_replay_policy(value: Any) -> TeacherForcingReplayPo
         # the real fields, and attrs rejects it as an unexpected keyword. In-process
         # construction never sees the marker, so this only failed when loading from an
         # export -- which is every public run of a causal model.
-        value = TeacherForcingReplayPolicyConfig(**{k: v for k, v in value.items() if not k.startswith("_")})
+        # Removed keys (deduplicate_cross_view) are dropped the same way.
+        value = TeacherForcingReplayPolicyConfig(**upgrade_saved_replay_policy(value, implementation=implementation))
     if not isinstance(value, TeacherForcingReplayPolicyConfig):
         raise TypeError(
             "teacher_forcing_replay_policy must resolve to a TeacherForcingReplayPolicyConfig, "
@@ -97,7 +105,8 @@ def _resolve_teacher_forcing_replay_policy(value: Any) -> TeacherForcingReplayPo
 
 
 def _resolve_teacher_forcing_kv_implementation(value: Any) -> TeacherForcingKVImplementation:
-    """Validate the public replay selector after LazyConfig resolution."""
+    """Validate the public replay selector after LazyConfig resolution; a former name maps to its replacement."""
+    value = canonical_teacher_forcing_kv_implementation(value)
     supported_implementations = TEACHER_FORCING_KV_IMPLEMENTATIONS
     if value not in supported_implementations:
         raise ValueError(
@@ -183,7 +192,7 @@ class InteractiveMoTPipeline(_CausalPipelineHookNames):
             )
         self._teacher_forcing_kv_implementation_runtime = implementation
         self._teacher_forcing_replay_policy_runtime = _resolve_teacher_forcing_replay_policy(
-            values.teacher_forcing_replay_policy
+            values.teacher_forcing_replay_policy, implementation=values.teacher_forcing_kv_implementation
         )
         super().__init__(config, executor_config)
         if self.config.enable_moba:
@@ -194,7 +203,9 @@ class InteractiveMoTPipeline(_CausalPipelineHookNames):
         policy = getattr(self, "_teacher_forcing_replay_policy_runtime", None)
         if not isinstance(policy, TeacherForcingReplayPolicyConfig):
             policy = self.config.teacher_forcing_replay_policy
-        policy = _resolve_teacher_forcing_replay_policy(policy)
+        policy = _resolve_teacher_forcing_replay_policy(
+            policy, implementation=getattr(self.config, "teacher_forcing_kv_implementation", "singleview_threeway_kv")
+        )
         self._teacher_forcing_replay_policy_runtime = policy
         return policy
 
@@ -240,13 +251,16 @@ class InteractiveMoTPipeline(_CausalPipelineHookNames):
         attention_scope = self.config.multiview_attention.mask.attention_scope
         cross_view_temporal_bounds = self.config.multiview_attention.mask.cross_view.temporal_window_bounds
         multiview_backend = self.config.multiview_attention.backend
-        maskless_replay = (
-            video_temporal_causal and self._get_teacher_forcing_kv_implementation() == "multiview_maskless_kv"
-        )
-        if maskless_replay and not is_architecture_only_model_construction():
-            # Validate the execution device before network construction enters the meta device context.
-            # Checkpoint conversion only inspects architecture and never executes replay kernels.
-            require_gapped_replay(torch.device(self.tensor_kwargs["device"]))
+        if uses_multiview_replay_kv:
+            # Fail at setup rather than run with a cross-view rule the replay predicate ignores.
+            require_replay_cross_view_supported(self.config.multiview_attention.mask.cross_view)
+            # Resolve (and check) the replay backend on the execution device before network construction
+            # enters the meta device context. Checkpoint conversion only inspects architecture and never
+            # executes replay kernels, so it takes the device-independent Triton geometry.
+            replay_backend = resolve_replay_backend(
+                multiview_backend,
+                None if is_architecture_only_model_construction() else torch.device(self.tensor_kwargs["device"]),
+            )
         self.config.joint_attn_implementation = "multiview" if uses_multiview_replay_kv else "three_way"
         if uses_multiview_replay_kv:
             # Core validates temporal causality as a three-way-only layout.
@@ -258,19 +272,16 @@ class InteractiveMoTPipeline(_CausalPipelineHookNames):
             self.config.multiview_attention.mask.cross_view.temporal_window_bounds = (
                 None if window_seconds is None else (-window_seconds, 0.0)
             )
-            if maskless_replay:
-                self.config.multiview_attention.backend = "maskless"
-                # Core's bidirectional geometry has no sliding-window fold.
-                # Replay replaces that geometry with its own same-instant
-                # visibility plan before decoder execution.
-                self.config.multiview_attention.mask.cross_view.temporal_window_bounds = None
+            # Replay replaces the bidirectional plan with its own replay plan (cuDNN
+            # intervals or a PyTorch FlexAttention block mask) before decoder execution.
+            self.config.multiview_attention.backend = replay_backend
         try:
             if uses_multiview_replay_kv:
                 with interactive_mot_manifest.interactive_network_construction():
                     net = super().build_net(dtype, mp_policy=mp_policy, lora_enabled=lora_enabled)
             else:
                 net = super().build_net(dtype, mp_policy=mp_policy, lora_enabled=lora_enabled)
-            if maskless_replay:
+            if uses_multiview_replay_kv:
                 # Each network owns the resolved backend geometry, independently
                 # of the student/teacher selectors restored on the model below.
                 net.config.multiview_attention_config = copy.deepcopy(self.config.multiview_attention)
@@ -280,17 +291,12 @@ class InteractiveMoTPipeline(_CausalPipelineHookNames):
             self.config.multiview_attention.mask.attention_scope = attention_scope
             self.config.multiview_attention.mask.cross_view.temporal_window_bounds = cross_view_temporal_bounds
             self.config.multiview_attention.backend = multiview_backend
-        if uses_multiview_replay_kv and not maskless_replay:
-            # T's network config held the caller's multiview config itself, so it read the values restored above;
-            # the shared constructor now holds a private snapshot of the values in force while it ran (tracked change).
-            net.config.multiview_attention_config = copy.deepcopy(self.config.multiview_attention)
 
         if uses_multiview_replay_kv:
             net.config.video_temporal_causal = video_temporal_causal
             net.video_temporal_causal = video_temporal_causal
             setattr(net, "teacher_forcing_replay_policy", replay_policy)
             setattr(net, "teacher_forcing_frames_per_chunk", self.config.teacher_forcing_frames_per_chunk)
-            setattr(net, "teacher_forcing_maskless", maskless_replay)
         return net
 
     def maybe_convert_linears_to_nvfp4(self) -> None:
@@ -318,9 +324,9 @@ class InteractiveMoTPipeline(_CausalPipelineHookNames):
         """Whether this run selected the shared two-way multiview replay layout."""
         implementation = self._get_teacher_forcing_kv_implementation()
         _validate_teacher_forcing_kv_strategy(implementation, self.config.causal_training_strategy)
-        return self.config.causal_training_strategy in _TEACHER_FORCING_REPLAY_STRATEGIES and implementation in (
-            "multiview_flex_kv",
-            "multiview_maskless_kv",
+        return (
+            self.config.causal_training_strategy in _TEACHER_FORCING_REPLAY_STRATEGIES
+            and implementation == "multiview_flex_kv"
         )
 
     def pack_input_sequence(self, *args: Any, **kwargs: Any) -> PackedSequence:
@@ -394,6 +400,10 @@ class InteractiveMoTPipeline(_CausalPipelineHookNames):
             packed_sequence.lidar.tokens = [
                 token.to(dtype=self.precision) for token in packed_sequence.lidar.tokens
             ]  # list of [1,C,T,H,W]
+        if packed_sequence.radar is not None:
+            packed_sequence.radar.tokens = [
+                token.to(dtype=self.precision) for token in packed_sequence.radar.tokens
+            ]  # list of [1,C,T,H,W]
         if packed_sequence.action is not None and packed_sequence.action.tokens:
             packed_sequence.action.tokens = [token.to(dtype=self.precision) for token in packed_sequence.action.tokens]
         if packed_sequence.sound is not None and packed_sequence.sound.tokens:
@@ -414,8 +424,8 @@ class InteractiveMoTPipeline(_CausalPipelineHookNames):
         if self._uses_multiview_replay_kv():
             if packed_sequence.vision is None or packed_sequence.num_views_per_vision_item is None:
                 raise ValueError("Two-way replay teacher forcing requires multiview vision metadata.")
-            # Match the packer's per-sample order: RGB items, then LiDAR items.
-            # A clean LiDAR target must keep its original role in the replay mask.
+            # Match the packer's per-sample order: RGB items, then LiDAR and radar items.
+            # Each clean sensor target must keep its original role in the replay mask.
             original_condition_masks = [
                 item.condition_mask.clone()
                 for sample_items in build_interactive_multiview_mask_items(packed_sequence)
@@ -429,10 +439,12 @@ class InteractiveMoTPipeline(_CausalPipelineHookNames):
                 device=packed_sequence.text_ids.device,
             )  # [S_clean_real]
             flex_backend = getattr(net, "flex_backend", None)
-            maskless_replay = getattr(net, "teacher_forcing_maskless", False)
-            if flex_backend is None and not maskless_replay:
+            if flex_backend is None:
                 raise ValueError("Two-way Flex teacher forcing requires the network FlexAttention backend.")
-            kv_alignment = 1 if maskless_replay else flex_backend.block_size[1]
+            # cuDNN replay's geometry has a (1, 1) block: its intervals need no K/V padding.
+            # A persistent cache stores exactly the selected rows. The replay plan pads
+            # the concatenated stream for block kernels after the cache read.
+            kv_alignment = 1 if persistent_cache is not None else flex_backend.block_size[1]
             selected_clean_target_padded_capacity = (
                 (clean_target_indexes.numel() + kv_alignment - 1) // kv_alignment
             ) * kv_alignment
@@ -450,8 +462,8 @@ class InteractiveMoTPipeline(_CausalPipelineHookNames):
             selected_clean_gen_token_indexes=clean_target_indexes,
         )
         if persistent_cache is not None:
-            if not detach_clean_kv or not getattr(net, "teacher_forcing_maskless", False):
-                raise ValueError("Persistent clean replay requires detached maskless teacher forcing.")
+            if not detach_clean_kv or not self._uses_multiview_replay_kv():
+                raise ValueError("Persistent clean replay requires detached multiview replay teacher forcing.")
             # Match the joint rollout's policy contract at this lower-level entry point.
             # Global controls can change an earlier target's clean K/V as the prefix grows.
             if tf_memory.teacher_forcing_replay_policy.control_visibility != "causal":
@@ -483,7 +495,12 @@ class InteractiveMoTPipeline(_CausalPipelineHookNames):
         if not self.config.video_temporal_causal:
             raise ValueError("Teacher-forcing replay requires video_temporal_causal=True.")
         if self.config.teacher_forcing_target_only_no_text_pass2:
-            if packed_seq.action is not None or packed_seq.sound is not None or packed_seq.lidar is not None:
+            if (
+                packed_seq.action is not None
+                or packed_seq.sound is not None
+                or packed_seq.lidar is not None
+                or packed_seq.radar is not None
+            ):
                 raise ValueError("teacher_forcing_target_only_no_text_pass2 supports vision-only generation batches.")
             expected_items = [2] if packed_seq.vision is not None and len(packed_seq.vision.token_shapes) == 2 else [1]
             # Single-target packs, including control dropout, use implicit item grouping.
@@ -502,13 +519,15 @@ class InteractiveMoTPipeline(_CausalPipelineHookNames):
                 )
         if self._uses_multiview_replay_kv():
             if packed_seq.vision is None or packed_seq.action is not None or packed_seq.sound is not None:
-                raise ValueError("Two-way replay teacher forcing supports RGB and optional LiDAR generation batches.")
+                raise ValueError("Two-way replay teacher forcing supports RGB with optional LiDAR and radar.")
             if packed_seq.num_views_per_vision_item is None:
                 raise ValueError(
                     "Two-way replay teacher forcing requires per-camera VAE metadata; enable "
                     "enable_per_camera_vae_encoding on the dataset."
                 )
             return
+        if packed_seq.radar is not None:
+            raise ValueError("Radar teacher forcing requires multiview replay.")
         if packed_seq.vision is None or len(packed_seq.vision.token_shapes) not in (1, 2):
             num_layouts = 0 if packed_seq.vision is None else len(packed_seq.vision.token_shapes)
             raise ValueError(

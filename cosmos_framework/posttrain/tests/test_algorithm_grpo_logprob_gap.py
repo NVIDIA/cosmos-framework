@@ -107,9 +107,12 @@ def test_gap_metrics_measure_recorded_rollout_logprobs_token_weighted(monkeypatc
     def run(shard):
         calls: list[tuple[str, torch.dtype]] = []
 
-        def fake_all_reduce(tensor, op=None):
+        def fake_all_reduce(tensor: torch.Tensor, op: dist.ReduceOp | None = None) -> None:
             calls.append((str(op), tensor.dtype))
-            if tensor.dtype is not torch.int32:  # int32 is the failure flag: leave it at 0 == no failure
+            if tensor.dtype is torch.int32:
+                if tensor.shape == (2,):  # The peer has input and reports no preparation failure.
+                    tensor[0] = 1
+            else:
                 tensor.fill_(1.0)
 
         monkeypatch.setattr(dist, "is_initialized", lambda: True)

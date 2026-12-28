@@ -463,32 +463,21 @@ def test_av_multiview_system_prompt_is_one_literal_with_pinned_digest() -> None:
 
 
 
-def test_opening_chunk_ignores_later_camera_failures(tmp_path: Path) -> None:
+def test_opening_chunk_ignores_missing_later_chunks(tmp_path: Path) -> None:
     payloads = {
-        camera: {"chunks": [{"start_frame": 0, "end_frame": 351, "caption": f"Opening {camera}"}], "complete": False}
-        for camera in CAMERAS
+        CAMERAS[0]: _structured([(0, 351, f"Opening {CAMERAS[0]}"), (351, 600, "Later")]),
+        CAMERAS[1]: _structured([(0, 351, f"Opening {CAMERAS[1]}")]),
     }
-    payloads[CAMERAS[0]]["chunks"].append({"start_frame": 351, "end_frame": 600, "caption": "Later"})
     (chunk,) = captions.load_caption_chunks(_sample(tmp_path, payloads))
     assert (chunk.frame_start, chunk.frame_end) == (0, 351)
-    payloads[CAMERAS[1]]["chunks"][0]["start_frame"] = 351
-    payloads[CAMERAS[1]]["chunks"][0]["end_frame"] = 600
-    with pytest.raises(ValueError, match="uncovered frame range"):
+    payloads[CAMERAS[1]] = _structured([(351, 600, "Later")])
+    with pytest.raises(ValueError, match=rf"{CAMERAS[1]}.*uncovered frame range"):
         captions.load_caption_chunks(_sample(tmp_path, payloads))
 
 
 @pytest.mark.parametrize("first_only", [False, True])
-def test_failed_middle_chunk_only_blocks_full_rollout(tmp_path: Path, first_only: bool) -> None:
-    payloads = {
-        camera: {
-            "chunks": [
-                {"start_frame": 0, "end_frame": 351, "caption": "Opening."},
-                {"start_frame": 700, "end_frame": 1051, "caption": "Later."},
-            ],
-            "failed_chunks": [{"start_frame": 351, "end_frame": 700}],
-        }
-        for camera in CAMERAS
-    }
+def test_missing_middle_chunk_only_blocks_full_rollout(tmp_path: Path, first_only: bool) -> None:
+    payloads = {camera: _structured([(0, 351, "Opening."), (700, 1051, "Later.")]) for camera in CAMERAS}
     sample = _sample(tmp_path, payloads, num_video_frames_per_chunk=297, multiview={"use_first_chunk_only": first_only})
     if first_only:
         assert len(captions.load_caption_chunks(sample)) == 1
@@ -499,10 +488,7 @@ def test_failed_middle_chunk_only_blocks_full_rollout(tmp_path: Path, first_only
 
 @pytest.mark.parametrize("generated_frames", [297, None])
 def test_different_opening_ends_cover_the_generated_window(tmp_path: Path, generated_frames: int | None) -> None:
-    payloads = {
-        camera: {"chunks": [{"start_frame": 0, "end_frame": end, "caption": camera}]}
-        for camera, end in zip(CAMERAS, [351, 400], strict=True)
-    }
+    payloads = {camera: _structured([(0, end, camera)]) for camera, end in zip(CAMERAS, [351, 400], strict=True)}
     sample = _sample(tmp_path, payloads, num_video_frames_per_chunk=generated_frames)
     (chunk,) = captions.load_caption_chunks(sample)
     assert captions.chunk_frame_count(sample, [chunk]) == (297 if generated_frames else 349)
@@ -513,17 +499,14 @@ def test_different_opening_ends_cover_the_generated_window(tmp_path: Path, gener
 
 
 def test_opening_caption_must_cover_generated_frames(tmp_path: Path) -> None:
-    payloads = {
-        camera: {"chunks": [{"start_frame": 0, "end_frame": end, "caption": camera}]}
-        for camera, end in zip(CAMERAS, [351, 200], strict=True)
-    }
+    payloads = {camera: _structured([(0, end, camera)]) for camera, end in zip(CAMERAS, [351, 200], strict=True)}
     sample = _sample(tmp_path, payloads, num_video_frames_per_chunk=297)
     with pytest.raises(ValueError, match=rf"{CAMERAS[1]}.*uncovered frame range \[200, 297\)"):
         captions.load_caption_chunks(sample)
 
 
-def test_failed_opening_export_names_camera_and_window(tmp_path: Path) -> None:
-    payloads = {camera: {"chunks": [], "failed_chunks": [{"start_frame": 0, "end_frame": 400}]} for camera in CAMERAS}
+def test_empty_caption_file_names_camera_and_window(tmp_path: Path) -> None:
+    payloads = {camera: _structured([]) for camera in CAMERAS}
     with pytest.raises(ValueError, match=rf"{CAMERAS[0]}.*uncovered frame range \[0, 297\)"):
         captions.load_caption_chunks(_sample(tmp_path, payloads, num_video_frames_per_chunk=297))
 

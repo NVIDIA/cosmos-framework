@@ -32,8 +32,31 @@ from cosmos_framework.runtime.logging import log
 # --- caption chunks (inference.py:3818-3835) ----------------------------------------------------------------------------
 
 
+def bind_training_view_slots(multiview: dict[str, Any]) -> dict[str, str]:
+    """Sort whole camera records as in training. Keep file paths and physical pose stream IDs intact."""
+    from cosmos_framework.datasets.generator.multiview.multiview_data_source import generic_view_slots
+
+    views = sorted(multiview["views"], key=lambda view: view["camera_key"])
+    slots = generic_view_slots(len(views))
+    camera_by_slot = {slot: view["camera_key"] for slot, view in zip(slots, views, strict=True)}
+    multiview["views"] = [{**view, "camera_key": slot} for slot, view in zip(slots, views, strict=True)]
+    if multiview.get("sensor_rig") is not None:
+        rig = multiview["sensor_rig"]
+        extrinsics = rig["camera_to_rig"]
+        multiview["sensor_rig"] = {
+            **rig,
+            "camera_to_rig": {slot: extrinsics[key] for slot, key in camera_by_slot.items()},
+        }
+    return camera_by_slot
+
+
 def load_caption_chunks(
-    sample: OmniSampleArgs, *, hold_first_caption: bool = False, causal: bool = False, rolling: bool = False
+    sample: OmniSampleArgs,
+    *,
+    hold_first_caption: bool = False,
+    causal: bool = False,
+    rolling: bool = False,
+    sample_rig_captions: bool = False,
 ) -> list[Any]:
     """Load the selected text field through the shared old/new-format dispatcher.
 
@@ -61,8 +84,8 @@ def load_caption_chunks(
     caption_chunks = load_multiview_caption_chunks_per_view(
         multiview.views,
         first_only=hold_first_caption or multiview.use_first_chunk_only,
+        sample_rig_captions=sample_rig_captions,
         generated_frame_count=sample.num_video_frames_per_chunk,
-        caption_text_field=multiview.caption_text_field,
         caption_style=multiview.caption_style,
         first_caption_paragraph_only=multiview.first_caption_paragraph_only and (hold_first_caption or not causal),
     )
@@ -216,7 +239,13 @@ def with_camera_pose_info(
 
 
 def per_view_captions(
-    sample: OmniSampleArgs, view_prompts: Sequence[str], *, h: int, w: int, system_prompt: str | None = None
+    sample: OmniSampleArgs,
+    view_prompts: Sequence[str],
+    *,
+    h: int,
+    w: int,
+    system_prompt: str | None = None,
+    pose_available: bool | None = None,
 ) -> MultiviewCaptions:
     """``_get_per_view_prompt_sample_data`` (``inference.py:1355-1407``) + the emphasis loop (:2134-2141) for one sample.
 
@@ -254,7 +283,7 @@ def per_view_captions(
     emphasis = control_emphasis(sample)
     if emphasis is not None:
         captions = [caption.rstrip() + emphasis for caption in captions]
-    captions = with_camera_pose_info(sample, captions)
+    captions = with_camera_pose_info(sample, captions, available=pose_available)
     return MultiviewCaptions(captions=captions, negative_caption=negative_caption, system_prompt=system_prompt)
 
 

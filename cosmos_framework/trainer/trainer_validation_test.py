@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 
 import itertools
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import nullcontext
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest import mock
 
 import pytest
@@ -57,7 +57,7 @@ def _make_iterator_trainer(*, max_val_iter: int | None, prefetch_validation: boo
 
 def _run_validation_calls(
     trainer: Trainer,
-    dataloader_val: _CountingValidationLoader | _FiniteValidationLoader,
+    dataloader_val: Iterable[dict[str, int]],
     num_calls: int,
 ) -> list[list[dict[str, int]]]:
     trainer.callbacks = mock.Mock()
@@ -76,7 +76,7 @@ def _run_validation_calls(
     with mock.patch.object(trainer_module.device, "to", _identity_to):
         for call_index in range(num_calls):
             start = model.validation_step.call_count
-            trainer.validate(dataloader_val, iteration=(call_index + 1) * 100)
+            trainer.validate(cast(torch.utils.data.DataLoader, dataloader_val), iteration=(call_index + 1) * 100)
             windows.append(
                 [validation_call.args[0] for validation_call in model.validation_step.call_args_list[start:]]
             )
@@ -91,6 +91,17 @@ def test_max_val_iter_consumes_only_scored_batches() -> None:
 
     assert windows == [[{"batch_id": 1}], [{"batch_id": 2}]]
     assert dataloader_val.num_yielded == 2
+
+
+def test_validation_loader_cannot_advance_training_rng_when_isolated() -> None:
+    trainer = _make_iterator_trainer(max_val_iter=None, prefetch_validation=False)
+    trainer.config.trainer.preserve_validation_rng = True
+    # Creating the real DataLoader's iterator consumes a seed even with no workers.
+    dataset = torch.utils.data.TensorDataset(torch.tensor([1]))
+    loader = torch.utils.data.DataLoader(dataset, collate_fn=lambda items: {"batch_id": int(items[0][0])})
+    before = torch.get_rng_state()
+    assert _run_validation_calls(trainer, loader, num_calls=1) == [[{"batch_id": 1}]]
+    assert torch.equal(before, torch.get_rng_state())
 
 
 def test_prefetch_validation_reuses_iterator_between_calls() -> None:

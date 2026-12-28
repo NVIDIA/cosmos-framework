@@ -63,9 +63,13 @@ def timeout_handler(timeout_period: float, signum: int, frame: int) -> None:
     # What to do when the process gets stuck. For now, we simply end the process.
     error_message = f"Timeout error: more than {timeout_period} seconds passed since the last iteration."
     if distributed.is_rank0():
-        import wandb
+        try:
+            import wandb
+        except ImportError:
+            wandb = None  # type: ignore[assignment]
 
-        wandb.alert(title="Timeout error!", text=error_message, level=wandb.AlertLevel.ERROR)
+        if wandb is not None and wandb.run is not None:
+            wandb.alert(title="Timeout error!", text=error_message, level=wandb.AlertLevel.ERROR)
     raise TimeoutError(error_message)
 
 

@@ -67,6 +67,10 @@ from cosmos_framework.data.sequence_packing.generator.training_template import (
     prepare_host_metadata,
 )
 from cosmos_framework.generation.diffusion.solvers.fixed_step import FixedStepSampler
+from cosmos_framework.generation.diffusion.terminal_noise import (
+    place_terminal_noise_mass,
+    terminal_noise_generator,
+)
 from cosmos_framework.inference.optimization.diffusion_cache import (
     _resolve_generation_num_steps,
     _velocity_pathways,
@@ -102,6 +106,12 @@ from cosmos_framework.trainer.pipelines.mot import (
     pack_templates,
     sound_generation,
     text_kv_reuse,
+)
+from cosmos_framework.trainer.pipelines.mot.action_stream_loss import (
+    action_stream_token_items,
+    add_action_stream_losses,
+    check_action_stream_loss_config,
+    record_action_token_metrics,
 )
 from cosmos_framework.trainer.pipelines.mot.batch_transport import (
     PreparedBatch,
@@ -169,7 +179,7 @@ def vision_data_resolutions(
     """
     # image_size[i] may be (1, 4) from IterativeJointDataLoader or (4,) from custom_collate_fn.
     explicit_tokenizer_resolutions = data_batch.get("vision_tokenizer_resolution")
-    target_tokenizer_resolutions: list[str] | None = None
+    target_tokenizer_resolutions: list[str | None] | None = None
     if explicit_tokenizer_resolutions is not None:
         # One route per vision item; the noise schedule follows each sample's generated (last) item.
         item_counts = gen_data_clean.num_vision_items_per_sample or [1] * gen_data_clean.batch_size
@@ -181,7 +191,7 @@ def vision_data_resolutions(
         item_end = 0
         for item_count in item_counts:
             item_end += item_count
-            target_tokenizer_resolutions.append(explicit_tokenizer_resolutions[item_end - 1])
+            target_tokenizer_resolutions.append(explicit_tokenizer_resolutions[item_end - 1] if item_count else None)
     data_resolutions: list[str] | str | None
     if "image_size" in data_batch:
         data_resolutions = []
@@ -380,6 +390,8 @@ class MoTPipelineExecutor(Executor):
             # EMA policy, optimizer or CP training payload is constructed.
             return
         if not self.inference_mode:
+            if getattr(self.config, "action_stream_loss", None) is not None:
+                check_action_stream_loss_config(self.config)
             # This rank's post-tokenizer payload, encoded once at the start of each
             # CP data window and retained until every CP rank has owned one slot.
             self._cp_local_training_payload: dict[str, Any] | None = None
@@ -828,6 +840,7 @@ class MoTPipelineExecutor(Executor):
                 views,
                 num_view_embeddings=self.pipeline.config.diffusion_expert_config.num_view_embeddings,
                 geometry_mode=self.pipeline.config.multiview_attention.geometry_position_encoding,
+                camera_pose=getattr(self.pipeline.config, "camera_pose", None),
             )
 
             # The legacy inference helper deliberately passes is_video=False for
@@ -844,6 +857,7 @@ class MoTPipelineExecutor(Executor):
             parallel_dims = self.pipeline.parallel_dims
             distributed = parallel_dims is not None and torch.distributed.is_initialized()
             cfgp_group = parallel_dims.cfgp_mesh.get_group() if distributed and parallel_dims.cfgp_enabled else None
+            ep_group = parallel_dims.moe_mesh["ep"].get_group() if distributed and parallel_dims.ep_enabled else None
             if distributed:
                 for enabled, mesh in (
                     (parallel_dims.cp_enabled, parallel_dims.cp_mesh),
@@ -891,12 +905,19 @@ class MoTPipelineExecutor(Executor):
             # fast path did; CFG parallelism takes precedence (the original disabled it at setup).
             # D-T2-1: the original's Transfer entry never requested batched CFG and its fast path needed no
             # postprocess (omni_mot_model.py:4212-4216).
-            batched_cfg = bool(use_batched_cfg) and cfgp_group is None and controls is None
+            # Agreed over the shard group like the other per-request choices: ``auto`` decides per batch from its token
+            # count, so replicas that share an FSDP shard group can ask for different modes, and one replica running
+            # two forwards a step against another's one would misalign the group's collectives.
+            batched_cfg = _all_group_ranks_allow(
+                bool(use_batched_cfg) and cfgp_group is None and controls is None,
+                shard_group.group,
+                shard_group.device,
+            )
             if batched_cfg:
                 plans_doubled, data_doubled = doubled_context(plans, data)
                 tokens_doubled = cond_tokens + uncond_tokens
             # Request-local text K/V reuse as the original: eligibility agreed over the shard group, then the
-            # CFG-parallel pair; one cache per guidance branch (a shared one under batched CFG), request-scoped.
+            # CFG-parallel pair, then the EP group; one cache per guidance branch (a shared one under batched CFG), request-scoped.
             text_kv = text_kv_reuse.request_reuse(
                 self.pipeline,
                 plans,
@@ -907,6 +928,7 @@ class MoTPipelineExecutor(Executor):
                 batched_cfg=batched_cfg,
                 shard_group=shard_group.group,
                 cfgp_group=cfgp_group,
+                ep_group=ep_group,
             )
             # Request-local packed-sequence templates as the original: built once per guidance branch from the same
             # plans / data (the doubled objects for the fused forward), installed for the solver run, their noisy tokens
@@ -1555,24 +1577,71 @@ class MoTPipelineExecutor(Executor):
     ) -> None:
         """Resolve and validate paired-SR training samples before the VAE runs.
 
-        Each sample carries its vision items as ``[LR, HR]`` with one ``image_size`` per item, and a
+        Each SR sample carries its vision items as ``[LR, HR]`` with one ``image_size`` per item, and a
         plan that shares one temporal grid and scales the LR's spatial positions into the HR's.
         """
+        from cosmos_framework.datasets.generator.utils import (
+            SR_SAMPLE_METADATA_KEYS,
+            SR_SAMPLE_TYPE_KEY,
+        )
+
+        if not any(key in data_batch for key in (SR_SAMPLE_TYPE_KEY, *SR_SAMPLE_METADATA_KEYS)):
+            return
+        if "sample_is_image" in data_batch:
+            # The mixed collator has already normalized every vision item into the flat video column.
+            # Validate SR samples in their native image/video layout, then scatter their routes back.
+            counts = data_batch["num_vision_items_per_sample"]
+            media = data_batch[self.pipeline.input_video_key]
+            sizes = data_batch["image_size"]
+            if len(media) != sum(counts) or len(sizes) != len(media):
+                raise ValueError("Mixed SR pixels, image sizes and per-sample item counts must align.")
+            sample_types, _ = aligned_sr_sample_metadata(data_batch, len(sequence_plans))
+            metadata = {
+                key: aligned_optional_batch_values(data_batch, key, len(sequence_plans))
+                for key in (SR_SAMPLE_TYPE_KEY, *SR_SAMPLE_METADATA_KEYS)
+            }
+            routes: list[str | None] = [None] * len(media)
+            offset = 0
+            minimum_sr_tokens = 0
+            for index, (count, image, sample_type, plan) in enumerate(
+                zip(counts, data_batch["sample_is_image"], sample_types, sequence_plans, strict=True)
+            ):
+                items = slice(offset, offset + count)
+                offset += count
+                if sample_type is None:
+                    if any(values[index] is not None for values in metadata.values()):
+                        raise ValueError(f"SR metadata on ordinary sample {index}.")
+                    continue
+                if count != 2:
+                    raise ValueError("Paired SR training requires exactly two vision items per sample, [LR, HR].")
+                key = self.pipeline.input_image_key if image else self.pipeline.input_video_key
+                pair = {
+                    key: [media[items]],
+                    "image_size": sizes[items],
+                    **{name: [values[index]] for name, values in metadata.items()},
+                }
+                minimum_sr_tokens += MoTPipelineExecutor._prepare_paired_sr_training_batch(self, pair, [plan])
+                routes[items] = pair["vision_tokenizer_resolution"]
+            budget = self.pipeline.config.max_num_tokens_after_packing
+            if budget >= 0 and minimum_sr_tokens > budget:
+                raise ValueError(f"Paired SR samples require at least {minimum_sr_tokens} tokens, exceeding {budget}.")
+            data_batch["vision_tokenizer_resolution"] = routes
+            return
+        MoTPipelineExecutor._prepare_paired_sr_training_batch(self, data_batch, sequence_plans)
+
+    def _prepare_paired_sr_training_batch(self, data_batch: dict[str, Any], sequence_plans: list[SequencePlan]) -> int:
         from cosmos_framework.data.sequence_packing.common.modality import compute_text_split_length
         from cosmos_framework.datasets.generator.utils import (
             IMAGE_RES_SIZE_INFO,
             SR_IMAGE_MODALITIES,
             SR_LR_TOKENIZER_RESOLUTION_KEY,
             SR_PAIRED_SAMPLE_TYPE,
-            SR_SAMPLE_METADATA_KEYS,
             SR_SAMPLE_TYPE_KEY,
             SR_VIDEO_MODALITIES,
             VIDEO_RES_SIZE_INFO,
         )
         from cosmos_framework.runtime.manifests.wan2pt2 import Wan2pt2VAEInterface
 
-        if not any(key in data_batch for key in (SR_SAMPLE_TYPE_KEY, *SR_SAMPLE_METADATA_KEYS)):
-            return
         high_resolution = getattr(self.pipeline.config, "high_resolution", None)
         if high_resolution is None or not high_resolution.enabled:
             raise ValueError("Paired SR training input requires an enabled checkpoint capability.")
@@ -1773,6 +1842,8 @@ class MoTPipelineExecutor(Executor):
             for route in (capability.lr_resolution, capability.tokenizer_resolution)
         ]
 
+        return minimum_packed_tokens
+
     def _prepare_training_data(
         self,
         data_batch: dict[str, Any],
@@ -1848,10 +1919,14 @@ class MoTPipelineExecutor(Executor):
             if not isinstance(metadata, list) or not all(isinstance(value, str) for value in metadata):
                 raise ValueError("Caption auxiliary losses require one JSON metadata string per sample")
             memory_info["caption_auxiliary"] = metadata
+        # The outer row follows the same context-parallel payload as its loss.
+        if categories := data_batch.get("_exposure_categories"):
+            memory_info["_outer_dataloader_row"] = categories[0]
         memory_info["hr_sr_loss_multiplier"] = resolve_hr_sr_loss_multiplier(
             data_batch,
             batch_size=gen_data_clean.batch_size,
             configured_scale=getattr(self.config.rectified_flow_training_config, "hr_sr_loss_scale", 1.0),
+            vision_item_counts=gen_data_clean.num_vision_items_per_sample,
         )
 
         data_resolutions = vision_data_resolutions(self.config, data_batch, gen_data_clean, sequence_plans)
@@ -2508,7 +2583,8 @@ class MoTPipelineExecutor(Executor):
             timesteps_lidar=timesteps_lidar,
             timesteps_radar=timesteps_radar,
             action_initial_state_rows=action_initial_state_rows,
-            hr_sr_loss_multiplier=float(memory_info.get("hr_sr_loss_multiplier", 1.0)),
+            hr_sr_loss_multiplier=memory_info.get("hr_sr_loss_multiplier", 1.0),
+            collect_row_stats="_outer_dataloader_row" in memory_info,
             roi_only_components=roi_only_components,
             unweighted_vision_metrics=caption_auxiliary_stats.get("caption_roi_loss_target_fraction", 0.0) > 0,
         )
@@ -2542,8 +2618,14 @@ class MoTPipelineExecutor(Executor):
             "split_lens": packed_sequence.split_lens,
             "attn_modes": packed_sequence.attn_modes,
             "vae_pixel_shapes": vae_pixel_shapes,
+            # Which streams had loss targets on this rank, as _compute_losses found them. A stream without them
+            # reports an exact-zero placeholder loss, so a logger needs this to average a stream's loss over only the
+            # steps that trained it.
+            "_modality_target_presence": self.__dict__.pop("_loss_target_presence", None),
             **losses_dict,
         }
+        if "_outer_dataloader_row" in memory_info:
+            output_batch["_outer_dataloader_row"] = memory_info["_outer_dataloader_row"]
         if sigmas_action is not None:
             output_batch["sigma_action"] = sigmas_action  # [n_action, 1] — dense over action-bearing samples
         if sample_is_image is not None:
@@ -2680,10 +2762,11 @@ class MoTPipelineExecutor(Executor):
         timesteps_lidar: torch.Tensor | None = None,
         timesteps_radar: torch.Tensor | None = None,
         action_initial_state_rows: list[int | None] | None = None,
-        hr_sr_loss_multiplier: float = 1.0,
+        hr_sr_loss_multiplier: float | list[float] = 1.0,
         action_token_loss_items: ModalityLossItems | None = None,
         unweighted_vision_metrics: bool = False,
         roi_only_components: bool = False,
+        collect_row_stats: bool = False,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Compute flow matching loss and auxiliary load balancing losses.
 
@@ -2730,6 +2813,9 @@ class MoTPipelineExecutor(Executor):
         ts_sound = timesteps if timesteps_sound is None else timesteps_sound  # [B_items,T_vis] or [n_sound,...]
 
         rf_cfg = self.config.rectified_flow_training_config
+        action_stream_loss = getattr(self.config, "action_stream_loss", None)
+        if action_stream_loss is not None:
+            check_action_stream_loss_config(self.config)
         use_global_token_mean = rf_cfg.loss_reduction_mode == "global_token_mean"
         normalize_by_active = use_global_token_mean or rf_cfg.normalize_loss_by_active
         exclude_fully_conditioned_items = rf_cfg.exclude_fully_conditioned_items
@@ -2741,7 +2827,7 @@ class MoTPipelineExecutor(Executor):
         # disabling it preserves legacy gradient scaling for ablations.
         use_global_sample_mean = rf_cfg.loss_reduction_mode == "global_sample_mean"
         use_global_mean = use_global_sample_mean or use_global_token_mean
-        if use_global_sample_mean and hr_sr_loss_multiplier != 1.0:
+        if use_global_sample_mean and not isinstance(hr_sr_loss_multiplier, list) and hr_sr_loss_multiplier != 1.0:
             raise ValueError("hr_sr_loss_scale != 1.0 is unsupported with loss_reduction_mode='global_sample_mean'.")
         vision_flags = getattr(data_batch_packed, "vision_is_image", None)
         local_input_presence, local_target_presence = packed_modality_activity(
@@ -2749,6 +2835,8 @@ class MoTPipelineExecutor(Executor):
             vision_flags,
             is_image_batch,
         )
+        # training_step reports it beside the losses, as "_modality_target_presence".
+        self._loss_target_presence = local_target_presence
         if not use_global_mean:
             group, group_size = self._loss_averaging_group()
             global_input_presence, global_target_presence = reduce_global_modality_activity(
@@ -2772,6 +2860,7 @@ class MoTPipelineExecutor(Executor):
             if use_global_mean
             else {}
         )
+        vision_objective_scales = None
         if use_vision_item_weights:
             item_losses["vision"] = FlowMatchingLossItems()
         if self.config.vision_gen:
@@ -2822,6 +2911,15 @@ class MoTPipelineExecutor(Executor):
                 unweighted_per_instance=unweighted_vision_metrics,
             )
             losses_dict.update(spatial_metrics)
+            if isinstance(hr_sr_loss_multiplier, list):
+                # The global reducer groups these items by logical sample and excludes clean controls.
+                # Carry SR scales separately so raw modality diagnostics retain every supervised target.
+                weighted = item_losses["vision"].weighted_losses
+                assert weighted is not None
+                if len(hr_sr_loss_multiplier) != len(weighted):
+                    raise ValueError("SR loss scales must align with the packed vision items.")
+                vision_objective_scales = weighted.new_tensor(hr_sr_loss_multiplier)
+                hr_sr_loss_multiplier = 1.0
             if use_vision_item_weights:
                 # Keep legacy rank-level averaging across all local vision items,
                 # applying each item's image/video scale before taking the mean.
@@ -2835,8 +2933,18 @@ class MoTPipelineExecutor(Executor):
                         for flag in vision_flags
                     ]
                 )  # [N_vision]
+                if vision_objective_scales is not None:
+                    vision_scales = vision_scales * vision_objective_scales
                 scaled_vision_losses = vision_losses * vision_scales  # [N_vision]
-                if exclude_fully_conditioned_items:
+                if vision_objective_scales is not None:
+                    # Drop disabled SR items from the local mean, retaining the configured clean-control policy.
+                    enabled_vision = vision_objective_scales.ne(0)
+                    if exclude_fully_conditioned_items:
+                        enabled_vision = enabled_vision & valid_vision
+                    vision_loss = torch.where(
+                        enabled_vision, scaled_vision_losses, 0.0
+                    ).sum() / enabled_vision.sum().clamp(min=1)
+                elif exclude_fully_conditioned_items:
                     vision_loss = (scaled_vision_losses * valid_vision).sum() / valid_vision.sum().clamp(min=1)  # []
                 else:
                     vision_loss = scaled_vision_losses.mean()  # []
@@ -3067,10 +3175,27 @@ class MoTPipelineExecutor(Executor):
                 data_batch_packed.modality_sample_ids,
                 vision_is_image=vision_flags,
                 is_image_batch=is_image_batch,
+                vision_objective_scales=vision_objective_scales,
                 token_counts={name: supervised_token_counts(getattr(data_batch_packed, name)) for name in item_losses}
                 if use_global_token_mean
                 else None,
             )
+            action_stats = None
+            if use_global_token_mean and action_stream_loss is not None:
+                if has_noisy_tokens(data_batch_packed.action):
+                    if gen_data_noised.vt_target_action is None:
+                        raise ValueError("Action token loss requires targets for generated actions")
+                    action_token_loss_items, action_stats = action_stream_token_items(
+                        out_net["preds_action"],
+                        gen_data_noised.vt_target_action,
+                        data_batch_packed.action.condition_mask,
+                        data_batch_packed.action.domain_id,
+                        action_stream_loss,
+                    )
+                else:
+                    # Keep the graph-connected zero-token probe and the same reducer weights on every rank.
+                    action_token_loss_items = modality_items["action"]
+                    action_stats = action_token_loss_items.weighted_losses.new_zeros((2, 2), dtype=torch.float64)
             if use_global_token_mean and action_token_loss_items is not None:
                 modality_items["action"] = action_token_loss_items
             weights = {
@@ -3095,11 +3220,32 @@ class MoTPipelineExecutor(Executor):
                     group=group,
                     gradient_average_size=group_size,
                     token_mean=use_global_token_mean,
+                    row_metrics=losses_dict if collect_row_stats else None,
                 )
             )
             self._record_optimizer_window_modality_activity(global_input_presence, global_target_presence)
             prefix = "global_token_loss" if use_global_token_mean else "global_sample_loss"
             losses_dict.update({f"{prefix}_{name}": value for name, value in modality_means.items()})
+            if action_stats is not None:
+                record_action_token_metrics(losses_dict, action_stats, group, group_size)
+            elif action_stream_loss is not None:
+                total_loss = add_action_stream_losses(
+                    total_loss,
+                    losses_dict,
+                    weights=action_stream_loss,
+                    out_net=out_net,
+                    action=data_batch_packed.action,
+                    vt_target_action=gen_data_noised.vt_target_action,
+                    num_views_per_action_item=data_batch_packed.num_views_per_action_item,
+                    action_sample_ids=data_batch_packed.modality_sample_ids.get("action", []),
+                    group=group,
+                    group_size=group_size,
+                )
+
+        elif collect_row_stats:
+            # Rank-local mode gives each pack one vote in its row. Auxiliary losses are logged separately.
+            supervised = torch.as_tensor(total_loss, device=timesteps.device).detach()
+            losses_dict["_row_objective_stats"] = torch.stack((supervised, supervised.new_ones(()))).view(2, 1)
 
         # global_token_mean replaces all supervised terms above with one token mean
         # with the existing modality scales. Auxiliary load-balancing losses stay separate.
@@ -3329,6 +3475,16 @@ class MoTPipelineExecutor(Executor):
             )  # [B,1]
 
         timesteps = sigmas * max_timestep  # [B,1] or [B,T_max]
+        # A terminal-noise mass on top (generation/diffusion/terminal_noise.py): one coin per sample of this homogeneous
+        # call (a mixed image / video batch reaches here once per subset, so each sample sees one coin).
+        terminal_probability = float(getattr(rf_config, "video_terminal_noise_prob", 0.0))
+        if terminal_probability > 0.0:
+            timesteps, sigmas = place_terminal_noise_mass(
+                sigmas,
+                terminal_probability,
+                max_timestep,
+                terminal_noise_generator(iteration, "image" if is_image_batch else "video"),
+            )  # [B,1] or [B,T_max] each
         return timesteps, sigmas
 
     def _get_train_noise_level_action(
@@ -3375,6 +3531,11 @@ class MoTPipelineExecutor(Executor):
             .unsqueeze(1)
         )  # [B,1]
         timesteps = sigmas * max_timestep  # [B,1]
+        terminal_probability = float(getattr(rf_cfg, "action_terminal_noise_prob", 0.0))
+        if terminal_probability > 0.0:
+            timesteps, sigmas = place_terminal_noise_mass(
+                sigmas, terminal_probability, max_timestep, terminal_noise_generator(iteration, "action")
+            )  # [B,1] each
         return timesteps, sigmas
 
     def _get_train_noise_level_sound(self, batch_size: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -4128,6 +4289,9 @@ class MoTPipelineExecutor(Executor):
             return False
         # The ordinary pathway only: "multiview" runs different attention per layer, which this
         # cache has not been validated against, and "three_way" a different pack shape.
+        # Cached text attention bypasses the per-token pose transform.
+        if getattr(getattr(self.pipeline.config, "camera_pose", None), "method", "none") != "none":
+            return False
         if self.pipeline.config.joint_attn_implementation != "two_way":
             return False
         if self.pipeline.config.video_temporal_causal:
@@ -4700,6 +4864,22 @@ class MoTPipelineExecutor(Executor):
             else:
                 _cfgp_group = None
 
+            # With EP, every rank's forwards depend on every other's: the MoE mesh
+            # (expert FSDP x EP) spans the job, EP groups (its rows) exchange tokens and
+            # expert-FSDP groups (its columns) gather expert weights, so rows and columns
+            # connect all ranks. Agreeing over each group in turn is not enough where they
+            # overlap without nesting (e.g. dp_shard 3, ep 4) or where only expert FSDP
+            # links two ranks, so the schedule is agreed over every rank at once.
+            if (
+                self.pipeline.parallel_dims is not None
+                and self.pipeline.parallel_dims.ep_enabled
+                and torch.distributed.is_initialized()
+            ):
+                _moe_group = torch.distributed.group.WORLD
+                _align_device = self.pipeline.tensor_kwargs["device"]
+            else:
+                _moe_group = None
+
             # Static eligibility for the fused cond+uncond fast path (velocity_fn also
             # requires ``_any_needs_guidance_path`` per step). Keep pack / text-KV alloc in
             # sync with this predicate so we do not build unused 2N resources.
@@ -4708,6 +4888,7 @@ class MoTPipelineExecutor(Executor):
                 _dp_shard_group,
                 _align_device,
             )
+            batched_cfg_fast_path = _all_group_ranks_allow(batched_cfg_fast_path, _moe_group, _align_device)
 
             reuse_pack_templates = self._can_reuse_inference_pack_templates(sequence_plans, gen_data_clean)
             cond_packed_sequence_template: PackedSequence | None = None
@@ -4763,6 +4944,11 @@ class MoTPipelineExecutor(Executor):
             # Any divergence makes the FSDP allgather sequence misalign across
             # ranks, deadlocking NCCL at the 30-min watchdog timeout.
             #
+            # With EP, every rank needs the same alignment: MoE dispatch and combine
+            # run over EP groups, expert weights are gathered over expert-FSDP groups,
+            # and together these connect every rank (see ``_moe_group``). Each alignment
+            # below reduces over the shard group, then, with EP, over every rank.
+            #
             # We align in three places:
             #   1. Before velocity_fn: MIN-reduce fused-path eligibility so every
             #      rank agrees on batched versus sequential CFG.
@@ -4780,7 +4966,13 @@ class MoTPipelineExecutor(Executor):
             # Guidance-path alignment is scoped to the FSDP shard group (the only
             # process group whose model-forward sequence is at risk). Text-KV
             # eligibility must additionally agree across CFG-parallel peers before
-            # either peer installs the request-local attention dispatch.
+            # either peer installs the request-local attention dispatch, and across
+            # EP peers: a cached rank skips the understanding tower's MoE layers, so
+            # their EP dispatch and combine too, and an EP group can span several
+            # shard groups (e.g. dp_shard 2, ep 4). With EP this agrees over every
+            # rank (``_moe_group``), since agreeing over each group in turn can leave
+            # peers that share only some groups disagreeing. Expert FSDP is unaffected:
+            # the experts are gathered with their block whether or not that tower runs.
             reuse_text_kv = self._can_reuse_inference_text_kv(
                 sequence_plans,
                 gen_data_clean,
@@ -4795,6 +4987,11 @@ class MoTPipelineExecutor(Executor):
             reuse_text_kv = _all_group_ranks_allow(
                 reuse_text_kv,
                 _cfgp_group,
+                _align_device,
+            )
+            reuse_text_kv = _all_group_ranks_allow(
+                reuse_text_kv,
+                _moe_group,
                 _align_device,
             )
             prefill_text_kv = getattr(self.pipeline, "_prefill_text_kv", False)
@@ -4918,6 +5115,12 @@ class MoTPipelineExecutor(Executor):
                     _any_needs_guidance_path = _any_dp_shard_rank_needs_guidance_path(
                         needs_text_cfg,
                         _dp_shard_group,
+                        _align_device,
+                        num_postprocess_forwards=len(cfg_branches),
+                    )
+                    _any_needs_guidance_path = _any_dp_shard_rank_needs_guidance_path(
+                        _any_needs_guidance_path,
+                        _moe_group,
                         _align_device,
                         num_postprocess_forwards=len(cfg_branches),
                     )
@@ -5050,15 +5253,26 @@ class MoTPipelineExecutor(Executor):
                 # large block above the velocity_fn definition for the full
                 # rationale. all_reduce on the local num_steps so every rank knows
                 # the max; below, ranks with local < max issue a dummy sampler call
-                # to pad their FSDP allgather sequence.
-                if _dp_shard_group is not None:
-                    _local_steps_t = torch.tensor([num_steps], device=_align_device, dtype=torch.int32)
-                    torch.distributed.all_reduce(
-                        _local_steps_t, op=torch.distributed.ReduceOp.MAX, group=_dp_shard_group
+                # to pad their FSDP allgather sequence (and their EP all-to-alls).
+                # The min comes back in the same reduction (as the max of -num_steps).
+                _steps_range = [num_steps, -num_steps]
+                for _align_group in (_dp_shard_group, _moe_group):
+                    if _align_group is not None:
+                        _local_steps_t = torch.tensor(_steps_range, device=_align_device, dtype=torch.int32)  # [2]
+                        torch.distributed.all_reduce(
+                            _local_steps_t, op=torch.distributed.ReduceOp.MAX, group=_align_group
+                        )
+                        _steps_range = _local_steps_t.tolist()
+                _max_num_steps, _min_num_steps = _steps_range[0], -_steps_range[1]
+                if isinstance(sampler, FixedStepSampler) and _min_num_steps != _max_num_steps:
+                    # Its steps come from ``t_list`` and it ignores ``num_steps``, so a padding call
+                    # would rerun the whole schedule. Every aligned rank sees the same range and
+                    # raises here, before any of them enters the sampler.
+                    raise ValueError(
+                        "FixedStepSampler cannot pad its schedule, but ranks that share forward collectives "
+                        f"have from {_min_num_steps} to {_max_num_steps} sampling steps. "
+                        "Give every rank the same t_list."
                     )
-                    _max_num_steps = int(_local_steps_t.item())
-                else:
-                    _max_num_steps = num_steps
                 _extra_num_steps = _max_num_steps - num_steps
 
                 fixed_step_sampler_kwargs = {}
@@ -5429,10 +5643,10 @@ def _any_dp_shard_rank_needs_guidance_path(
     forward_counts = [count for _, count in schedules]
     if len(set(forward_counts)) != 1:
         raise ValueError(
-            "FSDP shard ranks have different control-guidance branch schedules: "
-            f"postprocess forward counts by shard rank are {forward_counts}. "
-            "Use matching control-guidance activation schedules within each dp_shard group "
-            "or place these samples in independent shard groups."
+            "Ranks of one FSDP shard or EP group have different control-guidance branch schedules: "
+            f"postprocess forward counts by rank are {forward_counts}. "
+            "Use matching control-guidance activation schedules within each dp_shard and EP group "
+            "or place these samples in independent groups."
         )
     return any(needs_guidance for needs_guidance, _ in schedules)
 

@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """vLLM TP=2 via external_launcher SPMD: end-to-end through the grid mesh.
 
 Needs 2 GPUs + the vLLM venv, so it is RunIf/importorskip-guarded and L1/GPU (TP engine init

@@ -3,12 +3,17 @@
 
 """The requested EMA reset copies once and preserves same-experiment recovery."""
 
+import json
+import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from cosmos_framework.checkpoint.dcp import DistributedCheckpointer
 from cosmos_framework.configs.base.experiment.generator.image_editing.model_distillation.ema_reset import (
+    EMAResetDistributedCheckpointer,
     initialize_ema,
 )
 
@@ -39,3 +44,46 @@ def test_reset_and_recovery_preserve_the_requested_states() -> None:
         assert torch.equal(ema.weight, saved)
     with pytest.raises(ValueError, match="only at production"):
         initialize_ema(model, 746260, warm_start=True)
+
+
+def test_restore_receipts_are_distinct_across_workers_and_attempts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    source = SimpleNamespace(warm_start=False, path="/checkpoints/iter_000741270")
+
+    def load_state(*_args: object, **_kwargs: object) -> int:
+        return 741270
+
+    monkeypatch.setattr(DistributedCheckpointer, "load", load_state)
+    monkeypatch.setattr(EMAResetDistributedCheckpointer, "keys_to_resume_during_load", lambda _self: (set(), source))
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: int(os.environ["RANK"]))
+    monkeypatch.setenv("SLURM_PROCID", "0")
+    monkeypatch.setenv("SLURM_LOG_DIR", str(tmp_path))
+    model = SimpleNamespace(config=SimpleNamespace(ema=SimpleNamespace(iteration_shift=-741260, rate=0.99)))
+    scheduler = SimpleNamespace(
+        schedulers=[
+            SimpleNamespace(
+                last_epoch=741270,
+                base_lrs=[1e-4],
+                lr_lambdas=[lambda _iteration: 1.0],
+                optimizer=SimpleNamespace(param_groups=[{"lr": 1e-4}]),
+            )
+        ]
+    )
+    checkpointer = object.__new__(EMAResetDistributedCheckpointer)
+    for attempt in range(2):
+        monkeypatch.setenv("TORCHELASTIC_RESTART_COUNT", str(attempt))
+        for rank in range(4):
+            monkeypatch.setenv("RANK", str(rank))
+            assert checkpointer.load(model, scheduler=scheduler) == 741270
+
+    for attempt in range(2):
+        for rank in range(4):
+            receipt = json.loads((tmp_path / f"ema-reset-rank-{rank}-attempt-{attempt}.json").read_text())
+            assert receipt["rank"] == rank
+            assert receipt["restart_attempt"] == attempt
+            assert receipt["saved_ema_preserved"] is True
+
+    # A repeated restore for the same worker and attempt must not replace its audit receipt.
+    with pytest.raises(FileExistsError):
+        checkpointer.load(model, scheduler=scheduler)

@@ -2,13 +2,19 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 
 
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import ANY, MagicMock, patch
 
 import pytest
 import torch
 import torch.nn as nn
+import yaml
+from omegaconf import OmegaConf
 
+from cosmos_framework.configs.base.defaults.reasoner_policy import PolicyConfig, VLMModelConfig
 from cosmos_framework.configs.base.defaults.sound_understanding import SoundUnderstandingConfig
+from cosmos_framework.configs.core.config import CheckpointConfig
 from cosmos_framework.data.reasoner.processors.audio_utils import (
     EDGE_REASONER_MODEL_NAME,
     EDGE_RESERVED_AUDIO_TOKENS,
@@ -19,7 +25,9 @@ from cosmos_framework.model.reasoner.qwen3_omni_audio.configuration_qwen3_omni_a
 )
 from cosmos_framework.model.reasoner.qwen3_omni_audio.qwen3_omni_audio import Qwen3OmniAudioModel
 from cosmos_framework.model.reasoner.qwen3_vl.qwen3_vl import Qwen3VLVisionModel
+from cosmos_framework.runtime.manifests import reasoner as reasoner_manifest
 from cosmos_framework.runtime.manifests.reasoner import build_hf_model
+from cosmos_framework.runtime.serialization import from_yaml, to_dict
 
 
 class _TinyConditionalModel(nn.Module):
@@ -137,3 +145,40 @@ def test_constructor_attaches_audio_to_raw_reasoner_and_derives_hidden_size(
     assert patch_calls == [(raw_model, 24, "nemotron_siglip2", None)]
 
 
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_legacy_microbatch_override_still_controls_loss_validation() -> None:
+    # An older policy that enables local normalization must still require fused CE.
+    saved = VLMModelConfig(policy=PolicyConfig(production_microbatch_mean=True))
+    with pytest.raises(ValueError, match="normalize_loss_per_local_microbatch"):
+        reasoner_manifest.validate_reasoner_fused_loss(saved)
+
+    # An old launch command can explicitly turn off the new recipe default.
+    saved.policy.normalize_loss_per_local_microbatch = True
+    saved.policy.production_microbatch_mean = False
+    reasoner_manifest.validate_reasoner_fused_loss(saved)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_saved_qwen3_vl_moe_fixed_sum_warns(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    warnings: list[str] = []
+    monkeypatch.setattr(reasoner_manifest.log, "warning", lambda message, *args, **kwargs: warnings.append(message))
+
+    # A config.yaml saved before the option was removed: the top-level policy is rebuilt as PolicyConfig.
+    saved = to_dict(PolicyConfig())
+    saved["qwen3_vl_moe_fixed_sum"] = True
+    path = tmp_path / "policy.yaml"
+    path.write_text(yaml.safe_dump(saved))
+    loaded = from_yaml(str(path), clazz=PolicyConfig)
+    assert loaded.qwen3_vl_moe_fixed_sum is True
+    reasoner_manifest._warn_deprecated_qwen3_vl_moe_fixed_sum(loaded)
+    # model.config.policy reaches the pipeline as a plain DictConfig.
+    reasoner_manifest._warn_deprecated_qwen3_vl_moe_fixed_sum(OmegaConf.create({"qwen3_vl_moe_fixed_sum": True}))
+    assert warnings == [reasoner_manifest._FIXED_SUM_DEPRECATION] * 2
+
+    reasoner_manifest._warn_deprecated_qwen3_vl_moe_fixed_sum(PolicyConfig())
+    reasoner_manifest._warn_deprecated_qwen3_vl_moe_fixed_sum(OmegaConf.create({}))
+    assert len(warnings) == 2

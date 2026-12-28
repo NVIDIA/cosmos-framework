@@ -27,12 +27,19 @@ import torch.distributed as dist
 from omegaconf import OmegaConf
 
 from cosmos_framework.contracts.inference import InferenceConfigView
+from cosmos_framework.data.generator.processors.data_utils import read_positive_int_metadata
 from cosmos_framework.data.generator.processors.multiview import is_causal_multiview_config
 from cosmos_framework.data.reasoner.processors.qwen3_vl import _SYSTEM_PROMPT_TRANSFER
+from cosmos_framework.inference.batched_cfg_policy import (
+    BatchedCfgMode,
+    coerce_batched_cfg_mode,
+    gen_tokens_per_gpu,
+    resolve_batched_cfg,
+)
 from cosmos_framework.inference.config.document import make_inference_document
 from cosmos_framework.inference.loading.catalog import resolve_public_model
 from cosmos_framework.inference.loading.compile import validate_compile_switches
-from cosmos_framework.inference.loading.mot import DiffusersSnapshot
+from cosmos_framework.inference.loading.mot import DiffusersSnapshot, MoEBackendChoice
 from cosmos_framework.inference.loading.settings import published_inference_config
 from cosmos_framework.inference.loading.visual import bundles_visual_tower
 from cosmos_framework.inference.optimization.diffusion_cache_setup import (
@@ -443,6 +450,13 @@ def _request_view(
             "The supplied model configuration differs from the selected checkpoint. "
             "Only resolution and precision may differ; custom model/component construction is not supported by this runner."
         )
+    if "generation_geometry_captions" in published:
+        geometry = published["generation_geometry_captions"]
+        if supplied.get("generation_geometry_captions", geometry) != geometry:
+            raise ValueError(
+                "The supplied config generation_geometry_captions differs from the checkpoint's recorded value."
+            )
+        supplied["generation_geometry_captions"] = geometry
     if "per_view_captions" in published:
         recorded_layout = published["per_view_captions"]
         if "per_view_captions" in supplied and supplied["per_view_captions"] != recorded_layout:
@@ -468,6 +482,82 @@ def _inference_dtype(settings: Mapping[str, Any]) -> torch.dtype:
     return getattr(torch, precision)
 
 
+@functools.cache
+def _cuda_device_name(index: int) -> str | None:
+    try:
+        return torch.cuda.get_device_name(index) or None
+    except (RuntimeError, AssertionError):
+        return None
+
+
+def _current_device_name() -> str | None:
+    """The model name of the CUDA device this rank runs on, or ``None`` when unknown.
+
+    Asks CUDA for the *current* device rather than NVML for physical GPU 0, so
+    ``CUDA_VISIBLE_DEVICES`` and per-rank pinning on a mixed-GPU node resolve to
+    the GPU that actually runs the model.
+    """
+    if not torch.cuda.is_available():
+        return None
+    return _cuda_device_name(torch.cuda.current_device())
+
+
+def _batched_cfg_gen_tokens(batch: Sequence[OmniSampleArgs], pipeline: Any, cp_size: int) -> int | None:
+    """The generated vision tokens one device carries per CFG branch for ``batch``, or ``None`` if unmeasured.
+
+    A packed batch may mix sizes and frame counts, so every sample contributes its own count and the total is
+    sharded across context-parallel ranks. Only plain single-clip generation was measured: reasoner, policy,
+    multiview, editing, explicit high-resolution and autoregressive samples report ``None``, which ``auto`` treats
+    as "decline".
+    """
+    tokenizer = getattr(pipeline, "tokenizer_vision_gen", None)
+    diffusion_expert_config = getattr(getattr(pipeline, "config", None), "diffusion_expert_config", None)
+    patch_spatial = getattr(diffusion_expert_config, "patch_spatial", None)
+    if tokenizer is None or patch_spatial is None:
+        return None
+    total = 0
+    for sample in batch:
+        if (
+            sample.model_mode in (ModelMode.REASONER, ModelMode.POLICY)
+            or getattr(sample, "multiview", None) is not None
+            or sample.vision_tokenizer_resolution is not None
+            or is_video_editing(sample.model_mode, sample.editing_instruction)
+            or sample.autoregressive
+        ):
+            return None
+        total += vision_token_count(
+            sample,
+            spatial_compression_factor=int(tokenizer.spatial_compression_factor),
+            temporal_compression_factor=int(tokenizer.temporal_compression_factor),
+            patch_spatial=int(patch_spatial),
+        )
+    return gen_tokens_per_gpu(total, cp_size)
+
+
+def _resolve_batch_batched_cfg(
+    mode: BatchedCfgMode, batch: Sequence[OmniSampleArgs], executor: Any, *, cp_size: int, cfgp_size: int
+) -> bool:
+    """Resolve the ``use_batched_cfg`` mode into this batch's concrete choice.
+
+    The executor stays authoritative for what it cannot run batched (control hints, velocity postprocess) and
+    agrees the choice across the FSDP shard group; this only decides whether to ask for it.
+    """
+    is_auto = mode == "auto"
+    guidance = distilled_sampling_options(executor).get("guidance", batch[0].guidance)
+    decision = resolve_batched_cfg(
+        mode,
+        guidance=guidance,
+        # Only ``auto`` consults the workload and the device, so skip deriving them for a forced mode.
+        gen_tokens=_batched_cfg_gen_tokens(batch, getattr(executor, "pipeline", executor), cp_size)
+        if is_auto
+        else None,
+        cfgp_enabled=cfgp_size > 1,
+        device_name=_current_device_name() if is_auto else None,
+    )
+    log.debug(f"[batched-cfg] {'enabled' if decision.enabled else 'disabled'}: {decision.reason}")
+    return decision.enabled
+
+
 def _model_memory_bytes(checkpoint_path: str | Path) -> int | None:
     checkpoint = _CHECKPOINTS.get(str(checkpoint_path).removeprefix("nvidia/"))
     return None if checkpoint is None else checkpoint.model_memory_bytes
@@ -480,6 +570,7 @@ def _setup_parallelism(
     dp_shard_size: int,
     cp_size: int,
     cfgp_size: int,
+    ep_size: int = 1,
     model_memory_bytes: int | None,
     world_size: int,
 ) -> ParallelismArgs:
@@ -490,6 +581,7 @@ def _setup_parallelism(
             dp_shard_size=dp_shard_size,
             cp_size=cp_size,
             cfgp_size=cfgp_size,
+            ep_size=ep_size,
         )
         cuda = torch.cuda.is_available()
         overrides.model_memory_bytes = model_memory_bytes if cuda else None
@@ -509,6 +601,7 @@ def _resolve_parallelism(
     dp_shard_size: int,
     cp_size: int,
     cfgp_size: int,
+    ep_size: int = 1,
     model_memory_bytes: int | None,
     world_size: int | None = None,
     setup: ParallelismArgs | None = None,
@@ -522,6 +615,7 @@ def _resolve_parallelism(
             dp_shard_size=dp_shard_size,
             cp_size=cp_size,
             cfgp_size=cfgp_size,
+            ep_size=ep_size,
             model_memory_bytes=model_memory_bytes,
             world_size=world_size,
         )
@@ -1180,6 +1274,27 @@ def _codec_geometry(sample_overrides: Any, model_resolution: Any) -> tuple[str |
     )
 
 
+def _supplied_action_cameras(batch: list[OmniSampleArgs], data: dict[str, Any]) -> list[tuple[int, int] | None]:
+    """Return the separate-camera layout for each action sample, shared by the writer and decoder."""
+    flags = data.get("enable_per_camera_vae_encoding")
+    if flags is None or not any(sample.model_mode.is_action for sample in batch):
+        return [None] * len(batch)
+    if isinstance(flags, torch.Tensor):
+        flags = flags.flatten().tolist()
+    if not isinstance(flags, (tuple, list)):
+        flags = [flags] * len(batch)
+    views = read_positive_int_metadata(data, "sample_n_views", len(batch))
+    frames = read_positive_int_metadata(data, "num_video_frames_per_view", len(batch))
+    if views is None or frames is None:
+        if any(flags):
+            raise ValueError("Separate action cameras require sample_n_views and num_video_frames_per_view.")
+        return [None] * len(batch)
+    return [
+        (v, f) if enabled and sample.model_mode.is_action else None
+        for sample, enabled, v, f in zip(batch, flags, views, frames, strict=True)
+    ]
+
+
 class Inferencer:
     """Run standalone requests or adopt a trainer's existing executor by reference."""
 
@@ -1199,7 +1314,9 @@ class Inferencer:
         dp_shard_size: int = 0,
         cp_size: int = 0,
         cfgp_size: int = 0,
+        ep_size: int = 1,
         fsdp_separate_reasoner_mlp: bool = False,
+        moe_backend: MoEBackendChoice | None = None,
         sampler: Literal["unipc", "edm"] = "unipc",
         use_torch_compile: bool = True,
         use_cuda_graphs: bool = False,
@@ -1224,7 +1341,9 @@ class Inferencer:
         self.dp_shard_size = dp_shard_size
         self.cp_size = cp_size
         self.cfgp_size = cfgp_size
+        self.ep_size = ep_size
         self.fsdp_separate_reasoner_mlp = fsdp_separate_reasoner_mlp
+        self.moe_backend: MoEBackendChoice | None = moe_backend
         self.use_torch_compile = use_torch_compile
         self.use_cuda_graphs = use_cuda_graphs
         self.cuda_graph_scope = cuda_graph_scope
@@ -1273,6 +1392,11 @@ class Inferencer:
     def per_view_captions(self) -> bool:
         """Whether the checkpoint expects a separate caption for each camera."""
         return multiview_entries.uses_per_view_captions(self._view())
+
+    @property
+    def generation_geometry_captions(self) -> bool:
+        """Whether RGB generation was trained with pose, sampled-rig and camera-role headers."""
+        return self.per_view_captions and self._view().get("generation_geometry_captions", False)
 
     def _snapshot_metadata(self) -> Any:
         """The published snapshot's root config (the Auto caption task lives there, not in the projected view), from
@@ -1349,6 +1473,7 @@ class Inferencer:
                     dp_shard_size=self.dp_shard_size,
                     cp_size=self.cp_size,
                     cfgp_size=self.cfgp_size,
+                    ep_size=self.ep_size,
                     model_memory_bytes=_model_memory_bytes(self.checkpoint_path),
                     world_size=world_size,
                 )
@@ -1587,6 +1712,27 @@ class Inferencer:
                     image = image.float() / 127.5 - 1.0
             images.append(image)
         count = len(batch)
+        heights = [sample.vision_size[1] for sample in batch]
+        widths = [sample.vision_size[0] for sample in batch]
+        for index, sample in enumerate(batch):
+            if sample.model_mode.is_action:
+                # Dataset transforms own the camera canvas and reflection padding.
+                # Request defaults describe standalone inputs, not this supplied batch.
+                if data.get("image_size") is not None:
+                    sizes = torch.as_tensor(data["image_size"][index]).reshape(-1, 4)
+                    if not torch.equal(sizes, sizes[:1].expand_as(sizes)):
+                        raise ValueError("Supplied action cameras must share the same image_size for decoding.")
+                    heights[index], widths[index] = action_requests.content_geometry(
+                        sizes[0],
+                        int(self.settings.tokenizer.spatial_compression_factor),
+                    )
+                else:
+                    media = supplied_sample_media(data[pipeline.input_video_key][index])
+                    heights[index], widths[index] = media.shape[-2:]
+        output_frames = [
+            sample.num_frames if layout is None else layout[0] * layout[1]
+            for sample, layout in zip(batch, _supplied_action_cameras(batch, data), strict=True)
+        ]
         # legacy: inference.py:4335-4434 -- an autoregressive sample's supplied forward_dynamics / camera-geometry batch
         # runs the loop as the caller built it (ar_dispatch); every other supplied batch keeps the description below.
         supplied_ar = (
@@ -1595,9 +1741,9 @@ class Inferencer:
             else None
         )
         return {
-            "heights": [sample.vision_size[1] for sample in batch],
-            "widths": [sample.vision_size[0] for sample in batch],
-            "frames": [sample.num_frames for sample in batch],
+            "heights": heights,
+            "widths": widths,
+            "frames": output_frames,
             "fps_values": [sample.fps for sample in batch],
             "images": images,
             "plans": [list(sample.condition_frame_indexes_vision) for sample in batch],
@@ -1661,7 +1807,23 @@ class Inferencer:
             outputs = getattr(executor, "generate_samples_from_batch")(data_batch, **options)
             if not decode_vision or sample.model_mode == ModelMode.POLICY:
                 return outputs
-            return {**outputs, "vision": [pipeline.decode(latent) for latent in outputs["vision"]]}
+            decoded = []
+            layouts = _supplied_action_cameras(batch, data_batch)
+            for latent, layout in zip(outputs["vision"], layouts, strict=True):
+                if layout is None:
+                    decoded.append(pipeline.decode(latent))
+                    continue
+                output_range = decoded_vision_range(pipeline)
+                video = multiview_outputs.decode_camera_major(
+                    pipeline.decode,
+                    latent,
+                    num_views=layout[0],
+                    frames_per_view=layout[1],
+                    output_range=output_range,
+                )
+                # decode_camera_major normalizes to [0,1]. Restore the ordinary writer's declared range.
+                decoded.append(video * 2 - 1 if output_range == "[-1,1]" else video)
+            return {**outputs, "vision": decoded}
 
     def _get_timer(self, func_name: str) -> Any:
         if self._timer is None:
@@ -1888,7 +2050,12 @@ class Inferencer:
                     sample,
                     prompt_port,
                     model_config=settings,
-                    per_view_captions=multiview_entries.uses_per_view_captions(self._view()),
+                    per_view_captions=self.per_view_captions,
+                    sample_rig_captions=(
+                        self.generation_geometry_captions
+                        and sample.model_mode == ModelMode.IMAGE2VIDEO
+                        and not sample.transfer_hints
+                    ),
                     temporal_compression_factor=int(settings.tokenizer.temporal_compression_factor),
                     num_view_embeddings=int(
                         OmegaConf.select(settings, "diffusion_expert_config.num_view_embeddings", default=0) or 0
@@ -2184,7 +2351,7 @@ class Inferencer:
         experiment_overrides: list[str] | None = None,
         max_model_len: int | None = None,
         max_num_seqs: int | None = 1,
-        use_batched_cfg: bool = False,
+        use_batched_cfg: BatchedCfgMode = "auto",
         use_vae_decode_compile: bool = False,
         use_vae_encode_compile: bool = False,
         use_taehv_super_decoder: bool = False,
@@ -2250,7 +2417,9 @@ class Inferencer:
     ) -> OmniSetupArgs:
         """Serialize the original setup model, retaining loader-only fields on adopted executors."""
         source = self._setup_args or OmniSetupOverrides(
-            checkpoint_path=str(self.checkpoint_path), fsdp_separate_reasoner_mlp=self.fsdp_separate_reasoner_mlp
+            checkpoint_path=str(self.checkpoint_path),
+            fsdp_separate_reasoner_mlp=self.fsdp_separate_reasoner_mlp,
+            moe_backend=self.moe_backend,
         )
         values = source.model_dump()
         values.update(run_options)
@@ -2276,7 +2445,7 @@ class Inferencer:
             compile_dynamic=self.compile_dynamic,
             ar_post_saturation_mode=self.ar_post_saturation_mode,
         )
-        for name in ("dp_shard_size", "dp_replicate_size", "tp_size", "cp_size", "cfgp_size"):
+        for name in ("dp_shard_size", "dp_replicate_size", "tp_size", "cp_size", "cfgp_size", "ep_size"):
             values[name] = getattr(parallelism, name)
         return OmniSetupArgs.model_validate(values, extra="ignore")
 
@@ -2300,7 +2469,7 @@ class Inferencer:
         experiment_overrides: list[str] | None = None,
         max_model_len: int | None = None,
         max_num_seqs: int | None = 1,
-        use_batched_cfg: bool = False,
+        use_batched_cfg: BatchedCfgMode = "auto",
         use_vae_decode_compile: bool = False,
         use_vae_encode_compile: bool = False,
         use_taehv_super_decoder: bool = False,
@@ -2363,13 +2532,18 @@ class Inferencer:
             "dp_shard_size": self.dp_shard_size,
             "cp_size": self.cp_size,
             "cfgp_size": self.cfgp_size,
+            "ep_size": self.ep_size,
             "model_memory_bytes": _model_memory_bytes(self.checkpoint_path),
         }
         setup = _setup_parallelism(**requested, world_size=world_size)
         dp_shard_size, cp_size, cfgp_size = _resolve_parallelism(**requested, world_size=world_size, setup=setup)
-        if use_batched_cfg and cfgp_size > 1:
-            log.warning("CFG parallelism takes precedence over batched CFG; disabling batched CFG.")
-            use_batched_cfg = False
+        # Callers from before ``auto`` existed (evaluation scripts, resident owners) still pass a bool.
+        use_batched_cfg = coerce_batched_cfg_mode(use_batched_cfg)
+        if cfgp_size > 1 and use_batched_cfg != "off":
+            # Only an explicit "on" is worth a warning: "auto" is a default, not a request.
+            if use_batched_cfg == "on":
+                log.warning("CFG parallelism takes precedence over batched CFG; disabling batched CFG.")
+            use_batched_cfg = "off"
         if world_size > 1 and not dist.is_initialized() and executor is None:
             # A supplied executor was built inside its owner's process group (training_inferencer, resident callers).
             _init_distributed()
@@ -2742,6 +2916,9 @@ class Inferencer:
             padding = batch[0].output_dir is None
             reasoner = batch[0].model_mode == ModelMode.REASONER
             policy_batch = batch[0].model_mode == ModelMode.POLICY
+            batch_use_batched_cfg = _resolve_batch_batched_cfg(
+                use_batched_cfg, batch, executor, cp_size=cp_size, cfgp_size=cfgp_size
+            )
             edited_frame_batch = any(sample.edited_first_frame_path is not None for sample in batch)
             if edited_frame_batch and not callable(getattr(executor, "generate_samples_from_batch", None)):
                 raise ValueError("Edited first-frame inference requires the executor's raw batch generation entry.")
@@ -2963,7 +3140,7 @@ class Inferencer:
                                 guidance_interval=batch[0].guidance_interval,
                                 normalize_cfg=batch[0].normalize_cfg,
                                 system_prompt=system_prompts[0],
-                                use_batched_cfg=use_batched_cfg,
+                                use_batched_cfg=batch_use_batched_cfg,
                             )
                             options.update(distilled_sampling_options(executor))
                             # RF-032-4 T3: a Transfer sample is a batch of its own (D5), generated chunk by chunk above the
@@ -3110,7 +3287,7 @@ class Inferencer:
                                             self._generate_supplied_batch(
                                                 batch,
                                                 raw_data,
-                                                use_batched_cfg=use_batched_cfg,
+                                                use_batched_cfg=batch_use_batched_cfg,
                                                 upsample_task=tasks[0],
                                                 decode_vision=False,
                                             )
@@ -3144,7 +3321,7 @@ class Inferencer:
                                         result = self._generate_supplied_batch(
                                             batch,
                                             raw_data,
-                                            use_batched_cfg=use_batched_cfg,
+                                            use_batched_cfg=batch_use_batched_cfg,
                                             upsample_task=tasks[0],
                                         )
                                         generated, actions = action_outputs.split_generated(result)
@@ -3560,7 +3737,9 @@ class Inferencer:
             dp_shard_size=setup_dp_shard_size,
             cp_size=cp_size,
             cfgp_size=cfgp_size,
+            ep_size=self.ep_size,
             ar_post_saturation_mode=self.ar_post_saturation_mode,
+            device=self.device,
         )
         setup = self._setup_args
         if setup and (setup.enable_cpu_offload or setup.enable_layerwise_offload):
@@ -3580,6 +3759,8 @@ class Inferencer:
             raise ValueError("The checkpoint is already quantized with ModelOpt FP8.")
         if setup and setup.quantization_method is not None and dp_shard_size > 1:
             raise ValueError("Load-time quantization requires replicated weights (dp_shard_size=1).")
+        if self.moe_backend is not None:
+            codec_options["moe_backend"] = self.moe_backend
         executor = load_mot_inference(
             snapshot.path,
             device=self.device,
@@ -3588,6 +3769,7 @@ class Inferencer:
             dp_shard_size=dp_shard_size,
             cp_size=cp_size,
             cfgp_size=cfgp_size,
+            ep_size=self.ep_size,
             **codec_options,
             compile_config=compile_config,
         )
@@ -3650,6 +3832,7 @@ class Inferencer:
             "dp_shard_size": self.dp_shard_size,
             "cp_size": self.cp_size,
             "cfgp_size": self.cfgp_size,
+            "ep_size": self.ep_size,
             "model_memory_bytes": _model_memory_bytes(self.checkpoint_path),
         }
         setup = _setup_parallelism(**requested, world_size=world_size)

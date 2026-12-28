@@ -11,14 +11,11 @@ import pytest
 import torch
 from torch import nn
 
-from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts import native
+from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.contracts import MoEBackendConfig
 from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.expert_layout import (
     is_transposed_expert_weight,
 )
-from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.interface import (
-    MoEBackendConfig,
-    MoEExperts,
-)
+from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.interface import MoEExperts
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
@@ -45,20 +42,42 @@ def test_legacy_layout_is_recognized_by_shape() -> None:
     assert not is_transposed_expert_weight("experts.gate_up_proj", (E, D, D), (E, D, D))
 
 
+def _legacy_reference(
+    legacy: _LegacyExperts,
+    x: torch.Tensor,  # [T,D]
+    scores: torch.Tensor,  # [T,K]
+    indices: torch.Tensor,  # [T,K]
+) -> torch.Tensor:  # [T,D]
+    """The routed-experts math on the legacy input-first weights, as older code computed it."""
+    routing_weights = scores.new_zeros((x.shape[0], E)).scatter_add(1, indices, scores)  # [T,E]
+    output = torch.zeros_like(x)  # [T,D]
+    for expert in range(E):
+        gate, up = (x @ legacy.gate_up_proj[expert]).chunk(2, dim=-1)  # 2x[T,I]
+        expert_output = (legacy.act_fn(gate) * up) @ legacy.down_proj[expert]  # [T,D]
+        output = output + expert_output * routing_weights[:, expert, None]  # [T,D]
+    return output
+
+
 def test_output_first_experts_compute_the_legacy_math() -> None:
-    """Same forward and gradients as legacy storage (CPU runs the portable reference path)."""
-    legacy = _LegacyExperts()
-    experts = MoEExperts(D, I, E, K, backend_config=MoEBackendConfig(backend="native"))
+    """Same forward and gradients as legacy storage (CPU runs the portable reference path).
+
+    In float64 (with fp32 scores), so the two layouts' different reduction orders stay far inside the default
+    tolerances while a transposed weight or gradient still fails them.
+    """
+    torch.manual_seed(0)
+    legacy = _LegacyExperts().double()
+    experts = MoEExperts(D, I, E, K, backend_config=MoEBackendConfig(backend="native")).double()
     assert experts.gate_up_proj.shape == (E, 2 * I, D) and experts.down_proj.shape == (E, D, I)
     with torch.no_grad():
         experts.gate_up_proj.copy_(legacy.gate_up_proj.mT)
         experts.down_proj.copy_(legacy.down_proj.mT)
     torch.manual_seed(1)
-    x = torch.randn(10, D)
+    x = torch.randn(10, D, dtype=torch.float64)
+    # fp32 scores, as the routers produce them; the experts weight float64 activations with them.
     scores, indices = torch.topk(torch.softmax(torch.randn(10, E), -1), K, dim=-1)
     counts = torch.bincount(indices.flatten(), minlength=E)
     out = experts(x, scores, indices, counts)
-    expected = native.naive(legacy.gate_up_proj, legacy.down_proj, legacy.act_fn, x, scores, indices)
+    expected = _legacy_reference(legacy, x, scores, indices)  # [T,D]
     torch.testing.assert_close(out, expected)
     out.square().sum().backward()
     expected.square().sum().backward()

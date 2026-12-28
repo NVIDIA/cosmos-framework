@@ -101,6 +101,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any, TextIO
 
 _IGNORE = -100
@@ -198,7 +199,9 @@ def _call_ids(calls: Any) -> list[str] | None:
     return ids if all(isinstance(identifier, str) and identifier for identifier in ids) else None
 
 
-def role_grammar_failures(messages: Any, supervise: str | None = None) -> list[str]:
+def role_grammar_failures(
+    messages: Any, supervise: str | None = None, *, allow_trailing_tool_calls: bool = False
+) -> list[str]:
     """Structural defects the template cannot see because it renders whatever roles it is given.
 
     V7 (2026-10-04, the P layout's contract, approved with both arms on 2026-10-03): under ``supervise == "last_assistant"`` a
@@ -278,8 +281,8 @@ def role_grammar_failures(messages: Any, supervise: str | None = None) -> list[s
         previous = role
     last = len(messages) - 1
     if pending > 0:
-        if supervise == "last_assistant" and previous == "assistant":
-            # V7: the supervised final turn's own calls are the completion (the P layout); nothing is owed inside the row
+        if (supervise == "last_assistant" or allow_trailing_tool_calls) and previous == "assistant":
+            # V7 / TITO context-split segment: the final supervised turn's calls are answered in the next segment
             pass
         else:
             failures.append(f"message {last}: conversation ends with {pending} tool call(s) and no result")
@@ -301,6 +304,10 @@ def media_counts(messages: Any) -> tuple[int, int]:
             continue
         for part in content:
             kind = part.get("type") if isinstance(part, dict) else None
+            if kind == "image_url":
+                kind = "image"
+            elif kind == "video_url":
+                kind = "video"
             if kind in counts:
                 counts[kind] += 1
     return counts["image"], counts["video"]
@@ -313,9 +320,15 @@ class AssistantBlockCount:
     opens_with_think: bool = False
     """The body begins with ``<think>``: the token the packer leaves at -100 under the run's ``mask_think_opener`` or
     the row's ``opener: prefilled`` (its first supervised token; a ``<think>`` later in the body stays supervised)."""
+    inserted_reasoning_prefix_tokens: int = 0
 
 
-def assistant_block_counts(encode: Callable[[str], Sequence[int]], rendered: str) -> list[AssistantBlockCount]:
+def assistant_block_counts(
+    encode: Callable[[str], Sequence[int]],
+    rendered: str,
+    *,
+    tokenizer: Any = None,
+) -> list[AssistantBlockCount]:
     """Count supervised tokens the way the mask is DEFINED, not the way the packer computes them.
 
     The packer paints character spans of the final expanded stream and reads labels through token offsets.
@@ -328,17 +341,32 @@ def assistant_block_counts(encode: Callable[[str], Sequence[int]], rendered: str
     count records whether the body opens with ``<think>`` (``opens_with_think``), the one token the opener rules
     take off the block.
     """
-    from cosmos_framework.posttrain.data.packer.sft import _CHAT, _MEDIA
+    from cosmos_framework.posttrain.data.packer.sft import (
+        _CHAT,
+        _MEDIA,
+        inserted_reasoning_prefix_token_count,
+    )
 
     end_tokens = len(encode("<|im_end|>"))
+    prefix_ids = encode("<think>\n") if tokenizer is not None else ()
     counts = []
     for block in _CHAT.finditer(rendered):
         if block[1] != "assistant":
             continue
-        body_tokens = sum(len(encode(fragment)) for fragment in _MEDIA.split(block[2]) if fragment)
+        fragments = [fragment for fragment in _MEDIA.split(block[2]) if fragment]
+        encoded_fragments = [encode(fragment) for fragment in fragments]
+        body_tokens = sum(len(ids) for ids in encoded_fragments)
+        pref_toks = (
+            inserted_reasoning_prefix_token_count(tokenizer, prefix_ids, encoded_fragments[0])
+            if tokenizer is not None and encoded_fragments and block[2].startswith("<think>")
+            else 0
+        )
         counts.append(
             AssistantBlockCount(
-                body_tokens=body_tokens, end_tokens=end_tokens, opens_with_think=block[2].startswith("<think>")
+                body_tokens=body_tokens,
+                end_tokens=end_tokens,
+                opens_with_think=block[2].startswith("<think>"),
+                inserted_reasoning_prefix_tokens=pref_toks,
             )
         )
     return counts
@@ -401,9 +429,35 @@ def inspect_row(
 ) -> RowReport:
     """Measure one normalized source row; every defect becomes a reason, none raises."""
     from cosmos_framework.posttrain.data.packer.sft import supervised_assistant_blocks
-    from cosmos_framework.posttrain.schema import SFTTarget
+    from cosmos_framework.posttrain.schema import RecordedSFTTarget, SFTTarget
 
     report = RowReport(split=split, row=index + 1, index=index)
+    if isinstance(row, RecordedSFTTarget):
+        report.row_id = f"{row.recording.session_id}:{row.recording.index}"
+        try:
+            sample = packer.sft_process_sample(row)
+        except (ValueError, OSError) as error:
+            report.reasons.append(_refusal("recorded packer refused the row", error))
+            return report
+        original = json.loads(
+            (Path(row.recording.directory) / "segments" / f"{row.recording.index:06d}.json").read_text()
+        )
+        excluded = {i for start, length in row.recording.excluded_spans for i in range(start, start + length)}
+        expected = [
+            token if keep and i not in excluded else _IGNORE
+            for i, (token, keep) in enumerate(zip(original["token_ids"], original["loss_mask"], strict=True))
+        ]
+        report.total_tokens = len(sample.input_ids)
+        report.loss_tokens = sum(label != _IGNORE for label in sample.labels)
+        report.assistant_tokens = row.recording.trained_tokens
+        report.mask_matches = sample.labels == expected and sample.input_ids == original["token_ids"]
+        if not report.mask_matches:
+            report.reasons.append("recorded token IDs or mask differ from the source segment")
+        if report.total_tokens > max_length:
+            report.reasons.append(f"{report.total_tokens} tokens exceed rl.max_length={max_length}")
+        if report.loss_tokens != row.recording.trained_tokens:
+            report.reasons.append("recorded supervised-token count differs from the source manifest")
+        return report
     if not isinstance(row, dict):
         report.reasons.append("row is not a mapping")
         return report
@@ -412,13 +466,25 @@ def inspect_row(
         report.row_id = str(row_id)
     messages = row.get("messages")
     # V7: the grammar reads the row's supervise mode (a last_assistant row may end on its supervised turn's own tool calls)
-    report.reasons.extend(role_grammar_failures(messages, supervise=row.get("supervise", "all_assistant")))
+    meta = row.get("meta")
+    split_seg = isinstance(meta, dict) and meta.get("split_segment") is True
+    report.reasons.extend(
+        role_grammar_failures(
+            messages, supervise=row.get("supervise", "all_assistant"), allow_trailing_tool_calls=split_seg
+        )
+    )
     report.images, report.videos = media_counts(messages)
     # The row's own rules, read exactly as the packer reads them; ``SFTTarget`` refuses an unknown value, which is then
     # this row's reason (a JSONL or factory source has refused it already in ``normalize_row``).
     supervise, opener = row.get("supervise", "all_assistant"), row.get("opener", "self")
     try:
-        target = SFTTarget(messages=messages, tools=row.get("tools"), supervise=supervise, opener=opener)
+        target = SFTTarget(
+            messages=messages,
+            tools=row.get("tools"),
+            supervise=supervise,
+            opener=opener,
+            supervise_last_k=row.get("supervise_last_k"),
+        )
         report.supervise, report.opener = target.supervise, target.opener
         rendered = packer.render_conversation(target)
         sample = packer.sft_process_sample(target)
@@ -435,18 +501,25 @@ def inspect_row(
     def encode(text: str) -> Sequence[int]:
         return packer.tokenizer(text, add_special_tokens=False)["input_ids"]
 
-    blocks = assistant_block_counts(encode, rendered)
+    blocks = assistant_block_counts(encode, rendered, tokenizer=packer.tokenizer)
     report.assistant_blocks = len(blocks)
     report.body_tokens = [block.body_tokens for block in blocks]
     # The blocks the row's rule supervises (every one, or the last alone), counted as the mask is defined: the body's
     # fragments plus ``<|im_end|>``, minus the ``<think>`` that opens the body where the packer leaves it at -100: under
     # the run's ``mask_think_opener`` or the row's ``opener: prefilled``, one rule applied once (a block that opens with
     # anything else loses nothing; under ``prefilled`` the packer has refused such a block already).
-    keep = supervised_assistant_blocks(len(blocks), target.supervise) if blocks else []
+    keep = supervised_assistant_blocks(len(blocks), target.supervise, target.supervise_last_k) if blocks else []
     report.supervised_blocks = len(keep)
     masks_opener = bool(packer.mask_think_opener) or target.opener == "prefilled"
+    masks_prefix = bool(getattr(packer, "mask_inserted_reasoning_prefix", False))
     independent = [
-        blocks[i].body_tokens + blocks[i].end_tokens - (1 if masks_opener and blocks[i].opens_with_think else 0)
+        blocks[i].body_tokens
+        + blocks[i].end_tokens
+        - (
+            blocks[i].inserted_reasoning_prefix_tokens
+            if masks_prefix
+            else (1 if masks_opener and blocks[i].opens_with_think else 0)
+        )
         for i in keep
     ]
     report.assistant_tokens = sum(independent)
@@ -905,6 +978,8 @@ def validate_from_config(
         processor_kwargs=rl.processor_kwargs,
         trust_remote_code=trust_remote_code,
         mask_think_opener=rl.mask_think_opener,
+        mask_inserted_reasoning_prefix=rl.mask_inserted_reasoning_prefix,
+        chat_template=rl.chat_template,
     )
     minted = not out
     if minted:

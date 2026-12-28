@@ -216,6 +216,7 @@ def test_create_loads_a_published_checkpoint_as_the_first_run_would(
         "dp_shard_size": 1,
         "cp_size": 2,
         "cfgp_size": 1,
+        "ep_size": 1,
         "compile_config": "compile-config",
     }
     assert calls["compile"]["cp_size"] == 2 and calls["compile"]["dp_shard_size"] == 1

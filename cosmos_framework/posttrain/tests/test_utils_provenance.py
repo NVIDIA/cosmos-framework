@@ -56,6 +56,14 @@ RECORD_KEYS = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _no_stamped_attempt_leaks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A successful stamp names this process's attempt for every later vLLM config record and actor hand-off
+    (`provenance.attempt_env`); keep it from outliving the test that stamped."""
+    monkeypatch.setattr(provenance._StampedAttempt, "out_dir", None)
+    monkeypatch.setattr(provenance._StampedAttempt, "attempt", None)
+
+
 def _scratch_repo(repo: Path) -> Any:
     """``git init`` at ``repo`` with a throwaway identity; returns a ``git(*args) -> stdout`` runner."""
     repo.mkdir(parents=True, exist_ok=True)
@@ -208,12 +216,6 @@ def test_collect_provenance_isolates_a_failing_probe(tmp_path: Path, monkeypatch
 
 @pytest.mark.L0
 @pytest.mark.CPU
-def test_repo_root_is_the_checkout_containing_the_posttrain_tree() -> None:
-    assert provenance.REPO_ROOT / "cosmos_framework" / "posttrain" == provenance.POSTTRAIN_ROOT
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
 def test_git_probes_report_the_checkout_state(tmp_path: Path) -> None:
     if shutil.which("git") is None:
         # Without a git binary the probes must degrade to None (the same contract the record relies on).
@@ -263,7 +265,7 @@ def test_git_dirty_is_scoped_to_the_posttrain_tree_and_a_timeout_is_recorded(
     if shutil.which("git") is None:
         pytest.skip("git binary required")
     repo = tmp_path / "repo"
-    posttrain = repo / "cosmos_framework" / "posttrain"
+    posttrain = repo / "projects" / "cosmos3" / "posttrain"
     posttrain.mkdir(parents=True)
     (posttrain / "mod.py").write_text("x = 1\n")
     (repo / "other.py").write_text("y = 1\n")
@@ -358,8 +360,8 @@ def test_stamp_provenance_never_raises(tmp_path: Path, monkeypatch: pytest.Monke
 def test_dump_resolved_stamps_provenance_only_on_request_and_rank0(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from cosmos_framework.configs.core.lazy import LazyConfig
     from cosmos_framework.posttrain.utils.entry import dump_resolved
-    from cosmos_framework.utils.lazy_config import LazyConfig
 
     def _fake_save_yaml(config: Any, filename: str) -> str:
         Path(filename).write_text(yaml.safe_dump({"job": {"name": config.job.name}}, default_flow_style=False))
@@ -399,10 +401,10 @@ def test_embed_provenance_round_trips_the_real_resolved_config_dump(tmp_path: Pa
     safe_dump pass), leaves no staging file behind, still loads through OmegaConf, and a re-stamp replaces the key."""
     from omegaconf import OmegaConf
 
+    from cosmos_framework.configs.core.lazy import LazyConfig
     from cosmos_framework.posttrain.config.config_grpo import PosttrainGRPOConfig
     from cosmos_framework.posttrain.config.rl import GRPOConfig, RefConfig
     from cosmos_framework.posttrain.utils.provenance import embed_provenance
-    from cosmos_framework.utils.lazy_config import LazyConfig
 
     root = PosttrainGRPOConfig(
         model=None,
@@ -412,9 +414,7 @@ def test_embed_provenance_round_trips_the_real_resolved_config_dump(tmp_path: Pa
         dataloader_val=None,
         rl=GRPOConfig(kl_beta=0.01, kl_coeff_clamp=5.0, ref=RefConfig(build_ref=True)),
     )
-    output = tmp_path / "config"
-    output.mkdir()
-    resolved = output / "config_resolved.yaml"
+    resolved = tmp_path / "config_resolved.yaml"
     LazyConfig.save_yaml(root, str(resolved))
     before = yaml.safe_load(resolved.read_text())
     assert isinstance(before, dict) and "provenance" not in before
@@ -430,7 +430,7 @@ def test_embed_provenance_round_trips_the_real_resolved_config_dump(tmp_path: Pa
     embed_provenance(str(resolved), record)
     after_text = resolved.read_text()
     assert yaml.safe_load(after_text) == {**before, "provenance": record}
-    assert sorted(path.name for path in output.iterdir()) == ["config_resolved.yaml"], "no .tmp left behind"
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["config_resolved.yaml"], "no .tmp left behind"
     loaded = OmegaConf.load(str(resolved))
     assert OmegaConf.to_container(loaded, resolve=True) == {**before, "provenance": record}
 

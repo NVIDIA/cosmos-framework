@@ -19,3 +19,13 @@ def test_freeze_field_propagates_mutual_exclusivity():
                 frozen_params=["bar"],
             ),
         )
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_moe_config_is_not_shared_between_instances():
+    """Setting one ``VLMModelConfig``'s grouped GEMM must not change another's."""
+    first, second = VLMModelConfig(), VLMModelConfig()
+    first.moe.grouped_gemm = "quack_dynamic"
+    assert second.moe.grouped_gemm == "torch"
+    assert VLMModelConfig().moe.grouped_gemm == "torch"

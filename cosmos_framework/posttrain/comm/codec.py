@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """Codec — payload ↔ metadata/bulk, field-level.
 
 Decides inline-vs-lazy per field by size: small fields stay inline (travel with the
@@ -29,6 +28,7 @@ from typing import Any, Callable
 from cosmos_framework.posttrain.comm.bulk import BulkRef, BulkStore
 from cosmos_framework.posttrain.comm.transfer.mover import Mover as Transport
 from cosmos_framework.posttrain.schema import ObsBundle, Trajectory, Transition
+from cosmos_framework.posttrain.utils.scalar import is_plain_scalar_sequence
 
 DEFAULT_THRESHOLD = 1024  # bytes — small inline, large → lazy BulkRef
 
@@ -49,7 +49,7 @@ def materialize_obs(bundle: ObsBundle, transport: Transport, fields: set[str] | 
 # A tensor-bearing field (action / mask / targets / tensor values inside
 # policy_info|algo_extra|obs.representations) above `threshold` is externalized to the
 # producer's BulkStore; everything else (ids, reward/advantage scalars, completion_text,
-# weight_version, status) stays inline as metadata. NOTE: the design keeps small fields like
+# weight_version, status) stays inline as metadata.
 # `action` inline in production (bulk = video/image); here threshold defaults to 0 so the
 # LLM example's token tensors exercise the seam — they are the only tensors we have.
 
@@ -89,7 +89,7 @@ def _is_bulk_leaf(v: Any) -> bool:
 
 def _walk(v: Any, leaf_fn: Callable[[Any], Any]) -> Any:
     """Recurse a field value, applying `leaf_fn` to each bulk leaf (tensor-like/_Blob/BulkRef)
-    and rebuilding the surrounding containers fresh (non-mutating). The leaf check runs BEFORE
+    and rebuilding the surrounding containers fresh (non-mutating; scalar tuples kept). The leaf check runs BEFORE
     container descent so a tensor is never iterated; scalars (str/bytes/int/float/None) pass
     through. This is what lets a tensor nested at `targets['winner'][media][0]` be externalized,
     not just top-level fields. Assumes ACYCLIC payloads (trajectory trees) — there is no visited-set,
@@ -101,6 +101,8 @@ def _walk(v: Any, leaf_fn: Callable[[Any], Any]) -> Any:
     if isinstance(v, dict):
         return {k: _walk(x, leaf_fn) for k, x in v.items()}  # preserves key order
     if isinstance(v, (list, tuple)):
+        if is_plain_scalar_sequence(v):
+            return list(v) if type(v) is list else v  # nothing to externalize; a scalar tuple is immutable
         walked = [_walk(x, leaf_fn) for x in v]
         # NamedTuple subtypes construct positionally — preserve the type across the round trip
         # instead of downgrading it to a plain tuple.
@@ -128,6 +130,8 @@ def _visit_bulk_leaves(v: Any, fn: Callable[[Any], None]) -> None:
         for x in v.values():
             _visit_bulk_leaves(x, fn)
     elif isinstance(v, (list, tuple)):  # NamedTuples descend like any tuple (no rebuild needed here)
+        if is_plain_scalar_sequence(v):
+            return
         for x in v:
             _visit_bulk_leaves(x, fn)
     elif dataclasses.is_dataclass(v) and not isinstance(v, type):
@@ -364,6 +368,8 @@ def _collect_pool_slices(value: Any) -> list[Any]:
             for child in item.values():
                 visit(child)
         elif isinstance(item, (list, tuple)):
+            if is_plain_scalar_sequence(item):
+                return
             for child in item:
                 visit(child)
         elif dataclasses.is_dataclass(item) and not isinstance(item, type):

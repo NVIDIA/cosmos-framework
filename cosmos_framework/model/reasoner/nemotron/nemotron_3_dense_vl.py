@@ -3,7 +3,7 @@
 
 # ruff: noqa: I001
 
-"""Nemotron-H style text modules for Nemotron 3 Dense VL (ReLU^2 MLP, partial RoPE helper, mRoPE)."""
+"""Nemotron-H style text modules for dense vision-language backbone (ReLU^2 MLP, partial RoPE helper, mRoPE)."""
 
 from __future__ import annotations
 

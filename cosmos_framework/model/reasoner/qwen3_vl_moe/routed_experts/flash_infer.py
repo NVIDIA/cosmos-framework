@@ -23,7 +23,7 @@ from typing import Any
 
 import torch
 
-from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.interface import BackendUnavailable
+from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.contracts import BackendUnavailable
 
 
 @dataclass(frozen=True)
@@ -162,7 +162,7 @@ class CuteDSLExperts:
         return flashinfer_cutedsl_moe(
             hidden_states,
             indices.long(),
-            scores.float(),
+            scores,  # fp32
             self.w1,
             self.w2,
             self.buffer.x,
@@ -257,7 +257,7 @@ class CutlassExperts:
         return flashinfer_cutlass_moe(
             hidden_states.contiguous(),
             indices.int().contiguous(),
-            scores.float().contiguous(),
+            scores.contiguous(),  # fp32
             self.weights,
             self.handle,
         )  # [T,D]

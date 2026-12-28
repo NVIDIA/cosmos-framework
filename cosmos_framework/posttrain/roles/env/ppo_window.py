@@ -10,7 +10,7 @@ from dataclasses import replace
 from typing import Protocol
 
 from cosmos_framework.posttrain.algorithm.joint_ppo.records import STATS_KEY
-from cosmos_framework.posttrain.config.rl import JointPPOConfig
+from cosmos_framework.posttrain.config.rl import JointPPOConfig, fold_continuation_identity
 from cosmos_framework.posttrain.embodied.window import WindowEnvironment
 from cosmos_framework.posttrain.roles.env.sim_gateway import SimGatewayBody
 from cosmos_framework.posttrain.schema import (
@@ -269,8 +269,10 @@ class PPOWindowCollector:
         }
 
     def load_state_dict(self, state: dict) -> None:
+        # Both recipe identities fold the fusedadam implementation spelling (`config/rl.py::fold_continuation_identity`),
+        # so a collector checkpoint written with an explicit `impl` resumes under the default and vice versa.
         if (
-            state["recipe"] != self.recipe.identity()
+            fold_continuation_identity(state["recipe"]) != fold_continuation_identity(self.recipe.identity())
             or state["environment"] != self.environment.identity()
             or state["replica"] != self.replica
             or state["n_lanes"] != self.n_lanes

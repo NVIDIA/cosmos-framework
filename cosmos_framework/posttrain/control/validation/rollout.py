@@ -29,7 +29,8 @@ from cosmos_framework.posttrain.utils.dist import raise_if_any_rank_failed
 from cosmos_framework.posttrain.utils.entry import replica_lead_values, resolve_all
 from cosmos_framework.posttrain.utils.log import logger
 from cosmos_framework.posttrain.utils.rank_state import gather_rank_states
-from cosmos_framework.posttrain.workers.worker_group import Scatter
+from cosmos_framework.posttrain.workers.plan import route_samples
+from cosmos_framework.posttrain.workers.worker_group import Scatter, release_result_handles
 
 if TYPE_CHECKING:
     from cosmos_framework.posttrain.algorithm.reward import RewardProviderCatalog
@@ -241,6 +242,9 @@ class RolloutRewardValidationRunner:
     # Data-plane hook run after every batch, success or failure: releases producer-owned storage
     # (Ray/NIXL pool leases) that the rollout payload references. None when no such storage exists.
     release_payload: Callable[[Any], None] | None = None
+    # True on bulk_store/ray_nixl_pool where rollout owns explicit BulkStore leases to retire;
+    # False on driver_planned where releasing handles drops Ray object references directly.
+    discard_rollout_payload: bool = True
 
     def _begin_source(self, batch_size: int) -> tuple[int, ...]:
         counts = tuple(int(value) for value in replica_lead_values(self.data.begin_validation(batch_size)))
@@ -277,8 +281,9 @@ class RolloutRewardValidationRunner:
         return self.data.get_validation_samples(batch_size, expected_count=Scatter(expected_counts))
 
     def _score_batch(self, trajectories: Any, model_step: int) -> ValidationRewardStats:
+        routed = trajectories if self.discard_rollout_payload else route_samples(trajectories, self.reward)
         scored = self.reward.score_validation_with_report(
-            trajectories,
+            routed,
             model_step=model_step,
             n_generation=int(self.validation.sampling.n_generation),
         )
@@ -287,10 +292,13 @@ class RolloutRewardValidationRunner:
     def _discard(self, trajectories: Any, batch_index: int, *, failed: bool) -> None:
         label = "failed-batch cleanup" if failed else "payload cleanup"
         try:
-            run_validation_stage(
-                lambda: resolve_all(self.rollout.discard_payload(trajectories)),
-                f"rollout/reward validation {label} {batch_index}",
-            )
+            if self.discard_rollout_payload:
+                run_validation_stage(
+                    lambda: resolve_all(self.rollout.discard_payload(trajectories)),
+                    f"rollout/reward validation {label} {batch_index}",
+                )
+            else:
+                release_result_handles(trajectories)
         finally:
             if self.release_payload is not None:
                 run_validation_stage(
@@ -382,23 +390,28 @@ class RolloutRewardValidationRunner:
                 lambda: self._fetch_batch(inventory, batch_size, batch_index),
                 f"rollout/reward validation source batch {batch_index}",
             )
-            trajectories = run_validation_stage(
-                lambda: self.rollout.generate(prompts, validation=context),
-                f"rollout/reward validation rollout batch {batch_index}",
-            )
             try:
-                report = run_validation_stage(
-                    lambda: self._score_batch(trajectories, model_step),
-                    f"rollout/reward validation reward batch {batch_index}",
+                routed_prompts = prompts if self.discard_rollout_payload else route_samples(prompts, self.rollout)
+                trajectories = run_validation_stage(
+                    lambda: self.rollout.generate(routed_prompts, validation=context),
+                    f"rollout/reward validation rollout batch {batch_index}",
                 )
-            except BaseException:
                 try:
-                    self._discard(trajectories, batch_index, failed=True)
-                except BaseException:  # noqa: BLE001 -- preserve the primary validation failure
-                    logger.exception("secondary failure while discarding a failed validation rollout batch")
-                raise
-            self._discard(trajectories, batch_index, failed=False)
-            reports.append(report)
+                    report = run_validation_stage(
+                        lambda: self._score_batch(trajectories, model_step),
+                        f"rollout/reward validation reward batch {batch_index}",
+                    )
+                except BaseException:
+                    try:
+                        self._discard(trajectories, batch_index, failed=True)
+                    except BaseException:  # noqa: BLE001 -- preserve the primary validation failure
+                        logger.exception("secondary failure while discarding a failed validation rollout batch")
+                    raise
+                self._discard(trajectories, batch_index, failed=False)
+                reports.append(report)
+            finally:
+                if not self.discard_rollout_payload:
+                    release_result_handles(prompts)
         report = run_validation_stage(
             lambda: self._finalize(reports, inventory, model_step, reasons, started),
             "rollout/reward validation report finalization",
@@ -538,6 +551,7 @@ def prepare_rollout_validation(
     reward_provider_identity: dict[str, str],
     train_total_steps: int,
     release_payload: Callable[[Any], None] | None = None,
+    discard_rollout_payload: bool = True,
 ) -> RolloutRewardValidationPlan:
     """Resolve source, sampling, and rollout semantics before journaling validation."""
     if validation is None or not bool(getattr(validation, "enabled", False)):
@@ -586,6 +600,7 @@ def prepare_rollout_validation(
             train_total_steps=train_total_steps,
             effective_max_tokens=effective_max_tokens,
             release_payload=release_payload,
+            discard_rollout_payload=discard_rollout_payload,
         ),
         sampling=sampling,
     )

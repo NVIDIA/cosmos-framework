@@ -22,18 +22,23 @@ def _resolve_norm(norm: torch.Tensor) -> torch.Tensor:  # [] or [N]
     return norm
 
 
-def _matrix_norms(matrices: list[torch.Tensor], *, pack: bool) -> tuple[torch.Tensor, ...]:
-    if not isinstance(matrices[0], DTensor):
+def _local(tensor: torch.Tensor) -> torch.Tensor:  # [R,C] -> [local_R,C]
+    """This rank's part of a matrix: the local shard of a DTensor, or the tensor itself."""
+    return tensor.to_local() if isinstance(tensor, DTensor) else tensor
+
+
+def _matrix_norms(matrices: list[torch.Tensor], layout: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """Global Frobenius norms of matrices given as this rank's parts, all laid out like ``layout``."""
+    if not isinstance(layout, DTensor):
         return tuple(torch.linalg.vector_norm(matrix, dtype=torch.float64).float() for matrix in matrices)  # N scalars
 
-    shards = cast(list[DTensor], matrices)
-    mesh = shards[0].device_mesh
+    mesh = layout.device_mesh
     # Sum squared local norms only across shard axes. HSDP replicas already hold the same contribution.
-    placements = tuple(Partial("sum") if isinstance(p, Shard) else p for p in shards[0].placements)
-    squares = [
-        torch.linalg.vector_norm(matrix.to_local(), dtype=torch.float64).square() for matrix in shards
-    ]  # N scalars
-    partials = [torch.stack(squares)] if pack else squares  # one [N] or N scalars
+    placements = tuple(Partial("sum") if isinstance(p, Shard) else p for p in layout.placements)
+    squares = [torch.linalg.vector_norm(matrix, dtype=torch.float64).square() for matrix in matrices]  # N scalars
+    # Several norms share one collective, including a lone matrix's weight and direction norms.
+    pack = len(squares) > 1
+    partials = [torch.stack(squares)] if pack else squares  # one [N] or one scalar
     norms = tuple(_resolve_norm(DTensor.from_local(s, mesh, placements)).sqrt().float() for s in partials)  # [N] or []
     return norms[0].unbind() if pack else norms  # N global scalars
 
@@ -250,20 +255,23 @@ class AdamH(torch.optim.Optimizer):
 
     def _adam_direction(
         self, parameter: torch.Tensor, group: dict[str, Any], state: dict[str, Any]
-    ) -> torch.Tensor:  # [R,C] -> [R,C]
-        gradient = parameter.grad  # [R,C]
-        assert gradient is not None
+    ) -> torch.Tensor:  # [R,C] -> [local_R,C]
+        """Advance one parameter's moments and return this rank's part of its Adam direction."""
+        assert parameter.grad is not None
+        # The moments are elementwise, so a sharded matrix is updated through its local shards. This runs the
+        # same operations on the same values as on the DTensors, without a DTensor dispatch for each one.
+        gradient = _local(parameter.grad)  # [local_R,C]
         beta1, beta2 = group["betas"]
         self._initialize_state(parameter, state)
         state["step"] += 1
         step = state["step"]
-        exp_avg: torch.Tensor = state["exp_avg"]  # [R,C]
-        exp_avg_sq: torch.Tensor = state["exp_avg_sq"]  # [R,C]
-        exp_avg.mul_(beta1).add_(gradient, alpha=1 - beta1)  # [R,C]
-        exp_avg_sq.mul_(beta2).addcmul_(gradient, gradient, value=1 - beta2)  # [R,C]
-        mean = exp_avg / (1 - beta1**step)  # [R,C]
-        variance = exp_avg_sq / (1 - beta2**step)  # [R,C]
-        return mean / (variance.sqrt() + group["eps"])  # [R,C]
+        exp_avg = _local(state["exp_avg"])  # [local_R,C], shares the state's storage
+        exp_avg_sq = _local(state["exp_avg_sq"])  # [local_R,C], shares the state's storage
+        exp_avg.mul_(beta1).add_(gradient, alpha=1 - beta1)  # [local_R,C]
+        exp_avg_sq.mul_(beta2).addcmul_(gradient, gradient, value=1 - beta2)  # [local_R,C]
+        mean = exp_avg / (1 - beta1**step)  # [local_R,C]
+        variance = exp_avg_sq / (1 - beta2**step)  # [local_R,C]
+        return mean / (variance.sqrt() + group["eps"])  # [local_R,C]
 
     def _step_matrices(self, parameters: list[torch.Tensor], group: dict[str, Any]) -> None:
         first_updates = [i for i, p in enumerate(parameters) if self.state[p].get("step", 0) == 0]
@@ -277,9 +285,10 @@ class AdamH(torch.optim.Optimizer):
                 }
                 for p in parameters
             }
-        updates = [self._adam_direction(p, group, states[p]) for p in parameters]  # N x [R,C]
-        pack = len(parameters) > 1
-        norms = _matrix_norms(parameters + updates, pack=pack)  # 2N scalars: weights, then directions
+        layout = parameters[0]  # every matrix of a batch shares its mesh and placements
+        weights = [_local(p) for p in parameters]  # N x [local_R,C], sharing the parameters' storage
+        updates = [self._adam_direction(p, group, states[p]) for p in parameters]  # N x [local_R,C]
+        norms = _matrix_norms(weights + updates, layout)  # 2N scalars: weights, then directions
         n = len(parameters)
         radii, direction_norms = norms[:n], norms[n:]
         if first_updates:
@@ -293,12 +302,14 @@ class AdamH(torch.optim.Optimizer):
                 self.state[p].update(state)
         # Below lr=0.5 the trial is at least half the weight radius, even with a clamped direction norm.
         directions_to_check = updates.copy() if group["lr"] >= 0.5 else []
-        for i, (p, radius, direction_norm) in enumerate(zip(parameters, radii, direction_norms, strict=True)):
+        for i, (w, radius, direction_norm) in enumerate(zip(weights, radii, direction_norms, strict=True)):
             denominator = direction_norm.clamp_min(group["hyperball_eps"])  # []
-            updates[i] = p - group["lr"] * radius * (updates[i] / denominator)  # [R,C]; reuse direction's slot
+            updates[i] = w - group["lr"] * radius * (updates[i] / denominator)  # [local_R,C]; reuse direction's slot
 
-        trial_norms = _matrix_norms(updates, pack=pack)  # N scalars
-        for i, (p, trial, radius, trial_norm) in enumerate(zip(parameters, updates, radii, trial_norms, strict=True)):
+        trial_norms = _matrix_norms(updates, layout)  # N scalars
+        for i, (p, w, trial, radius, trial_norm) in enumerate(
+            zip(parameters, weights, updates, radii, trial_norms, strict=True)
+        ):
             # A small trial triggers a more accurate projection. Only a true cancellation retains the weight.
             if directions_to_check and trial_norm <= (16 * torch.finfo(torch.float32).eps) * radius:
                 p.copy_(_project_near_cancellation(p, directions_to_check[i], group["lr"], group["hyperball_eps"]))
@@ -306,7 +317,12 @@ class AdamH(torch.optim.Optimizer):
             # A zero trial has no direction; keep the old point on the sphere.
             zero_trial = trial_norm == 0  # []
             denominator = torch.where(zero_trial, 1.0, trial_norm)  # []
-            p.copy_(torch.where(zero_trial, p, trial * (radius / denominator)))  # [R,C]
+            w.copy_(torch.where(zero_trial, w, trial * (radius / denominator)))  # [local_R,C]
+            if w is not p:
+                # The write went to the shard, which leaves the sharded parameter's own version counter alone.
+                # Advance it, so that a graph kept across the step fails autograd's in-place check as it does
+                # for a plain tensor instead of differentiating through the updated weight.
+                torch.autograd.graph.increment_version(p)
 
     @torch.no_grad()
     def initialize_state_for_checkpoint(self) -> None:

@@ -124,7 +124,8 @@ def _decode_rgb_stream_chunk(
     *,
     output_range: str,
     partitioner: Any = None,
-) -> torch.Tensor:  # [V,3,F_chunk,H,W], on CPU
+    to_host: bool = True,
+) -> torch.Tensor:  # [V,3,F_chunk,H,W], on CPU, or on the latent's device without to_host
     """Decode stable rank-local camera batches, retaining their temporal decoder state.
 
     Rank r owns views r, r + replica_size, ... for every chunk in the enclosing
@@ -132,9 +133,11 @@ def _decode_rgb_stream_chunk(
     in the same batch slot; sequential per-camera calls would mix decoder caches.
     Broadcast complete outputs for callers that condition subsequent caption
     segments on decoded RGB. Host output storage therefore remains replicated.
+    to_host=False keeps the result on the latent's device.
     """
     if partitioner is None or partitioner.group_size == 1:
-        return _decode_rgb(decode, latent, output_range=output_range).cpu()  # [V,3,F_chunk,H,W]
+        video = _decode_rgb(decode, latent, output_range=output_range)  # [V,3,F_chunk,H,W]
+        return video.cpu() if to_host else video
 
     num_views = latent.shape[0]
     stride = partitioner.group_size
@@ -147,7 +150,8 @@ def _decode_rgb_stream_chunk(
     def collect(owner: int, video: torch.Tensor) -> None:  # video: [V_local,3,F_chunk,H,W]
         nonlocal decoded
         if decoded is None:
-            decoded = torch.empty((num_views, *video.shape[1:]), dtype=video.dtype, device="cpu")  # [V,3,F_chunk,H,W]
+            device = "cpu" if to_host else latent.device
+            decoded = torch.empty((num_views, *video.shape[1:]), dtype=video.dtype, device=device)  # [V,3,F_chunk,H,W]
         decoded[owner::stride].copy_(video)  # [V_local,3,F_chunk,H,W]
 
     # Unit r runs on replica rank r. Ranks beyond the camera count only receive;
@@ -165,17 +169,20 @@ def decode_rgb_chunk(
     num_views: int,
     output_range: str,
     partitioner: Any = None,
-) -> torch.Tensor:  # CPU [V,3,F,H,W] in [0,1]
+    to_host: bool = True,
+) -> torch.Tensor:  # [V,3,F,H,W] in [0,1], on CPU, or on the latent's device without to_host
     """Decode a camera-major AR chunk while retaining each view's causal state.
 
     The caller owns the cached-decoder scope. All views are decoded together
     in stable batch slots so their temporal histories remain independent.
     With a ``ReplicaPartitioner`` of several ranks, every rank of its group must
     call this with the same chunk: rank r decodes views r, r + n, ... and every
-    rank receives every view.
+    rank receives every view. to_host=False keeps the frames on the latent's device.
     """
     per_view = _prepare_ar_vision_chunk_for_decode(latent, sample_n_views=num_views)
-    return _decode_rgb_stream_chunk(decode, per_view, output_range=output_range, partitioner=partitioner)
+    return _decode_rgb_stream_chunk(
+        decode, per_view, output_range=output_range, partitioner=partitioner, to_host=to_host
+    )
 
 
 class ARMultiviewDecoder:

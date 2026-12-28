@@ -1,11 +1,6 @@
 {
   "docs_and_imports": [
     [
-      "cosmos_framework/callbacks/loss_spike_rollback.py",
-      "broken-import",
-      "cosmos_framework.model._base"
-    ],
-    [
       "cosmos_framework/checkpoint/formats/safetensors_loader_indexed_test.py",
       "shallow-checkout-parents",
       "line 32: parents[4] > repo_root parents[3]"

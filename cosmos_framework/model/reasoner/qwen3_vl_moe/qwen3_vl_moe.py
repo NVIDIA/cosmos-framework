@@ -5,7 +5,7 @@
 import functools
 import math
 from dataclasses import dataclass
-from typing import Any, Callable, Optional, Union
+from typing import Any, Callable, NamedTuple, Optional, Union
 
 import torch
 import torch.nn as nn
@@ -328,7 +328,229 @@ def _weighted_expert_counts(
     return counts.scatter_add_(0, expert_indices.reshape(-1).to(torch.int64), weights)  # int32 [E]
 
 
+def run_shared_expert(
+    shared_expert: SharedExpert,
+    hidden_states: torch.Tensor,  # [N,hidden_size]
+) -> torch.Tensor:  # [N,hidden_size]
+    """The shared expert's forward, as a function of the module that ``torch.compile`` can capture.
+
+    Under expert parallelism the MoE block is not compiled whole, so the shared expert compiles on its
+    own (see ``parallelism.strategies.mot.apply_compile``). Compiling this function rather than wrapping
+    the module keeps the parameter names: DION2 recognizes the shared expert's fused gate/up weight by
+    its name (``...shared_expert.gate_up_proj.weight``), which a compiled-module wrapper would change.
+    """
+    return shared_expert(hidden_states)  # [N,hidden_size]
+
+
+class MoERouting(NamedTuple):
+    """The routing of one MoE call, as :func:`route_tokens` returns it (one tensor per field)."""
+
+    hidden_states: torch.Tensor  # [N,D] the input, padding rows zeroed
+    token_weight: torch.Tensor | None  # [N] fp32 0/1 real-token weight, None without a mask
+    routing_probabilities: torch.Tensor  # [N,E] clean routing distribution (monitoring, LBL)
+    natural_indices: torch.Tensor  # [N,K] the gate's own top-k (LBL counts)
+    expert_indices: torch.Tensor  # [N,K] the dispatch selection
+    expert_weights: torch.Tensor  # [N,K] combine weights, in the hidden dtype, zero on padding rows
+    num_tokens_per_expert: torch.Tensor  # int32 [E] dispatch counts
+    lbl_metadata: LBLMetadata  # load-balancing statistics, from the gate-natural selection
+
+
+def route_tokens(
+    block: "Qwen3VLMoeTextSparseMoeBlock",
+    hidden_states: torch.Tensor,  # [N,hidden_size]
+    token_mask: torch.Tensor | None,  # [N]
+    sample_ids: torch.Tensor | None = None,  # [N]
+    num_samples: int | None = None,
+) -> MoERouting:
+    """Mask the padding, run the router and pick each token's experts, with their weights and counts.
+
+    It also computes the load-balancing metadata (``sample_ids`` and ``num_samples`` are as in
+    ``Qwen3VLMoeTextSparseMoeBlock.forward``). The MoE callback statistics and the bias controller's
+    dispatch counts are accumulated separately, by :func:`record_routing_stats`, so an activation-checkpoint
+    recompute runs this same function, and under compilation the same compiled graph, as its forward.
+
+    Everything ``Qwen3VLMoeTextSparseMoeBlock.forward`` does apart from the experts, as one function of
+    tensors that ``torch.compile`` can capture whole (``fullgraph=True``): under expert parallelism the
+    block forward cannot be compiled whole, because the EP transport's dispatch and combine are not
+    traceable, so this region is compiled on its own (see ``parallelism.strategies.mot.apply_compile``).
+    It takes the block as an argument rather than being a bound method, so a compiled copy held by a
+    deep-copied block still routes with that block's own weights.
+    """
+    token_weight = None if token_mask is None else token_mask.to(torch.float32)  # [num_tokens]
+    if token_mask is not None:
+        # Padding rows are zeroed before anything reads them, so a non-finite value left in the
+        # padding by an upstream masked attention cannot reach the router or the experts. A
+        # select rather than a multiply because multiplying by zero would propagate it, both
+        # forwards and into the expert gradients.
+        hidden_states = torch.where(
+            token_mask.unsqueeze(1), hidden_states, hidden_states.new_zeros(())
+        )  # [num_tokens,hidden_size]
+
+    router_logits = block.cosine_router(hidden_states, block.gate, token_weight)  # [num_tokens,num_experts]
+    # Clean router scores. For sigmoid routing these are independent expert
+    # affinities, while softmax routing produces a probability distribution.
+    routing_scores = block.cosine_router.get_scores(router_logits)  # [num_tokens,num_experts]
+    # Monitoring and LBL require a probability distribution. Normalizing sigmoid scores
+    # softmax takes the existing path unchanged for backward compatibility.
+    if block.cosine_router.activation == "sigmoid":
+        routing_probabilities = block.cosine_router.normalize_scores(routing_scores)  # [num_tokens,num_experts]
+    else:
+        routing_probabilities = routing_scores  # [num_tokens,num_experts]
+
+    # Noisy top-k gating: only the expert *selection* (and the combine
+    # weights over the selected experts) sees the noise. Monitoring and LBL
+    # always use the clean routing_probabilities above.
+    if block.noisy_gating and block.training:
+        noise_std = torch.nn.functional.softplus(block.gate_noise(hidden_states))  # [num_tokens,num_experts]
+        selection_logits = router_logits + torch.randn_like(router_logits) * noise_std  # [num_tokens,num_experts]
+        selection_scores = block.cosine_router.get_scores(selection_logits)  # [num_tokens,num_experts]
+    else:
+        selection_logits = router_logits  # [num_tokens,num_experts]
+        selection_scores = routing_scores  # [num_tokens,num_experts]
+
+    # Gate-natural top-k: the selection the gate makes on its own. It is the
+    # dispatch selection when bias correction is off, and is always used as
+    # the load-balancing-loss count (LBL must see the natural distribution it
+    # is trying to push toward uniform, not the bias-balanced one).
+    natural_weights, natural_indices = torch.topk(
+        selection_scores, block.top_k, dim=-1
+    )  # [num_tokens,top_k], [num_tokens,top_k]
+
+    expert_indices, expert_weights = block.select_experts(
+        selection_logits, selection_scores, natural_indices, natural_weights
+    )  # [num_tokens,top_k], [num_tokens,top_k]
+    # The experts weight an fp32 SwiGLU with these, so they stay fp32 rather than rounding to the activation dtype.
+    if token_weight is not None:
+        # A zero combine weight is the implementation-independent half of making a padding row
+        # inert: it contributes nothing to ``routed_out`` and no gradient to the experts it was
+        # nominally dispatched to, whether or not the experts skip its compute.
+        expert_weights = expert_weights * token_weight.unsqueeze(1).to(expert_weights.dtype)
+
+    # The dispatch histogram, which the experts also read as the map from an expert to its
+    # slots in the sorted order. It therefore counts exactly the rows that reach the GEMM:
+    # every row when there is no mask, and the real rows only when there is, because the
+    # experts route the padding to a sentinel group they never compute.
+    num_tokens_per_expert = _weighted_expert_counts(
+        expert_indices, block.num_experts, token_weight
+    )  # int32 [num_experts]
+
+    # LBL count: always the gate-natural selection. A dispatch that differs from it (bias
+    # correction, or any ``select_experts`` override) would artificially satisfy LBL while the
+    # unbiased routing mass stays concentrated, so LBL is fed the natural counts instead. When
+    # the dispatch IS the natural selection (the plain path returns ``natural_indices`` itself)
+    # ``num_tokens_per_expert`` already is that count. The identity test is decided while tracing,
+    # where it holds exactly when it holds eagerly.
+    if expert_indices is natural_indices:
+        num_tokens_per_expert_lbl = num_tokens_per_expert  # int32 [num_experts]
+    else:
+        num_tokens_per_expert_lbl = _weighted_expert_counts(
+            natural_indices, block.num_experts, token_weight
+        )  # int32 [num_experts]
+
+    num_real_tokens = (
+        # torch.full, not torch.tensor: a pageable H2D copy synchronizes the stream (see native.py).
+        torch.full((1,), hidden_states.shape[0], dtype=torch.int64, device=hidden_states.device)
+        if token_weight is None
+        else token_weight.sum().to(torch.int64).reshape(1)
+    )  # [1]
+
+    # Compute the average normalized routing probability per expert.
+    # Sigmoid affinities are normalized across experts for this LBL term.
+    mean_router_prob_per_expert = _weighted_mean(routing_probabilities, token_weight).squeeze(0)  # [num_experts]
+
+    num_tokens_per_expert_lbl = num_tokens_per_expert_lbl.to(dtype=torch.int64)  # [num_experts]
+
+    sample_num_tokens_per_expert = None
+    sample_num_tokens = None
+    sample_router_prob_sum_per_expert = None
+    if sample_ids is not None:
+        assert num_samples is not None
+        if token_mask is not None:
+            # Route padding to the extra sample bucket that compute_sample_lbl_stats discards.
+            #
+            # Load-bearing, despite looking redundant: the packer already stamps padding rows
+            # with sample id ``N`` (``runtime._pad_sample_ids``), and ``num_samples``
+            # is ``N + 1`` because ``unified_mot._get_local_sample_ids`` counts the padded
+            # layout's segments. So ``N`` is a bucket compute_sample_lbl_stats *keeps*, and
+            # only this re-route moves the padding out to the sentinel it discards. Drop it
+            # and every padded pack contributes its padding as an extra pseudo-sample with a
+            # non-zero token count, which the loss's ``sample_num_tokens > 0`` mask then fails
+            # to filter.
+            sample_ids = torch.where(
+                token_mask,
+                sample_ids,
+                sample_ids.new_full((), num_samples),
+            )  # [num_tokens]
+        (
+            sample_num_tokens_per_expert,
+            sample_num_tokens,
+            sample_router_prob_sum_per_expert,
+        ) = compute_sample_lbl_stats(
+            routing_probabilities,
+            natural_indices,
+            sample_ids,
+            num_samples,
+        )
+
+    lbl_metadata = LBLMetadata(
+        num_tokens_per_expert=num_tokens_per_expert_lbl,
+        num_tokens=num_real_tokens,
+        mean_router_prob_per_expert=mean_router_prob_per_expert,
+        top_k=torch.full((1,), block.top_k, dtype=torch.int64, device=hidden_states.device),  # [1]
+        sample_num_tokens_per_expert=sample_num_tokens_per_expert,
+        sample_num_tokens=sample_num_tokens,
+        sample_router_prob_sum_per_expert=sample_router_prob_sum_per_expert,
+    )
+
+    return MoERouting(
+        hidden_states=hidden_states,
+        token_weight=token_weight,
+        routing_probabilities=routing_probabilities,
+        natural_indices=natural_indices,
+        expert_indices=expert_indices,
+        expert_weights=expert_weights,
+        num_tokens_per_expert=num_tokens_per_expert,
+        lbl_metadata=lbl_metadata,
+    )
+
+
+def record_routing_stats(block: "Qwen3VLMoeTextSparseMoeBlock", routing: MoERouting) -> None:
+    """Accumulate one training forward's MoE callback statistics and the bias controller's dispatch counts.
+
+    The block calls it once per original training forward (see ``_records_routing_stats``), never in an
+    activation-checkpoint recompute, which would add the same counts again. It is kept out of
+    :func:`route_tokens` so that the routing the recompute repeats is the forward's own function: under
+    expert parallelism both are compiled regions, and a routing graph specialized on whether it records
+    would make the recompute run a graph, and tune its kernels, for the first time inside selective
+    activation checkpointing, which rejects the ops that tuning issues. Callback statistics are
+    training-only monitoring, so eval never records them.
+    """
+    with torch.no_grad():
+        dispatch_counts = routing.num_tokens_per_expert.to(dtype=torch.int64)  # [num_experts]
+        block._update_moe_callback_stats(
+            num_tokens_per_expert=dispatch_counts,
+            num_tokens=routing.lbl_metadata.num_tokens,
+            routing_probabilities=routing.routing_probabilities,
+            expert_indices=routing.expert_indices,
+            token_weight=routing.token_weight,
+        )
+        # Accumulate the actual (bias-balanced) dispatch counts that drive
+        # the bias controller toward an even load.
+        if block.aux_loss_free_load_balancing_config.enabled:
+            block.tokens_per_expert.add_(dispatch_counts.to(block.tokens_per_expert.dtype))
+
+
 class Qwen3VLMoeTextSparseMoeBlock(nn.Module):
+    # ``route_tokens``, or its compiled form under expert parallelism (``parallelism.strategies.mot.apply_compile``).
+    _route_fn: Callable[
+        ["Qwen3VLMoeTextSparseMoeBlock", torch.Tensor, torch.Tensor | None, torch.Tensor | None, int | None],
+        MoERouting,
+    ]
+    # ``record_routing_stats``, or its compiled form under expert parallelism.
+    _record_stats_fn: Callable[["Qwen3VLMoeTextSparseMoeBlock", MoERouting], None]
+    # ``run_shared_expert``, or its compiled form under expert parallelism.
+    _shared_expert_fn: Callable[[SharedExpert, torch.Tensor], torch.Tensor]
+
     def __init__(
         self,
         config: Qwen3VLMoeTextConfig,
@@ -402,7 +624,10 @@ class Qwen3VLMoeTextSparseMoeBlock(nn.Module):
                 intermediate_size=config.moe_intermediate_size * shared_expert_intermediate_scale,
                 hidden_act=config.hidden_act,
             )
-        self.experts = create_text_experts(config, implementation_type="grouped_mm", top_k=self.top_k)
+        self.experts = create_text_experts(config, top_k=self.top_k)
+        self._route_fn = route_tokens
+        self._record_stats_fn = record_routing_stats
+        self._shared_expert_fn = run_shared_expert
 
         # ── Heatmap tracking ──────────────────────────────────────────────────────
         # Token counts read and reset by ExpertHeatmap on its own schedule.
@@ -534,9 +759,8 @@ class Qwen3VLMoeTextSparseMoeBlock(nn.Module):
         if token_weight is None:
             pair_counts = torch.ones_like(flat_idx, dtype=flat_counts.dtype)  # [num_tokens*C(K,2)]
         else:
-            pair_counts = (
-                token_weight.unsqueeze(1).expand_as(e1).reshape(-1).to(flat_counts.dtype)
-            )  # [num_tokens*C(K,2)]
+            # Each token's weight once per slot pair, in flat_idx's row-major order.
+            pair_counts = token_weight.to(flat_counts.dtype).repeat_interleave(e1.shape[1])  # [num_tokens*C(K,2)]
         flat_counts.scatter_add_(0, flat_idx, pair_counts)
         self.coactivation_counts.view(-1).add_(flat_counts)
 
@@ -626,158 +850,40 @@ class Qwen3VLMoeTextSparseMoeBlock(nn.Module):
             LBLMetadata: Load balancing loss metadata.
         """
         assert hidden_states.ndim == 2, "hidden_states must be of shape (num_tokens, hidden_size)"
-        num_tokens = hidden_states.shape[0]
-        token_weight = None if token_mask is None else token_mask.to(torch.float32)  # [num_tokens]
-        if token_mask is not None:
-            # Padding rows are zeroed before anything reads them, so a non-finite value left in the
-            # padding by an upstream masked attention cannot reach the router or the experts. A
-            # select rather than a multiply because multiplying by zero would propagate it, both
-            # forwards and into the expert gradients.
-            hidden_states = torch.where(
-                token_mask.unsqueeze(1), hidden_states, hidden_states.new_zeros(())
-            )  # [num_tokens,hidden_size]
-
-        router_logits = self.cosine_router(hidden_states, self.gate, token_weight)  # [num_tokens,num_experts]
-        # Clean router scores. For sigmoid routing these are independent expert
-        # affinities, while softmax routing produces a probability distribution.
-        routing_scores = self.cosine_router.get_scores(router_logits)  # [num_tokens,num_experts]
-        # Monitoring and LBL require a probability distribution. Normalizing sigmoid scores
-        # softmax takes the existing path unchanged for backward compatibility.
-        if self.cosine_router.activation == "sigmoid":
-            routing_probabilities = self.cosine_router.normalize_scores(routing_scores)  # [num_tokens,num_experts]
-        else:
-            routing_probabilities = routing_scores  # [num_tokens,num_experts]
-
-        # Noisy top-k gating: only the expert *selection* (and the combine
-        # weights over the selected experts) sees the noise. Monitoring and LBL
-        # always use the clean routing_probabilities above.
-        if self.noisy_gating and self.training:
-            noise_std = torch.nn.functional.softplus(self.gate_noise(hidden_states))  # [num_tokens,num_experts]
-            selection_logits = router_logits + torch.randn_like(router_logits) * noise_std  # [num_tokens,num_experts]
-            selection_scores = self.cosine_router.get_scores(selection_logits)  # [num_tokens,num_experts]
-        else:
-            selection_logits = router_logits  # [num_tokens,num_experts]
-            selection_scores = routing_scores  # [num_tokens,num_experts]
-
-        # Gate-natural top-k: the selection the gate makes on its own. It is the
-        # dispatch selection when bias correction is off, and is always used as
-        # the load-balancing-loss count (LBL must see the natural distribution it
-        # is trying to push toward uniform, not the bias-balanced one).
-        natural_weights, natural_indices = torch.topk(
-            selection_scores, self.top_k, dim=-1
-        )  # [num_tokens,top_k], [num_tokens,top_k]
-
-        expert_indices, expert_weights = self.select_experts(
-            selection_logits, selection_scores, natural_indices, natural_weights
-        )  # [num_tokens,top_k], [num_tokens,top_k]
-        expert_weights = expert_weights.to(hidden_states.dtype)  # [num_tokens,top_k]
-        if token_weight is not None:
-            # A zero combine weight is the implementation-independent half of making a padding row
-            # inert: it contributes nothing to ``routed_out`` and no gradient to the experts it was
-            # nominally dispatched to, whether or not the experts skip its compute.
-            expert_weights = expert_weights * token_weight.unsqueeze(1).to(expert_weights.dtype)
-
-        # The dispatch histogram, which the experts also read as the map from an expert to its
-        # slots in the sorted order. It therefore counts exactly the rows that reach the GEMM:
-        # every row when there is no mask, and the real rows only when there is, because the
-        # experts route the padding to a sentinel group they never compute.
-        num_tokens_per_expert = _weighted_expert_counts(
-            expert_indices, self.num_experts, token_weight
-        )  # int32 [num_experts]
+        routing = self._route_fn(self, hidden_states, token_mask, sample_ids, num_samples)
+        if self._records_routing_stats():
+            self._record_stats_fn(self, routing)
 
         routed_out = self.experts(
-            hidden_states=hidden_states,
-            topk_scores=expert_weights,
-            expert_indices=expert_indices,
-            num_tokens_per_expert=num_tokens_per_expert,
+            hidden_states=routing.hidden_states,
+            topk_scores=routing.expert_weights,
+            expert_indices=routing.expert_indices,
+            num_tokens_per_expert=routing.num_tokens_per_expert,
             token_mask=token_mask,
         )  # [num_tokens,hidden_size]
 
         if self.shared_expert is not None:
-            shared_out = self.shared_expert(hidden_states)  # [num_tokens,hidden_size]
+            shared_out = self._shared_expert_fn(self.shared_expert, routing.hidden_states)  # [num_tokens,hidden_size]
             routed_out = routed_out + shared_out  # [num_tokens,hidden_size]
 
-        num_tokens_per_expert = num_tokens_per_expert.to(dtype=torch.int64)  # [num_experts]
-        num_real_tokens = (
-            torch.tensor([num_tokens], dtype=torch.int64, device=num_tokens_per_expert.device)
-            if token_weight is None
-            else token_weight.sum().to(torch.int64).reshape(1)
-        )  # [1]
+        return routed_out, routing.lbl_metadata
 
-        # Compute the average normalized routing probability per expert.
-        # Sigmoid affinities are normalized across experts for this LBL term.
-        mean_router_prob_per_expert = _weighted_mean(routing_probabilities, token_weight).squeeze(0)  # [num_experts]
+    def _records_routing_stats(self) -> bool:
+        """Whether this forward should accumulate the routing statistics: once per training forward.
 
-        # LBL count: always the gate-natural selection. A dispatch that differs from it (bias
-        # correction, or any ``select_experts`` override) would artificially satisfy LBL while the
-        # unbiased routing mass stays concentrated, so LBL is fed the natural counts instead. When
-        # the dispatch IS the natural selection (the plain path returns ``natural_indices`` itself)
-        # ``num_tokens_per_expert`` already is that count.
-        if expert_indices is natural_indices:
-            num_tokens_per_expert_lbl = num_tokens_per_expert
-        else:
-            natural_counts = _weighted_expert_counts(natural_indices, self.num_experts, token_weight)
-            num_tokens_per_expert_lbl = natural_counts.to(dtype=torch.int64)  # [num_experts]
-
-        sample_num_tokens_per_expert = None
-        sample_num_tokens = None
-        sample_router_prob_sum_per_expert = None
-        if sample_ids is not None:
-            assert num_samples is not None
-            if token_mask is not None:
-                # Route padding to the extra sample bucket that compute_sample_lbl_stats discards.
-                #
-                # Load-bearing, despite looking redundant: the packer already stamps padding rows
-                # with sample id ``N`` (``runtime._pad_sample_ids``), and ``num_samples``
-                # is ``N + 1`` because ``unified_mot._get_local_sample_ids`` counts the padded
-                # layout's segments. So ``N`` is a bucket compute_sample_lbl_stats *keeps*, and
-                # only this re-route moves the padding out to the sentinel it discards. Drop it
-                # and every padded pack contributes its padding as an extra pseudo-sample with a
-                # non-zero token count, which the loss's ``sample_num_tokens > 0`` mask then fails
-                # to filter.
-                sample_ids = torch.where(
-                    token_mask,
-                    sample_ids,
-                    sample_ids.new_full((), num_samples),
-                )  # [num_tokens]
-            (
-                sample_num_tokens_per_expert,
-                sample_num_tokens,
-                sample_router_prob_sum_per_expert,
-            ) = compute_sample_lbl_stats(
-                routing_probabilities,
-                natural_indices,
-                sample_ids,
-                num_samples,
-            )
-
-        lbl_metadata = LBLMetadata(
-            num_tokens_per_expert=num_tokens_per_expert_lbl,
-            num_tokens=num_real_tokens,
-            mean_router_prob_per_expert=mean_router_prob_per_expert,
-            top_k=torch.tensor([self.top_k], dtype=torch.int64, device=num_tokens_per_expert.device),  # [1]
-            sample_num_tokens_per_expert=sample_num_tokens_per_expert,
-            sample_num_tokens=sample_num_tokens,
-            sample_router_prob_sum_per_expert=sample_router_prob_sum_per_expert,
-        )
-
-        with torch.no_grad():
-            # Callback statistics are training-only monitoring: skipping them in eval keeps their
-            # scatters and buffer updates out of the inference graph.
-            if self.training:
-                self._update_moe_callback_stats(
-                    num_tokens_per_expert=num_tokens_per_expert,
-                    num_tokens=num_real_tokens,
-                    routing_probabilities=routing_probabilities,
-                    expert_indices=expert_indices,
-                    token_weight=token_weight,
-                )
-            # Accumulate the actual (bias-balanced) dispatch counts that drive
-            # the bias controller toward an even load.
-            if self.aux_loss_free_load_balancing_config.enabled and self.training:
-                self.tokens_per_expert.add_(num_tokens_per_expert.to(self.tokens_per_expert.dtype))
-
-        return routed_out, lbl_metadata
+        A non-reentrant activation checkpoint recomputes the block's forward during backward. The
+        statistics are accumulated after ``route_tokens``, ahead of the expert compute the recompute
+        needs, so the recompute would add the same counts a second time (to the callback monitors and
+        to the bias controller's dispatch counts). Eagerly, a forward that runs inside the autograd
+        engine is such a recompute, and records nothing. When Dynamo traces this forward (the whole
+        decoder block, including its checkpoint, compiled as one graph), the buffer updates are applied
+        once per call of the compiled forward, and the backward graph's recompute does not repeat them.
+        """
+        if not self.training:
+            return False
+        if torch.compiler.is_compiling():
+            return True
+        return torch._C._current_graph_task_id() == -1
 
     def get_total_tokens_per_expert(self, reset: bool = True) -> torch.Tensor:
         with torch.no_grad():

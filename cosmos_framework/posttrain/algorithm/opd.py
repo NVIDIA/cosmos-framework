@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from dataclasses import dataclass
 from numbers import Real
 from typing import Any, Protocol
 
@@ -48,18 +49,23 @@ from cosmos_framework.posttrain.algorithm.primitives.objective import (
     normalization_scale,
 )
 from cosmos_framework.posttrain.algorithm.primitives.policy_forward import (
+    completion_projection_request,
     forward_policy,
     policy_logits,
     prepare_policy_capability,
+    project_policy,
+    tiled_policy_vocab_size,
     validate_collated_policy_batch,
 )
 from cosmos_framework.posttrain.algorithm.primitives.policy_gradient import (
     POLICY_GRADIENT_LOSS_TYPES,
     clipped_policy_gradient_loss,
+    gather_behavior_logprobs,
     reduce_policy_gradient_loss,
 )
 from cosmos_framework.posttrain.data.packer.base import DataPacker
 from cosmos_framework.posttrain.data.packer.decoder_only_llm import shape_policy_input
+from cosmos_framework.posttrain.model.policy_projection import policy_projection_backend
 from cosmos_framework.posttrain.schema import TeacherSignal, Trajectory
 from cosmos_framework.posttrain.schema.trajectory import _tensor_shape
 from cosmos_framework.posttrain.utils.dist import (
@@ -258,6 +264,19 @@ def _append_residual_logprob(
     return torch.cat([logprobs, residual_logprob.unsqueeze(-1)], dim=-1)  # [N,K+1]
 
 
+def _teacher_partition(teacher: torch.Tensor, mass_tolerance: float) -> torch.Tensor:
+    """Recover the teacher's unobserved mass from its compact log probabilities."""
+    if teacher.ndim != 2 or not bool(torch.isfinite(teacher).all()):
+        raise ValueError("teacher support logprobs must be finite and shaped [N,K]")
+    if not math.isfinite(mass_tolerance) or mass_tolerance < 0.0:
+        raise ValueError(f"mass_tolerance must be finite and >= 0, got {mass_tolerance!r}")
+    log_mass = teacher.double().logsumexp(dim=-1)
+    if bool((log_mass > math.log1p(mass_tolerance)).any()):
+        raise ValueError("teacher top-k support mass exceeds one beyond tolerance")
+    other = (-log_mass.expm1()).clamp_min(torch.finfo(torch.float32).tiny).log().float()
+    return torch.cat((teacher.float(), other[:, None]), dim=-1)
+
+
 def topk_slice_divergence(
     student_logprobs: "torch.Tensor",
     teacher_logprobs: "torch.Tensor",
@@ -331,11 +350,7 @@ def topk_plus_other_divergence(
         label="student",
         mass_tolerance=mass_tolerance,
     )
-    teacher = _append_residual_logprob(  # [N,K+1]
-        teacher_logprobs,
-        label="teacher",
-        mass_tolerance=mass_tolerance,
-    )
+    teacher = _teacher_partition(teacher_logprobs, mass_tolerance)
     return topk_slice_divergence(student, teacher, beta=beta)  # [N]
 
 
@@ -397,6 +412,51 @@ class TopKSliceDivergence:
         return topk_slice_divergence(student, teacher, beta=self.beta)
 
 
+def _tiled_opd_scores(
+    model: Any,
+    batch: dict[str, Any],
+    input_ids: torch.Tensor,
+    masks: torch.Tensor | None,
+    temperature: float,
+    source: DivergenceSource | None,
+    signals: list[TeacherSignal],
+    vocab_size: int,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    selection = masks[:, :-1] if masks is not None else torch.zeros_like(input_ids[:, :-1], dtype=torch.bool)  # [B,L-1]
+    partition = type(source) is TopKPlusOtherDivergence
+
+    def prepare() -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if masks is None or source is None:
+            return None, None
+        support, teacher = _concat_support(signals, input_ids.device, vocab_size=vocab_size)
+        if support.shape[0] != int(selection.sum()):
+            raise ValueError("teacher support rows must match the number of scored tokens")
+        return support, teacher
+
+    support, teacher = run_rank_converged(prepare, "tiled OPD support preparation")
+    request = completion_projection_request(
+        input_ids, selection, temperature=temperature, support=support, other=partition
+    )
+    (scores,) = project_policy(model, batch, request)
+    current = scores.selected[:, 0]
+
+    def divergence() -> torch.Tensor | None:
+        if teacher is None:
+            return None
+        student = scores.selected[:, 1:]
+        teacher_partition = teacher
+        if type(source) is TopKPlusOtherDivergence:
+            tiny = torch.finfo(torch.float32).tiny
+            student_other = scores.other.clamp_min(math.log(tiny))
+            student = torch.cat((student, student_other[:, None]), dim=-1)
+            teacher_partition = _teacher_partition(teacher, source.mass_tolerance)
+        elif type(source) is not TopKSliceDivergence:
+            raise TypeError("unsupported tiled OPD divergence")
+        return topk_slice_divergence(student, teacher_partition, beta=source.beta)
+
+    return current, run_rank_converged(divergence, "tiled OPD divergence")
+
+
 def _scored_signal(transition: Any, n_scored: int, *, signal_kind: str = "topk") -> TeacherSignal:
     """The transition's `TeacherSignal`, checked against the positions this objective will score.
 
@@ -412,8 +472,8 @@ def _scored_signal(transition: Any, n_scored: int, *, signal_kind: str = "topk")
     guess which end to trim, so a mismatch raises.
 
     Raises:
-        ValueError: `targets` is not a `TeacherSignal`, carries no top-k pair, or its row count
-            disagrees with the scored-token count.
+        ValueError: `targets` is not a `TeacherSignal`, lacks the payload ``signal_kind`` names, or
+            its row count disagrees with the scored-token count.
     """
     signal = transition.targets
     if not isinstance(signal, TeacherSignal):
@@ -442,6 +502,23 @@ def _scored_signal(transition: Any, n_scored: int, *, signal_kind: str = "topk")
                 "signal carries one row per SCORED position, in order; a completion whose "
                 "`n_ignore_prefix_tokens` trimmed its span needs a signal trimmed the same way."
             )
+    elif signal_kind == "sampled":
+        if signal.sampled_logprobs is None:
+            raise ValueError(
+                "the sampled-token objective needs `TeacherSignal.sampled_logprobs`; this signal carries "
+                "only the top-k or chunk payload — the teacher must be asked for realized-token scores."
+            )
+        shape = _tensor_shape(signal.sampled_logprobs)
+        if shape is None:
+            raise ValueError(
+                "TeacherSignal reached the objective un-materialized — `sampled_logprobs` is still a "
+                "transfer handle rather than a tensor."
+            )
+        if int(shape[0]) != n_scored:
+            raise ValueError(
+                f"TeacherSignal has {int(shape[0])} sampled logprob(s) but the objective scores {n_scored} "
+                "token(s); the signal carries one value per SCORED position, in order."
+            )
     elif signal_kind == "chunk":
         if signal.chunk_bounds is None:
             raise ValueError(
@@ -454,7 +531,7 @@ def _scored_signal(transition: Any, n_scored: int, *, signal_kind: str = "topk")
                 "a transfer handle rather than a tensor."
             )
     else:
-        raise ValueError(f"signal_kind must be topk|chunk, got {signal_kind!r}")
+        raise ValueError(f"signal_kind must be topk|sampled|chunk, got {signal_kind!r}")
     return signal
 
 
@@ -578,7 +655,7 @@ def _prepare_forward_inputs(
 
 
 def _converged_finalize(
-    finalize_local: Callable[[], tuple[torch.Tensor, int, dict[str, float]]],
+    finalize_local: Callable[[], tuple[torch.Tensor, float, dict[str, float]]],
     device: torch.device,
     *,
     context: str,
@@ -588,6 +665,7 @@ def _converged_finalize(
     Selection, ``DivergenceSource.per_token``, and ragged reduction all inspect rank-local shapes and
     can raise. The callback contains every such operation, including the empty shard's zeroed loss,
     so peers either fail together at the verdict or all proceed to ``rank_mean_count``.
+    A recorded row can contribute a fractional episode, so its units must stay unrounded.
     """
     numerator, units, diagnostics = run_rank_converged(
         finalize_local,
@@ -683,6 +761,96 @@ def make_direct_objective(
         raise ValueError(f"loss_type must be one of {_LOSS_TYPES}, got {loss_type!r}")
     source = divergence if divergence is not None else TopKPlusOtherDivergence(jsd_beta)
 
+    return make_scored_objective(
+        packer,
+        source,
+        loss_type=loss_type,
+        temperature=temperature,
+        label="OPD direct objective",
+        metric_adapter=_OPD_DIRECT_METRIC_ADAPTER,
+    )
+
+
+@dataclass(frozen=True)
+class ScoredBatch:
+    """One rank's scored positions after the student forward, in signal order.
+
+    ``student_logits [N,V]`` keep the graph (divided by the training temperature); ``sampled_ids [N]``
+    are the tokens those positions predict. ``rollout_logprobs [N]`` are the recorded behavior
+    logprobs at the same positions when the caller asked for them, else None.
+    """
+
+    student_logits: torch.Tensor
+    sampled_ids: torch.Tensor
+    signals: list[TeacherSignal]
+    widths: list[int]
+    rollout_logprobs: torch.Tensor | None
+    device: torch.device
+
+
+FullLogitsLoss = Callable[[ScoredBatch], tuple[torch.Tensor, dict[str, float]]]
+
+
+@dataclass(frozen=True)
+class FullLogitsRule:
+    """A token rule that consumes full logits on both the single-turn and recorded paths."""
+
+    per_token: FullLogitsLoss
+    signal_kind: str  # the TeacherSignal payload it consumes: "sampled" or "topk"
+    empty_diagnostics: dict[str, float]
+    rollout_scores: bool  # whether it scores the student with the recorded rollout logprobs
+
+
+def _require_full_logits(model: Any, label: str) -> None:
+    backend = policy_projection_backend(model)
+    if backend is not None:
+        raise ValueError(f"{label} requires full logits; use policy_projection_backend='dense', got {backend!r}")
+
+
+def _scored_metrics(
+    loss: torch.Tensor, denominator: float, widths: list[int], diagnostics: dict[str, float]
+) -> dict[str, float]:
+    return {
+        "opd_loss": float(loss.detach()) if widths else 0.0,
+        "opd_n": len(widths),
+        "opd_valid_tokens": sum(widths),
+        **diagnostics,
+        OBJECTIVE_WEIGHT_SUM: denominator,
+    }
+
+
+def make_scored_objective(
+    packer: DataPacker,
+    rule: DivergenceSource | FullLogitsRule,
+    *,
+    loss_type: str,
+    temperature: float,
+    label: str,
+    metric_adapter: MetricAdapter,
+    identity: dict[str, Any] | None = None,
+) -> Objective:
+    """Share same-token shaping and reduction, not the meaning of a teacher top-k.
+
+    Only OPD's built-in divergences can use the projected OPD scores. A ``FullLogitsRule``
+    owns its per-token loss and diagnostics even when it also reads a top-k signal.
+
+    Every rank-local step that can raise runs converged before or after the single student forward,
+    and the loss divides by the DP-mean unit count of ``loss_type`` (``OBJECTIVE_WEIGHT_SUM``), so the
+    objective composes with the trainer's accumulation under uneven shards and empty-rank probes.
+    ``per_token`` returns one value per scored position plus scalar diagnostics; a sequence with no
+    scored token is excluded from the batch and from every denominator.
+    """
+    if loss_type not in _LOSS_TYPES:
+        raise ValueError(f"loss_type must be one of {_LOSS_TYPES}, got {loss_type!r}")
+    if isinstance(rule, FullLogitsRule):
+        source = None
+        signal_kind = rule.signal_kind
+        empty_diagnostics = rule.empty_diagnostics
+    else:
+        source = rule
+        signal_kind = "topk"
+        empty_diagnostics = {"opd_divergence": 0.0}
+
     def objective(model: Any, trajectories: list[Trajectory]) -> tuple[torch.Tensor, dict[str, Any]]:
         net = getattr(model, "net", model)  # raw module IS its own net; HFModel owns it under .net
         device = next(net.parameters()).device
@@ -690,63 +858,101 @@ def make_direct_objective(
         # whenever the batch is smaller than the mesh. Ask the group first: all-empty is a real
         # error and raising is symmetric; otherwise this rank takes the probe path.
         if rank_max_count(len(trajectories), device) == 0:
-            raise ValueError("OPD direct objective got an empty batch — no trajectories to learn from.")
-        # NO `require_advantages` here. `direct` never reads `Transition.advantage`: the gradient is
-        # the divergence's own, not a policy gradient weighted by one.
-        processed, _, signals, widths, _, probe_input = _prepare(
-            trajectories, packer, device, label="OPD direct objective preparation", with_advantage=False
+            raise ValueError(f"{label} got an empty batch — no trajectories to learn from.")
+        # NO `require_advantages` here: the gradient is the per-token rule's own, not a policy
+        # gradient weighted by a GRPO advantage.
+        processed, processed_trajectories, signals, widths, _, probe_input = _prepare(
+            trajectories,
+            packer,
+            device,
+            label=f"{label} preparation",
+            with_advantage=False,
+            signal_kind=signal_kind,
         )
         policy_batch, input_ids, masks = _prepare_forward_inputs(
             packer,
             processed,
             probe_input,
             device,
-            context="OPD direct objective forward preparation",
+            context=f"{label} forward preparation",
         )  # [B,L], [B,L] or None
+
+        def prepare_capability() -> dict[str, Any]:
+            if source is None:
+                _require_full_logits(model, label)
+            else:
+                validator = getattr(model, "validate_direct_opd_projection", None)
+                if type(source) is TopKPlusOtherDivergence and callable(validator) and tiled_policy_vocab_size(model):
+                    validator()
+            return prepare_policy_capability(model, policy_batch)
+
         policy_batch = run_rank_converged(
-            lambda: prepare_policy_capability(model, policy_batch),
-            "OPD direct policy capability preflight",
+            prepare_capability,
+            "OPD direct policy capability preflight" if source is not None else f"{label} policy capability preflight",
             raise_errors=raise_if_any_rank_failed,
         )
-        forward_output = forward_policy(model, net, policy_batch)
+        projected = None
+        if source is not None:
+            dense_reason = (
+                None
+                if type(source) in (TopKPlusOtherDivergence, TopKSliceDivergence)
+                else f"direct OPD divergence {type(source).__name__} requires logits"
+            )
+            vocab_size = tiled_policy_vocab_size(model, dense_reason=dense_reason)
+            if vocab_size is not None:
+                projected = _tiled_opd_scores(
+                    model, policy_batch, input_ids, masks, temperature, source, signals, vocab_size
+                )
+        forward_output = forward_policy(model, net, policy_batch) if projected is None else None
 
         def finalize_local() -> tuple[torch.Tensor, int, dict[str, float]]:
-            forward_logits = policy_logits(forward_output, input_ids, owner="OPD policy")  # [B,L,V]
-            if masks is None:
-                zero_loss = forward_logits.sum() * 0.0  # []
-                return zero_loss, 0, {}
-            student_logits, _ = _scored_positions(
-                forward_logits,
-                input_ids,
-                masks,
-                temperature,
-            )  # [N,V], [N]
-            per_token = source.per_token(student_logits, signals, device)  # [N]
-            numerator, units = _reduce_local(per_token, widths, loss_type, device)  # [], count
-            return numerator, units, {"opd_divergence": float(per_token.detach().mean())}
+            diagnostics: dict[str, float] = {}
+            if projected is not None:
+                current, values = projected
+                if values is None:
+                    return current.sum() * 0.0, 0, empty_diagnostics
+            else:
+                owner = "OPD policy" if source is not None else f"{label} policy"
+                forward_logits = policy_logits(forward_output, input_ids, owner=owner)  # [B,L,V]
+                if masks is None:
+                    return forward_logits.sum() * 0.0, 0, empty_diagnostics
+                student_logits, sampled_ids = _scored_positions(
+                    forward_logits, input_ids, masks, temperature
+                )  # [N,V], [N]
+                if isinstance(rule, FullLogitsRule):
+                    behavior = None
+                    if rule.rollout_scores:
+                        behavior = gather_behavior_logprobs(
+                            [
+                                traj.transitions[0].policy_info.get("rollout_logprobs")
+                                for traj in processed_trajectories
+                            ],
+                            masks[:, :-1],
+                            student_logits,  # supplies only the output device
+                            dtype=torch.float32,
+                        )  # [N]
+                    scored = ScoredBatch(student_logits, sampled_ids, signals, widths, behavior, device)
+                    values, diagnostics = rule.per_token(scored)  # [N]
+                else:
+                    values = rule.per_token(student_logits, signals, device)  # [N]
+            numerator, units = _reduce_local(values, widths, loss_type, device)
+            if source is not None:
+                diagnostics["opd_divergence"] = float(values.detach().mean())
+            return numerator, units, diagnostics
 
         loss, denominator, diagnostics = _converged_finalize(
             finalize_local,
             device,
-            context="OPD direct objective finalization",
+            context=f"{label} finalization",
         )
-        if not processed:
-            return loss, {
-                "opd_loss": 0.0,
-                "opd_n": 0,
-                "opd_valid_tokens": 0,
-                "opd_divergence": 0.0,
-                OBJECTIVE_WEIGHT_SUM: denominator,
-            }
-        return loss, {
-            "opd_loss": float(loss.detach()),
-            "opd_n": len(processed),
-            "opd_valid_tokens": sum(widths),
-            "opd_divergence": diagnostics["opd_divergence"],
-            OBJECTIVE_WEIGHT_SUM: denominator,
-        }
+        return loss, _scored_metrics(loss, denominator, widths, diagnostics)
 
-    return Objective(objective, reduction=Reduction.TOKEN_SUM, metric_adapter=_OPD_DIRECT_METRIC_ADAPTER)
+    return Objective(
+        objective,
+        reduction=Reduction.TOKEN_SUM,
+        metric_adapter=metric_adapter,
+        identity={} if identity is None else identity,
+    )
 
 
 def make_advantage_objective(
@@ -927,35 +1133,38 @@ def make_advantage_objective(
             "OPD advantage policy capability preflight",
             raise_errors=raise_if_any_rank_failed,
         )
-        forward_output = forward_policy(model, net, policy_batch)
+        dense_reason = (
+            None
+            if source is None or type(source) in (TopKSliceDivergence, TopKPlusOtherDivergence)
+            else f"OPD advantage divergence {type(source).__name__} requires logits"
+        )
+        vocab_size = tiled_policy_vocab_size(model, dense_reason=dense_reason)
+        scored = (
+            _tiled_opd_scores(model, policy_batch, input_ids, masks, temperature, source, signals, vocab_size)
+            if vocab_size is not None
+            else None
+        )
+        forward_output = forward_policy(model, net, policy_batch) if scored is None else None
 
-        # π(a_t) for the token actually generated, from the SAME logits the divergence reads — one
-        # forward, two consumers. `logit - logsumexp` rather than a full log-softmax, for the reason
-        # in `TopKSliceDivergence`.
-        #
-        # ONE fp32 cast, both consumers. `_support_logprobs` casts too, but `.float()` on an
-        # already-fp32 tensor returns the SAME object, so handing it `logits` rather than
-        # `student_logits` keeps a single `[n_tok, V]` copy alive instead of two. Passing the bf16
-        # original here silently doubled this path's peak — the objective's largest allocation, and
-        # one autograd holds through the backward — against the figure `_support_logprobs` documents.
         def finalize_local() -> tuple[torch.Tensor, int, dict[str, float]]:
-            forward_logits = policy_logits(forward_output, input_ids, owner="OPD policy")  # [B,L,V]
-            if masks is None:
-                zero_loss = forward_logits.sum() * 0.0  # []
-                return zero_loss, 0, {}
-            student_logits, sampled_ids = _scored_positions(
-                forward_logits,
-                input_ids,
-                masks,
-                temperature,
-            )  # [N,V], [N]
-            logits = student_logits.float()  # [N,V]
-            current = logits.gather(-1, sampled_ids.unsqueeze(-1)).squeeze(-1) - torch.logsumexp(logits, dim=-1)  # [N]
+            if scored is not None:
+                current, divergence_tokens = scored
+                if masks is None:
+                    return current.sum() * 0.0, 0, {}
+            else:
+                forward_logits = policy_logits(forward_output, input_ids, owner="OPD policy")
+                if masks is None:
+                    return forward_logits.sum() * 0.0, 0, {}
+                student_logits, sampled_ids = _scored_positions(forward_logits, input_ids, masks, temperature)
+                logits = student_logits.float()
+                current = logits.gather(-1, sampled_ids[:, None]).squeeze(-1) - torch.logsumexp(logits, dim=-1)
+                divergence_tokens = (
+                    source.per_token(logits, signals, device) if credit_tokens is None and source is not None else None
+                )
             reward_advantage = torch.cat(advantages)  # [N]
             if credit_tokens is None:
-                if source is None:
+                if divergence_tokens is None:
                     raise RuntimeError("legacy OPD divergence source is missing")
-                divergence_tokens = source.per_token(logits, signals, device)  # [N]
                 advantage = reward_advantage - kl_penalty_coef * divergence_tokens  # [N]
             else:
                 divergence_tokens = torch.zeros_like(credit_tokens)  # [N]

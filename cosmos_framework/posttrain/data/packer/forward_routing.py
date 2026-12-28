@@ -63,6 +63,17 @@ def attach_forward_routing(policy_input: Any, policy_info: dict[str, Any]) -> An
     return dataclasses.replace(policy_input, forward_routing=routing)
 
 
+def routing_rows(routing: torch.Tensor, length: int) -> torch.Tensor:
+    """One sequence's ``[T-1, L, K]`` record as ``length`` rows ``[length, L, K]``: its first rows, then experts
+    ``0..K-1`` for the rows without a record (the sequence's last token and any padding)."""
+    layers, top_k = routing.shape[1:]
+    # Cast after arange: CPU arange has no uint16 kernel, the dtype vLLM records more than 256 experts in.
+    rows = torch.arange(top_k).to(routing.dtype).expand(length, layers, top_k).clone()  # [length,L,K]
+    count = min(int(routing.shape[0]), length)
+    rows[:count] = routing[:count]
+    return rows
+
+
 def add_forward_routing(batch: dict[str, Any], processed_samples: list[Any], computed_max_len: int) -> None:
     """Collate the samples' recorded routing into ``batch[FORWARD_REPLAY_BATCH_KEY]``, ``[B, T_max, L, K]``.
 
@@ -95,8 +106,6 @@ def add_forward_routing(batch: dict[str, Any], processed_samples: list[Any], com
             "recorded routing must agree on (layers, top_k) and dtype across the batch, got "
             f"{sorted({(tuple(r.shape[1:]), str(r.dtype)) for r in present})}"
         )
-    collated = torch.arange(top_k, dtype=dtype).expand(len(present), computed_max_len, layers, top_k).clone()
-    for index, routing in enumerate(present):  # routing: [T_i-1,L,K]
-        rows = min(int(routing.shape[0]), computed_max_len)
-        collated[index, :rows] = routing[:rows]
-    batch[FORWARD_REPLAY_BATCH_KEY] = collated  # [B,T_max,L,K]
+    batch[FORWARD_REPLAY_BATCH_KEY] = torch.stack(
+        [routing_rows(routing, computed_max_len) for routing in present]
+    )  # [B,T_max,L,K]

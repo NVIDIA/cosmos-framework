@@ -48,6 +48,22 @@ def convert_string_content_to_list_content(messages: List[Dict]) -> List[Dict]:
     return messages
 
 
+def prepend_reasoning_content_unless_named(messages: list[dict], chat_template: str | None) -> list[dict]:
+    """Put reasoning kept apart (``reasoning_content``) in front of the answer when the template cannot print it.
+
+    A chat template can only print a field it names. When ``chat_template`` does not name ``reasoning_content``, each
+    assistant message's non-empty ``reasoning_content`` becomes the thinking block in front of its content, in place;
+    otherwise the template prints the field itself and the messages are left as they are. ``content`` must already
+    be a list (``convert_string_content_to_list_content``). Returns the same list for convenience.
+    """
+    if "reasoning_content" not in (chat_template or ""):
+        for message in messages:
+            if message["role"] == "assistant" and message.get("reasoning_content"):
+                thinking = {"type": "text", "text": f"<think>\n{message.pop('reasoning_content')}\n</think>\n\n"}
+                message["content"] = [thinking, *message["content"]]
+    return messages
+
+
 def maybe_parse_video_content(
     messages: List[Dict],
 ) -> tuple[int, Optional[list[float]], Optional[list[int]], Optional[list[list[int]]]]:

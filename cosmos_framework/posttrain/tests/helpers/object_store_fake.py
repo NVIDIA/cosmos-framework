@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import io
 from collections.abc import Callable
+from datetime import datetime, timezone
 from typing import Any
 
 
@@ -30,7 +31,8 @@ class FakeS3Client:
     raises a 412 ``PreconditionFailed`` ``ClientError`` when the key exists and lands nothing.
     ``conditional_puts_supported=False`` instead raises botocore's ``ParamValidationError`` for the
     parameter, the shape an older botocore produces, so the degraded unconditional path can be
-    exercised. ``before_put`` is a hook called with the key before every put or upload lands; a test
+    exercised, and ``conditional_puts_ignored=True`` accepts the parameter but overwrites anyway, like
+    a store that does not enforce it. ``before_put`` is a hook called with the key before every put or upload lands; a test
     installs a concurrent writer there (plant a payload or a commit) to model the race between two
     publishers of one iteration.
     """
@@ -40,15 +42,20 @@ class FakeS3Client:
         self.composite: set[str] = set()
         self.corrupt_uploads = False
         self.conditional_puts_supported = True
+        self.conditional_puts_ignored = False
         self.before_put: Callable[[str], None] | None = None
         self.puts = 0
         self.uploads: list[tuple[str, str, dict[str, Any]]] = []
         self.heads: list[str] = []
         self.deletes: list[tuple[str, str]] = []
+        #: Store clock for ``LastModified``; tests advance it to age objects.
+        self.clock = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        self.modified: dict[str, datetime] = {}
 
     def plant(self, key: str, body: bytes, metadata: dict[str, str] | None = None, composite: bool = False) -> None:
         """Place an object directly in the store, bypassing the upload path."""
         self.objects[key] = (bytes(body), dict(metadata or {}))
+        self.modified[key] = self.clock
         (self.composite.add if composite else self.composite.discard)(key)
 
     def _land(self, key: str, body: bytes, metadata: dict[str, str] | None) -> None:
@@ -57,6 +64,7 @@ class FakeS3Client:
         if self.corrupt_uploads:
             body = body[:-1] if body else b"\x00"
         self.objects[key] = (body, {str(name): str(value) for name, value in (metadata or {}).items()})
+        self.modified[key] = self.clock
         self.composite.discard(key)
         self.puts += 1
 
@@ -97,7 +105,7 @@ class FakeS3Client:
                 raise ParamValidationError(report='Unknown parameter in input: "IfNoneMatch", must be one of: ...')
             if IfNoneMatch != "*":
                 raise NotImplementedError("FakeS3Client models only IfNoneMatch='*'")
-            if Key in self.objects:
+            if Key in self.objects and not self.conditional_puts_ignored:
                 raise self._precondition_failed(Key)
             extra["IfNoneMatch"] = IfNoneMatch
         body = Body.read() if hasattr(Body, "read") else Body
@@ -147,12 +155,19 @@ class FakeS3Client:
             "ContentLength": len(body),
             "ETag": f'"{md5}-2"' if Key in self.composite else f'"{md5}"',
             "Metadata": dict(metadata),
+            "LastModified": self.modified[Key],
         }
 
-    def get_object(self, *, Bucket: str, Key: str, **_: object) -> dict[str, Any]:
-        """Return the head fields plus a readable ``Body``."""
+    def get_object(self, *, Bucket: str, Key: str, Range: str | None = None, **_: object) -> dict[str, Any]:
+        """Return the head fields plus a readable ``Body``; an open-ended ``Range`` (``bytes=N-``) serves a suffix."""
         head = self.head_object(Bucket=Bucket, Key=Key)
-        return {**head, "Body": io.BytesIO(self.objects[Key][0])}
+        body = self.objects[Key][0]
+        if Range is not None:
+            if not Range.startswith("bytes=") or not Range.endswith("-") or not Range[6:-1].isdecimal():
+                raise ValueError(f"fake S3 supports only open-ended ranges, got {Range!r}")
+            body = body[int(Range[6:-1]) :]
+            head = {**head, "ContentLength": len(body)}
+        return {**head, "Body": io.BytesIO(body)}
 
     def download_file(self, Bucket: str, Key: str, Filename: str, **_: object) -> None:
         """Write one object's bytes to a local file."""
@@ -182,7 +197,9 @@ class FakeS3Client:
         start = int(ContinuationToken) if ContinuationToken else 0
         page = keys[start : start + MaxKeys]
         response: dict[str, Any] = {
-            "Contents": [{"Key": key, "Size": len(self.objects[key][0])} for key in page],
+            "Contents": [
+                {"Key": key, "Size": len(self.objects[key][0]), "LastModified": self.modified[key]} for key in page
+            ],
             "KeyCount": len(page),
             "IsTruncated": start + MaxKeys < len(keys),
         }

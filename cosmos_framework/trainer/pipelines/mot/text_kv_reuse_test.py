@@ -82,6 +82,7 @@ def _request(
     plans: Any = None,
     shard_group: Any = None,
     cfgp_group: Any = None,
+    ep_group: Any = None,
     parallel_dims: Any = None,
 ) -> tuple[text_kv_reuse.TextKVReuse, list[list[int]], list[list[int]]]:
     cond_tokens, uncond_tokens = [[5, 6, 7]], [[5, 2]]
@@ -95,6 +96,7 @@ def _request(
         batched_cfg=batched_cfg,
         shard_group=shard_group,
         cfgp_group=cfgp_group,
+        ep_group=ep_group,
     )
     return reuse, cond_tokens, uncond_tokens
 
@@ -327,6 +329,30 @@ def test_collectives_run_on_the_shard_group_then_the_cfg_parallel_group(monkeypa
     assert [call["sent"] for call in spy.calls] == [[1], [1]]
 
 
+def test_collectives_end_with_the_ep_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An EP group can span several shard groups: its peers agree after the shard group and the CFG-parallel pair."""
+    shard_group, cfgp_group, ep_group = object(), object(), object()
+    spy = _ReduceSpy(value=1)
+    monkeypatch.setattr(torch.distributed, "all_reduce", spy)
+    reuse, _, _ = _request(_StackedNet(), shard_group=shard_group, cfgp_group=cfgp_group, ep_group=ep_group)
+    assert reuse.eligible
+    assert [call["group"] for call in spy.calls] == [shard_group, cfgp_group, ep_group]
+    assert all(call["op"] is torch.distributed.ReduceOp.MIN and call["dtype"] is torch.uint8 for call in spy.calls)
+
+
+def test_an_ep_peer_veto_turns_an_eligible_rank_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The shard group agrees, but a rank of another shard group in the same EP group cannot reuse: nobody does."""
+    shard_group, ep_group = object(), object()
+
+    def all_reduce(tensor: torch.Tensor, op: Any = None, group: Any = None, async_op: bool = False) -> None:
+        if group is ep_group:
+            tensor.fill_(0)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    reuse, cond_tokens, _ = _request(_StackedNet(), shard_group=shard_group, ep_group=ep_group)
+    assert not reuse.eligible and reuse.memory_for(cond_tokens) == {}
+
+
 def test_ineligible_request_still_agrees_with_both_groups_and_is_inert(monkeypatch: pytest.MonkeyPatch) -> None:
     shard_group, cfgp_group = object(), object()
     spy = _ReduceSpy(value=0)
@@ -406,3 +432,15 @@ def test_policy_and_executor_import_no_model_module() -> None:
         "from cosmos_framework.runtime.assembly import TextKVMemoryBindings, text_kv_memory_bindings"
         in source
     )
+
+
+@pytest.mark.parametrize(("method", "expected"), [("none", True), ("rotary_cape", False)])
+def test_pose_cache_eligibility_in_both_samplers(method: str, expected: bool) -> None:
+    from cosmos_framework.trainer.pipelines.mot.executor import MoTPipelineExecutor
+
+    config = _config(camera_pose=SimpleNamespace(method=method))
+    pipeline = SimpleNamespace(config=config, parallel_dims=None)
+    options = dict(reuse_pack_templates=True, has_velocity_postprocess=False)
+    assert text_kv_reuse.can_reuse_text_kv(config, None, _plans(), _data(), **options) is expected
+    host = SimpleNamespace(pipeline=pipeline)
+    assert MoTPipelineExecutor._can_reuse_inference_text_kv(host, _plans(), _data(), **options) is expected

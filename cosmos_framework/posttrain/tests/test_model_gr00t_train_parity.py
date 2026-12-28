@@ -4,7 +4,7 @@
 checkpoint/export round trip. Needs the gr00t venv, one GPU and a warm HF cache for the DROID checkpoint.
 
 `GR00T_DIT_SDPA_MODE=math` is set at import, before any CUDA work: without the deterministic DiT attention
-backend the official trainer cannot reproduce its own gradients (see `operator GR00T training documentation`)."""
+backend the official trainer cannot reproduce its own gradients (see `docs/guides/gr00t-training.md`)."""
 
 from __future__ import annotations
 

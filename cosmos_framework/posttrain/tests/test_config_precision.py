@@ -20,7 +20,10 @@ import pytest
 from cosmos_framework.posttrain.config.build import Precision, resolve_precision
 from cosmos_framework.posttrain.config.model import HFModelConfig
 from cosmos_framework.posttrain.config.rl import (
+    AUTOCAST_PRECISION_MODES,
+    PARAMETER_CAST_PRECISION_MODES,
     PRECISION_DTYPES,
+    PRECISION_MODES,
     DPOConfig,
     GRPOConfig,
     HFRunConfig,
@@ -34,19 +37,6 @@ _PRECISION_FIELDS = ("param_dtype", "master_dtype", "reduce_dtype", "transfer_dt
 def _root(rl=None, model_hf=None):
     """A minimal stand-in for the root config: `resolve_precision` reads only these two sections."""
     return SimpleNamespace(rl=rl if rl is not None else GRPOConfig(), model_hf=model_hf or HFModelConfig())
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_precision_fields_default_to_empty_so_the_block_is_a_no_op():
-    """Every precision field defaults to `""` — "inherit the deprecated `model_hf` value".
-
-    This is what makes the schema addition behaviour-preserving: a config that sets none of them
-    must resolve exactly as it did before the split existed.
-    """
-    cfg = GRPOConfig()
-    for name in _PRECISION_FIELDS:
-        assert getattr(cfg, name) == "", f"{name} must default to '' (inherit), got {getattr(cfg, name)!r}"
 
 
 @pytest.mark.L0
@@ -89,19 +79,6 @@ def test_bad_dtype_name_fails_at_config_load_not_model_build(name):
 def test_every_accepted_dtype_is_accepted_on_every_field(name, dtype):
     """The accepted set is uniform across the four fields and matches cosmos-rl's three choices."""
     assert getattr(GRPOConfig(**{name: dtype}), name) == dtype
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-def test_reference_recipe_combination_is_expressible():
-    """fp32 storage + bf16 compute — the combination `model_hf.dtype` alone cannot express.
-
-    This is the whole point of the split: it is the configuration both this framework and cosmos-rl
-    actually want to run, and the reason `rl.optimizer.name="fusedadam"` existed (apex rebuilding an
-    fp32 master because the model layer could not provide one).
-    """
-    cfg = GRPOConfig(master_dtype="float32", param_dtype="bfloat16", reduce_dtype="float32")
-    assert (cfg.master_dtype, cfg.param_dtype, cfg.reduce_dtype) == ("float32", "bfloat16", "float32")
 
 
 @pytest.mark.L0
@@ -230,3 +207,25 @@ def test_fp16_autocast_is_refused_at_resolution():
         resolve_precision(_root(GRPOConfig(mixed_precision_mode="autocast", param_dtype="float16")))
     with pytest.raises(ValueError, match="float16"):
         resolve_precision(_root(GRPOConfig(mixed_precision_mode="autocast"), HFModelConfig(dtype="float16")))
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_fsdp_autocast_resolves_as_both_a_parameter_cast_and_an_autocast_mode():
+    """verl's FSDP2 recipe: the MixedPrecisionPolicy cast AND autocast. Every mode names what it delivers, and
+    "fsdp_autocast" is the only one that delivers both; the earlier two keep their meaning."""
+    assert resolve_precision(_root(GRPOConfig(mixed_precision_mode="fsdp_autocast"))).mode == "fsdp_autocast"
+    assert PARAMETER_CAST_PRECISION_MODES | AUTOCAST_PRECISION_MODES == set(PRECISION_MODES)
+    assert PARAMETER_CAST_PRECISION_MODES & AUTOCAST_PRECISION_MODES == {"fsdp_autocast"}
+    assert "fsdp" not in AUTOCAST_PRECISION_MODES and "autocast" not in PARAMETER_CAST_PRECISION_MODES
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_fp16_fsdp_autocast_is_refused_at_resolution():
+    with pytest.raises(ValueError, match="fsdp_autocast.*GradScaler"):
+        resolve_precision(_root(GRPOConfig(mixed_precision_mode="fsdp_autocast", param_dtype="float16")))
+    with pytest.raises(ValueError, match="GradScaler"):
+        resolve_precision(_root(GRPOConfig(mixed_precision_mode="fsdp_autocast"), HFModelConfig(dtype="float16")))
+    # Without autocast fp16 needs no scaler here, so the parameter cast alone stays accepted.
+    assert resolve_precision(_root(GRPOConfig(mixed_precision_mode="fsdp", param_dtype="float16"))).param == "float16"

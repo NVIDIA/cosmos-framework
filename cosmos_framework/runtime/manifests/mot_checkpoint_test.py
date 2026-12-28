@@ -168,6 +168,9 @@ def _collaborators(config: _RootConfig, *, safetensors: bool = False) -> tuple[d
         "load_vfm_model": load_vfm_model,
         "_reload_pretrained_reasoner_after_checkpoint_load": lambda model: events.append(("reload", model)),
         "apply_quantization_inplace": lambda model, options: events.append(("ptq", model, options.method)),
+        "reconfigure_moe_backend": lambda model, compile_config, backend: events.append(
+            ("moe_backend", model, model.training, compile_config, backend)
+        ),
     }
     return namespace, events
 
@@ -207,6 +210,27 @@ def test_q4_preserves_one_recipe_pair_and_source_load_order(offload: bool, safet
     assert events[-1] == ("ptq", pipeline, "fp8")
     config.executor.config.ema.enabled = True
     assert executor.config.ema.enabled is False
+
+
+@pytest.mark.parametrize("safetensors", [False, True])
+@pytest.mark.parametrize("moe_backend", [None, "native", "flash_infer_hopper_mega_moe"])
+def test_loader_applies_an_explicit_moe_backend_in_eval_mode_after_loading(
+    safetensors: bool, moe_backend: str | None
+) -> None:
+    config = _RootConfig()
+    namespace, events = _collaborators(config, safetensors=safetensors)
+    pipeline, _, _ = _entry(namespace)(
+        "test", checkpoint_path="/checkpoint", quantization_config={"method": "fp8"}, moe_backend=moe_backend
+    )
+    names = [event[0] for event in events if isinstance(event, tuple)]
+    applied = [event for event in events if isinstance(event, tuple) and event[0] == "moe_backend"]
+    if moe_backend is None:
+        assert applied == [] and pipeline.training
+        return
+    # Canonical rows are reordered after every weight write (including the reasoner reload) and before PTQ.
+    assert names[-2:] == ["moe_backend", "ptq"]
+    assert names.index("safetensors" if safetensors else "reload") < names.index("moe_backend")
+    assert applied == [("moe_backend", pipeline, False, config.model.config.compile, moe_backend)]
 
 
 def test_loader_keeps_safetensors_skip_regex_and_ema_error_after_original_hook() -> None:

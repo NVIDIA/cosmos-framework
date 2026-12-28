@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from cosmos_framework.configs.base.defaults.moe import MoEConfig
 from cosmos_framework.configs.base.defaults.parallelism import ParallelismConfig
 from cosmos_framework.configs.base.defaults.quantization import QuantizationConfig
 from cosmos_framework.configs.core.flags import Device
@@ -456,6 +457,7 @@ def test_build_net_lora_override_controls_injection_and_initialization(
     # accidentally enable inference offload or checkpoint quantization here.
     model.config.parallelism = ParallelismConfig()
     model.config.quantization = QuantizationConfig()
+    model.config.moe = MoEConfig()
     model.config.lora_enabled = config_lora_enabled
     model.config.lora_rank = 8
     model.config.lora_alpha = 16
@@ -509,6 +511,7 @@ def test_build_net_fsdp_cpu_offload_initializes_buffers_before_wrap_and_keeps_of
     model.config = MagicMock()
     model.config.parallelism = ParallelismConfig(fsdp_cpu_offload=fsdp_cpu_offload)
     model.config.quantization = QuantizationConfig()
+    model.config.moe = MoEConfig()
     model.config.lora_enabled = False
     model.parallel_dims = MagicMock()
 

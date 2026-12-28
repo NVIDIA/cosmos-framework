@@ -18,6 +18,8 @@ ships bf16 weights — so case 3 is a genuine cross-dtype load rather than a no-
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from cosmos_framework.runtime.testing import RunIf
@@ -26,6 +28,7 @@ from cosmos_framework.posttrain.config.model import HFModelConfig
 from cosmos_framework.posttrain.model.hf import build_hf_model
 
 _MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
+_QWEN2 = SimpleNamespace(model_type="qwen2")
 
 
 def _cfg() -> HFModelConfig:
@@ -229,6 +232,8 @@ def test_precision_fallback_honours_the_config_reduce_dtype(monkeypatch, declare
             del pdims
 
     monkeypatch.setattr(hf_mod, "HFModel", _Recording)
+    # build_hf_model reads the checkpoint's model type to pick the policy class; Qwen2.5 is a plain HFModel.
+    monkeypatch.setattr(hf_mod, "AutoConfig", SimpleNamespace(from_pretrained=lambda *a, **k: _QWEN2))
     cfg = HFModelConfig(name_or_path=_MODEL, dtype="bfloat16", attn_impl="eager", fsdp_reduce_dtype=declared)
     hf_mod.build_hf_model(cfg)
 
@@ -257,6 +262,8 @@ def test_explicit_precision_overrides_the_config_dtypes(monkeypatch) -> None:
             del pdims
 
     monkeypatch.setattr(hf_mod, "HFModel", _Recording)
+    # build_hf_model reads the checkpoint's model type to pick the policy class; Qwen2.5 is a plain HFModel.
+    monkeypatch.setattr(hf_mod, "AutoConfig", SimpleNamespace(from_pretrained=lambda *a, **k: _QWEN2))
     cfg = HFModelConfig(name_or_path=_MODEL, dtype="bfloat16", attn_impl="eager", fsdp_reduce_dtype="bfloat16")
     hf_mod.build_hf_model(
         cfg, None, Precision(master="float32", param="bfloat16", reduce="float32", transfer="bfloat16")

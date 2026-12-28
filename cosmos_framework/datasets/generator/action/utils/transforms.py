@@ -759,7 +759,14 @@ class ActionTransformPipeline:
         camera_videos = data_dict.pop("camera_videos", None)
         if camera_videos is None:
             video = data_dict.get("video")
-            if isinstance(video, torch.Tensor) and video.ndim == 4 and video.shape[1] >= 3 and not video[:, 1:].any():
+            # Checking frame 1 first keeps the scan to one frame for ordinary clips, whose frame 1 is real.
+            if (
+                isinstance(video, torch.Tensor)
+                and video.ndim == 4
+                and video.shape[1] >= 3
+                and not video[:, 1].any()
+                and not video[:, 1:].any()
+            ):
                 return self._resize_zero_tail_video(data_dict, video, resolution), None
             return self.video_resize(data_dict, resolution), None
 

@@ -23,6 +23,7 @@ class _RecordingHFProcessor:
 
     image_token = "<|image_pad|>"
     video_token = "<|video_pad|>"
+    chat_template: str | None = None
 
     def __init__(self) -> None:
         self.image_processor = SimpleNamespace(size={"shortest_edge": 65536, "longest_edge": 16777216})
@@ -103,3 +104,15 @@ def test_add_vision_id_reaches_the_chat_template_only_when_set(
     kwargs = processor.processor.calls[-1]
     assert kwargs.get("add_vision_id", False) is add_vision_id
     assert "add_vision_id" not in kwargs.get("processor_kwargs", {})  # a template variable, not a processor kwarg
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_effort_and_thinking_are_template_variables(processor: Qwen3VLProcessor) -> None:
+    assert isinstance(processor.processor, _RecordingHFProcessor)
+    processor.processor.chat_template = "{#- cosmos: reasoning_effort -#}"
+    processor.apply_chat_template([{"role": "user", "content": "Ask"}], reasoning_effort="medium", enable_thinking=True)
+    kwargs = processor.processor.calls[-1]
+    assert kwargs["reasoning_effort"] == "medium"
+    assert kwargs["enable_thinking"] is True
+    assert not {"reasoning_effort", "enable_thinking"}.intersection(kwargs.get("processor_kwargs", {}))

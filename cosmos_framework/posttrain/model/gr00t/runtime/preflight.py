@@ -13,7 +13,7 @@ from pathlib import Path
 
 def main() -> None:
     from cosmos_framework.configs.base.config import load_config
-    from cosmos_framework.utils.lazy_config import instantiate
+    from cosmos_framework.configs.core import instantiate
     from cosmos_framework.posttrain.config.config_joint_ppo import resolve_joint_config
 
     parser = argparse.ArgumentParser(description=__doc__)

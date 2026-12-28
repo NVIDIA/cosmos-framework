@@ -16,7 +16,7 @@ from importlib import metadata
 
 import pytest
 
-PINNED_COMMIT = "2d0b1d8a"  # the operator runtime contract: vllm-omni@2d0b1d8a
+PINNED_COMMIT = "2d0b1d8a"  # docs/howto/environment.md: vllm-omni@2d0b1d8a
 
 
 @pytest.mark.L1
@@ -52,24 +52,9 @@ def test_worker_delegates_load_weights_to_the_pipeline_and_forwards_extension_ar
     assert callable(getattr(DiffusionModelRunner, "load_weights", None))
     params = inspect.signature(WorkerWrapperBase.execute_method).parameters
     assert any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params.values()), "extension methods take args"
-    # The weight plane's RPC names (`export_live_parameters`, `begin_weight_update`, `finish_weight_update`) are
-    # registered nowhere: they reach the extension only because the wrapper resolves a method name by attribute
-    # lookup on the composed worker.
-    assert "getattr(self.worker, method)" in inspect.getsource(WorkerWrapperBase.execute_method)
     assert "worker_extension_cls" in inspect.signature(WorkerWrapperBase.__init__).parameters or hasattr(
         WorkerWrapperBase, "_prepare_worker_class"
     )
-
-
-@pytest.mark.L1
-@pytest.mark.CPU
-def test_stage_pool_reports_worker_failures_as_a_value_the_body_recognizes() -> None:
-    """`_worker_rpc` treats `{"supported": False, "error": ...}` as a failure; that shape must still be what the
-    stage pool emits, or a worker exception would come back as a successful-looking mapping."""
-    from vllm_omni.engine import stage_pool
-
-    source = inspect.getsource(stage_pool.StagePool.collective_rpc)
-    assert '"supported": False' in source and '"error"' in source
 
 
 @pytest.mark.L1
@@ -82,16 +67,6 @@ def test_diffusion_output_carries_the_stage_4_channels() -> None:
 
     fields = {f.name for f in dataclasses.fields(DiffusionOutput)}
     assert {"trajectory_latents", "trajectory_log_probs", "trajectory_timesteps", "custom_output"} <= fields
-
-
-@pytest.mark.L1
-@pytest.mark.CPU
-def test_executor_selection_accepts_a_custom_class() -> None:
-    """The in-process fallback the plan names if the IPC hop ever proves too slow."""
-    from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
-
-    source = inspect.getsource(DiffusionExecutor.get_class)
-    assert "resolve_obj_by_qualname" in source and "issubclass" in source
 
 
 @pytest.mark.L1

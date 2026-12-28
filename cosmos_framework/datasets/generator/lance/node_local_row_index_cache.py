@@ -13,7 +13,9 @@ fewest possible source fragments. Workers read their slice from the shared
 memory-mapped sequence, avoiding duplicate remote scans.
 When there are fewer than 32 rows per worker, each modulo assignment expands to
 consecutive rows so every worker receives at least 32 distinct rows (or all rows
-if fewer exist). These assignments may overlap between workers.
+if fewer exist). These assignments may overlap between workers. Source-position
+readers instead request copies (``copy_small_partitions``): the rows repeated in
+order, and the copies div-sharded, as ``copied_slot_positions`` lays them out.
 
 The first worker acquires a POSIX file lock and publishes the data and manifest
 atomically. Spawned workers do not use a Torch distributed barrier because they
@@ -49,6 +51,7 @@ from cosmos_framework.datasets.generator.distributor.no_replace import (
     split_no_replace_items,
     weighted_no_replace_parts,
 )
+from cosmos_framework.datasets.generator.source_positions import slot_copies
 from cosmos_framework.runtime.logging import log
 
 NODE_LOCAL_ROW_INDEX_CACHE_ENV = "COSMOS3_LANCE_NODE_CACHE_DIR"
@@ -90,6 +93,7 @@ class NodeLocalRowIndexCache:
     node_slot_start: int
     node_slot_count: int
     amplify_partitions: bool = True
+    copy_small_partitions: bool = False
 
 
 @dataclass(frozen=True)
@@ -130,9 +134,10 @@ def _cache_identity(
     node_slot_start: int,
     node_slot_count: int,
     amplify_partitions: bool = True,
+    copy_small_partitions: bool = False,
 ) -> dict[str, object]:
     """Build the versioned identity of one filtered row-id sequence."""
-    return {
+    identity: dict[str, object] = {
         "format_version": _CACHE_FORMAT_VERSION,
         # Bump PARTITION_POLICY_VERSION when row ownership changes, even if the on-disk format does not.
         "partition_policy_version": PARTITION_POLICY_VERSION,
@@ -149,6 +154,10 @@ def _cache_identity(
         "node_slot_start": node_slot_start,
         "node_slot_count": node_slot_count,
     }
+    if copy_small_partitions:
+        # Only in that layout, so the identities, and so the caches, of every other layout stay as they were.
+        identity["copy_small_partitions"] = True
+    return identity
 
 
 def _identity_digest(identity: dict[str, object]) -> str:
@@ -202,10 +211,26 @@ def amplified_worker_positions(num_rows: int, total_slots: int, slot: int) -> np
     return expanded[np.sort(first_occurrence)]
 
 
+def _layout_copies(num_rows: int, total_slots: int, copy_small_partitions: bool) -> int:
+    """How many copies of the population a cache divides among the slots: ``slot_copies`` when it copies."""
+    return slot_copies(num_rows, total_slots) if copy_small_partitions and num_rows > 0 else 1
+
+
 def _amplified_node_positions(
-    num_rows: int, total_slots: int, node_slot_start: int, node_slot_count: int, amplify_partitions: bool = True
+    num_rows: int,
+    total_slots: int,
+    node_slot_start: int,
+    node_slot_count: int,
+    amplify_partitions: bool = True,
+    copy_small_partitions: bool = False,
 ) -> np.ndarray | None:
-    """Store expanded modulo assignments in worker order; None selects contiguous div sharding."""
+    """Store expanded modulo assignments, or copies, in worker order; None selects contiguous div sharding."""
+    copies = _layout_copies(num_rows, total_slots, copy_small_partitions)
+    if copies > 1:
+        # The population repeated ``copies`` times and div-sharded, as ``copied_slot_positions`` lays it out, so a
+        # node's slots own one contiguous run of the copies.
+        start, stop = _node_row_range(num_rows * copies, total_slots, node_slot_start, node_slot_count)
+        return np.arange(start, stop, dtype=np.int64) % num_rows
     if not _is_amplified(num_rows, total_slots, amplify_partitions):
         return None
     return np.concatenate(
@@ -223,8 +248,13 @@ def _node_row_count(
     node_slot_start: int,
     node_slot_count: int,
     amplify_partitions: bool = True,
+    copy_small_partitions: bool = False,
 ) -> int:
     """Return the exact number of filtered rows assigned to one node slot range."""
+    copies = _layout_copies(num_rows, total_slots, copy_small_partitions)
+    if copies > 1:
+        node_start, node_stop = _node_row_range(num_rows * copies, total_slots, node_slot_start, node_slot_count)
+        return node_stop - node_start
     if _is_amplified(num_rows, total_slots, amplify_partitions):
         return sum(
             len(amplified_worker_positions(num_rows, total_slots, slot))
@@ -448,6 +478,7 @@ def _read_valid_cache(
             node_slot_start=node_slot_start,
             node_slot_count=node_slot_count,
             amplify_partitions=bool(identity["amplify_partitions"]),
+            copy_small_partitions=bool(identity.get("copy_small_partitions", False)),
         ):
             return None
         expected_size = num_rows * _ROW_ID_DTYPE.itemsize
@@ -464,6 +495,7 @@ def _read_valid_cache(
         node_slot_start=node_slot_start,
         node_slot_count=node_slot_count,
         amplify_partitions=bool(identity["amplify_partitions"]),
+        copy_small_partitions=bool(identity.get("copy_small_partitions", False)),
     )
 
 
@@ -752,7 +784,7 @@ def _materialize_row_ids(
     node_slot_start: int,
     node_slot_count: int,
 ) -> NodeLocalRowIndexCache:
-    """Scan once and publish this node's contiguous div-sharded range or amplified modulo assignments."""
+    """Scan once and publish this node's contiguous div-sharded range, amplified modulo assignments or copies."""
     data_path = entry_dir / "row_ids.u64"
     manifest_path = entry_dir / "manifest.json"
     temporary_path = data_path.with_name(f".{data_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
@@ -760,6 +792,7 @@ def _materialize_row_ids(
     num_rows = 0
     global_num_rows = 0
     amplify_partitions = bool(identity["amplify_partitions"])
+    copy_small_partitions = bool(identity.get("copy_small_partitions", False))
     amplified_positions: np.ndarray | None = None
 
     # The manifest is the ready marker. Removing an invalid one before rebuilding
@@ -781,12 +814,16 @@ def _materialize_row_ids(
         # Div sharding needs the filtered population N before any row's owner is known.
         # When N is known up front (unfiltered scan) and no amplification applies, only
         # this node's range is written while scanning. Otherwise every surviving row is
-        # spooled to a temporary file (N * 8 bytes: small when amplified, since N is below
-        # total_slots * 32, but as large as the table for filtered scans) and the node's
+        # spooled to a temporary file (N * 8 bytes: small when amplified or copied, since N is
+        # below total_slots * 32, but as large as the table for filtered scans) and the node's
         # rows are sliced out once the scan reveals N.
         known_rows = _exact_row_count(dataset, filter_sql, post_filter)
         streaming_range = None
-        if known_rows is not None and not _is_amplified(known_rows, total_slots, amplify_partitions):
+        if (
+            known_rows is not None
+            and not _is_amplified(known_rows, total_slots, amplify_partitions)
+            and _layout_copies(known_rows, total_slots, copy_small_partitions) == 1
+        ):
             streaming_range = _node_row_range(known_rows, total_slots, node_slot_start, node_slot_count)
         with temporary_path.open("xb") as data_file, tempfile.TemporaryFile(dir=entry_dir) as spool_file:
             global_num_rows = _scan_node_rows(
@@ -801,7 +838,12 @@ def _materialize_row_ids(
                     f"Row-index metadata reports {known_rows} rows but the scan produced {global_num_rows}."
                 )
             amplified_positions = _amplified_node_positions(
-                global_num_rows, total_slots, node_slot_start, node_slot_count, amplify_partitions
+                global_num_rows,
+                total_slots,
+                node_slot_start,
+                node_slot_count,
+                amplify_partitions,
+                copy_small_partitions,
             )
             if streaming_range is not None:
                 num_rows = streaming_range[1] - streaming_range[0]
@@ -829,6 +871,7 @@ def _materialize_row_ids(
             node_slot_start=node_slot_start,
             node_slot_count=node_slot_count,
             amplify_partitions=amplify_partitions,
+            copy_small_partitions=copy_small_partitions,
         )
         if num_rows != expected_node_rows:
             raise RuntimeError(
@@ -861,6 +904,7 @@ def _materialize_row_ids(
         f"uri={identity['row_index_uri']} slots={node_slot_start}:"
         f"{node_slot_start + node_slot_count}/{total_slots} "
         f"amplified={amplified_positions is not None} min_rows_per_partition={_MIN_ROWS_PER_PARTITION} "
+        f"copies={_layout_copies(global_num_rows, total_slots, copy_small_partitions)} "
         f"sha256={digest.hexdigest()}",
         rank0_only=False,
     )
@@ -872,6 +916,7 @@ def _materialize_row_ids(
         node_slot_start=node_slot_start,
         node_slot_count=node_slot_count,
         amplify_partitions=amplify_partitions,
+        copy_small_partitions=copy_small_partitions,
     )
 
 
@@ -889,10 +934,15 @@ def prepare_node_local_row_index_cache(
     node_slot_start: int,
     node_slot_count: int,
     amplify_partitions: bool = True,
+    copy_small_partitions: bool = False,
     cache_root: str | Path | None = None,
     lock_timeout_seconds: float = _DEFAULT_LOCK_TIMEOUT_SECONDS,
 ) -> NodeLocalRowIndexCache:
-    """Materialize and return a deterministic filtered row-id sequence once per node."""
+    """Materialize and return a deterministic filtered row-id sequence once per node.
+
+    ``copy_small_partitions`` lays a population with fewer than 32 rows per slot out as copies
+    (``slot_copies``), for readers that need every slot's rows distinct; it excludes ``amplify_partitions``.
+    """
     if batch_size < 1:
         raise ValueError(f"batch_size must be at least 1, got {batch_size}.")
     if lock_timeout_seconds <= 0:
@@ -916,6 +966,8 @@ def prepare_node_local_row_index_cache(
         raise ValueError(
             f"slot={slot} is outside node slot range [{node_slot_start}, {node_slot_start + node_slot_count})."
         )
+    if copy_small_partitions and amplify_partitions:
+        raise ValueError("copy_small_partitions requires amplify_partitions=False.")
 
     identity = _cache_identity(
         uri=uri,
@@ -928,6 +980,7 @@ def prepare_node_local_row_index_cache(
         node_slot_start=node_slot_start,
         node_slot_count=node_slot_count,
         amplify_partitions=amplify_partitions,
+        copy_small_partitions=copy_small_partitions,
     )
     digest = _identity_digest(identity)
     entry_dir = _cache_root(cache_root) / _node_name() / digest
@@ -945,6 +998,7 @@ def prepare_node_local_row_index_cache(
                 node_slot_start=node_slot_start,
                 node_slot_count=node_slot_count,
                 amplify_partitions=amplify_partitions,
+                copy_small_partitions=copy_small_partitions,
             )
             _ensure_disk_space(entry_dir, maximum_node_rows * _ROW_ID_DTYPE.itemsize, estimate=True)
 
@@ -1300,6 +1354,34 @@ def iter_replay_block_ranges(
         random.Random(block_shuffle_seed).shuffle(block_starts)
     for block_start in block_starts:
         yield block_start, min(block_start + block_size, stop)
+
+
+def node_local_slot_rows(cache: NodeLocalRowIndexCache, *, slot: int, total_slots: int) -> np.ndarray:
+    """Return one worker's contiguous div-sharded row ids from a non-amplified node cache.
+
+    The result is a read-only memory-mapped view; rows are disjoint across slots and empty when the
+    population has fewer rows than slots. A cache of copies (``copy_small_partitions``) div-shards the copies
+    instead: every slot then holds ``min(32, N)`` or more rows, none twice, and a row can be in several slots.
+    """
+    if total_slots != cache.total_slots:
+        raise ValueError(f"total_slots={total_slots} does not match cached topology {cache.total_slots}.")
+    if slot < cache.node_slot_start or slot >= cache.node_slot_start + cache.node_slot_count:
+        raise ValueError(
+            f"slot={slot} is outside cached node slot range "
+            f"[{cache.node_slot_start}, {cache.node_slot_start + cache.node_slot_count})."
+        )
+    if _is_amplified(cache.global_num_rows, total_slots, cache.amplify_partitions):
+        raise ValueError("node_local_slot_rows requires a cache built with amplify_partitions=False.")
+    laid_out_rows = cache.global_num_rows * _layout_copies(
+        cache.global_num_rows, total_slots, cache.copy_small_partitions
+    )
+    slot_start, slot_stop = _slot_row_range(laid_out_rows, slot, total_slots)
+    if slot_stop == slot_start:
+        # A node may own no rows at all, and an empty file cannot be memory-mapped.
+        return np.empty(0, dtype=_ROW_ID_DTYPE)
+    owned_start = slot_start - _slot_row_start(laid_out_rows, cache.node_slot_start, total_slots)
+    row_ids = np.memmap(cache.data_path, dtype=_ROW_ID_DTYPE, mode="r", shape=(cache.num_rows,))
+    return row_ids[owned_start : owned_start + slot_stop - slot_start]
 
 
 def iter_node_local_batches(

@@ -11,12 +11,14 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import ssl
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
+from uuid import uuid4
 
 import pytest
 
@@ -267,7 +269,7 @@ def test_upload_prefix_write_once_commit_orders_payloads_and_rejects_retry(
         str(source),
         "archive",
         "run/checkpoint_artifacts/iter_000001",
-        credentials="credentials/<credential>.secret",
+        credentials="credentials/<archive>.secret",
         workers=2,
         relative_paths=["model.pt", "config.json", "manifest.json"],
         write_once_commit="manifest.json",
@@ -576,3 +578,231 @@ def test_upload_prefix_rejects_invalid_selected_paths(
             relative_paths=relative_paths,
             write_once_commit=write_once_commit,
         )
+
+
+def _gcs_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, statuses: list[int]) -> tuple[Any, list[int]]:
+    """A real botocore S3 client whose wire answers ``statuses`` in order, then 200."""
+    from botocore.awsrequest import AWSResponse
+
+    credentials = tmp_path / "credentials.json"
+    credentials.write_text(
+        json.dumps(
+            {"endpoint_url": "https://storage.googleapis.com", "aws_access_key_id": "k", "aws_secret_access_key": "s"}
+        )
+    )
+    monkeypatch.setattr(object_store, "THROTTLE_BACKOFF_S", (0.001, 0.002))
+    client = object_store.build_s3_client(str(credentials))
+    sent: list[int] = []
+
+    class _Raw:
+        def __init__(self, body: bytes) -> None:
+            self._body = io.BytesIO(body)
+
+        def stream(self, **_: Any):
+            yield self._body.read()
+
+    def answer(request: Any, **_: Any) -> AWSResponse:
+        status = statuses[len(sent)] if len(sent) < len(statuses) else 200
+        sent.append(status)
+        body = b"" if status == 200 else b"<Error><Code>429</Code><Message>Too Many Requests</Message></Error>"
+        return AWSResponse(request.url, status, {}, _Raw(body))
+
+    client.meta.events.register("before-send.s3", answer)
+    return client, sent
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_a_throttled_request_is_retried_until_it_succeeds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, sent = _gcs_client(tmp_path, monkeypatch, [429, 429, 429])
+    client.head_bucket(Bucket="b")
+    assert sent == [429, 429, 429, 200]
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_persistent_throttling_surfaces_after_the_attempt_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from botocore.exceptions import ClientError
+
+    client, sent = _gcs_client(tmp_path, monkeypatch, [429] * 50)
+    with pytest.raises(ClientError):
+        client.head_bucket(Bucket="b")
+    assert len(sent) == object_store.THROTTLE_ATTEMPTS
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
+def test_the_gcs_conditional_create_retries_throttling_and_server_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    monkeypatch.setattr(object_store, "THROTTLE_BACKOFF_S", (0.001, 0.002))
+    answers = [status, status, 200]
+
+    class _Response:
+        status = 200
+
+        def getcode(self) -> int:
+            return self.status
+
+        def __enter__(self) -> Any:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+    def urlopen(request: Any, timeout: int) -> _Response:
+        status = answers.pop(0)
+        if status != 200:
+            raise HTTPError(request.full_url, status, "Transient failure", hdrs=None, fp=io.BytesIO())
+        return _Response()
+
+    monkeypatch.setattr(object_store, "urlopen", urlopen)
+    credentials = {
+        "endpoint_url": "https://storage.googleapis.com",
+        "aws_access_key_id": "k",
+        "aws_secret_access_key": "s",
+    }
+    assert object_store._gcs_xml_put_if_absent(credentials, "b", "k", b"{}", {}) == "conditional"
+    assert answers == []
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_the_gcs_conditional_create_server_retries_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = 0
+
+    def urlopen(request: Any, timeout: int) -> Any:
+        nonlocal calls
+        calls += 1
+        assert request.get_header("X-goog-if-generation-match") == "0"
+        raise HTTPError(request.full_url, 503, "Service Unavailable", hdrs=None, fp=io.BytesIO())
+
+    monkeypatch.setattr(object_store, "urlopen", urlopen)
+    monkeypatch.setattr(object_store.time, "sleep", lambda _: None)
+    credentials = {
+        "endpoint_url": "https://storage.googleapis.com",
+        "aws_access_key_id": "k",
+        "aws_secret_access_key": "s",
+    }
+    with pytest.raises(RuntimeError, match="HTTP 503"):
+        object_store._gcs_xml_put_if_absent(credentials, "b", "k", b"{}", {})
+    assert calls == object_store.THROTTLE_ATTEMPTS
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize(
+    "failure",
+    [
+        TimeoutError("read timed out"),
+        ConnectionResetError("connection reset"),
+        ssl.SSLEOFError("unexpected EOF"),
+        URLError(ssl.SSLEOFError("unexpected EOF")),
+    ],
+)
+def test_gcs_conditional_create_retries_transient_transport_errors(
+    monkeypatch: pytest.MonkeyPatch, failure: Exception
+) -> None:
+    calls = 0
+
+    class Response:
+        status: int = 200
+
+        def getcode(self) -> int:
+            return self.status
+
+        def __enter__(self) -> Response:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+    def urlopen(request: Any, timeout: int) -> Response:
+        nonlocal calls
+        calls += 1
+        assert request.get_header("X-goog-if-generation-match") == "0"
+        if calls == 1:
+            raise failure
+        return Response()
+
+    monkeypatch.setattr(object_store, "urlopen", urlopen)
+    monkeypatch.setattr(object_store.time, "sleep", lambda _: None)
+    credentials = {
+        "endpoint_url": "https://storage.googleapis.com",
+        "aws_access_key_id": "k",
+        "aws_secret_access_key": "s",
+    }
+    assert object_store._gcs_xml_put_if_absent(credentials, "b", "k", b"{}", {}) == "conditional"
+    assert calls == 2
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize(
+    ("failure", "expected_calls"),
+    [(TimeoutError("read timed out"), 10), (URLError(ssl.SSLCertVerificationError("bad certificate")), 1)],
+)
+def test_gcs_transport_retries_are_bounded_and_do_not_retry_certificate_errors(
+    monkeypatch: pytest.MonkeyPatch, failure: Exception, expected_calls: int
+) -> None:
+    calls = 0
+
+    def urlopen(request: Any, timeout: int) -> Any:
+        nonlocal calls
+        calls += 1
+        raise failure
+
+    monkeypatch.setattr(object_store, "urlopen", urlopen)
+    monkeypatch.setattr(object_store.time, "sleep", lambda _: None)
+    credentials = {
+        "endpoint_url": "https://storage.googleapis.com",
+        "aws_access_key_id": "k",
+        "aws_secret_access_key": "s",
+    }
+    with pytest.raises(type(failure)):
+        object_store._gcs_xml_put_if_absent(credentials, "b", "k", b"{}", {})
+    assert calls == expected_calls
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize(
+    "code,status,already_absent",
+    [
+        ("NoSuchKey", 404, True),
+        ("NotFound", 404, True),
+        ("404", 404, True),
+        ("AccessDenied", 403, False),
+        ("NoSuchBucket", 404, False),
+        ("InternalError", 500, False),
+    ],
+)
+def test_publication_invalidation_tolerates_only_missing_objects(code: str, status: int, already_absent: bool) -> None:
+    import boto3
+    from botocore.exceptions import ClientError
+    from botocore.stub import Stubber
+
+    client = boto3.client(
+        "s3",
+        region_name="us-east-1",
+        aws_access_key_id=uuid4().hex,
+        aws_secret_access_key=uuid4().hex,
+    )
+    bucket, key = uuid4().hex, f"{uuid4().hex}/index.json"
+    with Stubber(client) as responses:
+        responses.add_client_error(
+            "delete_object",
+            service_error_code=code,
+            http_status_code=status,
+            expected_params={"Bucket": bucket, "Key": key},
+        )
+        if already_absent:
+            object_store._delete_object_if_present(client, bucket, key)
+        else:
+            with pytest.raises(ClientError) as error:
+                object_store._delete_object_if_present(client, bucket, key)
+            assert error.value.response["Error"]["Code"] == code
+        responses.assert_no_pending_responses()

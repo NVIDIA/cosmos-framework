@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """Reward providers, combination, and group annotation for one worker."""
 
 from __future__ import annotations
@@ -8,6 +7,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from time import monotonic
 from typing import Any
 
 from cosmos_framework.posttrain.algorithm.reward import (
@@ -210,6 +210,15 @@ class RewardWorker:
         """Return the one training-group cardinality bound into this reward body."""
         return self.training_group_size
 
+    def visualization_previews(self) -> tuple[Any, ...]:
+        """Consume bounded provider-owned visualization payloads."""
+        previews: list[Any] = []
+        for provider in self.providers:
+            pop_previews = getattr(provider, "pop_visualization_previews", None)
+            if callable(pop_previews):
+                previews.extend(pop_previews())
+        return tuple(previews)
+
     def _prepare_provider_group(
         self,
         provider: BoundRewardProvider,
@@ -411,6 +420,7 @@ class RewardWorker:
             self._last_batch_stats = IdleRewardReport()
             return []
         with reward_state_transaction(trajectories):
+            started = monotonic()
             scored, provider_report, provider_provenance = self._score(
                 trajectories,
                 self.providers,
@@ -420,6 +430,7 @@ class RewardWorker:
             )
             self._last_batch_stats = reward_batch_stats(
                 scored,
+                score_s=monotonic() - started,
                 max_previews=max_previews,
                 provider_report=provider_report,
                 provider_provenance=provider_provenance,

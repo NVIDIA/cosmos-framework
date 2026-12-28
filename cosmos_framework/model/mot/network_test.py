@@ -1000,6 +1000,7 @@ def test_multiview_sound_routing_uses_camera_metadata(
     network = SimpleNamespace(
         multiview_backend=backend,
         _multiview_sensor_mask_items=_multiview_sensor_mask_items,
+        _multiview_mask_is_replaced=lambda packed_seq: False,
         natten_parameter_list=None,
         config=SimpleNamespace(
             multiview_attention_config=MultiviewAttentionConfig(
@@ -1079,6 +1080,7 @@ def test_multiview_routing_uses_camera_metadata(
     network = SimpleNamespace(
         multiview_backend="maskless",
         _multiview_sensor_mask_items=_multiview_sensor_mask_items,
+        _multiview_mask_is_replaced=lambda packed_seq: False,
         natten_parameter_list=None,
         config=SimpleNamespace(
             multiview_attention_config=MultiviewAttentionConfig(
@@ -1352,6 +1354,7 @@ def test_multiview_routing_uses_range_sensor_metadata_without_camera_metadata(se
     network = SimpleNamespace(
         multiview_backend="maskless",
         _multiview_sensor_mask_items=_multiview_sensor_mask_items,
+        _multiview_mask_is_replaced=lambda packed_seq: False,
         natten_parameter_list=None,
         config=SimpleNamespace(
             multiview_attention_config=MultiviewAttentionConfig(
@@ -1396,6 +1399,7 @@ def test_maskless_single_camera_transfer_pack_preserves_control_visibility() -> 
     network = SimpleNamespace(
         multiview_backend="maskless",
         _multiview_sensor_mask_items=_multiview_sensor_mask_items,
+        _multiview_mask_is_replaced=lambda packed_seq: False,
         natten_parameter_list=None,
         config=SimpleNamespace(
             multiview_attention_config=MultiviewAttentionConfig(

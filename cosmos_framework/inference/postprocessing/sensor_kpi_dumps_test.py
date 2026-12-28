@@ -13,7 +13,10 @@ import numpy as np
 import pytest
 import torch
 
-from cosmos_framework.inference.pipelines.joint_sensor_transfer import JointCamRadarGenerationOutput
+from cosmos_framework.inference.pipelines.joint_sensor_transfer import (
+    JointCamLidarRadarGenerationOutput,
+    JointCamRadarGenerationOutput,
+)
 from cosmos_framework.inference.postprocessing import sensor_kpi_dumps
 from cosmos_framework.inference.postprocessing.radar_bench_clips import ReferenceScans
 from cosmos_framework.inference.preprocessing import joint_sensor_requests as joint
@@ -31,7 +34,11 @@ def _radar_clip(seed: int) -> torch.Tensor:  # [6,T,H,W], mask channel binary
     return clip
 
 
-def test_the_radar_dump_reads_back_with_the_scorers_roles_and_dense_rows(tmp_path: Path, monkeypatch: Any) -> None:
+@pytest.mark.parametrize("tri_sensor", [False, True], ids=["camera-radar", "camera-lidar-radar"])
+@pytest.mark.parametrize("measured", [False, True], ids=["grid-timed", "measured-times"])
+def test_the_radar_dump_reads_back_with_the_scorers_roles_and_dense_rows(
+    tmp_path: Path, monkeypatch: Any, measured: bool, tri_sensor: bool
+) -> None:
     real, control, generated, clean = (_radar_clip(seed) for seed in range(4))
     monkeypatch.setattr(
         sensor_kpi_dumps,
@@ -66,7 +73,7 @@ def test_the_radar_dump_reads_back_with_the_scorers_roles_and_dense_rows(tmp_pat
         ),
         multiview=SimpleNamespace(camera_given=True),
     )
-    output = JointCamRadarGenerationOutput(
+    fields: dict[str, Any] = dict(
         prompt="",
         output_video=torch.zeros(1),
         output_radar=generated.unsqueeze(0),
@@ -81,6 +88,14 @@ def test_the_radar_dump_reads_back_with_the_scorers_roles_and_dense_rows(tmp_pat
         doppler_ambiguity=None,
         radar_latent=torch.full((1, 4, T, 2, 2), -0.5),
         generated_a_hat=torch.full((T,), 19.0),
+        radar_scan_seconds=torch.tensor([0.0125, 0.0667, 0.1, 0.1667]) if measured else None,
+    )
+    output: Any = (
+        JointCamLidarRadarGenerationOutput(
+            output_lidar=torch.zeros(1), control_lidar=torch.zeros(1), lidar_fps=10.0, lidar_frame_ids=None, **fields
+        ).as_cam_radar()
+        if tri_sensor
+        else JointCamRadarGenerationOutput(**fields)
     )
     entries, files = sensor_kpi_dumps.save_radar_kpi_dump(sample, output, pipeline=pipeline, output_dir=tmp_path)
     (path,) = files
@@ -98,6 +113,12 @@ def test_the_radar_dump_reads_back_with_the_scorers_roles_and_dense_rows(tmp_pat
     assert list(npz["radar_frame_indices"]) == [0, 2, 3, 5] and list(npz["radar_ego_speed"]) == [0, 1, 2, 3]
     assert list(npz["true_a"]) == [21.0] * T and list(npz["condition_frames"]) == []
     assert list(npz["clean_a_hat"]) == [20.5] * T and list(npz["generated0_a_hat"]) == [19.0] * T
+    # The front's measured scan times, one per scan id, as the sampler's dump writes them; absent for grid timing.
+    if measured:
+        assert npz["radar_scan_seconds"].dtype == np.float32 and npz["radar_scan_seconds"].shape == (T,)
+        np.testing.assert_array_equal(npz["radar_scan_seconds"], fields["radar_scan_seconds"].numpy())
+    else:
+        assert "radar_scan_seconds" not in npz.files
     # The latents the scorer re-decodes at its calibrated cutoff, in the sampler's keys and layout.
     assert npz["latent_clean"].dtype == np.float16 and npz["latent_clean"].shape == (4, T, 2, 2)
     assert float(npz["latent_clean"].max()) == 0.25 and float(npz["latent_generated0"].min()) == -0.5

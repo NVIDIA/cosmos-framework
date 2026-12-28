@@ -16,6 +16,7 @@ import torch.nn as nn
 
 from cosmos_framework.model.reasoner.parallelize import _collect_ignored_audio_params
 from cosmos_framework.runtime.manifests.reasoner import _set_sound_und_encoder_dtype_for_fsdp
+from cosmos_framework.trainer.pipelines.reasoner.config import ReasonerPipelineConfig
 from cosmos_framework.trainer.pipelines.reasoner.pipeline import (
     ReasonerPipeline,
     _is_sound_und_encoder_state_dict_key,
@@ -174,3 +175,19 @@ def test_fsdp_casts_only_ignored_audio_encoder_to_forward_dtype(freeze_encoder: 
 
     assert encoder.weight.dtype == (torch.bfloat16 if freeze_encoder else torch.float32)
     assert projector.weight.dtype == torch.float32
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_from_model_rejects_a_grouped_gemm_it_cannot_apply() -> None:
+    """from_model skips parallelize(), the only place moe.grouped_gemm is applied, so it must refuse
+    a non-default choice instead of silently running torch._grouped_mm."""
+    config = ReasonerPipelineConfig()
+    config.moe.grouped_gemm = "quack_dynamic"
+    with pytest.raises(ValueError, match="cannot apply moe.grouped_gemm='quack_dynamic'"):
+        ReasonerPipeline.from_model(nn.Linear(2, 2), config=config, hf_config=SimpleNamespace())
+
+    pipeline = ReasonerPipeline.from_model(
+        nn.Linear(2, 2), config=ReasonerPipelineConfig(), hf_config=SimpleNamespace()
+    )
+    assert pipeline.config.moe.grouped_gemm == "torch"

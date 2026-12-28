@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from cosmos_framework.contracts.representation import SampleCameraPoses
 from cosmos_framework.data.sequence_packing.common.modality import (
     ModalityData,
     ModalityDataBuilder,
@@ -725,7 +726,12 @@ class PackedSequenceBuilder:
         action.tokens.append(input_action_tokens)
         action.seconds_per_frame.append(1.0 / action_fps if action_fps else 1.0)
         action.seconds_per_frame_known.append(bool(action_fps))
-        action.frame_timestamps.append(None)
+        # Keep mask timing in physical seconds, independent of mRoPE/FPS modulation.
+        action.frame_timestamps.append(
+            (torch.arange(actions_per_view, dtype=torch.float32) + action_start_frame_offset) / action_fps
+            if action_fps
+            else None
+        )  # [T_action_per_view] or None
         action_payload_index = len(action.tokens) - 1
 
 
@@ -1274,6 +1280,8 @@ class PackedSequenceBuilder:
             num_radar_items_per_sample=gen_data_clean.num_radar_items_per_sample,
             # Action item layout
             num_views_per_action_item=gen_data_clean.num_views_per_action_item,
+            action_stream_views=gen_data_clean.action_stream_views,
+            camera_pose_sets=gen_data_clean.camera_pose_sets,
             num_action_items_per_sample=(list(self.num_action_items_per_sample) if action is not None else None),
             sample_has_sensor_layout=gen_data_clean.sample_has_sensor_layout,
         )
@@ -1421,6 +1429,11 @@ class PackedSequence:
     # Number of camera-major views in each dense action item. None when action
     # items are ordinary single-view control streams.
     num_views_per_action_item: list[int] | None = None
+    # Per sample, the mount view of each action stream, copied from GenerationDataClean; read by the network to bind
+    # each stream's tokens to its mount camera on the multiview mask. None for other packs.
+    action_stream_views: list[tuple[int, ...]] | None = None
+    # Per sample, its camera start poses for pose CaPE, copied from GenerationDataClean; None when off.
+    camera_pose_sets: list[SampleCameraPoses | None] | None = None
 
     # Action items owned by each sample, grouping the flattened action items the way
     # num_vision_items_per_sample groups the vision ones. None when the batch carries no

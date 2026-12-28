@@ -80,17 +80,22 @@ class IpcMover:
     `ipc_collect` needed. Both sides must release: the consumer's mapping holds an IPC reference to
     the producer's storage, so a producer-only drop frees nothing.
 
-    In single-buffer mode it is allocated on the first `stage` at the size `reserve` took from the
-    whole plan — sizing per bucket instead would reallocate mid-run and issue a second handle while
-    the first is still registered. The size comes from the largest bucket.
+    The buffer is a ring of equal slots, each as large as the largest bucket in the installed plan.
+    `stage_target` hands the producer typed views of one slot so the bucket can be gathered straight
+    into the exported memory, and `publish_slot` exports it; the consumer maps the buffer once and
+    carves the slot named by the payload. A slot may be targeted again only after the consumer has
+    ACKed the bucket in it. `stage` packs into slot 0 for callers that already hold a full bucket.
+    The buffer is allocated on first use at the ring depth times the size `reserve` took from the
+    whole plan -- sizing per bucket instead would reallocate mid-run and issue a second handle while
+    the first is still registered.
 
-    Single-buffer fetch always returns one owned tensor per entry. vLLM V1 pickles its weight-load
-    callable into a separate EngineCore process; passing carved views there serializes the shared
-    backing allocation once per view and can exceed msgpack's 4 GiB object limit.
+    Single-buffer fetch returns views of the slot, not copies: the caller must finish reading before
+    `consumer_done`, and a sink that keeps a tensor past its load must own it
+    (`roles/rollout/vllm_weights.py::_owned_checkpoint_weights`). The rollout engine runs in the
+    receiver's own process, so no view is serialized.
 
     The legacy mode retains its original meaning: ``borrow=True`` aliases producer tensors and
-    ``borrow=False`` stages durable clones. Single-buffer staging and fetch each cost one D2D copy;
-    they buy one IPC registration and independent consumer storages."""
+    ``borrow=False`` stages durable clones."""
 
     lifetime = STAGED
     tensors_only = True
@@ -109,8 +114,14 @@ class IpcMover:
         self._buffer = None  # producer: the one staging buffer every bucket is packed into
         self._buffer_handle = None  # its IPC handle, exported once and re-sent with every bucket
         self._buffer_id = None  # identifies the current buffer so the consumer maps it once
-        self._reserved = 0  # largest bucket in the installed plan; see reserve()
+        self._reserved = 0  # largest bucket in the installed plan, the slot stride; see reserve()
+        self._slot_plans: dict[int, list] = {}  # slot -> layout of the bucket being gathered into it
         self._mapped = {}  # consumer: buffer_id -> the tensor rebuilt from the producer's handle
+
+    @property
+    def gathers_into_slots(self) -> bool:
+        """Whether producers may all-gather straight into `stage_target` slots (single-buffer mode)."""
+        return self._single_buffer
 
     def reserve(self, buckets: list) -> None:
         """Size the opt-in staging buffer from the WHOLE plan before the first `stage`.
@@ -147,40 +158,80 @@ class IpcMover:
         if not obj:
             raise ValueError("IpcMover.stage requires at least one tensor in single-buffer mode")
 
-        import torch
-
         from cosmos_framework.posttrain.comm.transfer.flat import flat_nbytes, flat_plan, pack
-        from cosmos_framework.posttrain.comm.transfer.ipc import tensor_to_ipc
 
         plan = flat_plan(obj)
         first = next(iter(obj.values()))
-        want = max(flat_nbytes(plan), self._reserved)
+        self._ensure_buffer(max(flat_nbytes(plan), self._reserved), first.device)
+        pack({k: v.detach() for k, v in obj.items()}, plan, self._buffer)
+        self._slot_plans[0] = plan
+        return self.publish_slot(0)
+
+    def stage_target(self, entries: list, slot: int, slots: int, device: Any) -> dict:
+        """Typed writable views of one bucket inside slot `slot` of a `slots`-deep ring.
+
+        Args:
+            entries: the bucket's `[(name, shape, dtype_str), ...]` plan entries.
+            slot: ring position, `0 <= slot < slots`; free once its previous bucket was ACKed.
+            slots: ring depth, fixed for the run.
+            device: device of the producer's tensors.
+
+        Returns:
+            `{name: view}` with each view contiguous at its entry's shape and dtype.
+        """
+        from cosmos_framework.posttrain.comm.transfer.flat import carve, flat_nbytes, flat_plan_for_manifest
+
+        if not self._single_buffer:
+            raise ValueError("IpcMover.stage_target requires single-buffer mode")
+        if not 0 <= slot < slots:
+            raise ValueError(f"slot {slot} outside a ring of {slots}")
+        plan = flat_plan_for_manifest(entries)
+        if flat_nbytes(plan) > self._reserved:
+            raise ValueError(f"bucket needs {flat_nbytes(plan)} bytes but slots hold {self._reserved}; call reserve")
+        self._ensure_buffer(slots * self._reserved, device)
+        self._slot_plans[slot] = plan
+        start = slot * self._reserved
+        return carve(self._buffer[start : start + self._reserved], plan)
+
+    def publish_slot(self, slot: int) -> MoveHandle:
+        """Export the bucket already written into `slot`."""
+        import torch
+
+        # The writes are async on this process's stream, and the consumer reads the buffer
+        # from ANOTHER process whose stream is unordered against it. Nothing else in the path waits:
+        # `consumer_done` guards the opposite direction (producer must not overwrite before the
+        # consumer has finished reading). Exporting a handle to a buffer whose writes have not landed
+        # hands over whatever was there before -- mostly right, occasionally not, which reads as a
+        # sync that corrupts a few tensors.
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        return MoveHandle(
+            kind="ipc",
+            payload={
+                "buffer_id": self._buffer_id,
+                "buffer": self._buffer_handle,
+                "plan": self._slot_plans.pop(slot),
+                "offset": slot * self._reserved,
+            },
+        )
+
+    def _ensure_buffer(self, want: int, device: Any) -> None:
+        import torch
+
+        from cosmos_framework.posttrain.comm.transfer.ipc import tensor_to_ipc
+
         if self._buffer is None or self._buffer.numel() < want:
             from cosmos_framework.posttrain.utils.residency import untracked_allocation
 
             # The consumer maps this buffer over CUDA IPC, which the memory saver's mappings cannot
             # export, and it must stay mapped while the producer is paused between syncs.
             with untracked_allocation():
-                self._buffer = torch.empty(want, dtype=torch.uint8, device=first.device)
+                self._buffer = torch.empty(want, dtype=torch.uint8, device=device)
             self._buffer_handle = tensor_to_ipc(self._buffer)
             # A counter, not id(): a reallocated buffer can land on a freed address, and the
             # consumer would then serve the stale mapping out of its cache.
             IpcMover._buffer_seq += 1
             self._buffer_id = IpcMover._buffer_seq
-        pack({k: v.detach() for k, v in obj.items()}, plan, self._buffer)
-        # The packing copies are async on this process's stream, and the consumer reads the buffer
-        # from ANOTHER process whose stream is unordered against it. Nothing else in the path waits:
-        # `consumer_done` guards the opposite direction (producer must not overwrite before the
-        # consumer has copied out). Exporting a handle to a buffer whose writes have not landed
-        # hands over whatever was there before -- mostly right, occasionally not, which reads as a
-        # sync that corrupts a few tensors. The per-tensor export this replaced needed no such wait:
-        # its tensors came straight from `full_tensor`, whose collective already synchronized.
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
-        return MoveHandle(
-            kind="ipc",
-            payload={"buffer_id": self._buffer_id, "buffer": self._buffer_handle, "plan": plan},
-        )
 
     def fetch(self, handle: MoveHandle) -> Any:
         if not self._single_buffer:
@@ -203,8 +254,7 @@ class IpcMover:
         if buffer is None:
             buffer = tensor_from_ipc(payload["buffer"])
             self._mapped[payload["buffer_id"]] = buffer
-        state = carve(buffer, payload["plan"])
-        return {key: value.clone() for key, value in state.items()}
+        return carve(buffer[payload["offset"] :], payload["plan"])
 
     def release_staged(self) -> None:
         """Drop the staging buffer between syncs, when built with `release_after_sync`.
@@ -236,12 +286,13 @@ class IpcMover:
         self._buffer = None
         self._buffer_handle = None
         self._buffer_id = None
+        self._slot_plans.clear()
         self._mapped.clear()
 
     def consumer_done(self) -> None:
-        # Borrowed views are copied out by the caller, while single-buffer snapshots clone from the
-        # reusable IPC buffer in fetch(). Both D2D copies are asynchronous, so wait before the
-        # producer overwrites the buffer with the next bucket.
+        # Borrowed views are copied out by the caller, and single-buffer fetch hands out views of
+        # the slot the sink reads from. Both are asynchronous, so wait before the producer
+        # overwrites the slot with a later bucket.
         if self._borrow or self._single_buffer:
             import torch
 
@@ -414,6 +465,12 @@ def register_weight_mover(name: str, cls: type) -> None:
 def _weight_mover_cls(relationship: str, hint: str | None) -> tuple[type | None, str]:
     """(relationship, hint) → mover class. ONE home for both the AOT check and the runtime build, so
     they cannot drift. Returns (cls, reason); cls is None on failure."""
+    if hint == "vllm_ipc":
+        if relationship != "same_gpu":
+            return None, "native vLLM IPC requires a same_gpu weight edge"
+        from cosmos_framework.posttrain.comm.vllm_weight_transfer import NativeIpcMover
+
+        return NativeIpcMover, ""
     if hint is not None and hint not in _LEGACY_ADVISORY_HINTS:
         cls = _HINT_MOVERS.get(hint)
         if cls is None:
@@ -456,6 +513,7 @@ def resolve_mover(
     capability: str | None = None,
     hint: str | None = None,
     comm: Any = None,
+    release_after_sync: bool = False,
 ) -> Mover:
     """Placement-aware selection. The capability/relationship decision is delegated to
     `transport_capability_ok` (one source of truth with the AOT bind check) and the class comes from the
@@ -463,12 +521,18 @@ def resolve_mover(
 
     `hint` selects a registered transport (`register_weight_mover`) in preference to the relationship
     table — `cross_device` + hint='nixl' picks the NIXL mover while the default stays NCCL."""
+    if type(release_after_sync) is not bool:
+        raise ValueError("release_after_sync must be a bool")
+    if plane == "data" and release_after_sync:
+        raise ValueError("release_after_sync applies only to IPC weight staging")
     if plane == "data":
         return LocalStoreMover(cross_process=relationship not in ("same_process",))
     ok, reason = transport_capability_ok(relationship, plane, capability, hint)
     if not ok:
         raise ValueError(reason)
     cls, _ = _weight_mover_cls(relationship, hint)
+    if release_after_sync and cls is not IpcMover:
+        raise ValueError("release_after_sync requires the same-GPU IPC mover")
     if hint is not None and hint in _HINT_MOVERS:
         # REGISTERED hints only — a legacy advisory hint ("collective") must keep falling through
         # to the argument-supplying branches below, which is where NcclMover gets its `comm`.
@@ -476,9 +540,8 @@ def resolve_mover(
         # NixlTransport singleton at stage() time), so there is nothing to inject here.
         return cls()
     if cls is IpcMover:
-        # One reusable buffer prevents per-tensor IPC registrations. Fetch snapshots every carved
-        # tensor before vLLM sends it to its EngineCore process.
-        return IpcMover(borrow=False, release_after_sync=False, single_buffer=True)
+        # One reusable buffer prevents per-tensor IPC registrations.
+        return IpcMover(borrow=False, release_after_sync=release_after_sync, single_buffer=True)
     if cls is NcclMover:
         # cross_device: different physical GPUs ⇒ GPU↔GPU collective over the weight-plane NCCL
         # communicator, threaded into the mover at init_weight_plane (comm=None here is the normal bind

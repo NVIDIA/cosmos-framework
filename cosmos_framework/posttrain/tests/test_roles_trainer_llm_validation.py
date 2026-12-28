@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """@L0 @CPU: durable GRPO validation state in the LLM trainer checkpoint."""
 
 from __future__ import annotations

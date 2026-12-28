@@ -16,7 +16,11 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 import torch
-import wandb
+
+try:
+    import wandb
+except ImportError:
+    wandb = None  # type: ignore[assignment]
 
 from cosmos_framework.callbacks.every_n import EveryN
 from cosmos_framework.runtime.profiling.device_capability import is_blackwell_dc

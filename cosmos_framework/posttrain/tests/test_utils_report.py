@@ -7,6 +7,7 @@ and a REAL offline wandb roundtrip (no network/login needed in offline mode)."""
 
 from __future__ import annotations
 
+import io
 import logging
 from collections.abc import Iterator
 from pathlib import Path
@@ -15,7 +16,9 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from PIL import Image
 
+from cosmos_framework.posttrain.roles.reward.image import ImageRewardPreview
 from cosmos_framework.posttrain.utils.log import logger as posttrain_logger
 from cosmos_framework.posttrain.utils.profile import ProfileRecord
 from cosmos_framework.posttrain.utils.report import (
@@ -509,6 +512,48 @@ def test_wandb_reporter_maps_generator_project_at_init(
 
 @pytest.mark.L0
 @pytest.mark.CPU
+def test_wandb_reporter_commits_staged_pickscore_previews_with_scalar_step(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import wandb as wandb_mod
+
+    jpeg_buffer = io.BytesIO()
+    Image.new("RGB", (2, 1), color=(12, 34, 56)).save(jpeg_buffer, format="JPEG")
+    preview = ImageRewardPreview(
+        model_step=10,
+        rank=2,
+        prompt_group=1,
+        selection="best",
+        sample_id="sample-a",
+        prompt="a red cube",
+        raw_score=23.5,
+        jpeg=jpeg_buffer.getvalue(),
+    )
+    logged: list[tuple[dict[str, Any], int]] = []
+    fake_run = SimpleNamespace(log=lambda payload, step: logged.append((payload, step)))
+    monkeypatch.setattr(
+        wandb_mod,
+        "Image",
+        lambda image, caption: {"size": image.size, "caption": caption},
+    )
+    reporter = WandbReporter(_cfg(wandb_mode="online"), str(tmp_path))
+    reporter._run = fake_run
+
+    reporter.stage_image_previews((preview,), step=10)
+    reporter.report({"train/loss_avg": 1.25}, step=10)
+
+    [(payload, step)] = logged
+    assert step == 10
+    assert payload["train/loss_avg"] == pytest.approx(1.25)
+    [media] = payload["visualization/pickscore_rollouts"]
+    assert media["size"] == (2, 1)
+    assert "pickscore=23.5000" in media["caption"]
+    assert "a red cube" in media["caption"]
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
 def test_wandb_reporter_env_overrides_group_and_name(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -799,7 +844,7 @@ def test_wandb_destination_and_safe_config_never_serialize_credentials(
     monkeypatch.setenv("WANDB_API_KEY", marker)
     monkeypatch.setenv("WANDB_MODE", mode)
     monkeypatch.setenv("WANDB_PROJECT", "cosmos3_action")
-    monkeypatch.setenv("WANDB_ENTITY", "your-wandb-entity")
+    monkeypatch.setenv("WANDB_ENTITY", "cosmos-lab")
     job = SimpleNamespace(project="cosmos3_action", group="test_group", name="test_run", wandb_mode="offline")
     destination = resolve_wandb_destination(job)
     assert destination.mode == mode  # the environment overrides the recipe's mode

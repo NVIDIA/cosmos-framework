@@ -24,12 +24,12 @@ from torch.distributed.checkpoint.state_dict_saver import save
 from torch.distributed.tensor import DTensor
 
 from cosmos_framework.configs.base.defaults.compile import CompileConfig
-from cosmos_framework.model.mot.parallelize import (
+from cosmos_framework.parallelism.mesh import ParallelDims, fsdp_mesh
+from cosmos_framework.parallelism.strategies.mot import (
     apply_compile,
     apply_fsdp,
     materialize_non_offloaded_state,
 )
-from cosmos_framework.parallelism.mesh import ParallelDims, fsdp_mesh
 
 pytestmark = [pytest.mark.L1, pytest.mark.GPU]
 

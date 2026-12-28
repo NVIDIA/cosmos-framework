@@ -13,7 +13,9 @@ from cosmos_framework.posttrain.workers import data_pool  # noqa: E402
 from cosmos_framework.posttrain.workers.data_pool import (  # noqa: E402
     FIELD_ALIGN_BYTES,
     PageAllocator,
+    PoolSlice,
     actor_cuda_accessible,
+    iter_pool_slices,
     plan_page_packing,
     tensor_as_bytes,
 )
@@ -83,3 +85,20 @@ def test_tensor_as_bytes_round_trips_scalars_and_shapes(tensor: torch.Tensor) ->
     assert raw.dtype == torch.uint8 and raw.dim() == 1 and raw.numel() == tensor.numel() * tensor.element_size()
     rebuilt = raw.view(tensor.dtype).reshape(tensor.shape)
     assert torch.equal(rebuilt, tensor)
+
+
+def _pool_slice(page_id: int) -> PoolSlice:
+    return PoolSlice("owner", "lease", "cpu", page_id, 0, 0, 4, (1,), "torch.float32", PAGE)
+
+
+def test_iter_pool_slices_skips_scalar_lists_but_finds_every_slice() -> None:
+    first, second, third = _pool_slice(0), _pool_slice(1), _pool_slice(2)
+    payload = {
+        "completion_ids": [1, 2, 3],
+        "logprobs": (-0.5, -1.25),
+        "meta": [None, "x", True],
+        "tail": [1, 2, first],  # a slice after scalars must still be found
+        "nested": [[0.5, 0.25], {"field": second}, (7, third)],
+    }
+    assert list(iter_pool_slices(payload)) == [first, second, third]
+    assert list(iter_pool_slices([1.0, 2.0])) == []

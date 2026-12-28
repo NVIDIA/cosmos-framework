@@ -67,7 +67,9 @@ def fused_weighted_cross_entropy_loss(
     lm_head_weight: torch.Tensor,
     *,
     exponent: float,
+    labels_are_next_token_targets: bool = False,
     ignore_index: int = IGNORE_INDEX,
+    local_microbatch_mean: bool = False,
     context_parallel_group: dist.ProcessGroup | None = None,
     cu_seq_lens: torch.Tensor | None = None,
     recompute: bool = False,
@@ -81,15 +83,17 @@ def fused_weighted_cross_entropy_loss(
     Direct callers retain the segmented backend. The Qwen3-VL/Signemo shared
     adapter explicitly selects chunked with one local FP32 head-gradient accumulator;
     segmented retains one scalar fused CE call per sample. The denominator spans
-    the trainer's whole DP world, including HSDP replicas. With CP, labels have
-    already been shifted globally and sliced with the inputs.
-    Sample weights use CP-global valid counts; each shard contributes 1/CP of
-    the sample's denominator so FSDP's WORLD average retains the same objective.
+    the trainer's whole DP world, including HSDP replicas. With CP, labels are
+    aligned before slicing. Explicit next-token targets contribute the exact
+    number owned by each shard. For ordinary labels, sample weights use CP-global
+    valid counts and each shard contributes 1/CP of the sample's denominator.
     Optional recomputation avoids keeping Liger's dense weight-gradient buffer
     for every conversation alive until backward; the objective is unchanged.
     Optional FP32 accumulation adds the native per-conversation head gradients
     before casting once to the gathered weight dtype. CE compute and hidden
     gradients keep their original precision, and compute-weight storage is shared.
+    At CP1, local_microbatch_mean normalizes backward by the local supervised tokens.
+    Statistics retain their usual sums and counts for token-weighted reporting.
     The chunked backend projects supervised tokens in tiles, computes only
     losses in forward, and recomputes logits in backward with one FP32 head-gradient
     accumulator. Recompute and accumulate_head_grad_fp32 control only the segmented
@@ -101,23 +105,27 @@ def fused_weighted_cross_entropy_loss(
         raise ValueError("fused_weighted_ce_chunk_size must be positive")
     if hidden_states.ndim != 3 or labels.shape != hidden_states.shape[:2]:
         raise ValueError("Fused CE requires aligned hidden states [B,T,H] and labels [B,T]")
-    if hidden_states.shape[0] < 1 or hidden_states.shape[1] < 2:
-        raise ValueError("Fused CE needs at least one sample with two tokens")
+    cp_size = 1 if context_parallel_group is None else dist.get_world_size(context_parallel_group)
+    min_length = 1 if labels_are_next_token_targets and cu_seq_lens is not None and cp_size > 1 else 2
+    if hidden_states.shape[0] < 1 or hidden_states.shape[1] < min_length:
+        raise ValueError(f"Fused CE requires a nonempty batch and local sequence length >= {min_length}")
     if not 0.0 <= exponent <= 1.0:
         raise ValueError("Weighted CE exponent must be in [0,1]")
     if isinstance(lm_head_weight, DTensor):
         raise ValueError("Fused CE must execute inside the FSDP root with its gathered lm_head weight")
     # Chunked CE preserves the master head's gradient dtype across its compute-only cast.
     weight = lm_head_weight if backend == "chunked" else lm_head_weight.to(hidden_states.dtype)
-    targets = labels[:, 1:].contiguous() if context_parallel_group is None else labels.contiguous()
-    hidden = hidden_states[:, :-1] if context_parallel_group is None else hidden_states
+    if labels_are_next_token_targets and exponent != 0:
+        raise ValueError("Explicit next-token targets require per-token CE (exponent=0)")
+    shift = context_parallel_group is None and not labels_are_next_token_targets
+    targets = labels[:, 1:].contiguous() if shift else labels.contiguous()  # [B,L]
+    hidden = hidden_states[:, :-1] if shift else hidden_states  # [B,L,H]
     if cu_seq_lens is None:
         segments = [(hidden[index], targets[index]) for index in range(labels.shape[0])]
     else:
         if labels.shape[0] != 1 or cu_seq_lens.ndim != 1 or cu_seq_lens.numel() < 2:
             raise ValueError("Packed fused CE requires one row and cumulative conversation boundaries")
         boundaries = cu_seq_lens.tolist()
-        cp_size = 1 if context_parallel_group is None else dist.get_world_size(context_parallel_group)
         full_length = labels.shape[1] * cp_size
         if (
             boundaries[0] != 0
@@ -128,7 +136,8 @@ def fused_weighted_cross_entropy_loss(
         # Ownership follows the globally shifted target. Conversation-start
         # labels are ignored by the pack collator, so no cross-conversation
         # prediction contributes to either CE or the per-conversation counts.
-        target_start = 1
+        # An explicit target belongs to the hidden position which predicts it, including a row's final one.
+        target_start = 0 if labels_are_next_token_targets else 1
         if context_parallel_group is not None:
             target_start += dist.get_rank(context_parallel_group) * labels.shape[1]
         segments = []
@@ -138,10 +147,8 @@ def fused_weighted_cross_entropy_loss(
             segments.append((hidden[0, start:end], targets[0, start:end]))
     counts = torch.stack([(target != ignore_index).sum() for _, target in segments])
     sample_counts = counts.detach().to(torch.float32)
-    cp_size = 1
-    if context_parallel_group is not None:
+    if context_parallel_group is not None and not labels_are_next_token_targets:
         dist.all_reduce(sample_counts, group=context_parallel_group)
-        cp_size = dist.get_world_size(context_parallel_group)
     if backend == "chunked":
         loss_sums = chunked_conversation_ce(segments, weight, ignore_index=ignore_index, chunk_size=chunk_size)
     else:
@@ -170,9 +177,15 @@ def fused_weighted_cross_entropy_loss(
                 # Empty slices keep both branches in autograd without reducing the large weight matrix.
                 losses.append(sample_hidden[:0].sum() + weight[:0].sum())
         loss_sums = torch.stack(losses).float()
-    has_valid = sample_counts > 0
-    sample_numerators = loss_sums / sample_counts.clamp(min=1).pow(exponent)
-    sample_denominators = torch.where(has_valid, sample_counts.clamp(min=1).pow(1 - exponent), 0.0) / cp_size
+    if labels_are_next_token_targets:
+        sample_numerators = loss_sums
+        # Each CP shard owns distinct targets. Sum the local counts over WORLD exactly once.
+        # A 1,024 x 32K update has more valid tokens than FP32 can count exactly.
+        sample_denominators = counts  # [K], keep int64 through WORLD and microbatch accumulation
+    else:
+        has_valid = sample_counts > 0
+        sample_numerators = loss_sums / sample_counts.clamp(min=1).pow(exponent)
+        sample_denominators = torch.where(has_valid, sample_counts.clamp(min=1).pow(1 - exponent), 0.0) / cp_size
     numerator = sample_numerators.sum()
     denominator = sample_denominators.sum()
     global_denominator = denominator.detach().clone()
@@ -180,7 +193,13 @@ def fused_weighted_cross_entropy_loss(
     if dist.is_available() and dist.is_initialized():
         dist.all_reduce(global_denominator, op=dist.ReduceOp.SUM)
         world_size = dist.get_world_size()
-    loss = numerator / global_denominator.clamp(min=1) * world_size
+    # The production Megatron recipe forms each rank's local token mean before ordinary DP/GAS averaging.
+    # Keep the independent global counts for logging and validation.
+    loss = (
+        numerator / denominator.clamp(min=1)
+        if local_microbatch_mean
+        else numerator / global_denominator.clamp(min=1) * world_size
+    )  # []
     return loss, LossStatistics(
         objective_numerator=numerator.detach(),
         objective_denominator=denominator.detach(),

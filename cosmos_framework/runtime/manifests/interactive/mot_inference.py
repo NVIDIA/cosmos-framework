@@ -33,9 +33,11 @@ from unittest.mock import patch
 
 import attrs
 import torch
+from loguru import logger as log
 
 from cosmos_framework.configs.base.defaults.interactive_replay_attention import (
     TeacherForcingReplayPolicyConfig,
+    upgrade_saved_replay_policy,
 )
 from cosmos_framework.configs.base.defaults.removed_multiview_action_conditioning import (
     drop_removed_multiview_action_conditioning,
@@ -48,7 +50,6 @@ from cosmos_framework.inference.config.execution import InferenceExecutionConfig
 from cosmos_framework.inference.optimization.interactive.post_saturation_installer import (
     install_ar_post_saturation_mode,
 )
-from cosmos_framework.model.mot.causal.maskless_attention import require_gapped_replay
 from cosmos_framework.model.mot.causal.network import InteractiveCosmos3VFMNetwork
 from cosmos_framework.runtime.manifests import mot as mot_manifest
 from cosmos_framework.runtime.manifests.interactive import causal_selectors
@@ -71,12 +72,19 @@ CAUSAL_ONLY_FIELDS: tuple[str, ...] = tuple(
 )
 #: Base fields the shared adapter leaves at their default but a causal snapshot publishes (the executor's and the driver's reads).
 PUBLISHED_BASE_FIELDS: tuple[str, ...] = ("causal_training_strategy",)
+
+
 #: Published blocks structured into their attrs classes (exporter metadata dropped first): the replay policy and the causal Flex
 #: attention block (G3: structural only -- legacy reads the field nowhere at inference, omni_mot_causal_model.py:157).
-_NESTED_FIELDS: dict[str, Callable[[Mapping[str, Any]], Any]] = {
-    "teacher_forcing_replay_policy": lambda value: TeacherForcingReplayPolicyConfig(**value),
-    "flex_attention": causal_selectors.structure_flex_attention,
-}
+def _structure_causal_field(name: str, value: Any, settings: Mapping[str, Any]) -> Any:
+    if isinstance(value, Mapping):
+        if name == "teacher_forcing_replay_policy":
+            # The config converter maps both multiview selectors to the same value.
+            implementation = settings.get("teacher_forcing_kv_implementation", "singleview_threeway_kv")
+            return TeacherForcingReplayPolicyConfig(**upgrade_saved_replay_policy(value, implementation=implementation))
+        if name == "flex_attention":
+            return causal_selectors.structure_flex_attention(value)
+    return value
 
 
 def _without_metadata_keys(value: Any) -> Any:
@@ -91,7 +99,7 @@ def _without_metadata_keys(value: Any) -> Any:
 
 
 SINGLE_VIEW_KV_IMPLEMENTATIONS: tuple[str, ...] = causal_selectors.SINGLE_VIEW_KV_IMPLEMENTATIONS
-#: The multiview replay KV kinds (T4c-A maskless; G3 adds legacy's Flex kind) -- the construction is the mapping module's.
+#: The multiview replay KV kinds (T4c-A maskless, now cuDNN Flex or Triton by GPU; G3 adds legacy's Flex kind) -- the construction is the mapping module's.
 MULTIVIEW_KV_IMPLEMENTATIONS: tuple[str, ...] = causal_selectors.REPLAY_KV_IMPLEMENTATIONS
 ADMITTED_KV_IMPLEMENTATIONS: tuple[str, ...] = causal_selectors.ADMITTED_KV_IMPLEMENTATIONS
 
@@ -121,10 +129,7 @@ def causal_pipeline_config(config: MoTPipelineConfig, model_config: Mapping[str,
         if name not in settings:
             continue
         value = _without_metadata_keys(settings[name])
-        nested = _NESTED_FIELDS.get(name)
-        if nested is not None and isinstance(value, Mapping):
-            value = nested(value)
-        values[name] = value
+        values[name] = _structure_causal_field(name, value, settings)
     # the published base field (causal_training_strategy) overrides the shared adapter's default
     base_values = attrs.asdict(config, recurse=False)
     base_values.update(values)
@@ -132,13 +137,13 @@ def causal_pipeline_config(config: MoTPipelineConfig, model_config: Mapping[str,
 
 
 def multiview_replay_construction(pipeline_config: Any) -> MultiviewReplayConstruction | None:
-    """The construction dance a multiview replay student needs; ``None`` for the single-view students
-    (``causal_selectors.resolve_construction``)."""
-    return causal_selectors.resolve_construction(pipeline_config)
+    """The construction dance a multiview replay student needs on the loader's device; ``None`` for the single-view
+    students (``causal_selectors.resolve_construction``)."""
+    return causal_selectors.resolve_construction(pipeline_config, device=_construction_device())
 
 
 def _construction_device() -> torch.device:
-    """Where the maskless replay's gapped kernel must exist (legacy: the model's tensor_kwargs device, checked before the build)."""
+    """Where the replay kernel must exist (legacy: the model's tensor_kwargs device, checked before the build)."""
     return torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
 
 
@@ -147,6 +152,7 @@ def build_interactive_executor_from_hf(
     *,
     component_loader: Callable[[Any], LoadedPipelineComponents],
     config: MoTPipelineConfig | OmniMoTCausalModelConfig,
+    device: str | torch.device | None = None,
 ) -> InteractiveMoTExecutor:
     """Select HF loading in the Interactive pipeline constructor, then bind the Interactive executor (the causal twin of
     ``runtime/manifests/mot_inference.py::build_mot_executor_from_hf``).
@@ -163,12 +169,18 @@ def build_interactive_executor_from_hf(
         )
     # legacy build_net's selector resolution (omni_mot_causal_model.py:598-686): the construction the student's kind needs, with
     # legacy's strategy rule (G3); None for the single-view students
-    replay = causal_selectors.resolve_construction(pipeline_config)
+    replay = causal_selectors.resolve_construction(
+        pipeline_config, device=torch.device(device) if device is not None else _construction_device()
+    )
 
     def load_with_dispatch(resolved_config: Any) -> LoadedPipelineComponents:
+        if replay is not None:
+            # cuDNN Flex where it has kernels, Triton on other GPUs from SM80 (Ada SM89), or the configured Flex backend.
+            log.info(
+                "Multiview replay runs on "
+                f"{replay.backend(pipeline_config.multiview_attention.backend)} for this GPU and configuration."
+            )
         construction = resolved_config if replay is None else replay.construction_config(resolved_config)
-        if replay is not None and replay.maskless:
-            require_gapped_replay(_construction_device(), forward_only=True)
         # legacy patches the network class to InteractiveCosmos3VFMNetwork for the build (omni_mot_causal_model.py:654-660)
         network_class = (
             patch.object(mot_manifest, "Cosmos3VFMNetwork", InteractiveCosmos3VFMNetwork)

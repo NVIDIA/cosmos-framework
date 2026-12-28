@@ -67,7 +67,7 @@ ARCHIVE_KEY = f"{DESTINATION}/{ARCHIVE_RECORD}"
 IDENTITY = {
     "kind": "object_store",
     "endpoint_authority": "storage.example.test",
-    "bucket": "archive",
+    "bucket": "bucket",
     "prefix": DESTINATION,
 }
 
@@ -98,7 +98,7 @@ def _artifact(root: Path, *, body: bytes = WEIGHTS, name: str = ITER, digest: bo
 
 
 def _upload(tmp_path: Path) -> dict[str, str]:
-    return {"bucket": "archive", "prefix": f"{RUN}/checkpoints", "credentials": _credentials(tmp_path / "creds.json")}
+    return {"bucket": "bucket", "prefix": f"{RUN}/checkpoints", "credentials": _credentials(tmp_path / "creds.json")}
 
 
 def _manifest_bytes(artifact_dir: Path) -> bytes:
@@ -158,7 +158,7 @@ def test_publish_uploads_payloads_then_manifest_and_binds_the_marker(tmp_path: P
 
     manifest_sha256 = _sha(_manifest_bytes(artifact_dir))
     assert report["status"] == "published" and report["removed"] == []
-    assert (report["bucket"], report["prefix"], report["destination"]) == ("archive", DESTINATION, IDENTITY)
+    assert (report["bucket"], report["prefix"], report["destination"]) == ("bucket", DESTINATION, IDENTITY)
     assert [key for _bucket, key, _extra in store.uploads] == [ARCHIVE_KEY, MODEL_KEY, MANIFEST_KEY], (
         "reserve first, commit last"
     )
@@ -469,7 +469,7 @@ def test_fetch_stages_manifest_first_verifies_payloads_and_records_ownership(
     store.heads.clear()
     stage = tmp_path / "stage"
 
-    local = fetch_archived_artifact(f"s3://archive/{DESTINATION}", str(stage), credentials=upload["credentials"])
+    local = fetch_archived_artifact(f"s3://bucket/{DESTINATION}", str(stage), credentials=upload["credentials"])
 
     assert local == str(stage / ITER)
     assert store.heads[:3] == [MANIFEST_KEY, ARCHIVE_KEY, MODEL_KEY], "commit and inventory precede any payload"
@@ -492,23 +492,21 @@ def test_fetch_stages_manifest_first_verifies_payloads_and_records_ownership(
 
     # The own copy is reused: only the manifest is re-read, the payload is proven locally by digest.
     store.heads.clear()
-    assert (
-        fetch_archived_artifact(f"s3://archive/{DESTINATION}", str(stage), credentials=upload["credentials"]) == local
-    )
+    assert fetch_archived_artifact(f"s3://bucket/{DESTINATION}", str(stage), credentials=upload["credentials"]) == local
     assert store.heads == [MANIFEST_KEY, ARCHIVE_KEY]
     # A damaged own copy is re-downloaded, not trusted.
     (stage / ITER / "model.pt").write_bytes(STRANGER)
     store.heads.clear()
-    fetch_archived_artifact(f"s3://archive/{DESTINATION}", str(stage), credentials=upload["credentials"])
+    fetch_archived_artifact(f"s3://bucket/{DESTINATION}", str(stage), credentials=upload["credentials"])
     assert store.heads == [MANIFEST_KEY, ARCHIVE_KEY, MODEL_KEY] and (stage / ITER / "model.pt").read_bytes() == WEIGHTS
 
     with pytest.raises(ValueError):
-        fetch_archived_artifact(f"s3://archive/{RUN}/checkpoint_artifacts", str(stage))
+        fetch_archived_artifact(f"s3://bucket/{RUN}/checkpoint_artifacts", str(stage))
     with pytest.raises(ValueError):
         fetch_archived_artifact(f"/archive/{DESTINATION}", str(stage))
     with pytest.raises(RuntimeError, match="no readable manifest"):
         fetch_archived_artifact(
-            f"s3://archive/{RUN}/checkpoint_artifacts/iter_000999", str(stage), credentials=upload["credentials"]
+            f"s3://bucket/{RUN}/checkpoint_artifacts/iter_000999", str(stage), credentials=upload["credentials"]
         )
 
 
@@ -520,7 +518,7 @@ def test_fetch_refuses_a_foreign_copy_and_replaces_only_its_own_stale_files(
     artifact_dir = _artifact(tmp_path)
     upload = _upload(tmp_path)
     _publish(str(artifact_dir), upload)
-    uri = f"s3://archive/{DESTINATION}"
+    uri = f"s3://bucket/{DESTINATION}"
     stage = tmp_path / "stage"
     local = stage / ITER
     local.mkdir(parents=True)
@@ -530,7 +528,7 @@ def test_fetch_refuses_a_foreign_copy_and_replaces_only_its_own_stale_files(
     with pytest.raises(RuntimeError, match="not stage"):
         fetch_archived_artifact(uri, str(stage), credentials=upload["credentials"])
     assert (local / "model.pt").read_bytes() == WEIGHTS and sorted(os.listdir(local)) == ["model.pt"]
-    for garbage in ("{}", "[]", "not json", json.dumps({"protocol": "other", "bucket": "archive", "key": MODEL_KEY})):
+    for garbage in ("{}", "[]", "not json", json.dumps({"protocol": "other", "bucket": "bucket", "key": MODEL_KEY})):
         (local / STAGED_RECORD).write_text(garbage, encoding="utf-8")
         with pytest.raises(RuntimeError, match="not stage"):
             fetch_archived_artifact(uri, str(stage), credentials=upload["credentials"])
@@ -569,7 +567,7 @@ def test_fetch_source_replacement_refuses_foreign_payload_and_temporary_paths(
     upload = _upload(tmp_path)
     _publish(str(original), upload)
     stage = tmp_path / "stage"
-    local = Path(fetch_archived_artifact(f"s3://archive/{DESTINATION}", str(stage), credentials=upload["credentials"]))
+    local = Path(fetch_archived_artifact(f"s3://bucket/{DESTINATION}", str(stage), credentials=upload["credentials"]))
 
     successor = _artifact(tmp_path / "successor", body=STRANGER)
     optimizer = b"replacement optimizer"
@@ -589,11 +587,11 @@ def test_fetch_source_replacement_refuses_foreign_payload_and_temporary_paths(
     foreign.write_bytes(b"caller-owned optimizer")
     before = {path.name: path.read_bytes() for path in local.iterdir()}
     with pytest.raises(RuntimeError, match="not owned by the prior staging record"):
-        fetch_archived_artifact(f"s3://archive/{report['prefix']}", str(stage), credentials=upload["credentials"])
+        fetch_archived_artifact(f"s3://bucket/{report['prefix']}", str(stage), credentials=upload["credentials"])
     assert {path.name: path.read_bytes() for path in local.iterdir()} == before, "refusal precedes all staging mutation"
 
     foreign.unlink()
-    fetch_archived_artifact(f"s3://archive/{report['prefix']}", str(stage), credentials=upload["credentials"])
+    fetch_archived_artifact(f"s3://bucket/{report['prefix']}", str(stage), credentials=upload["credentials"])
     assert (local / "model.pt").read_bytes() == STRANGER
     assert (local / "optim.pt").read_bytes() == optimizer
     assert not (local / "model.pt.part").exists(), "the old owned temporary remains eligible for cleanup"
@@ -619,7 +617,7 @@ def test_fetch_closes_manifest_and_inventory_response_streams(
         return response
 
     monkeypatch.setattr(store, "get_object", track_streams)
-    fetch_archived_artifact(f"s3://archive/{DESTINATION}", str(tmp_path / "stage"), credentials=upload["credentials"])
+    fetch_archived_artifact(f"s3://bucket/{DESTINATION}", str(tmp_path / "stage"), credentials=upload["credentials"])
     assert len(streams) == 2 and all(stream.closed for stream in streams)
 
 
@@ -631,7 +629,7 @@ def test_fetch_rejects_a_corrupt_payload_or_manifest_and_leaves_no_partial_copy(
     artifact_dir = _artifact(tmp_path)
     upload = _upload(tmp_path)
     _publish(str(artifact_dir), upload)
-    uri = f"s3://archive/{DESTINATION}"
+    uri = f"s3://bucket/{DESTINATION}"
     stage = tmp_path / "stage"
 
     # Same size, echoed digest metadata: invisible to HEAD, caught by hashing the downloaded bytes.
@@ -668,7 +666,7 @@ def test_discard_staged_artifact_removes_only_its_own_files(tmp_path: Path, stor
     upload = _upload(tmp_path)
     _publish(str(artifact_dir), upload)
     stage = tmp_path / "stage"
-    local = Path(fetch_archived_artifact(f"s3://archive/{DESTINATION}", str(stage), credentials=upload["credentials"]))
+    local = Path(fetch_archived_artifact(f"s3://bucket/{DESTINATION}", str(stage), credentials=upload["credentials"]))
     (local / "sentinel.txt").write_text("caller-owned", encoding="utf-8")
     (local / "model.pt.part").write_bytes(b"partial")
 
@@ -689,7 +687,7 @@ def test_discard_staged_artifact_removes_only_its_own_files(tmp_path: Path, stor
 
     (local / "sentinel.txt").unlink()
     local.rmdir()
-    local = Path(fetch_archived_artifact(f"s3://archive/{DESTINATION}", str(stage), credentials=upload["credentials"]))
+    local = Path(fetch_archived_artifact(f"s3://bucket/{DESTINATION}", str(stage), credentials=upload["credentials"]))
     assert discard_staged_artifact(str(local))[-1] == str(local) + os.sep and not local.exists()
 
     foreign = tmp_path / "foreign" / ITER
@@ -716,7 +714,7 @@ def test_main_subcommands_exit_codes(tmp_path: Path, store: FakeS3Client, capsys
                 "--upload-prefix",
                 f"{RUN}/checkpoints",
                 "--bucket",
-                "archive",
+                "bucket",
                 *common,
             ]
         )
@@ -728,7 +726,7 @@ def test_main_subcommands_exit_codes(tmp_path: Path, store: FakeS3Client, capsys
     assert capsys.readouterr().out.strip() == "verified"
 
     assert (
-        main(["fetch", "--artifact-uri", f"s3://archive/{DESTINATION}", "--dst", str(tmp_path / "stage"), *common]) == 0
+        main(["fetch", "--artifact-uri", f"s3://bucket/{DESTINATION}", "--dst", str(tmp_path / "stage"), *common]) == 0
     )
     assert capsys.readouterr().out.strip() == str(tmp_path / "stage" / ITER)
 
@@ -744,12 +742,10 @@ def test_main_subcommands_exit_codes(tmp_path: Path, store: FakeS3Client, capsys
     assert capsys.readouterr().out.strip() == "not verified"
 
     different = _artifact(tmp_path / "different", body=STRANGER)
-    argv = ["publish", "--artifact-dir", str(different), "--upload-prefix", f"{RUN}/checkpoints", "--bucket", "archive"]
+    argv = ["publish", "--artifact-dir", str(different), "--upload-prefix", f"{RUN}/checkpoints", "--bucket", "bucket"]
     assert main([*argv, *common]) == 1
     assert "refusing to overwrite committed object-store artifact" in capsys.readouterr().err
-    assert (
-        main(["fetch", "--artifact-uri", "s3://archive/nope/iter_000001", "--dst", str(tmp_path / "s"), *common]) == 1
-    )
+    assert main(["fetch", "--artifact-uri", "s3://bucket/nope/iter_000001", "--dst", str(tmp_path / "s"), *common]) == 1
     assert "no readable manifest" in capsys.readouterr().err
     with pytest.raises(SystemExit):
         main(["publish", "--artifact-dir", str(artifact_dir)])
@@ -761,7 +757,7 @@ def test_fetch_refuses_non_canonical_shard_keys_before_writing_anything(tmp_path
     """A DCP inventory is store-controlled input: a key with a ``..`` segment must never resolve outside the stage."""
     prefix = f"{RUN}/checkpoint_artifacts/iter_000301"
     manifest = build_artifact_manifest(
-        f"s3://archive/{prefix}", "dcp", ("model",), {"model": {"kind": "dcp", "path": "model"}}
+        f"s3://bucket/{prefix}", "dcp", ("model",), {"model": {"kind": "dcp", "path": "model"}}
     )
     store.plant(f"{prefix}/{CHECKPOINT_ARTIFACT_MANIFEST}", json.dumps(manifest).encode("utf-8"))
     store.plant(f"{prefix}/model/.metadata", b"meta")
@@ -777,7 +773,7 @@ def test_fetch_refuses_non_canonical_shard_keys_before_writing_anything(tmp_path
     stage = tmp_path / "stage"
 
     with pytest.raises(RuntimeError, match="canonical"):
-        fetch_archived_artifact(f"s3://archive/{prefix}", str(stage), credentials=_credentials(tmp_path / "c.json"))
+        fetch_archived_artifact(f"s3://bucket/{prefix}", str(stage), credentials=_credentials(tmp_path / "c.json"))
 
     assert caller_file.read_bytes() == b"caller-owned", "a caller's file outside the stage is never replaced"
     assert not (tmp_path / "escape.bin.part").exists()
@@ -822,7 +818,7 @@ def test_publish_commit_carries_the_precondition_and_refuses_clients_without_it(
     _publish(str(artifact_dir), upload)
 
     manifest_sha256 = _sha(_manifest_bytes(artifact_dir))
-    assert store.uploads[-1] == ("archive", MANIFEST_KEY, {"Metadata": {"sha256": manifest_sha256}, "IfNoneMatch": "*"})
+    assert store.uploads[-1] == ("bucket", MANIFEST_KEY, {"Metadata": {"sha256": manifest_sha256}, "IfNoneMatch": "*"})
     assert store.uploads[-2][2] == {"Metadata": {"sha256": _sha(WEIGHTS)}}, "payloads are ordinary uploads"
 
     # A botocore without the parameter cannot reserve the destination: no payload or marker may land.
@@ -845,7 +841,7 @@ def test_fetch_proves_dcp_shards_by_digest_and_refuses_an_archive_with_an_undige
 ) -> None:
     """OLD: shards discovered from the listing carried no expected digest and were staged on size alone."""
     prefix = f"{RUN}/checkpoint_artifacts/iter_000301"
-    uri = f"s3://archive/{prefix}"
+    uri = f"s3://bucket/{prefix}"
     manifest = build_artifact_manifest(uri, "dcp", ("model",), {"model": {"kind": "dcp", "path": "model"}})
     store.plant(f"{prefix}/{CHECKPOINT_ARTIFACT_MANIFEST}", json.dumps(manifest).encode("utf-8"))
     meta, shard = b"dcp-metadata", b"shard-0" * 1024
@@ -916,13 +912,13 @@ def test_fetch_refuses_a_legacy_file_artifact_before_creating_anything(tmp_path:
     stage = tmp_path / "stage"
 
     with pytest.raises(RuntimeError, match="no sha256 metadata") as refusal:
-        fetch_archived_artifact(f"s3://archive/{DESTINATION}", str(stage), credentials=credentials)
-    assert f"s3://archive/{MODEL_KEY}" in str(refusal.value)
+        fetch_archived_artifact(f"s3://bucket/{DESTINATION}", str(stage), credentials=credentials)
+    assert f"s3://bucket/{MODEL_KEY}" in str(refusal.value)
     assert not stage.exists(), "nothing is created when any object is unverifiable"
 
     # Object metadata supplies the digest when the legacy descriptor has none.
     store.plant(MODEL_KEY, WEIGHTS, {"sha256": _sha(WEIGHTS)})
-    local = Path(fetch_archived_artifact(f"s3://archive/{DESTINATION}", str(stage), credentials=credentials))
+    local = Path(fetch_archived_artifact(f"s3://bucket/{DESTINATION}", str(stage), credentials=credentials))
     assert (local / "model.pt").read_bytes() == WEIGHTS
     assert json.loads((local / STAGED_RECORD).read_text())["files"]["model.pt"]["sha256"] == _sha(WEIGHTS)
 
@@ -931,14 +927,14 @@ def test_fetch_refuses_a_legacy_file_artifact_before_creating_anything(tmp_path:
     other_prefix = f"{RUN}/checkpoint_artifacts/iter_000301"
     store.plant(f"{other_prefix}/model.pt", WEIGHTS)
     store.plant(f"{other_prefix}/{CHECKPOINT_ARTIFACT_MANIFEST}", _manifest_bytes(digested))
-    local = Path(fetch_archived_artifact(f"s3://archive/{other_prefix}", str(stage), credentials=credentials))
+    local = Path(fetch_archived_artifact(f"s3://bucket/{other_prefix}", str(stage), credentials=credentials))
     assert (local / "model.pt").read_bytes() == WEIGHTS
     record = json.loads((local / STAGED_RECORD).read_text(encoding="utf-8"))
     assert record["files"]["model.pt"]["sha256"] == _sha(WEIGHTS)
     # ...and same-size other bytes under that descriptor are refused after the download, never at the final path.
     store.plant(f"{other_prefix}/model.pt", STRANGER)
     with pytest.raises(RuntimeError, match="downloaded bytes have sha256"):
-        fetch_archived_artifact(f"s3://archive/{other_prefix}", str(tmp_path / "stage2"), credentials=credentials)
+        fetch_archived_artifact(f"s3://bucket/{other_prefix}", str(tmp_path / "stage2"), credentials=credentials)
     assert not (tmp_path / "stage2" / "iter_000301" / "model.pt").exists()
     assert not list((tmp_path / "stage2").rglob("*.part"))
 
@@ -963,7 +959,7 @@ def test_fetch_requires_every_committed_dcp_shard(
         pytest.fail("fetch must use the committed DCP inventory, never a live listing")
 
     monkeypatch.setattr(store, "list_objects_v2", unexpected_listing)
-    uri = f"s3://archive/{DESTINATION}"
+    uri = f"s3://bucket/{DESTINATION}"
     local = Path(fetch_archived_artifact(uri, str(tmp_path / "complete"), credentials=upload["credentials"]))
     loaded = {"weight": torch.empty_like(weights)}  # weight: [8]
     dcp.load(loaded, checkpoint_id=str(local / "model"))
@@ -1010,7 +1006,7 @@ def test_fetch_refuses_a_declaration_that_disagrees_with_the_native_manifest(
     store.plant(ARCHIVE_KEY, json.dumps(declaration).encode("utf-8"))
     stage = tmp_path / "stage"
     with pytest.raises(RuntimeError, match="inventory"):
-        fetch_archived_artifact(f"s3://archive/{DESTINATION}", str(stage), credentials=upload["credentials"])
+        fetch_archived_artifact(f"s3://bucket/{DESTINATION}", str(stage), credentials=upload["credentials"])
     assert not stage.exists()
 
 

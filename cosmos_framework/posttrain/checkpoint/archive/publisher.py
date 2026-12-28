@@ -326,7 +326,8 @@ def archive_checkpoint(
 ) -> None:
     """Archive a full checkpoint, optionally with a validation-complete trainer override.
 
-    The full-checkpoint generation contract avoids hashing bulk model and optimizer state.
+    The full-checkpoint generation contract avoids hashing bulk model and optimizer state but uploads every
+    object, and the local ``.uploaded`` marker -- the completion marker retention trusts -- is written last.
     Validation overrides carry digests and commit last through the existing transactional transport.
     The marker describes archived override bytes, not the pending local trainer state. Failure is
     always raised; the training caller owns the best-effort versus strict transaction policy.
@@ -352,7 +353,9 @@ def archive_checkpoint(
             commit_path=manifest_name,
         )
     else:
-        object_store.upload_prefix(iter_dir, upload["bucket"], destination, credentials=credentials)
+        # Every object is written, never skipped for a same-size one already there: that one may be another
+        # run's or an older attempt's bytes, and the marker below would then vouch for them.
+        object_store.upload_prefix(iter_dir, upload["bucket"], destination, credentials=credentials, overwrite=True)
     files: dict[str, dict[str, Any]] = {
         relative: {"size": size, "sha256": None} for relative, size in payload_inventory(iter_dir).items()
     }

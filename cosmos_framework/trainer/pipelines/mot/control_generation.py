@@ -47,10 +47,13 @@ _NO_CONTROL_KEEP_LAST = (
 _NO_CONTROL_KEEP_LAST_LIDAR = ("raw_state_lidar", "x0_tokens_lidar")
 _NO_CONTROL_PASSTHROUGH = (
     "rotary_cape_poses_per_sample",
+    "camera_pose_sets",
     "batch_size",
     "is_image_batch",
     "fps_vision",
     "fps_lidar",
+    "action_stream_views",
+    "num_views_per_action_item",
     "raw_state_action",
     "x0_tokens_action",
     "action_domain_id",

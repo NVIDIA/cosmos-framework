@@ -194,33 +194,12 @@ See [offline packing](reasoner_offline_packing.md).
 A vLLM server loads `preprocessor_config.json` and `video_preprocessor_config.json` from the Hugging Face export. To
 serve the model as it was trained, the export must carry the preset.
 
-`convert_checkpoint.py --model <dir>` copies every file of a local `<dir>` into the export before it writes the
-converted weights, `*.safetensors` included. So give it a metadata-only dir, and keep `Qwen/Qwen3-VL` and `A3B` in
-its path: the converter renames the weights and fuses the MoE experts into the Hugging Face layout only when `--model`
-contains both (or `A22B`). Without them, the export keeps the training checkpoint's weight names and unfused experts,
-which Hugging Face and vLLM do not recognize.
-
-```bash
-META=/abs/path/to/Qwen/Qwen3-VL-30B-A3B-Instruct-k3nocap4fps-metadata   # keep Qwen/Qwen3-VL and A3B in the path
-mkdir -p "$(dirname "$META")"
-mkdir "$META"
-for f in "$BASE"/*; do
-  case "${f##*/}" in
-    *.safetensors|*.safetensors.index.json|preprocessor_config.json|video_preprocessor_config.json) ;;
-    *) [ -f "$f" ] && cp -L "$f" "$META/" ;;
-  esac
-done
-cp "$PRESET"/*.json "$META/"
-python -m cosmos_framework.tools.reasoner.convert_checkpoint \
-  --checkpoint_path <run>/checkpoints/iter_<N>/model --model "$META" --output_dir <export dir> \
-  --remove_model_prefix --dtype bfloat16 --tokenizer_credential "" --tokenizer_bucket ""
-```
-
-The server applies the export's pixel bounds to every request. `deploy_endpoint.py` hands vLLM every frame
-(`video_backend: opencv, num_frames: -1, fps: -1`), so vLLM's Qwen3-VL processor also applies the saved `fps`,
-`min_frames` and `max_frames`; add no loader `fps` there. A plain `vllm serve` uses vLLM's own Qwen3-VL loader, which
-ignores the saved frame rule: pass the preset's rate, `--media-io-kwargs '{"video": {"fps": 4}}'` for K3 no-cap 4 fps
-or `8` for K3-mirror. Its hard 768-frame cap still applies, to videos over 192 s at 4 fps and over 96 s at 8 fps.
+For supported public Reasoner configurations, follow the
+[checkpoint export steps](reasoner_packed_training.md#shared-chat-template-and-checkpoint-export).
+For a custom Qwen3-VL checkpoint, supply a compatible model directory and
+verify both processor files against the training preset before launching a
+server. Configure the video loader to use the training frame rate. A model
+with different preprocessing limits is not a comparable evaluation target.
 
 ### 5. Evaluate
 
@@ -284,8 +263,7 @@ E3 (suggested):
 - **`presence_penalty`:** the SOP's `null` is the unset default. Leave it out: BenchService rejects an explicit null.
 - **Seed:** use the same seed for every compared model. A single sampled run is noisier than a greedy one, about 1.3
   points on MMSIVideoBench's 1,106 questions.
-- **Context:** E3's endpoint must hold the input plus 131,072 output tokens. Serve it with `--max_model_len 262144`;
-  `deploy_endpoint.py` defaults to 65,536.
+- **Context:** E3's endpoint must hold the input plus 131,072 output tokens. Check the context limit on the serving endpoint.
 - **Timeout:** replies stream, so `timeout` doesn't cap a 131,072-token reply.
 - **Direct requests:** in a request to a vLLM server, put the same `logit_bias` in the request body.
 

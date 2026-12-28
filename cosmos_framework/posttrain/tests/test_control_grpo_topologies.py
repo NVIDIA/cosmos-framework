@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """End-to-end: the B.1 GRPO loop over real components, tiny model, local backend.
 
 Synthetic variance reward (by completion length parity) guarantees nonzero advantage
@@ -266,7 +265,7 @@ def test_grid_form_b_two_groups_runs_two_steps_cpu():
 # ---------------------------------------------------------------------------
 # Weight-sync exact-value proofs (opt-in weight_sync=True). Only the trainer is
 # seeded; the pre-sync inequality guards a vacuous pass. See comm/weight_transfer.py
-# and operator-provided multinode documentation.
+# and docs/howto/multinode.md.
 # ---------------------------------------------------------------------------
 
 
@@ -285,7 +284,7 @@ def _setup_trainer_cuda():
     return d
 
 
-# NOTE: role naming follows this package's convention — the ROLLOUT WG is "rollout" and the
+
 # TRAINER/learner WG is "policy" (matches _setup_rollout / _setup_trainer keys above).
 
 

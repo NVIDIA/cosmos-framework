@@ -5,7 +5,7 @@
 import os
 from pathlib import Path
 
-from cosmos_framework.utils.lazy_config import LazyCall as L
+from cosmos_framework.configs.core import LazyCall as L
 from cosmos_framework.posttrain.config.config import build_root
 from cosmos_framework.posttrain.config.config_joint_ppo import PosttrainJointPPOConfig
 from cosmos_framework.posttrain.embodied.sims.libero.config import LiberoConfig

@@ -20,10 +20,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from math import isclose, isfinite
 from numbers import Real
+from typing import TYPE_CHECKING
 
 from cosmos_framework.posttrain.algorithm.annotators.advantage import (
     GROUP_REWARD_MEAN,
     GROUP_REWARD_SPREAD,
+    advantage_to_tokens,
     is_informative,
 )
 from cosmos_framework.posttrain.algorithm.reward import RewardContractError
@@ -39,6 +41,9 @@ from cosmos_framework.posttrain.schema.metrics import (
     finalize_metric_report,
     merge_metric_reports,
 )
+
+if TYPE_CHECKING:
+    import torch
 
 
 @dataclass(frozen=True)
@@ -75,6 +80,7 @@ class RewardBatchStats:
     advantage_moments: Moments | None = None
     provider_report: MetricReport = field(default_factory=dict)
     provider_provenance: tuple[tuple[str, str], ...] = ()
+    score_s: float | None = None
 
     @staticmethod
     def _completion_length(trajectory: Trajectory) -> int | None:
@@ -174,6 +180,8 @@ class RewardBatchStats:
             report["rollout/completion_length"] = MetricContribution.moments(self.completion_length_moments)
         if self.advantage_moments is not None:
             report["rollout/advantage"] = MetricContribution.moments(self.advantage_moments)
+        if self.score_s is not None:
+            report["timer/reward_score_max_s"] = MetricContribution.maximum(self.score_s)
         return merge_metric_reports([report, self.provider_report])
 
     def metrics(self) -> FinalMetricReport:
@@ -270,6 +278,7 @@ class RewardBatchStats:
             advantage_moments=advantage_moments,
             provider_report=merge_metric_reports([report.provider_report for report in reports]),
             provider_provenance=_merge_provider_provenance([report.provider_provenance for report in reports]),
+            score_s=max((report.score_s for report in reports if report.score_s is not None), default=None),
         )
 
 
@@ -336,12 +345,51 @@ def _preview(traj: Trajectory, reward: float) -> RewardSamplePreview:
     )
 
 
+def _advantage_moments(trajectory: Trajectory, advantage: float | torch.Tensor, completion_length: int) -> Moments:
+    """Per-token moments of one trajectory's advantage without one Python float per token.
+
+    A scalar (or a one-element tensor, read through ``float()`` as before) is a constant block over
+    the completion tokens. A per-token tensor (``schema.trajectory.Transition``) is expanded and
+    width-checked by ``advantage_to_tokens``, the shared scalar/per-token expansion, and reduced in
+    float64. Duck-typed on ``numel`` so this module stays importable without torch.
+    """
+    numel = getattr(advantage, "numel", None)
+    if callable(numel) and numel() != 1:
+        import torch  # deferred: only a per-token tensor, which already needs torch, reaches here
+
+        try:
+            values = advantage_to_tokens(
+                advantage, completion_length, device=torch.device("cpu"), dtype=torch.float64
+            ).detach()
+        except ValueError as exc:
+            raise RewardContractError(f"GRPO rollout diagnostics on trajectory {trajectory.id!r}: {exc}") from exc
+        if not bool(values.isfinite().all()):
+            raise RewardContractError(
+                f"GRPO rollout diagnostics need a finite per-token advantage on trajectory {trajectory.id!r}"
+            )
+        if not completion_length:
+            return Moments.empty()
+        lo, hi = float(values.min()), float(values.max())
+        mean = min(max(float(values.mean()), lo), hi)  # rounding stays in bounds
+        m2 = float(((values - mean) ** 2).sum())
+        return Moments(count=completion_length, mean=mean, m2=m2, minimum=lo, maximum=hi)
+    value = float(advantage)
+    if not isfinite(value):
+        raise RewardContractError(
+            f"GRPO rollout diagnostics need a finite first-transition advantage on trajectory {trajectory.id!r}"
+        )
+    if not completion_length:
+        return Moments.empty()
+    return Moments(count=completion_length, mean=value, m2=0.0, minimum=value, maximum=value)
+
+
 def reward_batch_stats(
     scored: list[Trajectory],
     max_previews: int = 2,
     *,
     provider_report: MetricReport | None = None,
     provider_provenance: Sequence[tuple[str, str]] = (),
+    score_s: float | None = None,
 ) -> RewardBatchStats:
     """Validate and summarize a group-preserving scored batch at the reward boundary.
 
@@ -365,8 +413,13 @@ def reward_batch_stats(
     grouped: dict[str, list[tuple[Trajectory, float, float, float]]] = {}
     rewards: list[float] = []
     completion_lengths: list[float] = []
-    token_advantages: list[float] = []
+    token_advantages: list[Moments] = []
     token_metrics_available = True
+    advantage_presence = {
+        trajectory.transitions[0].advantage is not None for trajectory in scored if trajectory.transitions
+    }
+    if len(advantage_presence) > 1:
+        raise RewardContractError("reward report cannot mix present and missing advantages")
     previews: list[RewardSamplePreview] = []
     for traj in scored:
         reward = _terminal_reward(traj)
@@ -385,11 +438,10 @@ def reward_batch_stats(
         else:
             completion_lengths.append(float(completion_length))
             advantage = traj.transitions[0].advantage
-            if advantage is None or not isfinite(float(advantage)):
-                raise RewardContractError(
-                    f"GRPO rollout diagnostics need a finite first-transition advantage on trajectory {traj.id!r}"
-                )
-            token_advantages.extend([float(advantage)] * completion_length)
+            # Binary outcome objectives do not invent GRPO advantages. Their
+            # completion lengths and reward facts remain reportable independently.
+            if advantage is not None:
+                token_advantages.append(_advantage_moments(traj, advantage, completion_length))
         if len(previews) < max_previews:
             previews.append(_preview(traj, reward))
 
@@ -418,7 +470,9 @@ def reward_batch_stats(
 
     reward_moments = Moments.from_values(rewards)
     completion_length_moments = Moments.from_values(completion_lengths) if token_metrics_available else None
-    advantage_moments = Moments.from_values(token_advantages) if token_metrics_available and token_advantages else None
+    advantage_moments = Moments.merge_many(token_advantages) if token_metrics_available else None
+    if advantage_moments is not None and not advantage_moments.count:
+        advantage_moments = None
     assert reward_moments.minimum is not None and reward_moments.maximum is not None
     return RewardBatchStats(
         trajectories=reward_moments.count,
@@ -436,6 +490,7 @@ def reward_batch_stats(
         advantage_moments=advantage_moments,
         provider_report={} if provider_report is None else provider_report,
         provider_provenance=tuple(provider_provenance),
+        score_s=score_s,
     )
 
 

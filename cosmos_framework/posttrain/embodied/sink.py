@@ -8,36 +8,46 @@ trajectory away. Collection needs every frame. This is the seam where that diffe
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any, Mapping, Protocol, Sequence
 
 from cosmos_framework.posttrain.embodied.unit import EpisodeKey, Outcome
 from cosmos_framework.posttrain.schema.trajectory import ObsBundle, Transition
 
-# ── the v1 episode-package contract ─────────────────────────────────────────
+# ── the episode-package contract ────────────────────────────────────────────
 #
-# Defined HERE, in the core, and imported by both the writer (``sinks/package.py``) and the
-# checker (``reconcile.py``) -- BOTH of which are on an archive branch and not in this series, so this
-# constant has no second reader in this tree yet. It lived in both, which is a contract
-# duplicated between a
-# producer and its gate: add a camera and the writer emits six files while the reconciler
-# still demands five, so every package in the campaign is quarantined for "unexpected entry"
-# -- a clean-looking structural error with no hint that the two lists disagree.
-#
-# The layering allows only this direction. A backend may import the core; the core may not
-# import a backend, or it stops loading in the venvs that have no simulator.
+# Defined in the core so the writer (``sinks/package.py``) and every reader derive the file
+# set from one rule. A package records the cameras its embodiment declares, so the file set is
+# a function of those names rather than a fixed list.
 
-#: The three camera streams, in the order ``to_record_view`` names them.
-CAMERA_FILES = ("head.mp4", "left_wrist.mp4", "right_wrist.mp4")
+#: Record-view entries that are not camera streams (see ``embodiment.to_record_view``).
+RECORD_ARRAYS = ("state61", "raw_proprio", "robot2cam")
 
-#: Every file a published package must contain, besides its markers.
-REQUIRED_FILES = ("episode.json", "frames.npz") + CAMERA_FILES
+
+def package_files(cameras: Sequence[str]) -> tuple[str, ...]:
+    """Every payload file a published package of ``cameras`` contains, besides its markers."""
+    return ("episode.json", "frames.npz", *(f"{camera}.mp4" for camera in cameras))
+
+
+_UNSAFE_COMPONENT = re.compile(r"^[._]|[/\\\x00]")
+
+
+def path_component(name: str, what: str) -> str:
+    """Return ``name`` if it can be one file or directory name under a campaign root.
+
+    Task and camera names become paths. A separator or ``..`` would escape the root, and a
+    leading ``.`` or ``_`` could collide with the root's own entries (``_tmp``, ``_work``).
+    """
+    if not name or _UNSAFE_COMPONENT.search(name):
+        raise ValueError(f"{what} {name!r} is not a safe path component")
+    return name
 
 
 def package_id_for(key: EpisodeKey) -> str:
     """Directory name for an episode. Derived from identity ALONE.
 
-    In the core, with ``REQUIRED_FILES``, because three components now agree on it: the
+    In the core, with :func:`package_files`, because three components now agree on it: the
     writer names the directory, the reconciler files it under that name, and the census
     turns a planned :class:`EpisodeKey` back into the path where its marker would be. The
     third one is what moved it here -- a census that re-derived the format would be a second
@@ -48,7 +58,7 @@ def package_id_for(key: EpisodeKey) -> str:
     the id, so the format is free -- and making it content-derived is what turns
     ``already_landed`` into a ``stat()`` instead of a ledger lookup.
     """
-    return f"{key.task}_i{key.instance:04d}_s{key.seed}_a{key.attempt}"
+    return f"{path_component(key.task, 'task')}_i{key.instance:04d}_s{key.seed}_a{key.attempt}"
 
 
 def sha256_file(path: str, chunk: int = 1 << 20) -> str:

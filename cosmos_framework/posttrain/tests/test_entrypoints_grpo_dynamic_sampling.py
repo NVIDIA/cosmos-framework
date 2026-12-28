@@ -19,6 +19,7 @@ import pytest
 from cosmos_framework.posttrain.algorithm.annotators.advantage import group_relative
 from cosmos_framework.posttrain.control import ExperienceBuffer
 from cosmos_framework.posttrain.schema import FINAL_REWARD_KEY, ObsBundle, Status, Trajectory, Transition
+from cosmos_framework.posttrain.tests.helpers.entry_loop import ServiceControlProbe
 from cosmos_framework.posttrain.tests.helpers.entry_loop import loop_config as _config
 from cosmos_framework.posttrain.tests.helpers.entry_loop import mock_loop_env as _mock_env
 from cosmos_framework.posttrain.utils.batch_stats import IdleRewardReport, RewardBatchStats, reward_batch_stats
@@ -199,7 +200,7 @@ def _setup(
     policy.shared_weight_identity = lambda: None
     units = {
         "data": SimpleNamespace(get_samples=get_samples),
-        "rollout": SimpleNamespace(  # no discard sink: dropped draws must never reach a bulk consumer
+        "rollout": ServiceControlProbe(  # no discard sink: dropped draws must never reach a bulk consumer
             generate=generate,
             dispatch_widths=dispatch_widths,
             prepare_weight_version=lambda _step, _identity: None,

@@ -70,6 +70,7 @@ def test_compile_schema_preserves_complete_serialized_defaults() -> None:
         "ar_post_saturation_mode": "default",
         "max_autotune_pointwise": False,
         "coordinate_descent_tuning": False,
+        "emulate_precision_casts": False,
     }
 
 

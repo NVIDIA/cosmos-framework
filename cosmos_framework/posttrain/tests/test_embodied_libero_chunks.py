@@ -30,22 +30,29 @@ class CountingPhysics:
 
 
 @pytest.mark.parametrize(
-    "start,success_at,executed,success,truncated",
+    "profile,start,success_at,executed,success,truncated",
     [
-        (0, 3, 3, True, False),
-        (719, None, 1, False, True),
-        (719, 720, 1, True, False),
+        ("default", 0, 3, 3, True, False),
+        ("default", 719, None, 1, False, True),
+        ("default", 719, 720, 1, True, False),
+        ("cosmos_libero10_sft", 0, 3, 3, True, False),
+        ("cosmos_libero10_sft", 500, None, 10, False, True),
+        ("cosmos_libero10_sft", 509, 510, 1, True, False),
     ],
 )
 def test_chunk_stops_at_success_or_budget_and_keeps_pre_reset_observation(
-    monkeypatch, start, success_at, executed, success, truncated
+    monkeypatch, profile, start, success_at, executed, success, truncated
 ):
     # Unit-only state injection controls the boundary; GPU tests establish full sessions through the registry.
     session = object.__new__(LiberoChunkSession)
     physics = CountingPhysics(start, success_at)
     session.n_lanes, session.lane_offset, session.session_id = 1, 0, "unit"
-    session.suite, session.execution_horizon, session.max_steps = "libero_10", 8, 720
-    session._protocol = execution_protocol(session.suite)
+    session.suite = "libero_10"
+    session._protocol = execution_protocol(session.suite, profile)
+    session.execution_horizon, session.max_steps = (
+        session._protocol.execution_horizon,
+        session._protocol.max_episode_steps,
+    )
     session._success_once = [False]
     session._closed, session._auto_reset = False, True
     session._envs, session._steps, session._decisions = [physics], [start], [0]
@@ -61,15 +68,20 @@ def test_chunk_stops_at_success_or_budget_and_keeps_pre_reset_observation(
         session._observations[lane] = {"steps": 0}
 
     monkeypatch.setattr(session, "_reset", reset)
-    action = np.zeros((8, 7), dtype=np.float32)
-    action[:, -1] = [0.0, 0.49, 0.5, 0.51, 1.0, -1.0, 2.0, 0.25]
+    action = np.zeros((session.execution_horizon, 7), dtype=np.float32)
+    action[:, -1] = np.resize([0.0, 0.49, 0.5, 0.51, 1.0, -1.0, 2.0, 0.25], session.execution_horizon)
     result = session.step_chunk([action])[0]
     assert len(physics.commands) == len(result.rewards) == result.action.shape[0] == executed
     assert result.terminated is success and result.truncated is truncated
     assert result.next_observation["steps"] == start + executed
     assert result.observation["steps"] == 0
     assert result.episode["steps"] == start + executed
-    np.testing.assert_array_equal(np.stack(physics.commands)[:, -1], np.array([1, 1, 0, -1, -1, 1, -1, 1])[:executed])
+    expected_gripper = (
+        np.array([1, 1, 0, -1, -1, 1, -1, 1])
+        if profile == "default"
+        else np.array([1, 0.02, 0, -0.02, -1, 1, -1, 0.5] * 2)
+    )
+    np.testing.assert_allclose(np.stack(physics.commands)[:, -1], expected_gripper[:executed], atol=1e-6)
 
 
 def test_runtime_preflight_rejects_dependency_and_source_drift(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

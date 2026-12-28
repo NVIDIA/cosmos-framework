@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 """Complete stateless original raw-batch sampling and noise regressions."""
 
+from collections.abc import Iterator
 from datetime import timedelta
 from pathlib import Path
 from types import MethodType, SimpleNamespace
@@ -12,15 +13,30 @@ import numpy as np
 import pytest
 import torch
 
+from cosmos_framework.configs.base.defaults.multiview_attention import MultiviewAttentionConfig
 from cosmos_framework.data.generator.conditioning.data_and_condition import GenerationDataClean
 from cosmos_framework.data.sequence_packing import SequencePlan
+from cosmos_framework.generation.diffusion.solvers.fixed_step import FixedStepSampler
 from cosmos_framework.inference.sampling.velocity_postprocess import VelocityPostprocess
 from cosmos_framework.runtime.device import arch_invariant_rand
+from cosmos_framework.trainer.pipelines.mot import executor as executor_module
 from cosmos_framework.trainer.pipelines.mot.executor import (
     MoTPipelineExecutor,
     _any_dp_shard_rank_needs_guidance_path,
 )
 from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline
+
+
+@pytest.fixture
+def single_rank_world() -> Iterator[torch.distributed.ProcessGroup]:
+    """A one-rank Gloo default group, so ``torch.distributed.group.WORLD`` exists; tests stub its collectives."""
+    torch.distributed.init_process_group("gloo", store=torch.distributed.HashStore(), rank=0, world_size=1)
+    try:
+        world = torch.distributed.group.WORLD
+        assert world is not None
+        yield world
+    finally:
+        torch.distributed.destroy_process_group()
 
 
 @pytest.mark.L0
@@ -131,18 +147,25 @@ def test_control_guidance_schedule_checked_before_forward(tmp_path: Path, extra_
 @pytest.mark.CPU
 @pytest.mark.parametrize("guidance", [1.0, 2.0])
 @pytest.mark.parametrize("mode", ["sequential", "batched", "transfer"])
-@pytest.mark.parametrize("padding_steps", [0, 2])
+@pytest.mark.parametrize(("padding_steps", "peer_group"), [(0, None), (2, "dp_shard"), (2, "ep")])
 @pytest.mark.parametrize("vision_layout", ["single", "transfer"])
 @pytest.mark.parametrize("condition_frames", [[0], [0, 1, 2]])
 def test_sampler_registers_executed_branches_and_explicit_steps(
     guidance: float,
     mode: str,
     padding_steps: int,
+    peer_group: str | None,
     vision_layout: str,
     condition_frames: list[int],
     monkeypatch: pytest.MonkeyPatch,
+    single_rank_world: torch.distributed.ProcessGroup,
 ) -> None:
-    """Exercise the real sampler orchestration through text/control interval boundaries."""
+    """Exercise the real sampler orchestration through text/control interval boundaries.
+
+    With padding, the peer that needs text CFG and more steps shares this rank's FSDP shard group or,
+    with EP, only some of its groups; with EP every alignment runs over every rank, and either way this
+    rank must follow the peer's schedule.
+    """
     latent = torch.zeros(1, 1, 3, 1, 1)  # [1,C,T,H,W]
     vision = [latent] if vision_layout == "single" else [latent + view for view in range(3)]
     noise = [torch.cat([view.flatten() for view in vision])]  # list[[D]]
@@ -167,20 +190,29 @@ def test_sampler_registers_executed_branches_and_explicit_steps(
     parallel_dims = None
     if padding_steps:
         # A peer needs text CFG throughout and has more sampler steps than this rank.
-        shard_mesh = MagicMock()
-        shard_mesh.size.return_value = 2
-        parallel_dims = SimpleNamespace(cp_enabled=False, cfgp_enabled=False, dp_shard_mesh=shard_mesh)
+        if peer_group == "dp_shard":
+            shard_mesh = MagicMock()
+            shard_mesh.size.return_value = 2
+            parallel_dims = SimpleNamespace(
+                cp_enabled=False, cfgp_enabled=False, ep_enabled=False, dp_shard_mesh=shard_mesh
+            )
+        else:
+            parallel_dims = SimpleNamespace(
+                cp_enabled=False, cfgp_enabled=False, ep_enabled=True, dp_shard_mesh=None, moe_mesh={"ep": MagicMock()}
+            )
         monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
 
-        def align_with_peer(value: torch.Tensor, **kwargs: Any) -> None:  # value: [1]
-            del kwargs
-            if value.dtype == torch.int32 and value.item() == len(timesteps):
-                value.fill_(len(timesteps) + padding_steps)  # [1]
+        aligned_groups: list[Any] = []
+
+        def align_with_peer(value: torch.Tensor, **kwargs: Any) -> None:  # value: [1] or [2] (steps, -steps)
+            aligned_groups.append(kwargs["group"])
+            if value.dtype == torch.int32 and value[0].item() == len(timesteps):
+                value[0] = len(timesteps) + padding_steps  # the peer's larger step count
 
         def gather_schedules(
             gathered: list[torch.Tensor], schedule: torch.Tensor, **kwargs: Any
         ) -> None:  # gathered: list[[2]], schedule: [2]
-            del kwargs
+            aligned_groups.append(kwargs["group"])
             gathered[0].copy_(schedule)  # [2]
             gathered[1].copy_(schedule)  # [2]
             gathered[1][0] = 1  # [] — the peer always needs text guidance.
@@ -296,6 +328,223 @@ def test_sampler_registers_executed_branches_and_explicit_steps(
     ]
     precision.reset.assert_called_once()
     assert precision.set_base_precision.call_count == int(padding_steps > 0)
+    if peer_group == "ep":
+        assert aligned_groups and all(group is single_rank_world for group in aligned_groups)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_an_ep_peer_vetoes_text_kv_reuse(
+    monkeypatch: pytest.MonkeyPatch, single_rank_world: torch.distributed.ProcessGroup
+) -> None:
+    """An EP group can span several shard groups (e.g. dp_shard 2, ep 4): a locally eligible rank whose EP peer is
+    not eligible must not cache the text K/V, or it would skip MoE dispatches its EP peers issue. With EP the
+    eligibility is agreed over every rank."""
+    latent = torch.zeros(1, 1, 3, 1, 1)  # [1,C,T,H,W]
+    noise = [latent.flatten()]  # list[[D]]
+    clean = GenerationDataClean(batch_size=1, is_image_batch=False, x0_tokens_vision=[latent])
+    plans = [SequencePlan(has_text=True, has_vision=True, condition_frame_indexes_vision=[0])]
+    cond_tokens, uncond_tokens = [[1]], [[0]]
+    world = single_rank_world
+    reductions: list[tuple[Any, Any, list[int]]] = []
+
+    def all_reduce(value: torch.Tensor, *, op: Any, group: Any) -> None:  # value: [1] or [2]
+        reductions.append((op, group, value.tolist()))
+        if group is world and op == torch.distributed.ReduceOp.MIN:
+            value.zero_()  # [1]: an EP peer is not eligible
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    install = MagicMock(side_effect=AssertionError("text K/V cache installed despite an EP peer's veto"))
+    monkeypatch.setattr(
+        "cosmos_framework.trainer.pipelines.mot.executor.install_inference_memory_attention_dispatch",
+        install,
+    )
+
+    def sample(
+        velocity_fn: Callable[[list[torch.Tensor], torch.Tensor], list[torch.Tensor]],
+        initial_noise: list[torch.Tensor],  # list[[D]]
+        **kwargs: Any,
+    ) -> list[torch.Tensor]:  # list[[D]]
+        del velocity_fn, kwargs
+        return initial_noise
+
+    model = cast(
+        Any,
+        SimpleNamespace(
+            parallel_dims=SimpleNamespace(cp_enabled=False, cfgp_enabled=False, ep_enabled=True, dp_shard_mesh=None),
+            tensor_kwargs={"device": "cpu"},
+            config=SimpleNamespace(
+                rectified_flow_inference_config=SimpleNamespace(scheduler_type="unipc"),
+                rectified_flow_training_config=SimpleNamespace(independent_action_schedule=False),
+                sound_gen=False,
+            ),
+            net=SimpleNamespace(_mixed_precision_runtime=MagicMock()),
+            _diffusion_cache=MagicMock(),
+            _component_offloader=MagicMock(),
+            _maybe_apply_prompt_upsampling=MagicMock(side_effect=lambda batch, **kwargs: batch),
+            _prepare_inference_data=MagicMock(
+                return_value=(plans, clean, cond_tokens, uncond_tokens, noise, None, None, False)
+            ),
+            _duplicate_gen_data_clean=MagicMock(return_value=clean),
+            _can_reuse_inference_pack_templates=MagicMock(return_value=False),
+            _can_reuse_inference_text_kv=MagicMock(return_value=True),
+            _get_velocity=MagicMock(),
+        ),
+    )
+    model.pipeline = model
+    monkeypatch.setattr(
+        "cosmos_framework.trainer.pipelines.mot.executor._maybe_apply_prompt_upsampling",
+        lambda pipeline, *args, **kwargs: pipeline._maybe_apply_prompt_upsampling(*args, **kwargs),
+    )
+    model._run_classifier_free_guidance = MethodType(MoTPipelineExecutor._run_classifier_free_guidance, model)
+    model._action_inference_schedule = MethodType(MoTPipelineExecutor._action_inference_schedule, model)
+    MoTPipelineExecutor.generate_samples_from_batch(model, {}, sampler=sample, seed=[0], num_steps=1, guidance=1.0)
+
+    # Batched-CFG eligibility (not requested), text K/V eligibility, then the step count and its negation.
+    assert reductions == [
+        (torch.distributed.ReduceOp.MIN, world, [0]),
+        (torch.distributed.ReduceOp.MIN, world, [1]),
+        (torch.distributed.ReduceOp.MAX, world, [1, -1]),
+    ]
+    install.assert_not_called()
+
+
+def _sampling_executor(parallel_dims: Any) -> Any:
+    """A stand-in executor whose ``generate_samples_from_batch`` runs the real alignment and sampler loop."""
+    latent = torch.zeros(1, 1, 3, 1, 1)  # [1,C,T,H,W]
+    noise = [latent.flatten()]  # list[[D]]
+    clean = GenerationDataClean(batch_size=1, is_image_batch=False, x0_tokens_vision=[latent])
+    plans = [SequencePlan(has_text=True, has_vision=True, condition_frame_indexes_vision=[0])]
+    model = cast(
+        Any,
+        SimpleNamespace(
+            parallel_dims=parallel_dims,
+            tensor_kwargs={"device": "cpu"},
+            config=SimpleNamespace(
+                rectified_flow_inference_config=SimpleNamespace(scheduler_type="unipc"),
+                rectified_flow_training_config=SimpleNamespace(independent_action_schedule=False),
+                sound_gen=False,
+            ),
+            net=SimpleNamespace(_mixed_precision_runtime=MagicMock()),
+            _diffusion_cache=MagicMock(),
+            _component_offloader=MagicMock(),
+            _maybe_apply_prompt_upsampling=MagicMock(side_effect=lambda batch, **kwargs: batch),
+            _prepare_inference_data=MagicMock(return_value=(plans, clean, [[1]], [[0]], noise, None, None, False)),
+            _duplicate_gen_data_clean=MagicMock(return_value=clean),
+            _can_reuse_inference_pack_templates=MagicMock(return_value=False),
+            _can_reuse_inference_text_kv=MagicMock(return_value=False),
+            _get_velocity=MagicMock(side_effect=lambda **kwargs: [torch.zeros_like(noise[0])]),
+        ),
+    )
+    model.pipeline = model
+    model._run_classifier_free_guidance = MethodType(MoTPipelineExecutor._run_classifier_free_guidance, model)
+    model._action_inference_schedule = MethodType(MoTPipelineExecutor._action_inference_schedule, model)
+    return model
+
+
+def _run_layout_rank(
+    rank: int, rendezvous: str, world_size: int, dp_shard: int, ep: int, steps: list[int], guidance: list[float]
+) -> None:
+    """Sample with this rank's schedule; every rank must make as many model forwards as the longest one."""
+    torch.distributed.init_process_group(
+        "gloo", rank=rank, world_size=world_size, init_method=rendezvous, timeout=timedelta(seconds=60)
+    )
+    try:
+        # Dense FSDP shard groups and EP groups are consecutive blocks of ``dp_shard`` and ``ep`` ranks, as the
+        # meshes lay them out; every rank creates every group.
+        shard_groups = [
+            torch.distributed.new_group(list(range(start, start + dp_shard)))
+            for start in range(0, world_size, dp_shard)
+        ]
+        ep_groups = [torch.distributed.new_group(list(range(start, start + ep))) for start in range(0, world_size, ep)]
+        shard_mesh = MagicMock()
+        shard_mesh.size.return_value = dp_shard
+        shard_mesh.get_group.return_value = shard_groups[rank // dp_shard]
+        ep_mesh = MagicMock()
+        ep_mesh.get_group.return_value = ep_groups[rank // ep]
+        parallel_dims = SimpleNamespace(
+            cp_enabled=False, cfgp_enabled=False, ep_enabled=True, dp_shard_mesh=shard_mesh, moe_mesh={"ep": ep_mesh}
+        )
+        model = _sampling_executor(parallel_dims)
+        executor_module._maybe_apply_prompt_upsampling = (  # type: ignore[attr-defined]
+            lambda pipeline, *args, **kwargs: pipeline._maybe_apply_prompt_upsampling(*args, **kwargs)
+        )
+
+        def sample(
+            velocity_fn: Callable[[list[torch.Tensor], torch.Tensor], list[torch.Tensor]],
+            initial_noise: list[torch.Tensor],  # list[[D]]
+            **kwargs: Any,
+        ) -> list[torch.Tensor]:  # list[[D]]
+            for _ in range(kwargs["num_steps"]):
+                velocity_fn(initial_noise, torch.tensor([[0.5]]))  # list[[D]]
+            return initial_noise
+
+        MoTPipelineExecutor.generate_samples_from_batch(
+            model, {}, sampler=sample, seed=[0], num_steps=steps[rank], guidance=guidance[rank]
+        )
+        counts = [torch.zeros(1, dtype=torch.int64) for _ in range(world_size)]  # list[[1]]
+        torch.distributed.all_gather(counts, torch.tensor([model._get_velocity.call_count]))  # list[[1]]
+        # Guidance adds an unconditional forward per step, on every rank if any rank needs it.
+        forwards_per_step = 2 if max(guidance) > 1.0 else 1
+        assert [int(count) for count in counts] == [max(steps) * forwards_per_step] * world_size
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+@pytest.mark.L1
+@pytest.mark.CPU
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="CPU distributed test requires Gloo")
+@pytest.mark.parametrize(
+    ("world_size", "dp_shard", "ep", "steps", "guidance"),
+    [
+        # Dense groups {0,1},{2,3}, EP groups {0,1},{2,3}, expert-FSDP groups {0,2},{1,3}: only expert FSDP links
+        # the two halves, so they must agree on the step count and on guidance.
+        (4, 2, 2, [1, 1, 2, 2], [1.0] * 4),
+        (4, 2, 2, [2] * 4, [2.0, 1.0, 1.0, 1.0]),
+        # Dense groups of 3 and EP groups of 4 overlap without nesting: a shard-then-EP pass leaves dense peers
+        # 3-5 with [8, 4, 4].
+        (12, 3, 4, [8, 8, 8] + [4] * 9, [1.0] * 12),
+    ],
+    ids=["dp_shard2-ep2-steps", "dp_shard2-ep2-guidance", "dp_shard3-ep4-steps"],
+)
+def test_ep_layouts_agree_on_the_sampling_schedule(
+    tmp_path: Path, world_size: int, dp_shard: int, ep: int, steps: list[int], guidance: list[float]
+) -> None:
+    """With EP, every rank runs as many forwards as the longest schedule, whichever groups its peers share."""
+    torch.multiprocessing.spawn(
+        _run_layout_rank,
+        args=(f"file://{tmp_path / 'rendezvous'}", world_size, dp_shard, ep, steps, guidance),
+        nprocs=world_size,
+        join=True,
+    )
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_fixed_step_sampler_rejects_unequal_step_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """FixedStepSampler cannot pad (its steps come from ``t_list``), so unequal step counts fail before sampling."""
+    shard_mesh = MagicMock()
+    shard_mesh.size.return_value = 2
+    model = _sampling_executor(
+        SimpleNamespace(cp_enabled=False, cfgp_enabled=False, ep_enabled=False, dp_shard_mesh=shard_mesh)
+    )
+    monkeypatch.setattr(
+        "cosmos_framework.trainer.pipelines.mot.executor._maybe_apply_prompt_upsampling",
+        lambda pipeline, *args, **kwargs: pipeline._maybe_apply_prompt_upsampling(*args, **kwargs),
+    )
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+
+    def align_with_peer(value: torch.Tensor, **kwargs: Any) -> None:  # value: [1] or [2] (steps, -steps)
+        if value.dtype == torch.int32 and value.numel() == 2:
+            value[0] = 4  # a peer with a longer t_list
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", align_with_peer)
+    sampler = MagicMock(spec=FixedStepSampler)
+    sampler.t_list = [1.0, 0.5, 0.0]  # two steps
+    with pytest.raises(ValueError, match="cannot pad its schedule.*from 2 to 4 sampling steps"):
+        MoTPipelineExecutor.generate_samples_from_batch(model, {}, sampler=sampler, seed=[0], guidance=1.0)
+    sampler.assert_not_called()
 
 
 @pytest.mark.L0
@@ -387,7 +636,7 @@ def _inference_noise_fixture(
             input_video_key="video",
             input_image_key="images",
             input_caption_key="ai_caption",
-            config=SimpleNamespace(action_gen=False, sound_gen=False),
+            config=SimpleNamespace(action_gen=False, sound_gen=False, multiview_attention=MultiviewAttentionConfig()),
             tensor_kwargs_fp32={"dtype": torch.float32, "device": "cpu"},
             get_data_and_condition=MagicMock(return_value=clean),
             _release_inference_raw_vision=MagicMock(),

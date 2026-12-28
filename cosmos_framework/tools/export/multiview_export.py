@@ -20,8 +20,8 @@ from cosmos_framework.configs.base.defaults.multiview_attention import (
 from cosmos_framework.data.sequence_packing.common.spatial_patch import normalize_spatial_patch_hw
 from cosmos_framework.datasets.generator.multiview.camera_attributes import MADS_CAMERA_VIEW_MAPPING
 from cosmos_framework.inference.config.caption_layout import (
-    PER_VIEW_CAPTION_TASK_KEY,
-    PER_VIEW_CAPTIONS_KEY,
+    CAPTION_METADATA_KEYS,
+    GENERATION_GEOMETRY_CAPTIONS_KEY,
     separate_view_text_caption_streams,
 )
 from cosmos_framework.tools.export.export_config_utils import load_json_object
@@ -39,14 +39,18 @@ def _config_value(config: Any, key: str, default: Any = None) -> Any:
 
 
 def shared_slot_action_export_config(model_config: Any) -> dict[str, Any] | None:
-    network = _config_value(model_config, "network_config_kwargs")
-    streams = _config_value(network, "cam_uva_action_streams")
-    if streams is None or not _config_value(model_config, "action_gen", False):
+    if not _config_value(model_config, "action_gen", False):
         return None
-
-    layout = _config_value(streams, "projector_layout")
-    if layout != SHARED_SLOT_ACTION_PROJECTOR:
-        raise ValueError(f"Unsupported CAM UVA action projector layout {layout!r}.")
+    if _config_value(model_config, "action_io_projector_type") == SHARED_SLOT_ACTION_PROJECTOR:
+        streams = _config_value(model_config, "action_stream_projector")
+    else:
+        network = _config_value(model_config, "network_config_kwargs")
+        streams = _config_value(network, "cam_uva_action_streams")
+        if streams is None:
+            return None
+        layout = _config_value(streams, "projector_layout")
+        if layout != SHARED_SLOT_ACTION_PROJECTOR:
+            raise ValueError(f"Unsupported CAM UVA action projector layout {layout!r}.")
 
     # The source assigns stream IDs in this order; the JSON export must keep that ID ordering explicit.
     names = ("camera_pose", "gripper")
@@ -584,6 +588,9 @@ def carry_exported_caption_metadata(config_dict: dict[str, Any], exported_config
     has no layout to carry, and inventing ``False`` for it would claim knowledge the export does
     not have.
     """
-    for key in (PER_VIEW_CAPTIONS_KEY, PER_VIEW_CAPTION_TASK_KEY):
+    config_dict.pop(GENERATION_GEOMETRY_CAPTIONS_KEY, None)
+    for key in CAPTION_METADATA_KEYS:
         if key in exported_config:
             config_dict[key] = exported_config[key]
+
+

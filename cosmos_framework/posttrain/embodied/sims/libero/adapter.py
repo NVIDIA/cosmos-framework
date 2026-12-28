@@ -20,6 +20,35 @@ from cosmos_framework.posttrain.embodied.window import EvaluationEpisode, Window
 from cosmos_framework.posttrain.schema.metrics import WeightedMean
 
 
+def libero_simulator_spec(
+    *,
+    python: str,
+    suite: str,
+    execution_profile: str = DEFAULT_EXECUTION_PROFILE,
+    n_lanes: int = 1,
+    seed: int = 0,
+    lane_offset: int = 0,
+    train_manifest: str = "",
+) -> WindowSimulatorSpec:
+    """Build plugin-owned launch data for both standalone and training collectors."""
+    protocol = execution_protocol(suite, execution_profile)
+    return WindowSimulatorSpec(
+        name="libero",
+        embodiment="libero_sim",
+        python=python,
+        options={
+            "suite": suite,
+            "execution_profile": execution_profile,
+            "execution_horizon": protocol.execution_horizon,
+            "max_steps": protocol.max_episode_steps,
+            "n_lanes": n_lanes,
+            "seed": seed,
+            "lane_offset": lane_offset,
+            "train_manifest": train_manifest,
+        },
+    )
+
+
 class LiberoEnvironment:
     action_dim: int = 7
 
@@ -39,17 +68,14 @@ class LiberoEnvironment:
         self.config.validate_sources()
 
     def gateway_spec(self, *, replica: int, n_lanes: int, seed: int) -> WindowSimulatorSpec:
-        return WindowSimulatorSpec(
-            name="libero",
-            embodiment="libero_sim",
+        return libero_simulator_spec(
             python=self.config.sim_python,
-            options={
-                **self.config.simulator_options,
-                "seed": seed if self.config.suite == "libero_10" else 0,
-                "n_lanes": n_lanes,
-                "lane_offset": replica * n_lanes,
-                "train_manifest": self.config.train_manifest,
-            },
+            suite=self.config.suite,
+            execution_profile=self.config.execution_profile,
+            seed=seed if self.config.suite == "libero_10" else 0,
+            n_lanes=n_lanes,
+            lane_offset=replica * n_lanes,
+            train_manifest=self.config.train_manifest,
         )
 
     def training_seed(
@@ -100,12 +126,43 @@ def validated_episodes(
     manifest: LiberoManifest,
     *,
     execution_profile: str = DEFAULT_EXECUTION_PROFILE,
+    require_complete: bool = True,
 ) -> tuple[EvaluationEpisode, ...]:
-    """Check raw outcomes against the complete source inventory before generic aggregation."""
-    cases = [LiberoCase(row["task_id"], row["init_state_id"], manifest.suite) for row in episodes]
-    if len(set(cases)) != len(cases) or set(cases) != set(manifest.cases):
+    """Check raw outcomes against the complete source inventory before generic aggregation.
+
+    ``require_complete=False`` admits a duplicate-free subset of the manifest for smoke runs; every
+    per-episode check still applies, but the result is not a benchmark score.
+    """
+    expected_cases = manifest.cases
+    if not require_complete:
+        cases = [LiberoCase(row["task_id"], row["init_state_id"], manifest.suite) for row in episodes]
+        if not cases or not set(cases) <= set(manifest.cases):
+            raise ValueError("LIBERO evaluation inventory differs from its complete source manifest")
+        # Duplicates are kept out of the expected set so validated_case_episodes refuses them.
+        expected_cases = tuple(dict.fromkeys(cases))
+    return validated_case_episodes(episodes, expected_cases, execution_profile=execution_profile)
+
+
+def validated_case_episodes(
+    episodes: Sequence[Mapping[str, Any]],
+    expected_cases: Sequence[LiberoCase],
+    *,
+    execution_profile: str = DEFAULT_EXECUTION_PROFILE,
+) -> tuple[EvaluationEpisode, ...]:
+    """Validate an explicit evaluation shard, including standalone smoke subsets."""
+    if not expected_cases:
+        if episodes:
+            raise ValueError("LIBERO evaluation returned episodes for an empty shard")
+        return ()
+    suite = expected_cases[0].suite
+    if len(set(expected_cases)) != len(expected_cases) or any(case.suite != suite for case in expected_cases):
+        raise ValueError("LIBERO evaluation requires distinct cases from one suite")
+    if any(row.get("suite", suite) != suite for row in episodes):
+        raise ValueError("LIBERO evaluation returned another suite")
+    cases = [LiberoCase(row["task_id"], row["init_state_id"], suite) for row in episodes]
+    if len(set(cases)) != len(cases) or set(cases) != set(expected_cases):
         raise ValueError("LIBERO evaluation inventory differs from its complete source manifest")
-    protocol = execution_protocol(manifest.suite, execution_profile)
+    protocol = execution_protocol(suite, execution_profile)
     results = []
     for case, row in zip(cases, episodes, strict=True):
         minimum = 1 if protocol.stop_on_success else protocol.execution_horizon

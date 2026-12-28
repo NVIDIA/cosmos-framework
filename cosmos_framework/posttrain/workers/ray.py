@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """Ray backend — validates the Ray seam.
 
 Each ActorGroup bound by `bind_device_groups` becomes an R×K mesh with one `_Host` Ray actor per
@@ -29,6 +28,8 @@ Remaining substrate work is real async overlap and broader data-plane UCX/NCCL t
 from __future__ import annotations
 
 import atexit
+import dataclasses
+import gc
 import os
 import sys
 import time
@@ -39,18 +40,29 @@ from typing import Any, Callable
 import ray
 import torch
 
-from cosmos_framework.posttrain.comm.bulk import BulkStore, has_local_store, store_for
+from cosmos_framework.posttrain.comm.bulk import BulkRef, BulkStore, has_local_store, store_for
 from cosmos_framework.posttrain.comm.codec import collect_bulk_refs, materialize_payload, pack_payload
 from cosmos_framework.posttrain.comm.transfer.movers import LocalStoreMover
 from cosmos_framework.posttrain.roles.core.dispatch import resolve_fn
+from cosmos_framework.posttrain.schema import ObsBundle, Trajectory
 from cosmos_framework.posttrain.utils.profile import ProfileRecord
+from cosmos_framework.posttrain.utils.scalar import _PLAIN_SCALARS, is_plain_scalar_sequence
 from cosmos_framework.posttrain.workers.data_pool import (
     ConsumerDataPool,
     PoolSlice,
     ProducerDataPool,
     iter_pool_slices,
 )
-from cosmos_framework.posttrain.workers.worker_group import Dispatched, Handle, LocalPeerClient, LocalPeerRef
+from cosmos_framework.posttrain.workers.plan import RefList, SampleRef
+from cosmos_framework.posttrain.workers.token_batching import TokenBatchDescriptor, token_batch_plan
+from cosmos_framework.posttrain.workers.train_order import row_token_count, try_row_token_count
+from cosmos_framework.posttrain.workers.worker_group import (
+    Dispatched,
+    GridCellCall,
+    Handle,
+    LocalPeerClient,
+    LocalPeerRef,
+)
 
 # In-actor accessor for the injected placement dims (the set_mesh seam), read by the
 # model build (build_backbone) WITHOUT threading pdims through the no-arg setup_fn()
@@ -62,6 +74,37 @@ WEIGHT_FANOUT_TIMEOUT_S = 60.0
 _CUDA_UUID_V2_REQUIREMENT = "CUDA 11.4+ Driver API (Linux R470.42.01+)"
 #: Set in an actor whose peer GPUs are exposed, so `gpu_identity` accepts more than one visible device.
 PEER_GPUS_ENV = "POSTTRAIN_PEER_VISIBLE_GPUS"
+#: A shared directory a launch names for its actors' output (the agent launcher sets it per launch).
+WORKER_LOG_DIR_ENV = "POSTTRAIN_WORKER_LOG_DIR"
+
+
+def _redirect_worker_output() -> None:
+    """Point this actor process's stdout and stderr at its own file under ``POSTTRAIN_WORKER_LOG_DIR``.
+
+    Ray keeps a worker's output in its node-local session directory, which goes with the node's container, so a
+    dead worker's last words (a traceback, the NCCL watchdog) are lost with it. The file descriptors themselves are
+    redirected, so native writes land there too; what was written survives the process, a buffer a hard kill cuts
+    off does not. Unset, nothing changes. A directory that cannot take the file fails the actor here, before any
+    rendezvous or model build.
+    """
+    directory = os.environ.get(WORKER_LOG_DIR_ENV)
+    if not directory:
+        return
+    import socket
+
+    host = socket.gethostname()
+    fd = os.open(os.path.join(directory, f"{host}-{os.getpid()}.log"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.dup2(fd, 1)
+    os.dup2(fd, 2)
+    os.close(fd)
+    sys.stdout.reconfigure(line_buffering=True)
+    sys.stderr.reconfigure(line_buffering=True)
+    print(
+        f"[worker] host={host} pid={os.getpid()} CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES', '')} "
+        f"SLURM_JOB_ID={os.environ.get('SLURM_JOB_ID', '')} started={time.strftime('%Y-%m-%d %H:%M:%S')}"
+    )
 
 
 def _prepend_actor_pythonpath(paths: tuple[str, ...]) -> None:
@@ -204,6 +247,8 @@ class _BoundPeerClient(PeerClient):
         def get_result(ref: Any) -> Any:
             try:
                 value = ray.get(ref)
+                if isinstance(value, list) and value and isinstance(value[0], SampleRef):
+                    return list(ray.get([s.ref for s in value]))
                 return materialize_payload(value, self._owner._transport) if self._materialize else value
             except BaseException:
                 # Inputs consumed by the peer are already gone. Only this call's new staging
@@ -240,13 +285,25 @@ class RoutedWeightPeerClient:
         self._wg_name = wg_name
         self._timeout = float(timeout)
 
-    def _call_all(self, method: str, *args: Any, **kwargs: Any) -> None:
+    def call_async(self, method: str, *args: Any, **kwargs: Any) -> "_PeerFuture":
+        """Submit ``method`` to every target now; ``.result()`` waits for all of them to settle.
+
+        The overlapped weight pipeline needs this to keep a fan-out delivery in flight while it
+        gathers the next bucket. The bound counts from ``.result()``, not from submission.
+        """
         refs = {host.invoke.remote(self._wg_name, method, args, kwargs): cell for cell, host in self._targets}
+        return _PeerFuture(refs, getter=lambda pending_refs: self._settle(method, pending_refs))
+
+    def _call_all(self, method: str, *args: Any, **kwargs: Any) -> Any:
+        return self.call_async(method, *args, **kwargs).result()
+
+    def _settle(self, method: str, refs: dict[Any, tuple[int, int]]) -> Any:
         done, pending = ray.wait(list(refs), num_returns=len(refs), timeout=self._timeout)
         failures: list[tuple[tuple[int, int], BaseException]] = []
+        replies = []
         for ref in done:
             try:
-                ray.get(ref)
+                replies.append(ray.get(ref))
             except BaseException as error:  # noqa: BLE001 -- drain every completed target
                 failures.append((refs[ref], error))
         for ref in pending:
@@ -261,13 +318,17 @@ class RoutedWeightPeerClient:
             raise RuntimeError(
                 f"routed weight peer {method} failed on {len(failures)} target(s): {details}"
             ) from failures[0][1]
+        if method == "negotiate_weight_shards" and replies and all(reply == replies[0] for reply in replies):
+            # One staged payload can serve several replicas of the same TP rank. Mixed ranks
+            # negotiate the unchanged full-tensor path instead of sharing the wrong slice.
+            return replies[0]
 
     def __getattr__(self, method: str) -> Callable[..., None]:
         if method.startswith("__") and method.endswith("__"):
             raise AttributeError(method)
 
-        def _call(*args: Any, **kwargs: Any) -> None:
-            self._call_all(method, *args, **kwargs)
+        def _call(*args: Any, **kwargs: Any) -> Any:
+            return self._call_all(method, *args, **kwargs)
 
         return _call
 
@@ -392,6 +453,66 @@ class RayStoreMover:
         return tensor
 
 
+def _to_cpu(v: Any) -> Any:
+    if type(v) in _PLAIN_SCALARS:
+        return v
+    if isinstance(v, (BulkRef, PoolSlice)):
+        raise TypeError(f"driver_planned forbids {type(v).__name__}")
+    if isinstance(v, torch.Tensor):
+        return v.detach().cpu() if v.device.type != "cpu" else (v.detach() if v.requires_grad else v)
+    if isinstance(v, dict):
+        changed = False
+        out_dict: dict[Any, Any] = {}
+        for k, x in v.items():
+            nx = _to_cpu(x)
+            changed = changed or (nx is not x)
+            out_dict[k] = nx
+        return out_dict if changed else v
+    if isinstance(v, (list, tuple)):
+        if not v or is_plain_scalar_sequence(v):
+            return v
+        walked = [_to_cpu(x) for x in v]
+        if all(nx is x for nx, x in zip(walked, v)):
+            return v
+        if isinstance(v, tuple):
+            return type(v)(*walked) if hasattr(v, "_fields") else tuple(walked)
+        return walked
+    if dataclasses.is_dataclass(v) and not isinstance(v, type):
+        updates: dict[str, Any] = {}
+        for f in dataclasses.fields(v):
+            if f.init:
+                val = getattr(v, f.name)
+                nval = _to_cpu(val)
+                if nval is not val:
+                    updates[f.name] = nval
+        return dataclasses.replace(v, **updates) if updates else v
+    return v
+
+
+def _pack_samples(items: Any) -> list[SampleRef]:
+    """Publish each CPU-normalized sample into Plasma via ``ray.put`` and return lightweight ``SampleRef``s."""
+    out: list[SampleRef] = []
+    for item in items:
+        cpu_item = _to_cpu(item)
+        if isinstance(cpu_item, Trajectory):
+            out.append(
+                SampleRef(
+                    ref=ray.put(cpu_item),
+                    id=str(cpu_item.id),
+                    group_id=cpu_item.group_id,
+                    session=cpu_item.session,
+                    tokens=try_row_token_count(cpu_item),
+                )
+            )
+        elif isinstance(cpu_item, ObsBundle):
+            out.append(SampleRef(ref=ray.put(cpu_item), id=str(cpu_item.id)))
+        else:
+            raise TypeError(
+                f"driver_planned sample egress expected Trajectory or ObsBundle, got {type(cpu_item).__name__}"
+            )
+    return out
+
+
 def _resolve_dispatched(
     d: Dispatched,
     transport: Any,
@@ -448,6 +569,11 @@ def _resolve_dispatched(
     calls). Only the refcount differs, which is why `d.readers` (not a release) carries the
     correction (`readers = K_c / dp_world`, not `K_c`).
 
+    `d.completions` are awaited first and their values dropped: the follower lanes of each
+    context-parallel group this edge routes carry no data for it, but a follower that failed after
+    its role method returned (packing or retiring its output) fails this call instead of leaving
+    the leader's result to train on unobserved.
+
     `dp_rank`/`dp_world` are resolved by the CALLER (actor-side — `_Host.invoke`, which is where
     `ParallelDims` lives; the driver knows the cell `(r, k)` but does not own the model-mesh
     factorization). The default `(0, 1)` here is this FUNCTION's no-arg behavior
@@ -458,8 +584,8 @@ def _resolve_dispatched(
 
     Args:
         d: the `Dispatched` descriptor — carries producer `refs`, `op` (`one`/`reduce`/`split`),
-            adaptation `fn`, split `index`/`n`, `readers`, the `on_metadata` opt-in flag, and the
-            optional `select`/`select_kw` ingress-selection pair.
+            adaptation `fn`, split `index`/`n`, `readers`, the `on_metadata` opt-in flag, the
+            optional `select`/`select_kw` ingress-selection pair, and the `completions` to await.
         transport: the `Mover` (`RayStoreMover`/`LocalStoreMover`) used to materialize BulkRefs.
         materialize: True when the consuming WG computes on bulk ⇒ fetch payloads; else leave packed.
         releaser: `(dropped_refs, readers) -> None` release hook; required only when an
@@ -474,6 +600,18 @@ def _resolve_dispatched(
         result (`reduce`), the kept slice (`split`), or (`d.select` case) the selected+materialized
         chunk.
     """
+    for ref in d.completions:
+        if isinstance(ref, ray.ObjectRef):
+            ray.get(ref)
+    if materialize and d.rank_slice is not None:
+        rank, world, ref = d.rank_slice
+        if (rank, world) == (dp_rank, dp_world):
+            rows = ray.get(ref)
+            if rows and isinstance(rows[0], TokenBatchDescriptor):
+                # Only this pack's rows reach the consumer; descriptors retain Ray's distributed
+                # ownership until both training passes/CP readers have finished with the batch.
+                rows = ray.get([row.row_ref for row in rows])
+            return materialize_payload(rows, transport, readers=d.readers)
     payloads = [ray.get(ref) if isinstance(ref, ray.ObjectRef) else ref for ref in d.refs]
     if d.select is not None and materialize:
         # Reduce on the METADATA skeleton first (BulkRefs attached, nothing pulled), then select,
@@ -537,9 +675,13 @@ class _HostImpl:
     in `_sweep_pending_releases`, called from `invoke` + `_release_dropped`; the peers/pairing
     registries) stays single-threaded — unchanged."""
 
+    _data_plane: str = "bulk_store"
+
     def __init__(self, pythonpath: tuple[str, ...] = ()):
+        _redirect_worker_output()
         _prepend_actor_pythonpath(pythonpath)
         self._bodies: dict[str, Any] = {}
+        self._data_plane: str = "bulk_store"
         self._codec = False  # metadata/bulk seam off unless run_setup enables it
         self._store: BulkStore | None = None
         self._transport: Any = LocalStoreMover()  # upgraded to RayStoreMover by set_peers
@@ -549,6 +691,7 @@ class _HostImpl:
         self._producer_pool: ProducerDataPool | None = None
         self._consumer_pool: ConsumerDataPool | None = None
         self._pdims: Any = None  # model-owned ParallelDims injected by set_mesh (None ⇒ single device)
+        self._gc_enabled_before: bool | None = None
         self._weight_comm = None  # set by init_weight_plane; the cross-role side group
         self._nixl_probe_source: Any = None  # keeps the pre-model fabric publication alive
         self._nixl_probe_mover: Any = None  # producer or consumer mover backing the capability probe
@@ -557,6 +700,70 @@ class _HostImpl:
         # of a run (no next op), so register a teardown drain that surfaces a last-step release failure.
         atexit.register(self.drain_pending_releases)
         self._peers: dict = {}  # {store_id: _Host actor} connection registry (set_peers); cross-actor bulk pulls
+
+    def describe_token_metadata(self, rows: list[Any]) -> list[TokenBatchDescriptor]:
+        """Publish rows at their producer; send only ordering/length facts to the planner.
+
+        Row ObjectRefs use Ray's normal lifetime accounting. BulkRefs inside each row retain
+        their existing CP/ahead-pass reader counts and are fetched only by the assigned trainers.
+        """
+        return [TokenBatchDescriptor(row.id, row.group_id, row_token_count(row), ray.put(row)) for row in rows]
+
+    def plan_token_metadata(
+        self, n_mini: int, dp_world: int, token_budget: int, *batches: list[Any]
+    ) -> tuple[tuple[int, ...], list[list[Any]]]:
+        """Keep the compact descriptor plan on the worker; expose a small count receipt."""
+        from cosmos_framework.posttrain.workers.dispatch import concat_batches
+
+        plan = token_batch_plan(
+            concat_batches(list(batches)),
+            n_mini,
+            dp_world,
+            token_budget,
+            token_count=lambda row: row.tokens if isinstance(row, TokenBatchDescriptor) else row_token_count(row),
+        )
+        return tuple(len(steps) for steps in plan), [pack for steps in plan for packs in steps for pack in packs]
+
+    def partition_token_metadata(self, slots: list[list[Any]]) -> list[Any]:
+        """Ray num_returns=1 treats the return as one value rather than unpacking it."""
+        return slots[0] if len(slots) == 1 else slots
+
+    def apply_partition(
+        self, fn: str, reduce: str | None, dp_world: int, kw: dict[str, Any], *batches: Any
+    ) -> list[list[Any]]:
+        """Return independently addressable partition slots for a declared ``Partition`` edge.
+
+        Reduces ``batches`` with ``reduce`` when more than one (else takes the single batch), then applies
+        ``fn(items, dp_world=dp_world, **kw)``. Runs on the leader, which has the trainer's imports.
+
+        Raises:
+            ValueError: More than one batch without a ``reduce`` to combine them.
+        """
+        if len(batches) == 1:
+            items = batches[0]
+        elif reduce is None:
+            raise ValueError(f"apply_partition got {len(batches)} batches but no reduce to combine them")
+        else:
+            items = resolve_fn(reduce)(list(batches))
+        return resolve_fn(fn)(items, dp_world=dp_world, **kw)
+
+    def set_manual_gc(self, enabled: bool, generation: int) -> None:
+        """Change GC only in this actor, preserving its pre-run state for teardown."""
+        if enabled:
+            if self._gc_enabled_before is None:
+                self._gc_enabled_before = gc.isenabled()
+            gc.disable()
+            gc.collect(generation)
+        elif self._gc_enabled_before is not None:
+            if self._gc_enabled_before:
+                gc.enable()
+            else:
+                gc.disable()
+            self._gc_enabled_before = None
+
+    def collect_garbage(self, generation: int) -> int:
+        """Collect at a controller-owned boundary, outside model and weight-transfer RPCs."""
+        return gc.collect(generation)
 
     def run_setup(
         self,
@@ -572,13 +779,25 @@ class _HostImpl:
         rank_index: int = 0,
         model_parallelism: tuple[int, int] | None = None,
         data_pool_config: dict[str, int] | None = None,
-    ) -> list:
+        context_parallel: int = 1,
+        report_dp_coords: bool = False,
+        data_plane: str = "bulk_store",
+    ) -> list[str] | tuple[list[str], tuple[int, int]]:
+        if data_plane not in ("bulk_store", "ray_nixl_pool", "driver_planned"):
+            raise ValueError(
+                f"data_plane must be 'bulk_store', 'ray_nixl_pool', or 'driver_planned', got {data_plane!r}"
+            )
         # Pass 2 has already formed this execution replica's K-rank default process group. vLLM
         # reuses it directly as one engine's TP world. A trainer declaration additionally supplies
-        # the model-owned `(dp_replicate, dp_shard)` factorization of that SAME K-rank world; policy
-        # placement R is fixed at one and never becomes a DeviceMesh axis.
+        # the model-owned `(dp_replicate, dp_shard)` factorization of that SAME K-rank world, and
+        # optionally a context-parallel degree overlaying it; policy placement R is fixed at one and
+        # never becomes a DeviceMesh axis.
         import torch.distributed as dist
 
+        if os.environ.get(WORKER_LOG_DIR_ENV):
+            # The cell is final only here (host-affinity placement re-keys the spawn cell after rendezvous).
+            rank = dist.get_rank() if dist.is_initialized() else None
+            print(f"[worker] cell={store_id} replica={replica_index} rank={rank_index} process_group_rank={rank}")
         self._pdims = None
         if dist.is_initialized() and (ranks > 1 or (dist_scope == "grid" and replicas > 1)):
             from cosmos_framework.posttrain.model.parallel_dims import ParallelDims
@@ -601,9 +820,12 @@ class _HostImpl:
                         world_size=world,
                         dp_replicate=dp_replicate,
                         dp_shard=dp_shard,
+                        cp=context_parallel,
                     )
                 )
             else:
+                if context_parallel != 1:
+                    raise ValueError(f"context_parallel={context_parallel} requires trainer model_parallelism")
                 # Non-trainer bodies do not consume this mesh, but publishing a pure-FSDP view keeps
                 # direct setup/current_pdims callers backward compatible without inventing HSDP.
                 self.set_mesh(ParallelDims(world_size=world, dp_replicate=1, dp_shard=world))
@@ -647,6 +869,9 @@ class _HostImpl:
             self._bodies = setup_fn()
         finally:
             _ray_mod._ACTOR_PDIMS = None
+        self._data_plane = data_plane
+        if data_plane == "driver_planned":
+            codec, data_pool_config = False, None
         self._codec = codec
         self._threshold = threshold
         self._materialize = set(materialize_names)
@@ -663,7 +888,12 @@ class _HostImpl:
             # store_id is bind-assigned + globally unique (the per-process auto counter
             # would collide across actors — every actor's first store would be "store0").
             self._store = BulkStore(store_id)  # producer-side bulk residence
-        return list(self._bodies.keys())
+        names = list(self._bodies)
+        if report_dp_coords:
+            from cosmos_framework.posttrain.config.build import _dp_coords
+
+            return names, _dp_coords(self._pdims)
+        return names
 
     def set_peers(self, peers: dict) -> None:
         """Install the connection registry, upgrade transport to `RayStoreMover`, and (re)build any
@@ -715,6 +945,7 @@ class _HostImpl:
                         plane="weight",
                         capability="tensor",
                         hint=spec.get("hint"),
+                        release_after_sync=spec.get("release_after_sync", False),
                     ),
                     mapper=mapper,
                     # SAME value init_nixl sized the staging buffer with (bind passes one knob to
@@ -723,6 +954,13 @@ class _HostImpl:
                     # Same argument, second axis: init_nixl sizes that buffer from a manifest built
                     # with this dtype, so the plan must declare the same one.
                     transfer_dtype=transfer_dtype,
+                    overlap=spec.get("overlap", False),
+                    tp_shards=spec.get("tp_shards", False),
+                    default_bucket_plan=(
+                        getattr(mapper, "native_ipc_default_bucket_plan", None)
+                        if spec.get("pack_to_native_ipc_capacity")
+                        else None
+                    ),
                 )
             return make_weight_backend(spec["kind"], mapper=mapper, transfer_dtype=transfer_dtype)
 
@@ -824,7 +1062,7 @@ class _HostImpl:
         becomes MASTER_ADDR:PORT for the NCCL rendezvous (picked just before init so the
         port is fresh)."""
         ip, ports = self.rendezvous_endpoints(1)
-        # TODO: rendezvous_endpoints closes the socket before init_distributed actually
+
         # binds the port, so on a busy node another process can claim it in between (NCCL then fails
         # "address already in use" / hangs the whole grid). Harden by keeping the socket open
         # (SO_REUSEPORT) or starting the rank-0 c10d store before returning.
@@ -832,7 +1070,7 @@ class _HostImpl:
 
     def rendezvous_endpoints(self, count: int) -> tuple[str, tuple[int, ...]]:
         """Allocate distinct currently-free ports on this node in one atomic socket batch."""
-        # TODO: every socket is released before the caller starts its c10d store, so
+
         # another process can claim a returned port in between. Harden by keeping the sockets open
         # (SO_REUSEPORT) or starting each rank-0 c10d store before returning.
         if isinstance(count, bool) or not isinstance(count, int) or count < 1:
@@ -861,8 +1099,8 @@ class _HostImpl:
         setup() rendezvous (FSDP self-shard reads world_size at build; vLLM external_launcher
         reuses the world as its TP group). Ray isolates one GPU per actor (CUDA_VISIBLE_DEVICES)
         → the actor's device is cuda:0, also when its group exposes its TP peers' GPUs after it
-        (`_expose_peer_gpus`). ``backend`` defaults to nccl on GPU / gloo on CPU; pass it to force
-        one (e.g. tests). Idempotent. Returns the rank."""
+        (`_expose_peer_gpus`). ``backend`` defaults to nccl on GPU / gloo on CPU; it can also
+        specify a backend per device type. Idempotent. Returns the rank."""
         import os
 
         import torch
@@ -874,7 +1112,7 @@ class _HostImpl:
         os.environ["WORLD_SIZE"] = str(world_size)
         os.environ["LOCAL_RANK"] = "0"
         backend = backend or ("nccl" if torch.cuda.is_available() else "gloo")
-        if backend == "nccl" and torch.cuda.is_available():
+        if (backend == "nccl" or "cuda:nccl" in backend.split(",")) and torch.cuda.is_available():
             torch.cuda.set_device(0)
         if not dist.is_initialized():
             dist.init_process_group(backend=backend, init_method="env://", rank=rank, world_size=world_size)
@@ -1286,6 +1524,12 @@ class _HostImpl:
         for r in refs:
             self._store.release(r, readers=readers)
 
+    def discard_bulk(self, refs: list[BulkRef]) -> None:
+        """Abort an exclusive data-plane hand-off after all its readers have settled."""
+        if self._store is None or any(ref.store_id != self._store.id for ref in refs):
+            raise ValueError("cannot discard bulk belonging to another store")
+        self._store.discard_unconsumed(refs)
+
     def node_id(self) -> str:
         """This actor's Ray node id — for tests asserting mesh placement / trainer-rollout
         co-location. Lives on the actor substrate (already Ray/placement-aware, cf.
@@ -1389,7 +1633,7 @@ class _HostImpl:
             else:
                 self._pending_releases.append(peers[sid].release_bulk.remote(group, readers=readers))
 
-    def invoke(self, name: str, method: str, args: tuple, kw: dict) -> Any:
+    def invoke(self, name: str, method: str, args: tuple, kw: dict, retire_output_bulk: bool = False) -> Any:
         """Actor-side call entrypoint: sweep pending releases, resolve/materialize the args (incl.
         `Dispatched` descriptors and nested ObjectRefs), run `body.method(*args, **kw)`, then pack
         any bulk in the result so only metadata leaves the actor.
@@ -1399,6 +1643,9 @@ class _HostImpl:
             method: the body method to call (or `"node_id"`, answered by the actor itself).
             args: positional args, each resolved via `_resolve` before the call.
             kw: keyword args, each value resolved via `_resolve` before the call.
+            retire_output_bulk: drop the bulk this call packs. `GridBackend.submit` sets it on the
+                lanes of a context-parallel group that dispatch never routes; their metadata still
+                returns, but its BulkRefs no longer resolve.
 
         Returns:
             The body method's result, `pack_payload`-externalized to BulkRef metadata when the codec
@@ -1412,10 +1659,22 @@ class _HostImpl:
         if method == "node_id":  # host/placement introspection — answered by the ACTOR, not the body
             return self.node_id()
         try:
-            return self._invoke_impl(name, method, args, kw)
+            return self._invoke_impl(name, method, args, kw, retire_output_bulk)
         finally:
             if isinstance(self._transport, RayStoreMover):
                 self._transport.clear_pool_tensor_sources()
+
+    def train_window(self, calls: list[GridCellCall], return_reports: bool) -> list[dict[str, Any]]:
+        """Run the ordered microsteps of one optimizer update, materializing one input at a time."""
+        reports = []
+        for call in calls:
+            report = self.invoke(**call)
+            if return_reports:
+                reports.append(report)
+            # The trainer reaches consensus on this verdict before returning on any rank.
+            if report.get("optim/update_outcome") == "skipped":
+                break
+        return reports
 
     def _invoke_local_peer(self, name: str, method: str, args: tuple, kw: dict) -> Any:
         """Re-enter a colocated body without RPC, honoring its input materialization contract."""
@@ -1425,7 +1684,7 @@ class _HostImpl:
             kw = {key: materialize_payload(value, self._transport) for key, value in kw.items()}
         return getattr(body, method)(*args, **kw)
 
-    def _invoke_impl(self, name: str, method: str, args: tuple, kw: dict) -> Any:
+    def _invoke_impl(self, name: str, method: str, args: tuple, kw: dict, retire_output_bulk: bool = False) -> Any:
         """Resolve, call, and repack one role method."""
         # Resolve ObjectRefs passed nested in args/kw (Ray only auto-resolves refs that are
         # DIRECT .remote() args, not ones nested in a container). Resolving here — on the
@@ -1466,6 +1725,9 @@ class _HostImpl:
                 return LocalPeerClient(lambda method, args, kw: self._invoke_local_peer(a.name, method, args, kw))
             if isinstance(a, PeerClient):
                 return _BoundPeerClient(a, self, self._codec and name in self._materialize)
+            if isinstance(a, RefList):
+                # driver_planned ingress: materialize this cell's pre-planned sample ObjectRefs in one batched `ray.get`.
+                return list(ray.get(list(a.refs))) if a.refs else []
             if isinstance(a, Dispatched):
                 # The actor's REAL dp coordinate. With `dp_group_sharded` deleted from this
                 # path, `select_chunk` is the sole dp-axis owner and needs the actor's true
@@ -1476,21 +1738,24 @@ class _HostImpl:
                 from cosmos_framework.posttrain.config.build import _dp_coords
 
                 dp_rank, dp_world = _dp_coords(self._pdims)
-                return _resolve_dispatched(
+                v = _resolve_dispatched(
                     a, self._transport, materialize, releaser=_release_dropped, dp_rank=dp_rank, dp_world=dp_world
                 )
-            v = ray.get(a) if isinstance(a, ray.ObjectRef) else a
-            if materialize:
-                # consumer that computes on bulk: pull it (local ⇒ zero-copy, remote ⇒ Ray).
-                # TODO(Option B — rank0-pull + intra-replica NCCL broadcast for large bulk): the
-                # plain (non-Dispatched) arg path — a mirror/identity edge where every consumer rank
-                # independently pulls the SAME payload. The Dispatched trainer-batch edge above no
-                # longer has this shape (each rank materializes only its own kept share), so
-                # this is narrowed to edges that still mirror. For a big multimodal obs there, have
-                # rank 0 pull once and broadcast to ranks 1..K-1 over the per-replica torch.distributed
-                # group (up since spawn_grid Pass 2). Needs (a) the replica-rank + group handle, (b) a
-                # BroadcastTransport materialize_payload dispatches on, gated by bcast_aligned (grid.py).
-                v = materialize_payload(v, self._transport)
+            else:
+                v = ray.get(a) if isinstance(a, ray.ObjectRef) else a
+                if materialize:
+                    # consumer that computes on bulk: pull it (local ⇒ zero-copy, remote ⇒ Ray).
+
+                    # plain (non-Dispatched) arg path — a mirror/identity edge where every consumer rank
+                    # independently pulls the SAME payload. The Dispatched trainer-batch edge above no
+                    # longer has this shape (each rank materializes only its own kept share), so
+                    # this is narrowed to edges that still mirror. For a big multimodal obs there, have
+                    # rank 0 pull once and broadcast to ranks 1..K-1 over the per-replica torch.distributed
+                    # group (up since spawn_grid Pass 2). Needs (a) the replica-rank + group handle, (b) a
+                    # BroadcastTransport materialize_payload dispatches on, gated by bcast_aligned (grid.py).
+                    v = materialize_payload(v, self._transport)
+            if self._data_plane == "driver_planned" and isinstance(v, list) and v and isinstance(v[0], SampleRef):
+                raise TypeError("unrouted SampleRef handle passed to body; use route_samples or plan_train_batches")
             return v
 
         profile = ProfileRecord("ray_invoke")
@@ -1508,12 +1773,23 @@ class _HostImpl:
             # bulk-consuming sink just to be discarded. Refs the buffer holds were never claimed by
             # a reader (its ingress does not materialize), so one release pops each entry.
             self._release_refs(collect_bulk_refs(out), readers=1)
-        if self._codec:
+        if (
+            self._data_plane == "driver_planned"
+            and isinstance(out, (list, tuple))
+            and out
+            and isinstance(out[0], (Trajectory, ObsBundle))
+        ):
+            with profile.phase("pack"):
+                out = _pack_samples(out)
+            profile.set_phase("publish")
+        elif self._codec:
             # Producer side: externalize bulk before returning metadata.
             pool_lease_id: str | None = None
             pool_config = self._data_pool_config
             pool_stage: Callable[[Any], Any] | None = None
-            if pool_config is not None:
+            # Retired bulk is discarded right after packing, so it stays out of the pool, whose leases
+            # would otherwise wait for a release that nothing schedules.
+            if pool_config is not None and not retire_output_bulk:
 
                 def _stage_pool_tensor(value: Any) -> Any:
                     nonlocal pool_lease_id
@@ -1547,7 +1823,11 @@ class _HostImpl:
                 pool_stage = _stage_pool_tensor
 
             with profile.phase("pack"):
+                inherited = set(collect_bulk_refs(out)) if retire_output_bulk else set()
                 out = pack_payload(out, self._store, self._threshold, pool_stage=pool_stage)
+            if retire_output_bulk:
+                # Only entries this pack created: refs the result carried in belong to their producers.
+                self._store.discard_unconsumed([ref for ref in collect_bulk_refs(out) if ref not in inherited])
             if pool_lease_id is not None:
                 with profile.phase("publish"):
                     self._producer_pool.publish_step(pool_lease_id, [])
@@ -1609,6 +1889,8 @@ _HostMainThread = ray.remote(_HostMainThreadImpl)
 
 class RayBackend:
     """Routes WG method calls to the shared host actor; returns ObjectRef-backed Handles."""
+
+    supports_manual_gc: bool = False  # Shared host: changing process GC would affect other roles.
 
     def __init__(self, host: Any):
         self.host = host

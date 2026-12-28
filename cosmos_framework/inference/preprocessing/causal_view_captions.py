@@ -28,6 +28,7 @@ from typing import Any
 from cosmos_framework.inference.preprocessing.multiview_captions import (
     _SYSTEM_PROMPT_AV_MULTIVIEW_TRANSFER,
     MultiviewCaptions,
+    with_camera_pose_info,
 )
 from cosmos_framework.inference.preprocessing.omni_requests import OmniSampleArgs
 from cosmos_framework.inference.preprocessing.prompts import (
@@ -145,6 +146,7 @@ def per_view_captions(
     w: int,
     system_prompt: str | None = None,
     num_frames: int | None = None,
+    pose_available: bool | None = None,
 ) -> MultiviewCaptions:
     """The causal arm's ``MultiviewCaptions``: the chunk's (or segment's, ``num_frames``) camera captions formatted as legacy's
     ``per_view_prompt_data`` does on ``sample`` (``fps``, ``aspect_ratio``, the templates), no emphasis, no negative caption."""
@@ -164,4 +166,6 @@ def per_view_captions(
         duration_template=sample.duration_template,
         resolution_template=sample.resolution_template,
     )
+    if pose_available is not None:
+        captions = with_camera_pose_info(sample, captions, available=pose_available)
     return MultiviewCaptions(captions=captions, negative_caption=None, system_prompt=system_prompt)

@@ -346,7 +346,12 @@ def flex_attention(
     # The mask was built at the block size the kernel steps in -- 256 query rows on Blackwell
     # FA4 against 128 on Triton -- so it carries the geometry the streams are measured against.
     mask_q_block, mask_kv_block = block_mask.BLOCK_SIZE
-    if (mask_q_block, mask_kv_block) != backend.block_size:
+    # Checked eagerly only. Under the decoder-layer compile (dynamic=True) the backend's block size is a symbol of
+    # its own; comparing it with the mask's lets the solver rewrite the mask's block size in terms of the backend's,
+    # which no tensor in the graph carries, and Inductor then returns that unbound symbol for the backward pass
+    # (``NameError: name 's..' is not defined``). Compiled callers build the mask and take the backend together,
+    # outside the layers (``build_block_mask``/``build_replay_flex_plan``), so the pair agrees there by construction.
+    if not torch.compiler.is_compiling() and (mask_q_block, mask_kv_block) != backend.block_size:
         # The kernels below step backend.block_size whatever the mask says, and an over-fine
         # mask handed to FA4 attends to the wrong tokens rather than raising, so this is the
         # one mismatch in this function that nothing downstream would report.

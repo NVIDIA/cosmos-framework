@@ -145,6 +145,7 @@ def test_qwen_fused_ce_supports_audio_and_wraps_final_loss_forward(
             accumulate_head_grad_fp32=True,
             backend=backend,
             chunk_size=4096,
+            local_microbatch_mean=False,
         ),
         call.audio(reasoner, audio_token_id=9, model_type=model_type, trainable_token_ids=None),
     ]

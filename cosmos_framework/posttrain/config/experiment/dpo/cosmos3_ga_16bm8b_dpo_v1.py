@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from hydra.core.config_store import ConfigStore
 
-from cosmos_framework.utils.lazy_config import LazyDict
+from cosmos_framework.configs.core import LazyDict
 from cosmos_framework.posttrain.config.rl import DPOConfig, OptimizerConfig, PreferenceEnvConfig, RefConfig
 
 # In the unified path the model/data tree comes from the inherited experiment (config.model)

@@ -67,3 +67,14 @@ def test_streaming_digest_does_not_allocate_tensor_sized_python_payloads():
     measured = json.loads(result.stdout)
     assert measured["digest"] == GOLDEN["large_tensor"]
     assert measured["peak"] < measured["nbytes"] // 4
+
+
+def test_an_appended_optional_field_is_encoded_only_when_set():
+    from cosmos_framework.posttrain.schema import RecordedSegment
+
+    envelope = digest_values()["nested_records"]
+    transition = envelope.payload["trajectories"][0].transitions[0]
+    assert transition.recorded is None
+    assert canonical_digest(envelope) == GOLDEN["nested_records"]
+    transition.recorded = RecordedSegment("d", 0, "0" * 64, "r", "s", "g", 3, 1, 3)
+    assert canonical_digest(envelope) != GOLDEN["nested_records"]

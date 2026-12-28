@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 """A deterministic, simulator-free source of processed GR00T samples and probe observations.
 
-Not a dataset: per-step `Trajectory` recording from `SimBody` is blocked on simulator integration, so these
-samples exist to give the parity gates identical inputs on both sides and the weight-plane smoke test
+Not a collected dataset: these synthetic samples give the parity gates identical inputs
+on both sides and the weight-plane smoke test
 something to compute gradients from. Two properties matter and are what the L1 test checks: one seed gives
 one batch, and the normalized actions stay inside the processor's q01/q99 clipping band (a clipped action
 is constant and would make the loss insensitive to most of the head).

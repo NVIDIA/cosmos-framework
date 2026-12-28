@@ -89,6 +89,8 @@ def maskless_unavailable_reason(config: MultiviewAttentionConfig) -> str | None:
     ``flash_backend_unavailable_reason`` does for FA4.
     Config construction has already validated the temporal bounds themselves.
     """
+    if config.mask.action_pattern != "legacy":
+        return "Unified A/B attention requires a flex backend"
     if config.mask.radar_visible_cameras is not None:
         # The cross-view partition groups each instant's views together and lets every view of a
         # group reach every other; carving one sensor's pairs out of only some cameras is a mask

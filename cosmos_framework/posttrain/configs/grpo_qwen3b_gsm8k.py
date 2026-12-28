@@ -192,9 +192,6 @@ def build_config() -> PosttrainGRPOConfig:
     # catalog. Importing that catalog would recursively load every unrelated Cosmos3 experiment
     # and make their optional dependencies (for example LeRobot) mandatory for this HF-only run.
     cfg = _make_root_config(register_experiment_configs=False)
-    # This HF recipe supplies its own optimizer, data and sampling configuration.
-    # Generator defaults include a scheduler group absent from the standalone checkout.
-    cfg.defaults = ["_self_"]
     cfg.model_backend = HF
 
     # --- job identity (W&B project/group/name AND the output namespace) ---
@@ -337,7 +334,7 @@ def build_config() -> PosttrainGRPOConfig:
 
 
 def make_config() -> PosttrainGRPOConfig:
-    """The `--config` entry point (`cosmos_framework.utils.config.load_config` calls `make_config()`).
+    """The i4 `--config` entry point (`imaginaire.config.load_config` calls `make_config()`).
 
     Alias of `build_config` so this recipe can be launched directly:
 

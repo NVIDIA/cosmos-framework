@@ -11,9 +11,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import attrs
-import wandb
 from omegaconf import DictConfig
-from wandb.sdk.lib.runid import generate_id
+
+try:
+    import wandb
+    from wandb.sdk.lib.runid import generate_id
+except ImportError:
+    wandb = None  # type: ignore[assignment]
+    generate_id = None  # type: ignore[assignment]
 
 from cosmos_framework.configs.core.lazy import LazyConfig
 from cosmos_framework.parallelism import context as distributed
@@ -45,6 +50,10 @@ def init_wandb(config: Config, model: PipelineBase) -> None:
     resume the previous W&B run just because ``wandb_id.txt`` exists.
     """
     del model
+    if wandb is None or generate_id is None:
+        raise ModuleNotFoundError(
+            "wandb is required for tokenizer W&B logging; install cosmos-framework[train] or disable W&B logging."
+        )
 
     config_job = _resolve_job_config(config)
     wandb_project = get_tokenizer_wandb_project(config_job.project)

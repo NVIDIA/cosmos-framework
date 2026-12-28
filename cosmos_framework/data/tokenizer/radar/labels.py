@@ -289,7 +289,8 @@ def _object_boxes_from_archive(tar: tarfile.TarFile) -> list[list[ObjectBox]]:
                 ObjectBox(
                     object_id=object_id,
                     object_type=entry["object_type"],
-                    is_moving=bool(entry["object_is_moving"]),
+                    # The first H10 pilot archives used the ClipGT field name.
+                    is_moving=bool(entry["object_is_moving"] if "object_is_moving" in entry else entry["moving"]),
                     object_to_world=np.asarray(entry["object_to_world"], dtype=np.float64),
                     lwh=np.asarray(entry["object_lwh"], dtype=np.float64),
                 )

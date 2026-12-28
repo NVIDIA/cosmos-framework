@@ -10,8 +10,11 @@ import sys
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
-_RUNTIME_CONTRACTS: dict[str, tuple[dict[str, str], str]] = {
-    "cu12": (
+# Keyed by (CUDA family, installed nixl version); each entry is exactly what one dependency group installs:
+# cu12/1.3.2 is legacy-cu128 (its image installs NIXL outside the lock), cu13/1.3.2 is legacy-gr00t, and
+# cu13/1.4.1 is core and every overlay that includes it (core gets the locked cuda-python via FlashInfer).
+_RUNTIME_CONTRACTS: dict[tuple[str, str], tuple[dict[str, str], str]] = {
+    ("cu12", "1.3.2"): (
         {
             "cuda-bindings": "12.9.4",
             "cuda-python": "12.9.4",
@@ -23,7 +26,7 @@ _RUNTIME_CONTRACTS: dict[str, tuple[dict[str, str], str]] = {
         },
         "12.8",
     ),
-    "cu13": (
+    ("cu13", "1.3.2"): (
         {
             "cuda-bindings": "13.0.3",
             "cuda-python": "13.0.3",
@@ -35,20 +38,74 @@ _RUNTIME_CONTRACTS: dict[str, tuple[dict[str, str], str]] = {
         },
         "13.",
     ),
+    ("cu13", "1.4.1"): (
+        {
+            "cuda-bindings": "13.0.3",
+            "cuda-python": "13.0.3",
+            "cupy-cuda13x": "13.6.0",
+            "fastrlock": "0.8.3",
+            "nixl": "1.4.1",
+            "nixl-cu13": "1.4.1",
+            "ray": "2.56.1",
+        },
+        "13.",
+    ),
 }
+_CUDA_FLAVOR_ALIASES = {"cu128": "cu12", "cu130": "cu13"}
 
 
-def _runtime_contract(cuda_flavor: str) -> tuple[dict[str, str], str]:
-    """Return the pinned distributions and Torch CUDA prefix for one image flavor."""
-    aliases = {"cu128": "cu12", "cu130": "cu13"}
-    normalized_flavor = aliases.get(cuda_flavor, cuda_flavor)
+def runtime_cuda_flavor() -> str:
+    """Resolve the wheel family from explicit environment or the image's runtime group."""
+    fallback = "cu128" if os.environ.get("POSTTRAIN_RUNTIME_GROUP") == "legacy-cu128" else "cu130"
+    return os.environ.get("POSTTRAIN_NIXL_CUDA_FLAVOR") or os.environ.get("POSTTRAIN_CUDA_FLAVOR") or fallback
+
+
+def cuda_family(cuda_flavor: str) -> str:
+    """Map an image CUDA flavor (cu128/cu130, or the family itself) to its NIXL wheel family."""
+    family = _CUDA_FLAVOR_ALIASES.get(cuda_flavor, cuda_flavor)
+    if family not in {contract_family for contract_family, _ in _RUNTIME_CONTRACTS}:
+        supported = ", ".join(sorted((*_CUDA_FLAVOR_ALIASES, *_CUDA_FLAVOR_ALIASES.values())))
+        raise ValueError(f"unsupported POSTTRAIN_NIXL_CUDA_FLAVOR={cuda_flavor!r}; expected one of: {supported}")
+    return family
+
+
+def _supported_contracts() -> str:
+    return ", ".join(f"{family}-{nixl_version}" for family, nixl_version in sorted(_RUNTIME_CONTRACTS))
+
+
+def runtime_contract_name() -> str:
+    """Name the contract to enforce: POSTTRAIN_NIXL_CONTRACT, else `<CUDA family>-<installed nixl version>`."""
+    override = os.environ.get("POSTTRAIN_NIXL_CONTRACT")
+    if override:
+        return override
+    family = cuda_family(runtime_cuda_flavor())
     try:
-        return _RUNTIME_CONTRACTS[normalized_flavor]
+        return f"{family}-{version('nixl')}"
+    except PackageNotFoundError as exc:
+        raise ValueError(f"nixl is not installed; supported NIXL runtime contracts: {_supported_contracts()}") from exc
+
+
+def _runtime_contract(name: str) -> tuple[dict[str, str], str]:
+    """Return the pinned distributions and Torch CUDA prefix for one `<CUDA family>-<nixl version>` contract."""
+    family, _, nixl_version = name.partition("-")
+    try:
+        return _RUNTIME_CONTRACTS[(family, nixl_version)]
     except KeyError as exc:
-        supported = ", ".join(sorted((*_RUNTIME_CONTRACTS, *aliases)))
         raise ValueError(
-            f"unsupported POSTTRAIN_NIXL_CUDA_FLAVOR={cuda_flavor!r}; expected one of: {supported}"
+            f"no NIXL runtime contract {name!r} (selected by POSTTRAIN_NIXL_CONTRACT, else by the CUDA flavor "
+            f"and the installed nixl version); supported contracts: {_supported_contracts()}"
         ) from exc
+
+
+def _family_baseline(cuda_flavor: str) -> tuple[dict[str, str], str]:
+    """Pins (bar nixl, the contract selector) and Torch CUDA prefix shared by every contract of one CUDA family."""
+    family = _CUDA_FLAVOR_ALIASES.get(cuda_flavor, cuda_flavor)
+    contracts = [contract for (contract_family, _), contract in _RUNTIME_CONTRACTS.items() if contract_family == family]
+    if not contracts:
+        return {}, ""
+    shared = set.intersection(*(set(pins.items()) for pins, _ in contracts))
+    prefixes = {torch_cuda_prefix for _, torch_cuda_prefix in contracts}
+    return dict(sorted(pin for pin in shared if pin[0] != "nixl")), prefixes.pop() if len(prefixes) == 1 else ""
 
 
 def _ucx_declaration_failures(ucx_tls: str, ucx_devices: str) -> list[str]:
@@ -59,7 +116,7 @@ def _ucx_declaration_failures(ucx_tls: str, ucx_devices: str) -> list[str]:
         failures.append("UCX_TLS must include tcp for NIXL agent wireup")
     if not transports.intersection({"cuda_copy", "cuda_ipc"}):
         failures.append("UCX_TLS must include a CUDA transport (cuda_copy or cuda_ipc)")
-    if not ucx_devices or ucx_devices == "all":
+    if not ucx_devices or ucx_devices in {"all", "auto"}:
         failures.append("UCX_NET_DEVICES must explicitly select the qualified NICs instead of being unset/all")
     return failures
 
@@ -80,14 +137,17 @@ def validate_nixl_runtime() -> tuple[list[str], list[str]]:
     """Return a version report and every runtime-contract violation found in this process."""
     report = [f"python={platform.python_version()} executable={sys.executable} machine={platform.machine()}"]
     failures: list[str] = []
-    cuda_flavor = os.environ.get("POSTTRAIN_NIXL_CUDA_FLAVOR") or os.environ.get("POSTTRAIN_CUDA_FLAVOR", "cu130")
+    cuda_flavor = runtime_cuda_flavor()
     report.append(f"cuda_flavor={cuda_flavor}")
     try:
-        pinned_distributions, torch_cuda_prefix = _runtime_contract(cuda_flavor)
+        contract = runtime_contract_name()
+        override = " (POSTTRAIN_NIXL_CONTRACT)" if os.environ.get("POSTTRAIN_NIXL_CONTRACT") else ""
+        report.append(f"nixl_contract={contract}{override}")
+        pinned_distributions, torch_cuda_prefix = _runtime_contract(contract)
     except ValueError as exc:
         failures.append(str(exc))
-        pinned_distributions = {}
-        torch_cuda_prefix = ""
+        # Still check what the image's CUDA family pins under every NIXL version, so one run reports it all.
+        pinned_distributions, torch_cuda_prefix = _family_baseline(cuda_flavor)
 
     for distribution, expected in pinned_distributions.items():
         try:
@@ -128,6 +188,8 @@ def validate_nixl_runtime() -> tuple[list[str], list[str]]:
         (
             f"UCX_TLS={ucx_tls or '<unset>'}",
             f"UCX_NET_DEVICES={ucx_devices or '<unset>'}",
+            f"UCX_IB_GID_INDEX={os.environ.get('UCX_IB_GID_INDEX', '<auto>')}",
+            f"UCX_IB_ROCE_SUBNETS={os.environ.get('UCX_IB_ROCE_SUBNETS', '<unset>')}",
             f"UCX_MODULE_DIR={ucx_module_dir or '<unset>'}",
         )
     )

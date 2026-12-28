@@ -24,7 +24,7 @@ Declared adaptations (task record RF-032-4 section 29; no numerics change):
   is the executor prep's (D-T4c-4, Area A); the loop receives :class:`ARGenerationInputs` with ``gen_data_clean`` (the
   ``[control, target]`` camera-major items), the per-view ``cond_text_tokens`` / ``uncond_text_tokens`` and ``sequence_plans`` (the plans
   after the caption plan, ``text_view_ids`` set), and keeps every structural validation of :1917-1952 on those objects. The CP broadcast
-  of the encoded items under ``multiview_maskless_kv`` (:1937-1940) stays in the loop (inert at CP=1).
+  of the encoded items under multiview replay (legacy's ``multiview_maskless_kv``, :1937-1940) stays in the loop (inert at CP=1).
 - M3 ``_iter_ar_chunk_ranges`` through :func:`ar_video._chunk_ranges` (G12 home ``cosmos_framework.generation.autoregressive.chunk_ranges``; A5).
 - M4 ``_broadcast_seed`` is :func:`ar_video._broadcast_seed` (device parameter, A6).
 - M5 the rolling-replay branch (:1977-2004, ``config.rolling_kv_cache_chunks``) dispatches to ``ar_multiview_rolling.py`` (T4c-A2) with
@@ -300,7 +300,7 @@ def iter_multiview_transfer_ar(
         raise ValueError(f"Multiview transfer AR requires [control, target], got {num_items} vision items.")
     # Match joint inference: all CP shards must read the owner's encoded
     # controls and conditioned targets, even when local VAE results differ.
-    if pipeline._get_teacher_forcing_kv_implementation() == "multiview_maskless_kv":
+    if pipeline._get_teacher_forcing_kv_implementation() == "multiview_flex_kv":
         context_parallel_broadcast_tensor_list(
             gen_data_clean.x0_tokens_vision, pipeline.parallel_dims
         )  # each [1,C,V*T,H,W]

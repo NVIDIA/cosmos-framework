@@ -319,6 +319,9 @@ class LocalCheckpointStore(CheckpointStore):
         replace_component_atomic(iter_location, name, state)
 
 
+_DEDUP_LOADABLE_COMPONENTS = frozenset({"model", "optim", "old", "ref"})
+
+
 class ObjectStoreCheckpointStore(CheckpointStore):
     """Direct-primary DCP using DCP readers/writers and EasyIO control objects.
 
@@ -328,7 +331,9 @@ class ObjectStoreCheckpointStore(CheckpointStore):
 
     backend: str = "object_store"
 
-    def __init__(self, *, bucket: str, prefix: str, credentials: str) -> None:
+    def __init__(self, *, bucket: str, prefix: str, credentials: str, dcp_load_dedup: bool = False) -> None:
+        self.dcp_load_dedup = dcp_load_dedup
+        self._plan_cache_namespace = uuid.uuid4().hex
         if not _is_bucket_name(bucket):
             raise ValueError(f"object-store checkpoint bucket must be one non-empty name, got {bucket!r}")
         if not credentials:
@@ -354,7 +359,7 @@ class ObjectStoreCheckpointStore(CheckpointStore):
 
     @cached_property
     def _io(self) -> Any:
-        """Reuse EasyIO for the small control plane."""
+        """Reuse i4 EasyIO for the small control plane."""
         from cosmos_framework.runtime.io import easy_io
 
         return easy_io.get_file_backend(
@@ -673,9 +678,15 @@ class ObjectStoreCheckpointStore(CheckpointStore):
             )
 
         writer = run_rank_converged(_writer, f"object-store DCP save preflight ({name})")
-        import torch.distributed.checkpoint as dcp
+        from cosmos_framework.checkpoint.dcp import save_dcp_state_dict
 
-        dcp.save(state, storage_writer=writer)
+        save_dcp_state_dict(
+            state,
+            storage_writer=writer,
+            dedup_save_to_lowest_rank=True,
+            enable_plan_caching=True,
+            cache_plans_key=f"posttrain_object_store_{self._plan_cache_namespace}_{name}",
+        )
 
     def load_dcp_component(
         self,
@@ -687,33 +698,31 @@ class ObjectStoreCheckpointStore(CheckpointStore):
     ) -> bool:
         name = _component_name(name, kind="DCP")
 
-        def _reader() -> tuple[bool, Any | None, Any | None]:
+        def _reader() -> tuple[bool, Any | None]:
             is_artifact, descriptor = self._artifact_component_descriptor(iter_location, name)
             if is_artifact:
                 if descriptor is None or descriptor["kind"] != "dcp":
-                    return False, None, None
+                    return False, None
             elif name not in self._read_manifest(iter_location).value["bulk_components"]:
-                return False, None, None
+                return False, None
             reader = self._new_reader(iter_location, name)
             reader.read_metadata()
-            if not allow_partial:
-                return True, reader, None
-            from torch.distributed.checkpoint.default_planner import DefaultLoadPlanner
+            return True, reader
 
-            return True, reader, DefaultLoadPlanner(allow_partial_load=True)
-
-        present, reader, planner = run_rank_converged(_reader, f"object-store DCP load preflight ({name})")
+        present, reader = run_rank_converged(_reader, f"object-store DCP load preflight ({name})")
         present = rank_identical(present, f"object-store DCP component presence ({name})")
         if not present:
             return False
         if reader is None:
             raise AssertionError("object-store DCP load preflight converged without a storage reader")
-        import torch.distributed.checkpoint as dcp
+        from cosmos_framework.checkpoint.dcp import load_dcp_state_dict
 
-        if planner is None:
-            dcp.load(state, storage_reader=reader)  # [*] sharded state tensor values
-        else:
-            dcp.load(state, storage_reader=reader, planner=planner)  # [*] sharded state tensor values
+        load_dcp_state_dict(
+            state,
+            storage_reader=reader,
+            allow_partial_load=allow_partial,
+            dedup=self.dcp_load_dedup and name in _DEDUP_LOADABLE_COMPONENTS,
+        )
         return True
 
     def has_dcp_component(self, iter_location: str, name: str) -> bool:
@@ -807,7 +816,7 @@ class ObjectStoreCheckpointStore(CheckpointStore):
             if not resume.startswith("s3://"):
                 raise FileNotFoundError(
                     f"rl.resume={resume!r} is not an object-store iter_* URI; direct-primary resume "
-                    "requires 'auto', 'off', or s3://.../iter_*"
+                    "requires 'auto', 'off', or s3://bucket/.../iter_*"
                 )
             location = self.iteration_location(resume)
             if self._read_optional_artifact_manifest(location) is not None:
@@ -905,9 +914,31 @@ def build_checkpoint_store(config: Mapping[str, Any] | CheckpointStore | None) -
         if set(values) - {"backend"}:
             raise ValueError("local checkpoint_store accepts only backend='local'")
         return LocalCheckpointStore()
+    if backend == "framework":
+        # The local layout written through the framework checkpointer (`store_framework.py`): selected by the
+        # lifecycle for the embedded framework trainer backend, never by `rl.checkpoint_store` itself.
+        from cosmos_framework.posttrain.checkpoint.store_framework import FrameworkCheckpointStore
+
+        allowed = {"backend", "project", "group", "name", "save_async"}
+        unexpected = sorted(set(values) - allowed)
+        if unexpected:
+            raise ValueError(f"framework checkpoint_store has unsupported fields: {unexpected}")
+        for field in ("project", "group", "name"):
+            value = values.get(field, "")
+            if not isinstance(value, str):
+                raise TypeError(f"framework checkpoint_store {field} must be a string, got {value!r}")
+        save_async = values.get("save_async", False)
+        if not isinstance(save_async, bool):
+            raise TypeError(f"framework checkpoint_store save_async must be a bool, got {save_async!r}")
+        return FrameworkCheckpointStore(
+            project=values.get("project", ""),
+            group=values.get("group", ""),
+            name=values.get("name", ""),
+            save_async=save_async,
+        )
     if backend != "object_store":
         raise ValueError(f"checkpoint_store.backend must be 'local' or 'object_store', got {backend!r}")
-    allowed = {"backend", "bucket", "prefix", "credentials"}
+    allowed = {"backend", "bucket", "prefix", "credentials", "dcp_load_dedup"}
     unexpected = sorted(set(values) - allowed)
     if unexpected:
         raise ValueError(f"object-store checkpoint_store has unsupported fields: {unexpected}")
@@ -915,8 +946,12 @@ def build_checkpoint_store(config: Mapping[str, Any] | CheckpointStore | None) -
         value = values.get(name, "")
         if not isinstance(value, str):
             raise TypeError(f"object-store checkpoint_store {name} must be a string, got {value!r}")
+    dcp_load_dedup = values.get("dcp_load_dedup", False)
+    if not isinstance(dcp_load_dedup, bool):
+        raise TypeError(f"object-store checkpoint_store dcp_load_dedup must be a bool, got {dcp_load_dedup!r}")
     return ObjectStoreCheckpointStore(
         bucket=values.get("bucket", ""),
         prefix=values.get("prefix", ""),
         credentials=values.get("credentials", ""),
+        dcp_load_dedup=dcp_load_dedup,
     )

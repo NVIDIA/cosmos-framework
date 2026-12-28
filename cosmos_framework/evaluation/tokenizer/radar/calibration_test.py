@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from collections import Counter
+
 import numpy as np
 import pytest
 
@@ -245,6 +247,72 @@ def test_ceiling_v2_rewraps_a_movers_doppler_into_the_current_ambiguity() -> Non
     assert cal.ceiling_counts_v1(real, [ego, ego], amb, cal.RADAR_PERIOD_S, [1])["ceiling_tp"] == 0
 
 
+def test_gate_gt_carries_the_sensor_velocity_only_when_given() -> None:
+    real = _cloud([10.0], [0.0], [-5.0])
+    assert "ego_vxy" not in cal.gate_gt(real, 5.0) and cal.gate_gt(real, 5.0)["ego_mps"] == 5.0
+    gt = cal.gate_gt(real, 5.0, np.array([5.0, -0.3, 0.1]))
+    assert gt["ego_vxy"] == pytest.approx([5.0, -0.3]) and "ego_vxy" not in real
+    with pytest.raises(ValueError, match="needs"):
+        cal.gate_gt(real, 5.0, [5.0])
+
+
+def test_gate_gt_rejects_a_non_finite_ego_speed_or_sensor_velocity() -> None:
+    real = _cloud([10.0], [0.0], [-5.0])
+    with pytest.raises(ValueError, match="ego speed must be finite"):
+        cal.gate_gt(real, float("nan"))
+    with pytest.raises(ValueError, match="ego speed must be finite"):
+        cal.gate_gt(real, float("inf"), [1.0, 0.0])
+    with pytest.raises(ValueError, match="sensor velocity .* must be finite"):
+        cal.gate_gt(real, 5.0, [float("nan"), 0.0])
+    with pytest.raises(ValueError, match="sensor velocity .* must be finite"):
+        cal.gate_gt(real, 5.0, [1.0, float("inf")])
+
+
+def test_gate_gt_drops_a_stale_ego_vxy_when_the_sensor_velocity_is_not_given() -> None:
+    """The opt-out (``sensor_velocity=None``) must win even if the input dict already carries ``ego_vxy``."""
+    real = {**_cloud([10.0], [0.0], [-5.0]), "ego_vxy": np.array([9.0, 1.0])}
+    gt = cal.gate_gt(real, 5.0)
+    assert "ego_vxy" not in gt
+    assert real["ego_vxy"] == pytest.approx([9.0, 1.0])  # the input dict itself is untouched
+
+
+def test_gate_velocity_follows_the_shared_switch(monkeypatch: pytest.MonkeyPatch) -> None:
+    motion = _still(2, 10.0)
+    assert cal.SENSOR_VELOCITY_GATE is True  # the sensor-velocity gate is the default (since 2026-11-23)
+    assert cal.gate_velocity(motion, 1) == pytest.approx([10.0, 0.0])
+    assert cal.gate_velocity(motion, 1, False) is None
+    with pytest.raises(ValueError, match="needs its motion"):
+        cal.gate_velocity(motion, 5)
+    monkeypatch.setattr(cal, "SENSOR_VELOCITY_GATE", False)  # the opt-out: the pre-2026-11-23 ego-speed gate
+    assert cal.gate_velocity(motion, 1) is None
+    assert cal.gate_velocity(motion, 1, True) == pytest.approx([10.0, 0.0])
+
+
+def test_ceiling_v2_gate_uses_the_sensor_velocity_of_the_scored_scan() -> None:
+    """Driving 12 m/s with the radar's mount sliding sideways at 1.5 m/s (a turn's yaw rate x lever arm; heading held
+    fixed here to isolate the gate). Scan 1 reads a near point 0.4 m/s off its static value: the gate built from the
+    sensor's own velocity accepts it (half-width 0.55 m/s at 1.4 m), the boresight-only gate does not (0.25 m/s).
+    Every other point is predicted exactly and matches either way."""
+    vel, a, dt = np.array([12.0, 1.5]), 24.7, cal.RADAR_PERIOD_S
+    world = np.array([[2.0, 0.075], [40.0, 5.0], [80.0, -10.0], [120.0, 3.0]])
+    pos = {k: vel * dt * k for k in range(2)}
+    real = [_scan(world, 0.0, pos[k], vel, a) for k in range(2)]
+    near = int(np.argmin(real[1]["range_m"]))
+    assert real[1]["range_m"][near] == pytest.approx(1.4, abs=0.01) and abs(real[1]["azimuth_deg"][near]) < 0.5
+    real[1]["doppler_mps"][near] += 0.4
+    motion = cal.ClipMotion(0, {0: vel, 1: vel}, {0: 0.0, 1: 0.0}, pos, [], [], {})
+    ego = [float(np.hypot(*vel))] * 2
+    full = cal.ceiling_counts_v2(real, ego, [a, a], motion, [1])  # the default: the sensor-velocity gate
+    scalar = cal.ceiling_counts_v2(real, ego, [a, a], motion, [1], sensor_velocity_gate=False)
+    assert (full["ceiling_tp"], scalar["ceiling_tp"]) == (4, 3)
+    # the opt-out reproduces the pre-2026-11-23 behaviour exactly: the gate reads ego_mps along the boresight
+    pred = cal.ceiling_cloud_v2(real[0], motion, 0, 1, a, a)
+    assert scalar["ceiling_tp"] == cal.match_counts(pred, {**real[1], "ego_mps": ego[1]}, a)[0]
+    # the model's side, built the documented way, reads the same gate
+    gt = cal.gate_gt(real[1], ego[1], cal.gate_velocity(motion, 1, True))
+    assert full["ceiling_tp"] == cal.match_counts(pred, gt, a)[0]
+
+
 def test_rewrap_is_exact_within_half_the_old_ambiguity_of_the_static_value() -> None:
     true = np.linspace(-25.0, 5.0, 61)
     got = cal.rewrap_doppler(sn.wrap(true, 24.7), -15.0, 24.7, 18.6)
@@ -329,6 +397,30 @@ def test_persistent_counts_split_matches_and_the_scores_ignore_non_persistent_hi
     assert float(c["recall"]) == 1.0 and float(c["precision_dc"]) == pytest.approx(60 / 61)
     with pytest.raises(ValueError, match="persistent mask has shape"):
         cal.persistent_match_counts(real[1], {**real[1], "ego_mps": v}, np.ones(3, bool), a)
+
+
+def test_persistent_counts_pass_each_scans_sensor_velocity_to_the_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    v, a = 15.0, 20.0
+    world = np.c_[np.linspace(20, 120, 10), np.linspace(-10, 10, 10)]
+    real = _world_scans(world, v, a, 4)
+    motion = _still(4, v)
+    for k in motion.velocity:  # a distinct (vx, vy) per scan, so the test sees which scan's velocity reached the gate
+        motion.velocity[k] = np.array([v, 0.01 * (k + 1)])
+    seen: list[tuple[float, ...] | None] = []
+    real_match = cal.match
+
+    def spy(pred: dict, gt: dict, ambiguity: float, metric: str = cal.OFFICIAL_METRIC) -> tuple[np.ndarray, np.ndarray]:
+        seen.append(None if "ego_vxy" not in gt else tuple(np.round(gt["ego_vxy"], 6)))
+        return real_match(pred, gt, ambiguity, metric)
+
+    monkeypatch.setattr(cal, "match", spy)
+    on = cal.persistent_counts_v2(real, real, [v] * 4, [a] * 4, motion, [1, 2])  # the default
+    # per scored scan t: the persistence match reads scan t + 1's velocity, the model and ceiling sides scan t's
+    assert Counter(seen) == Counter([(v, 0.03), (v, 0.02), (v, 0.02), (v, 0.04), (v, 0.03), (v, 0.03)])  # order-free
+    seen.clear()
+    off = cal.persistent_counts_v2(real, real, [v] * 4, [a] * 4, motion, [1, 2], sensor_velocity_gate=False)
+    assert seen == [None] * 6
+    assert on == off  # a straight drive with 1-3 cm/s of sideways speed: the gate is the same to the count
 
 
 def test_persistent_scores_by_hand() -> None:

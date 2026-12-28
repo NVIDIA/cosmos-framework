@@ -795,3 +795,24 @@ def test_create_batches_from_dataset_packs_by_tokens_of_the_loaded_model(tmp_pat
         list(batching.create_batches_from_dataset(samples, SimpleNamespace(tokenizer_vision_gen=None), max_model_len=1))
     with pytest.raises(ValueError, match="Expected video to be a tensor"):
         list(batching.create_batches_from_dataset([(samples[0][0], {"video": [1]})], model, max_num_seqs=1))
+
+
+@pytest.mark.parametrize("modes", [(ModelMode.POLICY, ModelMode.WAM), (ModelMode.WAM, ModelMode.POLICY)])
+def test_standalone_policy_and_wam_use_separate_batches(
+    tmp_path: Path, pipeline: RecordingPipeline, modes: tuple[ModelMode, ModelMode]
+) -> None:
+    samples, settings = _built_samples(
+        tmp_path, pipeline, *[{"name": mode.value, "prompt": "Reach", "num_frames": 5, "seed": 1} for mode in modes]
+    )
+    for sample, mode in zip(samples, modes, strict=True):
+        sample.model_mode = mode
+    batches = batching.plan_replica_batches(
+        samples,
+        replica_id=0,
+        num_replicas=1,
+        settings=settings,
+        prompt_port=SimpleNamespace(input_caption_key=settings.input_caption_key),
+        max_model_len=None,
+        max_num_seqs=2,
+    )
+    assert [[sample.model_mode for sample in batch] for batch in batches] == [[modes[0]], [modes[1]]]

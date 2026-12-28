@@ -5,19 +5,26 @@
 
 Topology
 --------
-- ``dp_replicate * dp_shard == world_size`` — the dp dims partition all ranks.
+- ``dp_replicate * dp_shard == world_size`` — the dp dims partition all ranks
+  for non-MoE parameters.
+- ``dp_shard_with_ep * ep == world_size`` — when expert parallelism is active
+  (``ep > 1``), MoE expert parameters use a separate mesh over the same
+  ranks: experts are sharded on the ``ep`` axis and FSDP-sharded on the
+  ``dp_shard_with_ep`` axis.
 - ``cp`` (context parallel) and ``cfgp`` (CFG parallel) are *overlay* axes:
-  they do NOT consume FSDP rank slots.  ``cfgp * cp`` must divide
+  they do NOT consume DP or MoE rank slots.  ``cfgp * cp`` must divide
   ``world_size`` so the overlay grid is well-formed, but the same rank may
-  appear in both a dp group AND a cp/cfgp group.
+  appear in both a dp group, moe group, AND a cp/cfgp group.
 
-Three meshes are built (``dp_mesh`` always for training, the overlays depending
-on which of their axes are >1):
+Up to five meshes are built (DP always for training; others when enabled):
 
 ================  ===========================================================
 Mesh              Shape / dims
 ================  ===========================================================
-``dp_mesh``       2-D ``(dp_replicate, dp_shard)`` for FSDP/HSDP
+``dp_mesh``       2-D ``(dp_replicate, dp_shard)`` for FSDP/HSDP on non-MoE
+                  parameters
+``moe_mesh``      2-D ``(dp_shard, ep)`` for expert parallelism + FSDP on MoE
+                  parameters (only when ``ep > 1``)
 ``cp_mesh``       1-D, size ``cp``    (context parallelism)
 ``cfgp_mesh``     1-D, size ``cfgp``  (CFG parallelism, inference-only)
 ================  ===========================================================
@@ -28,12 +35,13 @@ Mesh              Shape / dims
 
 Use cases
 ---------
-- VLM training      — ``dp_shard`` (+ optional ``dp_replicate``); cp=cfgp=1.
-- VFM training      — ``dp_shard`` (+ optional ``dp_replicate``) + optional cp.
+- VLM training      — ``dp_shard`` (+ optional ``dp_replicate``) + optional cp; ep=cfgp=1.
+- VFM training      — ``dp_shard`` (+ optional ``dp_replicate``) + optional cp/ep.
 - VFM inference     — ``dp_shard`` (optionally replicated) + cfgp/cp overlays.
 
 FSDP wrapping for VLM ``HFModel`` instances lives in
-``projects.cosmos3.cosmos3.models.parallelize_vlm``; MoT wrapping lives in
+``projects.cosmos3.cosmos3.models.parallelize_vlm``; MoT wrapping (including the
+EP code path that consumes ``moe_mesh``) lives in
 ``projects.cosmos3.cosmos3.models.mot.parallelize_unified_mot``.  Both consume
 ``ParallelDims`` from this module.
 """
@@ -53,15 +61,25 @@ class ParallelDims:
     Construct, then call :meth:`build_meshes` to allocate the underlying
     DeviceMeshes.  ``cp`` and ``cfgp`` are overlay axes that share rank slots
     with dp; the invariant ``dp_replicate * dp_shard == world_size`` always
-    holds, regardless of cp/cfgp.
+    holds, regardless of cp/cfgp.  When ``ep > 1``, an independent mesh
+    ``dp_shard_with_ep * ep == world_size`` is also enforced for MoE
+    parameters — both meshes cover the same set of ranks but in
+    different shapes.
 
     Args:
         world_size:            Total number of ranks (typically WORLD_SIZE env var).
-        dp_shard:              FSDP shard size.  Pass ``-1`` to auto-infer to
-                               ``world_size`` (overlay semantics: cp/cfgp do NOT
-                               consume the dp budget).
+        dp_shard:              FSDP shard size for non-MoE parameters.  Pass
+                               ``-1`` to auto-infer to ``world_size`` (overlay
+                               semantics: cp/cfgp do NOT consume the dp budget).
         dp_replicate:          HSDP replicate size.  Pass ``-1`` to auto-infer to
                                ``world_size // dp_shard``.
+        dp_shard_with_ep:      FSDP shard size for MoE expert parameters when
+                               EP is active.  Pass ``-1`` to auto-infer to
+                               ``world_size // ep``.  Ignored when ``ep == 1``.
+        ep:                    Expert parallel size (``1`` to disable).  Shards
+                               MoE expert weights across ``ep`` ranks; the
+                               remaining FSDP shard happens on
+                               ``dp_shard_with_ep``.
         cp:                    Positive context parallel size. Overlay axis; ``cp * cfgp``
                                must divide ``world_size``. The attention implementation
                                validates model-specific constraints such as query heads.
@@ -96,6 +114,8 @@ class ParallelDims:
     world_size: int
     dp_shard: int = -1
     dp_replicate: int = -1
+    dp_shard_with_ep: int = -1
+    ep: int = 1
     cp: int = 1
     cfgp: int = 1
     lb: int = 1
@@ -109,6 +129,12 @@ class ParallelDims:
         self._validate()
 
     def _validate(self) -> None:
+        if self.enable_inference_mode and self.ep > 1 and self.cp % self.ep:
+            # EP groups are contiguous ranks and CP is the innermost overlay axis: EP | CP keeps each EP group in
+            # one CFG branch, whose MoE call sequence may differ from the other branch's.
+            raise ValueError("EP must divide CP; expert collectives cannot cross CFG branches or inference replicas.")
+        if self.ep < 1:
+            raise ValueError(f"EP (Expert Parallelism) must be >= 1. got {self.ep}")
         # --- overlay range checks (run before division below) ---
         if self.fsdp_cpu_offload_blocks is not None and (not self.fsdp_cpu_offload or self.fsdp_cpu_offload_blocks < 1):
             raise ValueError("fsdp_cpu_offload_blocks requires fsdp_cpu_offload and a positive block count")
@@ -155,12 +181,24 @@ class ParallelDims:
         # --- dp_replicate auto-infer ---
         assert self.dp_replicate == -1 or self.dp_replicate >= 1, "dp_replicate must be -1 or >=1."
         if self.dp_replicate < 0:
-            log.info(
-                "dp_replicate is set to -1, will be automatically determined based on "
-                f"world_size {self.world_size} // dp_shard {self.dp_shard}."
-            )
             self.dp_replicate = self.world_size // self.dp_shard
-            log.info(f"dp_replicate is set to {self.dp_replicate}.")
+            log.info(
+                f"dp_replicate auto-inferred to world_size // dp_shard = "
+                f"{self.world_size} // {self.dp_shard} = {self.dp_replicate}"
+            )
+
+        # --- dp_shard_with_ep auto-infer (only relevant when EP is on) ---
+        # The MoE partition `dp_shard_with_ep × ep == world_size` is independent
+        # of the non-MoE partition `dp_replicate × dp_shard`; the two meshes
+        # cover the same ranks but in different shapes.
+        if self.ep > 1:
+            assert self.dp_shard_with_ep == -1 or self.dp_shard_with_ep >= 1, "dp_shard_with_ep must be -1 or >=1."
+            if self.dp_shard_with_ep < 0:
+                self.dp_shard_with_ep = self.world_size // self.ep
+                log.info(
+                    f"dp_shard_with_ep auto-inferred to world_size // ep = "
+                    f"{self.world_size} // {self.ep} = {self.dp_shard_with_ep}"
+                )
 
         # --- partition checks ---
         rest = self.world_size // (self.cfgp * self.cp)
@@ -174,6 +212,19 @@ class ParallelDims:
                 f"Invalid parallel dims: dp_replicate({self.dp_replicate}) * "
                 f"dp_shard({self.dp_shard}) != WORLD_SIZE({self.world_size})"
             )
+        if self.ep > 1:
+            if self.dp_shard_with_ep * self.ep != self.world_size:
+                raise ValueError(
+                    f"Invalid parallel dims: dp_shard_with_ep({self.dp_shard_with_ep}) * "
+                    f"ep({self.ep}) != WORLD_SIZE({self.world_size})"
+                )
+            # Expert FSDP uses the world-wide MoE mesh, even when dense FSDP is
+            # replica-local. Independent samples can execute different forward counts.
+            if self.enable_inference_mode and self.dp_enabled and rest > 1:
+                raise ValueError(
+                    "EP with FSDP requires a single inference replica (CP * CFGP == WORLD_SIZE); "
+                    "expert FSDP collectives cannot cross independent inference replicas."
+                )
 
     # --- mesh construction --------------------------------------------------
 
@@ -189,15 +240,18 @@ class ParallelDims:
         return init_device_mesh(device_type, tuple(dims), mesh_dim_names=tuple(names))
 
     def build_meshes(self, device_type: str = "cuda") -> None:
-        """Build the dp / cp / cfgp meshes.
+        """Build the dp / moe / cp / cfgp / lb meshes.
 
         cp + cfgp are bundled into a single 3-D overlay mesh
         ``(rest, cfgp, cp)`` so they share the same backing process group;
-        the dp mesh is a separate 2-D ``(dp_replicate, dp_shard)``.
+        the dp mesh is a separate 2-D ``(dp_replicate, dp_shard)``, and the
+        moe mesh (only when ``ep > 1``) is a separate 2-D
+        ``(dp_shard_with_ep, ep)`` covering the same ranks with a different
+        partition shape.
 
         After this call, :attr:`mesh` may contain any subset of the keys
-        ``'dp'``, ``'dp_shard'``, ``'dp_replicate'``, ``'cp'``, ``'cfgp'``
-        depending on which axes are enabled.
+        ``'dp'``, ``'dp_shard'``, ``'dp_replicate'``, ``'moe'``, ``'cp'``,
+        ``'cfgp'`` depending on which axes are enabled.
         """
         self._meshes = {}
 
@@ -227,6 +281,17 @@ class ParallelDims:
             if self.dp_replicate_enabled:
                 self._meshes["dp_replicate"] = self._meshes["dp"]["dp_replicate"]
 
+        # MoE mesh: (dp_shard, ep) — expert weights are Shard(0) on "ep",
+        # then FSDP Shard(2) (input features) on "dp_shard".  Note this "dp_shard" axis is
+        # `dp_shard_with_ep` (= world_size / ep), distinct from the non-MoE
+        # `dp_shard` axis above; the two meshes are independent partitions
+        # of the same world.
+        if self.ep_enabled:
+            self._meshes["moe"] = self._build_mesh(
+                device_type,
+                dims=[self.dp_shard_with_ep, self.ep],
+                names=["dp_shard", "ep"],
+            )
         if self.lb_enabled:
             # A separate mesh, not folded into the cp/cfgp overlay: lb groups ranks for a
             # one-off data exchange unrelated to how the packed sequence is sharded, so it
@@ -245,10 +310,10 @@ class ParallelDims:
         """Read-only view of all built meshes.
 
         Empty until :meth:`build_meshes` is called.  After that, may contain
-        any subset of ``'dp'``, ``'dp_shard'``, ``'dp_replicate'``, ``'cp'``,
-        ``'cfgp'`` depending on which axes are enabled.  Prefer the named
-        accessors (:attr:`dp_mesh`, :attr:`dp_shard_mesh`, …) over keying
-        into this dict directly.
+        any subset of ``'dp'``, ``'dp_shard'``, ``'dp_replicate'``, ``'moe'``,
+        ``'cp'``, ``'cfgp'`` depending on which axes are enabled.  Prefer the
+        named accessors (:attr:`dp_mesh`, :attr:`dp_shard_mesh`,
+        :attr:`moe_mesh`, …) over keying into this dict directly.
         """
         return self._meshes
 
@@ -266,6 +331,14 @@ class ParallelDims:
     def dp_replicate_mesh(self) -> "DeviceMesh | None":
         """1-D ``dp_replicate`` mesh, or None if dp_replicate is not enabled."""
         return self._meshes.get("dp_replicate")
+
+    @property
+    def moe_mesh(self) -> "DeviceMesh | None":
+        """2-D ``(dp_shard, ep)`` mesh for MoE parameters, or None if EP is
+        not enabled.  Expert weights are ``Shard(0)`` on the ``ep`` axis and
+        FSDP-sharded on the ``dp_shard`` axis.
+        """
+        return self._meshes.get("moe")
 
     @property
     def cp_mesh(self) -> "DeviceMesh | None":
@@ -298,18 +371,27 @@ class ParallelDims:
 
     @property
     def dp_shard_enabled(self) -> bool:
+        """True if data parallelism is active (sharding > 1)."""
         return self.dp_shard > 1
 
     @property
     def dp_replicate_enabled(self) -> bool:
+        """True if data parallelism is active (replication > 1)."""
         return self.dp_replicate > 1
 
     @property
+    def ep_enabled(self) -> bool:
+        """True if expert parallelism is active (``ep > 1``)."""
+        return self.ep > 1
+
+    @property
     def cp_enabled(self) -> bool:
+        """True if context parallelism is active (``cp > 1``)."""
         return self.cp > 1
 
     @property
     def cfgp_enabled(self) -> bool:
+        """True if CFG parallelism is active (``cfgp > 1``)."""
         return self.cfgp > 1
 
     @property

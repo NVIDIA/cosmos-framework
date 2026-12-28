@@ -38,7 +38,7 @@ import yaml
 
 GITHUB = "https://github.com/NVIDIA/cosmos-framework"
 RAW_GITHUB = "https://raw.githubusercontent.com/NVIDIA/cosmos-framework/main"
-SYNCED_PREFIX = "docs/posttrain/"  # synced from upstream: never edit; problems only warn
+SYNCED_PREFIX = "docs/posttrain/"  # Warn for this directory regardless of which repository owns a page.
 SITE_ONLY_PREFIX = "tools/docs/site/"  # pages that exist only on the site; links are site paths
 DOCS_DIR = "docs-site"
 SITE_DIR = "site"
@@ -501,7 +501,7 @@ class Stager:
         """
         where = f"{page_src}:{line}"
         synced = page_src.startswith(SYNCED_PREFIX)
-        problem = self.warn if synced else self.error  # synced pages cannot be fixed here
+        problem = self.warn if synced else self.error
         bracketed = target.startswith("<") and target.endswith(">")
         raw = target[1:-1] if bracketed else target
         if SCHEME_RE.match(raw) or raw.startswith("//"):

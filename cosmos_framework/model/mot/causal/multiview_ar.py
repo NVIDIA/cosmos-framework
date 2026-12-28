@@ -28,7 +28,7 @@ class JointARCache:
     """Handle persistent-K/V layout and attention metadata for a joint AR pipeline.
 
     This coordinator maps current RGB/LiDAR chunks to cache slots, restores their
-    original position IDs, and builds token labels for maskless attention.
+    original position IDs, and builds token labels for cuDNN replay attention.
     JointChunkMemory owns the actual per-layer K/V buffers.
 
     Each layer's K and V buffers have shape [1,S,H_kv/CP,D], where S is the allocated
@@ -212,7 +212,7 @@ class JointARCache:
             Query labels: [current sensor chunk]
             Key labels:   [text | current sensor chunk | persistent history]
 
-        The network uses this metadata to build the maskless attention plan.
+        The network uses this metadata to build the cuDNN replay attention plan.
         """
         names = [field.name for field in fields(FlexQueryMetadata)]
         current = {name: getattr(metadata.query, name).clone() for name in names}  # each [Q]

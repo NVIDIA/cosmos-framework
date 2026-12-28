@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """Importable custom-data fixtures used by posttrain extension-point tests."""
 
 from __future__ import annotations
@@ -14,6 +13,34 @@ from cosmos_framework.posttrain.schema import ObsBundle
 def build_prompt_dataset(count: int = 2, prefix: str = "question") -> list[dict[str, str]]:
     """Return raw prompt rows whose columns are mapped by the framework."""
     return [{"question": f"{prefix}-{index}", "answer": f"answer-{index}"} for index in range(count)]
+
+
+class CheckpointablePromptDataset:
+    """Fixed prompt rows that declare the identity and stateless hooks exact prompt resume requires."""
+
+    def __init__(self, count: int = 2, prefix: str = "question") -> None:
+        self._rows: list[dict[str, str]] = build_prompt_dataset(count, prefix)
+        self._prefix: str = prefix
+
+    def __len__(self) -> int:
+        return len(self._rows)
+
+    def __getitem__(self, index: int) -> dict[str, str]:
+        return self._rows[index]
+
+    def cursor_fingerprint(self) -> str:
+        return f"checkpointable-prompt-fixture:{self._prefix}:{len(self._rows)}"
+
+    def cursor_state_dict(self) -> dict[str, Any]:
+        return {}
+
+    def load_cursor_state_dict(self, state: dict[str, Any]) -> None:
+        del state
+
+
+def build_checkpointable_prompt_dataset(count: int = 2, prefix: str = "question") -> CheckpointablePromptDataset:
+    """Return a custom prompt source that may claim exact cursor continuation."""
+    return CheckpointablePromptDataset(count, prefix)
 
 
 def build_preference_dataset(count: int = 2) -> list[tuple[str, dict[str, Any], dict[str, Any]]]:

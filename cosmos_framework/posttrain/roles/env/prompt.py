@@ -12,10 +12,12 @@ from typing import TYPE_CHECKING, Any, Literal
 from cosmos_framework.posttrain.roles.env.dataset import (
     ArithmeticEnv,
     DatasetEnv,
+    JsonlRows,
     TrainValidationEnv,
     hf_items,
     jsonl_prompts,
     map_prompt_items,
+    project_prompt_items,
     require_readable_jsonl,
 )
 from cosmos_framework.posttrain.roles.env.identity import dataset_fingerprint, stable_value_digest
@@ -51,6 +53,10 @@ class DatasetSourceIdentity:
 
 def validate_dataset_source(data_config: Any) -> None:
     """Fail before role placement when a configured dataset cannot be loaded."""
+    if getattr(data_config, "cursor_resume", "auto") == "strict" and not (
+        data_config.path or data_config.name or data_config.factory
+    ):
+        raise ValueError("strict prompt continuation requires an explicit checkpointable dataset source")
     if data_config.path:
         require_readable_jsonl(data_config.path)
     if data_config.factory:
@@ -95,6 +101,17 @@ def dataset_items(data_config: Any) -> Any:
             source_identity=f"custom-prompt-sha256:{hashlib.sha256(identity).hexdigest()}",
         )
     if data_config.path:
+        metadata_columns = tuple(getattr(data_config, "metadata_columns", ()) or ())
+        if metadata_columns:
+            # The PPO projection owns the ``dataset_row`` metadata contract; reuse it rather than widen
+            # the plain JSONL loader, whose rows and fingerprint stay unchanged for every other run.
+            return project_prompt_items(
+                JsonlRows(data_config.path),
+                source_name=data_config.path,
+                prompt_column=data_config.prompt_column,
+                response_column=data_config.response_column,
+                metadata_columns=metadata_columns,
+            )
         return jsonl_prompts(
             data_config.path,
             data_config.prompt_column,
@@ -285,6 +302,18 @@ def build_prompt_env(rl: Any, config: Any = None) -> Any:
             repeat=True,
             cursor_offset=cursor_offset,
             cursor_shards=cursor_shards,
+            cursor_resume=str(rl.data.cursor_resume),
+            source_composition={
+                "prompt_column": rl.data.prompt_column,
+                "response_column": rl.data.response_column,
+                "items_fn": rl.data.items_fn,
+                # Only when set: checkpoints written without metadata columns keep resuming.
+                **(
+                    {"metadata_columns": ",".join(rl.data.metadata_columns)}
+                    if getattr(rl.data, "metadata_columns", None)
+                    else {}
+                ),
+            },
             **shard,
         )
     validation = getattr(rl, "validation", None)

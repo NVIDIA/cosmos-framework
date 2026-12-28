@@ -503,6 +503,8 @@ def _tar_width(archive: tarfile.TarFile, clip_keys: set[str]) -> int:
         metadata = json.load(stream)
     if not isinstance(metadata, dict):
         raise ValueError("LiDAR metadata must be a JSON object")
+    if metadata.get("azimuth_periodic", True) is not True:
+        raise ValueError("The cylindrical LiDAR tokenizer requires a periodic azimuth axis")
     width = metadata.get("n_columns")
     if (
         metadata.get("format_version") != 2

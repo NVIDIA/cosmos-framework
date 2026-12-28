@@ -422,53 +422,60 @@ an Edge checkpoint and its corresponding model and token budgets.
 
 ## Export checkpoint to Hugging Face safetensors
 
-Export the DCP checkpoint produced in Step 3 to a Hugging Face safetensors checkpoint:
+Set `RUN_DIR` to the completed run directory from Step 3. It should contain
+`config.yaml` and `checkpoints/latest_checkpoint.txt`. Use a fresh output directory.
+
+**Generator and action runs.** Use the following command for a generator or action checkpoint.
 
 ```shell
-RUN_DIR=$IMAGINAIRE_OUTPUT_ROOT/<project>/<group>/<name>
-
-CHECKPOINT_ITER=$(cat $RUN_DIR/checkpoints/latest_checkpoint.txt)
-CHECKPOINT_PATH=$RUN_DIR/checkpoints/$CHECKPOINT_ITER
+CHECKPOINT_ITER=$(cat "$RUN_DIR/checkpoints/latest_checkpoint.txt")
+CHECKPOINT_PATH="$RUN_DIR/checkpoints/$CHECKPOINT_ITER"
 
 python -m cosmos_framework.scripts.export_model \
-  --checkpoint-path $CHECKPOINT_PATH \
-  --config-file $RUN_DIR/config.yaml \
-  -o $RUN_DIR/model
+  --checkpoint-path "$CHECKPOINT_PATH" \
+  --config-file "$RUN_DIR/config.yaml" \
+  -o "$RUN_DIR/model"
 ```
 
-The exported safetensors land at `$RUN_DIR/model` and can be used in [Inference](./inference.md) commands by passing `--checkpoint-path $RUN_DIR/model`.
+The exported safetensors land at `$RUN_DIR/model`. Pass `--checkpoint-path $RUN_DIR/model` to [inference](./inference.md), then [score the generated videos](./evaluation.md#from-a-nano-training-run-to-a-video-score).
+
+**Reasoner-only runs.** If the training TOML sets `job.task = "vlm"`
+(for example, VideoPhy-2), use the VLM exporter. It loads the training
+backbone and checks the DCP keys against that model.
+
+```shell
+CKPT="$RUN_DIR/checkpoints/$(cat "$RUN_DIR/checkpoints/latest_checkpoint.txt")"
+python -m cosmos_framework.scripts.export_vlm_dcp \
+  --checkpoint-path "$CKPT" --config-file "$RUN_DIR/config.yaml" \
+  --output-dir "$RUN_DIR/model"
+```
+
+If the base model is unavailable at its saved location, pass
+`--base-model-path-or-uri` with the matching local snapshot. Check
+`export_manifest.json`, `checkpoint.json`, the safetensors and processor
+files before serving the exported VLM. The generator export options below
+apply only to `export_model`.
 
 ### ViT / vision tower (Cosmos3-Edge)
 
-The plain export above is all any recipe needs — Edge included. For Cosmos3-Edge, `export_model` bundles the SigLIP2 vision tower into `$RUN_DIR/model/vision_encoder/` and the processor/tokenizer files into the export root, so the exported directory is **self-contained**: inference runs from it offline, with no Hub download (see [Inference → Reasoner](./inference.md#reasoner)). `export_manifest.json` records where the tower and processor came from. Nano/Super exports bundle their processor files the same way.
-
-Optional flags:
+Cosmos3-Edge requires its pinned vision assets. Keep the default `--vit`
+setting. The flat export includes `edge_reasoner/` and `edge_export.json`.
+If the DCP excludes the reasoner weights, provide a complete local snapshot
+as shown below. Alternatively, replace the local path option with
+`--download-reasoner-checkpoint` to fetch the configured snapshot.
 
 ```shell
-# --no-vit: generation-only export (T2V / I2V / V2V / T2I), ~1 GB smaller.
-#     Writes include_visual=false so the checkpoint loads cleanly everywhere.
 python -m cosmos_framework.scripts.export_model \
-  --checkpoint-path $CHECKPOINT_PATH \
-  --config-file $RUN_DIR/config.yaml \
-  --no-vit \
-  -o $RUN_DIR/model
-
-# --vit-checkpoint-path: use a custom tower from a local directory
-#     (a snapshot root or a vision_encoder/ directory).
-python -m cosmos_framework.scripts.export_model \
-  --checkpoint-path $CHECKPOINT_PATH \
-  --config-file $RUN_DIR/config.yaml \
-  --vit-checkpoint-path /path/to/snapshot \
-  -o $RUN_DIR/model
-
-# --verify: smoke-test the export on this node's GPU (tiny reasoner query +
-#     tiny generation). A failure exits non-zero but keeps the export.
-python -m cosmos_framework.scripts.export_model \
-  --checkpoint-path $CHECKPOINT_PATH \
-  --config-file $RUN_DIR/config.yaml \
-  --verify \
-  -o $RUN_DIR/model
+  --checkpoint-path "$CHECKPOINT_PATH" \
+  --config-file "$RUN_DIR/config.yaml" \
+  --edge-reasoner-path /path/to/pinned/snapshot \
+  -o "$RUN_DIR/model"
 ```
+
+[Native inference](./inference.md#reasoner) also loads frozen components
+from the matching Diffusers snapshot. Cache the base snapshot and any
+guardrail models before running offline. For an optional GPU smoke test,
+add `--verify` to the export command.
 
 ## Convert to Diffusers
 
@@ -482,7 +489,11 @@ python -m cosmos_framework.scripts.convert_model_to_diffusers \
 
 The input is the Hugging Face safetensors directory produced by `export_model` above — not a raw DCP checkpoint, so run the export first. The result at `$RUN_DIR/diffusers` can be loaded with `diffusers` or passed to [Inference](./inference.md) via `--checkpoint-path $RUN_DIR/diffusers`.
 
-A generation-only checkpoint with no reasoner vision tower (`include_visual` unset) is converted without a `vision_encoder/` sidecar automatically; pass `--skip-vision-encoder` to force-skip it even when a tower is present.
+For Cosmos3-Edge, conversion requires an action-generation recipe and its
+reasoner vision assets. Use a single process and keep the vision encoder.
+For supported non-Edge generation-only exports, the converter omits the
+vision encoder if the source has none. Use `--skip-vision-encoder` to omit
+an available tower only if the target workflow does not need it.
 
 ## Config
 

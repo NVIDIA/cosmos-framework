@@ -1,6 +1,8 @@
 # Inference
 
 > **Skill:** `.agents/skills/cosmos3-inference/SKILL.md`
+>
+> **Serving:** to deploy Cosmos3 for serving, use the prebuilt [Cosmos3 NIM](../.agents/skills/cookbooks/cosmos3/nim/README.md) or build your own from the [Cosmos3 NIM Recipe](../nim/README.md).
 
 <!--TOC-->
 
@@ -211,7 +213,10 @@ Increasing context parallelism can reduce per-GPU activation memory and speed up
 - `--dp-shard-size`: Number of ranks the model is sharded over (FSDP). Defaults to all ranks (`WORLD_SIZE`).
 - `--max-num-seqs`: Maximum number of samples batched together per replica.
 - `--attention-io-layout {sequence_sharded,replicated}`: Tensor layout around attention under context parallelism. `sequence_sharded` (default) keeps hidden states sequence-sharded with Ulysses all-to-all around attention; `replicated` keeps them replicated and slices heads locally.
-- `--use-batched-cfg`: Run the conditional and unconditional CFG branches as one batched forward. Off by default because it raises peak activation memory; it is turned off automatically when `--cfgp-size 2` is used.
+- `--use-batched-cfg {auto,on,off}` controls whether the conditional and unconditional guidance branches share a forward pass. Batching can increase peak activation memory. For reproducible comparisons, keep this setting and the GPU layout fixed. Switching between batched and sequential execution can change the output even with the same seed.
+  - `auto` (default) requests batching on GPUs whose names contain `H100 80GB HBM3` or `GB200` when the packed batch has at most 5,000 generated vision tokens per GPU after context sharding. It stays off if the device or token count is unknown.
+  - Use `--use-batched-cfg off` to run the branches sequentially, or `--use-batched-cfg on` to request batching regardless of the device and token threshold.
+  - CFG parallelism (`--cfgp-size 2`) takes precedence. Guidance of 1 uses only one branch. Control hints or velocity postprocessing can also prevent batching.
 - `--ar-post-saturation-mode {default,static-compile,cuda-graph}`: Autoregressive execution after the rolling KV window saturates. `default` keeps the global `--use-torch-compile` / `--use-cuda-graphs` behaviour.
 
 ## Model Arguments
@@ -376,7 +381,12 @@ prompts, and fixed four-step sampling schedule.
 
 Examples: [`inputs/reasoner/reasoner.json`](../inputs/reasoner/reasoner.json) (text), [`inputs/reasoner/reasoner_image.json`](../inputs/reasoner/reasoner_image.json) (image), [`inputs/reasoner/reasoner_video.json`](../inputs/reasoner/reasoner_video.json) (video).
 
-**Cosmos3-Edge vision tower:** with a local `--checkpoint-path`, the vision tower and processor load from the checkpoint itself (`vision_encoder/` + processor files, bundled by default by [`export_model`](./training.md#vit--vision-tower-cosmos3-edge)) — such exports run fully offline (add `--no-guardrails`, since [guardrails](#guardrails) download their own models). If the checkpoint has no bundle (e.g. a `--no-vit` export), the tower is fetched from `nvidia/Cosmos3-Edge` on the Hub instead; when that fails (offline, missing `HF_TOKEN`), the error says so and suggests re-exporting with the default `--vit`. Nano/Super checkpoints without a vision tower (`include_visual=false`) reject reasoner image/video samples up front with a clear error.
+**Cosmos3-Edge vision tower.** The [flat Edge export](./training.md#vit--vision-tower-cosmos3-edge)
+requires a pinned reasoner and includes its vision assets under
+`edge_reasoner/`. For offline inference, also cache the matching Diffusers
+snapshot for the frozen components and the [guardrail models](#guardrails).
+Nano and Super exports without a vision tower (`include_visual=false`)
+cannot process image or video prompts in reasoner mode.
 
 ### Custom Defaults
 

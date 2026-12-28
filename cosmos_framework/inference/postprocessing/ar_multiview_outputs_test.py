@@ -56,6 +56,31 @@ def test_decoder_decodes_each_logical_frame_as_a_view_batch_and_restores_the_cam
     torch.testing.assert_close(view1, expected1)
 
 
+class _InProcessPartitioner:
+    """Stands in for a replica group: runs every rank's unit here and delivers each result in unit order."""
+
+    def __init__(self, group_size: int) -> None:
+        self.group_size = group_size
+
+    def run(self, units: list[Any], *, collect_on: int | None, on_collected: Any, label: str) -> None:
+        for owner, unit in enumerate(units):
+            on_collected(owner, unit.run())
+
+
+@pytest.mark.parametrize("group_size", [1, 2])
+def test_decode_rgb_chunk_leaves_frames_on_the_latents_device_without_to_host(group_size: int) -> None:
+    # Meta tensors stand in for a GPU: they compute shapes, and copying one to the host would raise.
+    latent = torch.zeros(1, C, V * 3, H, W, device="meta")  # camera-major [1,C,V*T,h,w]
+    partitioner = _InProcessPartitioner(group_size) if group_size > 1 else None
+    video = mod.decode_rgb_chunk(
+        _fake_decode, latent, num_views=V, output_range="[-1,1]", partitioner=partitioner, to_host=False
+    )
+    assert video.device.type == "meta" and video.shape == (V, 3, 3 * TCF, H, W)
+    latent = torch.zeros(1, C, V * 3, H, W)
+    host = mod.decode_rgb_chunk(_fake_decode, latent, num_views=V, output_range="[-1,1]", partitioner=partitioner)
+    assert host.device.type == "cpu" and torch.all(host == 0.5)
+
+
 def test_decoder_in_unit_range_skips_the_normalisation_and_refuses_other_ranges() -> None:
     video = ARMultiviewDecoder(decode=_fake_decode, num_views=V, output_range="[0,1]").consume(_logical_frames(1))
     torch.testing.assert_close(video[0, 0, 0, 0, 0], torch.tensor(0.0))

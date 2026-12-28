@@ -848,3 +848,37 @@ def test_legacy_batches_without_sr_fields_are_left_untouched(
     assert set(data_batch) == {"images", "image_size"}
     assert data_batch["images"][0][0] is pixels
     assert data_batch["image_size"][0] is image_size
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize(
+    ("media_key", "modality", "frames"), [("images", "image2image", 1), ("video", "video2video", 17)]
+)
+def test_mixed_packer_keeps_sr_routes_with_their_sample(
+    monkeypatch: pytest.MonkeyPatch, media_key: str, modality: str, frames: int
+) -> None:
+    from cosmos_framework.data.generator.conditioning.batch_normalization import (
+        normalize_vision_batch_inplace,
+    )
+    from cosmos_framework.datasets.generator.joint_dataloader import collate_mixed_samples
+
+    monkeypatch.setattr(wan2pt2_module, "Wan2pt2VAEInterface", _FakeWanTokenizer)
+    model = _training_model([_capability(modality, frames)])
+    paired = _paired_batch(media_key, modality, num_frames=frames)
+    sr = {key: value[0] for key, value in paired.items() if key != "image_size"}
+    sr.update(image_size=paired["image_size"], sequence_plan=_paired_plan(paired, media_key))
+    ordinary = {media_key: [sr[media_key][0]], "sequence_plan": SequencePlan(has_text=True, has_vision=True)}
+    editing = {**ordinary, media_key: sr[media_key]}
+    batch = collate_mixed_samples(
+        [ordinary, sr, {"sequence_plan": SequencePlan(has_text=True, has_lidar=True)}, editing]
+    )
+    normalize_vision_batch_inplace(batch, video_key="video", tensor_kwargs_fp32={"dtype": torch.float32})
+    assert batch["num_vision_items_per_sample"] == [1, 2, 0, 2]
+    media = batch["video"]
+    MoTPipelineExecutor._prepare_high_resolution_training_batch(model, batch, batch["sequence_plan"])
+    assert batch["video"] is media
+    assert batch["vision_tokenizer_resolution"] == [None, "720", "1080", None, None]
+    batch[SR_LR_TOKENIZER_RESOLUTION_KEY][1] = "invalid-route"
+    with pytest.raises(ValueError, match="no unique checkpoint capability"):
+        MoTPipelineExecutor._prepare_high_resolution_training_batch(model, batch, batch["sequence_plan"])

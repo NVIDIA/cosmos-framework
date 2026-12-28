@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 import torch
 
+from cosmos_framework.configs.base.defaults.parallelism import ParallelismConfig
 from cosmos_framework.data.generator.conditioning.superresolution_helpers import (
     sequence_lr_conditioning_enabled,
 )
@@ -260,7 +261,11 @@ def test_load_mot_inference_binds_the_codec_options_only_when_a_flag_is_set(
     monkeypatch.setattr(loading, "resolve_public_model", lambda source: source)
     import cosmos_framework.inference.config.hf as hf
 
-    monkeypatch.setattr(hf, "pipeline_config_from_hf", lambda *a, **k: SimpleNamespace(resolution="256"))
+    monkeypatch.setattr(
+        hf,
+        "pipeline_config_from_hf",
+        lambda *a, **k: SimpleNamespace(resolution="256", parallelism=ParallelismConfig()),
+    )
     (tmp_path / "scheduler").mkdir(exist_ok=True)
     (tmp_path / "scheduler" / "scheduler_config.json").write_text("{}")
     loading.load_mot_inference(tmp_path, device="cpu")
@@ -496,5 +501,5 @@ def test_published_loader_builds_the_visual_tower_and_binds_its_processor_only_o
     assert plain["config"].vlm_config.model_instance["include_visual"] is False
     assert visual["config"].vlm_config.model_instance["include_visual"] is True
     # The component loader is the same either way: the tower is the resolved config's, not a loader option.
-    keywords = {"device": "cpu", "dp_shard_size": 1, "cp_size": 1, "cfgp_size": 1}
+    keywords = {"device": "cpu", "dp_shard_size": 1, "cp_size": 1, "cfgp_size": 1, "ep_size": 1}
     assert plain["component_loader"].keywords == keywords and visual["component_loader"].keywords == keywords

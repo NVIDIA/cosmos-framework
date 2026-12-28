@@ -126,7 +126,7 @@ model:
       - 61
       - 73
       keep_decoder_cache: false
-      object_store_credential_path_pretrained: credentials/gcp_checkpoint.secret
+      object_store_credential_path_pretrained: credentials/<credential>.secret
       spatial_compression_factor: 16
       temporal_compression_factor: 4
       temporal_window: null
@@ -151,7 +151,7 @@ model:
         _type: projects.cosmos3.cosmos3.configs.base.defaults.reasoner.PretrainedWeightsConfig
         backbone_path: s3://bucket/cosmos3/pretrained/huggingface/nvidia/Cosmos3-Edge-Reasoner-590c1c0/
         checkpoint_format: nemotron_3_dense_vl
-        credentials_path: credentials/gcp_checkpoint.secret
+        credentials_path: credentials/<credential>.secret
         enable_gcs_patch_in_boto3: true
         enabled: false
       qk_norm: false

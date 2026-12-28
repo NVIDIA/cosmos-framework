@@ -162,7 +162,7 @@ def test_continuation_plan_reads_data_replicas_and_emits_exact_overrides(tmp_pat
 
 def test_continuation_refuses_a_source_run_whose_shards_refilled_unequally(tmp_path: Path) -> None:
     """`consumed_per_shard = consumed // data_replicas` assumes every shard answered
-    every draw. Under `rl.dynamic_sampling_refill_mode=short_cells` (not on main) the short cells refill alone
+    every draw. Under `rl.dynamic_sampling_refill_mode=short_cells` (tracked change, not on main) the short cells refill alone
     and the idle cells draw 0, so the shards' counts differ; the even split then re-serves trained prompts on the
     shard that drew more and skips unseen prompts on the shard that drew less. Part 1 shows that mechanism with the
     framework's cursor; part 2 is the contract: `from_run` refuses such a source run, and accepts the default mode,

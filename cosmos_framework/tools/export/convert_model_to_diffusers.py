@@ -26,8 +26,10 @@ _init_conversion_script()
 import json
 import shutil
 import struct
+from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Annotated, Any, Literal
 
 import pydantic
@@ -38,8 +40,15 @@ from cosmos_framework.checkpoint.formats.diffusers_export import (
     REASONER_AUDIO_SUBFOLDER,
     export_reasoner_audio,
 )
-from cosmos_framework.checkpoint.loading import CheckpointConfig, CheckpointDirHf
+from cosmos_framework.checkpoint.loading import (
+    CheckpointConfig,
+    CheckpointDirHf,
+    _download_hf_checkpoint,
+    sanitize_uri,
+)
 from cosmos_framework.checkpoint.registrations import register_checkpoints
+from cosmos_framework.checkpoint.tokenizer_lidar import resolve_artifact_path
+from cosmos_framework.configs.core.flags import INTERNAL
 from cosmos_framework.configs.core.serialization import (
     deserialize_config_dict,
     serialize_config_dict,
@@ -52,6 +61,7 @@ from cosmos_framework.inference.preprocessing.requests import (
     ResolvedPath,
     _normalize_dotlist_overrides,
 )
+from cosmos_framework.runtime.io import easy_io
 from cosmos_framework.runtime.launch.script_init import get_rank, get_world_size
 from cosmos_framework.runtime.logging import log
 from cosmos_framework.tools.export.cosmos3_nano_sim_auto_export import (
@@ -76,6 +86,7 @@ from cosmos_framework.tools.export.export_config_utils import (
 from cosmos_framework.tools.export.lidar_vae_export import (
     LIDAR_VAE_SUBFOLDER,
     LIDAR_VAE_WEIGHTS,
+    export_lidar_vae,
     validate_lidar_vae,
     validate_lidar_vae_destination,
 )
@@ -149,7 +160,7 @@ class Args(pydantic.BaseModel):
     """Maximum transformer safetensors shard size in GiB."""
 
     max_load_size_gib: pydantic.PositiveFloat = 480.0
-    """Maximum aggregate CPU-memory staging window across conversion workers."""
+    """Aggregate staging budget in GiB for whole tensors. Fragment streaming ignores this setting."""
 
 
 class EdgePolicyMetadata(pydantic.BaseModel):
@@ -198,6 +209,69 @@ def _load_training_config_with_experiment_discovery(checkpoint_config: Any) -> A
         checkpoint_config.experiment,
         overrides=experiment_overrides,
     )
+
+
+def _local_tokenizer_file(path: str, config: dict[str, Any], directory: str) -> Path | None:
+    """Resolve a configured tokenizer file, or return None to use its Hugging Face mirror."""
+    uri = (
+        path if Path(path).expanduser().is_absolute() else resolve_artifact_path(path, config.get("bucket_name") or "")
+    )
+    if uri.startswith("hf://"):
+        uri = _download_hf_checkpoint(uri)
+    elif uri.startswith("s3://"):
+        credential = config.get("object_store_credential_path_pretrained")
+        if not INTERNAL or not credential:
+            return None
+        try:
+            uri = easy_io.copyfile_to_local(
+                uri, directory, dst_type="dir", backend_args={"backend": "s3", "s3_credential_path": credential}
+            )
+        except (OSError, ValueError, RuntimeError):
+            log.warning(f"Could not download tokenizer {uri} from S3. Using the Hugging Face mirror.")
+            return None
+    local_path = Path(uri).expanduser().resolve()
+    if not local_path.is_file():
+        raise FileNotFoundError(f"Tokenizer file not found: {local_path}")
+    return local_path
+
+
+def _prepare_tokenizers(
+    tokenizer_sources: Any, model_config: dict[str, Any], directory: str
+) -> tuple[Path | None, Path | None, Path | None]:
+    video_path = None
+    video = tokenizer_sources.get("tokenizer") or {}
+    video_weights = video.get("vae_path")
+    if isinstance(video_weights, str) and Path(video_weights).name == "Wan2.2_VAE.pth":
+        video_path = _local_tokenizer_file(video_weights, video, directory)
+
+    if not model_config["sound_gen"]:
+        return video_path, None, None
+
+    sound = tokenizer_sources.get("sound_tokenizer")
+    if sound is not None:
+        weights = sound["avae_path"]
+        config = sound.get("avae_config_path") or os.path.splitext(weights)[0] + ".json"
+        sound_path = _local_tokenizer_file(weights, sound, directory)
+        if sound_path is not None:
+            sound_config_path = _local_tokenizer_file(config, sound, directory)
+            if sound_config_path is not None:
+                return video_path, sound_path, sound_config_path
+
+    sound_tokenizer_dir, sound_tokenizer_name = model_config["sound_tokenizer"]["avae_path"].rsplit("/", 1)
+    sound_tokenizer_uri = sanitize_uri(resolve_artifact_path(sound_tokenizer_dir, "bucket"))
+    sound_tokenizer_checkpoint = CheckpointConfig.maybe_from_uri(sound_tokenizer_uri)
+    assert sound_tokenizer_checkpoint is not None
+    sound_tokenizer_local = Path(sound_tokenizer_checkpoint.hf.download())
+    # HF-published checkpoints ship sound_tokenizer/ in the diffusers layout
+    # (config.json + diffusion_pytorch_model.safetensors), which the converter
+    # consumes directly; fall back to the legacy AVAE file pair named by the
+    # model config's avae_path.
+    sound_path = sound_tokenizer_local / "diffusion_pytorch_model.safetensors"
+    sound_config_path = sound_tokenizer_local / "config.json"
+    if not sound_path.is_file():
+        sound_path = sound_tokenizer_local / sound_tokenizer_name
+        sound_config_path = sound_path.with_suffix(".json")
+    return video_path, sound_path, sound_config_path
 
 
 def _initialize_distributed_conversion(args: Args) -> tuple[int, int]:
@@ -399,7 +473,12 @@ def convert_model_to_diffusers(args: Args) -> None:
     rank, world_size = _initialize_distributed_conversion(args)
     register_checkpoints()
     checkpoint_config = args.checkpoint.build_checkpoint(checkpoints=OmniSetupOverrides.CHECKPOINTS)
-    checkpoint_path = checkpoint_config.download_checkpoint()
+
+    weights_path = checkpoint_config.download_checkpoint()
+    checkpoint_path = weights_path
+    is_raw_dcp = (weights_path / ".metadata").is_file()
+    deployment_source = None
+    use_ema_weights = True
     manifest_path = find_causal_manifest(Path(checkpoint_path))
     causal_manifest = load_causal_manifest(manifest_path) if manifest_path is not None else None
     sim_auto_manifest_path = find_sim_auto_manifest(Path(checkpoint_path))
@@ -408,23 +487,15 @@ def convert_model_to_diffusers(args: Args) -> None:
         raise ValueError(
             "A checkpoint cannot carry both Cosmos3-Nano-Sim-Bimanual and Cosmos3-Nano-Sim-Auto manifests."
         )
-    is_raw_dcp = (Path(checkpoint_path) / ".metadata").is_file()
     hf_config_path = Path(checkpoint_path) / "config.json"
     exported_config = deserialize_config_dict(hf_config_path) if hf_config_path.is_file() else None
-    if is_raw_dcp:
-        model_dict = (
-            unstructure_config(_load_training_config_with_experiment_discovery(checkpoint_config).model)
-            if checkpoint_config.config_file_type is ConfigFileType.MODULE
-            else checkpoint_config.load_model_config_dict()
-        )
-        backbone_type = ""
-        multiview_config = None
-    elif exported_config is None:
-        model_dict = (
-            unstructure_config(_load_training_config_with_experiment_discovery(checkpoint_config).model)
-            if checkpoint_config.config_file_type is ConfigFileType.MODULE
-            else checkpoint_config.load_model_config_dict()
-        )
+    training_config = None
+    if exported_config is None or (is_raw_dcp and deployment_source is None):
+        if checkpoint_config.config_file_type is ConfigFileType.MODULE:
+            training_config = _load_training_config_with_experiment_discovery(checkpoint_config)
+            model_dict = unstructure_config(training_config.model)
+        else:
+            model_dict = checkpoint_config.load_model_config_dict()
         backbone_type = ""
         multiview_config = None
     else:
@@ -452,16 +523,17 @@ def convert_model_to_diffusers(args: Args) -> None:
     public_model_config = build_public_export_model_config(model_dict)
     if multiview_config is None and sim_auto_manifest is None:
         _require_multiview_export_metadata(model_dict["config"])
+    sensor_sources = deployment_source.get("sensor_tokenizer_sources") if deployment_source is not None else None
     lidar_config = (sim_auto_manifest or multiview_config or {}).get("lidar")
     lidar_vae_source = None
-    if lidar_config is not None and not args.config_only:
+    if lidar_config is not None and not args.config_only and sensor_sources is None:
         validate_lidar_vae_destination(args.output_path)
         lidar_vae_source = validate_lidar_vae(Path(checkpoint_path), lidar_config)
     radar_config = (multiview_config or {}).get("radar")
     if model_dict["config"].get("radar_state_ch") is not None and radar_config is None:
         raise ValueError("Missing radar deployment metadata. Re-export the source checkpoint with export_model.py.")
     radar_vae_source = None
-    if radar_config is not None and not args.config_only:
+    if radar_config is not None and not args.config_only and sensor_sources is None:
         radar_vae_source = Path(checkpoint_path) / RADAR_VAE_SUBFOLDER
         radar_config_path = radar_vae_source / "config.json"
         if not radar_config_path.is_file() or not (radar_vae_source / RADAR_VAE_WEIGHTS).is_file():
@@ -470,6 +542,36 @@ def convert_model_to_diffusers(args: Args) -> None:
         codec_config.pop("source_checkpoint", None)
         if codec_config != radar_config:
             raise ValueError("Radar VAE bundle disagrees with the exported multiview metadata.")
+
+    sensor_vae_exports = []
+    if sensor_sources is not None:
+        # Each tokenizer is exported by a single rank and must load its weights locally.
+        from unittest.mock import patch
+
+        def save_lidar_vae() -> None:
+            from importlib import import_module
+
+            from cosmos_framework.configs.core.registry import locate
+
+            assert sensor_sources is not None and lidar_config is not None
+            tokenizer_class = locate(sensor_sources["lidar_tokenizer"]["_target_"])
+            tokenizer_module = import_module(tokenizer_class.__module__)
+            with patch.object(tokenizer_module, "TRAINING", False):
+                export_lidar_vae(sensor_sources, args.output_path, lidar_config)
+
+        def save_radar_vae() -> None:
+            from cosmos_framework.runtime.manifests import radar_tokenizer
+            from cosmos_framework.tools.export.radar_vae_export import export_configured_radar_vae
+
+            assert sensor_sources is not None and radar_config is not None
+            with patch.object(radar_tokenizer, "TRAINING", False):
+                export_configured_radar_vae(sensor_sources["radar_tokenizer"], args.output_path, radar_config)
+
+        if lidar_config is not None:
+            sensor_vae_exports.append(save_lidar_vae)
+        if radar_config is not None:
+            sensor_vae_exports.append(save_radar_vae)
+
     is_edge_model = _is_edge_model_config(model_dict)
     if is_edge_model and world_size > 1:
         raise ValueError("Distributed conversion does not support Cosmos3 Edge conversion.")
@@ -555,50 +657,15 @@ def convert_model_to_diffusers(args: Args) -> None:
             "'Cosmos3-Nano-Policy-DROID' it's fine, but make sure it's expected."
         )
 
-    sound_tokenizer_path: Path | None = None
-    sound_tokenizer_config_path: Path | None = None
-    if supports_sound and not args.config_only and rank == 0:
-        sound_tokenizer_dir, sound_tokenizer_name = model_dict["config"]["sound_tokenizer"]["avae_path"].rsplit("/", 1)
-        sound_tokenizer_checkpoint = CheckpointConfig.maybe_from_uri(f"s3://bucket/{sound_tokenizer_dir}")
-        assert sound_tokenizer_checkpoint is not None
-        sound_tokenizer_local = Path(sound_tokenizer_checkpoint.hf.download())
-        # HF-published checkpoints ship sound_tokenizer/ in the diffusers layout
-        # (config.json + diffusion_pytorch_model.safetensors), which the converter
-        # consumes directly; fall back to the legacy AVAE file pair named by the
-        # model config's avae_path.
-        sound_tokenizer_path = sound_tokenizer_local / "diffusion_pytorch_model.safetensors"
-        sound_tokenizer_config_path = sound_tokenizer_local / "config.json"
-        if not sound_tokenizer_path.is_file():
-            sound_tokenizer_path = sound_tokenizer_local / sound_tokenizer_name
-            sound_tokenizer_config_path = sound_tokenizer_path.with_suffix(".json")
-        assert sound_tokenizer_path.is_file(), f"Sound tokenizer checkpoint not found: {sound_tokenizer_path}"
-        assert sound_tokenizer_config_path.is_file(), f"Sound tokenizer config not found: {sound_tokenizer_config_path}"
-    if supports_sound and not args.config_only and world_size > 1:
-        resolved_sound_paths = [
-            str(sound_tokenizer_path) if sound_tokenizer_path is not None else None,
-            str(sound_tokenizer_config_path) if sound_tokenizer_config_path is not None else None,
-        ]
-        dist.broadcast_object_list(resolved_sound_paths, src=0)
-        sound_tokenizer_path = Path(resolved_sound_paths[0]) if resolved_sound_paths[0] is not None else None
-        sound_tokenizer_config_path = Path(resolved_sound_paths[1]) if resolved_sound_paths[1] is not None else None
-
-    vlm_config = model_dict["config"]["vlm_config"]
-    tokenizer_config = vlm_config["tokenizer"]
-    vision_encoder_model = (
-        tokenizer_config.get("pretrained_model_name")
-        or tokenizer_config.get("tokenizer_type")
-        or vlm_config["model_name"]
-    )
-
     vlm_repository = model_dict["config"]["vlm_config"]["model_name"]
     vlm_include = ("*.jinja", "*.json", "*.txt")
-    is_dcp = (Path(checkpoint_path) / ".metadata").is_file()
     if args.vlm_checkpoint_path is not None and args.reasoner_checkpoint_cache_root is not None:
         raise ValueError("--vlm-checkpoint-path and --reasoner-checkpoint-cache-root are mutually exclusive.")
     # The Nano release bundles the tokenizer and trained vision tower under its public model ID.
     # Standalone reasoner checkpoints supplied by the caller retain their Qwen layout.
     bundled_nano = (
         vlm_repository == "nvidia/Cosmos3-Nano-Reasoner"
+        and deployment_source is None
         and args.vlm_checkpoint_path is None
         and args.reasoner_checkpoint_cache_root is None
         and not model_dict["config"].get("exclude_reasoner_weights_from_checkpoint", False)
@@ -626,7 +693,8 @@ def convert_model_to_diffusers(args: Args) -> None:
                     f"Local VLM checkpoint directory does not exist: {resolved_vlm_checkpoint_path}"
                 )
         elif args.reasoner_checkpoint_cache_root is not None:
-            training_config = _load_training_config_with_experiment_discovery(checkpoint_config)
+            if training_config is None:
+                training_config = _load_training_config_with_experiment_discovery(checkpoint_config)
             training_model_dict = unstructure_config(training_config.model)
             reasoner_uri = training_model_dict["config"]["vlm_config"]["pretrained_weights"]["backbone_path"]
             resolved_vlm_checkpoint_path = resolve_reasoner_cache_path(
@@ -637,9 +705,16 @@ def convert_model_to_diffusers(args: Args) -> None:
                 raise FileNotFoundError(
                     f"Configured reasoner checkpoint is not present in the cache: {resolved_vlm_checkpoint_path}"
                 )
+        elif deployment_source is not None:
+            resolved_vlm_checkpoint_path = Path(deployment_source["reasoner_checkpoint_path"])
+            if not resolved_vlm_checkpoint_path.is_dir():
+                raise FileNotFoundError(
+                    f"Reasoner checkpoint directory from deployment metadata does not exist: "
+                    f"{resolved_vlm_checkpoint_path}"
+                )
         else:
-            download_include = (*vlm_include, "*.safetensors") if is_dcp and not args.config_only else vlm_include
-            if bundled_nano and is_dcp and not args.config_only:
+            download_include = (*vlm_include, "*.safetensors") if is_raw_dcp and not args.config_only else vlm_include
+            if bundled_nano and is_raw_dcp and not args.config_only:
                 download_include = (*vlm_include, "model.safetensors.index.json", "vision_encoder/*")
             vlm_checkpoint = CheckpointDirHf(
                 repository=vlm_repository,
@@ -652,6 +727,9 @@ def convert_model_to_diffusers(args: Args) -> None:
         dist.broadcast_object_list(resolved_vlm_paths, src=0)
         resolved_vlm_checkpoint_path = Path(resolved_vlm_paths[0]) if resolved_vlm_paths[0] is not None else None
     assert resolved_vlm_checkpoint_path is not None
+    if deployment_source is not None:
+        if Path(deployment_source["reasoner_checkpoint_path"]).resolve() != resolved_vlm_checkpoint_path.resolve():
+            raise ValueError("The reasoner checkpoint differs from the deployment-only export's reasoner.")
     audio_source = (
         Path(checkpoint_path)
         if exported_config and exported_config.get("cosmos_audio")
@@ -661,36 +739,79 @@ def convert_model_to_diffusers(args: Args) -> None:
     if not args.config_only:
         max_load_size_gib_per_worker = args.max_load_size_gib / world_size
         if world_size > 1 and rank == 0:
-            log.info(
-                f"Partitioning Diffusers transformer shards across {world_size} CPU workers with "
-                f"{max_load_size_gib_per_worker:.2f} GiB staging per worker"
+            plan = (
+                "one pass per worker for streamed fragments"
+                if deployment_source is not None
+                else f"{max_load_size_gib_per_worker:.2f} GiB staging per worker"
             )
-        _args = _convert_model_to_diffusers.Args(
-            checkpoint_path=str(checkpoint_path),
-            output=str(args.output_path),
-            save_pipeline=True,
-            dtype="bf16",
-            sound_tokenizer_path=str(sound_tokenizer_path) if sound_tokenizer_path else None,
-            sound_tokenizer_config_path=str(sound_tokenizer_config_path) if sound_tokenizer_config_path else None,
-            include_sound_tokenizer=supports_sound,
-            vision_encoder_model=(str(resolved_vlm_checkpoint_path) if is_dcp else vision_encoder_model),
-            skip_vision_encoder=args.skip_vision_encoder,
-            distilled_scheduler=args.distilled_scheduler,
-            reasoner_path=resolved_vlm_checkpoint_path if is_dcp else None,
-            max_shard_size_gib=args.max_shard_size_gib,
-            max_load_size_gib=max_load_size_gib_per_worker,
-            backbone_type=backbone_type,
-        )
-        _convert_model_to_diffusers.convert_model_to_diffusers(
-            _args,
-            model_dict=model_dict if is_raw_dcp else None,
-            rank=rank,
-            world_size=world_size,
-        )
+            log.info(f"Partitioning Diffusers transformer shards across {world_size} CPU workers with {plan}")
+        with TemporaryDirectory(prefix="cosmos3-tokenizers-") if rank == 0 else nullcontext() as directory:
+            prepare_tokenizers = None
+            tokenizer_paths: list[Path | None] = [None, None, None]
+            if directory is not None:
+                tokenizer_sources = (
+                    deployment_source.get("tokenizer_sources") if deployment_source is not None else None
+                )
+                if tokenizer_sources is None:
+                    # Flat-HF exports resolve tokenizer assets through their Hugging Face mirrors.
+                    tokenizer_sources = {}
+                    if (
+                        is_raw_dcp
+                        and checkpoint_config.config_file_type is ConfigFileType.MODULE
+                        and checkpoint_config.experiment
+                    ):
+                        if training_config is None:
+                            training_config = _load_training_config_with_experiment_discovery(checkpoint_config)
+                        tokenizer_sources = training_config.model.config
+
+                def resolve_tokenizers() -> tuple[Path | None, Path | None, Path | None]:
+                    return _prepare_tokenizers(tokenizer_sources, model_dict["config"], directory)
+
+                if deployment_source is not None:
+                    # Only rank 0 consumes these local paths. Download while UND shards are copied.
+                    prepare_tokenizers = resolve_tokenizers
+                else:
+                    tokenizer_paths = list(resolve_tokenizers())
+            if deployment_source is None and supports_sound and world_size > 1:
+                dist.broadcast_object_list(tokenizer_paths, src=0)
+            video_vae_path, sound_tokenizer_path, sound_tokenizer_config_path = tokenizer_paths
+            _args = _convert_model_to_diffusers.Args(
+                checkpoint_path=str(weights_path),
+                output=str(args.output_path),
+                save_pipeline=True,
+                dtype="bf16",
+                sound_tokenizer_path=str(sound_tokenizer_path) if sound_tokenizer_path else None,
+                sound_tokenizer_config_path=str(sound_tokenizer_config_path) if sound_tokenizer_config_path else None,
+                include_sound_tokenizer=supports_sound,
+                vision_encoder_model=(
+                    str(resolved_vlm_checkpoint_path) if is_raw_dcp and deployment_source is None else None
+                ),
+                skip_vision_encoder=args.skip_vision_encoder,
+                distilled_scheduler=args.distilled_scheduler,
+                reasoner_path=resolved_vlm_checkpoint_path if is_raw_dcp else None,
+                max_shard_size_gib=args.max_shard_size_gib,
+                max_load_size_gib=max_load_size_gib_per_worker,
+                backbone_type=backbone_type,
+            )
+            _convert_model_to_diffusers.convert_model_to_diffusers(
+                _args,
+                model_dict=model_dict if is_raw_dcp else None,
+                rank=rank,
+                world_size=world_size,
+                use_ema_weights=use_ema_weights,
+                video_vae_path=video_vae_path,
+                prepare_tokenizers=prepare_tokenizers,
+                sensor_vae_exports=sensor_vae_exports,
+                exclude_reasoner_weights_from_checkpoint=(
+                    deployment_source["exclude_reasoner_weights_from_checkpoint"]
+                    if deployment_source is not None
+                    else None
+                ),
+            )
         audio_config = export_reasoner_audio(audio_source, args.output_path, rank=rank)
         if rank == 0 and lidar_vae_source is not None:
             shutil.copytree(lidar_vae_source, args.output_path / LIDAR_VAE_SUBFOLDER, dirs_exist_ok=True)
-        elif rank == 0 and args.carry_lidar_vae:
+        elif rank == 0 and args.carry_lidar_vae and sensor_sources is None:
             _copy_bundled_lidar_vae(Path(checkpoint_path), args.output_path)
         if rank == 0 and radar_vae_source is not None:
             shutil.copytree(radar_vae_source, args.output_path / RADAR_VAE_SUBFOLDER, dirs_exist_ok=True)
@@ -705,22 +826,6 @@ def convert_model_to_diffusers(args: Args) -> None:
                 if p.name == "model.safetensors.index.json":
                     continue
                 shutil.copy(p, args.output_path / p.name)
-
-        if audio_config is not None and not args.config_only:
-            # Both entry points must resolve the trained audio token IDs.
-            for filename in (
-                "tokenizer.json",
-                "tokenizer_config.json",
-                "vocab.json",
-                "merges.txt",
-                "special_tokens_map.json",
-                "added_tokens.json",
-                "chat_template.jinja",
-                "chat_template.json",
-            ):
-                source = resolved_vlm_checkpoint_path / filename
-                if source.is_file():
-                    shutil.copy2(source, args.output_path / "text_tokenizer" / filename)
 
         # Add top-level config
         config_dict = deserialize_config_dict(args.output_path / "config.json")

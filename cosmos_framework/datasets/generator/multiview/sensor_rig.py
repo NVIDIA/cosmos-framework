@@ -63,6 +63,12 @@ def parse_sensor_rig(
     sensors = payload["rig"]["sensors"]
     named = {sensor["name"]: sensor for sensor in sensors}
     lidar_names = [name for name in LIDAR_SENSORS if name in named]
+    # H10 names the top unit by position. Require its declared codec before using
+    # its pose for the P128 ranges; another lidar model can occupy that position.
+    top_center = named.get("lidar:top:center", {})
+    parameters = top_center.get("parameter")
+    if isinstance(parameters, str) and "codec=lidar/hesai/p128" in parameters.split(","):
+        lidar_names.append("lidar:top:center")
     if len(named) != len(sensors) or (camera_keys is None and len(lidar_names) != 1):
         raise ValueError("Rig needs unique sensor names and the calibrated top Pandar128 LiDAR")
     cameras = {

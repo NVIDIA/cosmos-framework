@@ -20,8 +20,12 @@ from cosmos_framework.posttrain.schema.trajectory import Trajectory
 if TYPE_CHECKING:
     import torch
 
+    from cosmos_framework.posttrain.algorithm.primitives.reference_window import ReferenceLogprobWindow
+
 
 OBJECTIVE_WEIGHT_SUM = "_objective_weight_sum"
+OBJECTIVE_INPUT_PREPARE_S = "_objective_input_prepare_s"
+OBJECTIVE_INPUT_POSITIONS = "_objective_input_positions"
 
 
 @dataclass(frozen=True)
@@ -321,6 +325,12 @@ class Objective:
     reference_scorer: Any = None
     metric_adapter: Callable[[dict[str, Any], str], dict[str, Any]] | None = None
     identity: dict[str, Any] = field(default_factory=dict)
+    # Optional algorithm precondition against the trainer's committed weight clock.
+    # Called rank-convergently before the forward, not by checkpoint/validation paths.
+    validate_training_batch: Callable[[list[Trajectory], int], None] | None = None
+    # A staged objective owns the scoring and row identity; the trainer controls the pass
+    # and the separately registered network's device residency, without reading reference_scorer.
+    reference_window: ReferenceLogprobWindow | None = None
 
     def __call__(self, *args: Any, **kwargs: Any) -> "tuple[torch.Tensor, dict[str, Any]]":
         return self.fn(*args, **kwargs)

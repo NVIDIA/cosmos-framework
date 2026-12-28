@@ -66,7 +66,7 @@ def test_registry_hit_reduce_4to2():
     assert isinstance(d, Dispatched)
     assert d.refs == ["ref_0_0", "ref_1_0"]
     assert d.op == "reduce"
-    assert d.fn == "cosmos_framework.posttrain.roles.trainer.llm:concat_batches"
+    assert d.fn == "cosmos_framework.posttrain.workers.dispatch:concat_batches"
     assert d.index == 0 and d.n == 2 and d.readers == 4 and d.on_metadata is False
 
     d1 = gb._align_one(h, 1, 0, (2, 4), kind="trainer", method="train", param="batch")
@@ -164,7 +164,7 @@ def test_actor_args_binds_positional_param_name_into_registry_lookup():
     h = _handle((4, 1))
     aa, kk = gb._actor_args(0, 0, (2, 4), (h,), {}, kind="trainer", method="train")
     assert isinstance(aa[0], Dispatched)
-    assert aa[0].fn == "cosmos_framework.posttrain.roles.trainer.llm:concat_batches"
+    assert aa[0].fn == "cosmos_framework.posttrain.workers.dispatch:concat_batches"
     assert kk == {}
 
 
@@ -243,7 +243,7 @@ def test_rank_partitioned_sharded_edge_reduces_distinct_producer_rank_lanes() ->
     assert isinstance(dispatched, Dispatched)
     assert dispatched.refs == ["ref_0_0", "ref_0_1"]
     assert dispatched.op == "reduce"
-    assert dispatched.fn == "cosmos_framework.posttrain.roles.trainer.llm:concat_batches"
+    assert dispatched.fn == "cosmos_framework.posttrain.workers.dispatch:concat_batches"
     assert dispatched.select == "cosmos_framework.posttrain.workers.dispatch:select_model_dp"
     assert dispatched.select_kw == {}
     assert kwargs == {}

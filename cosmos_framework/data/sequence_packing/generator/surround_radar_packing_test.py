@@ -23,8 +23,14 @@ SCANS = 5
 
 
 def _pack(
-    *, surround: bool, corner_seconds: torch.Tensor | None = None, sensor_slots: list[int] | None = None
+    *,
+    surround: bool,
+    corner_seconds: torch.Tensor | None = None,
+    sensor_slots: list[int] | None = None,
+    front_seconds: torch.Tensor | None = None,
 ) -> PackedSequence:
+    if front_seconds is not None and corner_seconds is None:
+        raise ValueError("front_seconds needs corner_seconds: the fixture only times the front alongside the corners")
     gen_data_clean, plans = _joint_cam_lidar_radar_data()
     if surround:
         # Front [map, radar] + two corners [map, radar].
@@ -32,7 +38,9 @@ def _pack(
         gen_data_clean.x0_tokens_radar = [torch.randn(1, 128, SCANS, 2, 2) for _ in range(6)]
         gen_data_clean.num_radar_items_per_sample = [6]
         if corner_seconds is not None:
-            gen_data_clean.temporal_seconds_radar = [None, None] + [corner_seconds.clone() for _ in range(4)]
+            # The front is untimed (grid) unless front_seconds gives its measured times (radar_scan_time_positions).
+            front_rows = [None, None] if front_seconds is None else [front_seconds.clone() for _ in range(2)]
+            gen_data_clean.temporal_seconds_radar = front_rows + [corner_seconds.clone() for _ in range(4)]
         plans[0].radar_items_per_sensor = 2
         plans[0].radar_sensor_slots = sensor_slots
         if sensor_slots is not None:
@@ -116,3 +124,26 @@ def test_selected_radars_keep_stable_slots_in_different_sample_orders() -> None:
     assert packed.radar_item_sensor_slots == [6, 6, 0, 0, 3, 3]
     assert packed.radar.attends_captions == [False] * 6
     assert [bool(mask.all()) for mask in packed.radar.condition_mask] == [True, False] * 3
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_front_scans_sit_at_their_measured_times_under_scan_time_positions() -> None:
+    # The front's measured times (s) on a real ARS 620 clip (video_frame / 30 from camera frame 0), not k / 20.
+    front_seconds = torch.tensor([2.3043980, 3.8573336, 5.2687577, 6.8171332, 8.3628662], dtype=torch.float64) / 30.0
+    front_seconds = front_seconds.float()
+    corner_seconds = torch.tensor([-0.02, 0.031, 0.079, 0.131, 0.18])
+    grid = _pack(surround=True)
+    measured = _pack(surround=True, corner_seconds=corner_seconds, front_seconds=front_seconds)
+    pos_grid: torch.Tensor = grid.position_ids  # type: ignore[assignment]
+    pos: torch.Tensor = measured.position_ids  # type: ignore[assignment]
+    t_grid = pos_grid[0, grid.radar.sequence_indexes].reshape(6, SCANS, 4)[:, :, 0]  # [items,T]
+    t = pos[0, measured.radar.sequence_indexes].reshape(6, SCANS, 4)[:, :, 0]  # [items,T]
+    origin = t_grid[0, 0]
+    # Every sensor, the front included, sits at its own measured time: 6 mRoPE units per second here.
+    for item in range(2):
+        torch.testing.assert_close(t[item], origin + 6.0 * front_seconds, atol=1e-5, rtol=0)
+        # ... and no longer at index / radar_fps.
+        assert float((t[item] - t_grid[item]).abs().max()) > 0.1
+    for item in range(2, 6):
+        torch.testing.assert_close(t[item], origin + 6.0 * corner_seconds, atol=1e-5, rtol=0)

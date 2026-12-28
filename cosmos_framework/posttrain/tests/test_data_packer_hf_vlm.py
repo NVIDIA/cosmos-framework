@@ -405,7 +405,7 @@ def test_collate_accepts_the_rl_policy_input_the_objective_builds():
 def test_policy_collate_preserves_image_processor_outputs() -> None:
     """Collation forwards the tensor fields emitted by an image processor.
 
-    A real multimodal GRPO batch reached all eight policy ranks with ``pixel_values`` and
+    A real OpenR1 GRPO batch reached all eight policy ranks with ``pixel_values`` and
     ``image_grid_thw``. The generic packer must preserve both without assuming a fixed
     architecture-specific field set.
     """

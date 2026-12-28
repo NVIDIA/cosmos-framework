@@ -4,17 +4,23 @@
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import torch
 
+from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.expert_layout import (
+    is_transposed_expert_weight,
+)
 from cosmos_framework.posttrain.algorithm.primitives.objective import Objective, Reduction
 from cosmos_framework.posttrain.algorithm.primitives.objective import backward as reduce_backward
-from cosmos_framework.posttrain.checkpoint import CheckpointManager, rank0_snapshot_is_immutable_cpu
+from cosmos_framework.posttrain.checkpoint.manager import CheckpointManager, rank0_snapshot_is_immutable_cpu
 from cosmos_framework.posttrain.checkpoint.reference import ReferenceIdentity
+from cosmos_framework.posttrain.checkpoint.rng import collect_rng_state
+from cosmos_framework.posttrain.config.rl import fold_continuation_identity
 from cosmos_framework.posttrain.control.validation import ValidationProgress, ValidationReport, ValidationTrigger
 from cosmos_framework.posttrain.model.protocol import FlowMatchingPolicy
 from cosmos_framework.posttrain.roles.env.preference import DatasetPreferenceEnv, PreferenceSourceIdentity
@@ -43,6 +49,7 @@ from cosmos_framework.posttrain.utils.dist import (
 )
 from cosmos_framework.posttrain.utils.identity import (
     canonical_json_sha256,
+    json_identity_differences,
     json_identity_equal,
     normalize_json_dict,
 )
@@ -79,8 +86,11 @@ class CopyInventoryPolicy:
 
     source_only_keys: tuple[str, ...] = ()
     target_only_validator: TargetOnlyInventoryValidator | None = None
+    source_name: Literal["net", "net_ema"] = "net"
 
     def __post_init__(self) -> None:
+        if self.source_name not in ("net", "net_ema"):
+            raise ValueError("copy inventory source_name must be net or net_ema")
         if not isinstance(self.source_only_keys, tuple) or any(
             not isinstance(key, str) or not key for key in self.source_only_keys
         ):
@@ -97,6 +107,15 @@ class CopyInventoryPolicy:
 class _CopyPlan:
     role: str
     load_keys: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _ContinuationPlan:
+    """History to restore after an accepted exact resume, plus the change this resume adds."""
+
+    history: list[dict[str, Any]]
+    entry: dict[str, Any] | None = None
+    summary: str | None = None
 
 
 def _missing_resume_error(
@@ -123,6 +142,18 @@ def _missing_resume_error(
         "ema": f"EMA-enabled resume requires net_ema state in {location} {path!r}",
     }
     return RuntimeError(messages[descriptor.semantic_role])
+
+
+def _describe_identity_difference(difference: dict[str, Any]) -> str:
+    """Render one ``json_identity_differences`` entry as ``path: saved -> configured``."""
+
+    def side(name: str) -> str:
+        if name not in difference:
+            return "<absent>"
+        rendered = json.dumps(difference[name], sort_keys=True, separators=(",", ":"))
+        return rendered if len(rendered) <= 120 else f"{rendered[:117]}..."
+
+    return f"{difference['path']}: {side('saved')} -> {side('configured')}"
 
 
 def _tensor_shapes(state: dict[str, Any]) -> dict[str, tuple[int, ...]]:
@@ -164,10 +195,12 @@ def _build_copy_plan(
         raise RuntimeError(f"copy inventory for {role} has unapproved source-only keys: {unexpected_source_only}")
 
     common_keys = source_keys & target_keys
+    # DCP loads transpose legacy-layout MoE expert weights, so those are not drift.
     shape_drift = [
         (key, source_shapes[key], target_shapes[key])
         for key in sorted(common_keys)
         if source_shapes[key] != target_shapes[key]
+        and not is_transposed_expert_weight(key, source_shapes[key], target_shapes[key])
     ]
     if shape_drift:
         raise RuntimeError(f"copy inventory for {role} has tensor shape drift: {shape_drift}")
@@ -209,6 +242,10 @@ class DiffusionTrainer(BaseTrainer):
     validation_publication: PublicationJournal
     validation_runner: ObjectiveValidationRunner | None
     _policy_state: DiffusionPolicyStateProgram
+    _continuation_context: dict[str, Any] | None
+    _continuation_changes: Literal["reject", "allow"]
+    _continuation_history: list[dict[str, Any]]
+    _continuation_resume_summary: str | None
 
     def __init__(
         self,
@@ -244,6 +281,10 @@ class DiffusionTrainer(BaseTrainer):
 
         self.model = model
         self.objective = objective
+        self._continuation_context = None
+        self._continuation_changes = "reject"
+        self._continuation_history = []
+        self._continuation_resume_summary = None
         # The rollout samples in this same process while the trainer is offloaded, so a whole-process
         # pause is not an option here; only update-side state moves.
         self._host_offload = HostOffload()
@@ -258,6 +299,7 @@ class DiffusionTrainer(BaseTrainer):
             upload=upload,
             checkpoint_store=checkpoint_store,
             checkpoint_manager=checkpoint_manager,
+            optimized_module=getattr(model, "net", model),
         )
         self.sched = scheduler
         self.update_ema_after_iter = bool(update_ema_after_iter)
@@ -319,6 +361,112 @@ class DiffusionTrainer(BaseTrainer):
             else None
         )
         self.callbacks.on_init(self)
+
+    def configure_continuation(
+        self,
+        identity: dict[str, Any],
+        *,
+        changes: Literal["reject", "allow"] = "reject",
+    ) -> None:
+        """Bind online collection semantics independently of held-out validation.
+
+        Recipes call this after constructing the rollout and reward roles, before resume. The
+        objective remains owned by the trainer; the recipe supplies only its collection contract.
+        ``changes="allow"`` lets exact resume continue from a checkpoint whose identity differs or
+        is missing, keeping its optimizer and training state; the differences are appended to the
+        continuation history saved with later checkpoints and reported by
+        ``continuation_resume_summary()``.
+        """
+        if changes not in ("reject", "allow"):
+            raise ValueError(f"continuation changes must be 'reject' or 'allow', got {changes!r}")
+
+        def prepare() -> tuple[dict[str, Any], str]:
+            context = normalize_json_dict(identity, context="diffusion continuation identity")
+            digest = canonical_json_sha256(
+                {"objective": dict(self.objective.identity), "collection": context},
+                context="diffusion continuation identity",
+            )
+            return context, digest
+
+        context, digest = run_rank_converged(prepare, "diffusion continuation identity preparation")
+        rank_identical(digest, "diffusion continuation identity")
+        self._continuation_context = context
+        self._continuation_changes = changes
+
+    def continuation_resume_summary(self) -> str | None:
+        """Describe the continuation change the last exact resume accepted, or ``None``."""
+        return self._continuation_resume_summary
+
+    def _continuation_identity(self) -> dict[str, Any] | None:
+        if self._continuation_context is None:
+            return None
+        return normalize_json_dict(
+            {
+                "version": 1,
+                "objective": dict(self.objective.identity),
+                "collection": self._continuation_context,
+            },
+            context="diffusion continuation identity",
+        )
+
+    @staticmethod
+    def _comparable_continuation_identity(identity: dict[str, Any]) -> dict[str, Any]:
+        """The identity as compared on resume: the fusedadam implementation spelling folded on either side
+        (`config/rl.py::fold_continuation_identity`), so a checkpoint stored with an explicit `impl` and a run that
+        records the default compare equal; everything else compares as stored."""
+        return fold_continuation_identity(identity)
+
+    def _validate_continuation_identity(self, trainer_state: dict[str, Any]) -> _ContinuationPlan | None:
+        """Check the saved identity and plan the restored history without mutating the trainer.
+
+        Returns ``None`` for an unbound trainer. Otherwise the plan carries the saved history and,
+        under ``allow`` with a changed or missing identity, the entry this resume appends.
+        """
+        expected = self._continuation_identity()
+        saved = trainer_state.get("continuation_identity")
+        if expected is None:
+            if saved is not None:
+                raise RuntimeError("checkpoint carries a continuation identity, but this trainer binds none")
+            return None
+        history = trainer_state.get("continuation_history", [])
+        if not isinstance(history, list):
+            raise RuntimeError("checkpoint continuation history must be a list")
+        history = [normalize_json_dict(entry, context="checkpoint continuation history entry") for entry in history]
+        if saved is None:
+            differences = None
+            summary = "the checkpoint has no continuation identity, so compatibility is unverifiable"
+        else:
+            saved = normalize_json_dict(saved, context="checkpoint continuation identity")
+            # Only a well-formed identity at this version has a meaningful field-level diff.
+            if (
+                set(saved) != set(expected)
+                or not json_identity_equal(saved["version"], expected["version"], context="continuation identity")
+                or not all(isinstance(saved[key], dict) for key in ("objective", "collection"))
+            ):
+                raise RuntimeError(
+                    "checkpoint continuation identity is malformed or has an unsupported version; "
+                    "use rl.init_from for model-only initialization of a new run"
+                )
+            differences = json_identity_differences(
+                self._comparable_continuation_identity(saved),
+                self._comparable_continuation_identity(expected),
+                context="diffusion continuation identity",
+            )
+            if not differences:
+                return _ContinuationPlan(history)
+            summary = "; ".join(_describe_identity_difference(difference) for difference in differences[:12])
+            if len(differences) > 12:
+                summary += f"; and {len(differences) - 12} more"
+        if self._continuation_changes != "allow":
+            raise RuntimeError(
+                f"checkpoint continuation identity is missing or differs from the objective, rollout, or reward "
+                f"contract: {summary}. Set rl.continuation_changes=allow to continue with the checkpoint's "
+                "optimizer and training state and record the change, or use rl.init_from for model-only "
+                "initialization of a new run"
+            )
+        if differences is None:
+            return _ContinuationPlan(history, {"kind": "unverified"}, summary)
+        return _ContinuationPlan(history, {"kind": "changed", "changes": differences}, summary)
 
     def _checkpoint_nets(self) -> dict[PolicyStateName, torch.nn.Module]:
         """Adapt the typed policy-state inventory to state-dict APIs."""
@@ -450,6 +598,9 @@ class DiffusionTrainer(BaseTrainer):
             return torch.device("cpu")
 
     def train(self, batch: list[Trajectory]) -> dict:
+        # Every rank is converged here: let the manager commit a save whose shards a background writer finished
+        # (the framework store under `rl.save_async`), as the language trainers do; a no-op otherwise.
+        self._poll_checkpoint_writes()
         self.model.net.train()  # net_ref is kept in eval by the model adapter
         self._begin_update_attempt()
 
@@ -470,6 +621,7 @@ class DiffusionTrainer(BaseTrainer):
             params = [p for p in self.model.net.parameters() if p.grad is not None]
             if self.force_finite_grads and not all_ranks_gradients_finite(params):
                 return self._skip_nonfinite(metrics, "nonfinite_gradient")
+            self.callbacks.on_before_optimizer_step(self, metrics)
             if self.grad_clip_norm > 0:
                 # clip_grad_norm_ computes the cross-shard DTensor norm.
                 total_norm = torch.nn.utils.clip_grad_norm_(params, self.grad_clip_norm)  # []
@@ -480,7 +632,7 @@ class DiffusionTrainer(BaseTrainer):
                 metrics["train/grad_norm"] = local_norm.detach()  # []
             update_learning_rate = float(self.opt.param_groups[0]["lr"])
             update_boundary = AppliedUpdateBoundary(self._iter, self._iter + 1)
-            self.opt.step()
+            self.optimizers.step()  # through the container, like zero_grad; `self.opt` stays the checkpoint/scheduler view
             if self.sched is not None:
                 self.sched.step()
             # Match OmniMoT.on_before_zero_grad: EMA consumes the applied update's zero-based
@@ -505,6 +657,42 @@ class DiffusionTrainer(BaseTrainer):
             metrics = self._reduce_metrics(metrics)
             metrics.update(self._outcome_metrics("accumulating"))
         return metrics
+
+    def train_window(self, batch: list[Trajectory], *, microbatch_size: int, repeats: int) -> dict[str, Any]:
+        """Consume one bulk handle once and train a complete, repeated-sample window.
+
+        Chunk weighting belongs to the bound objective. This operation only owns
+        scheduling; every backward, finite check and state transition uses ``train``.
+        Keeping the materialized batch actor-local avoids consuming a single-reader
+        bulk handle repeatedly on the control plane.
+        """
+        from cosmos_framework.posttrain.utils.report import merge_training_metric_window
+
+        def prepare() -> tuple[int, ...]:
+            for name, value in (("microbatch_size", microbatch_size), ("repeats", repeats)):
+                if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                    raise ValueError(f"train_window {name} must be a positive integer")
+            if self._accum or not batch:
+                raise ValueError("train_window requires an idle trainer and a nonempty complete batch")
+            sizes = tuple(min(microbatch_size, len(batch) - start) for start in range(0, len(batch), microbatch_size))
+            if len(sizes) * repeats != self.grad_accum:
+                raise ValueError("train_window chunk/repeat count must equal trainer grad_accum")
+            return sizes
+
+        sizes = run_rank_converged(prepare, "diffusion training-window preparation")
+        rank_identical((sizes, repeats, self.grad_accum), "diffusion training-window schedule")
+        reports: list[dict[str, Any]] = []
+        start = 0
+        for size in sizes:
+            chunk = batch[start : start + size]
+            for _draw in range(repeats):
+                report = self.train(chunk)
+                expected = "applied" if len(reports) + 1 == self.grad_accum else "accumulating"
+                if report.get("optim/update_outcome") != expected:
+                    return report
+                reports.append(report)
+            start += size
+        return merge_training_metric_window(reports, weighted_mean_by=self.objective.metric_weight_map("train"))
 
     def pending_validation_step(self) -> int | None:
         """Model step whose held-out pass must finish before training can continue."""
@@ -652,6 +840,8 @@ class DiffusionTrainer(BaseTrainer):
                 f"attempt_id={self._attempt_id}, optimizer_step={self._iter}, "
                 f"nonfinite_skips_total={self._nonfinite_skips_total}, accum={self._accum}"
             )
+        # Gradients parked on the host belong to the aborted window; they must not come back on onload.
+        self._host_offload.discard_gradients()
         self.opt.zero_grad(set_to_none=True)
         self._accum = 0
         self._attempt_id -= 1
@@ -684,8 +874,6 @@ class DiffusionTrainer(BaseTrainer):
         return self.validation_runner.source_identity()
 
     def _trainer_state(self) -> dict[str, Any]:
-        from cosmos_framework.posttrain.checkpoint import collect_rng_state
-
         def _state_without_rng() -> dict[str, Any]:
             self._refresh_validation_identity()
             self.validation_publication.validate_checkpoint_state()
@@ -709,6 +897,11 @@ class DiffusionTrainer(BaseTrainer):
             scheduler_identity = scheduler_resume_identity(self.sched)
             if scheduler_identity is not None:
                 prepared["scheduler_identity"] = scheduler_identity
+            continuation_identity = self._continuation_identity()
+            if continuation_identity is not None:
+                prepared["continuation_identity"] = continuation_identity
+            if self._continuation_history:
+                prepared["continuation_history"] = list(self._continuation_history)
             return prepared
 
         state = run_rank_converged(_state_without_rng, "diffusion trainer state serialization preflight")
@@ -908,6 +1101,8 @@ class DiffusionTrainer(BaseTrainer):
         if copy_mode and not strict:
             raise ValueError("frozen-reference copy_mode requires strict=True")
         inventory_policy = copy_inventory_policy or CopyInventoryPolicy()
+        if copy_mode:
+            rank_identical(inventory_policy.source_name, "diffusion initialization source namespace")
         checkpoint_reader = (
             self.checkpoint_manager.reader_for_initialization(path) if copy_mode else self.checkpoint_manager
         )
@@ -940,7 +1135,12 @@ class DiffusionTrainer(BaseTrainer):
         descriptors = self._policy_state.descriptors()
         policy_descriptor = next(descriptor for descriptor in descriptors if descriptor.semantic_role == "policy")
         old_policy_is_derived = False
+        continuation_plan = None
         if not copy_mode:
+            continuation_plan = run_rank_converged(
+                lambda: self._validate_continuation_identity(trainer_state),
+                "diffusion continuation contract validation",
+            )
             run_rank_converged(
                 lambda: self._validate_ema_resume_contract(trainer_state),
                 "EMA resume contract validation",
@@ -955,7 +1155,10 @@ class DiffusionTrainer(BaseTrainer):
                     "moving-old-policy resume contract validation",
                 )
             )
-        if policy_descriptor.name not in nets_sd:
+        source_name = inventory_policy.source_name if copy_mode else policy_descriptor.name
+        if source_name not in nets_sd:
+            if copy_mode:
+                raise RuntimeError(f"copy-mode checkpoint {path!r} has no selected {source_name} state")
             raise _missing_resume_error(policy_descriptor, path, copy_mode=copy_mode, dcp=False)
 
         sharded = is_dtensor_sharded(self.model.net)
@@ -968,7 +1171,7 @@ class DiffusionTrainer(BaseTrainer):
                 module.load_state_dict(sd, strict=strict)
 
         if copy_mode:
-            base = nets_sd[policy_descriptor.name]
+            base = nets_sd[source_name]
             targets = self._policy_state.copy_descriptors()
 
             def _target_state(module: torch.nn.Module) -> dict[str, Any]:
@@ -1025,16 +1228,21 @@ class DiffusionTrainer(BaseTrainer):
                 set_opt(self.model.net, self.opt, optim_state_dict=opt_sd, options=self._full_opts(False))
             else:
                 self.opt.load_state_dict(opt_sd)
-        resumed = self._restore_trainer_state(trainer_state)
+        resumed = self._restore_trainer_state(trainer_state, continuation_plan=continuation_plan)
         if old_policy_is_derived:
             self._refresh_old()
         self._resumed_from_checkpoint = True
         return resumed
 
-    def _restore_trainer_state(self, trainer_state: dict[str, Any]) -> int:
+    def _restore_trainer_state(
+        self,
+        trainer_state: dict[str, Any],
+        *,
+        continuation_plan: _ContinuationPlan | None = None,
+    ) -> int:
         """Restore durable control state, converging rank-local failures before use."""
         restored_iteration, needs_legacy_ref_refresh = run_rank_converged(
-            lambda: self._restore_trainer_state_local(trainer_state),
+            lambda: self._restore_trainer_state_local(trainer_state, continuation_plan),
             "diffusion trainer state restore",
         )
 
@@ -1043,7 +1251,11 @@ class DiffusionTrainer(BaseTrainer):
             self._refresh_ref()
         return restored_iteration
 
-    def _restore_trainer_state_local(self, trainer_state: dict[str, Any]) -> tuple[int, bool]:
+    def _restore_trainer_state_local(
+        self,
+        trainer_state: dict[str, Any],
+        continuation_plan: _ContinuationPlan | None = None,
+    ) -> tuple[int, bool]:
         """Apply rank-local trainer state; the public wrapper owns failure consensus."""
         self._validate_scheduler_resume_contract(trainer_state)
         update_state = self._parse_update_state(trainer_state)
@@ -1083,6 +1295,12 @@ class DiffusionTrainer(BaseTrainer):
             rng_state=trainer_state.get("rng"),
             cuda_device=self.device if self.device.type == "cuda" else None,
         )
+        if continuation_plan is not None:
+            history = continuation_plan.history
+            if continuation_plan.entry is not None:
+                history = [*history, {"iteration": update_state.optimizer_step, **continuation_plan.entry}]
+            self._continuation_history = history
+            self._continuation_resume_summary = continuation_plan.summary
         needs_legacy_ref_refresh = bool(
             self.update_ref_every_iter > 0 and refresh_timing is None and self._iter % self.update_ref_every_iter == 0
         )
@@ -1131,7 +1349,12 @@ class DiffusionTrainer(BaseTrainer):
         descriptors_by_name = {descriptor.name: descriptor for descriptor in descriptors}
         policy_descriptor = next(descriptor for descriptor in descriptors if descriptor.semantic_role == "policy")
         old_policy_is_derived = False
+        continuation_plan = None
         if not copy_mode:
+            continuation_plan = run_rank_converged(
+                lambda: self._validate_continuation_identity(trainer_state),
+                "diffusion continuation contract validation",
+            )
             run_rank_converged(
                 lambda: self._validate_ema_resume_contract(trainer_state),
                 "EMA resume contract validation",
@@ -1171,7 +1394,7 @@ class DiffusionTrainer(BaseTrainer):
                 required.extend(
                     (
                         policy_descriptor.checkpoint_component,
-                        policy_descriptor.name,
+                        inventory_policy.source_name,
                         descriptor,
                     )
                     for descriptor in load_descriptors
@@ -1198,7 +1421,7 @@ class DiffusionTrainer(BaseTrainer):
                         if key.startswith(prefix)
                     }
                     if not source_shapes:
-                        raise _missing_resume_error(policy_descriptor, path, copy_mode=True)
+                        raise RuntimeError(f"copy-mode checkpoint {path!r} has no selected {saved_name} tensors")
                     target_state = get_model_state_dict(descriptor.module)
                     plans.append(
                         _build_copy_plan(
@@ -1293,7 +1516,7 @@ class DiffusionTrainer(BaseTrainer):
                     raise RuntimeError("copy-mode target inventory order changed between validation and loading")
                 if not _load_net_from(
                     policy_descriptor.checkpoint_component,
-                    policy_descriptor.name,
+                    inventory_policy.source_name,
                     descriptor.module,
                     load_keys=plan.load_keys,
                     set_eval=descriptor.semantic_role != "policy",
@@ -1335,7 +1558,7 @@ class DiffusionTrainer(BaseTrainer):
             ),
             "diffusion DCP optimizer state application",
         )
-        resumed = self._restore_trainer_state(trainer_state)
+        resumed = self._restore_trainer_state(trainer_state, continuation_plan=continuation_plan)
         if old_policy_is_derived:
             run_rank_converged(self._refresh_old, "derived moving-old policy reconstruction")
         return resumed

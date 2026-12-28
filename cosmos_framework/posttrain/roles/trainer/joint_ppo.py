@@ -29,6 +29,7 @@ from cosmos_framework.posttrain.algorithm.ppo.records import PPOStepSource, PPOT
 from cosmos_framework.posttrain.algorithm.ppo.wire import canonical_digest
 from cosmos_framework.posttrain.config.rl import JointPPOConfig
 from cosmos_framework.posttrain.model.protocol import BatchedDecisionPPOPolicy, DecisionPPOPolicy
+from cosmos_framework.posttrain.roles.trainer.llm import LLMTrainer
 from cosmos_framework.posttrain.roles.trainer.ppo_runtime import (
     PPOTrainableRole,
     run_cached_ppo_minibatch,
@@ -40,7 +41,8 @@ from cosmos_framework.posttrain.utils.identity import normalize_json_dict
 from cosmos_framework.posttrain.utils.rank_state import gather_rank_states
 
 
-class JointPPOTrainer(PPOTrainableRole):
+class JointPPOTrainer(PPOTrainableRole, LLMTrainer):
+    # `JointPPOConfig` carries no `trainer_backend` field, so this role has one engine binding.
     def __init__(
         self,
         model: DecisionPPOPolicy,

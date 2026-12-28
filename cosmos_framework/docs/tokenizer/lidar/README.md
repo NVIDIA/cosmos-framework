@@ -75,7 +75,7 @@ lidar/
     └── metadata/<key>.npz
 ```
 
-Credential: `credentials/gcp_checkpoint.secret`
+Credential: `credentials/<credential>.secret`
 
 A training checkpoint is not one of these assets: it also carries the optimizer,
 scheduler and scaler state and, with EMA enabled, a second copy of every

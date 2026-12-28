@@ -200,18 +200,23 @@ branch extracts that field from the same selected chunk. Indexing validates capt
 structure and temporal bounds, not whether the prose accurately describes the
 video. Returning to WebDataset does not itself repair contradictory caption text.
 
-Build the reference table once, outside training:
+The registered WebDataset index builder requires a separate data service.
+For local training in the public checkout, start with the Sim-Transfer
+bundle workflow from the repository root. Set `MANIFEST` to a whole-clip
+JSONL manifest and `TOKENIZER` to the local tokenizer directory. Choose a new
+directory for `BUNDLE`. Use the matching CUDA and FFmpeg libraries from
+the training environment. On a CUDA 13 installation with NPP in
+`site-packages/nvidia/cu13/lib`, keep that path on `LD_LIBRARY_PATH`
+along with the host compatibility libraries.
 
 ```bash
-python -m cosmos_framework.datasets.transfer_webdataset_length_index inventory \
-  --inventory outputs/transfer_webdataset_length_index/inventory.json
-python -m cosmos_framework.datasets.transfer_webdataset_length_index build \
-  --inventory outputs/transfer_webdataset_length_index/inventory.json \
-  --output-dir outputs/transfer_webdataset_length_index --workers 32
-python -m cosmos_framework.datasets.transfer_webdataset_length_index merge \
-  --inventory outputs/transfer_webdataset_length_index/inventory.json \
-  --output-dir outputs/transfer_webdataset_length_index
+TOOL=.agents/skills/cosmos3-post-train-simulation-transfer/scripts/paibench_local_bundle.py
+python "$TOOL" prepare-custom --manifest "$MANIFEST" --tokenizer "$TOKENIZER" --output "$BUNDLE" --dataset-name sim_transfer_example2
+python "$TOOL" validate --bundle "$BUNDLE" --report "${BUNDLE}-validation.json" --resolution 480
 ```
+
+This checks local controls and captions for the local training path. The
+following details describe the registered WebDataset format.
 
 The inventory pins the registered shard manifests. The builder reads tar headers,
 MP4 container metadata, and caption JSON through byte ranges, without decoding or

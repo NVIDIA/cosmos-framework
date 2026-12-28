@@ -37,11 +37,15 @@ def test_plan_lifetime_follows_saved_storage_aliases() -> None:
     """Saved tensor aliases keep native plans alive without retaining completed batches."""
     native_plan = object()
     plan = _register_plan(native_plan, q_seq_len=1, kv_seq_len=1)
+    assert not _runtime(plan.handle).deterministic_backward
+    selected = _register_plan(native_plan, q_seq_len=1, kv_seq_len=1, deterministic_backward=True)
     saved = plan.handle.detach()  # [1] CPU int64; mirrors save_for_backward's storage ownership
     runtime_ref = weakref.ref(_runtime(saved))
     del plan
     gc.collect()
     assert _runtime(saved).native_plan is native_plan
+    assert not _runtime(saved).deterministic_backward
+    assert _runtime(selected.handle).deterministic_backward
     del saved
     gc.collect()
     assert runtime_ref() is None

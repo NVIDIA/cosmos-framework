@@ -101,16 +101,18 @@ import torch.nn as nn
 import transformer_engine as te
 import transformer_engine_torch as tex
 from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.tensor import DTensor, Placement, Shard
+from torch.distributed.tensor import DTensor, Placement, Replicate, Shard
 
 from cosmos_framework.parallelism.context import get_local_tensor_if_DTensor
 from cosmos_framework.runtime.logging import log
 from cosmos_framework.trainer.optimization.aux_optimizer_utils import (
     NS_COEFFICIENT_SETS,
     QUINTIC_NS_COEFFICIENTS,
+    ExpertRowShardSpec,
     compute_pre_ns_update,
     compute_pre_ns_updates_and_pack,
     create_moe_megabatches,
+    expert_row_shard_spec,
     pair_moe_gate_up_down_params,
     split_orthogonalizable_params,
     step_stacked_expert_params,
@@ -133,11 +135,13 @@ class LogicalRowSplit:
     logical matrix ``j`` gathers its rows from every group, in group order. A shared-expert
     gate/up projection ``[gate; up]`` is ``(1, (I, I))``; Megatron's fused ``linear_qkv`` is
     ``(num_kv_heads, (q_heads_per_group * D, D, D))``, split as its split-QKV Muon and MuonH
-    (``--hyperp-split-qkv``) do.
+    (``--hyperp-split-qkv``) do. For the dense MLP output projection, ``split_columns`` applies
+    a single group's contiguous neuron blocks to the input columns.
     """
 
     num_groups: int
     group_rows: tuple[int, ...]
+    split_columns: bool = False
 
     @property
     def group_size(self) -> int:
@@ -147,8 +151,9 @@ class LogicalRowSplit:
     def count(self) -> int:
         return len(self.group_rows)
 
-    def logical_shape(self, index: int, columns: int) -> tuple[int, int]:
-        return (self.num_groups * self.group_rows[index], columns)
+    def logical_shape(self, index: int, unsplit_size: int) -> tuple[int, int]:
+        size = self.num_groups * self.group_rows[index]
+        return (unsplit_size, size) if self.split_columns else (size, unsplit_size)
 
     def logical_intervals(self, index: int) -> list[tuple[int, int]]:
         """Global ``[start, end)`` row intervals of logical matrix ``index``, one per group."""
@@ -160,6 +165,8 @@ class LogicalRowSplit:
         ]
 
     def split(self, matrices: torch.Tensor) -> list[torch.Tensor]:  # [...,R,C] -> [...,G*rows_j,C] each
+        if self.split_columns:
+            return list(matrices.split(self.group_rows, dim=-1))  # [...,H,n] per down-projection block
         lead, columns = matrices.shape[:-2], matrices.shape[-1]
         grouped = matrices.reshape(*lead, self.num_groups, self.group_size, columns)  # [...,G,S,C]
         return [
@@ -168,6 +175,8 @@ class LogicalRowSplit:
         ]
 
     def fuse(self, parts: list[torch.Tensor]) -> torch.Tensor:  # [...,G*rows_j,C] each -> [...,R,C]
+        if self.split_columns:
+            return torch.cat(parts, dim=-1)  # [...,H,I]
         lead, columns = parts[0].shape[:-2], parts[0].shape[-1]
         grouped = [
             part.reshape(*lead, self.num_groups, rows, columns)
@@ -178,7 +187,7 @@ class LogicalRowSplit:
     @property
     def equal_contiguous(self) -> bool:
         """One group of equal-size logical matrices, which a plain reshape separates."""
-        return self.num_groups == 1 and len(set(self.group_rows)) == 1
+        return not self.split_columns and self.num_groups == 1 and len(set(self.group_rows)) == 1
 
 
 @torch.compile(fullgraph=True)
@@ -254,6 +263,7 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
             Must evenly divide the FSDP shard group size (or be a multiple of it, in
             which case it clamps to the shard group size). ``1`` (default) uses a single
             flat ``all_gather_into_tensor`` + slice-before-copy across the shard group.
+        deterministic_reductions: Pin compiled Newton-Schulz and expert Hyperball reductions for MuonH.
         split_expert_gate_up: When True, both routed gate_up_proj [E,2I,H]
             parameters and fused 2-D shared-expert gate_up_proj [2I,H] parameters
             are split into separate gate and up matrices before Newton-Schulz.
@@ -270,6 +280,10 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         dion2_hyperball_skip_patterns: Regexes that keep matching DION2 matrices on
             vanilla DION2 while Hyperball is enabled for the remaining matrices.
         hyperball_eps: Epsilon used for Hyperball update and weight normalization.
+        hyperball_current_radius: Recompute each logical matrix's radius before every update.
+            Otherwise keep the initial or checkpointed radius.
+        hyperball_fp32_return: Return normalized dense updates to parameter shards in FP32
+            instead of BF16 in direct Hyperball mode. Independent of the radius policy.
         split_fused_qkv: When True, every fused QKV weight is stepped as its separate
             Q, K and V matrices: Newton-Schulz, LR shape scaling and Hyperball radius per
             logical matrix (Megatron's split-QKV Muon / MuonH ``--hyperp-split-qkv``). A
@@ -309,6 +323,10 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         dion2_hyperball_skip_patterns: tuple[str, ...] | None = None,
         hyperball_eps: float = 1e-8,
         split_fused_qkv: bool = False,
+        dense_mlp_block_neurons: int = 0,
+        hyperball_current_radius: bool = False,
+        hyperball_fp32_return: bool = False,
+        deterministic_reductions: bool = False,
         **kwargs: object,
     ) -> None:
         if "dion2_megabatch_width" in kwargs:
@@ -358,6 +376,14 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
             raise TypeError(f"split_fused_qkv must be a bool, got {split_fused_qkv!r}")
         if split_fused_qkv and fraction != 1.0:
             raise ValueError(f"split_fused_qkv=True requires fraction=1.0 (full-matrix NS), got fraction={fraction}")
+        if dense_mlp_block_neurons < 0 or (dense_mlp_block_neurons and not split_expert_gate_up):
+            raise ValueError("dense MLP blocks require a positive block width and split_expert_gate_up=True")
+        if hyperball_current_radius and not dion2_hyperball:
+            raise ValueError("hyperball_current_radius requires dion2_hyperball=True")
+        if not isinstance(hyperball_fp32_return, bool):
+            raise TypeError(f"hyperball_fp32_return must be a bool, got {hyperball_fp32_return!r}")
+        if hyperball_fp32_return and (not dion2_hyperball or dion2_hyperball_exact_lr_conversion):
+            raise ValueError("hyperball_fp32_return requires direct-mode Hyperball")
         if max_moe_expert_ns_matrices < 0:
             raise ValueError(f"max_moe_expert_ns_matrices must be >= 0, got {max_moe_expert_ns_matrices}")
         if not isinstance(dion2_hyperball, bool):
@@ -398,6 +424,9 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
             raise ValueError(
                 f"'quintic' defines {len(QUINTIC_NS_COEFFICIENTS)} Newton-Schulz iterations, got ns_steps={ns_steps}"
             )
+        if deterministic_reductions and (ns_coefficients != "quintic" or split_expert_gate_up):
+            raise ValueError("deterministic_reductions requires quintic Newton-Schulz and unsplit experts")
+        self.deterministic_reductions: bool = deterministic_reductions
         self.ns_steps = ns_steps
         self.ns_coefficients = ns_coefficients
         self.nesterov = nesterov
@@ -417,6 +446,9 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         self.dion2_hyperball_skip_patterns = tuple(dion2_hyperball_skip_patterns or ())
         self._dion2_hyperball_skip_res = [re.compile(pattern) for pattern in self.dion2_hyperball_skip_patterns]
         self.hyperball_eps = float(hyperball_eps)
+        self.dense_mlp_block_neurons = dense_mlp_block_neurons
+        self.hyperball_current_radius = hyperball_current_radius
+        self.hyperball_fp32_return = hyperball_fp32_return
         self.split_fused_qkv = split_fused_qkv
 
         # Name substrings that route stacked MoE expert params ([E, M, N]) to the
@@ -449,6 +481,9 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         self.adamw_params: list[nn.Parameter] = []
         # Stacked MoE expert params ([E, M, N]); orthogonalized per expert slice.
         self.stacked_dion2_params: list[nn.Parameter] = []
+        # id(stacked expert param) -> row-shard group under expert parallelism, or None
+        # when its local expert matrices are whole. Filled lazily by _expert_row_shard_spec.
+        self._expert_row_shard_specs: dict[int, ExpertRowShardSpec | None] = {}
         self.param_to_name: dict[nn.Parameter, str] = {}
         self._dion2_batches: list[list[nn.Parameter]] = []
         # Frozen during parameter categorization so optimizer steps never need to
@@ -569,6 +604,7 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         self._dense_row_splits = {}
         self._freeze_shared_expert_gate_up_params()
         self._freeze_fused_qkv_params(model)
+        self._freeze_dense_mlp_blocks()
         self._freeze_hyperball_params()
 
         # Sort by size for load balancing
@@ -582,6 +618,11 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
             for gate_up_p, down_p in self._split_expert_pairs:
                 self._split_expert_param_ids.add(id(gate_up_p))
                 self._split_expert_param_ids.add(id(down_p))
+
+        # Validate stacked-expert layouts up front (expert-axis and, with expert
+        # parallelism, expert-matrix row sharding) and cache their row-shard groups.
+        self._expert_row_shard_specs.clear()
+        self._validate_stacked_expert_layouts()
 
         # Setup distributed from first DTensor param
         self._setup_distributed_from_params()
@@ -998,14 +1039,15 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         self, p: nn.Parameter, local_rows: int, row_split: LogicalRowSplit
     ) -> list[list[slice]]:
         """Local row slices of each logical matrix of ``p`` within this rank's shard."""
-        if not isinstance(p, DTensor) or self._world_size == 1 or self._shard_tensor_dim != 0:
+        axis = int(row_split.split_columns)
+        if not isinstance(p, DTensor) or self._world_size == 1 or self._shard_tensor_dim != axis:
             local_start = 0
         else:
-            # Shard(0) follows torch.chunk semantics: every non-tail shard has the
+            # Shard(axis) follows torch.chunk semantics: every non-tail shard has the
             # ceiling chunk size, while the final non-empty shard may be shorter.
             # Intersect this rank's global row interval with each logical matrix's rows
             # without materializing the full fused matrix.
-            local_start = min(p.shape[0], self._device_rank * math.ceil(p.shape[0] / self._world_size))
+            local_start = min(p.shape[axis], self._device_rank * math.ceil(p.shape[axis] / self._world_size))
         local_end = local_start + local_rows
         slices = []
         for index in range(row_split.count):
@@ -1017,21 +1059,32 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
             slices.append(owned)
         return slices
 
-    def _dense_local_logical_sumsq(self, p: nn.Parameter) -> torch.Tensor:
-        """Return local squared-norm contributions for each logical matrix of ``p``."""
+    def _dense_local_logical_sumsq_terms(
+        self, p: nn.Parameter, zero: torch.Tensor | None = None
+    ) -> list[torch.Tensor]:  # [] each, one per logical matrix
+        """Local squared-norm contribution of each logical matrix of ``p``, as separate scalars.
+
+        ``zero`` is an FP32 scalar zero to reuse for logical matrices with no rows on this rank.
+        """
         local_weight = self._local_dion2_weight(p).float()
         row_split = self._dense_row_split(p)
         if row_split is None:
-            return local_weight.square().sum().reshape(1)
+            return [local_weight.square().sum()]
+        if row_split.split_columns:
+            local_weight = local_weight.mT  # [I,local_H] so slicing selects neuron blocks
         contributions = []
         for owned in self._dense_local_row_slices(p, local_weight.shape[0], row_split):
             if not owned:
-                contributions.append(local_weight.new_zeros(()))
+                contributions.append(local_weight.new_zeros(()) if zero is None else zero)
             elif len(owned) == 1:
                 contributions.append(local_weight[owned[0]].square().sum())
             else:
                 contributions.append(torch.stack([local_weight[rows].square().sum() for rows in owned]).sum())
-        return torch.stack(contributions)
+        return contributions
+
+    def _dense_local_logical_sumsq(self, p: nn.Parameter) -> torch.Tensor:
+        """Return local squared-norm contributions for each logical matrix of ``p``."""
+        return torch.stack(self._dense_local_logical_sumsq_terms(p))
 
     def _dense_logical_count(self, p: nn.Parameter) -> int:
         """Number of logical matrices a dense parameter is stepped as."""
@@ -1052,19 +1105,23 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
             )
         return radius
 
-    def _maybe_init_hyperball_radii(self) -> None:
-        """Initialize fixed FP32 Frobenius radii from pre-update weights.
+    def _maybe_init_hyperball_radii(self, *, refresh: bool = False) -> None:
+        """Compute FP32 Frobenius radii from pre-update weights.
 
         Dense DTensor radii are global logical-matrix norms, computed in one
-        vector all-reduce over the FSDP shard group. Stacked experts are sharded
-        only on the expert axis, so every local expert matrix is complete and its
-        radius is communication-free. Existing checkpointed radii are preserved.
+        vector all-reduce over the FSDP shard group. Hyperball stacked experts must
+        be sharded only on the expert axis (row-sharded experts are rejected), so
+        every local expert matrix is complete and its radius is communication-free.
+        Fixed-radius recipes preserve checkpointed radii. The production v2 recipe
+        refreshes radii from the current weights at each update.
         """
         if not getattr(self, "dion2_hyperball", False):
             return
 
         missing_dense = [
-            p for p in self.dion2_params if self._uses_hyperball(p) and "hyperball_radius" not in self.state[p]
+            p
+            for p in self.dion2_params
+            if self._uses_hyperball(p) and (refresh or "hyperball_radius" not in self.state[p])
         ]
         if missing_dense:
             logical_counts = [self._dense_logical_count(p) for p in missing_dense]
@@ -1087,11 +1144,12 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
             # Direct-mode owner radii depend on initialized/checkpointed state.
             self._dense_owner_radii.clear()
 
+        self._validate_stacked_expert_layouts()
         for p in self.stacked_dion2_params:
             if not self._uses_hyperball(p):
                 continue
             state = self.state[p]
-            if "hyperball_radius" in state:
+            if "hyperball_radius" in state and not refresh:
                 continue
             local_weight = self._local_dion2_weight(p)
             is_split_gate_up = (
@@ -1107,7 +1165,7 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
                 )
             else:
                 radii = local_weight.float().norm(dim=(-2, -1))
-            if torch.any(radii == 0).item():
+            if "hyperball_radius" not in state and torch.any(radii == 0).item():
                 zero_experts = torch.nonzero(radii == 0, as_tuple=False).tolist()
                 name = self.param_to_name.get(p, "unknown")
                 raise ValueError(
@@ -1120,12 +1178,20 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
                 # the expert-axis sharding metadata so distributed checkpointing
                 # saves/reshards distinct rank-local radii instead of mistaking
                 # them for replicated [local_E] optimizer state.
+                # Only the expert-axis shard carries over: Hyperball runs only when every local
+                # expert matrix is whole, so a matrix-dim shard of the weight is over a one-rank
+                # mesh dim (EP == world size) and splits nothing, and the [E] / [E,2] radii have
+                # no such dim to name. Replicate those mesh dims instead.
+                radius_placements = tuple(
+                    placement if isinstance(placement, Shard) and placement.dim == 0 else Replicate()
+                    for placement in p.placements
+                )
                 radius_shape = torch.Size([p.shape[0], 2]) if is_split_gate_up else torch.Size([p.shape[0]])
                 radius_stride = (2, 1) if is_split_gate_up else (1,)
                 state["hyperball_radius"] = DTensor.from_local(
                     radii,
                     device_mesh=p.device_mesh,
-                    placements=p.placements,
+                    placements=radius_placements,
                     run_check=False,
                     shape=radius_shape,
                     stride=radius_stride,
@@ -1203,16 +1269,16 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
     def _scale_dense_hyperball_weight(
         self,
         p: nn.Parameter,
-        local_weight: torch.Tensor,
-        radii: torch.Tensor,
-        global_norms: torch.Tensor,
+        local_weight: torch.Tensor,  # [local_R,C]
+        factors: torch.Tensor,  # [logical matrices of p]: radius / global norm of each
     ) -> None:
-        """Scale one local dense shard to the fixed global radius of each logical matrix."""
-        factors = radii / global_norms
+        """Scale this rank's rows of each logical matrix of ``p`` by that matrix's factor, in place."""
         row_split = self._dense_row_split(p)
         if row_split is None:
-            local_weight.mul_(factors)
+            local_weight.mul_(factors[0])
             return
+        if row_split.split_columns:
+            local_weight = local_weight.mT  # [I,local_H] view for in-place scaling
         for index, owned in enumerate(self._dense_local_row_slices(p, local_weight.shape[0], row_split)):
             for rows in owned:
                 local_weight[rows].mul_(factors[index])
@@ -1291,6 +1357,27 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
                 "declaring 'qkv_split_rows'); the fused weights would be stepped as one matrix"
             )
 
+    def _freeze_dense_mlp_blocks(self) -> None:
+        """Split the first dense MLP's input and output projections along the same neuron blocks."""
+        width = getattr(self, "dense_mlp_block_neurons", 0)
+        if not width:
+            return
+        found = set()
+        for p in self.dion2_params:
+            name = self.param_to_name[p]
+            down = name.endswith("mlp.down_proj.weight")
+            if not (down or name.endswith("mlp.gate_up_proj.weight")):
+                continue
+            neurons = p.shape[1] if down else p.shape[0] // 2
+            if neurons % width or (not down and p.shape[0] % 2):
+                raise ValueError(f"{name} with shape {tuple(p.shape)} cannot be split into {width}-neuron blocks")
+            count = neurons // width if down else 2 * (neurons // width)
+            if count > 1:
+                self._dense_row_splits[id(p)] = LogicalRowSplit(1, (width,) * count, split_columns=down)
+            found.add(down)
+        if found != {False, True}:
+            raise ValueError("dense_mlp_block_neurons requires both dense MLP gate/up and down projections")
+
     def _dense_row_split(self, p: nn.Parameter) -> LogicalRowSplit | None:
         """The logical-matrix split of a dense parameter, or ``None`` when it is stepped whole."""
         return getattr(self, "_dense_row_splits", {}).get(id(p))
@@ -1299,7 +1386,10 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         """Each logical matrix's LR ratio relative to the first one's (which steps the parameter)."""
         use_hyperball = self._uses_hyperball(p)
         ratios = [
-            self._get_adjusted_lr_ratio(row_split.logical_shape(index, p.shape[1]), use_hyperball=use_hyperball)
+            self._get_adjusted_lr_ratio(
+                row_split.logical_shape(index, p.shape[0 if row_split.split_columns else 1]),
+                use_hyperball=use_hyperball,
+            )
             for index in range(row_split.count)
         ]
         return tuple(ratio / ratios[0] for ratio in ratios)
@@ -1325,7 +1415,7 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         shape = tuple(p.shape)
         row_split = self._dense_row_split(p)
         if row_split is not None:
-            shape = row_split.logical_shape(0, shape[1])
+            shape = row_split.logical_shape(0, shape[0 if row_split.split_columns else 1])
         return self._get_adjusted_lr_ratio(shape, use_hyperball=self._uses_hyperball(p))
 
     @torch.no_grad()
@@ -1337,7 +1427,7 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
                 loss = closure()
 
         # Initialize DION2H radii from restored FP32 weights before any update.
-        self._maybe_init_hyperball_radii()
+        self._maybe_init_hyperball_radii(refresh=getattr(self, "hyperball_current_radius", False))
         # Params are split into three disjoint buckets at init (see
         # categorize_params) and each is updated by a different function below:
         #   1. self.dion2_params    (dense 2D linears)     -> _step_dion2
@@ -1387,6 +1477,7 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
             nesterov=self.nesterov,
             ns_steps=self.ns_steps,
             ns_coefficients=self.ns_coefficients,
+            deterministic_reductions=self.deterministic_reductions,
             batch_split_expert_ns=self.batch_split_expert_ns,
             base_lr_for=self._base_lr_for,
             weight_decay_for=self._dion2_wd_for,
@@ -1397,13 +1488,50 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
             hyperball_radius_for=self._stacked_hyperball_radius_or_none if uses_hyperball else None,
             normalize_hyperball_updates=(uses_hyperball and not self.dion2_hyperball_exact_lr_conversion),
             hyperball_eps=getattr(self, "hyperball_eps", 1e-8),
+            row_shard_spec_for=self._expert_row_shard_spec,
         )
+
+    def _expert_row_shard_spec(self, p: nn.Parameter) -> ExpertRowShardSpec | None:
+        """Return (and cache) the row-shard group of a stacked expert parameter.
+
+        ``None`` means every local expert matrix is whole. Under expert parallelism
+        with expert FSDP, each output-first expert matrix's input-feature dim (the
+        rows of its transpose) is split across the expert-FSDP group, and the stacked-expert step reassembles whole matrices
+        with an all-to-all over that group (see :func:`expert_row_shard_spec`).
+        Unsupported layouts raise ``NotImplementedError``.
+        """
+        # Optimizers restored from code predating expert-parallel support carry no cache.
+        specs: dict[int, ExpertRowShardSpec | None] = self.__dict__.setdefault("_expert_row_shard_specs", {})
+        key = id(p)
+        if key not in specs:
+            specs[key] = expert_row_shard_spec(p, self.param_to_name.get(p, "unknown"))
+        return specs[key]
+
+    def _validate_stacked_expert_layouts(self) -> None:
+        """Check every stacked expert layout at setup, before the first optimizer step.
+
+        Raises:
+            NotImplementedError: For unsupported layouts, or for DION2 Hyperball on
+                row-sharded experts: its per-expert radii and retraction use local
+                matrix norms, which are wrong on row slices.
+        """
+        for p in self.stacked_dion2_params:
+            if self._expert_row_shard_spec(p) is not None and self._uses_hyperball(p):
+                name = self.param_to_name.get(p, "unknown")
+                raise NotImplementedError(
+                    f"DION2 Hyperball does not support row-sharded stacked experts (expert parallelism "
+                    f"with expert FSDP); '{name}' is row-sharded. Disable dion2_hyperball or exclude the "
+                    "experts with dion2_hyperball_skip_patterns."
+                )
 
     def _create_moe_megabatches(self) -> None:
         """Group split expert pairs into K-layer NS batches (see
         :func:`create_moe_megabatches`)."""
         self._moe_megabatches = create_moe_megabatches(
-            self._split_expert_pairs, self._world_size, self.max_moe_expert_ns_matrices
+            self._split_expert_pairs,
+            self._world_size,
+            self.max_moe_expert_ns_matrices,
+            row_shard_spec_for=self._expert_row_shard_spec,
         )
 
     def _step_dion2(self) -> None:
@@ -1443,17 +1571,24 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
 
         local_weights = [self._local_dion2_weight(p) for p in active_params]
         logical_counts = [self._dense_logical_count(p) for p in active_params]
-        local_sumsq = torch.cat([self._dense_local_logical_sumsq(p) for p in active_params])
+        # One stack over every logical matrix's scalar, one division for every scale factor: the values are the
+        # ones the per-parameter form computes (the same elementwise FP32 operations), without a stack, a zero
+        # fill and a division for each of the dense parameters.
+        zero = local_weights[0].new_zeros((), dtype=torch.float32)  # []
+        local_sumsq = torch.stack(
+            [term for p in active_params for term in self._dense_local_logical_sumsq_terms(p, zero)]
+        )  # [L]
         dist.all_reduce(local_sumsq, op=dist.ReduceOp.SUM, group=self._process_group)
-        global_norms = local_sumsq.sqrt().clamp_min(self.hyperball_eps)
+        global_norms = local_sumsq.sqrt().clamp_min(self.hyperball_eps)  # [L]
+        radii = torch.cat(
+            [self._dense_hyperball_radius(p).reshape(-1).to(global_norms.device) for p in active_params]
+        )  # [L]
+        factors = radii / global_norms  # [L]
 
         offset = 0
         for p, local_weight, logical_count in zip(active_params, local_weights, logical_counts, strict=True):
-            param_norms = global_norms[offset : offset + logical_count]
+            self._scale_dense_hyperball_weight(p, local_weight, factors[offset : offset + logical_count])
             offset += logical_count
-            if logical_count == 1:
-                param_norms = param_norms[0]
-            self._scale_dense_hyperball_weight(p, local_weight, self._dense_hyperball_radius(p), param_norms)
 
     def _run_dion2_phase(
         self,
@@ -1469,12 +1604,15 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
             return callback(*args, **kwargs)
 
     def _dion2_orthogonalize(self, matrices: torch.Tensor) -> torch.Tensor:  # matrices/returns: [K,M,N]
-        quintic = self.ns_coefficients == "quintic"
-        if matrices.shape[0] == 1:
-            single = zeropower_via_newtonschulz_quintic if quintic else zeropower_via_newtonschulz5
-            return single(matrices[0], steps=self.ns_steps).unsqueeze(0)  # [1,M,N]
-        batched = zeropower_via_newtonschulz_quintic if quintic else zeropower_via_newtonschulz5_batched
-        return batched(matrices, steps=self.ns_steps)  # [K,M,N]
+        single = matrices.shape[0] == 1
+        if self.ns_coefficients == "quintic":
+            ortho = zeropower_via_newtonschulz_quintic(
+                matrices[0] if single else matrices, steps=self.ns_steps, deterministic=self.deterministic_reductions
+            )  # [M,N] or [K,M,N]
+            return ortho.unsqueeze(0) if single else ortho  # [K,M,N]
+        if single:
+            return zeropower_via_newtonschulz5(matrices[0], steps=self.ns_steps).unsqueeze(0)  # [1,M,N]
+        return zeropower_via_newtonschulz5_batched(matrices, steps=self.ns_steps)  # [K,M,N]
 
     def _dion2_orthogonalize_dense_batch(
         self,
@@ -1491,7 +1629,10 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         """
         if row_split is None:
             return self._dion2_orthogonalize(matrices)
-        if matrices.ndim != 3 or matrices.shape[1] != row_split.num_groups * row_split.group_size:
+        if (
+            matrices.ndim != 3
+            or matrices.shape[2 if row_split.split_columns else 1] != row_split.num_groups * row_split.group_size
+        ):
             raise ValueError(
                 f"expected reconstructed matrices [K,{row_split.num_groups * row_split.group_size},H] for {row_split}, "
                 f"got {tuple(matrices.shape)}"
@@ -1970,7 +2111,11 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
                 ortho_p,
                 owner_radii,
                 row_split=row_split,
-            ).to(torch.bfloat16)
+            )
+            # FP32 matches the single-device path and avoids rounding before projection.
+            # It doubles the return payload for either radius policy.
+            if not getattr(self, "hyperball_fp32_return", False):
+                ortho_p = ortho_p.to(torch.bfloat16)  # [K,M,N]
         del local_matrices
 
         # Step 5: backward redistribute -- re-shard the data axis, then unstack.
@@ -2069,15 +2214,9 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
             param.mul_(1 - base_lr * wd)
             self._apply_submatrix_update(param, ortho, indices, adjusted_lr, select_dim=-2)
             if uses_hyperball:
-                trial_norms = self._dense_local_logical_sumsq(p).sqrt().clamp_min(self.hyperball_eps)
-                if self._dense_logical_count(p) == 1:
-                    trial_norms = trial_norms[0]
-                self._scale_dense_hyperball_weight(
-                    p,
-                    param,
-                    self._dense_hyperball_radius(p),
-                    trial_norms,
-                )
+                trial_norms = self._dense_local_logical_sumsq(p).sqrt().clamp_min(self.hyperball_eps)  # [L]
+                radii = self._dense_hyperball_radius(p).reshape(-1).to(trial_norms.device)  # [L]
+                self._scale_dense_hyperball_weight(p, param, radii / trial_norms)
 
     def _select_submatrix(
         self,

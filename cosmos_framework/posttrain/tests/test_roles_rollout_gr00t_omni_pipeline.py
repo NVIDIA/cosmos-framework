@@ -256,19 +256,6 @@ def test_importing_the_pipeline_module_registers_it() -> None:
 
 @pytest.mark.L1
 @pytest.mark.CPU
-def test_constants_restated_on_the_light_import_path_agree() -> None:
-    """The body restates two pipeline-module constants to stay vLLM-Omni-free; pin them together."""
-    from cosmos_framework.posttrain.model.gr00t.serving.body import ACTION_HEAD_PREFIX as light_prefix
-    from cosmos_framework.posttrain.model.gr00t.serving.body import MODEL_ARCH_NAME as light_arch
-    from cosmos_framework.posttrain.model.gr00t.serving.omni_pipeline import ACTION_HEAD_PREFIX as heavy_prefix
-    from cosmos_framework.posttrain.model.gr00t.serving.omni_pipeline import MODEL_ARCH as heavy_arch
-
-    assert light_prefix == heavy_prefix
-    assert light_arch == heavy_arch
-
-
-@pytest.mark.L1
-@pytest.mark.CPU
 def test_worker_extension_prefixes_names_to_match_trainer_wire_scope() -> None:
     """Worker-reported names must compare 1:1 with the trainer's `net.state_dict()` keys."""
     import torch

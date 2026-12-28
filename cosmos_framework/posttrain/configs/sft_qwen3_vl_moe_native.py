@@ -3,7 +3,7 @@
 r"""Qwen3-VL-MoE full-parameter SFT through the native policy builder (the "native seat").
 
 "Seat" here means the model construction path the SFT objective sits on. The HF backend refuses MoE VLMs
-(``model/hf.py::_is_moe_vlm``: the general weight loader has no fused-expert handling, and the Transformers 5
+(``model/hf.py::HFModel.__init__``: the general weight loader has no fused-expert handling, and the Transformers 5
 ``Qwen3VLMoeTextExperts`` stores ``gate_up_proj`` / ``down_proj`` transposed relative to a Transformers 4
 checkpoint). ``model/qwen3_vl.py::build_qwen3_vl_native_policy`` is the construction the online algorithms
 train and its state dict matches such a checkpoint key for key, so SFT selects it with ``model_backend='native'``
@@ -15,7 +15,8 @@ Training stack, each field with its reason:
 - ``dtype='bfloat16'``: ``build_qwen3_vl_model`` requires bfloat16 storage for qwen3_vl_moe (the MoE expert
   kernel); ``rl.master_dtype`` / ``rl.param_dtype`` mirror it so the recorded precision identity describes the
   model that trains. fp32 master weights therefore live INSIDE the optimizer:
-- ``OptimizerConfig(name='fusedadam')`` (apex, fp32 master weights and moments, ``config/build.py``): torch
+- ``OptimizerConfig(name='fusedadam')`` (the framework's Transformer Engine FusedAdam by default, fp32 master
+  weights and moments, ``config/build.py``; ``impl='apex'`` keeps the deprecated apex wrapper): torch
   ``adamw`` would keep moments and updates in bfloat16, where 84.5 % of lr-1e-5 updates on std-0.02 weights
   round to zero; ``entrypoints/sft.py::validate_config`` refuses ``adamw`` on this seat. Known limit of the
   bf16 storage: the parameters the forward reads are the bf16 copy the optimizer refreshes
@@ -40,7 +41,8 @@ Training stack, each field with its reason:
 
 Objective-level knobs and the recorded decision per knob (written 2026-10-02). Terms:
 - "the Cosmos post-training recipe" = the configuration the Cosmos team's own ``reasoner_posttraining``
-  experiments of this backbone use in this tree: ``cosmos_framework/configs/base/experiment/
+  experiments of this backbone use in the frozen legacy tree (not migrated to ``cosmos_framework``):
+  ``cosmos_framework/configs/base/experiment/
   reasoner_posttraining/_submit_posttrain.py`` entry ``pre_exp020_113_..._sqrt_lr1e5_lbl8e3_n128`` on the
   reasoner defaults ``configs/base/reasoner/defaults/optimizer.py`` (``VLM_OPTIMIZER_KWARGS``,
   ``VLM_LAMBDACOSINE_KWARGS``) and ``policy_config.py`` -- the lab's nearest record of how the base was
@@ -252,5 +254,5 @@ def build_config(variant: str | None = None) -> PosttrainSFTConfig:
 
 
 def make_config() -> PosttrainSFTConfig:
-    """The cosmos_framework.utils.config.load_config entry point."""
+    """The imaginaire.config.load_config entry point."""
     return build_config()

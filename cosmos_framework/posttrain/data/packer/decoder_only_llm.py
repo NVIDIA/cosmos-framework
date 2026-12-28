@@ -75,6 +75,11 @@ def shape_policy_input(
             n_ignore_prefix_tokens=n_ignore_prefix_tokens,
             prompt_ids=prompt_ids,
         )
+        actual_video = getattr(shaped, "frozen_video_uuids", ())
+        recorded_video = transition.policy_info.get("frozen_video_uuids", ())
+        if actual_video or recorded_video:
+            if not isinstance(recorded_video, (list, tuple)) or tuple(recorded_video) != tuple(actual_video):
+                raise ValueError("policy frozen-video identity differs from the delivered rollout observation")
         return attach_forward_routing(shaped, transition.policy_info)
     if prompt_ids is None:
         raise ValueError(

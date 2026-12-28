@@ -93,9 +93,17 @@ CameraActionNormalization = Literal["scale", "global_asinh"]
 # with every view's 9 pose values gathered back to ``0:9`` and the openness dropped -- a model
 # whose action rows are one 9-wide camera-pose slot reads every camera through it, each in its
 # own block's units.
-CameraActionLayout = Literal["per_view_ego", "unified_wrist_slots", "compact_wrist_slots"]
+# ``compact_wrist_gripper_streams`` keeps the compact poses and appends a scalar
+# gripper stream for every measured wrist, using the existing 9-wide padded action item.
+CameraActionLayout = Literal[
+    "per_view_ego", "unified_wrist_slots", "compact_wrist_slots", "compact_wrist_gripper_streams"
+]
 # The layouts that read the sample's ``CAMERA_ACTION_SLOTS_KEY``.
-SLOTTED_CAMERA_ACTION_LAYOUTS: tuple[str, ...] = ("unified_wrist_slots", "compact_wrist_slots")
+SLOTTED_CAMERA_ACTION_LAYOUTS: tuple[str, ...] = (
+    "unified_wrist_slots",
+    "compact_wrist_slots",
+    "compact_wrist_gripper_streams",
+)
 CAMERA_ACTION_LAYOUTS: tuple[str, ...] = ("per_view_ego", *SLOTTED_CAMERA_ACTION_LAYOUTS)
 # Width of a ``compact_wrist_slots`` row: one camera's ``xyz + rot6d``.
 COMPACT_CAMERA_ACTION_DIM: int = EGO_POSE.stop - EGO_POSE.start
@@ -158,13 +166,16 @@ class CameraActionSlots:
 
 @dataclass(frozen=True)
 class CameraPoseActionTensors:
-    """Camera-major action tensors derived from sampled multiview poses."""
+    """Pose streams followed by optional grippers, each containing T-1 sampled action rows."""
 
-    action: torch.Tensor  # [V*(T-1),D_model]
-    action_raw: torch.Tensor  # [V*(T-1),D_raw]
+    action: torch.Tensor  # [S*(T-1),D_model]; S=V for pose-only layouts
+    action_raw: torch.Tensor  # [S*(T-1),D_raw]
     raw_action_dim: torch.Tensor  # []
     action_valid_mask: torch.Tensor  # [D_model]
     action_processing_record: ActionProcessingRecord
+    # Optional explicit ownership for S streams (V poses followed by G grippers).
+    action_stream_view_index: torch.Tensor | None = None  # [S], indexes into the sampled camera order
+    action_stream_type: torch.Tensor | None = None  # [S], 0 camera trajectory / 1 gripper
 
 
 def read_camera_pose_table_from_bytes(payload: bytes | bytearray | memoryview) -> pa.Table:
@@ -558,11 +569,13 @@ class CompactCameraSlotActionCodec:
     """Decode ``compact_wrist_slots`` rows: scatter each row's 9 values back to its unified_v1 block, then decode there.
 
     ``row_slot_start`` is each row's block start in the 59-D unified layout (``-1`` for a row of an
-    unposed view, which decodes to zeros).
+    unposed view, which decodes to zeros). With ``row_width``, a gripper row scatters only channel 0
+    into its arm's openness slot; its eight padded channels are ignored.
     """
 
     unified_codec: CameraSlotActionCodec
-    row_slot_start: torch.Tensor  # [V*(T-1)] int64
+    row_slot_start: torch.Tensor  # [S*(T-1)] int64
+    row_width: torch.Tensor | None = None  # [S*(T-1)], 9 for pose / 1 for gripper; None keeps pose-only decoding
 
     def decode_to_unified(
         self, normalized_action: torch.Tensor
@@ -583,8 +596,17 @@ class CompactCameraSlotActionCodec:
         starts = self.row_slot_start.to(device=compact.device)  # [R]
         posed = starts >= 0  # [R]
         columns = starts.clamp(min=0)[:, None] + torch.arange(COMPACT_CAMERA_ACTION_DIM, device=compact.device)  # [R,9]
-        index = columns.expand(*compact.shape[:-1], COMPACT_CAMERA_ACTION_DIM)  # [...,R,9]
-        unified.scatter_(-1, index, torch.where(posed[:, None], compact, torch.zeros_like(compact)))  # [...,R,59]
+        if self.row_width is None:
+            valid = posed[:, None]  # [R,1]
+        else:
+            valid = posed[:, None] & (
+                torch.arange(COMPACT_CAMERA_ACTION_DIM, device=compact.device)[None, :]
+                < self.row_width.to(device=compact.device)[:, None]
+            )  # [R,9]
+        # Padded gripper columns carry no value. scatter_add avoids a padded column
+        # overwriting the real openness value when its clamped index is the last slot.
+        index = columns.clamp(max=UNIFIED_ACTION_DIM - 1).expand(*compact.shape[:-1], COMPACT_CAMERA_ACTION_DIM)
+        unified.scatter_add_(-1, index, torch.where(valid, compact, torch.zeros_like(compact)))
         return unified  # [...,R,59]
 
 
@@ -597,12 +619,17 @@ def build_unified_camera_slot_action(
     pose_convention: PoseConvention,
     max_action_dim: int,
     compact: bool = False,
+    include_gripper_streams: bool = False,
 ) -> CameraPoseActionTensors:
     """Scatter each view's ``xyz + rot6d`` rows into its unified_v1 block, with a wrist's openness.
 
     ``compact`` (``compact_wrist_slots``): normalize exactly so, then gather every view's 9 pose values
     back to ``0:9`` and drop the openness; ``raw_action_dim`` is 9 and ``action_raw`` the raw poses.
+    ``include_gripper_streams`` appends each measured wrist's normalized scalar in its own padded
+    row block, and records its camera index and gripper type for the model's existing stream router.
     """
+    if include_gripper_streams and not compact:
+        raise ValueError("gripper streams require compact camera slots")
     num_rows = len(frame_indices) - 1
     num_views = len(per_view_actions)
     action_raw = torch.zeros(num_views * num_rows, UNIFIED_ACTION_DIM, dtype=torch.float32)  # [V*(T-1),59]
@@ -644,7 +671,14 @@ def build_unified_camera_slot_action(
         row_valid, action_normalizer.normalize_action(action_raw), torch.zeros_like(action_raw)
     )
     if compact:
-        return _compact_camera_slot_action(action_model, action_raw, row_valid, action_normalizer, max_action_dim)
+        return _compact_camera_slot_action(
+            action_model,
+            action_raw,
+            row_valid,
+            action_normalizer,
+            max_action_dim,
+            steps_per_view=num_rows if include_gripper_streams else None,
+        )
     valid_mask_raw = row_valid.any(dim=0)  # [59]
     return CameraPoseActionTensors(
         action=pad_action_to_max_dim(action_model, max_action_dim),  # [V*(T-1),D_model]
@@ -666,8 +700,14 @@ def _compact_camera_slot_action(
     row_valid: torch.Tensor,  # [V*(T-1),59] bool
     action_normalizer: ActionNormalizer,
     max_action_dim: int,
+    *,
+    steps_per_view: int | None = None,
 ) -> CameraPoseActionTensors:
-    """Gather each row's one filled pose block (ego or a wrist) back to ``0:9``; an unposed row stays zero."""
+    """Gather poses to ``0:9``; optionally append each measured wrist's scalar gripper stream.
+
+    Gripper values already use the same metric-gripper global_asinh profile as CAM UVA.
+    Raw openness remains the canonical actuator fraction for decoding to unified_v1.
+    """
     if max_action_dim < COMPACT_CAMERA_ACTION_DIM:
         raise ValueError(
             f"camera_action_layout='compact_wrist_slots' requires max_action_dim>={COMPACT_CAMERA_ACTION_DIM}, "
@@ -686,6 +726,32 @@ def _compact_camera_slot_action(
     columns = row_slot_start.clamp(min=0)[:, None] + torch.arange(COMPACT_CAMERA_ACTION_DIM)  # [R,9]
     compact_model = torch.where(posed[:, None], action_model.gather(1, columns), 0.0)  # [R,9]
     compact_raw = torch.where(posed[:, None], action_raw.gather(1, columns), 0.0)  # [R,9]
+    stream_views: torch.Tensor | None = None
+    stream_types: torch.Tensor | None = None
+    row_width: torch.Tensor | None = None
+    if steps_per_view is not None:
+        num_views = rows // steps_per_view
+        gripper_views: list[int] = []
+        gripper_columns: list[int] = []
+        for view in range(num_views):
+            view_rows = slice(view * steps_per_view, (view + 1) * steps_per_view)
+            for column in _OPENNESS_INDEX_BY_SLOT.values():
+                if row_valid[view_rows, column].all():
+                    gripper_views.append(view)
+                    gripper_columns.append(column)
+        stream_views = torch.tensor([*range(num_views), *gripper_views], dtype=torch.long)  # [S]
+        stream_types = torch.tensor([0] * num_views + [1] * len(gripper_views), dtype=torch.long)  # [S]
+        row_width = torch.tensor([9] * num_views + [1] * len(gripper_views)).repeat_interleave(steps_per_view)
+        for view, column in zip(gripper_views, gripper_columns, strict=True):
+            view_rows = slice(view * steps_per_view, (view + 1) * steps_per_view)
+            compact_model = torch.cat(
+                (compact_model, pad_action_to_max_dim(action_model[view_rows, column : column + 1], 9))
+            )
+            compact_raw = torch.cat((compact_raw, pad_action_to_max_dim(action_raw[view_rows, column : column + 1], 9)))
+            gripper_valid = torch.zeros_like(row_valid[view_rows])  # [T-1,59]
+            gripper_valid[:, column] = True
+            pose_valid = torch.cat((pose_valid, gripper_valid))  # [S*(T-1),59]
+            row_slot_start = torch.cat((row_slot_start, torch.full((steps_per_view,), column, dtype=torch.long)))
     valid_mask_raw = torch.full((COMPACT_CAMERA_ACTION_DIM,), bool(posed.any()), dtype=torch.bool)  # [9]
     return CameraPoseActionTensors(
         action=pad_action_to_max_dim(compact_model, max_action_dim),  # [R,D_model]
@@ -696,11 +762,14 @@ def _compact_camera_slot_action(
             raw_action_dim=COMPACT_CAMERA_ACTION_DIM,
             action_normalizer=None,
             action_valid_mask=valid_mask_raw,
-            # The compact rows carry no openness: its slots decode to zero, not to the profile's mid value.
+            # Pose rows carry no openness: their openness slots decode to zero, not to the profile's mid value.
+            # The optional gripper rows decode only their own arm's openness slot.
             action_codec=CompactCameraSlotActionCodec(
-                CameraSlotActionCodec(action_normalizer, pose_valid), row_slot_start
+                CameraSlotActionCodec(action_normalizer, pose_valid), row_slot_start, row_width
             ),
         ),
+        action_stream_view_index=stream_views,
+        action_stream_type=stream_types,
     )
 
 
@@ -718,6 +787,7 @@ def build_camera_pose_action(
     action_slots: CameraActionSlots | None = None,
     camera_keys: Sequence[str] | None = None,
     compact_slots: bool = False,
+    include_gripper_streams: bool = False,
     camera_to_world: Sequence[np.ndarray] | None = None,
 ) -> CameraPoseActionTensors:
     """Build camera-major action rows from sampled absolute camera poses.
@@ -729,9 +799,13 @@ def build_camera_pose_action(
     ``global_asinh`` profile and every slot a view does not fill stays zero, so ``action_raw`` is
     canonical 59-D and ``action_valid_mask`` is the union of the views' slots. ``compact_slots``
     (``compact_wrist_slots``, with ``action_slots``) then gathers each view's 9 values back to ``0:9``.
+    ``include_gripper_streams`` additionally appends one padded scalar stream for each measured
+    wrist (``compact_wrist_gripper_streams``), preserving the source's openness frame convention.
     ``camera_to_world`` is each view's ``camera_to_world_from_pose_table`` of these tables at
     ``frame_indices`` when the caller has already read it ([T,4,4] per view).
     """
+    if include_gripper_streams and not compact_slots:
+        raise ValueError("gripper streams require compact camera slots")
     if compact_slots and action_slots is None:
         raise ValueError("compact_slots gathers unified camera action slots; it needs action_slots")
     if len(frame_indices) < 2:
@@ -787,6 +861,7 @@ def build_camera_pose_action(
             pose_convention=pose_convention,
             max_action_dim=max_action_dim,
             compact=compact_slots,
+            include_gripper_streams=include_gripper_streams,
         )
     action_raw_np = np.concatenate(per_view_actions, axis=0).astype(np.float32, copy=False)  # [V*(T-1),D_raw]
     action_raw = torch.from_numpy(np.ascontiguousarray(action_raw_np)).float()  # [V*(T-1),D_raw]

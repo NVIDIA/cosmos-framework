@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from cosmos_framework.posttrain.schema import WFM_CONDITIONING_KEY, ObsBundle, WFMConditioningInput
-from cosmos_framework.posttrain.utils.dist import broadcast_from_rank0, rank_identical
+from cosmos_framework.posttrain.utils.dist import broadcast_from_rank0, rank_identical, run_rank_converged
 from cosmos_framework.posttrain.utils.wfm import make_t2i_conditioning_input, make_t2v_conditioning_input
 
 _NO_PENDING_BATCH = object()
@@ -135,6 +135,7 @@ class WFMDataEnv:
         grad_accum: int = 1,
         modality: Literal["image", "video"] = "video",
         seed_contract: WFMSeedContract | None = None,
+        ranks_per_group: int = 0,
     ) -> None:
         if not isinstance(start_iteration, int) or isinstance(start_iteration, bool) or start_iteration < 0:
             raise ValueError(f"WFM source start_iteration must be >= 0, got {start_iteration}")
@@ -152,6 +153,9 @@ class WFMDataEnv:
         self.grad_accum = grad_accum
         self.modality = modality
         self.seed_contract = seed_contract
+        if isinstance(ranks_per_group, bool) or not isinstance(ranks_per_group, int) or ranks_per_group < 0:
+            raise ValueError("WFM ranks_per_group must be a non-negative integer")
+        self.ranks_per_group = ranks_per_group
         self._committed_rows = start_iteration
         self._iterator: Iterator[dict[str, Any]] | None = None
         self._pending_source_id: str | None = None
@@ -213,6 +217,7 @@ class WFMDataEnv:
                 self.seed_contract,
                 self._pending_source_id,
                 self._pending is not None,
+                self.ranks_per_group,
             ),
             "online WFM source transaction signature",
         )
@@ -223,24 +228,36 @@ class WFMDataEnv:
                 row = self._committed_rows + self._staged_rows
                 self._pending_source_id = f"wfm_source_{row:08d}"
             source_id = self._pending_source_id
+            template_fingerprint = self._source_fingerprint
+            if self.ranks_per_group:
+                import torch.distributed as dist
+
+                rank = dist.get_rank() if dist.is_initialized() else 0
+                source_id = f"{source_id}_g{rank // self.ranks_per_group}"
+                template_fingerprint = f"{self._source_fingerprint}:rank{rank}"
 
             def prepare() -> WFMConditioningInput:
                 if self.modality == "image":
                     return make_t2i_conditioning_input(
                         self._next_batch(),
                         source_id=source_id,
-                        source_fingerprint=self._source_fingerprint,
+                        source_fingerprint=template_fingerprint,
                     )
                 return make_t2v_conditioning_input(
                     self._next_batch(),
                     source_id=source_id,
-                    source_fingerprint=self._source_fingerprint,
+                    source_fingerprint=template_fingerprint,
                 )
 
-            conditioning = broadcast_from_rank0(
-                prepare,
-                context="online WFM source fetch",
-            )
+            if self.ranks_per_group:
+                # Prompt ordering is deterministic on every rank, but geometry belongs
+                # to each local group. Do not broadcast image templates through rank zero.
+                conditioning = run_rank_converged(prepare, "online WFM rank-local source fetch")
+            else:
+                conditioning = broadcast_from_rank0(
+                    prepare,
+                    context="online WFM source fetch",
+                )
             self._pending = [
                 ObsBundle(
                     representations={WFM_CONDITIONING_KEY: conditioning},
@@ -310,6 +327,8 @@ class WFMDataEnv:
         }
         if self.seed_contract is not None:
             state["seed_contract"] = self.seed_contract.state_dict()
+        if self.ranks_per_group:
+            state["ranks_per_group"] = self.ranks_per_group
         return state
 
     def load_state_dict(self, state: dict[str, Any]) -> bool:
@@ -332,6 +351,10 @@ class WFMDataEnv:
             "grad_accum",
             "source_fingerprint",
         }
+        if self.ranks_per_group:
+            expected.add("ranks_per_group")
+            if state.get("ranks_per_group") != self.ranks_per_group:
+                raise ValueError("WFM source ranks_per_group differs from the checkpoint")
         if version == 1:
             if self.seed_contract is not None:
                 raise ValueError("WFM source version-1 state has no seed contract required by this runtime")

@@ -320,3 +320,47 @@ def test_unset_time_source_keeps_host_time() -> None:
     assert ars620.DEFAULT_TIME_SOURCE == "host"
     for fn in (ars620.load_ars620, ars620.load_ars620_from_bytes, R.process_clip):
         assert inspect.signature(fn).parameters["time_source"].default == "host"
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_wide_projection_pairs_returns_and_map_without_changing_default_grid() -> None:
+    norms, codes = R.load_constants(R.DEFAULT_CONSTANTS_DIR)
+    shape = R.Grid(range_bins=128, azimuth_cols=192, range_span_m=326.0, azimuth_span_deg=90.0)
+    angle = np.radians(75.0)
+    static = [(1.0, "painted_marking", "point", np.array([[300 * np.cos(angle), 300 * np.sin(angle), 0.0]]))]
+    for projection, expected_count in [(shape, 1), (R.GRID, 0)]:
+        target, row, col = R.rasterize_detections(
+            distance=np.array([300.0]),
+            azimuth=np.array([angle]),
+            elevation=np.zeros(1),
+            radial_velocity=np.array([-10.0]),
+            doppler_ambiguity=np.array([115.08]),
+            rcs=np.zeros(1),
+            snr=np.zeros(1),
+            norms=norms,
+            shape=projection,
+        )
+        control, _, map_row, map_col = R.rasterize_map(
+            static,
+            [],
+            np.eye(4),
+            np.array([2.0, 0.0, 0.0]),
+            115.08,
+            norms,
+            codes,
+            {},
+            {},
+            shape=projection,
+        )
+        assert target.shape == control.shape == (6, projection.range_bins, projection.azimuth_cols)
+        assert len(row) == expected_count
+        np.testing.assert_array_equal(map_row, row)
+        np.testing.assert_array_equal(map_col, col)
+        if expected_count:
+            _, azimuths = R.cell_centres(projection)
+            np.testing.assert_allclose(
+                R.velocity_of(control[R.SIN_PHASE, row, col], control[R.COS_PHASE, row, col], 115.08),
+                -2 * np.cos(azimuths[col]),
+                atol=1e-5,
+            )

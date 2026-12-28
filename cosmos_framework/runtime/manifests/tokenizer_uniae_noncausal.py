@@ -11,7 +11,7 @@ Usage:
 
     vae = UniAEVAE(
         vae_pth="s3://bucket/pretrained/tokenizers/video/cosmos/...",
-        object_store_credential_path_pretrained="credentials/gcp_checkpoint.secret",
+        object_store_credential_path_pretrained="credentials/<credential>.secret",
     )
     latents = vae.encode(video)   # [B, 3, T, H, W] -> [B, 48, ceil(T/4), H//16, W//16]
     recon = vae.decode(latents)   # [B, 48, T_p, H//16, W//16] -> [B, 3, 4*T_p, H, W]

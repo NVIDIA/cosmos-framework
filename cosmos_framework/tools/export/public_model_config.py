@@ -77,6 +77,8 @@ _TYPE_ALIASES = {
     "projects.cosmos3.cosmos3.configs.base.defaults.activation_checkpointing.ActivationCheckpointingConfig": "activation_checkpointing_config",
     "projects.cosmos3.cosmos3.configs.base.defaults.compile.CompileConfig": "compile_config",
     "projects.cosmos3.cosmos3.configs.base.defaults.ema.EMAConfig": "ema_config",
+    "cosmos_framework.configs.base.defaults.moe.MoEConfig": "moe_config",
+    "cosmos_framework.data.generator.conditioning.camera_pose_sets.CameraPoseConfig": "camera_pose_config",
     "projects.cosmos3.cosmos3.configs.base.defaults.multiview_attention.MultiviewAttentionConfig": "flex_attention_config",
     "projects.cosmos3.cosmos3.configs.base.defaults.multiview_attention.MultiviewAttentionMaskConfig": "flex_attention_mask_config",
     "projects.cosmos3.cosmos3.configs.base.defaults.multiview_attention.CrossViewAttentionMaskConfig": "cross_view_attention_mask_config",
@@ -286,6 +288,8 @@ def _to_public_model_config(obj: Any) -> Any:
     if isinstance(obj, list):
         return [_to_public_model_config(item) for item in obj]
     if isinstance(obj, dict):
+        if obj.get(_TYPE_KEY, obj.get(_TARGET_KEY)) == "projects.cosmos3.cam_uva.model.camera_pose.CameraPoseConfig":
+            obj = _convert_cam_uva_camera_pose(obj)
         data = {}
         for key, value in obj.items():
             if key == _TARGET_KEY:
@@ -371,6 +375,8 @@ def _canonicalize_module_path(path: str) -> str:
     path = _TARGET_REEXPORTS.get(path, path)
     if path in _SHADOW_TO_CANONICAL:  # G2a: shadow runtime
         return _SHADOW_TO_CANONICAL[path]
+    if path in _TYPE_ALIASES:
+        return path
     for old, new in _SHADOW_PREFIX_RULES:
         if path.startswith(old):
             # Not final: the i4 tree renamed defaults/vlm -> defaults/reasoner after the alias table was written, and a
@@ -641,11 +647,20 @@ def _module_exists(module: str) -> bool:
         return False
 
 
+def strip_internal_context_parallel(config: dict[str, Any]) -> None:
+    """Remove the training CP strategy, which is absent from the public ParallelismConfig."""
+    parallelism = config.get("parallelism")
+    if isinstance(parallelism, dict):
+        parallelism.pop("context_parallel", None)
+
+
 def build_public_export_model_config(model_dict: dict[str, Any]) -> dict[str, Any]:
     """Remove unsupported internal-only settings before building the public config."""
     public_model_dict = copy.deepcopy(model_dict)
     public_model_dict.pop("executor_config", None)
-    quantization = public_model_dict.get("config", {}).pop("quantization", None)
+    config = public_model_dict.get("config", {})
+    strip_internal_context_parallel(config)
+    quantization = config.pop("quantization", None)
     if quantization is not None:
         quantization_values = {key: value for key, value in quantization.items() if key not in {"_type", "_target_"}}
         if quantization_values.get("_target") == "quantization_config":
@@ -674,3 +689,31 @@ def build_public_export_model_config(model_dict: dict[str, Any]) -> dict[str, An
                 f"{quantization_values}"
             )
     return build_public_model_config(public_model_dict)
+
+
+def _convert_cam_uva_camera_pose(pose: dict[str, Any]) -> dict[str, Any]:
+    """Only export CAM UVA poses representable by the framework's fixed rotary geometry."""
+    method = pose.get("method", "cape_last_half")
+    if method not in ("none", "rotary_cape"):
+        raise ValueError(f"Unsupported CAM UVA camera pose method {method!r}.")
+    if method == "rotary_cape":
+        from cosmos_framework.model.mot.attention.pose_rotary_cape import (
+            ROTARY_CAPE_ROTATION_START,
+            ROTARY_CAPE_SCALE,
+            ROTARY_CAPE_THETA,
+            ROTARY_CAPE_TRANSLATION_START,
+        )
+
+        for key, expected in (
+            ("translation_start_freq_idx", ROTARY_CAPE_TRANSLATION_START),
+            ("rotation_start_freq_idx", ROTARY_CAPE_ROTATION_START),
+            ("translation_3d_rope_scale", ROTARY_CAPE_SCALE),
+            ("translation_3d_rope_theta", ROTARY_CAPE_THETA),
+        ):
+            if pose.get(key, expected) != expected:
+                raise ValueError(f"Unsupported CAM UVA {key}={pose[key]!r}. Expected {expected}.")
+    return {
+        _TYPE_KEY if _TYPE_KEY in pose else _TARGET_KEY: _ALIAS_TYPES["camera_pose_config"],
+        "method": method,
+        "single_view_mrope": pose.get("single_view_mrope", False),
+    }

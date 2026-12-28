@@ -22,17 +22,26 @@ from __future__ import annotations
 
 import math
 from numbers import Real
+from time import perf_counter
 from typing import Any
 
 import torch
+import torch.distributed as dist
 
-from cosmos_framework.posttrain.algorithm.annotators.advantage import advantage_to_tokens, require_advantages
+from cosmos_framework.posttrain.algorithm.annotators.advantage import (
+    advantage_to_tokens,
+    require_advantages,
+    validate_local_advantages,
+)
+from cosmos_framework.posttrain.algorithm.primitives.context_parallel_scores import ResponseShard, shard_grpo_text_batch
 from cosmos_framework.posttrain.algorithm.primitives.logprob_gap import (
     NO_LOGPROB_GAP,
     logprob_gap_stats,
     selected_token_logprobs,
 )
 from cosmos_framework.posttrain.algorithm.primitives.objective import (
+    OBJECTIVE_INPUT_POSITIONS,
+    OBJECTIVE_INPUT_PREPARE_S,
     OBJECTIVE_WEIGHT_SUM,
     MetricAdapter,
     Objective,
@@ -40,14 +49,19 @@ from cosmos_framework.posttrain.algorithm.primitives.objective import (
     normalization_scale,
 )
 from cosmos_framework.posttrain.algorithm.primitives.policy_forward import (
+    completion_projection_request,
     forward_policy,
     policy_logits,
+    prepare_policy_batch_cpu,
     prepare_policy_capability,
+    project_policy,
+    tiled_policy_vocab_size,
     validate_collated_policy_batch,
 )
 from cosmos_framework.posttrain.algorithm.primitives.policy_gradient import (
     FIXED_RESPONSE_POLICY_GRADIENT_LOSS_TYPE,
     IMPORTANCE_SAMPLING_LEVELS,
+    KL_ESTIMATORS,
     POLICY_GRADIENT_LOSS_TYPES,
     clipped_policy_gradient_loss,
     gather_behavior_logprobs,
@@ -62,6 +76,8 @@ from cosmos_framework.posttrain.algorithm.primitives.score_centering import (
 )
 from cosmos_framework.posttrain.data.packer.base import DataPacker
 from cosmos_framework.posttrain.data.packer.decoder_only_llm import RLPolicyInput, shape_policy_input
+from cosmos_framework.posttrain.data.packer.sequence import get_per_sample_loss_mask, pack_policy_batch
+from cosmos_framework.posttrain.model.context_parallel import context_parallel_group
 from cosmos_framework.posttrain.schema import (
     ROLLOUT_TOPK_IDS_KEY,
     ROLLOUT_TOPK_LOGPROBS_KEY,
@@ -70,6 +86,7 @@ from cosmos_framework.posttrain.schema import (
     is_length_truncated,
 )
 from cosmos_framework.posttrain.utils.dist import (
+    converge_input_preparation,
     raise_if_any_rank_failed,
     rank_max_count,
     rank_mean_count,
@@ -153,6 +170,7 @@ _GRPO_METRIC_ADAPTER = MetricAdapter(
     names=_GRPO_PUBLIC_METRICS,
     internal_prefix="grpo_",
     phases=frozenset({"train"}),
+    ignored=frozenset({OBJECTIVE_INPUT_PREPARE_S, OBJECTIVE_INPUT_POSITIONS}),
     max_reduced=frozenset({"grpo_kl_max", "grpo_response_len_max", "grpo_sc_rho_max"}),
     weighted_by={
         "grpo_loss": OBJECTIVE_WEIGHT_SUM,
@@ -246,16 +264,36 @@ def make_objective(packer: DataPacker | None = None, temperature: float = 1.0) -
             "GRPO objective preparation",
             raise_errors=raise_if_any_rank_failed,
         )
+        use_tiled = tiled_policy_vocab_size(model) is not None
+
+        def tiled_current(token_ids: torch.Tensor, selection: torch.Tensor) -> torch.Tensor:
+            batch = run_rank_converged(
+                lambda: prepare_policy_capability(model, {"input_ids": token_ids}),
+                "legacy GRPO projection capability",
+                raise_errors=raise_if_any_rank_failed,
+            )
+            request = completion_projection_request(
+                token_ids, selection, temperature=resolved_temperature, native_output=True
+            )
+            (scores,) = project_policy(model, batch, request)
+            return scores.selected[:, 0]
+
         for tr, policy_input, advantage_tokens in shaped:
             ids = torch.tensor(policy_input.input_ids, device=device).unsqueeze(0)  # [1,L]
-            logits = net(ids).logits[0]  # [L,V]
-            if not any(policy_input.logprob_masks):
-                numerator = numerator + logits.sum() * 0.0  # []
-                continue
             mask = torch.tensor(policy_input.logprob_masks, dtype=torch.bool, device=device)  # [L]
-            logp_all = torch.log_softmax(logits[:-1] / resolved_temperature, dim=-1)  # [L-1,V]
-            tok_logp = logp_all.gather(-1, ids[0, 1:].unsqueeze(-1)).squeeze(-1)  # [L-1]
-            comp_logp = tok_logp[mask[:-1]]  # [N]
+            if use_tiled:
+                comp_logp = tiled_current(ids, mask[None, :-1])
+                if not any(policy_input.logprob_masks):
+                    numerator = numerator + comp_logp.sum()
+                    continue
+            else:
+                logits = net(ids).logits[0]  # [L,V]
+                if not any(policy_input.logprob_masks):
+                    numerator = numerator + logits.sum() * 0.0
+                    continue
+                logp_all = torch.log_softmax(logits[:-1] / resolved_temperature, dim=-1)
+                tok_logp = logp_all.gather(-1, ids[0, 1:].unsqueeze(-1)).squeeze(-1)
+                comp_logp = tok_logp[mask[:-1]]
             if advantage_tokens is None:
                 numerator = numerator + float(tr.advantage) * comp_logp.sum()  # []
             else:
@@ -264,7 +302,10 @@ def make_objective(packer: DataPacker | None = None, temperature: float = 1.0) -
             n_seq += 1
         for _ in range(n_forwards - len(trajectories)):
             pad = torch.zeros((1, 2), dtype=torch.long, device=device)  # [1,2]
-            numerator = numerator + net(pad).logits.sum() * 0.0  # []
+            if use_tiled:
+                numerator = numerator + tiled_current(pad, torch.zeros_like(pad[:, :-1], dtype=torch.bool)).sum()
+            else:
+                numerator = numerator + net(pad).logits.sum() * 0.0  # []
         denom = rank_mean_count(n_tokens, device)
         loss = -numerator * normalization_scale(denom)  # []
         return loss, {
@@ -278,7 +319,10 @@ def make_objective(packer: DataPacker | None = None, temperature: float = 1.0) -
 
 
 class OldLogprobCache:
-    """π_old FROZEN at the policy that collected the batch, held across its optimizer-step window.
+    """π_old FROZEN at the policy that starts the batch's optimizer-step window, held across that window.
+
+    That policy collected the batch at `rl.max_weight_staleness=0`; under disaggregated async overlap the batch was
+    collected earlier, so the clip bounds drift from this anchor, not from the sampler.
 
     WHY. The objective below recomputes π_old as `cur.detach()`, making the ratio `exp(0) == 1` so
     the epsilon-clip cannot bind. That is EXACT when a collected batch drives ONE optimizer step
@@ -451,17 +495,24 @@ def _completion_token_logprobs(
     `masks[:, :-1]`. The reference logprobs are consumed by a difference against the current ones
     (`k3(z)`, z = ref − cur), so any asymmetry here would report as KL.
     """
-    tempered = logits / temperature  # [B,L,V]
-    logp_all = torch.log_softmax(tempered[:, :-1], dim=-1, dtype=dtype)  # [B,L-1,V]
-    tok_logp = logp_all.gather(-1, input_ids[:, 1:].unsqueeze(-1)).squeeze(-1)  # [B,L-1]
-    return tok_logp[selection]  # [N]
+    from cosmos_framework.posttrain.algorithm.primitives.policy_forward import completion_token_logprobs
+
+    return completion_token_logprobs(logits, input_ids, selection, temperature=temperature, dtype=dtype)  # [N]
+
+
+def _policy_inputs(model: Any, batch: dict[str, Any]) -> tuple[dict[str, Any], ResponseShard | None]:
+    group = context_parallel_group(model)
+    shard = None
+    if group is not None:
+        batch, shard = shard_grpo_text_batch(batch, group)
+    return prepare_policy_capability(model, batch), shard
 
 
 class FrozenReference:
     """The frozen reference policy that anchors the clipped objective's KL term (`rl.kl_beta > 0`).
 
-    WHAT. A second, FSDP-sharded instance of the SAME policy adapter, built by the SAME builder from
-    the SAME base checkpoint the policy loads (`entrypoints/grpo.py::build_trainer`), then frozen
+    WHAT. A second, FSDP-sharded instance of the SAME policy adapter. The native reference builder
+    may select different storage for the same weights (`entrypoints/grpo.py::build_trainer`). It is frozen
     (`requires_grad_(False)`, `eval()`) and never updated — `rl.ref.update_every` must be 0, the
     same frozen-anchor semantics DPO/NFT use (`config/rl.py::RefConfig`). It scores every policy
     training batch under `torch.no_grad()` through the shared forward seam
@@ -554,17 +605,26 @@ class FrozenReference:
         model = self.model
         net = self.net
         with torch.no_grad():
-            prepared = run_rank_converged(
-                lambda: prepare_policy_capability(model, batch),
+            prepared, shard = run_rank_converged(
+                lambda: _policy_inputs(model, batch),
                 f"{owner} {self.label} capability preflight",
                 raise_errors=raise_if_any_rank_failed,
             )
+            dense_reason = None if dtype == torch.float32 else "frozen clipped GRPO uses non-FP32 scoring"
+            if tiled_policy_vocab_size(model, dense_reason=dense_reason) is not None:
+                request = completion_projection_request(input_ids, selection, temperature=temperature)
+                (scores,) = project_policy(model, prepared, request)
+                return scores.selected[:, 0]  # [N]
             output = forward_policy(model, net, prepared)
             logits = run_rank_converged(
-                lambda: policy_logits(output, input_ids, owner=f"{owner} {self.label}"),
+                lambda: policy_logits(
+                    output, input_ids if shard is None else prepared["input_ids"], owner=f"{owner} {self.label}"
+                ),
                 f"{owner} {self.label} forward validation",
                 raise_errors=raise_if_any_rank_failed,
             )  # [B,L,V]
+            if shard is not None:
+                return shard.scores(logits, input_ids, selection, temperature, dtype)[:, 0]  # [N]
             return _completion_token_logprobs(logits, input_ids, selection, temperature=temperature, dtype=dtype)
 
 
@@ -652,6 +712,7 @@ def make_clipped_objective(
         The configured trainer-facing objective, including its DP-mean normalization weight.
     """
 
+    sequence_packing = bool(getattr(algo_cfg, "sequence_packing", False))
     loss_type = str(getattr(algo_cfg, "loss_type", "token-mean"))
     supported_loss_types = (*POLICY_GRADIENT_LOSS_TYPES, FIXED_RESPONSE_POLICY_GRADIENT_LOSS_TYPE)
     if loss_type not in supported_loss_types:
@@ -706,30 +767,38 @@ def make_clipped_objective(
         kl_coeff_clamp = float(kl_coeff_clamp)
         if not math.isfinite(kl_coeff_clamp) or kl_coeff_clamp <= 0.0:
             raise ValueError(f"kl_coeff_clamp must be None or a positive finite number, got {kl_coeff_clamp!r}")
+    # KL penalty estimator (`rl.kl_estimator`). GRPOConfig validates it; this is the backstop for hand-built cfgs.
+    kl_estimator = str(getattr(algo_cfg, "kl_estimator", "k3"))
+    if kl_estimator not in KL_ESTIMATORS:
+        raise ValueError(f"kl_estimator must be one of {KL_ESTIMATORS}, got {kl_estimator!r}")
+    if kl_estimator == "k2" and kl_coeff_clamp is not None:
+        raise ValueError("kl_estimator='k2' takes no kl_coeff_clamp: the clamp bounds the k3 penalty")
     # DAPO overlong filtering (`rl.mask_truncated_completions`): a completion the engine cut at its
     # token budget (`policy_info["finish_reason"] == "length"`, the vLLM rollout's stamp) leaves the
     # loss the way an all-zero loss mask would -- absent from the surrogate, the KL term and their
     # token/sequence divisors alike. An unstamped batch (HF/local rollouts, older data) masks nothing.
     mask_truncated = bool(getattr(algo_cfg, "mask_truncated_completions", False))
+    time_inputs = bool(getattr(algo_cfg, "train_phase_timing", False))
     # Score centering (`rl.score_centering`): None when off, so every branch below that consults it
     # is skipped and the loss is byte-identical to before the block existed. GRPOConfig refuses the
     # combinations the objective cannot compose; these are the backstops for hand-built cfgs.
     score_centering = resolve_score_centering(getattr(algo_cfg, "score_centering", None))
+    needs_cached_old_logprobs = bool(getattr(algo_cfg, "needs_cached_old_logprobs", False))
+    # Preserve the error boundary after score-centering records and stateful π_old cache access.
+    # This decision sets collective order, so every rank derives it from the same configuration.
+    separate_records = score_centering is not None or needs_cached_old_logprobs
     if score_centering is not None:
         if _uses_rollout_lp:
             raise ValueError("score_centering.enabled requires use_rollout_logprobs_for_loss=False")
         if level != "token":
             raise ValueError("score_centering.enabled requires importance_sampling_level='token'")
-        if bool(getattr(algo_cfg, "needs_cached_old_logprobs", False)):
+        if needs_cached_old_logprobs:
             raise ValueError("score_centering.enabled requires n_mini == 1 (no pi_old ahead pass)")
 
     def objective(model: Any, trajectories: list[Trajectory]) -> tuple[torch.Tensor, dict]:
+        prepare_start = perf_counter() if time_inputs else None
         net = getattr(model, "net", model)  # raw module IS its own net; HFModel owns it under .net
         device = next(net.parameters()).device
-        # Empty local shards are legal, but an all-rank empty batch is not.
-        if rank_max_count(len(trajectories), device) == 0:
-            raise ValueError("clipped GRPO objective got an empty batch — no trajectories to learn from.")
-        require_advantages(trajectories)
 
         # Shape everything before the forward and converge rank-local data errors first.
         def prepare() -> tuple[
@@ -807,55 +876,80 @@ def make_clipped_objective(
                 (head_ids_records, head_logprob_records),
             )
 
-        (
-            processed,
-            scalar_advantages,
-            advantage_tokens,
-            behavior_logprobs,
-            probe_input,
-            response_metrics,
-            head_records,
-        ) = run_rank_converged(
-            prepare,
-            "clipped GRPO objective preparation",
-            raise_errors=raise_if_any_rank_failed,
-        )
-
-        def collate_policy_inputs() -> tuple[dict[str, Any], torch.Tensor, torch.Tensor]:
-            """Collate locally, but converge every rank before the FSDP forward."""
+        def collate_policy_inputs(
+            processed: list[Any], probe_input: Any | None
+        ) -> tuple[dict[str, Any], torch.Tensor, torch.Tensor, torch.Tensor]:
+            """Build the policy batch locally before the shared input-validation vote."""
             if not processed:
                 if probe_input is not None:
                     probe_max_len = packer.policy_compute_max_len([probe_input])
                     batch = packer.policy_collate_fn([probe_input], probe_max_len)  # model-ready tensors [1,...]
-                    input_ids = batch["input_ids"].to(device)  # [1,L]
-                    masks = batch["logprob_masks"].to(device)  # [1,L]
+                    lengths = [len(probe_input.input_ids)]
                 else:
-                    input_ids = torch.zeros((1, 2), dtype=torch.long, device=device)  # [1,2]
+                    input_ids = torch.zeros((1, 2), dtype=torch.long, device="cpu")  # [1,2]
                     masks = torch.zeros_like(input_ids, dtype=torch.bool)  # [1,2]
                     batch = {"input_ids": input_ids, "logprob_masks": masks}
+                    lengths = [2]
             else:
                 max_len = packer.policy_compute_max_len(processed)
                 batch = packer.policy_collate_fn(  # model-ready tensors [B,...]
                     processed,
                     max_len,
                 )
-                input_ids = batch["input_ids"].to(device)  # [B,L]
-                masks = batch["logprob_masks"].to(device)  # [B,L]
-            expected_batch = 1 if not processed else len(processed)
+                lengths = [len(sample.input_ids) for sample in processed]
+            if sequence_packing:
+                batch = pack_policy_batch(batch, lengths)
+                budget = (
+                    getattr(algo_cfg, "train_token_budget", None)
+                    if getattr(algo_cfg, "train_order", None) == "token_pack"
+                    else None
+                )
+                if budget and len(lengths) > 1 and batch["input_ids"].size(1) > budget:
+                    raise ValueError("Collated tokens exceed train_token_budget; check recorded sequence lengths")
+                # Per-model adapter hook for CPU preparation, such as position IDs.
+                batch = prepare_policy_batch_cpu(model, batch)
+            # Packed scoring stays flat; rollout records and response-level reductions retain one
+            # mask row per original sample. Both selections enumerate identical tokens in order.
+            per_sample_loss_mask = (
+                get_per_sample_loss_mask(batch) if sequence_packing else None
+            )  # [N_sequence,T_max-1] or None
+            # Finish CPU position/index preparation before the common H2D transfer.
+            input_ids = batch["input_ids"].to(device)  # [B,L]
+            masks = batch["logprob_masks"].to(device)  # [B,L]
             batch["input_ids"] = input_ids  # [B,L]
             batch["logprob_masks"] = masks  # [B,L]
+            expected_batch = 1 if sequence_packing or not processed else len(processed)
             input_ids, masks = validate_collated_policy_batch(  # [B,L], [B,L]
                 batch,
                 expected_batch,
                 owner="clipped GRPO",
             )
-            return batch, input_ids, masks
+            per_sample_loss_mask = (
+                per_sample_loss_mask.to(device) if per_sample_loss_mask is not None else masks[:, :-1]
+            )  # [N_sequence,T_max-1]
+            return batch, input_ids, masks, per_sample_loss_mask
 
-        batch, input_ids, masks = run_rank_converged(
-            collate_policy_inputs,
-            "clipped GRPO policy collation",
-            raise_errors=raise_if_any_rank_failed,
-        )
+        # Empty local shards are legal, but an all-rank empty batch is not.
+        with converge_input_preparation(
+            bool(trajectories),
+            context="clipped GRPO input validation",
+            empty_message="clipped GRPO objective got an empty batch — no trajectories to learn from.",
+        ):
+            validate_local_advantages(trajectories)
+            (
+                processed,
+                scalar_advantages,
+                advantage_tokens,
+                behavior_logprobs,
+                probe_input,
+                response_metrics,
+                head_records,
+            ) = prepare()
+            batch, input_ids, masks, per_sample_loss_mask = collate_policy_inputs(processed, probe_input)
+            # A reference forward owns a separate collective boundary and can change model preparation state.
+            prepared, shard = _policy_inputs(model, batch) if reference is None else (batch, None)
+        if prepare_start is not None:
+            response_metrics[OBJECTIVE_INPUT_PREPARE_S] = perf_counter() - prepare_start
         use_rollout_lp = bool(getattr(algo_cfg, "use_rollout_logprobs_for_loss", False))
         _lp_dtype = getattr(torch, str(getattr(algo_cfg, "logprob_dtype", "float32")).removeprefix("torch."))
         temperature = float(algo_cfg.temperature)
@@ -898,26 +992,126 @@ def make_clipped_objective(
                     dtype=_lp_dtype,
                     owner="clipped GRPO",
                 )  # [N]
-        prepared = run_rank_converged(
-            lambda: prepare_policy_capability(model, batch),
-            "clipped GRPO policy capability preflight",
-            raise_errors=raise_if_any_rank_failed,
+            prepared, shard = run_rank_converged(
+                lambda: _policy_inputs(model, batch),
+                "clipped GRPO policy capability preflight",
+                raise_errors=raise_if_any_rank_failed,
+            )
+
+        if prepare_start is not None:
+            response_metrics[OBJECTIVE_INPUT_POSITIONS] = (
+                input_ids if shard is None else prepared["input_ids"]
+            ).numel()
+
+        def recorded_logprobs(policy_output: torch.Tensor) -> torch.Tensor | None:
+            if not processed:
+                return None
+            if all(value is None for value in behavior_logprobs):
+                if use_rollout_lp:
+                    raise ValueError(
+                        "use_rollout_logprobs_for_loss=True but NO trajectory carries "
+                        "policy_info['rollout_logprobs'] — the producer does not record them"
+                    )
+                return None
+            # Stored logprobs use the dtype/device of the completion logprobs computed below.
+            recorded = gather_behavior_logprobs(
+                behavior_logprobs, per_sample_loss_mask, policy_output, dtype=_lp_dtype
+            )  # [N]
+            if use_rollout_lp:
+                n_bad = int((~torch.isfinite(recorded)).sum())
+                if n_bad:
+                    raise ValueError(
+                        f"clipped GRPO: policy_info['rollout_logprobs'] has {n_bad} non-finite entries; "
+                        "trim completions at the stop token or disable rollout logprobs for loss"
+                    )
+            return recorded
+
+        def prepare_head_records(vocab_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+            if score_centering is None:
+                raise RuntimeError("score-centering configuration is missing")
+            if any(value is None for value in behavior_logprobs):
+                raise ValueError(
+                    "score_centering.enabled=True but a trajectory carries no policy_info['rollout_logprobs'] "
+                    "(the sampled token's own sampler logprob is part of the estimator)"
+                )
+            return gather_head_records(
+                head_records[0],
+                head_records[1],
+                per_sample_loss_mask,
+                top_k=score_centering.top_k,
+                device=device,
+                dtype=_lp_dtype,
+                vocab_size=vocab_size,
+            )  # [N,k], [N,k]
+
+        need_gap = (
+            temperature != 1.0 and score_centering is None and any(value is not None for value in behavior_logprobs)
         )
-        forward_output = forward_policy(model, net, prepared)
-        logits = run_rank_converged(
-            lambda: policy_logits(forward_output, input_ids, owner="clipped GRPO policy"),
-            "clipped GRPO policy forward validation",
-            raise_errors=raise_if_any_rank_failed,
-        )  # [B,L,V]
-        if not processed:
-            # Match the non-empty path's forward and collective order with zero contribution.
-            loss = logits.sum() * 0.0  # []
-            # Match the non-empty path's one rollout-logprob verdict collective (loss-mode
-            # validation or gap-diagnostic gathering, exactly one of the two runs there).
-            raise_if_any_rank_failed(None, "clipped GRPO rollout-logprob preparation")
+        dense_reason = None if _lp_dtype == torch.float32 else "clipped GRPO uses non-FP32 scoring"
+        vocab_size = tiled_policy_vocab_size(model, dense_reason=dense_reason)
+        logits: torch.Tensor | None = None
+        current: torch.Tensor | None = None
+        gap_current: torch.Tensor | None = None
+        head_logp: torch.Tensor | None = None
+        head_sampler_logp: torch.Tensor | None = None
+        head_ids: torch.Tensor | None = None
+        rollout_logprobs: torch.Tensor | None = None
+        if vocab_size is not None:
             if score_centering is not None:
-                # ... and its score-centering record collective.
+                head_record = run_rank_converged(
+                    lambda: prepare_head_records(vocab_size) if processed else None,
+                    "clipped GRPO score-centering record preparation",
+                    raise_errors=raise_if_any_rank_failed,
+                )
+                if head_record is not None:
+                    head_ids, head_sampler_logp = head_record
+            request = completion_projection_request(
+                input_ids,
+                selection,
+                temperature=temperature,
+                support=head_ids,
+                unit_temperature_diagnostic=need_gap,
+                clipped_grpo=True,
+            )
+            (scores,) = project_policy(model, prepared, request)
+            current = scores.selected[:, 0]  # [N]
+            # Projection returns selected scores directly, so it has no dense logits-validation vote to share.
+            if not separate_records:
+                rollout_logprobs = run_rank_converged(
+                    lambda: recorded_logprobs(current), "clipped GRPO rollout-logprob preparation"
+                )
+            if need_gap:
+                gap_current = scores.unit_selected
+            if head_ids is not None:
+                head_logp = scores.selected[:, 1:]
+        else:
+            forward_output = forward_policy(model, net, prepared)
+
+            def validate_output() -> tuple[torch.Tensor, torch.Tensor | None]:
+                logits = policy_logits(
+                    forward_output, input_ids if shard is None else prepared["input_ids"], owner="clipped GRPO policy"
+                )  # [B,L,V]
+                return logits, None if separate_records else recorded_logprobs(logits)
+
+            logits, rollout_logprobs = run_rank_converged(
+                validate_output, "clipped GRPO policy output and rollout logprobs"
+            )
+        # All CP lanes evaluate the same surrogate. One contributes the numerator, divisor and
+        # counts; the score exchange sends its gradient back to each predictor's owning lane.
+        contributes = shard is None or dist.get_rank(shard.group) == 0
+        if not contributes:
+            response_metrics.update(_response_metrics(0, []))
+        if not processed:
+            # Both backends retain a zero-gradient path through the sharded model.
+            probe = current if current is not None else logits
+            if probe is None:
+                raise RuntimeError("GRPO policy forward returned no scores")
+            loss = probe.sum() * 0.0
+            if score_centering is not None and vocab_size is None:
+                # ... and its dense score-centering record collective.
                 raise_if_any_rank_failed(None, "clipped GRPO score-centering record preparation")
+            if separate_records:
+                raise_if_any_rank_failed(None, "clipped GRPO rollout-logprob preparation")
             # Match peers' denominator collective after the probe forward.
             denom = rank_mean_count(0, device)
             # SAME key set as the non-empty return -- metrics are packed into one per-rank vector and
@@ -944,64 +1138,38 @@ def make_clipped_objective(
                 **_score_centering_metrics(None, 0, 0),
                 OBJECTIVE_WEIGHT_SUM: denom,
             }
-        # Temperature-1 token logprobs for the train/rollout gap diagnostic: the engine records raw
-        # (untempered) logprobs, so comparing against the tempered loss-path logprobs would report
-        # the sampling temperature, not the train/infer gap. Free when rl.temperature == 1 (the loss
-        # path's `current` IS the temperature-1 value); one extra chunked log-softmax otherwise,
-        # skipped when no trajectory recorded logprobs (presence is rank-converged by `prepare`).
-        # Under score centering the engine records PROCESSED (tempered) logprobs, so the gap pairs
-        # the tempered loss-path `current` with them and this temperature-1 pass is not taken.
-        gap_current = (
-            selected_token_logprobs(logits, input_ids, masks, dtype=_lp_dtype)
-            if temperature != 1.0 and score_centering is None and any(value is not None for value in behavior_logprobs)
-            else None
-        )  # [N] or None
-        # LOG_SOFTMAX IN `logprob_dtype` (fp32 by default), NOT the model's compute dtype. cosmos-rl
-        # does the same via `train.logprob_dtype`, fp32 INDEPENDENTLY of param_dtype -- so its
-        # logprobs are fp32 even on a bf16 model. Computing them in bf16 costs precision exactly where
-        # the clipped surrogate needs it: `ratio = exp(cur - old)` is a difference of two logprobs,
-        # and bf16 cannot resolve the small deviations that decide whether a token crosses the
-        # epsilon boundary. MEASURED at n_mini=8, matched config: bf16 logprobs made the clip engage
-        # on 0.00089 of tokens vs 0.01493 in fp32 (17x). Invisible at n_mini==1 (ratio is identically
-        # 1, nothing clips). `dtype=` computes in that dtype without materialising an upcast copy of
-        # the [B,L,V] logits (~1GB per chunk at Qwen's 151k vocab). The reference above went through
-        # the very same helper, so the KL's z = ref − cur compares like with like.
-        head_logp: torch.Tensor | None = None  # [N,k] trainer log p at the sampler's head ids
-        head_sampler_logp: torch.Tensor | None = None  # [N,k] sampler log q at the same ids (fp32)
-        head_ids: torch.Tensor | None = None  # [N,k]
-        if score_centering is None:
-            current = _completion_token_logprobs(
-                logits, input_ids, selection, temperature=temperature, dtype=_lp_dtype
-            )  # [N]
-        else:
-
-            def prepare_head_records() -> tuple[torch.Tensor, torch.Tensor]:
-                if any(value is None for value in behavior_logprobs):
-                    raise ValueError(
-                        "score_centering.enabled=True but a trajectory carries no policy_info['rollout_logprobs'] "
-                        "(the sampled token's own sampler logprob is part of the estimator)"
-                    )
-                return gather_head_records(
-                    head_records[0],
-                    head_records[1],
-                    selection,
-                    top_k=score_centering.top_k,
-                    device=device,
-                    dtype=_lp_dtype,
-                    vocab_size=int(logits.shape[-1]),  # refused HERE, rank-converged, never at the gather
-                )  # [N,k], [N,k]
-
-            head_ids, head_sampler_logp = run_rank_converged(
-                prepare_head_records,
-                "clipped GRPO score-centering record preparation",
-                raise_errors=raise_if_any_rank_failed,
-            )
-            # Same ops as `_completion_token_logprobs` for `current`, plus the head gather off the one
-            # log-softmax (no second [B,L,V] tensor).
-            current, head_logp = completion_token_and_head_logprobs(
-                logits, input_ids, selection, head_ids, temperature=temperature, dtype=_lp_dtype
-            )  # [N], [N,k]
-        counts = selection.sum(dim=1)  # [B]
+        if logits is not None:
+            # Rollout's raw logprobs use temperature one. Score-centering pairs
+            # processed behavior logprobs with the loss temperature instead.
+            if need_gap:
+                gap_current = (
+                    selected_token_logprobs(logits, input_ids, masks, dtype=_lp_dtype)
+                    if shard is None
+                    else shard.scores(logits.detach(), input_ids, selection, 1.0, _lp_dtype)[:, 0]
+                )  # [N]
+            if score_centering is None:
+                current = (
+                    _completion_token_logprobs(logits, input_ids, selection, temperature=temperature, dtype=_lp_dtype)
+                    if shard is None
+                    else shard.scores(logits, input_ids, selection, temperature, _lp_dtype)[:, 0]
+                )  # [N]
+            else:
+                dense_vocab_size = logits.shape[-1]
+                head_ids, head_sampler_logp = run_rank_converged(
+                    lambda: prepare_head_records(dense_vocab_size),
+                    "clipped GRPO score-centering record preparation",
+                    raise_errors=raise_if_any_rank_failed,
+                )
+                if shard is None:
+                    current, head_logp = completion_token_and_head_logprobs(
+                        logits, input_ids, selection, head_ids, temperature=temperature, dtype=_lp_dtype
+                    )  # [N], [N,k]
+                else:
+                    cp_scores = shard.scores(logits, input_ids, selection, temperature, _lp_dtype, head_ids)  # [N,1+k]
+                    current, head_logp = cp_scores[:, 0], cp_scores[:, 1:]  # [N], [N,k]
+        if current is None:
+            raise RuntimeError("GRPO policy forward returned no selected-token scores")
+        counts = per_sample_loss_mask.sum(dim=1)  # [N_sequence]
         advantage = (
             torch.repeat_interleave(torch.tensor(scalar_advantages, device=device), counts)
             if advantage_tokens is None
@@ -1014,47 +1182,15 @@ def make_clipped_objective(
         # 1.0, no top-p/top-k warping; control/temperature.py) and even then carry the train/infer
         # gap measured below into every ratio. See GRPOConfig.use_rollout_logprobs_for_loss.
         if use_rollout_lp:
-
-            def prepare_behavior() -> torch.Tensor:
-                if all(value is None for value in behavior_logprobs):
-                    raise ValueError(
-                        "use_rollout_logprobs_for_loss=True but NO trajectory carries "
-                        "policy_info['rollout_logprobs'] — the producer does not record them"
-                    )
-                behavior = gather_behavior_logprobs(behavior_logprobs, selection, current)  # [N]
-                n_bad = int((~torch.isfinite(behavior)).sum())
-                if n_bad:
-                    raise ValueError(
-                        f"clipped GRPO: policy_info['rollout_logprobs'] has {n_bad} non-finite entries; "
-                        "trim completions at the stop token or disable rollout logprobs for loss"
-                    )
-                return behavior
-
-            behavior = run_rank_converged(
-                prepare_behavior,
-                "clipped GRPO rollout-logprob validation",
-                raise_errors=raise_if_any_rank_failed,
-            )
-            rollout_logprobs: torch.Tensor | None = behavior  # [N]
+            assert rollout_logprobs is not None  # checked before the common output verdict
+            behavior = rollout_logprobs
         else:
             # `current.detach()` unless an ahead pass froze π_old for this optimizer-step window; see
             # OldLogprobCache for why n_mini > 1 makes the detached form wrong.
             behavior = old_logp_cache.old_for(current) if old_logp_cache is not None else current.detach()  # [N]
-
-            def gather_recorded_logprobs() -> torch.Tensor | None:
-                """Rollout logprobs for the gap diagnostic when the producer recorded them, else None.
-
-                Converged like the loss-mode validation: a malformed record (mixed presence, short
-                sequence) is a producer bug and must fail every rank together, not desync collectives.
-                """
-                if all(value is None for value in behavior_logprobs):
-                    return None
-                return gather_behavior_logprobs(behavior_logprobs, selection, current)  # [N]
-
+        if separate_records:
             rollout_logprobs = run_rank_converged(
-                gather_recorded_logprobs,
-                "clipped GRPO rollout-logprob preparation",
-                raise_errors=raise_if_any_rank_failed,
+                lambda: recorded_logprobs(current), "clipped GRPO rollout-logprob preparation"
             )
         gap = (
             NO_LOGPROB_GAP
@@ -1090,6 +1226,7 @@ def make_clipped_objective(
             importance_sampling_level=level,
             token_counts=counts,
             kl_coeff_clamp=kl_coeff_clamp,
+            kl_estimator=kl_estimator,
             token_weight=None if centering is None else centering.token_weight,
             centering=None if centering is None else centering.correction,
         )  # [N]
@@ -1099,15 +1236,18 @@ def make_clipped_objective(
             loss_type,
             max_response_length=max_response_length,
         )  # []
+        if not contributes:
+            numerator = numerator * 0.0  # []
+            units = 0
         denom = rank_mean_count(units, device)
         loss = numerator * normalization_scale(denom)  # []
         valid_tokens = int(counts.sum())  # RANK-LOCAL count — diagnostics only
         token_divisor = max(valid_tokens, 1)
         sequence_divisor = max(len(processed), 1)
-        return loss, {
+        metrics = {
             "grpo_loss": float(loss.detach()),
-            "grpo_n": len(processed),
-            "grpo_valid_tokens": valid_tokens,
+            "grpo_n": len(processed) if contributes else 0,
+            "grpo_valid_tokens": valid_tokens if contributes else 0,
             # PER-RANK fractions; the adapter token-weights the first pair and sequence-weights the
             # second, so each aggregate is Σcount/Σunits. At n_mini == 1 every ratio is identically
             # 1, so all four are 0.0 by construction. Under a sequence-level ratio `clip_frac` is a
@@ -1120,7 +1260,7 @@ def make_clipped_objective(
             "grpo_logprob_gap_mean": gap.mean,
             "grpo_logprob_gap_p99": gap.p99,
             "grpo_logprob_gap_frac": gap.gt_threshold_frac,
-            "grpo_logprob_gap_tokens": gap.token_count,
+            "grpo_logprob_gap_tokens": gap.token_count if contributes else 0,
             # Rank-local token MEAN of the unscaled K3 penalty (the primitive reports the detached
             # SUM); token-weighted by the adapter. Exactly 0.0 when no reference is wired, and on the
             # ahead-pass/probe calls that skip the reference (their metrics are discarded).
@@ -1131,9 +1271,15 @@ def make_clipped_objective(
             # Over every completion handed in, not only `processed`; count-weighted by the adapter.
             **response_metrics,
             # Score centering diagnostics over the tokens the correction covered (zeros, weight 0, when off).
-            **_score_centering_metrics(centering, valid_tokens, sc_out_of_head),
+            **_score_centering_metrics(centering, valid_tokens if contributes else 0, sc_out_of_head),
             OBJECTIVE_WEIGHT_SUM: denom,
         }
+        if not contributes:
+            # The trainer validates zero-weight means before reducing. CP followers hold
+            # the whole group's scores but only the leader contributes its diagnostics.
+            for metric in _GRPO_METRIC_ADAPTER.weighted_by:
+                metrics[metric] = 0.0
+        return loss, metrics
 
     # Every mode is a sum divided by a DP-global valid-unit count, so micro-batches must defer
     # normalization until the optimizer boundary.

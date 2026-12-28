@@ -85,3 +85,16 @@ def offload_cycle_enabled(*, gpu_placement: str, colocated_offload: bool) -> boo
     shared and the cycle is skipped either way, so the knob is inert there rather than an error.
     """
     return str(gpu_placement) == "colocated" and bool(colocated_offload)
+
+
+def configured_offload_cycle(config: Any, rl: Any) -> bool:
+    """Whether this run hands each card between the rollout engine and the trainer every step.
+
+    True only under ``grid.gpu_placement=colocated`` with ``rl.colocated_offload`` left on; the
+    engine is built with sleep mode and the loop runs the hand-offs exactly when this is True.
+    """
+    gpu_placement = getattr(getattr(config, "grid", None), "gpu_placement", "colocated")
+    return offload_cycle_enabled(
+        gpu_placement=str(gpu_placement),
+        colocated_offload=bool(getattr(rl, "colocated_offload", True)),
+    )

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
-"""Full-depth Cosmos 3.5 Super compatibility checks with random weights.
+"""Full-depth Cosmos MoE Super compatibility checks with random weights.
 
 Run inference on one B200 (about 117 GiB peak allocated):
     python -m cosmos_framework.tools.moe.validate_moe_model --mode inference
@@ -45,7 +45,6 @@ from cosmos_framework.data.sequence_packing import (
     pack_input_sequence,
 )
 from cosmos_framework.model.mot.network import Cosmos3VFMNetwork, Cosmos3VFMNetworkConfig
-from cosmos_framework.model.mot.parallelize import parallelize_vfm_network
 from cosmos_framework.model.mot.qwen3_vl_moe import Qwen3VLMoeTextForCausalLM
 from cosmos_framework.model.mot.unified_mot import Qwen3VLMoeMoTConfig
 from cosmos_framework.model.reasoner.qwen3_vl_moe.moe import Qwen3VLMoeTextExpertsGroupedMm
@@ -53,13 +52,14 @@ from cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe import (
     AuxLossFreeLoadBalancingConfig,
     CosineRouterConfig,
 )
+from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.contracts import MoEBackendConfig
 from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.interface import (
-    MoEBackendConfig,
     MoEExperts,
     configure_moe,
     prepare_moe,
 )
 from cosmos_framework.parallelism.mesh import ParallelDims
+from cosmos_framework.parallelism.strategies.mot import parallelize_vfm_network
 
 BACKENDS = ("native", "deep_gemm", "flash_infer_cutedsl", "flash_infer_cutlass")
 

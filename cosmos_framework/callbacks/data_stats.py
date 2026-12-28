@@ -8,7 +8,11 @@ from typing import TYPE_CHECKING
 import torch
 import torch.distributed as dist
 import torch.utils.data
-import wandb
+
+try:
+    import wandb
+except ImportError:
+    wandb = None  # type: ignore[assignment]
 
 if TYPE_CHECKING:
     from cosmos_framework.trainer.pipelines.base import PipelineBase

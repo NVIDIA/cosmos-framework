@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """Stage 1 preference-cursor coverage on a two-GPU Ray/NCCL grid."""
 
 from __future__ import annotations

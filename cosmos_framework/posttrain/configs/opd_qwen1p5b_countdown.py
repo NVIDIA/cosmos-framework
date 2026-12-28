@@ -5,7 +5,7 @@
 This recipe exercises the basic same-token, top-k, direct-distillation path on one GPU. It is sized
 as a short functional demo rather than a production-quality training schedule.
 
-Run from the cosmos-framework repository root:
+Run from the the internal repository repository root:
 
 .. code-block:: bash
 

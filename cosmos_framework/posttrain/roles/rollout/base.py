@@ -6,20 +6,24 @@ Rollouts generate grouped ``Trajectory`` completions and passively receive produ
 updates. Training uses ``weight_sync(rollout, policy)``; ``apply_weights`` remains the manual
 peer-pull surface. Stream readiness and rollout-wide version publication are separate phases.
 Per-call ``group``, ``seed``, and ``validation`` knobs keep implementations
-interchangeable. Outcome-only ``PolicyBody`` inference is a separate contract.
+interchangeable. The act-based embodied rollout interface is a separate contract.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Protocol, runtime_checkable
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from cosmos_framework.posttrain.comm.weight_transfer import WeightSync, WeightWitnessSpec, shared_model_identity
-from cosmos_framework.posttrain.roles.rollout.validation import ValidationRolloutContext
 from cosmos_framework.posttrain.schema import ObsBundle, Trajectory
 
+if TYPE_CHECKING:
+    # Annotation-only: drivers that import a rollout Role (agent evaluation) stay free of Torch/Transformers.
+    from cosmos_framework.posttrain.comm.weight_transfer import WeightSync, WeightWitnessSpec
+    from cosmos_framework.posttrain.roles.rollout.validation import ValidationRolloutContext
 
-def group_ids_for_prompt(obs: ObsBundle, group: int) -> tuple[str, list[str]]:
+
+def group_ids_for_prompt(obs: ObsBundle, group: int, *, start: int = 0) -> tuple[str, list[str]]:
     """Return the stable GRPO group and completion ids for one prompt.
 
     ``obs.id`` avoids replica-local index collisions; an empty id fails before groups can collapse.
@@ -30,7 +34,7 @@ def group_ids_for_prompt(obs: ObsBundle, group: int) -> tuple[str, list[str]]:
             "group_id namespace — see roles/env/dataset.py). An empty id collapses every prompt "
             "into one group and silently corrupts the per-prompt advantage mean/std."
         )
-    return obs.id, [f"{obs.id}_k{ki}" for ki in range(group)]
+    return obs.id, [f"{obs.id}_k{ki}" for ki in range(start, start + group)]
 
 
 @dataclass(frozen=True)
@@ -93,6 +97,24 @@ class WeightReceiverBase:
         del tags
         return None
 
+    def close_admission(self) -> None:
+        """Stop admitting generation before a weight stream; refuse while any can still run. No-op by
+        default: an in-process rollout generates only inside this actor's serial RPC thread, which a
+        stream already excludes."""
+        return None
+
+    def pause_engines(self) -> None:
+        """Pause generation engines once admission is closed everywhere. No-op by default."""
+        return None
+
+    def resume_engines(self) -> int | None:
+        """Serve the committed version again after publication and return it. No-op by default."""
+        return None
+
+    def open_admission(self) -> None:
+        """Admit new generation once every lane serves the committed version. No-op by default."""
+        return None
+
     def discard_payload(self, _payload: list[Trajectory]) -> None:
         """Consume and drop a completed rollout payload at its owning rollout cell.
 
@@ -112,6 +134,8 @@ class WeightReceiverBase:
 
             if not isinstance(backend.mover, SharedMover):
                 return None
+        from cosmos_framework.posttrain.comm.weight_transfer import shared_model_identity
+
         return shared_model_identity(self.model)
 
     def prepare_weight_version(self, version: int, producer_identity: str | None) -> None:
@@ -157,7 +181,11 @@ class WeightReceiverBase:
         self._pending_weight_version = None
         self._prepared_weight_version = None
 
-    def set_bucket_plan(self, plan: Any) -> None:
+    def negotiate_weight_shards(self, plan: Any, full_sources: tuple[str, ...] = ()) -> None:
+        """Full-tensor delivery unless an engine adapter qualifies a rank-specific plan."""
+        return None
+
+    def set_bucket_plan(self, plan: Any, *, version: int | None = None) -> None:
         be = getattr(self, "_weight_backend", None)
         if be is not None:
             be.set_bucket_plan(plan)
@@ -223,8 +251,38 @@ class WeightReceiverBase:
         if be is None:
             return
         self._coverage_reset(i)
-        be.apply_bucket(self.model, i, payload, sink=self._load_engine_bucket)
+        be.apply_bucket(
+            self.model,
+            i,
+            payload,
+            sink=self._load_engine_bucket,
+            fetch_guard=lambda fetch: self._guard_bucket_fetch(i, fetch),
+        )
         self._coverage_check(be, i)
+
+    def weight_apply_timing(self) -> list[dict[str, str | int | float | None]] | None:
+        """Return this lane's last received stream, including rank-local fetch and sink measurements.
+
+        Served native IPC records the guarded descriptor and proxy ACK here. Lanes that bypass
+        ``WeightSync.apply_bucket`` (no backend, R2R receivers, direct engine refits) report ``None``.
+        """
+        timings = getattr(getattr(self, "_weight_backend", None), "apply_timings", None)
+        if not timings:
+            return None
+        from cosmos_framework.posttrain.config.build import replica_coords
+        from cosmos_framework.posttrain.utils.dist import rank_or_0
+
+        replica, rank = replica_coords()[0], rank_or_0()
+        return [{"replica": replica, "rank": rank, **asdict(t)} for t in timings]
+
+    def _guard_bucket_fetch(self, i: int, fetch: Callable[[], Any]) -> Any:
+        """Let a receiver validate against bucket i within its existing fetch guard."""
+        return self._guard_fetch(fetch)
+
+    def _guard_fetch(self, fetch: Callable[[], Any]) -> Any:
+        """Run one bucket's fetch. A receiver whose sink begins with a collective over its own ranks
+        overrides this to converge a local fetch failure first."""
+        return fetch()
 
     def _coverage_reset(self, i: int) -> None:
         """Reset the per-stream coverage accumulator at the start of a new stream.
@@ -315,13 +373,18 @@ class WeightReceiverBase:
 
 
 @runtime_checkable
-class Rollout(Protocol):
-    """Structural contract every training-time rollout body satisfies (generate + apply_weights)."""
+class GenerationRollout(Protocol):
+    """Sampling contract shared by fixed-weight serving and training rollouts."""
 
     def generate(self, prompts: list[ObsBundle], **knobs: Any) -> list[Trajectory]:
         """Sample completions for each prompt and wrap them as `Trajectory`s. Per-call knobs
         (`group`, `seed`, …) ride in `**knobs`; a body reads what it supports and ignores the rest."""
         ...
+
+
+@runtime_checkable
+class Rollout(GenerationRollout, Protocol):
+    """Training rollout contract: sampling plus the existing weight lifecycle."""
 
     def sleep(self) -> None:
         """Release this body's own GPU memory between generation phases (no-op for shared models)."""

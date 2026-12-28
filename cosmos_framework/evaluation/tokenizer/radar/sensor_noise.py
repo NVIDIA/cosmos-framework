@@ -23,7 +23,11 @@ that follow the real radar's own scan-to-scan scatter for each real (GT) point:
   (fitted on static real points; 0.22 m/s at boresight).
 
 It needs the real points' ``snr_db`` (:func:`points_from_cells` with ``snr_norm``) and the scan's ego speed as a scalar
-``gt["ego_mps"]``; a missing input raises instead of falling back to a default.
+``gt["ego_mps"]``; a missing input raises instead of falling back to a default. When the GT dict also carries
+``gt["ego_vxy"]``, the sensor's own velocity ``(vx, vy)`` in its frame (at its mount: rig velocity plus yaw rate x lever
+arm, mount yaw included), sigma_D uses it (:func:`sigma_doppler_fit_vec`): the fitted terms are the static point's
+radial and tangential velocity, ``v cos(az)`` and ``v sin(az)`` for motion along the boresight, and
+``vx cos az + vy sin az`` / ``-vx sin az + vy cos az`` in general. ``(v, 0)`` gives exactly the scalar form.
 
 ``sn_snrrange_sd`` (gate v2, official) is the same matcher and Doppler window with range and azimuth half-widths fitted to the real radar's scan-to-scan
 repeatability on SNR AND range (offline experiment: static points of 383 held-out clips, best next-scan partner; notes in
@@ -220,11 +224,29 @@ def sigma_doppler_fit(range_m: np.ndarray, azimuth_deg: np.ndarray, ego_mps: flo
     return np.sqrt(s0**2 + (v * sin * s_az) ** 2 + (v * cos * s_v) ** 2 + (v * np.abs(sin) * e / r) ** 2)
 
 
+def sigma_doppler_fit_vec(range_m: np.ndarray, azimuth_deg: np.ndarray, vx: float, vy: float) -> np.ndarray:
+    """:func:`sigma_doppler_fit` for a sensor moving with velocity ``(vx, vy)`` in its own frame (m/s).
+
+    The fit's speed terms are a static point's radial velocity (``v cos(az)`` for motion along the boresight) and its
+    tangential, azimuth-sensitive velocity (``v sin(az)``). For a general sensor velocity they are
+    ``v_r = vx cos az + vy sin az`` and ``v_t = -vx sin az + vy cos az``; ``(v, 0)`` gives exactly
+    :func:`sigma_doppler_fit` (only the magnitude of ``v_t`` enters).
+    """
+    s0, s_az, s_v, e = OSNR_SD["sd_params"]
+    az = np.deg2rad(np.asarray(azimuth_deg, np.float64))
+    r = np.maximum(np.asarray(range_m, np.float64), OSNR_SD["sd_r_min_m"])
+    sin, cos = np.sin(az), np.cos(az)
+    v_r, v_t = vx * cos + vy * sin, -vx * sin + vy * cos
+    return np.sqrt(s0**2 + (v_t * s_az) ** 2 + (v_r * s_v) ** 2 + (np.abs(v_t) * e / r) ** 2)
+
+
 def halfwidths_osnr_sd(gt: dict) -> dict[str, np.ndarray]:
     """Per-GT-point match half-widths of the ``sn_osnr_sd`` gate (not sigmas: use with ``Gates(k=1)``).
 
     Needs ``gt["snr_db"]`` (per point) and ``gt["ego_mps"]`` (the scan's ego speed, scalar); raises ``KeyError``
-    without them.
+    without them. Optional ``gt["ego_vxy"]``: the sensor's own velocity ``(vx, vy)`` in its frame; when present the
+    Doppler half-width uses it (:func:`sigma_doppler_fit_vec`) instead of reading ``ego_mps`` as motion along the
+    boresight.
     Elevation / RCS entries are the practical ones so that the model has every attribute; this gate does not use them.
     """
     if "snr_db" not in gt or "ego_mps" not in gt:
@@ -237,10 +259,24 @@ def halfwidths_osnr_sd(gt: dict) -> dict[str, np.ndarray]:
         o["az_boresight_deg"] / np.cos(np.deg2rad(np.minimum(np.abs(az), 89.0))),
         np.rad2deg(o["lateral_floor_m"] / np.maximum(r, o["lateral_r_min_m"])),
     )
+    vxy = gt.get("ego_vxy")
+    if vxy is None:
+        ego = float(gt["ego_mps"])
+        if not np.isfinite(ego):
+            raise ValueError(f"gt['ego_mps'] must be finite, got {ego}")
+        sigma_d = sigma_doppler_fit(r, az, ego)
+    else:
+        v = np.asarray(vxy, np.float64).reshape(-1)
+        if v.size < 2:
+            raise ValueError(f"gt['ego_vxy'] needs the sensor velocity (vx, vy), got {v.size} value(s)")
+        vx, vy = float(v[0]), float(v[1])
+        if not (np.isfinite(vx) and np.isfinite(vy)):
+            raise ValueError(f"gt['ego_vxy'] must be finite, got ({vx}, {vy})")
+        sigma_d = sigma_doppler_fit_vec(r, az, vx, vy)
     return {
         "range_m": o["range_k"] * q68_range_snr(gt["snr_db"]),
         "azimuth_deg": o["az_k"] * s_az,
-        "doppler_mps": o["doppler_k"] * sigma_doppler_fit(r, az, float(gt["ego_mps"])) * one,
+        "doppler_mps": o["doppler_k"] * sigma_d * one,
         "elevation_deg": PRACTICAL["elevation_deg"] * one,
         "rcs_dbsm": DATASHEET_MODE3["rcs_dbsm_empirical"] * one,
     }

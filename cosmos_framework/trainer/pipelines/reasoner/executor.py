@@ -22,6 +22,7 @@ from cosmos_framework.configs.core import instantiate
 from cosmos_framework.configs.core.ownership import copy_owned_config
 from cosmos_framework.contracts.training import IGNORE_INDEX, Qwen35CaptionLoss
 from cosmos_framework.model.reasoner.fused_ce import FusedWeightedCEOutput
+from cosmos_framework.model.reasoner.offline_kd import OfflineKDStatistics
 from cosmos_framework.model.reasoner.parallel_spec import ContextParallelBatchPolicy
 from cosmos_framework.parallelism.vlm_context_parallel import (
     context_parallel_router_mean,
@@ -323,14 +324,7 @@ class ReasonerExecutor(Executor):
         and the loss — are the same either way. Left-padding would break that silently;
         ``unit_tests/test_monkey_patch.py`` pins it.
         """
-        self.pipeline._prepare_true_packing(data)
-        if self.pipeline.parallel_dims is not None and self.pipeline.parallel_dims.cp_enabled:
-            cp_policy = self.pipeline.model.context_parallel_batch_policy
-            assert isinstance(cp_policy, ContextParallelBatchPolicy)
-            data = prepare_context_parallel_batch(
-                data, self.pipeline.parallel_dims.cp_mesh.get_group(), policy=cp_policy
-            )
-        labels = data.pop("labels")
+        data, labels = _prepare_batch_and_labels(self, data)  # labels: [B,T]
         token_mask = data.get("context_parallel_token_mask", data.get("attention_mask"))
         self.pipeline._set_moe_token_mask(token_mask)
 
@@ -464,6 +458,8 @@ class ReasonerExecutor(Executor):
             assert self._weighted_ce_window_metrics is not None
             output["window_ce_loss"], output["window_aux_loss"] = self._weighted_ce_window_metrics.unbind()
             output["window_total_loss"] = self._weighted_ce_window_metrics.sum()
+        if isinstance(loss_stats, OfflineKDStatistics):
+            output["offline_kd_metric_sums"] = loss_stats.metric_sums  # Reduced by callbacks.offline_kd_metrics.
         if backward_loss is not loss:
             output["_backward_loss"] = backward_loss
         if load_balancing_loss is not None:
@@ -512,13 +508,37 @@ def initialize_reasoner_loss(
         )
 
 
-def validation_step_core(self: ReasonerExecutor, data: dict, iteration: int) -> tuple[dict, torch.Tensor]:
+def _prepare_batch_and_labels(self: ReasonerExecutor, data: dict) -> tuple[dict, torch.Tensor]:
+    """Return the model inputs and labels in the data producer's declared alignment."""
     self.pipeline._prepare_true_packing(data)
+    if "next_token_labels" in data:
+        if "labels" in data:
+            raise ValueError("A batch must supply either labels or next_token_labels")
+        policy = self.pipeline.config.policy
+        if (
+            not policy.enable_fused_weighted_ce
+            or policy.weighted_ce_exponent != 0
+            or not (
+                self.pipeline._window_normalize_weighted_ce
+                or getattr(policy, "normalize_loss_per_local_microbatch", False)
+            )
+            or self.config.lbl.coeff is not None
+        ):
+            raise ValueError(
+                "next_token_labels requires fused per-token CE (exponent=0), "
+                "either accumulation-window normalization or normalize_loss_per_local_microbatch, and no auxiliary loss"
+            )
+        data["labels_are_next_token_targets"] = True
+        data["labels"] = data.pop("next_token_labels")  # [B,T], ignored targets already masked
     if self.pipeline.parallel_dims is not None and self.pipeline.parallel_dims.cp_enabled:
         cp_policy = self.pipeline.model.context_parallel_batch_policy
         assert isinstance(cp_policy, ContextParallelBatchPolicy)
         data = prepare_context_parallel_batch(data, self.pipeline.parallel_dims.cp_mesh.get_group(), policy=cp_policy)
-    labels = data.pop("labels")
+    return data, data.pop("labels")  # [B,T]
+
+
+def validation_step_core(self: ReasonerExecutor, data: dict, iteration: int) -> tuple[dict, torch.Tensor]:
+    data, labels = _prepare_batch_and_labels(self, data)  # labels: [B,T]
     self.pipeline._set_moe_token_mask(data.get("context_parallel_token_mask", data.get("attention_mask")))
     logits = self.pipeline.validation_forward(data, labels)
     loss_kwargs: dict[str, Any] = {}

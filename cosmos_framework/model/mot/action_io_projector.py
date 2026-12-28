@@ -11,14 +11,23 @@ from torch import nn
 
 # isort: split
 from cosmos_framework.model.common.domain_aware_linear import DomainAwareLinear
+from cosmos_framework.model.mot.action_stream_projector import (
+    ActionStreamProjectorConfig,
+    SharedSlotActionLinear,
+    resolve_action_stream_projector_config,
+)
 
 ACTION_IO_PROJECTOR_DOMAIN_AWARE = "domain_aware"
 ACTION_IO_PROJECTOR_SHARED_WEIGHT_BIAS = "shared_weight_bias"
 ACTION_IO_PROJECTOR_SHARED_WEIGHT_NO_BIAS = "shared_weight_no_bias"
+# One bias-free Linear over the action streams' slots (``action_stream_projector.py``); needs an
+# ``ActionStreamProjectorConfig``.
+ACTION_IO_PROJECTOR_SHARED_SLOT_LINEAR = "shared_slot_linear"
 ACTION_IO_PROJECTOR_TYPES = (
     ACTION_IO_PROJECTOR_DOMAIN_AWARE,
     ACTION_IO_PROJECTOR_SHARED_WEIGHT_BIAS,
     ACTION_IO_PROJECTOR_SHARED_WEIGHT_NO_BIAS,
+    ACTION_IO_PROJECTOR_SHARED_SLOT_LINEAR,
 )
 
 
@@ -103,14 +112,27 @@ def build_action_io_projector(
     input_size: int,
     output_size: int,
     num_types: int,
-) -> DomainAwareLinear | SharedWeightBiasLinear | SharedWeightNoBiasLinear:
-    """Build a paired action encoder/decoder projection implementation."""
+    *,
+    stream_config: ActionStreamProjectorConfig | None = None,
+    to_hidden: bool | None = None,
+) -> DomainAwareLinear | SharedWeightBiasLinear | SharedWeightNoBiasLinear | SharedSlotActionLinear:
+    """Build a paired action encoder/decoder projection implementation.
+
+    ``shared_slot_linear`` also needs ``stream_config`` and the direction (``to_hidden``: ``action2llm``, rows of width
+    ``input_size`` into the hidden size ``output_size``; else ``llm2action``); its streams, not ``num_types``, set the ids
+    it serves."""
     if projector_type == ACTION_IO_PROJECTOR_DOMAIN_AWARE:
         return DomainAwareLinear(input_size, output_size, num_types)
     if projector_type == ACTION_IO_PROJECTOR_SHARED_WEIGHT_BIAS:
         return SharedWeightBiasLinear(input_size, output_size, num_types)
     if projector_type == ACTION_IO_PROJECTOR_SHARED_WEIGHT_NO_BIAS:
         return SharedWeightNoBiasLinear(input_size, output_size, num_types)
+    if projector_type == ACTION_IO_PROJECTOR_SHARED_SLOT_LINEAR:
+        if to_hidden is None:
+            raise ValueError("action_io_projector_type='shared_slot_linear' needs the projection direction (to_hidden)")
+        streams = resolve_action_stream_projector_config(stream_config)
+        hidden_size, padded_width = (output_size, input_size) if to_hidden else (input_size, output_size)
+        return SharedSlotActionLinear(streams, hidden_size, padded_width, to_hidden=to_hidden)
     raise ValueError(
         f"Unsupported action_io_projector_type={projector_type!r}; expected one of {ACTION_IO_PROJECTOR_TYPES}."
     )
