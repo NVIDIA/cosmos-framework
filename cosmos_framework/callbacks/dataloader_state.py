@@ -368,6 +368,11 @@ class DataLoaderStateCallback(Callback):
                     continue
                 if not isinstance(cursor, dict) or cursor.get("worker_id") != worker_id:
                     raise ValueError(f"Invalid Lance VLM resume state for worker {worker_id}.")
+                # Legacy offline packs have one source and no dynamic pool.
+                # Validate a copy so restoring never changes the checkpoint.
+                sources = cursor.get("source_cursors")
+                if "pool" not in cursor and isinstance(sources, dict) and len(sources) == 1:
+                    cursor = {**cursor, "pool": []}
                 DataLoaderStateCallback._validate_lance_cursor(cursor)
             key = f"{prefix}{worker_id}"
             value = json.dumps(pair, separators=(",", ":"), sort_keys=True, allow_nan=False)

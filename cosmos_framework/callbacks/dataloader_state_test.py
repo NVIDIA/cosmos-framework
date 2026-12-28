@@ -107,3 +107,39 @@ def test_invalid_previous_worker_is_not_exported(callback):
     with pytest.raises(ValueError):
         callback.load_state_dict(state)
     assert not ds.os.environ
+
+
+def test_restore_legacy_offline_cursors_without_pool(callback):
+    from cosmos_framework.datasets.generator.lance.offline_pack_resume import restore_pack_worker_cursor
+
+    state = lance()
+    pair = state["workers"]["0"]
+    del pair["current"]["pool"]
+    pair["previous"] = dict(pair["current"], draw_count=1)
+    callback.load_state_dict(state)
+    assert restore_pack_worker_cursor(
+        ds.os.environ, pack_offset=2, worker_id=0, num_workers=1, fingerprint="dataset:v2", source="train/en.v2"
+    ) == (2, 2, False)
+    with pytest.raises(ValueError, match="pool"):
+        callback._update_lance_state(pair["current"])
+
+
+@pytest.mark.parametrize("name", ["current", "previous"])
+def test_restore_rejects_explicit_invalid_pool(callback, name):
+    state = lance()
+    pair = state["workers"]["0"]
+    pair["previous"] = dict(pair["current"], draw_count=1)
+    pair[name]["pool"] = None
+    with pytest.raises(ValueError, match="pool"):
+        callback.load_state_dict(state)
+    assert not ds.os.environ
+
+
+def test_missing_pool_is_not_valid_for_multiple_sources(callback):
+    state = lance()
+    current = state["workers"]["0"]["current"]
+    current["source_cursors"]["other"] = 1
+    del current["pool"]
+    with pytest.raises(ValueError, match="pool"):
+        callback.load_state_dict(state)
+    assert not ds.os.environ
