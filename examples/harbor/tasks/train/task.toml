@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+schema_version = "1.4"
+
+[task]
+name = "examples/parcel-routing"
+description = "Route a parcel by looking up its locker and submitting the bin code."
+
+[environment]
+network_mode = "no-network"
+workdir = "/custom-workdir"
+cpus = 1
+gpus = 0
+memory_mb = 512
+
+[agent]
+timeout_sec = 60.0
+
+[verifier]
+timeout_sec = 10.0
