@@ -37,9 +37,10 @@ from typing import Any
 
 import torch
 
+from cosmos_framework.callbacks.base import Callback
+from cosmos_framework.callbacks.dataloader_state import _cursor_int, _publish_resume_environment, _resume_workers
 from cosmos_framework.trainer.pipelines.base import PipelineBase
 from cosmos_framework.utils import log
-from cosmos_framework.callbacks.base import Callback
 
 
 @dataclass
@@ -79,6 +80,7 @@ class CosmosDataLoaderStateCallback(Callback):
         self.name = name
         self.config: Any = None
         self.state: dict[int, _WorkerState] = {}
+        self._resume_env_keys: set[str] = set()
 
     @property
     def _env_prefix(self) -> str:
@@ -131,20 +133,29 @@ class CosmosDataLoaderStateCallback(Callback):
             log.info(f"Saved CosmosDataLoader state for worker {worker_id}: epoch={s.epoch}, index={s.index}")
         return result
 
-    def load_state_dict(self, state_dict: dict[int, dict[str, int]]) -> None:
-        if not state_dict:
-            log.info("No CosmosDataLoader state found in checkpoint")
-            return
+    def _prepare_resume(self, state_dict: dict[Any, Any]) -> tuple[dict[int, _WorkerState], dict[str, str]]:
+        states: dict[int, _WorkerState] = {}
+        environment: dict[str, str] = {}
+        for worker_id, per_worker in _resume_workers(state_dict).items():
+            epoch = _cursor_int(per_worker.get("epoch"), "epoch")
+            index = _cursor_int(per_worker.get("index"), "index")
+            states[worker_id] = _WorkerState(epoch=epoch, index=index)
+            environment[f"{self._env_prefix}WORKER_{worker_id}_EPOCH"] = str(epoch)
+            environment[f"{self._env_prefix}WORKER_{worker_id}_INDEX"] = str(index)
+        return states, environment
 
-        pfx = self._env_prefix
-        self.state = {}
-        for worker_id, per_worker in state_dict.items():
-            epoch = per_worker["epoch"]
-            index = per_worker["index"]
-            self.state[worker_id] = _WorkerState(epoch=epoch, index=index)
-            os.environ[f"{pfx}WORKER_{worker_id}_EPOCH"] = str(epoch)
-            os.environ[f"{pfx}WORKER_{worker_id}_INDEX"] = str(index)
-            log.info(f"Loaded CosmosDataLoader state for worker {worker_id}: epoch={epoch}, index={index}")
+    def _commit_resume(self, states: dict[int, _WorkerState], environment: dict[str, str]) -> None:
+        self.state = states
+        self._resume_env_keys = set(environment)
+        for worker_id, cursor in states.items():
+            log.info(
+                f"Loaded CosmosDataLoader state for worker {worker_id}: epoch={cursor.epoch}, index={cursor.index}"
+            )
+
+    def load_state_dict(self, state_dict: dict[int, dict[str, int]]) -> None:
+        states, environment = self._prepare_resume(state_dict)
+        _publish_resume_environment(os.environ, environment, self._resume_env_keys)
+        self._commit_resume(states, environment)
 
 
 class JointCosmosDataLoaderStateCallback(Callback):
@@ -171,8 +182,7 @@ class JointCosmosDataLoaderStateCallback(Callback):
         super().__init__()
         self._outer = outer_loader
         self._inner: dict[str, CosmosDataLoaderStateCallback] = {
-            name: CosmosDataLoaderStateCallback(name=name)
-            for name in outer_loader._names
+            name: CosmosDataLoaderStateCallback(name=name) for name in outer_loader._names
         }
         self.config: Any = None
 
@@ -216,9 +226,14 @@ class JointCosmosDataLoaderStateCallback(Callback):
         }
 
     def load_state_dict(self, state: dict) -> None:
-        global_id = state.get("global_id", 0)
+        if not isinstance(state, dict):
+            raise TypeError("Joint dataloader state must be a dictionary")
+        global_id = _cursor_int(state.get("global_id", 0), "global_id")
+        prepared = {name: cb._prepare_resume(state.get(name, {})) for name, cb in self._inner.items()}
+        updates = {key: value for _, env in prepared.values() for key, value in env.items()}
+        previous_keys = {key for cb in self._inner.values() for key in cb._resume_env_keys}
+        _publish_resume_environment(os.environ, updates, previous_keys)
         self._outer.set_start_iteration(global_id)
-        log.info(f"JointCosmosDataLoaderStateCallback: resumed outer global_id={global_id}")
         for name, cb in self._inner.items():
-            if name in state:
-                cb.load_state_dict(state[name])
+            cb._commit_resume(*prepared[name])
+        log.info(f"JointCosmosDataLoaderStateCallback: resumed outer global_id={global_id}")
