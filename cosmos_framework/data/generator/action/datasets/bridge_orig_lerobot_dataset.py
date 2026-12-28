@@ -103,13 +103,10 @@ class BridgeOrigLeRobotDataset(ActionBaseDataset):
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
         mode = self._choose_mode()
-        idx = int(idx)
-        first_row = self._rows[idx]
-        episode = self._episodes[int(first_row["episode_index"])]
-
-        row_idx = idx * self._sample_stride
+        row_idx = self._window_starts[int(idx)]
         observation_rows = self._rows[row_idx : row_idx + self._chunk_length + 1]
         action_rows = observation_rows[: self._chunk_length]
+        episode = self._episodes[int(observation_rows[0]["episode_index"])]
 
         video = self._load_video(episode, observation_rows)
         raw_action, initial_pose = self._build_raw_action(observation_rows, action_rows)
