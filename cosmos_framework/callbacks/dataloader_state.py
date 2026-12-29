@@ -147,7 +147,7 @@ class DataLoaderStateCallback(Callback):
         self._pending_lance_state = lance_state
 
     @staticmethod
-    def _validate_lance_cursor(update: dict[str, Any]) -> None:
+    def _validate_lance_cursor(update: dict[str, Any], *, restoring: bool = False) -> None:
         if update.get("format") != LANCE_VLM_RESUME_FORMAT:
             raise ValueError(f"Unsupported Lance VLM resume state format {update.get('format')!r}.")
         _cursor_int(update.get("worker_id"), "worker_id")
@@ -168,6 +168,10 @@ class DataLoaderStateCallback(Callback):
             for name, count in source_drops.items()
         ):
             raise ValueError("Lance VLM source drops must map names to non-negative counts")
+        # Legacy offline checkpoints may lack a pool. Preserve absence so the
+        # dynamic loader can reject a truncated single-source checkpoint.
+        if restoring and "pool" not in update and len(source_cursors) == 1:
+            return
         if not isinstance(pool, list) or any(
             not isinstance(entry, list)
             or len(entry) != 5
@@ -415,12 +419,7 @@ class DataLoaderStateCallback(Callback):
                     continue
                 if not isinstance(cursor, dict) or cursor.get("worker_id") != worker_id:
                     raise ValueError(f"Invalid Lance VLM resume state for worker {worker_id}.")
-                # Legacy offline packs have one source and no dynamic pool.
-                # Validate a copy so restoring never changes the checkpoint.
-                sources = cursor.get("source_cursors")
-                if "pool" not in cursor and isinstance(sources, dict) and len(sources) == 1:
-                    cursor = {**cursor, "pool": []}
-                DataLoaderStateCallback._validate_lance_cursor(cursor)
+                DataLoaderStateCallback._validate_lance_cursor(cursor, restoring=True)
                 pair[name] = {
                     key: cursor[key]
                     for key in (
@@ -432,6 +431,7 @@ class DataLoaderStateCallback(Callback):
                         "source_drops",
                         "pool",
                     )
+                    if key in cursor
                 }
             states[worker_id] = pair
             key = f"{prefix}{worker_id}"

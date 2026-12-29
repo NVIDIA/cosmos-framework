@@ -117,6 +117,11 @@ def test_restore_legacy_offline_cursors_without_pool(callback):
     del pair["current"]["pool"]
     pair["previous"] = dict(pair["current"], draw_count=1)
     callback.load_state_dict(state)
+    # A single-source dynamic checkpoint can look the same. Only the loader
+    # can decide if the missing pool is valid, even after saving again.
+    assert "pool" not in pair["current"] and "pool" not in pair["previous"]
+    assert callback.state_dict()["workers"][0] == pair
+    assert json.loads(ds.os.environ[f"{ds.LANCE_VLM_RESUME_WORKER_ENV_PREFIX}0"]) == pair
     assert restore_pack_worker_cursor(
         ds.os.environ, pack_offset=2, worker_id=0, num_workers=1, fingerprint="dataset:v2", source="train/en.v2"
     ) == (2, 2, False)
