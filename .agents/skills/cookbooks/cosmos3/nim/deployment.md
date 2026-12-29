@@ -204,9 +204,63 @@ no UID remapping, run this on a fresh cache before the first launch.
 setfacl -m u:1000:rwx "$LOCAL_NIM_CACHE"
 ```
 
-If you reuse a cache, verify that its contents are accessible to the container
-and private to the intended users. Keep the cache between runs to avoid
-repeated downloads.
+### Reuse a populated cache
+
+An offline copy can contain existing subdirectories and lock files owned by
+the user who copied it. Granting access at the top level alone leaves those
+entries unchanged. On the offline host, set the path to the dedicated copy
+and check for broken links or world-writable entries. Both checks should
+print nothing before you continue.
+
+```bash
+export LOCAL_NIM_CACHE=/path/to/offline-cache
+find "$LOCAL_NIM_CACHE" -xtype l -print
+find "$LOCAL_NIM_CACHE" ! -type l -perm -0002 -print
+```
+
+If the owner differs from the container user, run the following as the
+owner of the copy on a filesystem with POSIX ACLs. Use the **host UID**
+mapped to `nvs` in your runtime. The example assumes no UID remapping.
+Use a trusted copy with no unrelated writers. These commands skip symbolic
+links, grant directory access for creating files, and give write access to
+existing lock files without granting it to all users.
+
+```bash
+NIM_HOST_UID=1000
+setfacl -m "u:$NIM_HOST_UID:rwx,g::---,o::---" "$LOCAL_NIM_CACHE"
+find -P "$LOCAL_NIM_CACHE" -mindepth 1 -type d -exec setfacl -m "u:$NIM_HOST_UID:rwx" {} +
+find -P "$LOCAL_NIM_CACHE" -type f ! -name '*.lock' -exec setfacl -m "u:$NIM_HOST_UID:r--" {} +
+find -P "$LOCAL_NIM_CACHE" -type f -name '*.lock' -exec setfacl -m "u:$NIM_HOST_UID:rw-" {} +
+```
+
+Verify access with the same image and user mapping as the launch. This
+offline check creates a temporary file in each directory and opens existing
+lock files for append without writing to them. It does not start the server.
+
+```bash
+docker run --rm -i --network none \
+  --mount "type=bind,src=$LOCAL_NIM_CACHE,dst=/opt/nim/.cache" \
+  --entrypoint /opt/nim/.venv/bin/python "$NIM_IMAGE" - <<'PYTHON'
+import os
+import tempfile
+from pathlib import Path
+
+def fail(error):
+    raise error
+
+for directory, _, files in os.walk("/opt/nim/.cache", onerror=fail):
+    with tempfile.TemporaryFile(dir=directory) as probe:
+        probe.write(b"ok")
+    for name in files:
+        path = Path(directory, name)
+        if name.endswith(".lock") and path.is_file() and not path.is_symlink():
+            os.close(os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW))
+print("Cache write checks passed for UID", os.geteuid())
+PYTHON
+```
+
+If the check fails, fix access for the mapped UID before launching. Keep
+the cache between runs to avoid repeated downloads.
 
 ## Launch Generator
 
@@ -389,11 +443,11 @@ configuration you run offline.
    ```
 
    Snapshot files are relative symbolic links into `blobs/`, so tools that
-   dereference links break the cache. On the offline host,
-   `find /path/to/offline-cache -xtype l` must print nothing. Apply the
-   ownership from [Prepare the Model Cache](#prepare-the-model-cache).
-4. On the offline host, set `LOCAL_NIM_CACHE` to the copy and run the same
-   launch command. Generator can omit `-e NGC_API_KEY`. Keep it for Reasoner,
+   dereference links break the cache. On the offline host, follow
+   [Reuse a populated cache](#reuse-a-populated-cache) to set `LOCAL_NIM_CACHE`,
+   check the links and verify access as the container user.
+4. On the offline host, run the same launch command with that cache.
+   Generator can omit `-e NGC_API_KEY`. Keep it for Reasoner,
    whose keyless offline start has not been validated.
 5. For Generator, do not set `NIM_DISABLE_MODEL_DOWNLOAD=1`. Startup rejects it
    because guardrail artifacts must be materialized from the cached files.

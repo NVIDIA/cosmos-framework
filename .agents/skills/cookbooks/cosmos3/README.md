@@ -754,7 +754,12 @@ must load at startup.
 
 To disable guardrails server-wide (you are responsible for
 [license compliance](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license)),
-add `--no-guardrails` to any `vllm serve` command below:
+add `--no-guardrails` to the `vllm serve` arguments.
+
+**Native launch example.** For Docker, add only `--no-guardrails` to the
+server arguments in the [Docker examples](#option-1-docker-recommended).
+Keep the loopback binding on the host's published port. Binding the server
+to loopback inside the container prevents access through that port.
 
 ```bash
 export COSMOS3_MEDIA_ROOT="${COSMOS3_MEDIA_ROOT:-$PWD/media}"
@@ -783,13 +788,29 @@ timeouts, and media mounts. Pull once:
 docker pull vllm/vllm-omni:cosmos3
 ```
 
-Set paths once from the cookbook root (`.agents/skills`); adjust for your checkout and cache location:
+Run these commands in the same Bash session from `.agents/skills`. Use a
+dedicated Hub cache so the container can reuse model files without mounting
+your Hugging Face login directory.
 
 ```bash
-export HF_HOME="${HF_HOME:-$HOME/.cache/huggingface}"
+export COSMOS3_HUB_CACHE="${COSMOS3_HUB_CACHE:-$HOME/.cache/cosmos3/hub}"
+(umask 077 && mkdir -p "$COSMOS3_HUB_CACHE")
 export COSMOS3_WORKDIR="${COSMOS3_WORKDIR:-$(pwd)}"
 export COSMOS3_HOST_PORT="${COSMOS3_HOST_PORT:-8000}"
+COSMOS3_HF_AUTH=()
 ```
+
+For gated downloads, including the default guardrail model, export a
+fine-grained `HF_TOKEN` with read access only to the required repositories.
+Opt in to forwarding it by name for the launch. Leave the array empty when
+access is unnecessary, even if your shell already has a token.
+
+```bash
+# Only when the server needs gated downloads
+COSMOS3_HF_AUTH=(-e HF_TOKEN)
+```
+
+Reset `COSMOS3_HF_AUTH=()` before a launch that does not need the token.
 
 The container listens on port 8000. The examples publish that port on the
 host loopback interface only. Generator notebooks often use
@@ -802,7 +823,9 @@ The container sees `$COSMOS3_WORKDIR/cookbooks/cosmos3` at
 ```bash
 docker run --runtime nvidia --gpus '"device=0"' \
   -e CUDA_DEVICE_ORDER=PCI_BUS_ID \
-  -v "${HF_HOME}:/root/.cache/huggingface" \
+  "${COSMOS3_HF_AUTH[@]}" \
+  -e HF_HUB_CACHE=/model-cache/hub \
+  -v "${COSMOS3_HUB_CACHE}:/model-cache/hub" \
   -v "${COSMOS3_WORKDIR}:/workspace" \
   -p "127.0.0.1:${COSMOS3_HOST_PORT}:8000" --ipc=host \
   -w /workspace \
@@ -819,7 +842,9 @@ docker run --runtime nvidia --gpus '"device=0"' \
 
 ```bash
 docker run --runtime nvidia --gpus all \
-  -v "${HF_HOME}:/root/.cache/huggingface" \
+  "${COSMOS3_HF_AUTH[@]}" \
+  -e HF_HUB_CACHE=/model-cache/hub \
+  -v "${COSMOS3_HUB_CACHE}:/model-cache/hub" \
   -v "${COSMOS3_WORKDIR}:/workspace" \
   -p "127.0.0.1:${COSMOS3_HOST_PORT}:8000" --ipc=host \
   -w /workspace \
@@ -838,7 +863,9 @@ docker run --runtime nvidia --gpus all \
 
 ```bash
 docker run --runtime nvidia --gpus all \
-  -v "${HF_HOME}:/root/.cache/huggingface" \
+  "${COSMOS3_HF_AUTH[@]}" \
+  -e HF_HUB_CACHE=/model-cache/hub \
+  -v "${COSMOS3_HUB_CACHE}:/model-cache/hub" \
   -v "${COSMOS3_WORKDIR}:/workspace" \
   -p "127.0.0.1:${COSMOS3_HOST_PORT}:8000" --ipc=host \
   vllm/vllm-omni:cosmos3 \
@@ -854,7 +881,9 @@ docker run --runtime nvidia --gpus all \
 
 ```bash
 docker run --runtime nvidia --gpus all \
-  -v "${HF_HOME}:/root/.cache/huggingface" \
+  "${COSMOS3_HF_AUTH[@]}" \
+  -e HF_HUB_CACHE=/model-cache/hub \
+  -v "${COSMOS3_HUB_CACHE}:/model-cache/hub" \
   -v "${COSMOS3_WORKDIR}:/workspace" \
   -p "127.0.0.1:${COSMOS3_HOST_PORT}:8000" --ipc=host \
   vllm/vllm-omni:cosmos3 \
@@ -872,7 +901,9 @@ docker run --runtime nvidia --gpus all \
 
 ```bash
 docker run --runtime nvidia --gpus all \
-  -v "${HF_HOME}:/root/.cache/huggingface" \
+  "${COSMOS3_HF_AUTH[@]}" \
+  -e HF_HUB_CACHE=/model-cache/hub \
+  -v "${COSMOS3_HUB_CACHE}:/model-cache/hub" \
   -v "${COSMOS3_WORKDIR}:/workspace" \
   -p "127.0.0.1:${COSMOS3_HOST_PORT}:8000" --ipc=host \
   vllm/vllm-omni:cosmos3 \
@@ -981,7 +1012,7 @@ docker run -d --name cosmos3-generator \
   --ulimit memlock=-1 \
   --ulimit stack=67108864 \
   --ulimit nofile=65536:65536 \
-  -p 8000:8000 \
+  -p 127.0.0.1:8000:8000 \
   -e NGC_API_KEY \
   -e NIM_MODEL_TYPE=generator \
   -e NIM_MODEL_VARIANT=nano \
