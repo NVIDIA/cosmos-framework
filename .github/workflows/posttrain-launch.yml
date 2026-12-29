@@ -1,0 +1,89 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+
+name: Posttrain launch configuration
+on:
+  pull_request:
+    paths:
+      - 'cosmos_framework/**'
+      - 'docker/posttrain/environment/**'
+      - '.github/workflows/posttrain-launch.yml'
+      - '.pytest.toml'
+  push:
+    branches: [main]
+    paths:
+      - 'cosmos_framework/**'
+      - 'docker/posttrain/environment/**'
+      - '.github/workflows/posttrain-launch.yml'
+      - '.pytest.toml'
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  public-grpo-launch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CUDA_VISIBLE_DEVICES: ''
+      HF_HUB_OFFLINE: '1'
+      TRANSFORMERS_OFFLINE: '1'
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+    steps:
+      - name: Authorize PR CI
+        if: github.event_name == 'pull_request'
+        timeout-minutes: 5
+        uses: NVIDIA/cosmos-framework/.github/actions/authorize-ci@ad054f0e71c57532610bccfc334d7977c204da76
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.11.29"
+          enable-cache: false
+      - name: Install CPU dependencies for the public GRPO launcher
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Mirror the Posttrain environment while selecting the CPU build of the same Torch release.
+          uv export --frozen --project docker/posttrain/environment --group transformers4 --group dev \
+            --no-emit-project --no-hashes --no-annotate --no-header \
+            | sed -E 's/^(torch==[0-9.]+)\+cu[0-9]+ /\1 /' > "$RUNNER_TEMP/grpo-constraints.txt"
+          grep -Eq '^torch==[0-9.]+ ' "$RUNNER_TEMP/grpo-constraints.txt"
+          uv venv --python 3.13 "$RUNNER_TEMP/grpo-cpu"
+          source "$RUNNER_TEMP/grpo-cpu/bin/activate"
+          uv pip install --torch-backend cpu -c "$RUNNER_TEMP/grpo-constraints.txt" \
+            accelerate attrs boto3 cattrs cloudpickle diffusers einops fvcore hydra-core imageio iopath \
+            loguru matplotlib msgpack multi-storage-client numpy nvidia-ml-py omegaconf opencv-python-headless pandas pillow \
+            psutil pyarrow pydantic pytest pyyaml qwen-vl-utils ray regex requests safetensors scipy \
+            sentencepiece soundfile termcolor torch torchvision tqdm transformers triton tyro wandb
+          uv pip check
+          python -c 'import torch; assert torch.version.cuda is None'
+      - name: Verify local and served rollout selection
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/grpo-cpu/bin/activate"
+          tests=cosmos_framework/posttrain/tests
+          python -m pytest -o addopts= -vv --tb=short --confcutdir="$tests" \
+            "$tests/test_launch_config_inputs.py" -k test_public_grpo --junitxml="$RUNNER_TEMP/grpo-results.xml"
+          python - "$RUNNER_TEMP/grpo-results.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          from collections import Counter
+
+          cases = list(ET.parse(sys.argv[1]).iter("testcase"))
+          counts = Counter(c.get("name").split("[", 1)[0] for c in cases)
+          print(counts)
+          required = {
+              "test_public_grpo_selects_local_rollout": 1,
+              "test_public_grpo_rejects_served_settings": 5,
+              "test_public_grpo_requires_installed_runtime": 1,
+          }
+          if any(counts[k] < n for k, n in required.items()) or any(c.find("skipped") is not None for c in cases):
+              raise SystemExit("Public GRPO rollout coverage is incomplete")
+          PY
