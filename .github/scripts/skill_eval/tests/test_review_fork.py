@@ -144,7 +144,11 @@ def test_standalone_and_reserved_group_roots(github, tmp_path):
     shutil.copy2(rf.__file__, standalone)
     assert subprocess.run([sys.executable, "-I", str(standalone), "--help"], capture_output=True).returncode == 0
     api, pr, files, summary = github
-    for bad in (".agents/skills/inference/eval/eval.config", ".agents/skills/optimizations/SKILL.md"):
+    for bad in (
+        ".agents/skills/inference/eval/eval.config",
+        ".agents/skills/optimizations/SKILL.md",
+        *(f".agents/skills/{g}/{n}/eval/eval.config" for g in rf.SKILL_GROUPS for n in ("eval", *rf.SKILL_GROUPS)),
+    ):
         api.reset_mock()
         files[0]["filename"] = bad
         api.side_effect = [pr, files, RAW, pr]
@@ -156,10 +160,11 @@ def test_standalone_and_reserved_group_roots(github, tmp_path):
             [],
             [
                 {"filename": ".agents/skills/optimizations/README.md", "status": "modified"},
+                {"filename": ".agents/skills/inference/optimizations/README.md", "status": "removed"},
                 {"filename": ".agents/skills/inference/eval/eval.config", "status": "removed"},
             ],
             [pr],
-            "| 2 | 0 | 1 | 0 | 0 | 0 |",
+            "| 3 | 0 | 1 | 0 | 0 | 0 |",
         ),
         (
             [],
@@ -173,6 +178,12 @@ def test_standalone_and_reserved_group_roots(github, tmp_path):
             ],
             [RAW, pr],
             "| 1 | 1 | 1 | 2 | 1 | 4 |",
+        ),
+        (
+            [],
+            [{"filename": ".agents/skills/eval/eval/eval.config", "status": "modified", "sha": BLOB}],
+            [RAW, pr],
+            "| 1 | 1 | 0 | 2 | 1 | 4 |",
         ),
         (
             ["--skills-dir", "skills"],

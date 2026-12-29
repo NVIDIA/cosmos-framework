@@ -43,6 +43,12 @@ def eval_config_path(root, skills_dir, skill):
         return direct / "eval/eval.config"
     if skill in SKILL_GROUPS:
         raise ValueError(f"{skills_dir}/{skill} is a reserved skill group directory")
+    if skill == "eval":
+        for group in SKILL_GROUPS:
+            reserved = root / skills_dir / group / "eval"
+            if reserved.exists() or reserved.is_symlink():
+                raise ValueError(f"{skills_dir}/{group}/eval is a reserved skill group path")
+        return direct / "eval/eval.config"
     matches = [
         p
         for p in (direct, *(root / skills_dir / g / skill for g in SKILL_GROUPS))

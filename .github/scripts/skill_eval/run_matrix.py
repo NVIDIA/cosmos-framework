@@ -656,10 +656,15 @@ def validate_skill_sources(checkout: Path) -> None:
                 raise OrchestrationError("symlink in candidate skill inputs")
             for name in {"SKILL.md", "eval.config"}.intersection(dirs + files):
                 validate_definition(Path(parent) / name)
-    for group in skill_groups():
+    groups = skill_groups()
+    for group in groups:
         group_dir = root / SKILLS_DIR / group
         if (group_dir / "SKILL.md").exists() or (group_dir / "eval").exists():
             raise OrchestrationError(f"{SKILLS_DIR / group} is a reserved skill group directory")
+        for nested in groups:
+            nested_dir = group_dir / nested
+            if (nested_dir / "SKILL.md").exists() or (nested_dir / "eval").exists():
+                raise OrchestrationError(f"{SKILLS_DIR / group / nested} uses a reserved skill group name")
 
 
 def skill_dir(skill: str, *, checkout: Path | None = None, canary: bool = False) -> PurePosixPath:
@@ -672,6 +677,12 @@ def skill_dir(skill: str, *, checkout: Path | None = None, canary: bool = False)
         raise OrchestrationError(f"{SKILLS_DIR / name} is a reserved skill group directory")
     direct = SKILLS_DIR / name
     if checkout is None:
+        return direct
+    if name == "eval":
+        for group in groups:
+            reserved = checkout / SKILLS_DIR / group / "eval"
+            if reserved.exists() or reserved.is_symlink():
+                raise OrchestrationError(f"{SKILLS_DIR / group / 'eval'} is a reserved skill group path")
         return direct
     candidates = [direct, *(SKILLS_DIR / group / name for group in groups)]
     matches = [
@@ -1489,7 +1500,7 @@ def targets_in_paths(paths: Iterable[str], *, dirs: dict[str, set[PurePosixPath]
         relative = file.relative_to(SKILLS_DIR)
         # Group indexes do not own an eval. Use the skill's leaf name for dashboard and case IDs.
         depth = 1 if relative.parts and relative.parts[0] in groups else 0
-        if len(relative.parts) > depth + 1 and not (depth and relative.parts[1] == "eval"):
+        if len(relative.parts) > depth + 1 and not (depth and relative.parts[1] in (*groups, "eval")):
             owner = matrix_identifier(relative.parts[depth])
             folder: PurePosixPath | None = SKILLS_DIR.joinpath(*relative.parts[: depth + 1])
         else:

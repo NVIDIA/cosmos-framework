@@ -78,8 +78,17 @@ def test_standalone_and_group_rules(runner):
     config(runner, ".agents/skills/inference", gpus=1)
     with pytest.raises(ValueError, match="reserved skill group"):
         rp.requested_gpus(runner, ".agents/skills", "inference", "gpu")
-    config(runner, "skills/inference", gpus=1)
-    assert rp.requested_gpus(runner, "skills", "inference", "gpu") == 1
+    for group in rp.SKILL_GROUPS:
+        for name in ("eval", *rp.SKILL_GROUPS):
+            nested = runner / f"{group}_{name}"
+            config(nested, f".agents/skills/{group}/{name}", gpus=1)
+            with pytest.raises(ValueError, match="reserved skill group"):
+                rp.requested_gpus(nested, ".agents/skills", name, "gpu")
+    config(runner / "top_eval", ".agents/skills/eval", gpus=1)
+    assert rp.requested_gpus(runner / "top_eval", ".agents/skills", "eval", "gpu") == 1
+    for name in ("eval", "inference", "optimizations"):
+        config(runner, f"skills/{name}", gpus=1)
+        assert rp.requested_gpus(runner, "skills", name, "gpu") == 1
 
 
 def test_reject_invalid_or_escaped_config(runner):

@@ -107,7 +107,7 @@ def review(repo, number, sha, skills_dir):
     prefix = f"(?:(?:{groups})/)?" if skills_dir == ".agents/skills" else ""
     pattern = re.compile(re.escape(skills_dir) + "/" + prefix + r"[^/]+/eval/eval\.config")
     reserved = (
-        re.compile(re.escape(skills_dir) + f"/(?:{groups})/(?:SKILL\\.md|eval(?:/.*|$))")
+        re.compile(re.escape(skills_dir) + f"/(?:{groups})/(?:(?:{groups})/)?(?:SKILL\\.md|eval(?:/.*|$))")
         if skills_dir == ".agents/skills"
         else None
     )

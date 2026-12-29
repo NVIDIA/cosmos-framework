@@ -821,25 +821,67 @@ def test_reserved_group_roots_rejected_at_head_only_under_default_skills_dir(tmp
     )
     with pytest.raises(rm.OrchestrationError, match="reserved skill group"):
         rm.skill_dir("inference", checkout=tmp_path)
-    for marker in ("inference/SKILL.md", "optimizations/eval/eval.config"):
+    for marker in (
+        "inference/SKILL.md",
+        "optimizations/eval/eval.config",
+        "inference/optimizations/SKILL.md",
+        "optimizations/inference/eval/eval.config",
+    ):
         target = tmp_path / rm.SKILLS_DIR / marker
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text("x\n")
         with pytest.raises(rm.OrchestrationError, match="reserved skill group"):
             rm.validate_skill_sources(tmp_path)
+        if marker.endswith("eval/eval.config") and marker.startswith("optimizations/eval/"):
+            with pytest.raises(rm.OrchestrationError, match="reserved skill group"):
+                rm.skill_dir("eval", checkout=tmp_path)
         target.unlink()
-        if target.parent.name == "eval":
-            target.parent.rmdir()
+        for parent in (target.parent, target.parent.parent):
+            if parent.name in ("eval", *rm.SKILL_GROUPS) and parent.parent.name in rm.SKILL_GROUPS:
+                parent.rmdir()
+    # Top-level `.agents/skills/eval/` stays valid, and removed/renamed reserved nested paths do not abort valid jobs.
+    (tmp_path / rm.SKILLS_DIR / "eval/SKILL.md").parent.mkdir(parents=True)
+    (tmp_path / rm.SKILLS_DIR / "eval/SKILL.md").touch()
+    assert rm.skill_dir("eval", checkout=tmp_path) == PurePosixPath(".agents/skills/eval")
+    lake = tmp_path / rm.SKILLS_DIR / "inference/lake"
+    (lake / "eval").mkdir(parents=True)
+    (lake / "SKILL.md").touch()
+    (lake / "eval/eval.config").write_text(json.dumps({"evals": [{"id": "sample"}]}))
+    config = rm.Config(BACKENDS, "img:v1", DASH, tmp_path / "launch", tmp_path)
+    for diff in (
+        [
+            compare_entry(".agents/skills/inference/lake/SKILL.md", "modified"),
+            compare_entry(".agents/skills/inference/optimizations/README.md", "removed"),
+        ],
+        [
+            compare_entry(
+                ".agents/skills/inference/lake/SKILL.md",
+                "renamed",
+                previous=".agents/skills/inference/optimizations/SKILL.md",
+            )
+        ],
+    ):
+        github = FakeGitHub()
+        github.compare_files = diff
+        api = rm.GitHubApi("https://github.com", REPO, "t", transport=github)
+        _, plans, cells, _ = rm.prepare_matrix(
+            config, run_info(), tmp_path, api, rm.Deps(urlopen=FakeDashboard()), rm.TriggerOptions()
+        )
+        assert [p.cases for p in plans] == [["sample"]] and len(cells) == len(BACKENDS)
     monkeypatch.setattr(rm, "SKILLS_DIR", PurePosixPath("skills"))
-    for name in ("inference", "optimizations"):
+    for name in ("eval", "inference", "optimizations"):
         (tmp_path / "skills" / name / "eval").mkdir(parents=True)
         (tmp_path / "skills" / name / "SKILL.md").touch()
     rm.validate_skill_sources(tmp_path)
-    assert rm.targets_in_paths(["skills/inference/SKILL.md", "skills/optimizations/eval/eval.config"]) == {
+    assert rm.targets_in_paths(
+        ["skills/eval/SKILL.md", "skills/inference/SKILL.md", "skills/optimizations/eval/eval.config"]
+    ) == {
+        "eval": {"*"},
         "inference": {"*"},
         "optimizations": {"*"},
     }
     assert rm.skill_dir("inference", checkout=tmp_path) == PurePosixPath("skills/inference")
+    assert rm.skill_dir("eval", checkout=tmp_path) == PurePosixPath("skills/eval")
 
 
 def test_compare_changed_paths_reads_the_whole_files_list_and_includes_renamed_from_names():
