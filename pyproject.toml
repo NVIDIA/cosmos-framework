@@ -164,7 +164,6 @@ train = [
   "wandb",
   "webdataset",
   "xatlas",
-  "zarr",
 ]
 
 
