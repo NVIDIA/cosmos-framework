@@ -3,8 +3,8 @@
 
 # LIBERO-10 action-policy SFT run config for the `action_policy_libero_edge`
 # experiment. Train on libero_10 alone (HSDP 2x8, global batch 2048).
-# Env: LIBERO_ROOT, BASE_CHECKPOINT_PATH, WAN_VAE_PATH, IMAGINAIRE_OUTPUT_ROOT.
-# See docs/action_policy_libero_sft.md.
+# Env: LIBERO_ROOT, BASE_CHECKPOINT_PATH, WAN_VAE_PATH, OUTPUT_ROOT.
+# See docs/action_policy_libero_posttrain.md.
 
 [job]
 task         = "vfm"
@@ -12,7 +12,7 @@ experiment   = "action_policy_libero_edge"
 project      = "cosmos3_action_libero"
 group        = "action_sft"
 name         = "action_policy_libero_10_edge"
-wandb_mode   = "online"
+wandb_mode   = "disabled"
 
 [model]
 precision = "bfloat16"
