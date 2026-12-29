@@ -13,7 +13,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
+from datetime import date
 from pathlib import Path
+from unittest import mock
 
 import tomllib
 
@@ -419,11 +422,23 @@ class UvAuditTests(unittest.TestCase):
         locked = {pkg["name"] for pkg in lock["package"]}
         self.assertEqual({name for _, name, _ in baseline} - locked, set())
 
+    def test_temporary_exceptions_match_lock_and_do_not_overlap(self) -> None:
+        data = json.loads(uv_audit.DEFAULT_BASELINE.read_text(encoding="utf-8"))
+        lock = tomllib.loads((uv_audit.ROOT / "uv.lock").read_text(encoding="utf-8"))
+        pinned = {(pkg["name"], pkg["version"]) for pkg in lock["package"]}
+        baseline = {tuple(row) for row in data["uv_audit"]}
+        entries = uv_audit._temporary_exceptions(data.get("uv_audit_exceptions", []), baseline)
+        for kind, package, advisory, version in entries:
+            self.assertEqual(kind, "vuln")
+            self.assertIn((package, version), pinned)
+            self.assertNotIn((kind, package, advisory), baseline)
+
     def test_retired_vllm_stack_advisories_are_not_suppressed(self) -> None:
         config = tomllib.loads((uv_audit.ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         ignored = config["tool"]["uv"].get("audit", {}).get("ignore", [])
-        baseline = json.loads(uv_audit.DEFAULT_BASELINE.read_text(encoding="utf-8"))["uv_audit"]
-        suppressed = set(ignored) | {identifier for _, _, identifier in baseline}
+        data = json.loads(uv_audit.DEFAULT_BASELINE.read_text(encoding="utf-8"))
+        suppressed = set(ignored) | {identifier for _, _, identifier in data["uv_audit"]}
+        suppressed.update(row["advisory"] for row in data.get("uv_audit_exceptions", []))
         # Let the audit evaluate any future vLLM or diskcache dependency.
         retired = {"GHSA-83vm-p52w-f9pw", "GHSA-hpv8-x276-m59f", "GHSA-w8v5-vhqr-4h9v"}
         self.assertEqual(suppressed & (retired | {"GHSA-v267-gpq6-pvhv", "CVE-2026-59719"}), set())
@@ -489,8 +504,6 @@ class UvAuditTests(unittest.TestCase):
                 uv_audit.parse_uv_audit_json(bad_payload)
 
     def test_rejects_unexpected_exit_code_and_empty_exit_1(self) -> None:
-        from unittest import mock
-
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             # Simulated exit code 2 with {} must raise RuntimeError, not succeed as zero findings.
@@ -511,6 +524,79 @@ class UvAuditTests(unittest.TestCase):
             fake_clean = mock.Mock(returncode=0, stdout='{"vulnerabilities": [], "adverse_statuses": []}', stderr="")
             with mock.patch.object(uv_audit.subprocess, "run", return_value=fake_clean):
                 self.assertEqual(uv_audit.run_uv_audit(root), [])
+
+
+class TemporaryAuditExceptionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "baseline.json"
+        self.row = {
+            "package": "example",
+            "version": "1.2.3",
+            "advisory": "GHSA-example",
+            "owner": "maintainer",
+            "reason": "Upstream patch pending",
+            "review_by": "2027-01-12",
+        }
+        self.legacy = ["adverse", "other", "archived"]
+        self.data = {"uv_audit": [self.legacy], "uv_audit_exceptions": [self.row]}
+        self.exact = uv_audit.AuditFinding("vuln", "example", "1.2.3", "GHSA-example")
+        self.old = uv_audit.AuditFinding("adverse", "other", "", "archived")
+
+    def check(self, findings, *flags, today=date(2027, 1, 11)) -> int:
+        self.path.write_text(json.dumps(self.data), encoding="utf-8")
+        with (
+            mock.patch.object(sys, "argv", ["audit", "--baseline", str(self.path), *flags]),
+            mock.patch.object(uv_audit, "run_uv_audit", return_value=findings) as scan,
+            mock.patch.object(uv_audit, "datetime") as clock,
+        ):
+            clock.now.return_value.date.return_value = today
+            result = uv_audit.main()
+            scan.assert_called_once_with(uv_audit.ROOT, uv_bin="uv")
+            return result
+
+    def test_only_exact_vulnerability_passes(self) -> None:
+        self.assertEqual(self.check([self.old, self.exact]), 0)
+        self.assertEqual(self.check([self.exact], "--no-baseline"), 1)
+        for change in (
+            {"version": "1.2.4"},
+            {"version": ""},
+            {"identifier": "GHSA-new"},
+            {"package": "other"},
+            {"kind": "adverse"},
+        ):
+            with self.subTest(change=change):
+                self.assertEqual(self.check([self.exact, replace(self.exact, **change)]), 1)
+
+    def test_expires_on_review_date(self) -> None:
+        for day in (12, 13):
+            self.assertEqual(self.check([self.exact], today=date(2027, 1, day)), 1)
+        self.assertEqual(self.check([self.old], today=date(2027, 1, 12)), 0)
+
+    def test_refresh_never_promotes_a_temporary_acceptance(self) -> None:
+        self.assertEqual(self.check([self.exact, self.old], "--update-baseline"), 0)
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), self.data)
+        for finding in (replace(self.exact, version="1.2.4"), replace(self.exact, identifier="GHSA-new")):
+            with self.assertRaises(ValueError):
+                self.check([finding], "--update-baseline")
+        with self.assertRaises(ValueError):
+            self.check([self.exact], "--update-baseline", today=date(2027, 1, 12))
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), self.data)
+
+    def test_invalid_or_overlapping_rules_are_rejected(self) -> None:
+        for field in self.row:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.data["uv_audit_exceptions"] = [dict(self.row, **{field: " "})]
+                self.check([self.exact])
+        for invalid in (None, [dict(self.row, review_by="unknown")], [self.row, self.row]):
+            with self.assertRaises(ValueError):
+                self.data["uv_audit_exceptions"] = invalid
+                self.check([self.exact])
+        self.data["uv_audit_exceptions"] = [self.row]
+        self.data["uv_audit"].append(["vuln", "example", "GHSA-example"])
+        with self.assertRaises(ValueError):
+            self.check([self.exact])
 
 
 class LockfileLicenseAuditTests(unittest.TestCase):

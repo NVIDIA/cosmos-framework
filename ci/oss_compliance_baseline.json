@@ -7059,5 +7059,55 @@
       "werkzeug",
       "PYSEC-2026-4312"
     ]
+  ],
+  "uv_audit_exceptions": [
+    {
+      "advisory": "GHSA-8w9h-qcf8-jg86",
+      "owner": "@Zhang1Sheng",
+      "package": "orjson",
+      "reason": "Rollout keys are controlled by trusted engines. Reassess before accepting untrusted responses or when a fixed release is available.",
+      "review_by": "2027-01-12",
+      "version": "3.11.7"
+    },
+    {
+      "advisory": "GHSA-x24x-6cph-g679",
+      "owner": "@Zhang1Sheng",
+      "package": "orjson",
+      "reason": "The optional Gradio demo serializes responses. Risk acceptance is limited to trusted, loopback-only use without sharing or forwarding. Reassess exposed deployments separately.",
+      "review_by": "2027-01-12",
+      "version": "3.11.7"
+    },
+    {
+      "advisory": "GHSA-xx49-6mph-j9xm",
+      "owner": "@Zhang1Sheng",
+      "package": "orjson",
+      "reason": "Reviewed rollout and demo decoders use text or bytes, not released memoryviews. Recheck if input types change.",
+      "review_by": "2027-01-12",
+      "version": "3.11.7"
+    },
+    {
+      "advisory": "GHSA-rr9w-vmjp-9cg9",
+      "owner": "@Zhang1Sheng",
+      "package": "pillow",
+      "reason": "No ImageMath use identified in supported entry points. Recheck image plugins and patched Pillow releases.",
+      "review_by": "2027-01-12",
+      "version": "12.2.0"
+    },
+    {
+      "advisory": "GHSA-p9cj-vqc4-6qf6",
+      "owner": "@Zhang1Sheng",
+      "package": "transformers",
+      "reason": "The supported inference paths do not use Transformers serve. Track a compatible fix for the 4.x line before moving to 5.x.",
+      "review_by": "2027-01-12",
+      "version": "4.57.6"
+    },
+    {
+      "advisory": "GHSA-5fhc-4v76-7q52",
+      "owner": "@Zhang1Sheng",
+      "package": "wcmatch",
+      "reason": "The storage adapter uses listing. No untrusted recursive glob input identified. Track a fix compatible with the storage client's wcmatch constraint.",
+      "review_by": "2027-01-12",
+      "version": "10.1"
+    }
   ]
 }
