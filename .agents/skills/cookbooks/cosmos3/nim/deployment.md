@@ -191,14 +191,22 @@ failure before a cold download.
 
 ```bash
 export LOCAL_NIM_CACHE="${LOCAL_NIM_CACHE:-$HOME/.cache/nim/cosmos3}"
-mkdir -p "$LOCAL_NIM_CACHE"
-chmod -R a+rwX "$LOCAL_NIM_CACHE"
+(umask 077 && mkdir -p "$LOCAL_NIM_CACHE")
 ```
 
-These permissions suit local development. The container runs as UID/GID 1000
-(`nvs`). In production, grant that UID/GID write access through a group or
-ACL.
-Keep the cache between runs to avoid repeated downloads.
+Use a dedicated cache directory. The command creates new directories with
+owner-only access and leaves existing permissions unchanged. The default
+container user is `nvs` (UID/GID 1000). If your host UID differs, grant only
+the mapped container UID access. For example, on Linux with POSIX ACLs and
+no UID remapping, run this on a fresh cache before the first launch.
+
+```bash
+setfacl -m u:1000:rwx "$LOCAL_NIM_CACHE"
+```
+
+If you reuse a cache, verify that its contents are accessible to the container
+and private to the intended users. Keep the cache between runs to avoid
+repeated downloads.
 
 ## Launch Generator
 
