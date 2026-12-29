@@ -26,7 +26,7 @@ The reference model is [Qwen/Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B)
 ```bash
 export MODEL="$PWD/../qwen3-06b-harbor"
 hf download Qwen/Qwen3-0.6B --revision c1899de289a04d12100db370d81485cdf75e47ca \
-  --local-dir "$MODEL" --include config.json generation_config.json model.safetensors tokenizer.json tokenizer_config.json merges.txt vocab.json
+  --local-dir "$MODEL" config.json generation_config.json model.safetensors tokenizer.json tokenizer_config.json merges.txt vocab.json
 echo "f47f71177f32bcd101b7573ec9171e6a57f4f4d31148d38e382306f42996874b  $MODEL/model.safetensors" | sha256sum -c -
 ```
 
