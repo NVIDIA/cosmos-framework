@@ -38,7 +38,13 @@ from cosmos_framework.posttrain.algorithm.ppo.views import (
 from cosmos_framework.posttrain.comm.bulk import BulkRef, BulkStore
 from cosmos_framework.posttrain.comm.codec import materialize_payload, pack_payload
 from cosmos_framework.posttrain.comm.transfer.movers import LocalStoreMover
-from cosmos_framework.posttrain.model.value import DenseValueModel, response_action_logits, sampled_action_logprobs
+from cosmos_framework.posttrain.model.value import (
+    DenseValueModel,
+    forward_causal_model,
+    response_action_logits,
+    response_logits_to_keep,
+    sampled_action_logprobs,
+)
 from cosmos_framework.posttrain.roles.critic import PPOCriticRole
 from cosmos_framework.posttrain.roles.reference import PPOReferenceRole
 from cosmos_framework.posttrain.roles.trainer.ppo import PPOPolicyTrainer
@@ -71,6 +77,35 @@ class _ToyLM(torch.nn.Module):
         assert not use_cache
         hidden = self.embedding(input_ids)  # [B,L,H]
         logits = self.lm_head(hidden)  # [B,L,V]
+        hidden_states = (hidden,) if output_hidden_states else None
+        return SimpleNamespace(logits=logits, hidden_states=hidden_states)
+
+
+class _TrimmingToyLM(_ToyLM):
+    """`_ToyLM` exposing the transformers ``logits_to_keep`` knob; records every request."""
+
+    kept: list[int]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.kept = []
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,  # [B,L]
+        *,
+        logits_to_keep: int = 0,
+        output_hidden_states: bool = False,
+        return_dict: bool = True,
+        use_cache: bool = True,
+        **_: object,
+    ) -> SimpleNamespace:
+        del return_dict
+        assert not use_cache
+        self.kept.append(logits_to_keep)
+        hidden = self.embedding(input_ids)  # [B,L,H]
+        # As in transformers, 0 keeps every position and K keeps the final K.
+        logits = self.lm_head(hidden[:, -logits_to_keep:, :])  # [B,K,V]
         hidden_states = (hidden,) if output_hidden_states else None
         return SimpleNamespace(logits=logits, hidden_states=hidden_states)
 
@@ -268,10 +303,12 @@ def test_entrypoint_declares_and_places_the_seven_shared_roles(monkeypatch: pyte
         reference_ranks=1,
         critic_ranks=2,
     )
-    monkeypatch.setattr(ppo, "_model_parallelism", lambda _config, _role, ranks: (1, ranks))
+    monkeypatch.setattr(ppo, "model_parallelism", lambda _config, _role, ranks: (1, ranks))
+    monkeypatch.setattr(ppo, "_context_parallel", lambda _config: 1)
 
     groups = ppo.declare_wgs(SimpleNamespace(grid=grid))
 
+    assert {name: group.context_parallel for name, group in groups.items()} == dict.fromkeys(groups, 1)
     assert {name: group.role for name, group in groups.items()} == {
         "data": "env",
         "rollout": "rollout",
@@ -294,6 +331,28 @@ def test_entrypoint_declares_and_places_the_seven_shared_roles(monkeypatch: pyte
     ]
 
 
+def test_entrypoint_applies_one_context_parallel_degree_to_every_model_role(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The policy, reference and critic split the same sequences, so they share one CP degree."""
+    from cosmos_framework.posttrain.entrypoints import ppo
+
+    grid = SimpleNamespace(
+        policy_shape=lambda: (1, 4),
+        rollout_shape=lambda: (1, 1),
+        reference_ranks=2,
+        critic_ranks=2,
+    )
+    monkeypatch.setattr(ppo, "model_parallelism", lambda _config, _role, ranks: (1, ranks))
+    monkeypatch.setattr(ppo, "_context_parallel", lambda _config: 2)
+
+    groups = ppo.declare_wgs(SimpleNamespace(grid=grid))
+
+    assert {name: group.context_parallel for name, group in groups.items() if group.context_parallel > 1} == {
+        "reference": 2,
+        "critic": 2,
+        "policy": 2,
+    }
+
+
 def test_scoring_parity_matches_rollout_logprobs() -> None:
     """HF recomputation must recover exact rollout scores before the first PPO update."""
     torch.manual_seed(7)
@@ -313,7 +372,7 @@ def test_scoring_parity_matches_rollout_logprobs() -> None:
         action_ids = torch.tensor(template.action_token_ids, dtype=torch.long)  # [T]
         rollout_logprobs = sampled_action_logprobs(action_logits, action_ids)  # [T]
     episode = dataclasses.replace(template, old_logprobs=tuple(float(value) for value in rollout_logprobs))
-    role = PPOPolicyTrainer(model, torch.optim.SGD(model.parameters(), lr=0.0))
+    role = PPOPolicyTrainer(model, torch.optim.SGD(model.parameters(), lr=0.0), old_logprob_source="bypass")
 
     metrics = role.score_on_policy_metrics([_training_item(episode)], policy_clip=0.2)
 
@@ -328,6 +387,156 @@ def test_scoring_parity_matches_rollout_logprobs() -> None:
         "initial_importance_ess": 1.0,
     }
     assert {name: metrics[name] for name in expected} == pytest.approx(expected, abs=1e-7)
+
+
+def _native_qwen3_vl(attn_implementation: str) -> Any:
+    """`_ToyLM` behind the native Qwen3-VL adapter. Like sdpa, flash and ``cosmos``, it ignores ``attention_mask``."""
+    from cosmos_framework.posttrain.model.qwen3_vl import Qwen3VLPolicy
+
+    net = _ToyLM()
+    net.config.text_config = SimpleNamespace(
+        _attn_implementation=attn_implementation, hidden_size=net.config.hidden_size
+    )
+    net.config.tie_word_embeddings = False
+    return Qwen3VLPolicy(net, "qwen3_vl")
+
+
+@pytest.mark.parametrize("attn_implementation", ["sdpa", "eager"])
+def test_every_dense_ppo_role_checks_a_native_padding_layout_before_forward(
+    attn_implementation: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dense policy scoring and training, the critic and the frozen reference share one CPU padding check.
+
+    None of them passes through ``prepare_policy_batch``, so a processor mask with a hole reached maskless
+    attention there while the tiled path refused it.
+    """
+    from cosmos_framework.posttrain.algorithm.ppo.objective import make_ppo_policy_objective, make_ppo_value_objective
+    from cosmos_framework.posttrain.algorithm.ppo.wire import training_episode_to_trajectory
+
+    monkeypatch.setenv("POSTTRAIN_POLICY_PROJECTION", "dense")
+    torch.manual_seed(23)
+    episode = _episode()
+    item = _training_item(episode)
+    input_ids = torch.tensor([episode.prompt_token_ids + episode.action_token_ids], dtype=torch.long)  # [1,P+T]
+    attention_mask = torch.ones_like(input_ids)  # [1,P+T]
+    attention_mask[0, 1] = 0  # a prompt hole: under eager the later tokens skip it; maskless attention would not
+    inputs = {"input_ids": input_ids, "attention_mask": attention_mask}
+    rollout = episode_to_trajectory(
+        episode,
+        observation=ObsBundle(
+            representations={"prompt": episode.rendered_prompt, "reference": 2}, id=episode.episode_id
+        ),
+        processor_inputs_by_role=dict.fromkeys(("policy", "reference", "critic"), inputs),
+        completion_text="2",
+    )
+    reference, critic_score = _scores(episode)
+    training = training_episode_to_trajectory(
+        attach_critic_score(attach_reference_score(rollout, reference), critic_score), item
+    )
+    policy = _native_qwen3_vl(attn_implementation)
+    trainer = PPOPolicyTrainer(policy, torch.optim.SGD(policy.net.parameters(), lr=0.0), old_logprob_source="bypass")
+    value_model = DenseValueModel(_native_qwen3_vl(attn_implementation))
+    critic = PPOCriticRole(value_model, torch.optim.SGD(value_model.parameters(), lr=0.0))
+    reference_model = _native_qwen3_vl(attn_implementation)
+    entries: dict[str, Callable[[], Any]] = {
+        "policy on-policy scoring": lambda: trainer.score_on_policy_metrics(
+            [item], inputs_by_episode={episode.episode_id: inputs}
+        ),
+        "policy objective": lambda: make_ppo_policy_objective()(policy, [training]),
+        "critic prediction": lambda: critic.predict([rollout]),
+        "critic objective": lambda: make_ppo_value_objective()(value_model, [training]),
+        "reference score": lambda: PPOReferenceRole(reference_model, top_k=4).score([rollout]),
+    }
+    nets = (policy.net, value_model.base_model.net, reference_model.net)
+    forwards = {id(net): 0 for net in nets}
+    for net in nets:
+        original = net.forward
+
+        def counted(*args: Any, _net: Any = net, _original: Any = original, **kwargs: Any) -> Any:
+            forwards[id(_net)] += 1
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(net, "forward", counted)
+    for name, entry in entries.items():
+        if attn_implementation == "eager":
+            entry()  # eager applies the mask, so the layout is exact
+        else:
+            with pytest.raises(ValueError, match=r"rows \[0\] .*attn_impl='sdpa'"):
+                entry()
+            assert all(count == 0 for count in forwards.values()), name
+    if attn_implementation == "eager":
+        assert all(count > 0 for count in forwards.values())
+
+
+@pytest.mark.parametrize("prompt_length", [1, 2, 3])
+def test_response_action_logits_reads_full_and_trimmed_logits_alike(prompt_length: int) -> None:
+    """Full ``[P+T]`` and response-trimmed ``[T+1]`` logits yield the same ``P-1 ... P+T-2`` rows.
+
+    At P=1 the two lengths coincide; at P=2 they differ by one.
+    """
+    logits = torch.randn(1, prompt_length + 2, 9)  # [1,P+T,V] with T=2
+    full = response_action_logits(logits, prompt_length, 2)  # [1,T,V]
+    trimmed = response_action_logits(logits[:, -response_logits_to_keep(2) :, :], prompt_length, 2)  # [1,T,V]
+
+    torch.testing.assert_close(full, logits[:, prompt_length - 1 : prompt_length + 1, :], rtol=0, atol=0)
+    torch.testing.assert_close(trimmed, full, rtol=0, atol=0)
+    with pytest.raises(ValueError, match="matches neither"):
+        response_action_logits(logits[:, -2:, :], prompt_length, 2)
+
+
+class _Adapter:
+    """A posttrain policy adapter's shape: a plain object whose ``net`` owns the head."""
+
+    def __init__(self, net: torch.nn.Module) -> None:
+        self.net = net
+
+
+class _PassThroughWrapper(torch.nn.Module):
+    """The HF wrapper's shape: a module whose ``forward(**kwargs)`` passes everything to ``net``."""
+
+    def __init__(self, net: torch.nn.Module) -> None:
+        super().__init__()
+        self.inner = net
+
+    @property
+    def net(self) -> torch.nn.Module:
+        return self.inner
+
+    def forward(self, **kwargs: Any) -> Any:
+        return self.inner(**kwargs)
+
+
+@pytest.mark.parametrize("wrap", [lambda net: net, _Adapter, _PassThroughWrapper], ids=["module", "adapter", "wrapper"])
+def test_forward_causal_model_trims_whenever_the_net_with_the_head_takes_the_knob(
+    wrap: Callable[[torch.nn.Module], Any],
+) -> None:
+    net = _TrimmingToyLM()
+    episode = _episode()
+    input_ids = torch.tensor([[*episode.prompt_token_ids, *episode.action_token_ids]])  # [1,P+T]
+
+    output = forward_causal_model(wrap(net), {"input_ids": input_ids}, logits_to_keep=3)
+
+    assert net.kept == [3]
+    assert tuple(output.logits.shape) == (1, 3, 9)
+
+
+def test_policy_and_reference_project_only_the_response_window(tmp_path: Path) -> None:
+    """A model with ``logits_to_keep`` projects ``T+1`` positions per score and trains identically."""
+    full = _run_ppo_loop(tmp_path / "full", max_steps=2, resume="off", save_every=0)
+    trimmed = _run_ppo_loop(tmp_path / "trimmed", max_steps=2, resume="off", save_every=0, model_type=_TrimmingToyLM)
+
+    assert isinstance(trimmed.policy_model, _TrimmingToyLM) and isinstance(trimmed.reference_model, _TrimmingToyLM)
+    window = response_logits_to_keep(len(_episode().action_token_ids))
+    # Per update and episode: one on-policy validation and one training forward of the policy, and
+    # one reference score.
+    assert trimmed.policy_model.kept == [window] * 8
+    assert trimmed.reference_model.kept == [window] * 4
+    for name, value in full.actor_parameters.items():
+        torch.testing.assert_close(trimmed.actor_parameters[name], value)
+    full_metrics, trimmed_metrics = full.summary["final_metrics"], trimmed.summary["final_metrics"]
+    assert trimmed_metrics.keys() == full_metrics.keys()
+    for name, value in full_metrics.items():
+        assert trimmed_metrics[name] == pytest.approx(value, rel=1e-6, abs=1e-9), name
 
 
 def test_ppo_numerics_match_independent_closed_forms() -> None:
@@ -422,6 +631,7 @@ def test_ppo_role_loop_runs_two_updates_and_publishes_weights(tmp_path: Path) ->
         ppo_epochs=1,
         num_minibatches=1,
         microbatch_size=1,
+        old_logprob_source="bypass",  # the text PPO root's value (config_ppo.make_config)
     )
     rollout = _SharedModelRollout(policy_model)
     policy = PPOPolicyTrainer(
@@ -430,6 +640,7 @@ def test_ppo_role_loop_runs_two_updates_and_publishes_weights(tmp_path: Path) ->
         gamma=config.gamma,
         gae_lambda=config.gae_lambda,
         reference_kl_coef=config.reference_kl_coef,
+        old_logprob_source=config.old_logprob_source,
     )
     critic = PPOCriticRole(critic_model, torch.optim.SGD(critic_model.parameters(), lr=0.01))
     units = {
@@ -453,6 +664,80 @@ def test_ppo_role_loop_runs_two_updates_and_publishes_weights(tmp_path: Path) ->
     assert all(torch.equal(value, reference_model.state_dict()[name]) for name, value in reference_before.items())
     assert (tmp_path / "checkpoints/iter_000002/_SUCCESS").is_file()
     assert (tmp_path / "checkpoints/iter_000002/policy/data.pt").is_file()
+
+
+class _DeferredCall:
+    """A role-call handle that runs its call only when resolved, recording when that happens."""
+
+    def __init__(self, label: str, call: Callable[[], Any], events: list[tuple[str, str]]) -> None:
+        self._label = label
+        self._call = call
+        self._events = events
+
+    def result(self) -> Any:
+        self._events.append(("resolve", self._label))
+        return self._call()
+
+
+def _defer(
+    monkeypatch: pytest.MonkeyPatch, role_type: type, role: str, method: str, events: list[tuple[str, str]]
+) -> None:
+    """Make every ``role_type.method`` call return a handle that runs the call when resolved."""
+    original = getattr(role_type, method)
+    label = f"{role}.{method}"
+
+    def dispatch(self: Any, *args: Any, **kwargs: Any) -> _DeferredCall:
+        events.append(("dispatch", label))
+        return _DeferredCall(label, lambda: original(self, *args, **kwargs), events)
+
+    monkeypatch.setattr(role_type, method, dispatch)
+
+
+def test_ppo_loop_dispatches_independent_critic_and_policy_calls_before_resolving_either(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The critic has its own GPUs, so its calls overlap the policy's whenever no data flows between them."""
+    events: list[tuple[str, str]] = []
+    for role_type, role, method in (
+        (PPOCriticRole, "critic", "install_targets"),
+        (PPOPolicyTrainer, "policy", "score_cached_on_policy_metrics"),
+        (PPOPolicyTrainer, "policy", "train_batch"),
+        (PPOCriticRole, "critic", "train_batch"),
+    ):
+        _defer(monkeypatch, role_type, role, method, events)
+
+    run = _run_ppo_loop(tmp_path, max_steps=2, resume="off", save_every=0)
+
+    assert run.summary["policy_version"] == 2
+    for first, second in (
+        ("critic.install_targets", "policy.score_cached_on_policy_metrics"),
+        ("policy.train_batch", "critic.train_batch"),
+    ):
+        pair = [event for event in events if event[1] in (first, second)]
+        assert pair == [("dispatch", first), ("dispatch", second), ("resolve", first), ("resolve", second)] * 2
+
+
+def test_ppo_loop_emits_one_phase_profile_per_iteration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With POSTTRAIN_PROFILE_LOOP=1, every completed iteration logs one `ppo_step` record."""
+    from cosmos_framework.posttrain.utils.log import logger as posttrain_logger
+
+    monkeypatch.setenv("POSTTRAIN_PROFILE_LOOP", "1")
+    captured = _CapturedLog()
+    posttrain_logger.addHandler(captured)
+    try:
+        _run_ppo_loop(tmp_path, max_steps=2, warmup=1, resume="off", save_every=0)
+    finally:
+        posttrain_logger.removeHandler(captured)
+
+    messages = [record.getMessage() for record in captured.records]
+    records = [message for message in messages if message.startswith("benchmark profile component=ppo_step ")]
+    # Iteration 1 is the critic warmup, so only iteration 2 updates the actor.
+    assert len(records) == 2
+    for step, (record, actor_update) in enumerate(zip(records, ("0", "1"), strict=True), start=1):
+        fields = record.split()
+        assert f"step={step}" in fields and f"actor_update={actor_update}" in fields
+        for phase in ("experience", "score", "targets", "train", "weight_sync", "save", "report", "cleanup"):
+            assert any(field.startswith(f"{phase}_s=") for field in fields), (phase, record)
 
 
 def _exact_digest(value: Any) -> str:
@@ -523,7 +808,7 @@ def _optimizer_group_state(optimizer: torch.optim.Optimizer) -> dict[str, Any]:
     """Report the optimizer state that lives on the GROUP rather than per parameter.
 
     `_optimizer_internal_steps` reads `optimizer.state`, which is empty for an implementation
-    that keeps one shared counter per param group. `utils/fused_adam.py::FusedAdam` is exactly
+    that keeps one shared counter per param group. The framework's `FusedAdam` is exactly
     that: `step()` creates `param_groups["step"]` and lazily builds `param_groups_master`.
     Clearing `optimizer.state` therefore restores nothing for it, and the next save sees a
     pristine optimizer again and increments the group counter a second time.
@@ -592,6 +877,8 @@ class _PPORunResult:
     rollout_version: int
     actor_parameters: dict[str, torch.Tensor]
     actor_optimizer_internal_steps: tuple[int, ...]
+    policy_model: torch.nn.Module
+    reference_model: torch.nn.Module
 
 
 def _run_ppo_loop(
@@ -603,6 +890,7 @@ def _run_ppo_loop(
     save_every: int = 1,
     checkpoint_format: str = "consolidated",
     actor_optimizer: Callable[[Iterable[torch.nn.Parameter]], torch.optim.Optimizer] | None = None,
+    model_type: type[_ToyLM] = _ToyLM,
 ) -> _PPORunResult:
     """Run the real PPO loop over toy roles; ``warmup=None`` leaves the config field defaulted.
 
@@ -610,7 +898,8 @@ def _run_ppo_loop(
     HOW optimizer state is extracted and the optimizer decides whether that extraction is
     observable: the DCP path materializes an untouched optimizer, and only a stateful optimizer
     carries the step counter that records it. The defaults keep the original consolidated/SGD
-    recipe, under which neither is true.
+    recipe, under which neither is true. ``model_type`` builds the policy and the reference; the
+    critic keeps a plain ``_ToyLM`` base.
     """
     from cosmos_framework.posttrain.config.rl import PPOConfig
     from cosmos_framework.posttrain.control import ExperienceBuffer
@@ -618,7 +907,7 @@ def _run_ppo_loop(
     from cosmos_framework.posttrain.roles.env import DatasetEnv, DeterministicArithmeticDataset
 
     torch.manual_seed(19)
-    policy_model = _ToyLM()
+    policy_model = model_type()
     reference_model = copy.deepcopy(policy_model)
     critic_model = DenseValueModel(_ToyLM())
     warmup_kwargs = {} if warmup is None else {"critic_warmup_iterations": warmup}
@@ -631,6 +920,7 @@ def _run_ppo_loop(
         ppo_epochs=1,
         num_minibatches=1,
         microbatch_size=1,
+        old_logprob_source="bypass",  # the text PPO root's value (config_ppo.make_config)
         **warmup_kwargs,
     )
     optimizer = (
@@ -647,6 +937,7 @@ def _run_ppo_loop(
         gamma=config.gamma,
         gae_lambda=config.gae_lambda,
         reference_kl_coef=config.reference_kl_coef,
+        old_logprob_source=config.old_logprob_source,
     )
     critic = PPOCriticRole(critic_model, torch.optim.SGD(critic_model.parameters(), lr=0.01))
     # Each role saves through its OWN checkpoint manager, which is where the format lives. In
@@ -687,6 +978,8 @@ def _run_ppo_loop(
         rollout_version=rollout.version,
         actor_parameters={name: value.detach().clone() for name, value in policy_model.state_dict().items()},
         actor_optimizer_internal_steps=_optimizer_internal_steps(optimizer),
+        policy_model=policy_model,
+        reference_model=reference_model,
     )
 
 
@@ -941,6 +1234,7 @@ def _pristine_policy(tmp_path: Path, optimizer_factory: Callable[..., torch.opti
         model,
         optimizer,
         scheduler=torch.optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.5),
+        old_logprob_source="bypass",
     )
     policy.checkpoint_format = "dcp"
     return policy
@@ -1141,6 +1435,10 @@ def test_validate_ppo_config_rejects_an_overridden_warmup_before_workers_start(v
         dataloader_train=None,
         dataloader_val=None,
     )
+    config.rl.old_logprob_source = "bypass"  # the text PPO root's value (config_ppo.make_config)
+    # float32 storage: adamw refuses bfloat16 for the policy and the HF critic
+    # (refuse_rounding_or_unavailable_ppo_optimizers).
+    config.rl.master_dtype = "float32"
     validate_ppo_config(config)
 
     config.rl.critic_warmup_iterations = value
@@ -1159,6 +1457,10 @@ def test_validate_ppo_config_rejects_custom_all_reduce_before_workers_start() ->
         dataloader_train=None,
         dataloader_val=None,
     )
+    config.rl.old_logprob_source = "bypass"  # the text PPO root's value (config_ppo.make_config)
+    # float32 storage: adamw refuses bfloat16 for the policy and the HF critic
+    # (refuse_rounding_or_unavailable_ppo_optimizers).
+    config.rl.master_dtype = "float32"
     validate_ppo_config(config)
 
     config.rollout.custom_all_reduce = True
@@ -1179,7 +1481,7 @@ def _distributed_ppo_worker(rank: int, world_size: int, rendezvous_path: str, ou
         init_gloo_process_group(rank, world_size, rendezvous_path, timeout_seconds=10.0)
         torch.manual_seed(23)
         model = DistributedDataParallel(_ToyLM())
-        role = PPOPolicyTrainer(model, torch.optim.SGD(model.parameters(), lr=0.01))
+        role = PPOPolicyTrainer(model, torch.optim.SGD(model.parameters(), lr=0.01), old_logprob_source="bypass")
         global_batch = [
             _scored_trajectory(_episode(f"episode-{index}", terminal_reward=float(index + 1))) for index in range(4)
         ]
@@ -1243,7 +1545,157 @@ def test_validate_ppo_config_refuses_an_emergency_plan_its_boundary_cannot_honou
         dataloader_train=None,
         dataloader_val=None,
     )
+    config.rl.old_logprob_source = "bypass"  # the text PPO root's value (config_ppo.make_config)
+    # float32 storage: adamw refuses bfloat16 for the policy and the HF critic
+    # (refuse_rounding_or_unavailable_ppo_optimizers).
+    config.rl.master_dtype = "float32"
     validate_ppo_config(config)  # the default "full" is what the boundary writes
     config.rl.emergency_checkpoint_components = "run"
     with pytest.raises(ValueError, match="PPO ignores rl.emergency_checkpoint_components='run'.*multi-role"):
         validate_ppo_config(config)
+
+
+def test_tiled_hf_ppo_entropy_and_ragged_jsd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    from cosmos_framework.posttrain.algorithm.ppo.objective import make_ppo_policy_objective
+    from cosmos_framework.posttrain.algorithm.ppo.wire import training_episode_to_trajectory
+    from cosmos_framework.posttrain.config.model import HFModelConfig
+    from cosmos_framework.posttrain.model.hf import HFModel, build_hf_model
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    torch.manual_seed(241)
+    config = Qwen3Config(
+        vocab_size=31,
+        hidden_size=24,
+        intermediate_size=32,
+        num_attention_heads=3,
+        num_key_value_heads=1,
+        num_hidden_layers=2,
+        head_dim=8,
+    )
+    Qwen3ForCausalLM(config).save_pretrained(tmp_path)
+    model = HFModel(str(tmp_path), dtype=torch.float32, attn_implementation="eager")
+    model.setup(None)
+    episode = dataclasses.replace(
+        _episode(old_logprobs=(-3.5, -12.0)), action_mask=(True, False), behavior_topk_token_ids=((0,), (2,))
+    )
+    reference, critic = _scores(episode)
+    reference = dataclasses.replace(
+        reference,
+        support_token_ids=((0, 1), (1, 2, 3)),
+        support_probabilities=((0.2, 0.3), (0.1, 0.5, 0.1)),
+    )
+    item = PPOTrainingEpisode(
+        scored=ScoredPPOEpisode(episode=episode, reference=reference, critic=critic),
+        action_rewards=(0.1, 0.0),
+        advantages=(0.6, 0.0),
+        returns=(1.0, 0.0),
+        value_advantages=(0.6, 0.0),
+    )
+    trajectory = training_episode_to_trajectory(_trajectory(episode), item)
+    objective = make_ppo_policy_objective(entropy_coef=0.07, jsd_coef=0.13, jsd_beta=0.37, temperature=0.73)
+    monkeypatch.setenv("POSTTRAIN_POLICY_PROJECTION", "dense")
+    dense, before = objective(model, [trajectory])
+    dense.backward()
+    dense_gradients = {name: p.grad.clone() for name, p in model.net.named_parameters() if p.grad is not None}
+    model = build_hf_model(
+        HFModelConfig(name_or_path=str(tmp_path), dtype="float32", attn_impl="eager", policy_projection_backend="tiled")
+    )
+    assert model.tiled_policy_vocab_size() == config.vocab_size
+    tiled, after = objective(model, [trajectory])
+    tiled.backward()
+    torch.testing.assert_close(tiled, dense, atol=3e-6, rtol=3e-6)
+    for key in ("ppo_entropy", "ppo_jsd_loss"):
+        assert float(before[key]) > 0.0
+        torch.testing.assert_close(after[key], before[key], atol=3e-6, rtol=3e-6)
+    tiled_gradients = {name: p.grad for name, p in model.net.named_parameters() if p.grad is not None}
+    assert tiled_gradients.keys() == dense_gradients.keys()
+    for name, expected in dense_gradients.items():
+        torch.testing.assert_close(tiled_gradients[name], expected, atol=5e-6, rtol=3e-4, msg=name)
+
+    model.net.zero_grad(set_to_none=True)
+    role = PPOPolicyTrainer(
+        model,
+        torch.optim.SGD(model.net.parameters(), lr=0.1),
+        temperature=0.73,
+        entropy_coef=0.07,
+        jsd_coef=0.13,
+        jsd_beta=0.37,
+        old_logprob_source="bypass",
+    )
+
+    def forbid_dense(*args: object, **kwargs: object) -> None:
+        pytest.fail("compact PPO actor invoked the dense vocabulary head")
+
+    monkeypatch.setattr(model.net.lm_head, "forward", forbid_dense)
+    from unittest.mock import patch
+
+    with patch.object(model, "forward_policy_projection", wraps=model.forward_policy_projection) as project:
+        on_policy = role.score_on_policy_metrics([item])
+    (diagnostic,) = project.call_args.args[1]
+    assert diagnostic.temperature == role.temperature
+    assert diagnostic.ids.shape[1] == 1 and not diagnostic.entropy and diagnostic.other_start is None
+    assert all(parameter.grad is None for parameter in model.net.parameters())
+    _, epoch0 = role.objective(model, [trajectory])
+    assert epoch0["ppo_valid_tokens"] == 1
+    assert on_policy["initial_ratio_mean"] == pytest.approx(float(epoch0["ppo_ratio_mean"]), rel=1e-6)
+    assert on_policy["initial_clip_fraction"] == pytest.approx(float(epoch0["ppo_clip_fraction"]))
+
+
+@pytest.mark.parametrize("value", ["fuse", "1", "FUSED", " dense"])
+def test_policy_projection_rejects_invalid_environment(value: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cosmos_framework.posttrain.algorithm.primitives.policy_forward import tiled_policy_vocab_size
+
+    monkeypatch.setenv("POSTTRAIN_POLICY_PROJECTION", value)
+    with pytest.raises(ValueError, match="Invalid POSTTRAIN_POLICY_PROJECTION"):
+        tiled_policy_vocab_size(object())
+
+
+@pytest.mark.parametrize("backend", ["tiled", "fused"])
+def test_ppo_policy_trainer_rejects_cp_at_construction(backend: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cosmos_framework.parallelism.mesh import ParallelDims
+
+    monkeypatch.setenv("POSTTRAIN_POLICY_PROJECTION", backend)
+    dims = ParallelDims(world_size=2, dp_shard=2, cp=2)
+    # The role must reject CP before looking at the model or allocating its forward state.
+    with pytest.raises(NotImplementedError, match="context-parallel sequences"):
+        PPOPolicyTrainer(object(), object(), parallel_dims=dims, old_logprob_source="bypass")
+
+
+def test_policy_projection_reports_architectural_dense_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cosmos_framework.posttrain.algorithm.primitives.policy_forward import tiled_policy_vocab_size
+
+    class UnadaptedPolicy:
+        pass
+
+    monkeypatch.setenv("POSTTRAIN_POLICY_PROJECTION", "fused")
+    with pytest.warns(UserWarning, match="UnadaptedPolicy has no selected-scoring adapter"):
+        assert tiled_policy_vocab_size(UnadaptedPolicy()) is None
+
+
+def test_active_context_parallelism_is_rejected_before_policy_forward(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cosmos_framework.posttrain.model.policy_projection import forward_projection
+
+    root = torch.nn.Module()
+    root._cosmos_cp_group = object()
+    root.model = torch.nn.Identity()
+
+    def forbid_backbone(*args: object, **kwargs: object) -> None:
+        pytest.fail("selected scoring entered the context-parallel backbone")
+
+    monkeypatch.setattr(root.model, "forward", forbid_backbone)
+    monkeypatch.setenv("POSTTRAIN_POLICY_PROJECTION", "fused")
+    with pytest.raises(NotImplementedError, match="context-parallel policy"):
+        forward_projection(root, {}, ())
+
+
+def test_projection_precision_fallback_is_visible(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cosmos_framework.posttrain.algorithm.primitives.policy_forward import tiled_policy_vocab_size
+
+    monkeypatch.setenv("POSTTRAIN_POLICY_PROJECTION", "tiled")
+    with pytest.warns(UserWarning, match="clipped GRPO uses non-FP32 scoring"):
+        assert tiled_policy_vocab_size(object(), dense_reason="clipped GRPO uses non-FP32 scoring") is None
+    monkeypatch.setenv("POSTTRAIN_POLICY_PROJECTION", "typo")
+    with pytest.raises(ValueError, match="Invalid POSTTRAIN_POLICY_PROJECTION"):
+        tiled_policy_vocab_size(object(), dense_reason="clipped GRPO uses non-FP32 scoring")

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 import deep_gemm
 import torch
 
-from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.interface import BackendUnavailable
+from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.contracts import BackendUnavailable
 
 
 # Not the legacy namespace ``cosmos_moe``: legacy ``models.moe.deep_gemm`` registers the same op there, and

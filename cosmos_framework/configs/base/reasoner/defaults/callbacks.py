@@ -105,6 +105,13 @@ def register_callbacks() -> None:
     )
 
     cs.store(group="callbacks", package="trainer.callbacks", name="basic_vlm", node=BASIC_CALLBACKS)
+    # Pack-plan batches carry pretokenized text and omit the multimodal throughput metadata.
+    cs.store(
+        group="callbacks",
+        package="trainer.callbacks",
+        name="basic_packed_text",
+        node={name: callback for name, callback in BASIC_CALLBACKS.items() if name != "vlm_tokens_per_sec"},
+    )
     cs.store(group="callbacks", package="trainer.callbacks", name="basic_log", node=LOG_CALLBACKS)
     cs.store(group="callbacks", package="trainer.callbacks", name="job_monitor", node=JOB_MONITOR_CALLBACKS)
 

@@ -31,7 +31,7 @@ def validate_compile_switches(cuda_graph_scope: str, compiled_region: str) -> No
 def apply_triton_ptxas_compile_fallback(
     compile_config: CompileConfig,
     *,
-    device: torch.device | str | None = None,
+    device: torch.device | str | int | None = None,
 ) -> CompileConfig:
     """Disable inference ``torch.compile`` paths when Triton's ``ptxas`` cannot target ``device``."""
     if not (compile_config.enabled or compile_config.ar_post_saturation_mode in _COMPILED_AR_MODES):
@@ -56,26 +56,29 @@ def compile_config_from_switches(
     dp_shard_size: int,
     cp_size: int,
     cfgp_size: int,
+    ep_size: int = 1,
     ar_post_saturation_mode: ARPostSaturationMode = "default",
+    device: torch.device | str | int | None = None,
 ) -> CompileConfig:
     """Translate the setup switches as the original ``OmniInference._get_compile_config`` did."""
-    single_rank_mesh = dp_shard_size * cp_size * cfgp_size == 1
+    single_rank_mesh = dp_shard_size * cp_size * cfgp_size * ep_size == 1
     if use_cuda_graphs and not single_rank_mesh:
         log.warning(
-            "CUDA graphs were requested but are disabled: they require dp_shard_size * cp_size * cfgp_size == 1 "
-            f"(resolved dp_shard_size={dp_shard_size}, cp_size={cp_size}, cfgp_size={cfgp_size}); "
+            "CUDA graphs were requested but are disabled: they require dp_shard_size * cp_size * cfgp_size * ep_size == 1 "
+            f"(resolved dp_shard_size={dp_shard_size}, cp_size={cp_size}, cfgp_size={cfgp_size}, ep_size={ep_size}); "
             "the run proceeds without CUDA graphs, as the original setup did silently."
         )
-    return apply_triton_ptxas_compile_fallback(
-        CompileConfig(
-            enabled=use_torch_compile,
-            use_cuda_graphs=use_cuda_graphs and single_rank_mesh,
-            cuda_graph_scope=cuda_graph_scope,
-            compiled_region=compiled_region,
-            compile_dynamic=compile_dynamic,
-            ar_post_saturation_mode=ar_post_saturation_mode,
-        )
+    config = CompileConfig(
+        enabled=use_torch_compile,
+        use_cuda_graphs=use_cuda_graphs and single_rank_mesh,
+        cuda_graph_scope=cuda_graph_scope,
+        compiled_region=compiled_region,
+        compile_dynamic=compile_dynamic,
+        ar_post_saturation_mode=ar_post_saturation_mode,
     )
+    if device is None:
+        return config
+    return apply_triton_ptxas_compile_fallback(config, device=device)
 
 
 def apply_original_compiler_settings() -> None:

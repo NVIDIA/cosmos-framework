@@ -36,7 +36,7 @@ the invalidated lane, then a full sync of the SAME version, with no further opti
 must change that lane's worker pid and restore serving. `--assert` turns FAIL into a
 non-zero exit; the JSON report under `--out-root` is the deliverable either way.
 
-Run inside the Ray cluster (see `operator-provided multinode documentation` for the launcher) with `GR00T_DIT_SDPA_MODE=math`; the
+Run inside the Ray cluster (see `docs/howto/multinode.md` for the launcher) with `GR00T_DIT_SDPA_MODE=math`; the
 driver itself hosts the reference/serving/native models of the gate on its own GPU 0.
 """
 

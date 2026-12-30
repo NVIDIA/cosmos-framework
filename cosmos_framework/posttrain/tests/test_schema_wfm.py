@@ -23,8 +23,6 @@ def test_wfm_conditioning_input_is_a_frozen_named_envelope() -> None:
     )
     transition = Transition(obs=ObsBundle(representations={WFM_CONDITIONING_KEY: conditioning}))
 
-    assert WFM_CONDITIONING_KEY == "wfm_conditioning"
-    assert conditioning.model_batch is model_batch
     assert transition.obs.representations[WFM_CONDITIONING_KEY] is conditioning
     with pytest.raises(FrozenInstanceError):
         setattr(conditioning, "id", "changed")

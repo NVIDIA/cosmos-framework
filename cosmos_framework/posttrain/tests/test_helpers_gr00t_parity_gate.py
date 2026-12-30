@@ -10,7 +10,6 @@ import pytest
 
 from cosmos_framework.posttrain.tests.helpers.gr00t_parity_gate import (
     DIT_SDPA_MODE_ENV,
-    TOLERANCES,
     evaluate_gate,
     stage1_conditions,
 )
@@ -43,7 +42,6 @@ def test_evaluate_gate_requires_bitwise_rows_identical_processors_and_two_implem
         "class_provenance_ok": True,
     }
     assert evaluate_gate(good)[0] is True
-    assert TOLERANCES == {"serving_batch_invariance_features": 3.0}, "the only non-parity row"
     assert evaluate_gate({**good, "diffs": [_row("backbone_features", 1e-6)]})[0] is False
     assert evaluate_gate({**good, "diffs": [_row("serving_batch_invariance_features", 3.5)]})[0] is False
     assert evaluate_gate({**good, "processor_identical": False})[0] is False

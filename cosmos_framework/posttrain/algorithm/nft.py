@@ -25,6 +25,7 @@ import torch
 
 from cosmos_framework.posttrain.algorithm.annotators.advantage import require_advantages
 from cosmos_framework.posttrain.algorithm.primitives.objective import MetricAdapter, Objective, Reduction
+from cosmos_framework.posttrain.config.nft_batch import NFTBatchPlan
 from cosmos_framework.posttrain.model.protocol import FlowCondition, FlowConditionMask, OnlineFlowPolicy
 from cosmos_framework.posttrain.schema import WFM_CONDITIONING_KEY, Trajectory, WFMConditioningInput
 from cosmos_framework.posttrain.utils.dist import raise_if_any_rank_failed, run_rank_converged
@@ -45,8 +46,11 @@ class NFTObjectiveConfig:
     r_map: Literal["linear", "sigmoid"] = "linear"
     r_tau: float = 0.5
     uniform_timestep: bool = False
+    loss_type: Literal["adaptive", "velocity"] = "adaptive"
 
     def __post_init__(self) -> None:
+        if self.loss_type not in ("adaptive", "velocity"):
+            raise ValueError("NFT loss_type must be adaptive or velocity")
         if not isfinite(self.beta) or self.beta <= 0:
             raise ValueError(f"nft beta must be finite and > 0, got {self.beta}")
         if not isfinite(self.kl_beta) or self.kl_beta < 0:
@@ -116,6 +120,7 @@ def nft_loss_terms(
     v_ref: torch.Tensor | None,
     advantages: torch.Tensor,
     config: NFTObjectiveConfig,
+    target_velocity: torch.Tensor | None = None,  # [B,...]
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Evaluate NFT with moving-old direction and an optional frozen-reference KL anchor."""
     if x0.ndim < 2:
@@ -137,20 +142,30 @@ def nft_loss_terms(
         raise ValueError(f"t_effective shape {tuple(t_effective.shape)} is not broadcastable to {expected}") from error
 
     old = v_old.detach()  # [B,...]
-    r = optimality_weight(advantages, config).to(device=x0.device, dtype=x0.dtype)  # [B]
+    r_dtype = torch.float32 if config.loss_type == "velocity" else x0.dtype
+    r = optimality_weight(advantages, config).to(device=x0.device, dtype=r_dtype)  # [B]
     reduce_dims = tuple(range(1, x0.ndim))
     v_positive = config.beta * v_policy + (1.0 - config.beta) * old  # [B,...]
     v_negative = (1.0 + config.beta) * old - config.beta * v_policy  # [B,...]
-    x0_positive = x_t - t_effective * v_positive  # [B,...]
-    x0_negative = x_t - t_effective * v_negative  # [B,...]
-    positive_residual = x0_positive - x0  # [B,...]
-    negative_residual = x0_negative - x0  # [B,...]
-    with torch.no_grad():
-        positive_weight = positive_residual.abs().mean(dim=reduce_dims, keepdim=True).clamp_min(1e-5)  # [B,1,...]
-        negative_weight = negative_residual.abs().mean(dim=reduce_dims, keepdim=True).clamp_min(1e-5)  # [B,1,...]
-    positive_error = (positive_residual.square() / positive_weight).mean(dim=reduce_dims)  # [B]
-    negative_error = (negative_residual.square() / negative_weight).mean(dim=reduce_dims)  # [B]
-    policy_per_sample = (r * positive_error + (1.0 - r) * negative_error) / config.beta  # [B]
+    if config.loss_type == "velocity":
+        if target_velocity is None or tuple(target_velocity.shape) != expected:
+            raise ValueError("velocity NFT requires the actual RF target with the latent shape")
+        positive_error = (v_positive - target_velocity).square().mean(dim=reduce_dims)  # [B]
+        negative_error = (v_negative - target_velocity).square().mean(dim=reduce_dims)  # [B]
+        # Equal forward values with detached-policy old still have different gradients.
+        # Replacing these branches by ordinary MSE would discard the reward signal.
+        policy_per_sample = r * positive_error + (1.0 - r) * negative_error  # [B]
+    else:
+        x0_positive = x_t - t_effective * v_positive  # [B,...]
+        x0_negative = x_t - t_effective * v_negative  # [B,...]
+        positive_residual = x0_positive - x0  # [B,...]
+        negative_residual = x0_negative - x0  # [B,...]
+        with torch.no_grad():
+            positive_weight = positive_residual.abs().mean(dim=reduce_dims, keepdim=True).clamp_min(1e-5)  # [B,1,...]
+            negative_weight = negative_residual.abs().mean(dim=reduce_dims, keepdim=True).clamp_min(1e-5)  # [B,1,...]
+        positive_error = (positive_residual.square() / positive_weight).mean(dim=reduce_dims)  # [B]
+        negative_error = (negative_residual.square() / negative_weight).mean(dim=reduce_dims)  # [B]
+        policy_per_sample = (r * positive_error + (1.0 - r) * negative_error) / config.beta  # [B]
     policy_loss = policy_per_sample.mean() * config.policy_loss_scale  # []
     if v_ref is None or config.kl_beta == 0:
         kl_loss = policy_loss.new_zeros(())  # []
@@ -317,6 +332,7 @@ def nft_objective(
             v_ref=predictions.v_ref,
             advantages=advantages,
             config=config,
+            target_velocity=predictions.target_velocity,
         )
         reward_values = [trajectory.final_reward for trajectory in trajectories]
         if all(value is not None for value in reward_values):
@@ -331,13 +347,20 @@ def nft_objective(
     return run_rank_converged(finalize, "NFT objective finalization")
 
 
-def make_objective(config: NFTObjectiveConfig) -> Objective:
+def make_objective(config: NFTObjectiveConfig, *, batch_plan: NFTBatchPlan | None = None) -> Objective:
     """Bind NFT to the generic diffusion-trainer objective contract."""
 
     def objective(
         model: OnlineFlowPolicy, trajectories: list[Trajectory]
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        return nft_objective(model, trajectories, config)
+        if batch_plan is None:
+            return nft_objective(model, trajectories, config)
+        scale = batch_plan.mean_reduction_scale(len(trajectories))
+        loss, metrics = nft_objective(model, trajectories, config)
+        # Metrics remain ordinary per-sample means; only backward compensates for
+        # MEAN reduction's division by the number of calls in the update window.
+        metrics["nft_sample_count"] = loss.new_tensor(len(trajectories))  # []
+        return loss * scale, metrics  # []
 
     metric_adapter = MetricAdapter(
         internal_prefix="nft_",
@@ -351,8 +374,27 @@ def make_objective(config: NFTObjectiveConfig) -> Objective:
             "nft_positive_error": "positive_error",
             "nft_negative_error": "negative_error",
             "nft_reward_mean": "reward_mean",
+            **({"nft_sample_count": "sample_count"} if batch_plan is not None else {}),
         },
         phases=frozenset({"train"}),
+        weighted_by=(
+            {
+                name: "nft_sample_count"
+                for name in (
+                    "nft_loss",
+                    "nft_policy_loss",
+                    "nft_kl_loss",
+                    "nft_advantage_mean",
+                    "nft_r_mean",
+                    "nft_r_second_moment",
+                    "nft_positive_error",
+                    "nft_negative_error",
+                    "nft_reward_mean",
+                )
+            }
+            if batch_plan is not None
+            else {}
+        ),
     )
     return Objective(
         objective,
@@ -368,5 +410,7 @@ def make_objective(config: NFTObjectiveConfig) -> Objective:
             "r_map": config.r_map,
             "r_tau": config.r_tau,
             "uniform_timestep": config.uniform_timestep,
+            **({"loss_type": config.loss_type} if config.loss_type != "adaptive" else {}),
+            **({"batch_plan": batch_plan.identity()} if batch_plan is not None else {}),
         },
     )

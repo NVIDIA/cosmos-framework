@@ -164,7 +164,7 @@ model:
         _type: projects.cosmos3.cosmos3.configs.base.defaults.reasoner.PretrainedWeightsConfig
         backbone_path: s3://bucket/cosmos3/pretrained/huggingface/Cosmos-Reason/Cosmos3-Super-Reasoner-b6df0d1/
         checkpoint_format: null
-        credentials_path: credentials/gcp_checkpoint.secret
+        credentials_path: credentials/<credential>.secret
         enable_gcs_patch_in_boto3: true
         enabled: true
       qk_norm: false

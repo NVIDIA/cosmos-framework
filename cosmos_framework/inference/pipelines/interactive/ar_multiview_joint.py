@@ -70,7 +70,7 @@ def sample_joint_ar(
     """Generate both joint transfer targets with replay or persistent clean K/V.
 
     This reference path recomputes a complete causal prefix per chunk. It
-    can instead use current-chunk-only maskless execution when
+    can instead use current-chunk-only cuDNN replay execution when
     joint_ar_use_persistent_kv is enabled. It preserves the RGB-only sampler and supports the
     serial-CFG, context-parallel inference configuration.
     """
@@ -137,8 +137,7 @@ def sample_joint_ar(
     # Rank-local VAE encoding can differ even with identical pixels and seeds.
     # CP shards must read one canonical set of controls and conditioned targets
     # before the initial pack and every subsequent clean/noisy replay.
-    # Keep the existing Flex inference input behavior unchanged.
-    if pipeline._get_teacher_forcing_kv_implementation() == "multiview_maskless_kv":
+    if pipeline._get_teacher_forcing_kv_implementation() == "multiview_flex_kv":
         context_parallel_broadcast_tensor_list(data.x0_tokens_vision, pipeline.parallel_dims)  # each [1,Cv,V*Tv,Hv,Wv]
         context_parallel_broadcast_tensor_list(data.x0_tokens_lidar, pipeline.parallel_dims)  # each [1,Cl,Tl,Hl,Wl]
 

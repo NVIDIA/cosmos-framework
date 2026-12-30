@@ -10,12 +10,12 @@ import pickle
 import uuid
 from dataclasses import replace
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from cosmos_framework.posttrain.embodied.embodiment import EmbodimentMap, register_embodiment
 from cosmos_framework.posttrain.embodied.sim import PROTOCOL_VERSION, SimCapabilities, SimProtocolError
+from cosmos_framework.posttrain.embodied.sims.libero.interface import LIBERO_SIM
 from cosmos_framework.posttrain.embodied.sims.libero.protocol import (
     DEFAULT_EXECUTION_PROFILE,
     HASH_POLICY_REPLICA_ENV_SEEDS,
@@ -28,17 +28,11 @@ from cosmos_framework.posttrain.embodied.sims.libero.protocol import (
     libero_seed,
     runtime_packages,
 )
+from cosmos_framework.posttrain.embodied.unit import WorkUnit
 from cosmos_framework.posttrain.embodied.window import ChunkResult
 
-register_embodiment(
-    EmbodimentMap(
-        name="libero_sim",
-        cameras={"image": "image", "wrist_image": "wrist_image"},
-        proprio_key="state",
-        action_dim=7,
-        state_dim=8,
-    )
-)
+if TYPE_CHECKING:
+    from cosmos_framework.posttrain.embodied.sims.libero.episodes import LiberoEpisodeSession
 
 
 class LiberoSimulator:
@@ -59,7 +53,7 @@ class LiberoSimulator:
         emit_extrinsics: bool = False,
         execution_profile: str = DEFAULT_EXECUTION_PROFILE,
     ) -> None:
-        if embodiment != "libero_sim" or emit_extrinsics:
+        if embodiment != LIBERO_SIM.name or emit_extrinsics:
             raise ValueError("LIBERO requires libero_sim and emit_extrinsics=False")
         if suite not in LIBERO_SUITES or n_lanes < 1:
             raise ValueError("LIBERO requires a supported suite and positive n_lanes")
@@ -73,6 +67,8 @@ class LiberoSimulator:
         if self._train is not None and (self._train.split != "train" or self._train.suite != suite):
             raise ValueError("LIBERO train_manifest must declare the requested suite and train split")
         self._session: LiberoChunkSession | None = None
+        self._episode_session: LiberoEpisodeSession | None = None
+        self._generation: int = 0
         # Construction is the actual simulator binding boundary, including direct
         # entrypoint launches that do not use the standalone allocation preflight.
         self.probe()
@@ -125,6 +121,8 @@ class LiberoSimulator:
                 raise RuntimeError(f"RLinf LIBERO source differs: {name}")
 
     def open_window(self, version: int) -> LiberoChunkSession:
+        if self._episode_session is not None:
+            raise SimProtocolError("training must use a separate simulator from episode evaluation")
         if self._session is None:
             seed = self.seed + version * 8 + self.lane_offset
             if self._protocol.seed_derivation == HASH_POLICY_REPLICA_ENV_SEEDS:
@@ -142,6 +140,17 @@ class LiberoSimulator:
                 execution_profile=self.execution_profile,
             )
         return self._session
+
+    def open(self, unit: WorkUnit) -> LiberoEpisodeSession:
+        from cosmos_framework.posttrain.embodied.sims.libero.episodes import LiberoEpisodeSession
+
+        if self._session is not None:
+            raise SimProtocolError("episode evaluation must use a separate simulator from training")
+        if self._episode_session is not None:
+            self._episode_session.close()
+        self._generation += 1
+        self._episode_session = LiberoEpisodeSession(self, unit, generation=self._generation)
+        return self._episode_session
 
     def open_evaluation(self, case: dict[str, int | str], seed: int) -> LiberoChunkSession:
         selected = LiberoCase(**case)
@@ -172,6 +181,9 @@ class LiberoSimulator:
         return os.environ.get("CUDA_VISIBLE_DEVICES")
 
     def close(self) -> None:
+        if self._episode_session is not None:
+            self._episode_session.close()
+            self._episode_session = None
         if self._session is not None:
             self._session.close()
             self._session = None
@@ -301,6 +313,8 @@ class LiberoChunkSession:
         env = self._envs[lane]
         if self._protocol.seed_derivation == HASH_POLICY_REPLICA_ENV_SEEDS:
             env.seed(self._seed * self.n_lanes + lane)
+        elif self._protocol.seed_derivation == "benchmark-seed":
+            env.seed(self._seed)
         else:
             env.seed(int(self._rng.integers(2**31)))
         env.reset()
@@ -390,12 +404,25 @@ class LiberoChunkSession:
         return result
 
     def step_chunk(self, actions: list[np.ndarray]) -> list[ChunkResult]:
+        return self._step_actions(actions, self.execution_horizon)
+
+    def step_control(self, actions: list[np.ndarray]) -> list[ChunkResult]:
+        """Execute exactly one native control step for episode evaluation.
+
+        Reset and task completion belong to the episode session on this path. Training
+        continues to call step_chunk with its original horizon and reset behavior.
+        """
+        if self._auto_reset:
+            raise SimProtocolError("step_control requires auto_reset=False")
+        return self._step_actions([np.asarray(action)[None, :] for action in actions], 1)
+
+    def _step_actions(self, actions: list[np.ndarray], horizon: int) -> list[ChunkResult]:
         self._require_open()
         if len(actions) != self.n_lanes:
             raise ValueError("LIBERO action count differs from the lane count")
         for lane, action in enumerate(actions):
-            if action.shape != (self.execution_horizon, 7) or not np.isfinite(action).all():
-                raise ValueError(f"LIBERO actions[{lane}] requires finite [{self.execution_horizon},7]")
+            if action.shape != (horizon, 7) or not np.isfinite(action).all():
+                raise ValueError(f"LIBERO actions[{lane}] requires finite [{horizon},7]")
         if self._vector is not None:
             try:
                 return self._parallel_chunk(actions)
@@ -409,6 +436,9 @@ class LiberoChunkSession:
             executed = action.copy()
             if self._protocol.action_transform == "binary-inverted-gripper":
                 executed[:, -1] = -np.sign(2 * executed[:, -1] - 1)
+            elif self._protocol.action_transform == "continuous-inverted-gripper":
+                # Match the public Cosmos client; apply the gripper mapping only here.
+                executed[:, -1] = -np.clip(2 * executed[:, -1] - 1, -1, 1)
             for control in executed:
                 raw, raw_reward, success, _ = self._envs[lane].step(control)
                 if self.suite == "libero_10":
@@ -475,16 +505,17 @@ class LiberoChunkSession:
 
     def _parallel_chunk(self, actions: list[np.ndarray]) -> list[ChunkResult]:
         executed = np.stack(actions)
+        horizon = executed.shape[1]
         rewards = [[] for _ in actions]
         terminations = [[] for _ in actions]
         truncations = [[] for _ in actions]
         rendering_disabled = False
         try:
-            if self._protocol.last_control_render and self.execution_horizon > 1:
+            if self._protocol.last_control_render and horizon > 1:
                 self._vector.cameras(False)
                 rendering_disabled = True
-            for control in range(self.execution_horizon):
-                if self._protocol.last_control_render and control == self.execution_horizon - 1:
+            for control in range(horizon):
+                if self._protocol.last_control_render and control == horizon - 1:
                     self._vector.cameras(True)
                     rendering_disabled = False
                 raw, native_rewards, native_done, _ = self._vector.step(executed[:, control])

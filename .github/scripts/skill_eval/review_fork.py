@@ -16,6 +16,7 @@ import re
 import sys
 from pathlib import Path
 
+SKILL_GROUPS = ("inference", "optimizations")
 SHA = re.compile(r"[0-9a-f]{40}")
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 MAX_CONFIG = 256 * 1024
@@ -102,7 +103,14 @@ def review(repo, number, sha, skills_dir):
         raise ValueError
     initial = snapshot(repo, number, sha)
     changed = initial[2]
-    pattern = re.compile(re.escape(skills_dir) + r"/[^/]+/eval/eval\.config")
+    groups = "|".join(map(re.escape, SKILL_GROUPS))
+    prefix = f"(?:(?:{groups})/)?" if skills_dir == ".agents/skills" else ""
+    pattern = re.compile(re.escape(skills_dir) + "/" + prefix + r"[^/]+/eval/eval\.config")
+    reserved = (
+        re.compile(re.escape(skills_dir) + f"/(?:{groups})/(?:(?:{groups})/)?(?:SKILL\\.md|eval(?:/.*|$))")
+        if skills_dir == ".agents/skills"
+        else None
+    )
     paths = set()
     configs = removed = 0
     counts = []
@@ -117,6 +125,8 @@ def review(repo, number, sha, skills_dir):
             paths.add(path)
             if file["status"] == "renamed" and pattern.fullmatch(file["previous_filename"]):
                 removed += 1
+            if reserved and file["status"] != "removed" and reserved.fullmatch(path):
+                raise ValueError
             if not pattern.fullmatch(path):
                 continue
             if file["status"] == "removed":

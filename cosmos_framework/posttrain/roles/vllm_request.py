@@ -21,8 +21,8 @@ def vllm_request_media_identity(
     """Project one vLLM request's ordered media semantics into finite JSON.
 
     Qwen image requests carry packer-computed content UUIDs, so an image without an ordered UUID is
-    rejected before TP ranks enter the engine. Existing video requests do not yet expose content
-    UUIDs. A TP1 caller may keep that legacy path cardinality-only; collective-bearing callers set
+    rejected before TP ranks enter the engine. Frozen CFR frame manifests also expose video UUIDs;
+    opaque video requests do not. A TP1 caller may keep that legacy path cardinality-only; collective-bearing callers set
     ``require_all_content_uuids`` so every modality fails before vLLM unless it has ordered UUIDs.
     """
     media = request.get("multi_modal_data", {})
@@ -81,3 +81,37 @@ def vllm_request_media_identity(
         },
         context=f"{context} media identity",
     )
+
+
+def pretokenize_validation_request(shaped: Any, tokenizer: Any) -> dict[str, Any]:
+    """Bind the recipe tokenizer to the unexpanded validation prefix, preserving vLLM media inputs."""
+    if isinstance(shaped, str):
+        request: dict[str, Any] = {}
+        prompt: str | None = shaped
+        raw_prompt_token_ids: Any = None
+    elif isinstance(shaped, Mapping):
+        request = dict(shaped)
+        prompt_value = request.get("prompt")
+        raw_prompt_token_ids = request.get("prompt_token_ids")
+        if (prompt_value is None) == (raw_prompt_token_ids is None):
+            raise RuntimeError("vLLM validation request must carry exactly one of prompt or prompt_token_ids")
+        if prompt_value is not None and not isinstance(prompt_value, str):
+            raise TypeError(f"vLLM validation prompt must be a string, got {type(prompt_value).__name__}")
+        prompt = prompt_value
+    else:
+        raise TypeError(f"vLLM validation request must be str or mapping, got {type(shaped).__name__}")
+
+    request.pop("prompt", None)
+    if prompt is not None:
+        encoded = tokenizer(prompt, add_special_tokens=True)
+        raw_prompt_token_ids = encoded.input_ids if hasattr(encoded, "input_ids") else encoded["input_ids"]
+    if isinstance(raw_prompt_token_ids, (str, bytes)):
+        raise TypeError("vLLM validation prompt_token_ids must be an integer sequence")
+    try:
+        prompt_token_ids = [int(token_id) for token_id in raw_prompt_token_ids]
+    except (TypeError, ValueError) as error:
+        raise TypeError("vLLM validation prompt_token_ids must be an integer sequence") from error
+    if not prompt_token_ids:
+        raise ValueError("vLLM validation prompt_token_ids must not be empty")
+    request["prompt_token_ids"] = prompt_token_ids
+    return request

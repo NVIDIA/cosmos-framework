@@ -37,8 +37,11 @@ def make_config() -> PosttrainPPOConfig:
     config.rollout.max_tokens = 64
     config.rollout.seed = 42
 
-    config.rl.master_dtype = "bfloat16"
+    # Torch AdamW requires FP32 parameter/master storage so low-LR updates do not round to zero.
+    config.rl.master_dtype = "float32"
     config.rl.param_dtype = "bfloat16"
+    # Single-rank reference and critic roles have no FSDP wrapper to cast the FP32 parameters.
+    config.rl.mixed_precision_mode = "autocast"
     config.rl.reduce_dtype = "float32"
     config.rl.transfer_dtype = "bfloat16"
     config.rl.prompts_per_iteration = 4

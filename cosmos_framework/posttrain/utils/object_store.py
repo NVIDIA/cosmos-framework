@@ -34,7 +34,7 @@ would pull the posttrain package `__init__` → torch):
 
     # preserve an expiring checkpoint (experiments bucket has 2-MONTH retention)
     python3 cosmos_framework/posttrain/utils/object_store.py copy \
-        s3://<checkpoint-experiments-bucket>/<path> s3://<checkpoint-bucket>/<path>
+        s3://bucket/<path> s3://bucket/<path>
 
 Credentials default to `credentials/<credential>.secret` (repo-standard JSON with
 aws_access_key_id / aws_secret_access_key / endpoint_url / region_name).
@@ -47,12 +47,15 @@ import hashlib
 import hmac
 import json
 import os
+import random
 import re
+import ssl
 import tempfile
+import time
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 
@@ -67,6 +70,33 @@ except ModuleNotFoundError:  # run BY FILE PATH without PYTHONPATH: bootstrap th
 
 _GCS_S3_ENDPOINT = "storage.googleapis.com"
 DEFAULT_CREDENTIALS = "credentials/<credential>.secret"
+
+#: GCS's S3-interop endpoint throttles with HTTP 429 and error code ``429``, which botocore's retry
+#: modes do not classify as throttling (they match ``SlowDown`` and friends, and statuses
+#: 500/502/503/504), so one 429 surfaced to the caller. Retried here with full-jitter backoff.
+THROTTLE_CODES = frozenset({"429", "TooManyRequests"})
+THROTTLE_ATTEMPTS = 10
+THROTTLE_BACKOFF_S = (2.0, 60.0)
+
+
+def _throttle_delay(attempts: int) -> float:
+    base, cap = THROTTLE_BACKOFF_S
+    return random.uniform(0.0, min(cap, base * 2 ** (attempts - 1)))
+
+
+def _retry_throttled(response: Any = None, attempts: int = 1, **_: Any) -> float | None:
+    """botocore ``needs-retry`` handler: a delay for a throttled response, else ``None``.
+
+    botocore takes the first non-``None`` handler answer and its own handler answers ``None`` for
+    these responses, so this only adds the throttle case and never overrides a retry it chose.
+    """
+    if response is None or attempts >= THROTTLE_ATTEMPTS:
+        return None
+    http, parsed = response
+    code = str((parsed or {}).get("Error", {}).get("Code", ""))
+    if getattr(http, "status_code", None) != 429 and code not in THROTTLE_CODES:
+        return None
+    return _throttle_delay(attempts)
 
 
 def build_s3_config(endpoint_url: str | None):
@@ -108,10 +138,12 @@ def build_s3_client(credentials: str = DEFAULT_CREDENTIALS) -> Any:
     # (HTTP 400 "Invalid argument") to any request that carries an ``x-goog-*`` header next to the
     # ``x-amz-*``/AWS-signed ones botocore always sends, so translating ``If-None-Match`` into
     # ``x-goog-if-generation-match`` made EVERY conditional PutObject fail (verified live against
-    # <checkpoint-experiments-bucket> with botocore 1.42; the trainer logged it only as a
+    # bucket with botocore 1.42; the trainer logged it only as a
     # rank-0 warning inside a Ray actor). Bulk objects stay on this boto3 client; the two small
     # write-once objects use a separately GOOG4-HMAC-signed XML request below.
-    return boto3.client("s3", config=build_s3_config(cred.get("endpoint_url")), **cred)
+    client = boto3.client("s3", config=build_s3_config(cred.get("endpoint_url")), **cred)
+    client.meta.events.register("needs-retry.s3", _retry_throttled)
+    return client
 
 
 def _gcs_v4_request(
@@ -193,18 +225,37 @@ def _gcs_xml_put_if_absent(
     body: bytes,
     metadata: Mapping[str, str],
 ) -> str:
-    """Atomically create one GCS XML object from HMAC credentials, or raise FileExistsError."""
-    request = _gcs_v4_request(credentials, bucket, key, body, metadata)
-    try:
-        with urlopen(request, timeout=60) as response:
-            status = int(getattr(response, "status", response.getcode()))
-    except HTTPError as error:
-        if error.code in (409, 412):
-            raise FileExistsError(
-                f"refusing to overwrite committed object-store artifact: s3://{bucket}/{key} "
-                f"(GCS refused the generation-zero create: HTTP {error.code})"
+    """Atomically create a GCS XML object, with bounded retries for transient HTTP/network failures."""
+    attempt = 1
+    while True:
+        # Signed per attempt: the signature binds the request time.
+        request = _gcs_v4_request(credentials, bucket, key, body, metadata)
+        try:
+            with urlopen(request, timeout=60) as response:
+                status = int(getattr(response, "status", response.getcode()))
+            break
+        except HTTPError as error:
+            # Generation-zero creation never overwrites, so a retry is safe; but when a failed response
+            # hid a successful write, the retry sees 412 and raises FileExistsError for this caller's
+            # own object. Callers must read back and compare, not treat FileExistsError as lost ownership.
+            if error.code in (429, 500, 502, 503, 504) and attempt < THROTTLE_ATTEMPTS:
+                time.sleep(_throttle_delay(attempt))
+                attempt += 1
+                continue
+            if error.code in (409, 412):
+                raise FileExistsError(
+                    f"refusing to overwrite committed object-store artifact: s3://{bucket}/{key} "
+                    f"(GCS refused the generation-zero create: HTTP {error.code})"
+                ) from error
+            raise RuntimeError(
+                f"GCS atomic object creation failed for s3://{bucket}/{key}: HTTP {error.code}"
             ) from error
-        raise RuntimeError(f"GCS atomic object creation failed for s3://{bucket}/{key}: HTTP {error.code}") from error
+        except (TimeoutError, ConnectionError, ssl.SSLEOFError, URLError) as error:
+            cause = error.reason if isinstance(error, URLError) else error
+            if not isinstance(cause, (TimeoutError, ConnectionError, ssl.SSLEOFError)) or attempt >= THROTTLE_ATTEMPTS:
+                raise
+            time.sleep(_throttle_delay(attempt))
+            attempt += 1
     if not 200 <= status < 300:
         raise RuntimeError(f"GCS atomic object creation failed for s3://{bucket}/{key}: HTTP {status}")
     return "conditional"
@@ -292,6 +343,18 @@ def _require_missing_object(client: Any, bucket: str, key: str) -> None:
     raise FileExistsError(f"refusing to overwrite committed object-store artifact: s3://{bucket}/{key}")
 
 
+def _delete_object_if_present(client: Any, bucket: str, key: str) -> None:
+    """Invalidate authority even when GCS reports an already-absent object as an error."""
+    from botocore.exceptions import ClientError
+
+    try:
+        client.delete_object(Bucket=bucket, Key=key)
+    except ClientError as error:
+        if str(error.response.get("Error", {}).get("Code", "")) in ("404", "NoSuchKey", "NotFound"):
+            return
+        raise
+
+
 def put_object_write_once(
     client: Any,
     bucket: str,
@@ -314,12 +377,35 @@ def put_object_write_once(
     conditional primitive is unavailable, the write is refused: HEAD followed by an unconditional
     PUT cannot provide this contract. Returns ``"conditional"``. The file is read whole into
     memory, so this is for commit objects, never payloads.
+
+    Transient failures (throttling, 5xx, connection/TLS errors) are retried, here for GCS and by
+    botocore for S3. A retried write whose first attempt succeeded unseen raises
+    ``FileExistsError`` although this caller created the object, so ``FileExistsError`` means "an
+    object exists", not "another writer won"; callers that need ownership must compare the stored bytes.
+    """
+    with open(path, "rb") as handle:
+        return put_bytes_write_once(client, bucket, key, handle.read(), metadata, credentials=credentials)
+
+
+def put_bytes_write_once(
+    client: Any,
+    bucket: str,
+    key: str,
+    body: bytes,
+    metadata: Mapping[str, str] | None = None,
+    *,
+    credentials: str | None = None,
+    check_absent: bool = True,
+) -> str:
+    """:func:`put_object_write_once` for an in-memory body.
+
+    ``check_absent=False`` skips the HEAD guard and leaves exclusion to the store's precondition
+    alone, so a caller can prove the store enforces it.
     """
     from botocore.exceptions import ClientError, ParamValidationError
 
-    _require_missing_object(client, bucket, key)
-    with open(path, "rb") as handle:
-        body = handle.read()
+    if check_absent:
+        _require_missing_object(client, bucket, key)
     metadata_dict = {str(name): str(value) for name, value in (metadata or {}).items()}
     client_endpoint = str(getattr(getattr(client, "meta", None), "endpoint_url", "") or "")
     client_host = urlsplit(client_endpoint).hostname
@@ -612,10 +698,10 @@ def upload_prefix_transactional(
 
     if invalidate_before_publish:
         # Remove authority first, then every complete-looking index, before any bulk object changes.
-        # Deletion failures propagate rather than publishing into a still-authoritative prefix.
-        client.delete_object(Bucket=bucket, Key=commit_key)
+        # Already-absent objects are invalidated; other failures must stop replacement.
+        _delete_object_if_present(client, bucket, commit_key)
         for relative in last:
-            client.delete_object(Bucket=bucket, Key=dst_prefix.rstrip("/") + "/" + relative)
+            _delete_object_if_present(client, bucket, dst_prefix.rstrip("/") + "/" + relative)
 
     def _upload_one(relative: str) -> str:
         path = sources[relative]
@@ -710,13 +796,14 @@ def upload_prefix(
     write_once_commit: str | None = None,
     object_metadata: Mapping[str, Mapping[str, str]] | None = None,
     verify_sha256: bool = False,
+    overwrite: bool = False,
 ) -> int:
     """Thread a local directory-tree upload to ``s3://bucket/dst_prefix``.
 
-    Ordinary uploads skip same-size objects and are safe to rerun. Files remain seekable, avoiding
-    the GCS streaming-signature limitation. ``relative_paths`` restricts the upload to an explicit
-    manifest-backed inventory. ``write_once_commit`` names its commit file and instead requires that
-    remote object to be absent, force-uploads every payload, then creates the commit last through
+    Ordinary uploads skip same-size objects and are safe to rerun; ``overwrite`` uploads every file.
+    Files remain seekable, avoiding the GCS streaming-signature limitation. ``relative_paths`` restricts the
+    upload to an explicit manifest-backed inventory. ``write_once_commit`` names its commit file and instead
+    requires that remote object to be absent, force-uploads every payload, then creates the commit last through
     ``put_object_write_once`` (a conditional create-if-absent put, never an overwrite): a commit that
     another writer landed in between raises ``FileExistsError`` and the payloads it force-uploaded
     are left as an uncommitted prefix. Callers that release local bytes must re-read the prefix after
@@ -780,7 +867,7 @@ def upload_prefix(
         return "ok"
 
     with concurrent.futures.ThreadPoolExecutor(workers) as ex:
-        res = list(ex.map(lambda item: up(item, force=normalized_commit is not None), payload_files))
+        res = list(ex.map(lambda item: up(item, force=overwrite or normalized_commit is not None), payload_files))
     if commit_items:
         res.append(up(commit_items[0], commit=True))
     logger.info(f"upload done: {res.count('ok')} uploaded, {res.count('skip')} skipped / {len(files)}")
@@ -827,11 +914,15 @@ def copy_prefix(
     return res.count("ok")
 
 
-def _parse_s3_url(url: str) -> tuple[str, str]:
+def parse_s3_url(url: str) -> tuple[str, str]:
+    """``s3://bucket/prefix`` -> ``(bucket, prefix)``."""
     if not url.startswith("s3://"):
         raise ValueError(f"expected s3://bucket/prefix, got {url!r}")
     bucket, _, prefix = url[len("s3://") :].partition("/")
     return bucket, prefix
+
+
+_parse_s3_url = parse_s3_url
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -843,7 +934,7 @@ def main(argv: list[str] | None = None) -> None:
     d.add_argument("src"), d.add_argument("dst")
     u = sub.add_parser("upload", help="upload a local dir to s3://bucket/prefix")
     u.add_argument("src"), u.add_argument("dst")
-    c = sub.add_parser("copy", help="copy s3://src/prefix to s3://dst/prefix via local staging")
+    c = sub.add_parser("copy", help="copy s3://bucket/src to s3://bucket/dst via local staging")
     c.add_argument("src"), c.add_argument("dst")
     c.add_argument("--stage-dir", default=None, help="staging dir (default $TMPDIR)")
     for sp in (d, u, c):

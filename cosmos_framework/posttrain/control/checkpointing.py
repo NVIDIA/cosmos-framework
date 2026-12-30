@@ -6,10 +6,11 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any
 
-from cosmos_framework.posttrain.checkpoint import CheckpointManager
+from cosmos_framework.posttrain.checkpoint.manager import CheckpointManager
 from cosmos_framework.posttrain.control.lifecycle import ControllerLifecycleObserver, ControllerLifecycleObservers
 from cosmos_framework.posttrain.schema.checkpoint import (
     EMERGENCY_CHECKPOINT_PLANS,
@@ -48,6 +49,8 @@ def _drain_checkpoint_finalization(role: Any, *, role_name: str) -> None:
 def finalize_checkpoints_before_teardown(
     units: Mapping[str, Any],
     teardown: Callable[[], None] | None,
+    *,
+    role_io_context: Callable[[str], AbstractContextManager[None]] | None = None,
 ) -> None:
     """Drain every trainer role before teardown without masking an active failure."""
     import sys
@@ -64,7 +67,8 @@ def finalize_checkpoints_before_teardown(
         if not callable(getattr(role, "finalize_checkpoints", None)):
             continue
         try:
-            _drain_checkpoint_finalization(role, role_name=role_name)
+            with role_io_context(role_name) if role_io_context is not None else nullcontext():
+                _drain_checkpoint_finalization(role, role_name=role_name)
         except BaseException as error:  # noqa: BLE001 -- cancellation must not skip teardown or mask an active error
             finalization_errors.append((role_name, error))
             logger.error(f"{role_name} checkpoint finalize failed: {error}")
@@ -125,10 +129,27 @@ def _checkpoint_object_store_prefix(config: Any, configured_prefix: str) -> str:
 
 
 def _checkpoint_store_spec(config: Any, rl: Any) -> dict[str, Any]:
-    """Lower checkpoint-store config and expand only its run-relative default prefix."""
+    """Lower checkpoint-store config and expand only its run-relative default prefix.
+
+    The store follows the trainer backend, not a knob of its own: under ``rl.trainer_backend="framework"`` the
+    local primary layout is written through the framework checkpointer (`checkpoint/store_framework.py`) --
+    same directories, formats, control files and pointer, framework shard writer and markers underneath. The
+    object-store primary already writes through the framework's S3 storage layer on either backend.
+    """
     store = getattr(rl, "checkpoint_store", None)
     backend = getattr(store, "backend", "local")
     if backend == "local":
+        if str(getattr(rl, "trainer_backend", "posttrain")) == "framework":
+            job = getattr(config, "job", None)
+            return {
+                "backend": "framework",
+                "project": str(getattr(job, "project", "") or ""),
+                "group": str(getattr(job, "group", "") or ""),
+                "name": str(getattr(job, "name", "") or ""),
+                # `rl.save_async` keeps its meaning (the save may overlap training); on this store it is the
+                # framework's background shard writer, with the manager's control tail deferred to its receipt.
+                "save_async": bool(getattr(rl, "save_async", False)),
+            }
         return {"backend": "local"}
     configured_prefix = getattr(store, "prefix", "")
     prefix = (
@@ -141,6 +162,7 @@ def _checkpoint_store_spec(config: Any, rl: Any) -> dict[str, Any]:
         "bucket": getattr(store, "bucket", ""),
         "prefix": prefix,
         "credentials": getattr(store, "credentials", ""),
+        "dcp_load_dedup": getattr(store, "dcp_load_dedup", False),
     }
 
 
@@ -312,6 +334,7 @@ class CheckpointLifecycle:
         state_role: str = "policy",
         initial_step: int = 0,
         observer: ControllerLifecycleObserver | None = None,
+        role_io_context: Callable[[str], AbstractContextManager[None]] | None = None,
     ) -> MultiRoleCheckpointCoordinator:
         """Build one atomic boundary coordinator for several trainer roles."""
         return MultiRoleCheckpointCoordinator(
@@ -322,12 +345,18 @@ class CheckpointLifecycle:
             state_role=state_role,
             initial_step=initial_step,
             observer=observer,
+            role_io_context=role_io_context,
         )
 
     @staticmethod
-    def finalize_units(units: Mapping[str, Any], teardown: Callable[[], None] | None = None) -> None:
+    def finalize_units(
+        units: Mapping[str, Any],
+        teardown: Callable[[], None] | None = None,
+        *,
+        role_io_context: Callable[[str], AbstractContextManager[None]] | None = None,
+    ) -> None:
         """Drain checkpoint work before optional process-group teardown."""
-        finalize_checkpoints_before_teardown(units, teardown)
+        finalize_checkpoints_before_teardown(units, teardown, role_io_context=role_io_context)
 
 
 def _run_out_dir(config: Any) -> str:
@@ -389,6 +418,10 @@ class CheckpointCoordinator:
     # component coverage of the step (a validation-only artifact is not "already checkpointed" for the weights).
     _saved_components: dict[int, frozenset[str]] = field(init=False, repr=False, default_factory=dict)
     _observer: ControllerLifecycleObservers = field(init=False, repr=False)
+    # A save whose success is not yet credited: its shards are still in the trainer ranks' background writer (the
+    # framework store with `rl.save_async`), so its control files and pointer are not written. Credited by
+    # `poll_commits` once the trainer ranks report the tail committed; dropped if the write failed.
+    _pending_credit: tuple[int, str] | None = field(init=False, repr=False, default=None)
 
     def __post_init__(self) -> None:
         if isinstance(self.initial_step, bool) or not isinstance(self.initial_step, int) or self.initial_step < 0:
@@ -488,9 +521,73 @@ class CheckpointCoordinator:
         )
         if component_plan.is_full:
             self._latest_resumable_step = max(self._latest_resumable_step, model_step)
-        self._observer.on_checkpoint_save_success(model_step, location=self.last_save_location)
+        # Credit the save when it is durable: immediately for a synchronous store; when a background writer still
+        # holds the shards (the framework store with `save_async`), once the trainer ranks that performed the save
+        # report its control tail committed. This save's prelude on those ranks committed the previous save's tail,
+        # so a credit still pending from it is settled first, in order.
+        self.poll_commits()
+        location = str(self.last_save_location)
+        status = self._policy_commit_status(location)
+        if status == "pending":
+            self._pending_credit = (model_step, location)
+        else:
+            self._settle_credit(model_step, location, status)
         if self.after_save is not None and not window_held:
             self.after_save(model_step)
+
+    # ------------------------------------------------------------ deferred commits on the trainer ranks ----------
+    # The manager that holds a save's deferred control tail is the one the save went through: the trainer's, on the
+    # ranks that wrote the shards. This coordinator's own manager (the loop's lifecycle; the SFT entry builds the
+    # trainer's and the loop's separately) never writes and so never holds a tail, which is why the commit and the
+    # credit below are asked of `policy`, not of `self.manager`.
+
+    def _store_may_defer_writes(self) -> bool:
+        return bool(getattr(self.manager.store, "may_defer_writes", False))
+
+    def _policy_commit_status(self, location: str) -> str:
+        """The trainer ranks' agreed verdict on ``location``; a store that cannot defer committed at the save."""
+        if not self._store_may_defer_writes():
+            return "committed"
+        return str(
+            resolve_identical(
+                self.policy.checkpoint_commit_status(location), operation="policy.checkpoint_commit_status"
+            )
+        )
+
+    def _settle_credit(self, model_step: int, location: str, status: str) -> None:
+        if status == "committed":
+            self._observer.on_checkpoint_save_success(model_step, location=location)
+            return
+        from cosmos_framework.posttrain.utils.log import logger
+
+        logger.error(f"checkpoint {location} (step {model_step}) was not committed ({status}); no success credited")
+
+    def poll_commits(self) -> bool:
+        """Credit a save whose control tail the trainer ranks have committed since the save returned; never blocks.
+
+        The trainer ranks commit a deferred tail from their own step path (`BaseTrainer._poll_checkpoint_writes`),
+        so the loop calls this once per step after the trainer stepped. Returns True when a credit was settled.
+        """
+        if self._pending_credit is None:
+            return False
+        model_step, location = self._pending_credit
+        status = self._policy_commit_status(location)
+        if status == "pending":
+            return False
+        self._pending_credit = None
+        self._settle_credit(model_step, location, status)
+        return True
+
+    def commit_pending(self) -> None:
+        """Make the last save durable on the trainer ranks that performed it, then settle its credit (collective).
+
+        Called before an external-copy staging directory is promoted (its `trainer.pt` must exist by then) and when a
+        run leaves the loop with a save still in flight (the emergency save, the final save), where overlapping the
+        write with training has nothing left to gain.
+        """
+        if self._store_may_defer_writes():
+            resolve_all(self.policy.commit_pending_checkpoint())
+        self.poll_commits()
 
     def save_configured_if_needed(self, model_step: int, *, window_held: bool = False) -> bool:
         """Save the configured cadence/final plan unless this step was already saved."""
@@ -521,12 +618,17 @@ class CheckpointCoordinator:
         artifact is not exact-resume capable; the config docstring states the trade.
         """
         if components == "full":
-            return self.ensure_resumable(model_step)
-        if components == "run":
-            return self._save_run_plan_with_model(model_step)
-        raise ValueError(
-            f"emergency checkpoint components must be one of {list(EMERGENCY_CHECKPOINT_PLANS)}, got {components!r}"
-        )
+            saved = self.ensure_resumable(model_step)
+        elif components == "run":
+            saved = self._save_run_plan_with_model(model_step)
+        else:
+            raise ValueError(
+                f"emergency checkpoint components must be one of {list(EMERGENCY_CHECKPOINT_PLANS)}, got {components!r}"
+            )
+        # The run exits on this save: nothing overlaps a background write any more, and the credit must land before
+        # the observers see the train end.
+        self.commit_pending()
+        return saved
 
     def _save_run_plan_with_model(self, model_step: int) -> bool:
         """Write the run's plan plus the model for ``model_step`` unless this step already holds all of it.
@@ -574,12 +676,12 @@ class CheckpointCoordinator:
         location = self.manager.iteration_location(checkpoint)
         info0(f"persisted validation completion in {location}")
 
-    def _loaded_provenance(self) -> dict[str, int | str]:
+    def _loaded_provenance(self, *, allow_legacy: bool = False) -> dict[str, int | str] | None:
         policy_provenance = resolve_identical(
             self.policy.loaded_checkpoint_provenance(),
             operation="policy.loaded_checkpoint_provenance",
         )
-        if policy_provenance is None:
+        if policy_provenance is None and not allow_legacy:
             raise RuntimeError("external pending resume lacks setup-time checkpoint provenance")
         if self.data is None:
             return policy_provenance
@@ -592,10 +694,19 @@ class CheckpointCoordinator:
         )
         if data_provenance != policy_provenance:
             raise RuntimeError(
-                "DPO data cursor and policy loaded different external checkpoint revisions: "
+                "data cursor and policy loaded different checkpoint revisions: "
                 f"data={data_provenance!r} policy={policy_provenance!r}"
             )
+        if policy_provenance is None:
+            from cosmos_framework.posttrain.utils.log import logger
+
+            logger.warning("legacy checkpoint has no generation identity; source continuation is non-exact")
         return policy_provenance
+
+    def verify_source_restore(self) -> None:
+        """Require every restored source and policy cell to acknowledge the same generation."""
+        if self.data is not None and self.resume_checkpoint is not None:
+            self._loaded_provenance(allow_legacy=True)
 
     def copy_external_pending(self, model_step: int) -> None:
         """Copy an immutable external pending checkpoint into the current run atomically."""
@@ -619,14 +730,23 @@ class CheckpointCoordinator:
         target = os.path.realpath(self.path(model_step))
         if os.path.realpath(source) == target:
             return
-        from cosmos_framework.posttrain.checkpoint import (
-            checkpoint_provenance,
+        from cosmos_framework.posttrain.checkpoint.external_copy import (
             prepare_external_checkpoint_copy,
             promote_external_checkpoint_copy,
         )
+        from cosmos_framework.posttrain.checkpoint.io import component_kind, is_complete_iter_dir
+        from cosmos_framework.posttrain.checkpoint.provenance import checkpoint_provenance
 
         provenance = self._loaded_provenance()
-        if os.path.isdir(target) and checkpoint_provenance(target) == provenance:
+        # Only a complete checkpoint has a provenance to compare (the probe raises on an incomplete directory). An
+        # empty or partial target, the residue of an earlier attempt, is the preparation's decision: an empty one is
+        # staged past and replaced by the promotion, an occupied unrelated one is refused there.
+        if (
+            os.path.isdir(target)
+            and is_complete_iter_dir(target)
+            and component_kind(target, "optim") is not None
+            and checkpoint_provenance(target) == provenance
+        ):
             info0(f"reusing already-loaded external validation-journal successor {target}")
             return
         plan = prepare_external_checkpoint_copy(source, target, expected_provenance=provenance)
@@ -643,6 +763,10 @@ class CheckpointCoordinator:
             publish=False,
             update_latest=False,
         )
+        # Promotion renames the staging directory into place and requires its shards and control files to be
+        # durable; the trainer ranks' background writer may still hold the shards and their manager the control
+        # tail (`trainer.pt`), so the wait is on them, not on this coordinator's idle manager.
+        self.commit_pending()
         promote_external_checkpoint_copy(plan)
         info0(f"atomically promoted external pending checkpoint to {target}")
         if self.after_save is not None:
@@ -687,6 +811,7 @@ class MultiRoleCheckpointCoordinator:
     state_role: str = "policy"
     initial_step: int = 0
     observer: ControllerLifecycleObserver | None = None
+    role_io_context: Callable[[str], AbstractContextManager[None]] | None = None
     _latest_saved_step: int = field(init=False, repr=False)
     _committed_loop_state: dict[str, Any] = field(init=False, repr=False)
     _observer: ControllerLifecycleObservers = field(init=False, repr=False)
@@ -742,6 +867,10 @@ class MultiRoleCheckpointCoordinator:
         if role not in self.roles:
             raise KeyError(f"unknown checkpoint role {role!r}")
         return os.path.join(boundary, role)
+
+    def _role_io(self, role: str) -> AbstractContextManager[None]:
+        """Let the placement owner bound one role's checkpoint residency, when needed."""
+        return self.role_io_context(role) if self.role_io_context is not None else nullcontext()
 
     def _success_payload(
         self,
@@ -868,43 +997,22 @@ class MultiRoleCheckpointCoordinator:
     def _data_state(self) -> dict[str, Any] | None:
         if self.data is None:
             return None
-        from cosmos_framework.posttrain.utils.entry import replica_lead_values
+        from cosmos_framework.posttrain.checkpoint.data import snapshot_replica_states
 
-        states = replica_lead_values(self.data.state_dict())
-        if not states or any(not isinstance(state, dict) for state in states):
-            raise RuntimeError("checkpoint data role must return one state dictionary per replica")
-        return {"version": 1, "replica_count": len(states), "states": {i: state for i, state in enumerate(states)}}
+        return snapshot_replica_states(self.data)
 
     def restore_data(self, boundary: str) -> None:
         """Restore each data replica from the state committed with ``boundary``."""
         if self.data is None:
             return
-        component = self.manager.load_component(self.role_path(boundary, self.state_role), "data")
-        if not isinstance(component, dict) or component.get("version") != 1:
-            raise RuntimeError("multi-role checkpoint is missing its versioned data component")
-        replica_count = component.get("replica_count")
-        states = component.get("states")
-        if type(replica_count) is not int or replica_count < 1 or not isinstance(states, dict):
-            raise RuntimeError("multi-role checkpoint has an invalid data component")
-        if set(states) != set(range(replica_count)) or any(not isinstance(state, dict) for state in states.values()):
-            raise RuntimeError("multi-role checkpoint has invalid per-replica data states")
-        from cosmos_framework.posttrain.utils.entry import resolve_all
-        from cosmos_framework.posttrain.workers.worker_group import WorkerGroup, scatter
+        from cosmos_framework.posttrain.checkpoint.data import restore_replica_states
 
-        ordered = [states[index] for index in range(replica_count)]
+        component = self.manager.load_component(self.role_path(boundary, self.state_role), "data")
         # ``Scatter`` is a DISPATCH marker, so only a WorkerGroup edge unwraps it; a plain in-process
         # role body would be handed the marker object itself and reject it as a malformed state.
         # `_data_state` already accepts a plain body -- `replica_lead_values` collapses a concrete
         # value to exactly one replica -- so the restore side has to accept the same topology back.
-        if not isinstance(self.data, WorkerGroup):
-            if replica_count != 1:
-                raise RuntimeError(
-                    f"multi-role checkpoint holds {replica_count} data replicas, but the data role is "
-                    "one in-process body"
-                )
-            resolve_all(self.data.load_state_dict(ordered[0]))
-            return
-        resolve_all(self.data.load_state_dict(scatter(ordered)))
+        restore_replica_states(self.data, component)
 
     def restore(self, resume: object) -> int | None:
         """Restore every named role and the source from one committed boundary."""
@@ -914,12 +1022,13 @@ class MultiRoleCheckpointCoordinator:
         committed = self._read_success(boundary).get("role_steps")
         steps: dict[str, int] = {}
         for role_name, role in self.roles.items():
-            steps[role_name] = int(
-                resolve_identical(
-                    role.load(self.role_path(boundary, role_name)),
-                    operation=f"{role_name} checkpoint restore",
+            with self._role_io(role_name):
+                steps[role_name] = int(
+                    resolve_identical(
+                        role.load(self.role_path(boundary, role_name)),
+                        operation=f"{role_name} checkpoint restore",
+                    )
                 )
-            )
         if committed is None:
             # Pre-``role_steps`` boundary: agreement across roles is the only invariant it recorded.
             if len(set(steps.values())) != 1:
@@ -1012,7 +1121,13 @@ class MultiRoleCheckpointCoordinator:
                 }
                 if role_name == self.state_role and data_state is not None:
                     kwargs["data_state"] = data_state
-                resolve_all(role.save(self.role_path(target, role_name), **kwargs))
+                with self._role_io(role_name):
+                    resolve_all(role.save(self.role_path(target, role_name), **kwargs))
+                    # A store that may defer (the framework store with `save_async`) returns from `save` with the
+                    # shards in a background writer and the control tail (`trainer.pt`) pending; the boundary is
+                    # verified and published right below, so each role commits inside its own I/O window, while
+                    # it is still resident (collective across the role's ranks; a no-op for a synchronous store).
+                    resolve_all(role.commit_pending_checkpoint())
             # Verify BEFORE committing: a marker written over an incomplete boundary would publish
             # it.
             self._require_resumable_roles(target)
@@ -1027,7 +1142,7 @@ class MultiRoleCheckpointCoordinator:
         atomic_write_json(marker, self._success_payload(model_step, role_steps, state))
         fsync_directory(self.checkpoint_root)
         update_latest(target)
-        from cosmos_framework.posttrain.checkpoint import apply_local_archive_retention
+        from cosmos_framework.posttrain.checkpoint.manager import apply_local_archive_retention
 
         apply_local_archive_retention(
             target,

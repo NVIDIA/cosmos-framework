@@ -15,6 +15,8 @@ from typing import Any
 from cosmos_framework.runtime.logging import log
 
 __all__ = [
+    "CAPTION_METADATA_KEYS",
+    "GENERATION_GEOMETRY_CAPTIONS_KEY",
     "PER_VIEW_CAPTIONS_KEY",
     "PER_VIEW_CAPTION_TASK_KEY",
     "JOINT_CAM_LIDAR_TASK",
@@ -23,6 +25,7 @@ __all__ = [
     "find_bool_flags",
     "per_view_caption_tasks",
     "separate_view_text_caption_streams",
+    "uses_generation_geometry_captions",
 ]
 
 SEPARATE_VIEW_TEXT_KEY = "separate_view_text_tokenization"
@@ -48,6 +51,8 @@ JOINT_CAM_LIDAR_TASK = "av_joint_camera_lidar_transfer"
 # "av_joint_camera_lidar_transfer", and serving it as plain multiview swaps the opening turn of
 # every caption with no error anywhere.
 PER_VIEW_CAPTION_TASK_KEY = "per_view_caption_task"
+GENERATION_GEOMETRY_CAPTIONS_KEY = "generation_geometry_captions"
+CAPTION_METADATA_KEYS = (PER_VIEW_CAPTIONS_KEY, PER_VIEW_CAPTION_TASK_KEY, GENERATION_GEOMETRY_CAPTIONS_KEY)
 
 
 def _as_plain_container(node: Any) -> Any:
@@ -96,6 +101,23 @@ def _find_mappings_with_flag(node: Any, key: str) -> Generator[Mapping[str, Any]
     elif isinstance(node, (list, tuple)):
         for value in node:
             yield from _find_mappings_with_flag(value, key)
+
+
+def uses_generation_geometry_captions(config: Any) -> bool:
+    """Require all caption flags on the same RGB generation stream, never across a mixture."""
+    train = config.get("dataloader_train") if isinstance(config, Mapping) else getattr(config, "dataloader_train", None)
+    for node in _find_mappings_with_flag(train, "add_camera_pose_info_to_caption"):
+        if node.get("unified_camera_geometry") is not True or node.get("append_camera_role_to_caption") is not True:
+            continue
+        target = node.get("_target_")
+        factory = target.rsplit(".", 1)[-1] if isinstance(target, str) else getattr(target, "__name__", None)
+        if factory == "get_wrist_camera_multiview_generation_dataset":
+            return True
+        if factory in {"get_multiview_lance_generation_dataset", "get_multiview_lance_video_dataset"} and (
+            node.get(SEPARATE_VIEW_TEXT_KEY) is True
+        ):
+            return True
+    return False
 
 
 def per_view_caption_tasks(config: Any) -> list[str]:

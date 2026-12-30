@@ -12,6 +12,8 @@ Posttrain entrypoint owns and tests those contracts.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Any
 
 import numpy as np
@@ -123,6 +125,9 @@ def _first_present(*values: Any) -> Any:
 class HFVLMDataPacker(DataPacker):
     """Shape HF image-text models for clipped GRPO and same-token OPD requests."""
 
+    # Read-only default; `configure_chat_template_kwargs` rebinds it per packer instance.
+    chat_template_kwargs: Mapping[str, Any] = MappingProxyType({})
+
     def setup(self, name_or_path: str, trust_remote_code: bool = False) -> None:
         """Build the tokenizer, processor, and image-token metadata for one HF model."""
         super().setup(name_or_path, trust_remote_code=trust_remote_code)
@@ -147,6 +152,10 @@ class HFVLMDataPacker(DataPacker):
         logger.info(
             f"Initialized HFVLMDataPacker with image_token_id={self.image_token_id}, model_type={self.model_type}"
         )
+
+    def configure_chat_template_kwargs(self, kwargs: Mapping[str, Any]) -> None:
+        """Apply ``kwargs`` to every chat-template render (rollout prompts and policy prefixes alike)."""
+        self.chat_template_kwargs = MappingProxyType(dict(kwargs))
 
     def validation_semantics_identity(self) -> dict[str, Any]:
         """Bind the processor/config fields that determine prompt and image shaping."""
@@ -177,6 +186,8 @@ class HFVLMDataPacker(DataPacker):
             "image_token": self.image_token,
             "image_token_id": self.image_token_id,
             "model_type": self.model_type,
+            # Only when set, so identities recorded before this field existed still match.
+            **({"chat_template_kwargs": dict(self.chat_template_kwargs)} if self.chat_template_kwargs else {}),
         }
 
     def _prepare_conversation(self, sample: Any) -> list[dict[str, Any]]:
@@ -200,6 +211,7 @@ class HFVLMDataPacker(DataPacker):
             conversation,
             tokenize=False,
             add_generation_prompt=True,
+            **self.chat_template_kwargs,
         )
         processor_kwargs: dict[str, Any] = {"text": [text], "return_tensors": "pt"}
         if images:
@@ -224,6 +236,7 @@ class HFVLMDataPacker(DataPacker):
                 conversation,
                 tokenize=False,
                 add_generation_prompt=True,
+                **self.chat_template_kwargs,
             )
             request: dict[str, Any] = {"prompt": prompt}
         else:

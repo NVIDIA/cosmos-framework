@@ -10,10 +10,17 @@ so no Ray/IPC; the cross-process IPC transport is the shared-GPU example. Requir
 from __future__ import annotations
 
 import os
+from functools import partial
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
+from cosmos_framework.posttrain.config.rl import RolloutConfig
 from cosmos_framework.posttrain.tests.helpers.vllm_engine import release_in_process_engines
+
+if TYPE_CHECKING:
+    from cosmos_framework.posttrain.workers.ray import _HostImpl
 
 MODEL = os.environ.get("VLLM_MODEL", "Qwen/Qwen2.5-0.5B-Instruct")
 # vLLM freezes its environment reads once the first in-process EngineCore initialises, so the TP=2
@@ -66,17 +73,20 @@ def _setup_trainer_min():
     }
 
 
-def _setup_rollout_min():
-    from vllm import LLM
-
-    from cosmos_framework.posttrain.config.build import _configure_vllm_runtime
+def _setup_rollout_min(cfg: RolloutConfig) -> dict:
+    from cosmos_framework.posttrain.config.build import build_vllm_rollout
     from cosmos_framework.posttrain.data.packer import init_data_packer
-    from cosmos_framework.posttrain.roles.rollout import VLLMRollout
 
-    _configure_vllm_runtime()  # in-process EngineCore, as in production: apply_model(fn) is a direct call
-    llm = LLM(model=MODEL, gpu_memory_utilization=0.3, max_model_len=512, enforce_eager=True)
     # Packer is REQUIRED at construction (fail fast, before actors spin up); weight-only rig.
-    return {"rollout": VLLMRollout(llm, packer=init_data_packer(MODEL))}
+    # The test explicitly selects native IPC along with the small model and context.
+    return {"rollout": build_vllm_rollout(cfg, packer=init_data_packer(MODEL))}
+
+
+def _assert_native_ipc(host: _HostImpl, body_name: str) -> None:
+    from cosmos_framework.posttrain.comm.vllm_weight_transfer import NativeIpcMover
+
+    mover = host._bodies[body_name]._weight_backend.mover
+    assert isinstance(mover, NativeIpcMover), f"{body_name} selected {type(mover).__name__} instead of native IPC"
 
 
 def _modify_trainer(host):
@@ -103,18 +113,24 @@ def _read_rollout_vllm(host):
 
 @pytest.mark.L1
 @pytest.mark.GPU
-def test_vllm_sync_cross_process_ipc():
-    # The REAL same-GPU path: trainer + vLLM are separate ActorGroups in one GPU DeviceGroup, so the
-    # binder resolves same_gpu ⇒ IpcMover. A modified trainer param must cross the process boundary
+def test_vllm_sync_cross_process_ipc() -> None:
+    # The REAL same-GPU path: trainer + vLLM are separate ActorGroups in one GPU DeviceGroup.
+    # Explicitly select native IPC, independently of the legacy-compatible GRPO root default.
+    # A modified trainer param must cross the process boundary
     # via CUDA-IPC and land VALUE-for-value in the live vLLM engine.
     pytest.importorskip("vllm")
     ray = pytest.importorskip("ray")
     import torch
 
+    from cosmos_framework.posttrain.config.config_grpo import PosttrainGRPOConfig
     from cosmos_framework.posttrain.control.loop.weight_sync import weight_sync
     from cosmos_framework.posttrain.control.placement import ActorGroup, DeviceGroup, bind_device_groups
     from cosmos_framework.posttrain.roles import roles
 
+    cfg = PosttrainGRPOConfig(model=None, optimizer=None, scheduler=None, dataloader_train=None, dataloader_val=None)
+    cfg.rollout.weight_transfer_backend = "ipc"
+    cfg.rollout.name_or_path = MODEL
+    cfg.rollout.max_model_len = 512
     ray.init(ignore_reinit_error=True, include_dashboard=False, log_to_driver=False)
     try:
         policy = roles.trainer("policy")
@@ -124,7 +140,7 @@ def test_vllm_sync_cross_process_ipc():
                 DeviceGroup(
                     actor_groups=(
                         ActorGroup(members=(policy,), setup=_setup_trainer_min),
-                        ActorGroup(members=(rollout,), setup=_setup_rollout_min),
+                        ActorGroup(members=(rollout,), setup=partial(_setup_rollout_min, cfg.rollout)),
                     ),
                     device="gpu",
                 )
@@ -132,14 +148,23 @@ def test_vllm_sync_cross_process_ipc():
             backend="ray",
             threshold=0,
             weight_sync=True,
+            weight_sync_backend=cfg.rollout.weight_transfer_backend,
+            weight_sync_overlap=cfg.rl.weight_sync_overlap,
+            weight_sync_bucket_bytes=16 * 1024 * 1024,
         )
         pa = policy._backend.actors[(0, 0)]
         ra = rollout._backend.actors[(0, 0)]
+        ray.get(
+            [
+                pa.run.remote(_assert_native_ipc, body_name="policy"),
+                ra.run.remote(_assert_native_ipc, body_name="rollout"),
+            ]
+        )
         want = ray.get(pa.run.remote(_modify_trainer))  # modify trainer + capture target
         before = ray.get(ra.run.remote(_read_rollout_vllm))
         assert not torch.allclose(before, want), "vLLM already == target before sync (a no-op would pass)"
 
-        weight_sync(rollout, policy)  # REAL cross-process same-GPU IPC sync (peer-pull streaming)
+        weight_sync(rollout, policy)  # REAL producer-driven cross-process stream with overlap.
 
         after = ray.get(ra.run.remote(_read_rollout_vllm))
         assert torch.allclose(after, want, atol=0.0, rtol=0.0), (
@@ -516,3 +541,80 @@ def test_vllm_sync_fsdp2_tp2_nixl():
         )
     finally:
         ray.shutdown()
+
+
+@pytest.mark.L2
+@pytest.mark.GPU
+def test_legacy_moe_publication_matches_source_forward(tmp_path: Path) -> None:
+    """Real MoE reload and forward; a cold FlashInfer kernel build can exceed ten minutes."""
+    from types import SimpleNamespace
+
+    import torch
+    from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
+    from vllm import LLM, SamplingParams
+
+    from cosmos_framework.posttrain.comm.transfer.movers import CopyMover
+    from cosmos_framework.posttrain.comm.weight_transfer import WeightSync, push_stream_to_peer
+    from cosmos_framework.posttrain.config.build import _configure_vllm_runtime
+    from cosmos_framework.posttrain.roles.rollout.vllm import VLLMRollout
+
+    torch.manual_seed(7)
+    config = Qwen3MoeConfig(
+        vocab_size=128,
+        hidden_size=128,
+        intermediate_size=256,
+        moe_intermediate_size=128,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        num_experts=8,
+        num_experts_per_tok=2,
+        max_position_embeddings=256,
+        tie_word_embeddings=False,
+        bos_token_id=1,
+        eos_token_id=127,
+    )
+    source = Qwen3MoeForCausalLM(config).to(device="cuda", dtype=torch.bfloat16).eval()
+    source.config.architectures = ["Qwen3MoeForCausalLM"]
+    source.config.save_pretrained(tmp_path)
+    _configure_vllm_runtime()
+    llm = LLM(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        load_format="dummy",
+        dtype="bfloat16",
+        enforce_eager=True,
+        max_model_len=64,
+        gpu_memory_utilization=0.2,
+        enable_prefix_caching=False,
+    )
+    rollout = VLLMRollout(
+        llm, packer=SimpleNamespace(adds_special_tokens=lambda: False), engine_config={"load_format": "dummy"}
+    )
+    backend = WeightSync(CopyMover(), bucket_bytes=64 * 1024)
+    rollout._weight_backend = WeightSync(CopyMover())
+    backend.ensure_plan(source)
+    # Use the live engine's destination inventory: this exercises strict coverage and its real
+    # routed-expert reload, while source checkpoint names remain canonical HF names.
+    backend.set_destination_names(tuple(sorted(rollout._engine_param_names())))
+    tokens = [1, 11, 23, 9]
+    for version in (1, 2):
+        with torch.no_grad():
+            for name, parameter in source.named_parameters():  # parameter: [*parameter_shape]
+                if ".experts." in name:
+                    parameter.mul_(1.2)  # [*parameter_shape]
+        push_stream_to_peer(SimpleNamespace(model=source, publication_version=lambda: version), rollout, backend)
+        rollout.prepare_weight_version(version, None)
+        rollout.commit_weight_version(version)
+        with torch.no_grad():
+            input_ids = torch.tensor([tokens], device="cuda")  # [1,4]
+            expected = source(input_ids).logits[0, -1].float().log_softmax(-1)  # [128]
+        output = llm.generate(
+            [{"prompt_token_ids": tokens}],
+            SamplingParams(temperature=0, max_tokens=1, logprobs=1, detokenize=False),
+            use_tqdm=False,
+        )[0].outputs[0]
+        token = output.token_ids[0]
+        assert token == int(expected.argmax())
+        assert output.logprobs[0][token].logprob == pytest.approx(float(expected[token]), abs=0.04)

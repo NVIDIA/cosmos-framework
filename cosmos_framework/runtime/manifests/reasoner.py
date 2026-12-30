@@ -22,7 +22,7 @@ from cosmos_framework.checkpoint.formats.huggingface import load_vlm_model
 # isort: split
 # Two direct imports, as legacy binds them separately (vlm_model.py load_vlm_model; HFModel.load_weights): the RF-027
 # HF construction gate requires load_weights' canonical direct import statement.
-from omegaconf import OmegaConf, read_write
+from omegaconf import DictConfig, OmegaConf, open_dict, read_write
 from transformers import AutoConfig, AutoModel, AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer
 
 from cosmos_framework.checkpoint.formats.huggingface import load_weights
@@ -30,6 +30,7 @@ from cosmos_framework.checkpoint.loading import _get_overlay_config
 from cosmos_framework.checkpoint.reasoner_model_path import resolve_hf_model_path
 from cosmos_framework.configs.base.defaults.parallelism import PRECISION_TO_TORCH_DTYPE
 from cosmos_framework.configs.core.ownership import copy_owned_config
+from cosmos_framework.contracts.offline_kd import OfflineKDConfig, offline_kd_config
 from cosmos_framework.data.sequence_packing.reasoner.true_packing import (
     TRUE_PACKING_MODEL_TYPES,
 )
@@ -43,6 +44,7 @@ from cosmos_framework.model.reasoner.audio.adapters import (
 )
 
 from cosmos_framework.model.reasoner.hf_model import HFModel
+from cosmos_framework.model.reasoner.offline_kd import configure_offline_kd
 from cosmos_framework.model.reasoner.parallelize import parallelize
 from cosmos_framework.model.reasoner.qwen3_vl.rope import configure_qwen3_vl_fp32_rope
 from cosmos_framework.model.reasoner.qwen35_caption.model import (
@@ -73,6 +75,25 @@ if TYPE_CHECKING:
 
 _SUPPORTED_AUDIO_REASONER_TYPES = frozenset({"nemotron_siglip2", "qwen3_vl", "qwen3_vl_moe"})
 _PATCH_MARKER = "_cosmos_reasoner_audio_forward_patch"
+_FIXED_SUM_DEPRECATION = (
+    "policy.qwen3_vl_moe_fixed_sum is deprecated and has no effect: the grouped-MM MoE experts now always "
+    "sum each token's top-k outputs and input gradients in a fixed order in FP32. Numerics differ slightly "
+    "from the removed fixed-sum path because routing scores and expert weighting are now FP32. "
+    "Remove the setting to silence this warning."
+)
+
+
+def _normalize_loss_per_local_microbatch(policy: Any) -> bool:
+    # Old CLI overrides must also be able to disable a recipe that defaults to True.
+    legacy = getattr(policy, "production_microbatch_mean", None)
+    return legacy if legacy is not None else getattr(policy, "normalize_loss_per_local_microbatch", False)
+
+
+def _warn_deprecated_qwen3_vl_moe_fixed_sum(policy: Any) -> None:
+    """Warn when a saved command or config.yaml still enables the removed fixed-sum option."""
+    # getattr: config.yaml files saved without the field reach here as a DictConfig lacking the key.
+    if getattr(policy, "qwen3_vl_moe_fixed_sum", False):
+        log.warning(_FIXED_SUM_DEPRECATION)
 
 
 def _patch_tied_output_embedding_forward(model: torch.nn.Module) -> None:
@@ -200,12 +221,13 @@ def build_hf_model(
     enable_fused_weighted_ce: bool = False,
     recompute_fused_weighted_ce: bool = False,
     weighted_ce_exponent: float = 0.5,
-    qwen3_vl_moe_fixed_sum: bool = False,
     qwen3_vl_vision_attention_max_padded_tokens: int = 0,
     qwen3_vl_decoder_attention_max_padded_tokens: int = 0,
     qwen3_vl_accumulate_head_grad_fp32: bool = True,
     fused_weighted_ce_backend: str = "chunked",
     fused_weighted_ce_chunk_size: int = 4096,
+    normalize_loss_per_local_microbatch: bool = False,
+    offline_kd: OfflineKDConfig | None = None,
 ) -> HFModel:
     self = HFModel(model_name_or_path, configured_model_name_or_path, sound_und, sound_und_config)
     if not isinstance(sound_und, bool):
@@ -241,8 +263,6 @@ def build_hf_model(
         raise ValueError("Vision attention padded-token budget must be nonnegative")
     if qwen3_vl_vision_attention_max_padded_tokens and not use_varlen_vision:
         raise ValueError("Bounded vision varlen attention requires Qwen3-VL with the cosmos backend")
-    if qwen3_vl_moe_fixed_sum and hf_config.model_type != "qwen3_vl_moe":
-        raise ValueError("Fixed MoE summation requires qwen3_vl_moe")
     if qwen35_fp32_recurrent_a_log and hf_config.model_type != "qwen3_5":
         raise ValueError("Caption FP32 recurrent decay requires dense qwen3_5")
     model_config = hf_config
@@ -417,6 +437,16 @@ def build_hf_model(
             ),
             backend=fused_weighted_ce_backend,
             chunk_size=fused_weighted_ce_chunk_size,
+            local_microbatch_mean=normalize_loss_per_local_microbatch,
+        )
+    if offline_kd is not None:
+        configure_offline_kd(
+            self.model,
+            self.fused_weighted_ce_spec(),
+            offline_kd,
+            chunk_size=fused_weighted_ce_chunk_size,
+            backend=fused_weighted_ce_backend,
+            exponent=weighted_ce_exponent,
         )
 
     # Wrap the final loss forward so audio fusion also precedes fused CE.
@@ -445,13 +475,6 @@ def build_hf_model(
         n_moe_blocks = patch_qwen3_vl_moe_grouped_mm_experts(self.model)
         prepare_hf_moe_lbl_decoders(self.model)
         log.info(f"HFModel: applied grouped_mm experts to {n_moe_blocks} MoE block(s)")
-        if qwen3_vl_moe_fixed_sum:
-            from cosmos_framework.model.reasoner.qwen3_vl_moe.fixed_sum import (
-                configure_qwen3_vl_moe_fixed_sum,
-            )
-
-            n_fixed = configure_qwen3_vl_moe_fixed_sum(self.model)
-            log.info(f"HFModel: enabled fixed-order FP32 summation in {n_fixed} MoE block(s)")
 
     # Give the vision tower a single varlen attention call per block. HF only does that for
     # flash_attention_2 and otherwise splits the packed patches per image, which costs a
@@ -573,6 +596,7 @@ def _init_vlm(self, config: "ReasonerPipelineConfig | VLMModelConfig", checkpoin
       g. Load pretrain weights into sharded CUDA tensors.
     """
     policy = config.policy
+    _warn_deprecated_qwen3_vl_moe_fixed_sum(policy)
 
     load_pretrain_weights = checkpoint.load_path == ""
     log.info(f"checkpoint.load_path: {checkpoint.load_path!r} | load_pretrain_weights: {load_pretrain_weights}")
@@ -610,9 +634,10 @@ def _init_vlm(self, config: "ReasonerPipelineConfig | VLMModelConfig", checkpoin
         fused_weighted_ce_backend=policy.fused_weighted_ce_backend,
         fused_weighted_ce_chunk_size=policy.fused_weighted_ce_chunk_size,
         weighted_ce_exponent=policy.weighted_ce_exponent,
-        qwen3_vl_moe_fixed_sum=policy.qwen3_vl_moe_fixed_sum,
         qwen3_vl_vision_attention_max_padded_tokens=policy.qwen3_vl_vision_attention_max_padded_tokens,
         qwen3_vl_decoder_attention_max_padded_tokens=policy.qwen3_vl_decoder_attention_max_padded_tokens,
+        normalize_loss_per_local_microbatch=_normalize_loss_per_local_microbatch(policy),
+        offline_kd=offline_kd_config(policy),
     )
 
     from cosmos_framework.model.reasoner.qwen3_vl_compat import apply_qwen3_vl_patch_embed_compat
@@ -655,6 +680,9 @@ def _init_vlm(self, config: "ReasonerPipelineConfig | VLMModelConfig", checkpoin
     # the later overlay guard at step g.2.
     if policy.backbone.pretrained_weights.backbone_path:
         _get_overlay_config(hf_model.hf_config.model_type)
+
+    if config.parallelism.expert_parallel_shard_degree != 1:
+        raise ValueError("Expert parallelism is supported by the MoT pipeline, not the reasoner-only pipeline.")
 
     # ── c. Build ParallelDims + device mesh ──
     # Overlay-mesh design (see vfm/utils/parallelism.py): cp/cfgp do NOT
@@ -721,6 +749,7 @@ def _init_vlm(self, config: "ReasonerPipelineConfig | VLMModelConfig", checkpoin
         activation_checkpointing=config.activation_checkpointing,
         compile_config=config.compile,
         allow_multimodal_cp=policy.qwen3_vl_cp_multimodal,
+        moe_config=config.moe,
     )
 
     # ── e. Materialize meta tensors on CUDA ──
@@ -855,6 +884,12 @@ def initialize_reasoner_pipeline(
         self.config.policy.normalize_weighted_ce_over_accumulation_window = (
             executor_config.policy.normalize_weighted_ce_over_accumulation_window
         )
+        # Saved policies may predate the new key. Only the executor selects the training objective.
+        with open_dict(self.config.policy) if isinstance(self.config.policy, DictConfig) else nullcontext():
+            self.config.policy.normalize_loss_per_local_microbatch = _normalize_loss_per_local_microbatch(
+                executor_config.policy
+            )
+            self.config.policy.production_microbatch_mean = None
     config = self.config
     if config.compile.enabled and config.compile.avoid_32bit_indexing_guards:
         from cosmos_framework.runtime.compile_indexing import enable_avoid_32bit_indexing_guards
@@ -891,6 +926,17 @@ def initialize_reasoner_precision(self: "ReasonerPipeline", config: "ReasonerPip
 
 
 def validate_reasoner_fused_loss(config: "ReasonerPipelineConfig | VLMModelConfig") -> None:
+    if _normalize_loss_per_local_microbatch(config.policy) and (
+        config.parallelism.context_parallel_shard_degree != 1
+        or not config.policy.enable_fused_weighted_ce
+        or config.policy.weighted_ce_exponent != 0
+        or config.policy.normalize_weighted_ce_over_accumulation_window
+        or config.lbl.coeff is not None
+    ):
+        raise ValueError(
+            "normalize_loss_per_local_microbatch requires CP1, fused token CE, "
+            "no accumulation-window normalization and no auxiliary objective"
+        )
     if config.policy.enable_fused_weighted_ce and not config.policy.use_weighted_ce:
         raise ValueError("enable_fused_weighted_ce requires policy.use_weighted_ce=True")
 

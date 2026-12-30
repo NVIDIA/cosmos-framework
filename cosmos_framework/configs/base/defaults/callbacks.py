@@ -13,6 +13,7 @@ from cosmos_framework.callbacks.compile_tokenizer import CompileTokenizer
 from cosmos_framework.callbacks.ema import EMAModelCallback as EMAModelCallback
 from cosmos_framework.callbacks.expert_heatmap import ExpertHeatmap
 from cosmos_framework.callbacks.grad_clip import GradClip
+from cosmos_framework.callbacks.hybrid_ep_token_drops import HybridEpTokenDropMonitor
 from cosmos_framework.callbacks.iter_speed import IterSpeed
 from cosmos_framework.callbacks.load_pretrained import LoadPretrained
 from cosmos_framework.callbacks.low_precision import LowPrecisionCallback
@@ -76,6 +77,8 @@ BASIC_CALLBACKS = dict(
     moe_specialization=L(MoESpecializationCallback)(every_n=MOE_DIAGNOSTICS_EVERY_N),
     moe_router_geometry=L(MoERouterGeometryCallback)(every_n=MOE_DIAGNOSTICS_EVERY_N),
     parameter_geometry=L(ParameterGeometryCallback)(every_n=MOE_DIAGNOSTICS_EVERY_N),
+    # A no-op unless parallelism.expert_parallel_capacity_factor is set.
+    hybrid_ep_token_drops=L(HybridEpTokenDropMonitor)(every_n="${trainer.logging_iter}"),
     expert_heatmap=L(ExpertHeatmap)(),
     load_pretrained=L(LoadPretrained)(),
     compile_tokenizer=L(CompileTokenizer)(enabled=False, compile_after_iterations=3),

@@ -4,6 +4,11 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 
 from cosmos_framework.posttrain.algorithm.annotators.advantage import GROUP_REWARD_SPREAD, group_relative
@@ -246,3 +251,104 @@ def test_reward_batch_stats_previews_first_response_with_terminal_reward() -> No
         "source-reference-0",
         "first-completion-0",
     )
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_advantage_moments_match_the_per_token_stream_for_scalar_and_per_token_advantages() -> None:
+    """The report's advantage moments equal Welford moments over every completion token's advantage."""
+    import torch
+
+    from cosmos_framework.posttrain.schema.metrics import Moments
+
+    lengths = [3, 1, 7, 2, 5, 4]
+    scored = _scored([("a", [0.0, 1.0, 1.0]), ("b", [0.25, 0.75, 0.0])])
+    for traj, length in zip(scored, lengths, strict=True):
+        traj.transitions[0].policy_info["completion_token_count"] = length
+    per_token = [float(t.transitions[0].advantage) for t, n in zip(scored, lengths) for _ in range(n)]
+
+    for advantages in ("scalar", "per_token"):
+        if advantages == "per_token":
+            per_token = []
+            for index, (traj, length) in enumerate(zip(scored, lengths, strict=True)):
+                values = torch.linspace(-1.0, 1.0, length, dtype=torch.float32) * (index + 1)
+                traj.transitions[0].advantage = values
+                per_token.extend(values.double().tolist())
+        expected = Moments.from_values(per_token)
+        got = reward_batch_stats(scored).advantage_moments
+        assert got is not None
+        assert (got.count, got.minimum, got.maximum) == (expected.count, expected.minimum, expected.maximum)
+        assert got.mean == pytest.approx(expected.mean, rel=1e-12, abs=1e-15)
+        assert got.m2 == pytest.approx(expected.m2, rel=1e-12)
+
+    # A one-element tensor stays a scalar broadcast over the tokens, as float() always read it.
+    scalars = _scored([("a", [0.0, 1.0, 1.0]), ("b", [0.25, 0.75, 0.0])])
+    for traj, length in zip(scalars, lengths, strict=True):
+        traj.transitions[0].policy_info["completion_token_count"] = length
+    expected = reward_batch_stats(scalars).advantage_moments
+    for traj in scalars:
+        traj.transitions[0].advantage = torch.tensor([float(traj.transitions[0].advantage)], dtype=torch.float64)
+    assert reward_batch_stats(scalars).advantage_moments == expected
+
+    # A [1, T] per-token tensor is flattened exactly as the surrogate's `advantage_to_tokens` reads it.
+    scored[0].transitions[0].advantage = scored[0].transitions[0].advantage.reshape(1, -1)
+    assert reward_batch_stats(scored).advantage_moments == got
+    # An empty completion contributes no tokens, whether its advantage is a scalar or an empty tensor.
+    scored[0].transitions[0].policy_info["completion_token_count"] = 0
+    scored[0].transitions[0].advantage = torch.zeros(0)
+    with_empty_tensor = reward_batch_stats(scored).advantage_moments
+    scored[0].transitions[0].advantage = 0.5
+    assert with_empty_tensor == reward_batch_stats(scored).advantage_moments
+    assert with_empty_tensor is not None and with_empty_tensor.count == sum(lengths[1:])
+    scored[0].transitions[0].policy_info["completion_token_count"] = lengths[0]
+
+    # A constant per-token tensor: torch's float64 mean of [0.1] * n can round outside [min, max].
+    scored[0].transitions[0].advantage = torch.full((lengths[0],), 0.1, dtype=torch.float64)
+    constant = reward_batch_stats(scored).advantage_moments
+    scored[0].transitions[0].advantage = 0.1
+    assert constant == reward_batch_stats(scored).advantage_moments
+
+    scored[0].transitions[0].advantage = torch.zeros(lengths[0] + 1)
+    with pytest.raises(RewardContractError, match=f"has {lengths[0] + 1} element"):
+        reward_batch_stats(scored)
+    scored[0].transitions[0].advantage = torch.tensor([0.0, float("nan"), 0.0])
+    with pytest.raises(RewardContractError, match="finite per-token advantage"):
+        reward_batch_stats(scored)
+    scored[0].transitions[0].advantage = float("nan")
+    with pytest.raises(RewardContractError, match="finite first-transition advantage"):
+        reward_batch_stats(scored)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_no_advantage_tokens_report_no_advantage_moments() -> None:
+    """Without advantage tokens (binary-outcome objectives, or only empty completions) the report carries no
+    advantage moments, and its metrics still finalize."""
+    for advantage, length in ((None, 3), (0.5, 0)):
+        scored = _scored([("a", [0.0, 1.0])])
+        for traj in scored:
+            traj.transitions[0].advantage = advantage
+            traj.transitions[0].policy_info["completion_token_count"] = length
+        report = reward_batch_stats(scored)
+        assert report.advantage_moments is None
+        report.metrics()
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_batch_stats_imports_without_torch() -> None:
+    """The reward-boundary report stays importable without torch, like the advantage estimator it reads."""
+    repo_root = next(
+        (p for p in Path(__file__).resolve().parents if (p / ".git").exists()),
+        Path(__file__).resolve().parents[3],
+    )
+    code = "import sys; sys.modules['torch'] = None; import cosmos_framework.posttrain.utils.batch_stats; print('ok')"
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(repo_root),
+        env={**os.environ, "PYTHONPATH": str(repo_root)},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"

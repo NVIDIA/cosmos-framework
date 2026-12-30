@@ -28,6 +28,14 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from cosmos_framework.data.generator.conditioning.action_stream_views import (
+    ACTION_STREAM_VIEW_KEY,
+    stream_mounts,
+)
+from cosmos_framework.data.generator.conditioning.camera_pose_sets import (
+    CameraPoseConfig,
+    sample_camera_poses_from_batch,
+)
 from cosmos_framework.data.generator.conditioning.data_and_condition import GenerationDataClean
 from cosmos_framework.data.generator.conditioning.rig_view_embedding import vision_view_ids
 from cosmos_framework.data.generator.conditioning.rotary_cape import prepare_rotary_cape_poses
@@ -84,6 +92,17 @@ class MultiviewRequest:
     condition_view_indexes: tuple[int, ...] | None = None  # view completion: the known cameras' indexes (A1)
     camera_geometry: Mapping[str, Any] | None = None
     camera_action: Mapping[str, Any] | None = None
+
+    @property
+    def stream_views(self) -> tuple[int, ...]:
+        mounts = stream_mounts(self.camera_action.get(ACTION_STREAM_VIEW_KEY)) if self.camera_action is not None else ()
+        if any(index < 0 or index >= self.num_views for index in mounts):
+            raise ValueError("Action stream mount is outside the selected camera views")
+        return mounts
+
+    @property
+    def action_blocks(self) -> int:
+        return len(self.stream_views) or self.num_views
 
 
 def _request(entry: Mapping[str, Any]) -> MultiviewRequest:
@@ -203,7 +222,7 @@ def multiview_plans(
         else dataclasses.replace(
             plan,
             has_action=True,
-            condition_frame_indexes_action=list(range(request.num_views * (request.frames_per_view - 1))),
+            condition_frame_indexes_action=list(range(request.action_blocks * (request.frames_per_view - 1))),
             action_start_frame_offset=1,
         )
         for plan, request in zip(plans, requests, strict=True)
@@ -327,6 +346,7 @@ def with_multiview_data(
     *,
     num_view_embeddings: int,
     geometry_mode: str = "baseline",
+    camera_pose: CameraPoseConfig | None = None,
 ) -> GenerationDataClean:
     """The rig view ids of every vision item (omni_mot_model.py:5871-5879: only when the network has view embeddings;
     ``view_indices_selection`` = the request's canonical camera ids, inference.py:2045); the per-item view counts are
@@ -339,7 +359,7 @@ def with_multiview_data(
         actions = [request.camera_action for request in requests]
         assert data.fps_vision is not None
         for request, action in zip(requests, actions, strict=True):
-            expected = request.num_views * (request.frames_per_view - 1)
+            expected = request.action_blocks * (request.frames_per_view - 1)
             if action["action"].ndim != 2 or action["action"].shape[0] != expected:
                 raise ValueError(f"Camera actions need {expected} camera-major transitions.")
         fields = action_data_fields(
@@ -352,7 +372,13 @@ def with_multiview_data(
                 action["action_valid_mask"].to(device=data.x0_tokens_vision[0].device) for action in actions
             ],  # [D_model] per sample
         )
-        data = dataclasses.replace(data, **fields, num_views_per_action_item=[r.num_views for r in requests])
+        mounts = [r.stream_views for r in requests]
+        data = dataclasses.replace(
+            data,
+            **fields,
+            num_views_per_action_item=[r.action_blocks for r in requests],
+            action_stream_views=mounts if any(mounts) else None,
+        )
     counts = data.num_vision_items_per_sample or [1] * data.batch_size
     if data.num_views_per_vision_item is None:
         # G1 hint-less: no control request threaded the per-item view counts (T2's with_control_data); the single target item
@@ -364,7 +390,29 @@ def with_multiview_data(
                 request.num_views for request, count in zip(requests, counts, strict=True) for _ in range(count)
             ],
         )
-    if geometry_mode == "rotary_cape":
+    if camera_pose is not None and camera_pose.method == "rotary_cape":
+        if geometry_mode == "rotary_cape":
+            raise ValueError("camera_pose and AV rotary_cape are exclusive")
+        for request in requests:
+            if request.camera_geometry is None:
+                if request.camera_action is not None:
+                    raise ValueError("Pose CaPE camera actions require camera_geometry or an explicit pose fallback")
+            elif len(request.camera_geometry["camera_keys"]) != request.num_views:
+                raise ValueError("camera_geometry must match the selected views")
+        poses_by_sample = sample_camera_poses_from_batch(
+            {
+                "camera_geometry": [r.camera_geometry for r in requests],
+                "action": [r.camera_action for r in requests],
+                ACTION_STREAM_VIEW_KEY: [r.stream_views for r in requests],
+            },
+            data.batch_size,
+            single_view_mrope=camera_pose.single_view_mrope,
+            lidar_counts=data.num_lidar_items_per_sample,
+            radar_counts=data.num_radar_items_per_sample,
+        )
+        if any(pose is not None for pose in poses_by_sample):
+            data = dataclasses.replace(data, camera_pose_sets=poses_by_sample)
+    elif geometry_mode == "rotary_cape":
         poses = prepare_rotary_cape_poses(
             [request.camera_geometry for request in requests],
             vision_counts=data.num_vision_items_per_sample or [1] * data.batch_size,
@@ -393,8 +441,10 @@ _MULTIVIEW_DATA_FIELDS = (
     "num_views_per_vision_item",
     "vision_view_ids",
     "num_views_per_action_item",
+    "action_stream_views",
     "rotary_cape_poses_per_sample",
     "sample_has_sensor_layout",
+    "camera_pose_sets",
 )
 
 

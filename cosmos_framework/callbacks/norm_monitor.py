@@ -9,7 +9,11 @@ from typing import Any, Optional
 
 import torch
 import torch.distributed as dist
-import wandb
+
+try:
+    import wandb
+except ImportError:
+    wandb = None  # type: ignore[assignment]
 from torch import nn
 from torch.distributed.tensor import DTensor
 

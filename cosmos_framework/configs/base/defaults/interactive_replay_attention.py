@@ -3,7 +3,8 @@
 
 """Backend-neutral teacher-forcing replay attention configuration."""
 
-from typing import Literal, get_args
+from collections.abc import Mapping
+from typing import Any, Literal, get_args
 
 import attrs
 
@@ -12,8 +13,22 @@ from cosmos_framework.configs.base.defaults.multiview_attention import (
     AttentionScope,
 )
 
-TeacherForcingKVImplementation = Literal["multiview_flex_kv", "multiview_maskless_kv", "singleview_threeway_kv"]
+TeacherForcingKVImplementation = Literal["multiview_flex_kv", "singleview_threeway_kv"]
 TEACHER_FORCING_KV_IMPLEMENTATIONS = get_args(TeacherForcingKVImplementation)
+
+# Former selector names that saved and published configurations still carry, and the name each
+# now means. ``multiview_maskless_kv`` selected run-table multiview replay when it was a separate
+# implementation; multiview replay now has that one implementation on every Flex backend (cuDNN,
+# Triton or FlashAttention-4), selected as ``multiview_flex_kv``.
+TEACHER_FORCING_KV_IMPLEMENTATION_ALIASES: dict[str, TeacherForcingKVImplementation] = {
+    "multiview_maskless_kv": "multiview_flex_kv",
+}
+
+
+def canonical_teacher_forcing_kv_implementation(value: Any) -> Any:
+    """The current selector name for ``value``: a former name maps to its replacement, anything else is returned as is."""
+    return TEACHER_FORCING_KV_IMPLEMENTATION_ALIASES.get(value, value) if isinstance(value, str) else value
+
 
 TeacherForcingControlVisibility = Literal["global", "causal", "current"]
 TEACHER_FORCING_CONTROL_VISIBILITIES = get_args(TeacherForcingControlVisibility)
@@ -58,10 +73,6 @@ class TeacherForcingReplayPolicyConfig:
         validator=attrs.validators.optional(attrs.validators.ge(0)),
     )
 
-    # Maskless decomposed replay merges same-view and cross-view partitions.
-    # Exclude their overlapping keys when reproducing deduplicated attention.
-    deduplicate_cross_view: bool = attrs.field(default=False, validator=attrs.validators.instance_of(bool))
-
     def __attrs_post_init__(self) -> None:
         """Reject replay graphs that can relay future RGB through global control K/V."""
         self.validate()
@@ -73,3 +84,32 @@ class TeacherForcingReplayPolicyConfig:
                 "controls_read_strict_past_clean_rgb requires causal or current control_visibility; "
                 "global control visibility can relay future clean RGB through control states."
             )
+
+
+# Keys saved and published replay policies may carry but this class no longer has.
+# ``deduplicate_cross_view``: the removed maskless replay merged same-view and cross-view
+# partitions and, unless it was set, counted their overlapping keys twice. Replay now evaluates
+# one visibility rule (cuDNN intervals or a Triton block mask) that counts every visible key once,
+# as its True setting did, so the key has nothing left to select. A saved True is dropped. A saved
+# False (including the omitted default) under maskless decomposed replay asked for double
+# counting. The old Flex path never used the flag. No replay implements double counting any
+# more, so it is refused. Other scopes have no cross-view partition, so False there (the field's old
+# default, saved by every older single-view student) never changed anything and is dropped too.
+REMOVED_REPLAY_POLICY_KEYS: tuple[str, ...] = ("deduplicate_cross_view",)
+
+
+def upgrade_saved_replay_policy(values: Mapping[str, Any], *, implementation: str) -> dict[str, Any]:
+    """A saved replay-policy block as constructor arguments: exporter metadata (``_``-prefixed keys) and removed keys dropped.
+
+    Use the original selector before aliasing. Only maskless replay could count a key twice.
+    """
+    decomposed = values.get("multiview_attention_scope", "all_views") == "decomposed"
+    if implementation == "multiview_maskless_kv" and decomposed and not values.get("deduplicate_cross_view", False):
+        raise ValueError(
+            "teacher_forcing_replay_policy.deduplicate_cross_view=False is no longer supported: the option was "
+            "removed and decomposed multiview replay always counts each visible key once (the former True "
+            "behavior). Older maskless configs defaulted to False. Set it to True only to opt into the new weighting."
+        )
+    return {
+        key: value for key, value in values.items() if not key.startswith("_") and key not in REMOVED_REPLAY_POLICY_KEYS
+    }

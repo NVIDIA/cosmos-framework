@@ -36,7 +36,7 @@ from __future__ import annotations
 
 from math import isfinite
 from numbers import Real
-from typing import TYPE_CHECKING, Any, Callable, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Literal, Protocol
 
 from cosmos_framework.posttrain.algorithm.reward import RewardContractError
 from cosmos_framework.posttrain.algorithm.reward.contract import _terminal_reward
@@ -120,6 +120,7 @@ def _wfm_group_relative_values(
     *,
     eps: float,
     correction: int,
+    std_override: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float | int]]:  # rewards: [G], returns advantages: [G]
     """Normalize one complete WFM reward group with the pinned fp32 arithmetic."""
     import torch
@@ -136,7 +137,12 @@ def _wfm_group_relative_values(
 
     mean = rewards.mean()  # []
     spread = rewards.max() - rewards.min()  # []
-    std = rewards.std(correction=correction)  # []
+    if std_override is None:
+        std = rewards.std(correction=correction)  # []
+    else:
+        if std_override.numel() != 1 or not bool(std_override.isfinite()) or float(std_override) < 0.0:
+            raise ValueError("WFM advantage std override must be one finite non-negative scalar")
+        std = std_override  # []
     advantages = (rewards - mean) / (std + eps)  # [G]
     advantage_std = advantages.std(correction=correction)  # []
     advantage_abs_max = advantages.abs().max()  # []
@@ -317,10 +323,19 @@ def group_relative(
 class _DistributedGroupRelative:
     """Stateful WFM estimator over a local whole group or one member per FSDP rank."""
 
-    def __init__(self, eps: float, group_size: int, correction: int) -> None:
+    def __init__(
+        self,
+        eps: float,
+        group_size: int,
+        correction: int,
+        ranks_per_group: int = 0,
+        advantage_std_type: Literal["std_per_group", "std_full_epoch"] = "std_per_group",
+    ) -> None:
         self.eps = eps
         self.group_size = group_size
         self.correction = correction
+        self.ranks_per_group = ranks_per_group
+        self.advantage_std_type = advantage_std_type
         self._last_metrics: dict[str, float | int] | None = None
 
     def metrics(self) -> dict[str, float | int]:
@@ -337,6 +352,9 @@ class _DistributedGroupRelative:
         import torch.distributed as dist
 
         self.reset_metrics()
+        if self.ranks_per_group:
+            self._grouped_ranks(trajectories)
+            return
         if not dist.is_initialized() or dist.get_world_size() == 1:
             if len(trajectories) != self.group_size:
                 raise ValueError(
@@ -401,18 +419,131 @@ class _DistributedGroupRelative:
                 transition.advantage = float(advantage)
         self._last_metrics = facts
 
+    def _grouped_ranks(self, trajectories: list[Trajectory]) -> None:
+        """Normalize adjacent rank groups, exchanging only scores and identity digests."""
+        import hashlib
+
+        import torch
+        import torch.distributed as dist
+
+        from cosmos_framework.posttrain.schema import WFM_CONDITIONING_KEY, WFMConditioningInput
+        from cosmos_framework.posttrain.utils.dist import collective_device, rank_identical, run_rank_converged
+
+        world = dist.get_world_size() if dist.is_initialized() else 1
+        rank = dist.get_rank() if dist.is_initialized() else 0
+        rank_identical(
+            (
+                self.group_size,
+                self.ranks_per_group,
+                self.eps,
+                self.correction,
+                self.advantage_std_type,
+            ),
+            "NFT reward group layout",
+        )
+
+        def prepare() -> tuple[str, str, tuple[str, ...], list[float]]:
+            if world % self.ranks_per_group or self.group_size % self.ranks_per_group:
+                raise ValueError("NFT reward group layout does not divide the model world or group cardinality")
+            if len(trajectories) != self.group_size // self.ranks_per_group:
+                raise ValueError("NFT reward group has missing or extra rank-local members")
+            group_ids = {trajectory.group_id for trajectory in trajectories}
+            if len(group_ids) != 1 or None in group_ids:
+                raise ValueError("NFT rank-local rewards must describe one named prompt group")
+            ids = tuple(trajectory.id for trajectory in trajectories)
+            if any(not sample_id for sample_id in ids) or len(set(ids)) != len(ids):
+                raise ValueError("NFT reward member ids must be nonempty and unique")
+            prompts: set[str] = set()
+            for trajectory in trajectories:
+                conditioning = trajectory.transitions[-1].obs.representations.get(WFM_CONDITIONING_KEY)
+                if not isinstance(conditioning, WFMConditioningInput):
+                    raise ValueError("grouped NFT rewards require typed WFM conditioning")
+                if conditioning.id != trajectory.group_id:
+                    raise ValueError("NFT reward prompt id differs from its group id")
+                prompts.add(hashlib.sha256(conditioning.prompt.encode()).hexdigest())
+            if len(prompts) != 1:
+                raise ValueError("NFT local reward group contains different prompts")
+            return str(next(iter(group_ids))), next(iter(prompts)), ids, [_terminal_reward(t) for t in trajectories]
+
+        group_id, prompt_digest, ids, values = run_rank_converged(prepare, "grouped NFT reward preparation")
+        metadata = (group_id, prompt_digest, ids)
+        gathered_metadata: list[tuple[str, str, tuple[str, ...]]] = [metadata] * world
+        if world > 1:
+            dist.all_gather_object(gathered_metadata, metadata)
+
+        def validate_membership() -> None:
+            all_ids = [sample_id for item in gathered_metadata for sample_id in item[2]]
+            if len(set(all_ids)) != len(all_ids):
+                raise ValueError("NFT reward member ids are duplicated across ranks")
+            seen: set[str] = set()
+            for start in range(0, world, self.ranks_per_group):
+                group = gathered_metadata[start : start + self.ranks_per_group]
+                if len({item[:2] for item in group}) != 1 or group[0][0] in seen:
+                    raise ValueError("NFT reward rank groups disagree on prompt identity or overlap")
+                seen.add(group[0][0])
+
+        run_rank_converged(validate_membership, "grouped NFT reward membership")
+        device = collective_device() if dist.is_initialized() else torch.device("cpu")
+        local = torch.tensor(values, dtype=torch.float32, device=device)  # [G_local]
+        gathered = [torch.empty_like(local) for _ in range(world)]  # W * [G_local]
+        if world > 1:
+            dist.all_gather(gathered, local)
+        else:
+            gathered[0] = local
+        rewards = torch.cat(gathered)  # [W*G_local]
+        std_override = (
+            rewards.std(correction=self.correction) if self.advantage_std_type == "std_full_epoch" else None
+        )  # [] or None
+        facts_by_group: list[dict[str, float | int]] = []
+        for start in range(0, world, self.ranks_per_group):
+            first = start * len(values)
+            advantages, facts = _wfm_group_relative_values(
+                rewards[first : first + self.group_size],
+                eps=self.eps,
+                correction=self.correction,
+                std_override=std_override,
+            )  # [G], facts
+            facts_by_group.append(facts)
+            if start <= rank < start + self.ranks_per_group:
+                offset = (rank - start) * len(values)
+                _stamp_group_reward_facts(trajectories, facts)
+                for trajectory, value in zip(
+                    trajectories, advantages[offset : offset + len(values)].tolist(), strict=True
+                ):
+                    for transition in trajectory.transitions:
+                        transition.advantage = float(value)
+        sum_keys = {"rollout/reward_group_informative", "rollout/reward_group_all_zero"}
+        self._last_metrics = {
+            key: (
+                sum(int(facts[key]) for facts in facts_by_group)
+                if key in sum_keys
+                else max(float(facts[key]) for facts in facts_by_group)
+                if key == "rollout/advantage_abs_max"
+                else self.group_size
+                if key == "rollout/reward_group_size"
+                else sum(float(facts[key]) for facts in facts_by_group) / len(facts_by_group)
+            )
+            for key in facts_by_group[0]
+        }
+
 
 def distributed_group_relative(
     eps: float = 1e-4,
     *,
     group_size: int,
     correction: int = 1,
+    ranks_per_group: int = 0,
+    advantage_std_type: Literal["std_per_group", "std_full_epoch"] = "std_per_group",
 ) -> _DistributedGroupRelative:
     """Normalize one WFM rollout group with Cosmos-RL-compatible fp32 arithmetic.
 
     Without an initialized process group (or with world size one), the caller supplies the complete
-    ``group_size``-member group in one list. With a multi-rank process group, every rank supplies
-    exactly one member and ``group_size`` must equal the world size.
+    ``group_size``-member group in one list. With ``ranks_per_group=0``, every distributed rank
+    supplies exactly one member and ``group_size`` must equal the world size. A positive
+    ``ranks_per_group`` forms adjacent-rank prompt groups; each rank supplies
+    ``group_size / ranks_per_group`` members. ``std_per_group`` normalizes each prompt by its own
+    standard deviation, while ``std_full_epoch`` uses one standard deviation over every reward in
+    the current distributed update and retains an independent mean for each prompt.
 
     ``eps=1e-4`` and ``correction=1`` are the defaults used by the first Cosmos-RL-compatible
     online-WFM/NFT recipe. They remain configurable here and are intentionally distinct from the
@@ -429,7 +560,17 @@ def distributed_group_relative(
         raise ValueError(f"distributed advantage group_size must be >= 2, got {group_size}")
     if correction not in (0, 1):
         raise ValueError(f"distributed advantage correction must be 0 or 1, got {correction}")
-    return _DistributedGroupRelative(eps=eps, group_size=group_size, correction=correction)
+    if isinstance(ranks_per_group, bool) or not isinstance(ranks_per_group, int) or ranks_per_group < 0:
+        raise ValueError("distributed advantage ranks_per_group must be a non-negative integer")
+    if advantage_std_type not in ("std_per_group", "std_full_epoch"):
+        raise ValueError("distributed advantage_std_type must be std_per_group or std_full_epoch")
+    return _DistributedGroupRelative(
+        eps=eps,
+        group_size=group_size,
+        correction=correction,
+        ranks_per_group=ranks_per_group,
+        advantage_std_type=advantage_std_type,
+    )
 
 
 def _advantage_is_finite(value: object) -> bool:
@@ -493,9 +634,15 @@ def require_advantages(trajectories: list[Trajectory]) -> None:
         ValueError: any transition has `advantage is None` (single-rank).
         RuntimeError: any RANK reported a bad advantage (multi-rank), naming the ranks.
     """
-    # Counted, not raised inline. A malformed advantage lands on ONE rank under per-sample sharding,
-    # so raising the moment it is seen would abort that rank while its peers walk into the next
-    # collective -- the very desync `raise_if_any_rank_failed` below exists to prevent.
+    from cosmos_framework.posttrain.utils.dist import run_rank_converged
+
+    run_rank_converged(lambda: validate_local_advantages(trajectories), "GRPO advantage validation")
+
+
+def validate_local_advantages(trajectories: list[Trajectory]) -> None:
+    """Check the local shard; the caller owns the next all-rank validation boundary."""
+    # Count every malformed advantage on this shard. The caller converges the local failure before
+    # other ranks can enter the next collective.
     missing = nonfinite = 0
     malformed: list[str] = []
     for t in trajectories:
@@ -509,33 +656,29 @@ def require_advantages(trajectories: list[Trajectory]) -> None:
                     nonfinite += 1
             except TypeError as exc:
                 malformed.append(str(exc))
-    local_error: Exception | None = None
     # The estimator is CONFIGURED (`config/build.py::build_reward_annotators` is the one config ->
     # reward-stage mapping), so these messages name that seam rather than hard-coding
     # `annotators/advantage.py` -- which is GRPO's estimator and would point every other algorithm's
     # user at a file they never touched.
     if malformed:
-        local_error = ValueError(
+        raise ValueError(
             f"{len(malformed)} transition(s) reached the objective with an advantage that is "
             f"neither a scalar nor a per-token tensor. First: {malformed[0]}"
         )
     elif nonfinite:
-        local_error = ValueError(
+        raise ValueError(
             f"{nonfinite} transition(s) reached the objective with a non-finite advantage. The "
             f"configured advantage estimator (see `config/build.py::build_reward_annotators`) "
             f"produced NaN/inf -- check the values it normalized over, and for the group-relative "
             f"estimator `eps` if the group std is zero."
         )
     elif missing:
-        local_error = ValueError(
+        raise ValueError(
             f"{missing} transition(s) reached the objective with advantage=None. The advantage is "
             f"computed at REWARD time now, by the configured estimator, and travels with the "
             f"trajectory; pass the annotators to the reward worker, e.g. "
             f"RewardWorker(providers, combiner, annotators=build_reward_annotators(rl, name_or_path))."
         )
-    from cosmos_framework.posttrain.utils.dist import raise_if_any_rank_failed
-
-    raise_if_any_rank_failed(local_error, "GRPO advantage validation")
 
 
 def advantage_to_tokens(

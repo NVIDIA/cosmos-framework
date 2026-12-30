@@ -9,8 +9,6 @@ import pytest
 import torch
 import torch.distributed as dist
 from torch import nn
-from torch.distributed.checkpoint import Metadata
-from torch.distributed.checkpoint.metadata import TensorProperties, TensorStorageMetadata
 from torch.distributed.checkpoint.state_dict import (
     StateDictOptions,
     get_optimizer_state_dict,
@@ -96,14 +94,23 @@ def test_dcp_loads_legacy_and_output_first_checkpoints(tmp_path: Path) -> None:
     torch.testing.assert_close(reloaded.experts.gate_up_proj, model.experts.gate_up_proj, rtol=0, atol=0)
 
 
-def test_legacy_checkpoint_into_expert_parallel_weights_is_rejected(tmp_path: Path) -> None:
+def test_legacy_checkpoint_loads_into_expert_parallel_weights(tmp_path: Path) -> None:
+    """Legacy-layout weights load into EP-sharded DTensors through a transposed DTensor view.
+
+    The four-GPU EP=2 x expert-FSDP=2 resume is covered in ``dion2_with_aux_adamw_distributed_test``.
+    """
+    torch.manual_seed(0)
+    legacy = _LegacyExperts()
+    dcp_save(legacy.state_dict(), checkpoint_id=str(tmp_path / "legacy"), no_dist=True)
     dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'store'}", rank=0, world_size=1)
     try:
         mesh = init_device_mesh("cpu", (1,), mesh_dim_names=("ep",))
-        name = "experts.gate_up_proj"
-        weight = distribute_tensor(torch.zeros(E, 2 * I, D), mesh, [Shard(0)])
-        saved = TensorStorageMetadata(TensorProperties(dtype=torch.float32), torch.Size((E, D, 2 * I)), [])
-        with pytest.raises(ValueError, match="expert parallelism"):
-            ExpertLayoutLoadPlanner().set_up_planner({name: weight}, Metadata(state_dict_metadata={name: saved}))
+        state = {
+            "gate_up_proj": distribute_tensor(torch.zeros(E, 2 * I, D), mesh, [Shard(0)]),  # [E,2I,D]
+            "down_proj": distribute_tensor(torch.zeros(E, D, I), mesh, [Shard(0)]),  # [E,D,I]
+        }
+        dcp_load(state, checkpoint_id=str(tmp_path / "legacy"), planner=ExpertLayoutLoadPlanner())
+        for name, weight in state.items():
+            torch.testing.assert_close(weight.full_tensor(), getattr(legacy, name).detach().mT, rtol=0, atol=0)
     finally:
         dist.destroy_process_group()

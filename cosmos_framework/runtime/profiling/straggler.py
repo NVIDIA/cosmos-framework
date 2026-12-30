@@ -165,9 +165,12 @@ class StragglerDetectorV2:
                         }
                     )
 
-                import wandb
+                try:
+                    import wandb
+                except ImportError:
+                    wandb = None  # type: ignore[assignment]
 
-                if wandb.run:
+                if wandb is not None and wandb.run:
                     wandb.log(wandb_info, step=iteration)
 
                 import cosmos_framework.runtime.launch.reproducibility

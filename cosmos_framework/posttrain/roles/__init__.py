@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """roles — concrete role bodies as variant subpackages (env / rollout / reward /
 trainer) + the role factory (`core.factory`, used as `from..roles import roles`
 -> `roles.env(...)`). Each role is declared via the factory and backed by a

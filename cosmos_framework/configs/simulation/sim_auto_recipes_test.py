@@ -66,6 +66,8 @@ def test_sim_auto_stage_composes_with_training_schema(monkeypatch: pytest.Monkey
     }[stage]
     for target, expected in ((config.model._target_, pipeline), (config.executor._target_, executor)):
         assert (locate(target) if isinstance(target, str) else target) is expected
+    assert config.model.config.teacher_forcing_kv_implementation == "multiview_flex_kv"
+    assert "deduplicate_cross_view" not in config.model.config.teacher_forcing_replay_policy
     assert config.model.config.compile.enabled is (stage != 3)
     if stage == 3:
         assert config.trainer.callbacks.dmd2_parity.output_path == "/outputs/phase_metrics.jsonl"

@@ -120,6 +120,7 @@ def _redistribute(
     output: Path,
     chunk_rows: int = _EXCHANGE_ROWS,
     amplify_partitions: bool = True,
+    copy_small_partitions: bool = False,
 ) -> int:
     """Bound memory and preserve source order even across multiple exchange rounds."""
     started = time.monotonic()
@@ -127,7 +128,9 @@ def _redistribute(
     offsets = np.cumsum([0, *counts], dtype=np.int64)
     with _local_phase(group):
         amplified_positions = [
-            local_cache._amplified_node_positions(int(offsets[-1]), total_slots, start, count, amplify_partitions)
+            local_cache._amplified_node_positions(
+                int(offsets[-1]), total_slots, start, count, amplify_partitions, copy_small_partitions
+            )
             for start, count in nodes
         ]
         local_positions = amplified_positions[index]
@@ -154,7 +157,7 @@ def _redistribute(
         with _local_phase(group):
             part = values[begin : begin + chunk_rows]
             if local_positions is not None:
-                # Amplification may route one source row to multiple workers/nodes.
+                # Amplification and copies may route one source row to multiple workers/nodes.
                 # Send in destination-file order; scatter receives into those positions.
                 start = int(offsets[index]) + begin
                 pieces = [
@@ -256,6 +259,7 @@ def prepare_distributed_cache(
         node_slot_start=nodes[index][0],
         node_slot_count=nodes[index][1],
         amplify_partitions=options.get("amplify_partitions", True),
+        copy_small_partitions=options.get("copy_small_partitions", False),
     )
     entry = local_cache._cache_root(cache_root) / local_cache._node_name() / local_cache._identity_digest(identity)
     error = None
@@ -337,6 +341,7 @@ def prepare_distributed_cache(
             output,
             exchange_rows,
             amplify_partitions=options.get("amplify_partitions", True),
+            copy_small_partitions=options.get("copy_small_partitions", False),
         )
         error = None
         try:

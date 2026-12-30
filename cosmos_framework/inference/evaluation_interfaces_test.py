@@ -190,7 +190,7 @@ def test_cli_accepts_legacy_checkpoint_fields(input_option: str, output_option: 
     assert args.use_ema_weights is False
     assert args.model_size == "8B"
     defaults = runner.InferenceArgs(input=[], output=Path("output"))
-    assert defaults.credential_path == "credentials/gcp_checkpoint.secret"
+    assert defaults.credential_path == "credentials/<credential>.secret"
     assert defaults.checkpoint_cache_dir is None
     assert defaults.use_ema_weights is True
     assert defaults.model_size is None
@@ -528,6 +528,7 @@ def test_training_factory_preserves_quantization_and_normalizes_config_once(
     calls: list[dict[str, Any]] = []
     setup = SimpleNamespace(
         cp_size=1,
+        ep_size=1,
         cfgp_size=1,
         dp_shard_size=1,
         dp_replicate_size=1,
@@ -551,6 +552,7 @@ def test_training_factory_preserves_quantization_and_normalizes_config_once(
         credential_path="test.secret",
         fsdp_cpu_offload=False,
         fsdp_separate_reasoner_mlp=False,
+        moe_backend=None,
         use_separate_pipeline_vision_decode_gpu=False,
         use_ema_weights=False,
         experiment_overrides=[],
@@ -720,7 +722,11 @@ def test_public_factory_selects_the_original_checkpoint_branch(
     events: list[Any] = []
     owner = SimpleNamespace()
     monkeypatch.setattr(context, "_maybe_init_distributed", lambda: events.append("distributed"))
-    monkeypatch.setattr(runner, "training_inferencer", lambda value: events.append(value) or owner)
+    monkeypatch.setattr(
+        runner,
+        "training_inferencer",
+        lambda value, *, experiment_module=None: events.append(value) or owner,
+    )
     monkeypatch.setattr(runner, "Inferencer", lambda *args, **kwargs: events.append((args, kwargs)) or owner)
     result = runner.create_inferencer(setup, revision="pinned", device="cpu", local_files_only=True)
     assert result is owner and owner._setup_args.model_dump(mode="json") == before

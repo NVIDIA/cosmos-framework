@@ -195,7 +195,10 @@ def iter_packed_batches(
                 cur, used, running_minimum_packed_tokens = [], 0, 0
             yield [sa]
             continue
-        if cur and key != current_key:
+        # Policy returns actions only. WAM and ID also need decoded video.
+        if cur and (
+            key != current_key or (sa.model_mode == ModelMode.POLICY) != (cur[0].model_mode == ModelMode.POLICY)
+        ):
             yield cur
             cur, used, running_minimum_packed_tokens = [], 0, 0
         current_key = key

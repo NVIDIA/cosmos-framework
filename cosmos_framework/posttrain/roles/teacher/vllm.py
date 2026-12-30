@@ -26,12 +26,14 @@ import math
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from numbers import Real
 from typing import TYPE_CHECKING, Any
 
 import torch
 
 from cosmos_framework.posttrain.algorithm.dpca import build_dpca_signal
+from cosmos_framework.posttrain.comm.weight_digest import tensor_digest_metadata
 from cosmos_framework.posttrain.data.packer import shape_policy_input
 from cosmos_framework.posttrain.roles.teacher.base import (
     TeacherContractError,
@@ -42,6 +44,7 @@ from cosmos_framework.posttrain.roles.vllm_request import vllm_request_media_ide
 from cosmos_framework.posttrain.schema import TeacherSignal, Trajectory
 from cosmos_framework.posttrain.utils.dist import run_rank_converged
 from cosmos_framework.posttrain.utils.identity import canonical_json_sha256
+from cosmos_framework.posttrain.utils.provenance import stamp_vllm_config
 from cosmos_framework.posttrain.utils.rank_state import gather_rank_states
 
 if TYPE_CHECKING:
@@ -147,6 +150,11 @@ class _ParsedTeacherSignal:
     scored_tokens: int
     engine_prompt_token_ids: list[int]
     rollout_logprobs: tuple[float, ...] | None = None
+    means: dict[str, float] = dataclass_field(default_factory=dict)
+
+
+_SUPPORT_MEAN = "train/opd_topk_support_mass_mean"
+_SAMPLED_MEAN = "train/opd_teacher_sampled_logprob_mean"
 
 
 @dataclass(frozen=True)
@@ -279,6 +287,26 @@ def _entry_logprob(value: Any) -> float:
         raise TeacherContractError(f"teacher entry carries a non-numeric logprob: {value!r}") from error
 
 
+def _realized_logprob(entry: Any, token_id: int, position: int) -> float:
+    """Return the teacher's logprob of the realized ``token_id`` from one ``prompt_logprobs`` entry.
+
+    vLLM always includes the prompt token itself in each prompt-position mapping, whatever the
+    requested width, so a missing entry is a contract failure rather than a truncated top-k.
+    """
+    if not isinstance(entry, Mapping):
+        raise TeacherContractError(f"teacher returned no realized-token logprob mapping at position {position}")
+    if token_id not in entry:
+        raise TeacherContractError(
+            f"teacher realized token {token_id} is absent from prompt_logprobs at position {position}"
+        )
+    logprob = _entry_logprob(entry[token_id])
+    if not math.isfinite(logprob) or logprob > _LOGPROB_TOLERANCE:
+        raise TeacherContractError(
+            f"teacher realized-token logprob {logprob!r} at position {position} is not finite/in range"
+        )
+    return logprob
+
+
 class VLLMTeacher:
     """Score realized sequences with a held, optionally tensor-parallel vLLM engine.
 
@@ -304,6 +332,13 @@ class VLLMTeacher:
         conditional_think_prefix: Manual prefix inserted after the text teacher's assistant header
             according to the three DPCA think-boundary cases.
         max_alignment_chunk_tokens: Exact-alignment rejection guard on either tokenizer's chunk.
+        emit_topk: In ``topk`` mode, attach the ``topk_ids``/``topk_logprobs`` pair (OPD and MOPD corrected
+            top-k). A sampled-only request asks for the realized token without a ranked head.
+        emit_sampled: In ``topk`` mode, also attach ``sampled_logprobs``: the teacher's logprob of each
+            scored realized token, read from the same ``prompt_logprobs`` entry (MOPD sampled-token PG).
+        text_only: Score only recorded agent rows without media (MOPD ``teacher_input='recorded_text_tokens'``).
+            Their token ids are sent as recorded and never rendered, so the shared-vocabulary check leaves the
+            chat templates out; any other row is refused before a request is sent.
     """
 
     model: Any
@@ -341,6 +376,9 @@ class VLLMTeacher:
         vocab_size: int | None = None,
         conditional_think_prefix: str = "<think>\n\n</think>\n\n",
         max_alignment_chunk_tokens: int = 64,
+        emit_topk: bool = True,
+        emit_sampled: bool = False,
+        text_only: bool = False,
     ) -> None:
         self.model = model
         self.packer = packer
@@ -373,11 +411,23 @@ class VLLMTeacher:
             max_alignment_chunk_tokens,
             field="max_alignment_chunk_tokens",
         )
+        if not isinstance(emit_topk, bool) or not isinstance(emit_sampled, bool):
+            raise ValueError("emit_topk and emit_sampled must be bools")
+        if self.signal_mode == _TOPK and not (emit_topk or emit_sampled):
+            raise ValueError("signal_mode='topk' must emit the top-k pair, sampled logprobs, or both")
+        if self.signal_mode == _DPCA and (emit_sampled or not emit_topk):
+            raise ValueError("emit_topk/emit_sampled select shared-vocab payloads; signal_mode='dpca' takes neither")
+        self.emit_topk = emit_topk
+        self.emit_sampled = emit_sampled
+        if not isinstance(text_only, bool) or (text_only and self.input_mode != _SHARED_VOCAB_MULTIMODAL):
+            raise ValueError("text_only must be a bool and takes input_mode='shared_vocab_multimodal'")
+        self.text_only = text_only
         self.student_codec = None
         self.teacher_codec = None
         self._teacher_encode: Callable[..., Any] | None = None
         self._teacher_apply_chat_template: Callable[..., Any] | None = None
         self._last_batch_stats: dict[str, float | int] | None = None
+        self._recorded_means: dict[str, dict[str, float]] = {}
         self._validate_mode_pair()
         if self.input_mode == _SHARED_VOCAB_MULTIMODAL:
             inferred_vocab_size = self._validate_shared_vocab()
@@ -390,6 +440,8 @@ class VLLMTeacher:
                 )
         else:
             self._initialize_cross_token_codecs()
+        # Parity record of the scoring engine (best effort, never raises); requests carry no per-request seed.
+        stamp_vllm_config("teacher", model, sampling=self._sampling_kwargs())
 
     @staticmethod
     def _input_mode(value: str) -> str:
@@ -520,6 +572,10 @@ class VLLMTeacher:
         if self.packer is None:
             return None  # explicit test-double path
         student_tokenizer = getattr(self.packer, "tokenizer", None)
+        external_proof: Callable[[object], int] | None = getattr(self.model, "shared_vocab_bound", None)
+        if callable(external_proof):
+            # An external server exposes no tokenizer object; it answers probes instead (roles/teacher/remote.py).
+            return external_proof(student_tokenizer)
         try:
             teacher_tokenizer = self._model_tokenizer()
         except TeacherContractError as error:
@@ -543,7 +599,7 @@ class VLLMTeacher:
             )
         teacher_template = getattr(teacher_tokenizer, "chat_template", None)
         student_template = getattr(student_tokenizer, "chat_template", None)
-        if teacher_template != student_template:
+        if not self.text_only and teacher_template != student_template:
             raise TeacherContractError(
                 "shared-vocabulary OPD requires identical teacher/student chat templates; token "
                 "IDs alone do not prove the same multimodal prompt semantics"
@@ -553,7 +609,9 @@ class VLLMTeacher:
     def _sampling_kwargs(self) -> dict[str, Any]:
         """Return the complete forced-token scoring contract used in request identity."""
         return {
-            "prompt_logprobs": self.top_k if self.signal_mode == _TOPK else 0,
+            "prompt_logprobs": self.top_k if self.signal_mode == _TOPK and self.emit_topk else 0,
+            # Held engines only return numeric supervision. The HTTP facade owns its wire settings.
+            "detokenize": False,
             "max_tokens": 1,
             "temperature": self.scoring_temperature,
             "top_p": 1.0,
@@ -1068,6 +1126,14 @@ class VLLMTeacher:
                     f"got {len(trajectory.transitions)}"
                 )
             transition = trajectory.transitions[0]
+            if transition.recorded is not None:
+                prepared.append(self._prepare_recorded_request(trajectory))
+                continue
+            if self.text_only:
+                raise TeacherContractError(
+                    f"trajectory {trajectory.id!r} is not a recorded agent row; a text-only teacher scores "
+                    "recorded token ids only"
+                )
             completion_ids = self._completion_ids(transition)
             n_ignore = int(transition.algo_extra.get("n_ignore_prefix_tokens", 0))
             # Live rollouts already carry the exact generation prefix. Derive only the scored span
@@ -1120,6 +1186,61 @@ class VLLMTeacher:
                 )
             )
         return prepared
+
+    def _prepare_recorded_request(self, trajectory: Trajectory) -> _PreparedTopKRequest:
+        """A recorded agent row (``algorithm/mopd/recorded.py``): the segment's exact ids, scored at its actions.
+
+        Images are attached as the pixels the serving decoded, with each placeholder run collapsed to one marker
+        for vLLM to expand again; :meth:`_topk_engine_prompt_ids` then proves the expansion reproduced the recorded
+        ids before any position is read.
+        """
+        from cosmos_framework.posttrain.algorithm.mopd.recorded import mopd_row
+        from cosmos_framework.posttrain.data.packer.agent_episode import load_segment, segment_images
+
+        row = mopd_row(trajectory)
+        token_ids = self._validate_token_ids(load_segment(row.recording).token_ids.tolist(), owner="recorded segment")
+        images = segment_images(row.recording)
+        if images and self.text_only:
+            raise TeacherContractError(
+                f"recorded row {trajectory.id!r} carries {len(images)} image(s); a text-only teacher scores rows "
+                "without media"
+            )
+        request: dict[str, Any] = {"prompt_token_ids": list(token_ids)}
+        if images:
+            from PIL import Image
+
+            config = getattr(self.packer, "hf_config", None) or getattr(self.packer, "model_config", None)
+            collapsed, _widths = self._collapse_image_marker_runs(
+                token_ids,
+                image_token_id=getattr(config, "image_token_id", None),
+                vision_start_token_id=getattr(config, "vision_start_token_id", None),
+                vision_end_token_id=getattr(config, "vision_end_token_id", None),
+                expected_widths=tuple(image.length for image in images),
+            )
+            request = {
+                "prompt_token_ids": collapsed,
+                "multi_modal_data": {"image": [Image.fromarray(image.pixels) for image in images]},
+                "multi_modal_uuids": {"image": [image.sha256 for image in images]},
+            }
+        try:
+            media_identity = vllm_request_media_identity(
+                request,
+                context=f"recorded row {trajectory.id!r} teacher request",
+                require_all_content_uuids=_rank_world()[1] > 1,
+            )
+        except (TypeError, ValueError) as error:
+            raise TeacherContractError(str(error)) from error
+        first = row.positions[0]
+        return _PreparedTopKRequest(
+            trajectory=trajectory,
+            request=request,
+            token_ids=token_ids,
+            scored_indices=list(row.positions),
+            prompt_token_count=first,
+            completion_token_count=len(token_ids) - first,
+            n_ignore_prefix_tokens=0,
+            media_identity=media_identity,
+        )
 
     def _prepare_cross_token_batch(self, trajectories: list[Trajectory]) -> list[_PreparedDPCARequest]:
         """Shape a complete text-only or image-conditioned DPCA batch before vLLM."""
@@ -1216,7 +1337,7 @@ class VLLMTeacher:
             return self._prepare_topk_batch(trajectories)
         return self._prepare_cross_token_batch(trajectories)
 
-    def _support(self, entry: Any, position: int) -> tuple[list[int], list[float]]:
+    def _support(self, entry: Any, position: int) -> tuple[list[int], list[float], float]:
         """Validate and return the teacher's own top-k at one scored position."""
         if not isinstance(entry, Mapping) or not entry:
             raise TeacherContractError(f"teacher returned no distribution at position {position}")
@@ -1254,7 +1375,7 @@ class VLLMTeacher:
             raise TeacherContractError(
                 f"teacher top-k support mass at position {position} is {support_mass!r}, outside (0, 1]"
             )
-        return [token_id for token_id, _logprob in ranked], [logprob for _token_id, logprob in ranked]
+        return [token_id for token_id, _logprob in ranked], [logprob for _token_id, logprob in ranked], support_mass
 
     def _parse_topk_outputs(
         self,
@@ -1283,31 +1404,55 @@ class VLLMTeacher:
                     f"teacher returned {len(prompt_logprobs)} logprob entries for {len(engine_prompt_token_ids)} "
                     f"input tokens on trajectory {item.trajectory.id!r}; the response cannot be aligned"
                 )
-            ids: list[list[int]] = []
-            logprobs: list[list[float]] = []
-            for position in item.scored_indices:
-                row_ids, row_logprobs = self._support(prompt_logprobs[position], position)
-                ids.append(row_ids)
-                logprobs.append(row_logprobs)
-            topk_ids = torch.tensor(ids, dtype=torch.int32)  # [T,K]
-            topk_logprobs = torch.tensor(logprobs, dtype=torch.float32)  # [T,K]
-            finite = torch.isfinite(topk_logprobs)  # [T,K]
-            expected_shape = (len(item.scored_indices), self.top_k)
-            if tuple(topk_ids.shape) != expected_shape or tuple(topk_logprobs.shape) != expected_shape:
-                raise TeacherContractError(
-                    f"teacher signal for trajectory {item.trajectory.id!r} has shapes "
-                    f"{tuple(topk_ids.shape)} and {tuple(topk_logprobs.shape)}, expected {expected_shape}"
-                )
-            if not bool(finite.all().item()):
-                raise TeacherContractError(
-                    f"teacher signal for trajectory {item.trajectory.id!r} contains non-finite logprobs"
-                )
+            means: dict[str, float] = {}
+            topk_ids = topk_logprobs = sampled_logprobs = None
+            if self.emit_topk:
+                ids: list[list[int]] = []
+                logprobs: list[list[float]] = []
+                masses: list[float] = []
+                for position in item.scored_indices:
+                    row_ids, row_logprobs, mass = self._support(prompt_logprobs[position], position)
+                    ids.append(row_ids)
+                    logprobs.append(row_logprobs)
+                    masses.append(mass)
+                topk_ids = torch.tensor(ids, dtype=torch.int32)  # [T,K]
+                topk_logprobs = torch.tensor(logprobs, dtype=torch.float32)  # [T,K]
+                expected_shape = (len(item.scored_indices), self.top_k)
+                if tuple(topk_ids.shape) != expected_shape or tuple(topk_logprobs.shape) != expected_shape:
+                    raise TeacherContractError(
+                        f"teacher signal for trajectory {item.trajectory.id!r} has shapes "
+                        f"{tuple(topk_ids.shape)} and {tuple(topk_logprobs.shape)}, expected {expected_shape}"
+                    )
+                if not bool(torch.isfinite(topk_logprobs).all()):
+                    raise TeacherContractError(
+                        f"teacher signal for trajectory {item.trajectory.id!r} contains non-finite logprobs"
+                    )
+                # Reuse the FP64 support checks instead of expanding [T,K] back into Python objects.
+                means[_SUPPORT_MEAN] = math.fsum(masses) / len(masses)
+            if self.emit_sampled:
+                sampled: list[float] = []
+                for position in item.scored_indices:
+                    entry = prompt_logprobs[position]
+                    value = _realized_logprob(entry, engine_prompt_token_ids[position], position)
+                    # Without a ranked head, _support never gets to reject e.g. True as token 1.
+                    if not self.emit_topk and (len(entry) != 1 or type(next(iter(entry))) is not int):
+                        raise TeacherContractError(f"expected one realized integer token at position {position}")
+                    sampled.append(value)
+                sampled_logprobs = torch.tensor(sampled, dtype=torch.float32)  # [T]
+                if not bool(torch.isfinite(sampled_logprobs).all()):
+                    raise TeacherContractError(
+                        f"teacher signal for trajectory {item.trajectory.id!r} contains non-finite sampled logprobs"
+                    )
+                means[_SAMPLED_MEAN] = float(sampled_logprobs.mean(dtype=torch.float64))
             parsed.append(
                 _ParsedTeacherSignal(
                     trajectory=item.trajectory,
-                    signal=TeacherSignal(topk_ids=topk_ids, topk_logprobs=topk_logprobs),
+                    signal=TeacherSignal(
+                        topk_ids=topk_ids, topk_logprobs=topk_logprobs, sampled_logprobs=sampled_logprobs
+                    ),
                     scored_tokens=len(item.scored_indices),
                     engine_prompt_token_ids=engine_prompt_token_ids,
+                    means=means,
                 )
             )
         return parsed
@@ -1467,25 +1612,10 @@ class VLLMTeacher:
                     f"teacher returned {len(prompt_logprobs)} logprob entries for {len(engine_prompt_token_ids)} "
                     f"input tokens on trajectory {item.trajectory.id!r}; the response cannot be aligned"
                 )
-            realized_logprobs: list[float] = []
-            for position in scored_indices:
-                entry = prompt_logprobs[position]
-                if not isinstance(entry, Mapping):
-                    raise TeacherContractError(
-                        f"teacher returned no realized-token logprob mapping at position {position}"
-                    )
-                realized_token_id = engine_prompt_token_ids[position]
-                if realized_token_id not in entry:
-                    raise TeacherContractError(
-                        f"teacher realized token {realized_token_id} is absent from prompt_logprobs "
-                        f"at position {position}"
-                    )
-                logprob = _entry_logprob(entry[realized_token_id])
-                if not math.isfinite(logprob) or logprob > _LOGPROB_TOLERANCE:
-                    raise TeacherContractError(
-                        f"teacher realized-token logprob {logprob!r} at position {position} is not finite/in range"
-                    )
-                realized_logprobs.append(logprob)
+            realized_logprobs = [
+                _realized_logprob(prompt_logprobs[position], engine_prompt_token_ids[position], position)
+                for position in scored_indices
+            ]
             try:
                 signal = build_dpca_signal(
                     item.student_completion_ids,
@@ -1529,22 +1659,19 @@ class VLLMTeacher:
     def _signal_digest(parsed: list[_ParsedTeacherSignal]) -> str:
         identity: list[dict[str, Any]] = []
         for item in parsed:
-            ids = item.signal.topk_ids
-            logprobs = item.signal.topk_logprobs
-            bounds = item.signal.chunk_bounds
-            chunk_logprobs = item.signal.chunk_teacher_logprob
-            if ids is not None and logprobs is not None:
-                payload = {
-                    "topk_ids": ids.tolist(),
-                    # Hex spelling preserves the exact float32 value; parsing already proved finite.
-                    "topk_logprobs_hex": [[float(value).hex() for value in row] for row in logprobs.tolist()],
-                }
-            elif bounds is not None and chunk_logprobs is not None:
-                payload = {
-                    "chunk_bounds": bounds.tolist(),
-                    "chunk_teacher_logprob_hex": [float(value).hex() for value in chunk_logprobs.tolist()],
-                }
-            else:
+            # Hash exact tensor bytes, including shape and dtype, without per-float hex strings.
+            payload = {
+                name: tensor_digest_metadata(tensor)
+                for name, tensor in (
+                    ("topk_ids", item.signal.topk_ids),
+                    ("topk_logprobs", item.signal.topk_logprobs),
+                    ("sampled_logprobs", item.signal.sampled_logprobs),
+                    ("chunk_bounds", item.signal.chunk_bounds),
+                    ("chunk_teacher_logprob", item.signal.chunk_teacher_logprob),
+                )
+                if tensor is not None
+            }
+            if not payload:
                 raise TeacherContractError("ranked teacher parser produced an incomplete signal payload")
             identity.append(
                 {
@@ -1553,16 +1680,17 @@ class VLLMTeacher:
                     **payload,
                 }
             )
-        return canonical_json_sha256(identity, context="ranked teacher signal identity")
+        return canonical_json_sha256({"version": 2, "signals": identity}, context="ranked teacher signal identity")
 
     def _score_with_retry(
         self,
         prepared: list[_PreparedTopKRequest] | list[_PreparedDPCARequest],
+        *,
+        ranked: bool,
     ) -> tuple[list[_ParsedTeacherSignal], str, int]:
         scorable = [item for item in prepared if item.scored_indices]
         if not scorable:
-            empty_digest = canonical_json_sha256([], context="empty ranked teacher signal identity")
-            return [], empty_digest, 0
+            return [], self._signal_digest([]) if ranked else "", 0
         engine_inputs = [item.request for item in scorable]
         last_error: Exception | None = None
         for attempt in range(1, self.max_attempts + 1):
@@ -1581,6 +1709,8 @@ class VLLMTeacher:
                         lambda: self._parse_dpca_outputs(prepared, outputs),
                         f"ranked teacher DPCA output parsing attempt {attempt}",
                     )
+                if not ranked:
+                    return parsed, "", attempt
                 signal_digest = run_rank_converged(
                     lambda: self._signal_digest(parsed),
                     f"ranked teacher signal digest attempt {attempt}",
@@ -1613,17 +1743,10 @@ class VLLMTeacher:
             "train/opd_teacher_scored_tokens": scored_tokens,
         }
         if self.signal_mode == _TOPK:
-            support_masses: list[float] = []
-            for item in parsed:
-                topk_logprobs = item.signal.topk_logprobs  # [T,K]
-                if topk_logprobs is None:
-                    raise TeacherContractError("top-k diagnostics received a signal without topk_logprobs")
-                support_masses.extend(
-                    math.fsum(math.exp(float(logprob)) for logprob in row) for row in topk_logprobs.tolist()
-                )
-            stats["train/opd_topk_support_mass_mean"] = (
-                math.fsum(support_masses) / len(support_masses) if support_masses else 0.0
-            )
+            for key, enabled in ((_SUPPORT_MEAN, self.emit_topk), (_SAMPLED_MEAN, self.emit_sampled)):
+                if enabled:
+                    total = math.fsum(item.means[key] * item.scored_tokens for item in parsed)
+                    stats[key] = total / scored_tokens if scored_tokens else 0.0
             return stats
 
         chunk_lengths: list[int] = []
@@ -1697,6 +1820,10 @@ class VLLMTeacher:
             "trajectories": [item.identity() for item in prepared],
         }
 
+    def take_recorded_means(self, trajectory_id: str) -> dict[str, float]:
+        """The leader's per-row diagnostics for an episode whose final group is still provisional."""
+        return self._recorded_means.pop(trajectory_id)
+
     def batch_stats(self) -> dict[str, float | int]:
         """Consume tensor-free diagnostics from the latest successful :meth:`score` call."""
         if self._last_batch_stats is None:
@@ -1708,28 +1835,33 @@ class VLLMTeacher:
     def score(self, trajectories: list[Trajectory]) -> TeacherScoreResult:
         """Attach one valid teacher signal per non-empty trajectory, atomically on rank 0."""
         self._last_batch_stats = None
+        self._recorded_means.clear()
+        rank, world_size = _rank_world()
         prepared = run_rank_converged(
             lambda: self._prepare_batch(trajectories),
             "ranked teacher batch preparation",
         )
-        request_identity = self._request_identity(prepared)
-        request_digest = run_rank_converged(
-            lambda: _ordered_request_digest(request_identity),
-            "ranked teacher request digest",
-        )
-        run_rank_converged(
-            lambda: _require_identical_digest(request_digest, context="ranked teacher request"),
-            "ranked teacher request convergence",
-        )
-        parsed, signal_digest, attempts = self._score_with_retry(prepared)
-        rank, world_size = _rank_world()
+        request_digest = ""
+        if world_size > 1:
+            request_digest = run_rank_converged(
+                lambda: _ordered_request_digest(self._request_identity(prepared)),
+                "ranked teacher request digest",
+            )
+            run_rank_converged(
+                lambda: _require_identical_digest(request_digest, context="ranked teacher request"),
+                "ranked teacher request convergence",
+            )
+        parsed, signal_digest, attempts = self._score_with_retry(prepared, ranked=world_size > 1)
         scored_tokens = sum(item.scored_tokens for item in parsed)
         self._last_batch_stats = self._make_batch_stats(parsed, attempts)
         if rank == 0:
             # Commit only after every row, every trajectory, and every TP lane has succeeded. Until
             # this loop, retries and failures leave the caller's trajectories byte-for-byte untouched.
             for item in parsed:
-                item.trajectory.transitions[0].targets = item.signal
+                transition = item.trajectory.transitions[0]
+                transition.targets = item.signal
+                if transition.recorded is not None:
+                    self._recorded_means[item.trajectory.id] = item.means
             return trajectories
         return TeacherRankStatus(
             rank=rank,

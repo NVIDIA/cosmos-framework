@@ -18,7 +18,6 @@ import torch
 from cosmos_framework.model.reasoner.qwen3_vl_moe.configuration_qwen3_vl_moe import (
     Qwen3VLMoeTextConfig,
 )
-from cosmos_framework.model.reasoner.qwen3_vl_moe.moe import create_text_experts
 from cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe import (
     Qwen3VLMoeTextSparseMoeBlock,
 )
@@ -80,7 +79,6 @@ class _FlakyMoE(torch.nn.Module):
         )
         torch.manual_seed(7)
         block = Qwen3VLMoeTextSparseMoeBlock(config)
-        block.experts = create_text_experts(config, implementation_type="naive")
         v = torch.ones(_HIDDEN)
         with torch.no_grad():
             block.gate.weight.copy_(torch.stack([v, v, v, -v]))

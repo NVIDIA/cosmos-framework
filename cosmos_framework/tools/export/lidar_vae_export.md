@@ -86,8 +86,8 @@ constructor defaults, malformed tensors/configuration, migration errors, and
 conversion/index behavior. They do not execute attention or generation kernels.
 
 ```bash
-uv run pytest cosmos_framework/scripts/lidar_vae_export_test.py \
-  cosmos_framework/scripts/multiview_export_test.py cosmos_framework/scripts/export_model_test.py
+uv run pytest cosmos_framework/tools/export/lidar_vae_export_test.py \
+  cosmos_framework/tools/export/multiview_export_test.py cosmos_framework/tools/export/export_model_test.py
 ```
 
 After running both export stages on a production checkpoint, validate the

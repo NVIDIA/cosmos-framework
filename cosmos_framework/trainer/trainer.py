@@ -1043,8 +1043,8 @@ class Trainer:
                 self._wait_for_every_rank_app_end()
             raise
         finally:
-            if not getattr(self, "_embedded", False) and dist.is_available() and dist.is_initialized():
-                dist.destroy_process_group()
+            if not getattr(self, "_embedded", False):
+                distributed.destroy_process_group()  # runs the pre-destroy hooks first
             self._finalized = True
 
     #: How long the ranks wait for each other's `on_app_end` when an exit request is pending (an archive drain).
@@ -1373,8 +1373,13 @@ class Trainer:
             output (dict[str, torch.Tensor]): The executor output from the training data batch (dictionary of tensors).
             loss (torch.Tensor): The total loss of the training data batch.
         """
-        # Only let DDP sync gradient at the last iteration of the gradient accumulation window
-        with distributed.ddp_sync_grad(self.model_ddp, self.grad_accum_iter == self.accumulation_steps - 1):
+        # Reused FSDP groups may expose different gradient sets during one LOOP backward. Their deferred
+        # HSDP fusion buffer cannot accumulate those shapes; synchronizing each microbatch keeps the same
+        # accumulated gradient and optimizer clock without retaining that buffer across group reentries.
+        sync_gradients = self.grad_accum_iter == self.accumulation_steps - 1 or bool(
+            getattr(self.config.trainer, "sync_gradients_every_microbatch", False)
+        )
+        with distributed.ddp_sync_grad(self.model_ddp, sync_gradients):
             self.callbacks.on_before_forward(iteration=iteration)
             with self.training_timer("forward"):
                 with self.straggler_detector.profile_section(
@@ -1495,6 +1500,12 @@ class Trainer:
             dataloader_val (torch.utils.data.DataLoader): The validation data loader.
             iteration (int): Current iteration number.
         """
+        preserve_rng = getattr(self.config.trainer, "preserve_validation_rng", False)
+        devices = [torch.cuda.current_device()] if preserve_rng and torch.cuda.is_available() else []
+        with torch.random.fork_rng(devices=devices, enabled=preserve_rng):
+            self._validate(dataloader_val, iteration)
+
+    def _validate(self, dataloader_val: torch.utils.data.DataLoader, iteration: int) -> None:
         self.callbacks.on_validation_start(self.executor.pipeline, dataloader_val, iteration=iteration)
         self.executor.pipeline.eval()
         max_val_iter = self.config.trainer.max_val_iter

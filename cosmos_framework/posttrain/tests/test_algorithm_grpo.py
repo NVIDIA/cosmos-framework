@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """@L0 @CPU: `algorithm/grpo.py` — the `legacy_pg` GRPO objective and its shaping seam.
 
 The ESTIMATOR that writes `transition.advantage` is tested in `test_algorithm_advantage.py`; every

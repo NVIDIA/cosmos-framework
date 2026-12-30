@@ -45,6 +45,7 @@ from cosmos_framework.data.tokenizer.radar.grid import (
     RANGE_MAX_M,
     SENSOR_KEY,
     SIN_PHASE,
+    Grid,
     azimuth_column,
     cell_centres,
     cell_of,
@@ -278,6 +279,32 @@ def velocity_of(sin_phase: np.ndarray, cos_phase: np.ndarray, doppler_ambiguity:
 def rasterize_radar(
     clip: Ars620Clip, scan_index: int, norms: dict[str, Normalization]
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Render one decoded ARS 620 cycle on the MADS canvas."""
+    selected = clip.scan_index == scan_index
+    return rasterize_detections(
+        distance=clip.distance[selected],
+        azimuth=clip.azimuth[selected],
+        elevation=clip.elevation[selected],
+        radial_velocity=clip.radial_velocity[selected],
+        doppler_ambiguity=clip.doppler_ambiguity[selected],
+        snr=clip.snr[selected],
+        rcs=clip.rcs[selected],
+        norms=norms,
+    )
+
+
+def rasterize_detections(
+    *,
+    distance: np.ndarray,
+    azimuth: np.ndarray,
+    elevation: np.ndarray,
+    radial_velocity: np.ndarray,
+    doppler_ambiguity: np.ndarray,
+    snr: np.ndarray,
+    rcs: np.ndarray,
+    norms: dict[str, Normalization],
+    shape: Grid = GRID,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """One radar cycle's detections on the grid, normalized to [-1, 1].
 
     Where two detections share a cell the stronger RCS wins; at 1024 x 1024 this
@@ -285,20 +312,13 @@ def rasterize_radar(
 
     Returns the dense grid plus occupied ``(row, col)`` indices for packing.
     """
-    sel = clip.scan_index == scan_index
-    sel &= clip.distance < RANGE_MAX_M - RANGE_OVERFLOW_TOL_M
-
-    grid = empty_grid()
-    empty = np.empty(0, dtype=np.int64)
-    if not sel.any():
-        return grid, empty, empty
-
-    row, col, inside = cell_of(clip.distance[sel], np.degrees(clip.azimuth[sel]))
+    grid = empty_grid(shape)
+    row, col, inside = cell_of(distance, np.degrees(azimuth), shape)
+    inside &= distance < shape.range_span_m - RANGE_OVERFLOW_TOL_M
     row, col = row[inside], col[inside]
-    rcs = clip.rcs[sel][inside]
-    snr = clip.snr[sel][inside]
-    elevation = np.degrees(clip.elevation[sel][inside])
-    sin_phase, cos_phase = phase_of(clip.radial_velocity[sel][inside], clip.doppler_ambiguity[sel][inside])
+    rcs, snr = rcs[inside], snr[inside]
+    elevation = np.degrees(elevation[inside])
+    sin_phase, cos_phase = phase_of(radial_velocity[inside], doppler_ambiguity[inside])
 
     # Resolve collisions by writing in ascending RCS so the strongest lands last.
     order = np.argsort(rcs, kind="stable")
@@ -309,7 +329,7 @@ def rasterize_radar(
     grid[SIN_PHASE, row, col] = sin_phase[order]
     grid[COS_PHASE, row, col] = cos_phase[order]
     grid[MASK, row, col] = 1.0
-    packed = row * GRID.azimuth_cols + col
+    packed = row * shape.azimuth_cols + col
     _, first_in_rev = np.unique(packed[::-1], return_index=True)
     keep = len(packed) - 1 - first_in_rev
     return grid, row[keep], col[keep]
@@ -419,9 +439,11 @@ def sensor_from_world_at_frac(sensor_to_rig: np.ndarray, poses: np.ndarray, fram
     return np.linalg.inv(sensor_to_rig) @ np.linalg.inv(rig_to_world)
 
 
-def line_of_sight_at_cells(row: np.ndarray, col: np.ndarray, elevation_deg: np.ndarray) -> np.ndarray:
+def line_of_sight_at_cells(
+    row: np.ndarray, col: np.ndarray, elevation_deg: np.ndarray, shape: Grid = GRID
+) -> np.ndarray:
     """Unit vector from the sensor to occupied cells, shape ``(N, 3)``."""
-    _, azimuths = cell_centres()
+    _, azimuths = cell_centres(shape)
     azimuth = azimuths[col]
     elevation = np.radians(elevation_deg)
     horizontal = np.cos(elevation)
@@ -454,13 +476,14 @@ def _fill_map_phase_channels(
     norms: dict[str, Normalization],
     occupied_row: np.ndarray,
     occupied_col: np.ndarray,
+    shape: Grid = GRID,
 ) -> None:
     """Write sin/cos Doppler phase on occupied map cells only."""
     if occupied_row.size == 0:
         return
     row, col = occupied_row, occupied_col
     elevation_deg = norms["elevation"].inverse(grid[ELEVATION, row, col])
-    line_of_sight = line_of_sight_at_cells(row, col, elevation_deg)
+    line_of_sight = line_of_sight_at_cells(row, col, elevation_deg, shape)
     rate = range_rate(line_of_sight, velocity, np.zeros(3, dtype=np.float64))
     owner_at_cell = owner[row, col]
     rotation = sensor_from_world[:3, :3]
@@ -605,7 +628,7 @@ def plane_through(points: np.ndarray) -> tuple[float, float, float]:
     return float(fit[0]), float(fit[1]), float(fit[2])
 
 
-def polar_polygon_fill(ring: np.ndarray, plane: tuple[float, float, float]) -> np.ndarray:
+def polar_polygon_fill(ring: np.ndarray, plane: tuple[float, float, float], shape: Grid = GRID) -> np.ndarray:
     """Fill a sensor-frame polygon densely in grid space: one sample per cell.
 
     A lattice in metres cannot fill the grid, because a feature a few metres
@@ -627,7 +650,6 @@ def polar_polygon_fill(ring: np.ndarray, plane: tuple[float, float, float]) -> n
     """
     plan = np.asarray(ring, dtype=np.float64)[:, :2]
     closed = np.concatenate([plan, plan[:1]]) if not np.allclose(plan[0], plan[-1]) else plan
-    shape = GRID
     azimuth_max = shape.azimuth_span_deg
 
     # Azimuth sweeps monotonically along a straight segment seen from outside,
@@ -647,13 +669,13 @@ def polar_polygon_fill(ring: np.ndarray, plane: tuple[float, float, float]) -> n
     row_hi = min(int(np.ceil(high_range / shape.range_span_m * shape.range_bins)) + 1, shape.range_bins)
     # Taken as min/max of the mapped endpoints rather than mapped in order, so
     # the window does not depend on whether columns rise or fall with azimuth.
-    edges = azimuth_column(np.array([low_azimuth, high_azimuth]))
+    edges = azimuth_column(np.array([low_azimuth, high_azimuth]), shape)
     col_lo = max(int(np.floor(edges.min())), 0)
     col_hi = min(int(np.ceil(edges.max())) + 1, shape.azimuth_cols)
     if row_hi <= row_lo or col_hi <= col_lo:
         return np.zeros((0, 3))
 
-    ranges, azimuths = cell_centres()
+    ranges, azimuths = cell_centres(shape)
     distance = ranges[row_lo:row_hi][:, None]
     cosine, sine = np.cos(azimuths[col_lo:col_hi])[None, :], np.sin(azimuths[col_lo:col_hi])[None, :]
     radius = np.broadcast_to(distance, (row_hi - row_lo, col_hi - col_lo)).astype(np.float64)
@@ -669,7 +691,7 @@ def polar_polygon_fill(ring: np.ndarray, plane: tuple[float, float, float]) -> n
     return np.column_stack([candidates[inside], height[inside]])
 
 
-def surface_fill(local: np.ndarray) -> np.ndarray:
+def surface_fill(local: np.ndarray, shape: Grid = GRID) -> np.ndarray:
     """Dense grid-space fill for a surface ring already in the sensor frame.
 
     Falls back to nothing when the ring encloses no meaningful area: the
@@ -677,7 +699,7 @@ def surface_fill(local: np.ndarray) -> np.ndarray:
     """
     if len(local) < 3 or ring_area(local) < MIN_SURFACE_AREA_M2:
         return np.zeros((0, 3))
-    return polar_polygon_fill(local, plane_through(local))
+    return polar_polygon_fill(local, plane_through(local), shape)
 
 
 def _min_distance_to_ring(ring: np.ndarray) -> float:
@@ -694,7 +716,7 @@ def _min_distance_to_ring(ring: np.ndarray) -> float:
     return float(np.linalg.norm(start + step[:, None] * edge, axis=1).min())
 
 
-def footprint_samples(box: labels.ObjectBox, sensor_from_world: np.ndarray) -> np.ndarray:
+def footprint_samples(box: labels.ObjectBox, sensor_from_world: np.ndarray, shape: Grid = GRID) -> np.ndarray:
     """Fill an object footprint densely in grid space: one sample per cell.
 
     A cuboid is the flat special case of `polar_polygon_fill`, taking the box
@@ -710,10 +732,10 @@ def footprint_samples(box: labels.ObjectBox, sensor_from_world: np.ndarray) -> n
     radii = np.maximum(np.linalg.norm(poly - centre, axis=1, keepdims=True), 1e-6)
     poly = centre + (poly - centre) * (1.0 + FOOTPRINT_DILATION_M / radii)
     height = float(labels.transform_points(box.object_to_world[:3, 3][None], sensor_from_world)[0, 2])
-    return polar_polygon_fill(poly, (0.0, 0.0, height))
+    return polar_polygon_fill(poly, (0.0, 0.0, height), shape)
 
 
-def _sample_cells(points: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+def _sample_cells(points: np.ndarray, shape: Grid = GRID) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
     """Project sensor-frame samples to in-bounds grid indices and elevation degrees."""
     points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
     if len(points) == 0:
@@ -726,7 +748,7 @@ def _sample_cells(points: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarra
     points = points[keep]
     horizontal = horizontal[keep]
     distance = distance[keep]
-    row, col, inside = cell_of(distance, np.degrees(np.arctan2(points[:, 1], points[:, 0])))
+    row, col, inside = cell_of(distance, np.degrees(np.arctan2(points[:, 1], points[:, 0])), shape)
     row, col = row[inside], col[inside]
     if len(row) == 0:
         return None
@@ -734,7 +756,9 @@ def _sample_cells(points: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarra
     return row, col, elevation
 
 
-def _plus_stamp(row: np.ndarray, col: np.ndarray, elevation: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _plus_stamp(
+    row: np.ndarray, col: np.ndarray, elevation: np.ndarray, shape: Grid = GRID
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Grow single-cell samples into a plus of cells, dropping arms off the grid.
 
     The arms inherit the centre's elevation, which belongs to the feature rather
@@ -742,7 +766,6 @@ def _plus_stamp(row: np.ndarray, col: np.ndarray, elevation: np.ndarray) -> tupl
     clipped onto the edge, so a pole at the azimuth limit does not smear a
     column of paint down the border.
     """
-    shape = GRID
     offsets = [(0, 0)]
     for arm in range(1, PLUS_STAMP_ARM_CELLS + 1):
         offsets += [(-arm, 0), (arm, 0), (0, -arm), (0, arm)]
@@ -796,9 +819,9 @@ def _paint_jobs_batched(
     norms: dict[str, Normalization],
     *,
     track_painted: bool = False,
+    shape: Grid = GRID,
 ) -> tuple[dict[str, int], np.ndarray, np.ndarray]:
     """Paint all map jobs in one vectorized pass, preserving returnability order."""
-    shape = GRID
     azimuth_cols = shape.azimuth_cols
     rows_parts: list[np.ndarray] = []
     cols_parts: list[np.ndarray] = []
@@ -810,12 +833,12 @@ def _paint_jobs_batched(
     job_parts: list[np.ndarray] = []
 
     for job_index, (rank, key, owner_id, samples, stamp) in enumerate(jobs):
-        sampled = _sample_cells(samples)
+        sampled = _sample_cells(samples, shape)
         if sampled is None:
             continue
         row, col, elevation = sampled
         if stamp:
-            row, col, elevation = _plus_stamp(row, col, elevation)
+            row, col, elevation = _plus_stamp(row, col, elevation, shape)
         count = len(row)
         rows_parts.append(row)
         cols_parts.append(col)
@@ -920,6 +943,7 @@ def rasterize_map(
     object_velocity: dict[str, np.ndarray],
     *,
     track_painted: bool = False,
+    shape: Grid = GRID,
 ) -> tuple[np.ndarray, dict[str, int], np.ndarray, np.ndarray]:
     """The world scenario map on the same grid, same channels, same bounds.
 
@@ -931,8 +955,7 @@ def rasterize_map(
     overriding is what keeps the class code and the Doppler in a cell describing
     the same thing.
     """
-    shape = GRID
-    grid = empty_grid()
+    grid = empty_grid(shape)
     owner = np.full((shape.range_bins, shape.azimuth_cols), STATIC_OWNER, dtype=np.int32)
 
     world_to_sensor_rotation = sensor_from_world[:3, :3]
@@ -940,7 +963,7 @@ def rasterize_map(
     jobs: list[tuple[float, str, int, np.ndarray, bool]] = []
     for rank, key, kind, data in static_jobs:
         local = data @ world_to_sensor_rotation.T + world_to_sensor_translation
-        samples = surface_fill(local) if kind == "surface" else local
+        samples = surface_fill(local, shape) if kind == "surface" else local
         jobs.append((rank, key, STATIC_OWNER, samples, kind == "cross"))
     # One velocity per moving object is enough: median in-box Doppler spread is
     # 0.10 m/s. Objects flagged static keep the static owner, which is correct:
@@ -956,7 +979,9 @@ def rasterize_map(
             owner_id = len(movers)
         else:
             owner_id = STATIC_OWNER
-        jobs.append((returnability.get(key, 0.0), key, owner_id, footprint_samples(box, sensor_from_world), False))
+        jobs.append(
+            (returnability.get(key, 0.0), key, owner_id, footprint_samples(box, sensor_from_world, shape), False)
+        )
 
     jobs.sort(key=lambda job: job[0])
     painted, occupied_row, occupied_col = _paint_jobs_batched(
@@ -966,6 +991,7 @@ def rasterize_map(
         codes,
         norms,
         track_painted=track_painted,
+        shape=shape,
     )
 
     # Phase is derived only on occupied cells; vacant grid slots stay at zero.
@@ -979,6 +1005,7 @@ def rasterize_map(
         norms=norms,
         occupied_row=occupied_row,
         occupied_col=occupied_col,
+        shape=shape,
     )
 
     return grid, painted, occupied_row, occupied_col

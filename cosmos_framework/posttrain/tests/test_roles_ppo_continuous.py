@@ -82,6 +82,8 @@ def test_checkpoint_refuses_changed_processor_and_collector_suite(tmp_path):
     learner.set_publication_version(1)
     checkpoint = str(tmp_path / "checkpoint")
     save_policy_checkpoint(learner, checkpoint, data=collector)
+    # The DCP control tail (trainer.pt, data.pt) is written asynchronously; join it before reading back.
+    learner.finalize_checkpoints()
     changed = JointPPOTrainer(GaussianPolicy(), recipe, source_identity={"processor": "changed-source"})
     before = changed.evaluation_state()
     with pytest.raises(RuntimeError, match="identity differs"):

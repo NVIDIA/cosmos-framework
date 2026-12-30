@@ -148,6 +148,13 @@ class SampleSpec:
         spatial_compression: VAE spatial stride.
         temporal_compression: VAE temporal stride.
         patch_spatial: Generation-tower patch size.
+        lr_resolution: For a paired super-resolution sample, the resolution tier of its
+            low-resolution condition (e.g. ``"544"`` for the ``1080`` target); ``None``
+            for an ordinary sample. A paired sample carries two vision items, ``[LR,
+            HR]``: the LR is clean conditioning at the same frame count, packed before
+            the HR target into the generation stream, so its tokens count as generation
+            tokens -- they are attended over and run through the generation tower like
+            any other. ``resolution`` stays the HR target's tier.
     """
 
     modality: Modality
@@ -159,6 +166,7 @@ class SampleSpec:
     spatial_compression: int = SPATIAL_COMPRESSION
     temporal_compression: int = TEMPORAL_COMPRESSION
     patch_spatial: int = PATCH_SPATIAL
+    lr_resolution: str | None = None
 
     def __post_init__(self) -> None:
         if self.modality not in ("image", "video"):
@@ -177,6 +185,15 @@ class SampleSpec:
                 )
         if self.text_tokens < 0 or self.sound_tokens < 0:
             raise ValueError("text_tokens and sound_tokens must be non-negative")
+        if self.lr_resolution is not None:
+            # Both tiers must define this aspect, as the model resolves the LR size from the HR's aspect.
+            lr_height, lr_width = resolve_pixel_shape(self.modality, self.lr_resolution, self.aspect_ratio)
+            hr_height, hr_width = self.pixel_shape
+            if lr_height >= hr_height or lr_width >= hr_width:
+                raise ValueError(
+                    f"LR tier {self.lr_resolution!r} ({lr_width}x{lr_height}) must be smaller than the HR tier "
+                    f"{self.resolution!r} ({hr_width}x{hr_height})."
+                )
 
     @property
     def pixel_shape(self) -> tuple[int, int]:
@@ -197,8 +214,15 @@ class SampleSpec:
         return latent_frames(self.num_pixel_frames, self.temporal_compression)
 
     @property
-    def vision_tokens(self) -> int:
-        """Vision generation tokens contributed by this sample."""
+    def lr_pixel_shape(self) -> tuple[int, int] | None:
+        """Padded LR canvas ``(height, width)`` of a paired SR sample, ``None`` for an ordinary one."""
+        if self.lr_resolution is None:
+            return None
+        return resolve_pixel_shape(self.modality, self.lr_resolution, self.aspect_ratio)
+
+    @property
+    def hr_vision_tokens(self) -> int:
+        """Vision tokens of the generated item: the whole sample's, unless it is a paired SR sample."""
         height, width = self.pixel_shape
         return vision_tokens(
             height,
@@ -208,6 +232,33 @@ class SampleSpec:
             self.temporal_compression,
             self.patch_spatial,
         )
+
+    @property
+    def lr_vision_tokens(self) -> int:
+        """Vision tokens of a paired SR sample's LR condition; ``0`` for an ordinary sample.
+
+        Mirrors the model's packed length (``crop_scaled_condition_items``): the LR covers the
+        whole padded HR canvas, so its positions scale by HR over LR size and it keeps only the
+        latent rows and columns covering the HR's, ``ceil(hr_latent / scale)`` -- here its whole
+        latent, as the synthetic HR has no padding -- before the same ceil-divided patchify.
+        """
+        lr_shape = self.lr_pixel_shape
+        if lr_shape is None:
+            return 0
+        lr_height, lr_width = lr_shape
+        hr_height, hr_width = self.pixel_shape
+        stride = self.spatial_compression
+        if lr_height % stride or lr_width % stride:
+            raise ValueError(f"LR canvas {lr_height}x{lr_width} is not divisible by the VAE spatial stride {stride}.")
+        latent_rows = min(lr_height // stride, math.ceil((hr_height // stride) / (hr_height / lr_height)))
+        latent_cols = min(lr_width // stride, math.ceil((hr_width // stride) / (hr_width / lr_width)))
+        tokens_per_frame = math.ceil(latent_rows / self.patch_spatial) * math.ceil(latent_cols / self.patch_spatial)
+        return self.latent_frames * tokens_per_frame
+
+    @property
+    def vision_tokens(self) -> int:
+        """Vision generation tokens contributed by this sample, both items of a paired SR sample."""
+        return self.hr_vision_tokens + self.lr_vision_tokens
 
     @property
     def gen_tokens(self) -> int:
@@ -222,6 +273,9 @@ class SampleSpec:
     @property
     def name(self) -> str:
         """Stable identifier used as the bucket key in reports and calibration files."""
+        if self.lr_resolution is not None:
+            route = f"{self.resolution}from{self.lr_resolution}"
+            return f"sr_image_{route}" if self.modality == "image" else f"sr_{route}_{self.num_pixel_frames}f"
         if self.modality == "image":
             return f"image_{self.resolution}"
         return f"video_{self.resolution}_{self.num_pixel_frames}f"
@@ -232,4 +286,10 @@ class SampleSpec:
         shape = f"{width}x{height}"
         if self.modality == "video":
             shape += f"x{self.num_pixel_frames}f"
-        return f"{self.name} ({shape}, {self.total_tokens} tokens: {self.gen_tokens} gen + {self.text_tokens} text)"
+        lr_shape = self.lr_pixel_shape
+        if lr_shape is not None:
+            shape += f" from {lr_shape[1]}x{lr_shape[0]} LR"
+            gen = f"{self.gen_tokens} gen ({self.hr_vision_tokens} HR + {self.lr_vision_tokens} LR)"
+        else:
+            gen = f"{self.gen_tokens} gen"
+        return f"{self.name} ({shape}, {self.total_tokens} tokens: {gen} + {self.text_tokens} text)"

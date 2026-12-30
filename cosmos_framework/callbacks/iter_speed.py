@@ -8,7 +8,11 @@ import time
 from typing import TYPE_CHECKING, Any
 
 import torch
-import wandb
+
+try:
+    import wandb
+except ImportError:
+    wandb = None  # type: ignore[assignment]
 from torch import Tensor
 
 from cosmos_framework.callbacks.every_n import EveryN

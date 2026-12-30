@@ -102,7 +102,7 @@ def prepare_student_model(saved_model: dict[str, Any]) -> tuple[dict[str, Any], 
         report["skipped_default_subtrees"],
     )
     # G2a (declared, 2026-11-04): a projection change's "after" is the student's FINAL value. The projection may add a subtree
-    # (the migrated teacher_forcing_replay_policy) that the default fill then completes (deduplicate_cross_view); the snapshot
+    # (the migrated teacher_forcing_replay_policy) that the default fill then completes; the snapshot
     # above was taken before that fill, so the report disagreed with the config it describes (legacy main has the same defect:
     # its own test_preparation_projects_migrates_and_reports_defaults_without_mutating_input is red there). The inserted
     # defaults stay reported separately in added_defaults.

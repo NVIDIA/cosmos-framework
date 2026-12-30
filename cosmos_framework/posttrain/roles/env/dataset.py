@@ -14,12 +14,13 @@ import gzip
 import hashlib
 import io
 import json
+import os
 import random
 import zlib
 from collections.abc import Callable, Iterator, Mapping
 from typing import IO, Any, NamedTuple
 
-from cosmos_framework.posttrain.roles.env.cursor import IndexedCursor
+from cosmos_framework.posttrain.roles.env.cursor import CursorStateUnavailable, IndexedCursor
 from cosmos_framework.posttrain.schema import ObsBundle
 
 
@@ -287,12 +288,79 @@ def _jsonl_objects(path: str) -> Iterator[tuple[int, dict[str, Any]]]:
         yield from _objects_from(path, handle)
 
 
-def jsonl_prompts(path: str, prompt_column: str, response_column: str = "") -> list[dict[str, Any]]:
+class _Sha256FileIO(io.FileIO):
+    """A binary file whose digest covers exactly the bytes read since its last rewind."""
+
+    def __init__(self, path: str) -> None:
+        super().__init__(path, "rb")
+        self.digest: Any = hashlib.sha256()
+
+    def readinto(self, buffer: Any) -> int | None:
+        count = super().readinto(buffer)
+        if count:
+            self.digest.update(memoryview(buffer)[:count])
+        return count
+
+    def readall(self) -> bytes:
+        data = super().readall()
+        self.digest.update(data)
+        return data
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        position = super().seek(offset, whence)
+        if position == 0:
+            self.digest = hashlib.sha256()
+        elif not (whence == os.SEEK_CUR and offset == 0):
+            raise RuntimeError("prompt JSONL fingerprinting requires sequential reads")
+        return position
+
+
+class JsonlPrompts(list[dict[str, Any]]):
+    """Validated `DatasetEnv` prompt rows plus the content identity of the bytes they were read from.
+
+    The fingerprint is what lets `IndexedCursor` checkpoint the next-row position; an edited or
+    replaced file changes it, so a restore refuses to continue into different rows.
+    """
+
+    def __init__(self, rows: list[dict[str, Any]], fingerprint: str) -> None:
+        super().__init__(rows)
+        self._fingerprint: str = fingerprint
+
+    def cursor_fingerprint(self) -> str:
+        """Content identity for exact cursor resume: the file bytes and the row count."""
+        return self._fingerprint
+
+
+def jsonl_prompts(path: str, prompt_column: str, response_column: str = "") -> JsonlPrompts:
     """Read a JSONL prompt file into `DatasetEnv` rows, renaming `prompt_column` to `prompt` and
     `response_column` to `reference`. Malformed rows raise with the file position rather than being
-    skipped: downstream a dropped prompt is indistinguishable from a bad sample."""
+    skipped: downstream a dropped prompt is indistinguishable from a bad sample. The cursor fingerprint
+    hashes the same byte stream the parser consumes, so it names exactly the bytes served without
+    holding a second copy of the file."""
+    try:
+        raw = _Sha256FileIO(path)
+    except OSError as exc:
+        raise ValueError(f"prompt JSONL {path!r} is not readable: {exc}") from exc
+    with io.BufferedReader(raw) as handle:
+        rows = _jsonl_prompt_rows(path, _objects_from(path, handle), prompt_column, response_column)
+        try:
+            while handle.read(1 << 20):
+                pass
+        except OSError as exc:
+            raise ValueError(f"prompt JSONL {path!r} is not readable: {exc}") from exc
+        fingerprint = f"jsonl-prompts-sha256={raw.digest.hexdigest()}|len={len(rows)}"
+    return JsonlPrompts(rows, fingerprint)
+
+
+def _jsonl_prompt_rows(
+    path: str,
+    objects: Iterator[tuple[int, dict[str, Any]]],
+    prompt_column: str,
+    response_column: str,
+) -> list[dict[str, Any]]:
+    """Validate and rename parsed JSONL objects into `DatasetEnv` prompt rows."""
     rows: list[dict[str, Any]] = []
-    for lineno, obj in _jsonl_objects(path):
+    for lineno, obj in objects:
         for column in (prompt_column, response_column):
             if column and column not in obj:
                 raise ValueError(f"{path}:{lineno}: no {column!r} field (has {sorted(obj)})")
@@ -391,6 +459,28 @@ class _ColumnMapped:
     def __len__(self) -> int:
         return len(self._ds)
 
+    def __getattr__(self, name: str) -> Any:
+        if name in {"cursor_state_dict", "load_cursor_state_dict"}:
+            # An explicit fingerprint (the prompt projection) declares its row map's identity itself.
+            if self._row_map is not None and not self._cursor_fingerprint:
+                raise CursorStateUnavailable("prompt items_fn transforms have no checkpointed randomness contract")
+            if self._source_identity.startswith("custom-prompt-"):
+                if not callable(getattr(self._ds, "cursor_fingerprint", None)):
+                    raise CursorStateUnavailable("custom prompt factories must declare a stable cursor_fingerprint")
+                if all(
+                    getattr(self._ds, hook, None) is None for hook in ("cursor_state_dict", "load_cursor_state_dict")
+                ):
+                    raise CursorStateUnavailable(
+                        "custom prompt factories must declare paired cursor_state_dict/load_cursor_state_dict hooks "
+                        "(an empty state is valid for a stateless source)"
+                    )
+                if not all(
+                    callable(getattr(self._ds, hook, None)) for hook in ("cursor_state_dict", "load_cursor_state_dict")
+                ):
+                    raise ValueError("custom prompt cursor save/restore hooks must both be callable")
+            return getattr(self._ds, name)
+        raise AttributeError(name)
+
     def __getitem__(self, i: int) -> dict:
         row = self._ds[i]
         if self._row_map is not None:
@@ -481,7 +571,7 @@ _PROMPT_SHAPE_ERROR = (
 #: the text gone; a null handle can likewise shadow a valid alternate handle in the packer. Only that signature
 #: (and a ``None`` type) is refused, whatever source produced the row. A
 #: ``None`` under the part's OWN optional key (``fps: None`` on a video part, as a pool may write it) is the
-#: DataPacker's contract and passes through (`cosmos_framework/processors/base.py::
+#: DataPacker's contract and passes through (`cosmos_framework/data/reasoner/processors/base.py::
 #: maybe_parse_video_content` reads ``fps`` with ``.get`` and carries the ``None`` on). A local path is read
 #: as written through `JsonlRows`, so its parts carry exactly the keys the file wrote.
 _PART_PAYLOAD_KEYS = frozenset({"text", "image", "image_url", "video"})
@@ -717,6 +807,8 @@ class DatasetEnv:
         modality_tags: tuple[str, ...] = ("text",),
         cursor_offset: int = 0,
         cursor_shards: int = 0,
+        cursor_resume: str = "auto",
+        source_composition: dict[str, str] | None = None,
     ) -> None:
         """
         Args:
@@ -748,6 +840,8 @@ class DatasetEnv:
                 differs from this env's `shard_count` is refused, because the per-shard stride
                 `permutation[shard_index::shard_count]` changes with the count and no offset into a
                 different stride reproduces the source order. `0` asserts nothing.
+            cursor_resume: auto restores supported sources, strict requires a snapshot, off omits it.
+            source_composition: prompt/reference mapping identity for the online source contract.
 
         Raises:
             ValueError: inconsistent shard coordinates, an empty source, a negative or non-integer
@@ -771,6 +865,10 @@ class DatasetEnv:
         if len(dataset) == 0:
             raise ValueError("empty prompt source")
         self._repeat = repeat
+        self._cursor_resume: str = cursor_resume
+        self._source_composition: dict[str, str] | None = (
+            None if source_composition is None else dict(source_composition)
+        )
         self._modality_tags = modality_tags
         self._dataset = dataset  # the env owns the DATA; the cursor owns only the position
         # One epoch of THIS shard, so `repeat=False` can stop after a single pass.
@@ -794,6 +892,7 @@ class DatasetEnv:
             shuffle=shuffle,
             seed=seed,
             label="DatasetEnv",
+            cursor_resume=cursor_resume,
         )
         # Exact continuation: skip the draws the source shard consumed, so `reset()` serves its next
         # prompt. The id clock follows the cursor (`load_state_dict` enforces emitted == consumed), so
@@ -844,25 +943,41 @@ class DatasetEnv:
         """Pull n initial observations (prompts). v0 helper for batch rollout."""
         return [self.reset() for _ in range(n)]
 
-    def state_dict(self) -> dict[str, Any]:
+    def state_dict(self) -> dict[str, Any] | None:
         """Return the shared cursor plus the prompt-ID clock for exact resume."""
-        cursor = self._cursor.state_dict()
+        try:
+            cursor = self._cursor.state_dict()
+        except CursorStateUnavailable:
+            if self._cursor_resume == "strict":
+                raise
+            return None
         if cursor is None:
-            raise RuntimeError("DatasetEnv cursor unexpectedly declined an enabled snapshot")
-        return {"version": 1, "cursor": cursor, "emitted": self._emitted}
+            return None
+        state: dict[str, Any] = {"version": 1, "cursor": cursor, "emitted": self._emitted}
+        if self._source_composition is not None:
+            state.update(version=2, composition=dict(self._source_composition))
+        return state
 
     def load_state_dict(self, state: dict[str, Any]) -> bool:
         """Restore the shared cursor and its matching prompt-ID clock."""
-        if not isinstance(state, dict) or set(state) != {"version", "cursor", "emitted"}:
+        expected_keys = {"version", "cursor", "emitted"}
+        expected_version = 1
+        if self._source_composition is not None:
+            expected_keys.add("composition")
+            expected_version = 2
+        if not isinstance(state, dict) or set(state) != expected_keys:
             raise ValueError("DatasetEnv checkpoint must contain version, cursor, and emitted")
-        if state["version"] != 1:
+        if type(state["version"]) is not int or state["version"] != expected_version:
             raise ValueError(f"unsupported DatasetEnv checkpoint version {state['version']!r}")
+        if state.get("composition") != self._source_composition:
+            raise ValueError("DatasetEnv checkpoint source composition differs")
         emitted = state["emitted"]
         if type(emitted) is not int or emitted < 0:
             raise ValueError(f"DatasetEnv emitted count must be a non-negative integer, got {emitted!r}")
         if not isinstance(state["cursor"], dict):
             raise ValueError("DatasetEnv cursor checkpoint must be a dictionary")
-        self._cursor.load_state_dict(state["cursor"])
+        if not self._cursor.load_state_dict(state["cursor"]):
+            return False
         if emitted != self._cursor.consumed:
             raise ValueError(
                 f"DatasetEnv emitted count {emitted} disagrees with cursor consumption {self._cursor.consumed}"
@@ -944,6 +1059,19 @@ class TrainValidationEnv:
     def get_samples(self, n: int) -> list[ObsBundle]:
         """Delegate a training batch without touching the held-out cursor."""
         return self._training_env.get_samples(n)
+
+    def state_dict(self) -> dict[str, Any] | None:
+        """Checkpoint only training traversal; held-out passes restart independently."""
+        return self._training_env.state_dict()
+
+    def load_state_dict(self, state: dict[str, Any]) -> bool:
+        return self._training_env.load_state_dict(state)
+
+    def set_loaded_checkpoint_provenance(self, provenance: dict[str, int | str]) -> None:
+        self._training_env.set_loaded_checkpoint_provenance(provenance)
+
+    def loaded_checkpoint_provenance(self) -> dict[str, int | str] | None:
+        return self._training_env.loaded_checkpoint_provenance()
 
     def begin_validation(self, batch_size: int = 1) -> int:
         """Restart this replica's finite validation pass and return its logical sample count."""
@@ -1057,3 +1185,7 @@ class ArithmeticEnv:
 
     def get_samples(self, n: int) -> list[ObsBundle]:
         return [self.reset() for _ in range(n)]
+
+    def state_dict(self) -> None:
+        """Synthetic streaming arithmetic has no supported checkpoint cursor."""
+        return None

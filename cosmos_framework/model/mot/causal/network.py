@@ -20,14 +20,17 @@ from cosmos_framework.configs.base.defaults.multiview_attention import CROSS_VIE
 from cosmos_framework.contracts.representation import PackedSequencePort as PackedSequence
 from cosmos_framework.model.mot.attention.mot_attention import SplitInfo
 from cosmos_framework.model.mot.attention.multiview_mask import SensorMaskItem
+from cosmos_framework.model.mot.causal.cudnn_replay import (
+    REPLAY_BACKENDS,
+    build_replay_cudnn_plan,
+    build_replay_flex_plan,
+)
 from cosmos_framework.model.mot.causal.flex_attention import (
     MULTIVIEW_TRANSFER_AR_CURRENT_ROLES,
     MultiviewTransferARMemoryLayout,
     build_multiview_transfer_ar_flex_metadata,
-    build_teacher_forcing_block_mask,
     build_teacher_forcing_multiview_flex_metadata,
 )
-from cosmos_framework.model.mot.causal.maskless_attention import build_replay_maskless_plan
 from cosmos_framework.model.mot.causal.rolling_kv.rolling_replay import (
     RollingReplayRequest,
     build_rolling_replay_metadata,
@@ -49,10 +52,17 @@ def build_interactive_multiview_mask_items(
     packed_seq: PackedSequence,
     *,
     lidar_attends_captions: bool = True,
+    radar_attends_captions: bool = True,
+    radar_camera_rule: bool = False,
     condition_masks: Sequence[torch.Tensor] | None = None,
 ) -> list[list[SensorMaskItem]]:
     """Build base sensor mask items, optionally restoring pre-replay condition masks."""
-    sensor_mask_items = _multiview_sensor_mask_items(packed_seq, lidar_attends_captions=lidar_attends_captions)
+    sensor_mask_items = _multiview_sensor_mask_items(
+        packed_seq,
+        lidar_attends_captions=lidar_attends_captions,
+        radar_attends_captions=radar_attends_captions,
+        radar_camera_rule=radar_camera_rule,
+    )
     if condition_masks is None:
         return sensor_mask_items
     flat_items = [item for sample_items in sensor_mask_items for item in sample_items]
@@ -65,6 +75,14 @@ def build_interactive_multiview_mask_items(
     return [
         [replace(item, condition_mask=next(mask_iter)) for item in sample_items] for sample_items in sensor_mask_items
     ]
+
+
+def _has_replay_request(packed_seq: PackedSequence | None) -> bool:
+    """Whether the interactive hook replaces this pack's base multiview attention metadata."""
+    return packed_seq is not None and any(
+        getattr(packed_seq, name, None) is not None
+        for name in ("multiview_transfer_ar_metadata", "rolling_replay_request", "teacher_forcing_pass")
+    )
 
 
 def _global_flex_stream_lengths(
@@ -95,18 +113,25 @@ class InteractiveCosmos3VFMNetwork(Cosmos3VFMNetwork):
     _teacher_forcing_mask_hook: RemovableHandle
     teacher_forcing_replay_policy: TeacherForcingReplayPolicyConfig | None
     teacher_forcing_frames_per_chunk: int
-    teacher_forcing_maskless: bool = False
 
     def __init__(self, language_model: torch.nn.Module, config: Any) -> None:
         super().__init__(language_model=language_model, config=config)
         self._active_packed_seq = None
         self.teacher_forcing_replay_policy = None
         self.teacher_forcing_frames_per_chunk = 1
-        self.teacher_forcing_maskless = False
         self._teacher_forcing_mask_hook = self.language_model.register_forward_pre_hook(
             self._replace_teacher_forcing_mask,
             with_kwargs=True,
         )
+
+    def _multiview_mask_is_replaced(self, packed_seq: PackedSequence) -> bool:
+        """Skip the base bidirectional plan (cuDNN or PyTorch Flex) for packs whose replay plan the pre-hook builds.
+
+        The hook reads the active pack, which carries the replay request; the base may hand
+        this method a rewritten copy of it.
+        """
+        del packed_seq
+        return _has_replay_request(self._active_packed_seq)
 
     def _replace_teacher_forcing_mask(
         self,
@@ -125,43 +150,47 @@ class InteractiveCosmos3VFMNetwork(Cosmos3VFMNetwork):
         joint_cache = getattr(packed_seq, "joint_ar_cache", None)
         if ar_metadata is None and teacher_forcing_pass is None and rolling_request is None:
             return None
-        if getattr(self, "multiview_backend", None) == "flex_cudnn":
+        # Multiview replay is one visibility rule on every Flex backend: cuDNN intervals on flex_cudnn,
+        # a PyTorch FlexAttention block mask on flex_triton or flex_flash.
+        multiview_backend = getattr(self, "multiview_backend", None)
+        if multiview_backend not in REPLAY_BACKENDS:
             raise ValueError(
-                "flex_cudnn currently supports bidirectional multiview attention; "
-                "replay and KV-cache attention require flex_triton, flex_flash, or maskless."
+                f"Multiview replay runs on one of the Flex backends {REPLAY_BACKENDS}; got multiview backend "
+                f"{multiview_backend!r}."
             )
         teacher_forcing_replay_policy = self.teacher_forcing_replay_policy
         if not isinstance(teacher_forcing_replay_policy, TeacherForcingReplayPolicyConfig):
             raise TypeError("Interactive teacher forcing requires a TeacherForcingReplayPolicyConfig.")
-        if self.flex_backend is None and not self.teacher_forcing_maskless:
+        if self.flex_backend is None:
             raise ValueError("Interactive teacher forcing requires a resolved FlexAttention backend.")
         mask_config = self.config.multiview_attention_config.mask
-        if not self.teacher_forcing_maskless and any(
-            getattr(mask_config.cross_view, rule) for rule in CROSS_VIEW_ACTION_RULES
-        ):
-            # The replay masks evaluate their own predicate (causal_flex_attention), which has no
-            # cross-view action rule; taking them would drop the rule for exactly these passes.
+        if any(getattr(mask_config.cross_view, rule) for rule in CROSS_VIEW_ACTION_RULES):
+            # The replay masks and cuDNN intervals evaluate their own predicate (causal_flex_attention),
+            # which has no cross-view action rule; taking them would drop the rule for exactly these passes.
             raise ValueError(
-                f"The mask.cross_view action rules {CROSS_VIEW_ACTION_RULES} are not implemented for Flex replay "
-                "and KV-cache attention; turn them off for interactive teacher forcing."
+                f"The mask.cross_view action rules {CROSS_VIEW_ACTION_RULES} are not implemented for Flex or "
+                "cuDNN replay and KV-cache attention; turn them off for interactive teacher forcing."
             )
-        if mask_config.radar_visible_cameras is not None:
-            # The replay masks evaluate their own predicate, and the maskless folds cannot express
-            # the rule either, so either path would drop it for these passes.
-            raise ValueError(
-                "mask.radar_visible_cameras is not implemented for interactive teacher forcing; leave it None."
-            )
-        # Metadata is independent of spatial scope. Use the same-view metadata
-        # builder for maskless joint inputs; the Flex-only cross-sensor frame-index
-        # restriction does not apply to the maskless midpoint buckets.
-        metadata_policy = (
-            attrs.evolve(teacher_forcing_replay_policy, multiview_attention_scope="same_view")
-            if self.teacher_forcing_maskless
-            else teacher_forcing_replay_policy
+        full_tf = (
+            teacher_forcing_pass is not None and ar_metadata is None and rolling_request is None and joint_cache is None
         )
+        # Preserve the same control-to-history rule on radar dropout draws. Without radar
+        # every physical lookup hits the neutral row and no camera IDs are required.
+        radar_camera_rule = full_tf and mask_config.radar_visible_cameras is not None
+        # Cached replay lacks the physical visibility table and measured scan times.
+        # Limit radar to two-pass Flex TF.
+        if packed_seq.radar is not None and not full_tf:
+            raise ValueError("Radar requires full multiview_flex_kv teacher forcing.")
+        if radar_camera_rule and self.radar_camera_visibility is None:
+            raise ValueError("Radar TF requires the configured physical camera visibility table.")
+        # Metadata is independent of spatial scope. Use the same-view metadata builder: replay applies
+        # its own cross-view partition (camera-anchored instants or a capture-time window) to the run table.
+        metadata_policy = attrs.evolve(teacher_forcing_replay_policy, multiview_attention_scope="same_view")
         attention_meta = kwargs.get("attention_mask")
         if not isinstance(attention_meta, SplitInfo) or attention_meta.is_three_way:
             raise ValueError("Interactive multiview teacher forcing requires two-way SplitInfo metadata.")
+        if attention_meta.rotary_cape_payload is not None and not full_tf:
+            raise ValueError("Causal rotary CaPE requires full teacher forcing without a rolling or AR cache.")
         if not args or not isinstance(args[0], dict):
             raise TypeError("The interactive network expected a SequencePack as the language-model input.")
         input_pack: SequencePack = args[0]
@@ -257,7 +286,9 @@ class InteractiveCosmos3VFMNetwork(Cosmos3VFMNetwork):
                 raise ValueError("Flex teacher forcing requires the original sensor condition masks.")
             sensor_items = build_interactive_multiview_mask_items(
                 packed_seq,
-                lidar_attends_captions=self.config.multiview_attention_config.mask.lidar_attends_captions,
+                lidar_attends_captions=mask_config.lidar_attends_captions,
+                radar_attends_captions=mask_config.radar_attends_captions,
+                radar_camera_rule=radar_camera_rule,
                 condition_masks=original_masks,
             )
             flex_metadata = build_teacher_forcing_multiview_flex_metadata(
@@ -280,6 +311,7 @@ class InteractiveCosmos3VFMNetwork(Cosmos3VFMNetwork):
                 pass_kind="clean" if joint_cache is not None else teacher_forcing_pass,
                 teacher_forcing_replay_policy=metadata_policy,
                 materialized_target_frame_ranges=materialized_target_frame_ranges,
+                radar_camera_visibility=self.radar_camera_visibility if radar_camera_rule else None,
                 clean_memory_seq_len=(
                     int(getattr(packed_seq, "teacher_forcing_selected_clean_target_padded_capacity", 0))
                     if teacher_forcing_pass == "noisy" and joint_cache is None
@@ -289,29 +321,48 @@ class InteractiveCosmos3VFMNetwork(Cosmos3VFMNetwork):
         else:
             return None
 
-        if self.teacher_forcing_maskless:
-            if joint_cache is not None:
-                flex_metadata = joint_cache.augment_metadata(
-                    flex_metadata,
-                    sensor_items,
-                    self.teacher_forcing_frames_per_chunk,
-                    noisy=teacher_forcing_pass == "noisy",
-                )
-            flex_metadata = replace(flex_metadata, teacher_forcing_replay_policy=teacher_forcing_replay_policy)
-            setattr(attention_meta, "replay_maskless_plan", build_replay_maskless_plan(flex_metadata, sensor_items))
-            if rolling_request is not None:
-                setattr(attention_meta, "ar_text_cache_layers", rolling_request.text_cache_layers)
-            # The marked replay dispatch must consume this plan, never the base
-            # bidirectional plan that was constructed before the pre-hook.
-            attention_meta.multiview_maskless = None
-            return args, kwargs
-        assert self.flex_backend is not None
-        attention_meta.flex_block_mask = build_teacher_forcing_block_mask(
+        if attention_meta.rotary_cape_payload is not None and flex_metadata.clean_target_indexes is not None:
+            # CP and local attention cache post-mRoPE keys before dispatch. Select their rig
+            # transforms in exactly the order used by TeacherForcingMemoryState.write_for_layer.
+            indexes = flex_metadata.clean_target_indexes
+            history = attention_meta.rotary_cape_payload[1].index_select(0, indexes)  # [M_real,57]
+            padding = flex_metadata.seq_len - global_und_seq_len - global_gen_seq_len - indexes.numel()
+            attention_meta.clean_key_cape_payload = torch.nn.functional.pad(history, (0, 0, 0, padding))
+        if joint_cache is not None:
+            flex_metadata = joint_cache.augment_metadata(
+                flex_metadata,
+                sensor_items,
+                self.teacher_forcing_frames_per_chunk,
+                noisy=teacher_forcing_pass == "noisy",
+            )
+        flex_metadata = replace(
             flex_metadata,
-            full_only_seq.device,
-            self.flex_backend.block_size,
+            teacher_forcing_replay_policy=teacher_forcing_replay_policy,
+            full_teacher_forcing=full_tf,
         )
-        attention_meta.flex_backend = self.flex_backend
+        if multiview_backend == "flex_cudnn":
+            # Ulysses restores the global sequence and shards heads, repeating KV heads first
+            # when CP exceeds their count; UND and cached K/V carry the same CP-local heads.
+            cp_size = self.parallel_dims.cp_size if self.parallel_dims and self.parallel_dims.cp_enabled else 1
+            replay_plan = build_replay_cudnn_plan(
+                flex_metadata,
+                sensor_items,
+                num_q_heads=self.num_heads // cp_size,
+                num_kv_heads=self.num_gen_kv_heads * max(cp_size // self.num_gen_kv_heads, 1) // cp_size,
+                head_dim=self.head_dim,
+                dtype=full_only_seq.dtype,
+            )
+        else:
+            # The same visibility as a PyTorch FlexAttention block mask; the plan pads its own streams to
+            # the mask's blocks, so cached suffixes need no block-aligned capacity.
+            replay_plan = build_replay_flex_plan(flex_metadata, sensor_items, backend=self.flex_backend)
+        setattr(attention_meta, "replay_plan", replay_plan)
+        if rolling_request is not None:
+            setattr(attention_meta, "ar_text_cache_layers", rolling_request.text_cache_layers)
+        # The marked replay dispatch must consume this plan; the base network
+        # skipped its bidirectional plan for this pack.
+        attention_meta.flex_cudnn_plan = None
+        attention_meta.flex_block_mask = None
         return args, kwargs
 
     def forward(

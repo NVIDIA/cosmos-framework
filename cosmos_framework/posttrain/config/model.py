@@ -23,6 +23,26 @@ HF = "hf"
 QWEN3_VL = "qwen3_vl"
 
 
+@dataclass(frozen=True)
+class ServingTopology:
+    """Resource shape of a homogeneous pool, independent of model parallel strategy."""
+
+    replicas: int = 1
+    gpus_per_replica: int = 1
+
+    def __post_init__(self) -> None:
+        if any(type(v) is not int or v < 1 for v in (self.replicas, self.gpus_per_replica)):
+            raise ValueError("Serving replicas and gpus_per_replica must be positive integers")
+
+    @property
+    def gpus(self) -> int:
+        return self.replicas * self.gpus_per_replica
+
+    def validate_devices(self, devices: int) -> None:
+        if type(devices) is not int or devices != self.gpus:
+            raise ValueError(f"Serving topology requires {self.gpus} GPUs, received {devices}")
+
+
 @dataclass
 class DataPackerConfig:
     """Importable DataPacker factories keyed by model identity.
@@ -35,12 +55,27 @@ class DataPackerConfig:
 
     factory: str = ""
     teacher_model_factory: str = ""
+    # Extra ``apply_chat_template`` keywords for the student packer, e.g. ``{"enable_thinking": False}``.
+    # Rollout prompts and policy prefixes render with the same values, and packers that cannot apply
+    # them refuse. Empty means unset: Hydra merges dict overrides, and OmegaConf cannot merge into None.
+    chat_template_kwargs: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not isinstance(self.factory, str):
             raise TypeError("DataPackerConfig.factory must be a string")
         if not isinstance(self.teacher_model_factory, str):
             raise TypeError("DataPackerConfig.teacher_model_factory must be a string")
+        kwargs = self.chat_template_kwargs
+        if not hasattr(kwargs, "items"):
+            raise TypeError(f"DataPackerConfig.chat_template_kwargs must be a mapping, got {kwargs!r}")
+        normalized: dict[str, Any] = {}
+        for key, value in kwargs.items():
+            if not isinstance(key, str) or not key:
+                raise TypeError(f"DataPackerConfig.chat_template_kwargs keys must be non-empty strings, got {key!r}")
+            if value is not None and not isinstance(value, (bool, int, float, str)):
+                raise TypeError(f"DataPackerConfig.chat_template_kwargs[{key!r}] must be a JSON scalar, got {value!r}")
+            normalized[key] = value
+        self.chat_template_kwargs = normalized
 
 
 # ---------------------------------------------------------------------------
@@ -56,10 +91,17 @@ class NativePolicyParallelismConfig:
     dimension from that world, using the same convention as :class:`HFParallelismConfig`.
     Model-family restrictions remain the builder's responsibility; for example, the Qwen3-VL
     builder accepts FSDP and HSDP over the policy rank world.
+
+    ``cp`` is the Ulysses context-parallel degree. It overlays the data-parallel ranks instead of
+    consuming any (``dp_replicate * dp_shard`` still equals the rank width): each run of ``cp``
+    adjacent ranks holds the same samples and splits their sequences. PPO applies it to the policy,
+    reference and critic, clipped text GRPO to the trainer, and agent GRPO to the policy and its frozen
+    reference (with a policy that scores rows across its group, ``model/protocol.py::ContextParallelRowPolicy``); other algorithms reject ``cp > 1`` until they wire it.
     """
 
     dp_replicate: int = 1
     dp_shard: int = -1
+    cp: int = 1
 
 
 @dataclass
@@ -69,7 +111,9 @@ class NativePolicyBuildSpec:
     ``builder`` is an absolute dotted callable with signature
     ``(model_id, model_config, pdims) -> policy``. ``value_builder`` is the matching optional
     callable for algorithms such as PPO that own a learned critic; those algorithms validate that
-    it is present before worker allocation. Keeping the callables as strings makes the root
+    it is present before worker allocation. ``reference_builder`` optionally selects a storage-aware
+    builder for the frozen KL twin on the same mesh; empty reuses the policy builder.
+    Keeping the callables as strings makes the root
     config dependency-light and defers importing a concrete model family until the policy worker
     starts. ``model_id`` is the single tokenizer / rollout / policy artifact identity used by
     generic online machinery and the builder; ``model_config`` remains opaque to the entrypoint and
@@ -82,12 +126,18 @@ class NativePolicyBuildSpec:
     value_builder: str = ""
     parallelism: NativePolicyParallelismConfig = field(default_factory=NativePolicyParallelismConfig)
     requires_collated_policy_forward: bool = False
+    reference_builder: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.builder, str) or not self.builder.strip() or "." not in self.builder:
             raise ValueError("NativePolicyBuildSpec.builder must be a non-empty absolute dotted callable")
         if not isinstance(self.value_builder, str) or (self.value_builder and "." not in self.value_builder):
             raise ValueError("NativePolicyBuildSpec.value_builder must be empty or an absolute dotted callable")
+        path = self.reference_builder
+        if not isinstance(path, str) or (
+            path and ("." not in path or not all(p.isidentifier() for p in path.split(".")))
+        ):
+            raise ValueError("NativePolicyBuildSpec.reference_builder must be empty or an absolute dotted callable")
         if not isinstance(self.model_id, str) or not self.model_id.strip():
             raise ValueError("NativePolicyBuildSpec.model_id must be a non-empty model/tokenizer artifact identity")
         if self.model_config is None:
@@ -135,6 +185,8 @@ class HFModelConfig:
     attn_impl: str = "flash_attention_2"
     trust_remote_code: bool = False
     auto_class: str = "AutoModelForCausalLM"
+    policy_projection_backend: str | None = None
+    enable_qwen3_vl_moe: bool = False  # Transformers 5 HF experts on the data-parallel mesh
     grad_ckpt: bool = False  # drives HFModel.apply_gradient_checkpointing in setup()
     parallelism: HFParallelismConfig = field(default_factory=HFParallelismConfig)
     # Gradient all-reduce dtype for FSDP2 mixed precision (params stay `dtype`); cosmos-rl
@@ -171,6 +223,7 @@ class Qwen3VLModelConfig:
     attn_impl: str = "eager"
     activation_checkpointing: str = "full"
     fsdp_reduce_dtype: str = "float32"
+    policy_projection_backend: str | None = None
 
     def __post_init__(self) -> None:
         if self.revision is not None and not isinstance(self.revision, str):
@@ -188,6 +241,8 @@ class Qwen3VLModelConfig:
                 "model_qwen3_vl.activation_checkpointing must be none|full|selective, got "
                 f"{self.activation_checkpointing!r}"
             )
+
+
 
 
 # ---------------------------------------------------------------------------

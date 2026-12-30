@@ -24,7 +24,7 @@ Every value ``apply_gspo_knobs`` sets is required by the sequence-level ratio or
 The paper (sec. 5.2) reports a response clip fraction about two orders of magnitude above GRPO's
 token clip fraction, so a high ``train/seq_clip_frac`` is the expected reading, not a defect.
 
-Run from the cosmos-framework repository root:
+Run from the the internal repository repository root:
 
 .. code-block:: bash
 

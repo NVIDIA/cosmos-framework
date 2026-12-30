@@ -10,7 +10,7 @@ description: >
 
 # Cosmos3 Inference
 
-To build and run the open-source Cosmos3 NIM, use the [serving skill](../../../.agents/skills/inference/nim-serving/SKILL.md). For quantization, weight offloading, DiT caching, mixed attention, video token pruning, speculative decoding, frame sessions or session affinity, choose an [optimization skill](../../../.agents/skills/optimizations/README.md).
+To deploy Cosmos3 for serving, use the prebuilt [Cosmos3 NIM](../cookbooks/cosmos3/nim/README.md), or build and run the open-source Cosmos3 NIM Recipe with the [serving skill](../../../.agents/skills/inference/nim-serving/SKILL.md). For quantization, weight offloading, DiT caching, mixed attention, video token pruning, speculative decoding, frame sessions or session affinity, choose an [optimization skill](../../../.agents/skills/optimizations/README.md).
 
 For Generate Media, Reasoning, Transfer, packaged NIM, Action or Simulation recipes, open [the inference skills in NVIDIA/cosmos](https://github.com/NVIDIA/cosmos/tree/main/skills). This guide covers the Framework inference runtime.
 

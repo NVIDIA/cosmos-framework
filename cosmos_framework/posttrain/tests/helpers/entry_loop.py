@@ -1,20 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-"""Shared @L0 @CPU scaffolding for the entry loop-invariant tests (dpo/grpo).
-
-Only the mechanical, entry-agnostic plumbing lives here: the config/reporting/watch mocks and the
-SimpleNamespace config wrapper the loops read. The per-entry pieces — the role `units` (grpo has a
-rollout + weight_sync; dpo is offline) and the fake policy's loss key — diverge and stay inline in each
-entry's test file, matching the inline-loop doctrine.
-"""
+"""Shared CPU fixtures for entrypoint loops, controller configuration and rollout service bindings."""
 
 from __future__ import annotations
 
 import errno
 import os
+from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
+
+from cosmos_framework.posttrain.roles.rollout.serving.config import ServiceHandle
+
+if TYPE_CHECKING:
+    from cosmos_framework.posttrain.workers.worker_group import WorkerGroup
 
 
 def emulate_supported_atomic_noreplace(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -37,12 +38,12 @@ def emulate_supported_atomic_noreplace(monkeypatch: pytest.MonkeyPatch) -> None:
 def mock_loop_env(monkeypatch: pytest.MonkeyPatch, stops: list[str | None] | None = None) -> None:
     """Mock the loop's config/reporting/watch plumbing. `stops` = the values the fake `should_stop()`
     yields in order (None = keep going); default is always-None."""
-    monkeypatch.setattr("cosmos_framework.utils.lazy_config.instantiate", lambda x: x)
+    monkeypatch.setattr("cosmos_framework.configs.core.instantiate", lambda x: x)
     monkeypatch.setattr("cosmos_framework.posttrain.utils.report.make_reporters", lambda *a, **k: [])
     seq = list(stops or [])
     monkeypatch.setattr(
         "cosmos_framework.posttrain.control.termination.TerminationWatch",
-        lambda: SimpleNamespace(should_stop=lambda: seq.pop(0) if seq else None),
+        lambda: SimpleNamespace(should_stop=lambda: seq.pop(0) if seq else None, local_reason=lambda: None),
     )
 
 
@@ -73,8 +74,12 @@ def loop_config(**rl: object) -> SimpleNamespace:
     # use_rollout_logprobs_for_loss), and this namespace does not run properties — so mirror its
     # value here, exactly as `prompts_per_data_replica` above is mirrored. A test that overrides
     # n_mini gets the ahead pass driven, which is what makes the driver's call order testable.
+    # Synthetic loop fixtures use canonical ordering unless they exercise balancing explicitly.
+    rl.setdefault("balance_train_samples", False)
     # Dynamic-sampling knobs are plain GRPOConfig fields the loop reads directly; mirror their defaults.
     rl.setdefault("min_informative_groups", 0)
+    # Source-less loop fixtures opt out; cursor integration is exercised with real data bodies.
+    rl.setdefault("data", SimpleNamespace(cursor_resume="off"))
     rl.setdefault("min_informative_groups_frac", None)
     # `effective_min_informative_groups` is the real GRPOConfig PROPERTY the loop reads for its quota (the
     # literal count, or the fraction's ceil over groups_per_step); mirror it like `prompts_per_data_replica`.
@@ -87,8 +92,71 @@ def loop_config(**rl: object) -> SimpleNamespace:
     # `emergency_checkpoint_components` is a plain RunConfig field the loops read at a termination
     # trigger; mirror its default ("full" = upgrade to the exact-resume plan).
     rl.setdefault("emergency_checkpoint_components", "full")
+    # NFT's loop reads `rl.visualization.enabled` each step; mirror `NFTVisualizationConfig`'s default (off).
+    rl.setdefault("visualization", SimpleNamespace(enabled=False))
     rl.setdefault(
         "needs_cached_old_logprobs",
         int(rl.get("n_mini", 1) or 1) > 1 and not bool(rl.get("use_rollout_logprobs_for_loss", False)),
     )
     return SimpleNamespace(grid=SimpleNamespace(backend="local"), rl=SimpleNamespace(**rl))
+
+
+class ServiceControlProbe(SimpleNamespace):
+    """A rollout stand-in with the same close/pause/resume/open ordering as the live service."""
+
+    _admission_open: bool = True
+    _paused: bool = False
+
+    def serving_connection(self) -> ServiceHandle:
+        return ServiceHandle("http://test-proxy", "/unused/admin.token", "test-model", "/unused/ready.json")
+
+    def close_admission(self) -> None:
+        self._admission_open = False
+
+    def pause_engines(self) -> None:
+        assert not self._admission_open
+        self._paused = True
+
+    def resume_engines(self) -> int:
+        assert not self._admission_open
+        self._paused = False
+        return getattr(self, "version", 0)
+
+    def open_admission(self) -> None:
+        assert not self._paused
+        self._admission_open = True
+
+    def close(self) -> None:
+        self._admission_open = False
+        self.closed = True
+
+
+def simulate_service_start(
+    monkeypatch: pytest.MonkeyPatch, directory: Path, *, release_weight_staging: bool = False
+) -> ServiceControlProbe:
+    """Give a driver-only binding test a service process and capture its real lifecycle calls."""
+    from cosmos_framework.posttrain.config.grpo_serving import SingleTurnService
+    from cosmos_framework.posttrain.roles.rollout import agent
+
+    probe = ServiceControlProbe(closed=False, starts=0)
+    monkeypatch.setattr(
+        "cosmos_framework.posttrain.config.grpo_serving.validate_served_grpo", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(
+        SingleTurnService,
+        "resolve",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            path=directory / "service.json",
+            runtime=SimpleNamespace(nodes_per_replica=1, release_weight_staging=release_weight_staging),
+            model="test-model",
+        ),
+    )
+
+    def start(rollout: WorkerGroup, *_args: object, **_kwargs: object) -> tuple[ServiceHandle, dict]:
+        probe.starts += 1
+        rollout.body = probe
+        return probe.serving_connection(), {}
+
+    monkeypatch.setattr(agent, "start_serving", start)
+    monkeypatch.setattr("cosmos_framework.posttrain.control.loop.offload.offload_trainer", lambda _policy: 0.0)
+    return probe

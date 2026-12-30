@@ -17,7 +17,9 @@ from cosmos_framework.datasets.generator.multiview.camera_pose_actions import (
 )
 from cosmos_framework.datasets.generator.multiview.caption_format import (
     format_camera_pose_caption,
+    format_sample_rig_caption,
 )
+
 from cosmos_framework.datasets.generator.multiview.sample_cape import (
     SampleCapePoses,
     resolve_sample_start_poses,
@@ -43,12 +45,14 @@ class SampleCameraGeometry(Augmentor):
         *,
         add_camera_pose_info_to_caption: bool = False,
         correct_radar_mount: bool = True,
+        emit_camera_start_poses: bool = False,
     ) -> None:
         super().__init__([], None, None)
         self.pose_keys: dict[str, str] = dict(pose_keys)
         self.stream_ids: dict[str, str] = dict(stream_ids)
         self.add_camera_pose_info_to_caption: bool = add_camera_pose_info_to_caption
         self.correct_radar_mount: bool = correct_radar_mount
+        self.emit_camera_start_poses: bool = emit_camera_start_poses
 
     def __call__(self, data: dict[str, Any]) -> dict[str, Any]:
         keys = list(data["camera_keys_selection"])
@@ -142,16 +146,39 @@ class SampleCameraGeometry(Augmentor):
             "sample_cape_poses": poses,
             "radar_sensor_names": radar_sensor_names,
         }
+        if self.emit_camera_start_poses:
+            # Ultra's pose-CaPE receiver and native AV use the same final decision.
+            # Camera-derived action block v uses camera v's start pose. Robot
+            # joint/EEF streams publish their mount poses in their own loader.
+            data["camera_pose_available"] = available
+            data["caption_pose_se3"] = torch.eye(4, dtype=torch.float32) if available else None  # [4,4] or None
+            data["camera_start_pose_se3"] = poses[: len(keys)] if available else None  # [V,4,4] or None
+            data["action_stream_camera_pose_se3"] = poses[: len(keys)] if available else None  # [V,4,4] or None
+            data["lidar_start_pose_se3"] = (
+                poses[len(keys) : len(keys) + 1] if available and has_lidar else None
+            )  # [1,4,4] or None
+            radar_poses = poses[len(keys) + int(has_lidar) :] if available and has_radar else None  # [R,4,4]
+            if radar_poses is not None and plan is not None and plan.radar_items_per_sensor is not None:
+                # The pose receiver consumes one row per radar item. Surround
+                # controls and targets are consecutive within each sensor group.
+                radar_poses = radar_poses.repeat_interleave(plan.radar_items_per_sensor, dim=0)  # [R*items,4,4]
+            data["radar_start_pose_se3"] = radar_poses
         captions = data.get("ai_caption") if self.add_camera_pose_info_to_caption else None
         if isinstance(captions, list):
             if len(captions) != len(keys):
                 raise ValueError("Per-view captions must match the sampled cameras")
             data["ai_caption"] = [
-                format_camera_pose_caption(caption, available=available)
+                format_camera_pose_caption(
+                    format_sample_rig_caption(caption, keys, view_key=key) if self.emit_camera_start_poses else caption,
+                    available=available,
+                )
                 for key, caption in zip(keys, captions, strict=True)
             ]
         elif captions is not None:
-            data["ai_caption"] = format_camera_pose_caption(captions, available=available)
+            data["ai_caption"] = format_camera_pose_caption(
+                format_sample_rig_caption(captions, keys) if self.emit_camera_start_poses else captions,
+                available=available,
+            )
 
         source.setdefault("expected", None)
         source["reason"] = decision.reason

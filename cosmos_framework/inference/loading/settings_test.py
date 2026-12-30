@@ -85,7 +85,7 @@ def test_codec_object_store_is_the_published_tokenizer_blocks_bucket_and_credent
     for config in ({"model": {"config": {}}}, {"model": {}}):
         assert published_codec_object_store(DiffusersSnapshot(tmp_path, config, {}, {}, {})) == ("", "")
     edge_like = DiffusersSnapshot(tmp_path, {"model_type": "cosmos3_edge"}, {}, {}, {})
-    assert published_codec_object_store(edge_like) == ("", "credentials/gcp_checkpoint.secret")
+    assert published_codec_object_store(edge_like) == ("", "credentials/<credential>.secret")
 
 
 @pytest.mark.parametrize("embedded", [True, False], ids=["embedded-hf", "edge-fallback"])

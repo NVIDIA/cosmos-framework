@@ -11,6 +11,13 @@ def build_unipc_sampler(policy: Any) -> Any:
     """Build native UniPC with base shift 1; rollout applies runtime shift once."""
     from cosmos_framework.inference.sampling.diffusion_policy import UniPCSampler, UniPCSamplerConfig
 
+    executor = getattr(policy, "executor", None)
+    if executor is not None:
+        sampler = getattr(executor, "sampler", None)
+        if not isinstance(sampler, UniPCSampler) or sampler.cfg.shift != 1.0 or sampler.cfg.use_dynamic_shifting:
+            raise ValueError("executor must use a native UniPC sampler with a fixed base shift of 1.0")
+        return sampler
+
     model = policy.omnimot
     inference = model.config.rectified_flow_inference_config
     scheduler_type = str(inference.scheduler_type).lower()

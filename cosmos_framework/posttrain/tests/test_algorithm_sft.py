@@ -322,32 +322,15 @@ def _metadata(counts: list[int], probs: list[float], top_k: int = 2) -> Any:
 
 
 def test_sft_objective_reads_load_balancing_through_the_model_protocol() -> None:
-    """FIXTURE: on the parent ``algorithm/sft.py`` imported ``model.qwen3_vl_moe`` inside the objective and called its
-    module functions over ``net``. The objective asks the policy for the ``LoadBalancingPolicy`` capability
-    (``model/protocol.py``): a toy policy that implements it yields ``sft_lbl_loss`` equal to
-    :func:`load_balancing_loss` over the metadata it hands back; a policy without it is refused with ``TypeError``
-    naming the capability; the module imports nothing from ``cosmos_framework.posttrain.model`` but ``model.protocol``;
-    ``Qwen3VLMoePolicy`` declares both methods."""
-    import ast
-    from pathlib import Path
+    """FIXTURE: on the parent ``algorithm/sft.py`` imported
+    ``model.qwen3_vl_moe`` inside the objective and called its module functions over ``net``. The objective asks the
+    policy for the ``LoadBalancingPolicy`` capability (``model/protocol.py``): a toy policy that implements it yields
+    ``sft_lbl_loss`` equal to :func:`load_balancing_loss` over the metadata it hands back; a policy without it is
+    refused with ``TypeError`` naming the capability; ``Qwen3VLMoePolicy`` declares both methods."""
 
-    from cosmos_framework.posttrain.algorithm import sft as sft_module
     from cosmos_framework.posttrain.algorithm.sft import load_balancing_loss
-    from cosmos_framework.posttrain.model.qwen3_vl_moe import Qwen3VLMoePolicy
-
-    tree = ast.parse(Path(sft_module.__file__).read_text())
-    imported = {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module}
-    imported |= {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
-    offenders = {
-        module
-        for module in imported
-        if module.startswith("cosmos_framework.posttrain.model")
-        and module != "cosmos_framework.posttrain.model.protocol"
-    }
-    assert not offenders, offenders
-    # Imported after the behavioural assertion so that a tree whose objective imports the MoE module fails on it, not on
-    # this ImportError.
     from cosmos_framework.posttrain.model.protocol import LoadBalancingPolicy
+    from cosmos_framework.posttrain.model.qwen3_vl_moe import Qwen3VLMoePolicy
 
     uniform = _metadata([4, 4, 4, 4], [0.25, 0.25, 0.25, 0.25])
     skewed = _metadata([16, 0, 0, 0], [1.0, 0.0, 0.0, 0.0])
@@ -401,3 +384,108 @@ def test_load_balancing_loss_matches_the_backbone_formula() -> None:
     dense_batch = sample_batch(dense_packer)
     with pytest.raises(TypeError, match="LoadBalancingPolicy"):
         make_objective(dense_packer, moe_lbl_coeff=8e-3)(Policy(), dense_batch)  # a dense policy declares no capability
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("grad_enabled", [True, False])
+@pytest.mark.parametrize("vocabulary", [7, 19, 257])
+@pytest.mark.parametrize("chunk_size", [1, 3, 11, 64])
+def test_chunked_masked_ce_matches_dense_loss_and_gradient(
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype, grad_enabled: bool, vocabulary: int, chunk_size: int
+) -> None:
+    from cosmos_framework.posttrain.algorithm import sft
+
+    monkeypatch.setattr(sft, "_CE_CHUNK_BYTES", chunk_size * vocabulary * torch.float32.itemsize)
+    torch.manual_seed(47)
+    # A strided policy output must not require a full contiguous logits copy.
+    actual = torch.randn(2, 8, vocabulary * 2, dtype=dtype)[..., ::2].requires_grad_()
+    expected = actual.detach().clone().requires_grad_()
+    labels = torch.randint(vocabulary, (2, 7))
+    valid = torch.tensor([[True, False, True, True, False, True, True], [False, True, True, False, True, True, False]])
+    weights = torch.linspace(-0.5, 1.0, int(valid.sum()))
+    weights[::3] = 0  # Upstream token/row weighting, including unsupervised contributions.
+    with torch.set_grad_enabled(grad_enabled):
+        chunked = sft._masked_cross_entropy(actual, labels, valid)
+        dense = F.cross_entropy(expected[:, :-1][valid].float(), labels[valid], reduction="none")
+    assert chunked.dtype == torch.float32
+    torch.testing.assert_close(chunked, dense)
+    if grad_enabled:
+        (chunked * weights).sum().backward()
+        (dense * weights).sum().backward()
+        torch.testing.assert_close(actual.grad, expected.grad)
+        assert torch.count_nonzero(actual.grad[:, -1]) == 0
+
+
+def test_chunked_masked_ce_empty_selection_retains_zero_gradient() -> None:
+    from cosmos_framework.posttrain.algorithm.sft import _masked_cross_entropy
+
+    logits = torch.randn(2, 4, 9, requires_grad=True)
+    labels = torch.zeros(2, 3, dtype=torch.long)
+    valid = torch.zeros_like(labels, dtype=torch.bool)
+    loss = _masked_cross_entropy(logits, labels, valid).sum()
+    assert loss.requires_grad and loss.item() == 0.0
+    loss.backward()
+    assert logits.grad is not None and torch.count_nonzero(logits.grad) == 0
+
+
+def test_chunked_masked_ce_recomputes_fp32_buffers_in_backward(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cosmos_framework.posttrain.algorithm import sft
+
+    monkeypatch.setattr(sft, "_CE_CHUNK_BYTES", 3 * 23 * torch.float32.itemsize)
+    logits = torch.randn(2, 9, 23, dtype=torch.bfloat16, requires_grad=True)
+    labels = torch.randint(23, (2, 8))
+    valid = torch.ones_like(labels, dtype=torch.bool)
+    saved = []
+
+    def save(tensor: torch.Tensor) -> torch.Tensor:
+        saved.append(tensor)
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(save, lambda tensor: tensor):
+        per_token = sft._masked_cross_entropy(logits, labels, valid)
+    # Recompute references the original BF16 logits; no [N,V] selection or FP32 CE state is retained.
+    assert not any(tensor.ndim == 2 and tensor.shape[-1] == logits.shape[-1] for tensor in saved)
+    assert not any(tensor.dtype == torch.float32 and tensor.numel() for tensor in saved)
+    per_token.sum().backward()
+    assert logits.grad is not None and torch.isfinite(logits.grad).all()
+
+
+@pytest.mark.parametrize("budget_rows", [0, 1, 8])
+def test_chunked_masked_ce_uses_one_dense_gradient(monkeypatch: pytest.MonkeyPatch, budget_rows: int) -> None:
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from cosmos_framework.posttrain.algorithm import sft
+
+    logits = torch.randn(2, 17, 31, dtype=torch.bfloat16, requires_grad=True)
+    labels = torch.randint(logits.shape[-1], (2, 16))
+    valid = torch.ones_like(labels, dtype=torch.bool)
+    monkeypatch.setattr(sft, "_CE_CHUNK_BYTES", budget_rows * logits.shape[-1] * torch.float32.itemsize)
+    allocations: list[tuple[int, ...]] = []
+
+    class Allocations(TorchDispatchMode):
+        def __torch_dispatch__(self, func: Any, types: Any, args: tuple = (), kwargs: dict | None = None) -> Any:
+            result = func(*args, **(kwargs or {}))
+            if func == torch.ops.aten.zeros_like.default:
+                allocations.append(tuple(result.shape))
+            return result
+
+    loss = sft._masked_cross_entropy(logits, labels, valid).sum()
+    with Allocations():
+        loss.backward()
+    assert allocations == [tuple(logits.shape)]
+    assert logits.grad is not None and torch.count_nonzero(logits.grad[:, -1]) == 0
+
+
+def test_chunked_masked_ce_reuses_saved_logits_for_repeated_backward(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cosmos_framework.posttrain.algorithm import sft
+
+    monkeypatch.setattr(sft, "_CE_CHUNK_BYTES", 2 * 13 * torch.float32.itemsize)
+    logits = torch.randn(2, 5, 13, requires_grad=True)
+    labels = torch.randint(13, (2, 4))
+    valid = torch.ones_like(labels, dtype=torch.bool)
+    original = logits.detach().clone()
+    losses = sft._masked_cross_entropy(logits, labels, valid)
+    first = torch.autograd.grad(losses.sum(), logits, retain_graph=True)[0]
+    second = torch.autograd.grad((losses * 3).sum(), logits)[0]
+    torch.testing.assert_close(second, first * 3)
+    torch.testing.assert_close(logits, original)

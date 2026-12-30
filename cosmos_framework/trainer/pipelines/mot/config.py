@@ -18,15 +18,18 @@ from cosmos_framework.configs.base.defaults.high_resolution import (
     validate_finite_nonnegative,
 )
 from cosmos_framework.configs.base.defaults.joint_attention import JointAttnImplementation
+from cosmos_framework.configs.base.defaults.moe import MoEConfig
 from cosmos_framework.configs.base.defaults.multiview_attention import MultiviewAttentionConfig
 from cosmos_framework.configs.base.defaults.parallelism import ParallelismConfig
 from cosmos_framework.configs.base.defaults.quantization import QuantizationConfig
 from cosmos_framework.configs.base.defaults.reasoner_schema import VLMConfig
 from cosmos_framework.configs.base.defaults.spatial_loss import SpatialLossConfig
 from cosmos_framework.configs.core import LazyDict
+from cosmos_framework.data.generator.conditioning.camera_pose_sets import CameraPoseConfig
 from cosmos_framework.data.generator.conditioning.sr_latent_noise import SRLatentConditionNoiseConfig
 from cosmos_framework.model.common.load_balancing_stats import LBLConfig
 from cosmos_framework.model.mot.action_io_projector import ACTION_IO_PROJECTOR_TYPES
+from cosmos_framework.model.mot.action_stream_projector import ActionStreamProjectorConfig
 
 # Mirrors ``cosmos3.common.args.AttentionIOLayout``. The original schema defined
 # these values locally to avoid importing the workspace package in older eval
@@ -179,6 +182,10 @@ class RectifiedFlowTrainingConfig:
     # HR/SR and initial-action-row multipliers are preserved in the numerator.
     # Timestep weighting remains in effect; conditioning/padding is excluded.
     loss_reduction_mode: Literal["local_item_mean", "global_sample_mean", "global_token_mean"] = "local_item_mean"
+    # Share of training draws placed at the terminal step sigma = 1, one coin per sample (generation/diffusion/
+    # terminal_noise.py): the vision draw (images and videos) and the action draw. 0 draws no coin (bit-exact off).
+    video_terminal_noise_prob: float = 0.0
+    action_terminal_noise_prob: float = 0.0
 
 
 @attrs.define(slots=False)
@@ -223,6 +230,16 @@ class FixedStepSamplerConfig:
     t_list: list[float] = [0.999, 0.75, 0.5, 0.25]
     # Distilled fixed-step sampling uses stochastic re-noising at each step.
     sample_type: str = "sde"
+
+
+@attrs.define(slots=False)
+class ActionStreamLossConfig:
+    """Weights of the per-stream action terms (defaults: CAM UVA's own; Ultra midtraining's recipe sets its own). The terms
+    themselves are ``trainer/pipelines/mot/action_stream_loss.py``'s; this config sits with the pipeline config, which
+    inference imports without the training code."""
+
+    camera_trajectory_loss_weight: float = 1.0
+    gripper_width_loss_weight: float = 0.1
 
 
 # Preserve the original recipe fields and initialize the pipeline through its config.
@@ -334,6 +351,9 @@ class MoTPipelineConfig:
     # Parallelism (CP, CFGP, FSDP, DP) and FSDP reduce-dtype configuration.
     parallelism: ParallelismConfig = attrs.field(factory=ParallelismConfig)
 
+    # Routed MoE expert options (the native experts' grouped GEMM). Applied in ``build_net`` and the inference loaders.
+    moe: MoEConfig = attrs.field(factory=MoEConfig)
+
     # Tensor layout at the attention boundary when context parallelism is enabled.
     attention_io_layout: AttentionIOLayout = "sequence_sharded"
 
@@ -421,6 +441,9 @@ class MoTPipelineConfig:
     # Whether the within-sample GEN attention is multiview-aware, which attention it runs as
     # (the maskless decomposition or a masked FlexAttention call), and under what mask.
     multiview_attention: MultiviewAttentionConfig = MultiviewAttentionConfig()
+    # Rotary CaPE from the batch's per-sample camera start poses (data/generator/conditioning/camera_pose_sets.py,
+    # model/mot/attention/pose_rotary_cape.py); "none" (the default) builds and applies nothing.
+    camera_pose: CameraPoseConfig = attrs.field(factory=CameraPoseConfig)
 
     # Per-layer NATTEN parameters
     # Must use "three_way" attention if used.
@@ -503,6 +526,11 @@ class MoTPipelineConfig:
         default="domain_aware",
         validator=attrs.validators.in_(ACTION_IO_PROJECTOR_TYPES),
     )
+    # The action stream slots of action_io_projector_type="shared_slot_linear" (model/mot/action_stream_projector.py);
+    # read only under that type. Always present: OmegaConf cannot create an Optional node of a class with factory defaults.
+    action_stream_projector: ActionStreamProjectorConfig = attrs.field(factory=ActionStreamProjectorConfig)
+    # Per-stream action loss terms in place of the uniform action term (trainer/pipelines/mot/action_stream_loss.py).
+    action_stream_loss: ActionStreamLossConfig | None = None
 
     # sound configs
     sound_gen: bool = False  # whether to use sound related parameters and condition/generate sound tokens
@@ -537,6 +565,7 @@ class MoTExecutorConfig:
     caption_auxiliary: CaptionAuxiliaryConfig = attrs.field(factory=CaptionAuxiliaryConfig)
     rectified_flow_training_config: RectifiedFlowTrainingConfig = attrs.field(factory=RectifiedFlowTrainingConfig)
     spatial_loss: SpatialLossConfig | None = None
+    action_stream_loss: ActionStreamLossConfig | None = None
     ema: EMAConfig = attrs.field(factory=EMAConfig)
     lbl: LBLConfig = attrs.field(factory=LBLConfig)
     resolution: str = "512"

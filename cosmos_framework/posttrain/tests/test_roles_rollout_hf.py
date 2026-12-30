@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """Tests for HFRollout (the contract body=(a)). Uses a tiny random GPT2 on CPU."""
 
 from __future__ import annotations
@@ -45,6 +44,9 @@ def test_generate_returns_group_trajectories():
         assert "completion_text" in tr.policy_info
         assert "prompt_ids" in tr.policy_info
         assert tr.action is not None
+        assert tr.policy_info["completion_boundary"]["full_sequence_token_count"] == (
+            tr.policy_info["prompt_ids"].numel() + tr.action.numel()
+        )
 
 
 @pytest.mark.L0

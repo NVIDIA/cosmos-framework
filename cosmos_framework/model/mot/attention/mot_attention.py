@@ -97,6 +97,7 @@ class SplitInfo:
         # attention_scope="decomposed" mask -- see multiview_maskless_attention.
         self.multiview_maskless: MultiviewMasklessPlan | None = None
         self.rotary_cape_payload: tuple[torch.Tensor, torch.Tensor] | None = None  # [UND,57], [GEN,57]
+        self.clean_key_cape_payload: torch.Tensor | None = None  # [M,57], selected TF history including padding
 
 
 AttentionMaskType = SplitInfo

@@ -269,6 +269,9 @@ def write_eval_config(root: Path, skill: str, case_ids: list[str], *, canary: bo
     path = rm.eval_config_path(root, skill, canary=canary)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"evals": [{"id": case_id, "prompt": "x"} for case_id in case_ids]}))
+    skill_md = path.parent.parent / "SKILL.md"
+    if not skill_md.exists():
+        skill_md.write_text(f"# {skill}\n")
 
 
 def write_config(
@@ -702,6 +705,183 @@ def test_skills_in_paths_filters_sorts_and_reserves_the_canary_name(capsys):
     assert rm.skills_in_paths(paths) == ["cosmos3-alpha", "cosmos3-zeta"]
     assert "never a shipped skill" in capsys.readouterr().out
     assert rm.skills_in_paths([]) == []
+
+
+def test_grouped_skills_keep_leaf_names_and_resolve_their_own_configs_and_launch_paths(tmp_path: Path):
+    root = tmp_path / rm.SKILLS_DIR
+    groups = {"nim-serving": "inference", "mixed-attention": "optimizations"}
+    paths = [".agents/skills/optimizations/README.md", ".agents/skills/inference/README.md"]
+    config = rm.Config(
+        backends=BACKENDS, image="img:v1", dashboard=DASH, launcher=Path("/opt/launch"), workdir=tmp_path
+    )
+    for name, group in groups.items():
+        folder = root / group / name
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").touch()
+        (folder / "eval").mkdir()
+        (folder / "eval/eval.config").write_text(json.dumps({"evals": [{"id": "sample"}]}))
+        paths.append(f".agents/skills/{group}/{name}/assets/input.json")
+        assert rm.load_skill_plan(tmp_path, name).cases == ["sample"]
+        cell = rm.Cell(name, "sample", "claude")
+        command = rm.build_launcher_command(config, tmp_path, tmp_path / "out", cell)
+        assert command[command.index("eval") + 1] == f"/workspace/skill-source/.agents/skills/{group}/{name}"
+
+    assert rm.skills_in_paths(paths) == ["mixed-attention", "nim-serving"]
+    paths.append(".agents/skills/cosmos3-inference/SKILL.md")
+    assert rm.skills_in_paths(paths) == ["cosmos3-inference", "mixed-attention", "nim-serving"]
+
+
+@pytest.mark.parametrize("first", ["demo", "inference/demo"])
+def test_ambiguous_skill_name_reports_both_paths(tmp_path, first):
+    paths = [rm.SKILLS_DIR / first, rm.SKILLS_DIR / "optimizations/demo"]
+    for path in paths:
+        (tmp_path / path).mkdir(parents=True)
+        (tmp_path / path / "SKILL.md").touch()
+    names = rm.skills_in_paths([str(paths[1] / "SKILL.md")])
+    assert names == ["demo"]
+    with pytest.raises(rm.OrchestrationError, match="Ambiguous skill demo") as error:
+        rm.load_skill_plan(tmp_path, names[0])
+    assert all(str(path) in str(error.value) for path in paths)
+
+
+@pytest.mark.parametrize(
+    ("valid", "other", "extra", "status"),
+    [
+        ("lake", "inference/lake", "eval/eval.config", "added"),
+        ("inference/lake", "lake", "eval/eval.config", "added"),
+        ("lake", "inference/lake", "README.md", "added"),
+        ("lake", "inference/lake", "assets/note.txt", "removed"),
+        ("inference/lake", "lake", "assets/note.txt", "removed"),
+    ],
+)
+def test_incomplete_or_deleted_namesake_never_launches_valid_skill(tmp_path: Path, valid, other, extra, status):
+    kept = tmp_path / rm.SKILLS_DIR / valid
+    (kept / "eval").mkdir(parents=True)
+    (kept / "SKILL.md").touch()
+    (kept / "eval/eval.config").write_text(json.dumps({"evals": [{"id": "sample"}]}))
+    if status == "added":
+        target = tmp_path / rm.SKILLS_DIR / other / extra
+        target.parent.mkdir(parents=True)
+        target.write_text("{not json" if extra.endswith(".config") else "note\n")
+    github = FakeGitHub()
+    github.compare_files = [compare_entry(f".agents/skills/{other}/{extra}", status)]
+    api = rm.GitHubApi("https://github.com", REPO, "t", transport=github)
+    config = rm.Config(BACKENDS, "img:v1", DASH, tmp_path / "launch", tmp_path)
+    if status == "added" and extra.endswith(".config"):
+        with pytest.raises(rm.OrchestrationError, match="Ambiguous skill lake") as error:
+            rm.prepare_matrix(config, run_info(), tmp_path, api, rm.Deps(urlopen=FakeDashboard()), rm.TriggerOptions())
+        assert str(rm.SKILLS_DIR / valid) in str(error.value) and str(rm.SKILLS_DIR / other) in str(error.value)
+    else:
+        _, plans, cells, _ = rm.prepare_matrix(
+            config, run_info(), tmp_path, api, rm.Deps(urlopen=FakeDashboard()), rm.TriggerOptions()
+        )
+        assert cells == [] and len(plans) == 1 and f".agents/skills/{other}" in (plans[0].skipped_reason or "")
+        if status == "added":
+            # An unrelated README-only namesake directory must not block edits to the valid skill.
+            github.compare_files = [compare_entry(f".agents/skills/{valid}/SKILL.md", "modified")]
+            _, plans, cells, _ = rm.prepare_matrix(
+                config, run_info(), tmp_path, api, rm.Deps(urlopen=FakeDashboard()), rm.TriggerOptions()
+            )
+            assert [p.cases for p in plans] == [["sample"]] and len(cells) == len(BACKENDS)
+
+
+def test_config_without_skill_md_is_rejected_and_complete_rename_runs(tmp_path: Path):
+    for location in ("lake", "inference/lake"):
+        root = tmp_path / location.replace("/", "_")
+        cfg = root / rm.SKILLS_DIR / location / "eval/eval.config"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(json.dumps({"evals": [{"id": "sample"}]}))
+        with pytest.raises(rm.OrchestrationError, match="missing SKILL.md"):
+            rm.load_skill_plan(root, "lake")
+    dest = tmp_path / "inference_lake"
+    (dest / rm.SKILLS_DIR / "inference/lake/SKILL.md").touch()
+    github = FakeGitHub()
+    github.compare_files = [
+        compare_entry(".agents/skills/inference/lake/SKILL.md", "renamed", previous=".agents/skills/lake/SKILL.md")
+    ]
+    api = rm.GitHubApi("https://github.com", REPO, "t", transport=github)
+    config = rm.Config(BACKENDS, "img:v1", DASH, dest / "launch", dest)
+    _, plans, cells, _ = rm.prepare_matrix(
+        config, run_info(), dest, api, rm.Deps(urlopen=FakeDashboard()), rm.TriggerOptions()
+    )
+    assert [p.cases for p in plans] == [["sample"]] and len(cells) == len(BACKENDS)
+    cmd = rm.build_launcher_command(config, dest, dest / "out", cells[0])
+    assert cmd[cmd.index("eval") + 1] == "/workspace/skill-source/.agents/skills/inference/lake"
+
+
+def test_reserved_group_roots_rejected_at_head_only_under_default_skills_dir(tmp_path: Path, monkeypatch):
+    for group in rm.SKILL_GROUPS:
+        (tmp_path / rm.SKILLS_DIR / group).mkdir(parents=True)
+        (tmp_path / rm.SKILLS_DIR / group / "README.md").write_text("# Index\n")
+    rm.validate_skill_sources(tmp_path)
+    assert rm.targets_in_paths([".agents/skills/inference/README.md", ".agents/skills/optimizations/README.md"]) == {}
+    assert (
+        rm.targets_in_paths([".agents/skills/inference/SKILL.md", ".agents/skills/optimizations/eval/eval.config"])
+        == {}
+    )
+    with pytest.raises(rm.OrchestrationError, match="reserved skill group"):
+        rm.skill_dir("inference", checkout=tmp_path)
+    for marker in (
+        "inference/SKILL.md",
+        "optimizations/eval/eval.config",
+        "inference/optimizations/SKILL.md",
+        "optimizations/inference/eval/eval.config",
+    ):
+        target = tmp_path / rm.SKILLS_DIR / marker
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("x\n")
+        with pytest.raises(rm.OrchestrationError, match="reserved skill group"):
+            rm.validate_skill_sources(tmp_path)
+        if marker.endswith("eval/eval.config") and marker.startswith("optimizations/eval/"):
+            with pytest.raises(rm.OrchestrationError, match="reserved skill group"):
+                rm.skill_dir("eval", checkout=tmp_path)
+        target.unlink()
+        for parent in (target.parent, target.parent.parent):
+            if parent.name in ("eval", *rm.SKILL_GROUPS) and parent.parent.name in rm.SKILL_GROUPS:
+                parent.rmdir()
+    # Top-level `.agents/skills/eval/` stays valid, and removed/renamed reserved nested paths do not abort valid jobs.
+    (tmp_path / rm.SKILLS_DIR / "eval/SKILL.md").parent.mkdir(parents=True)
+    (tmp_path / rm.SKILLS_DIR / "eval/SKILL.md").touch()
+    assert rm.skill_dir("eval", checkout=tmp_path) == PurePosixPath(".agents/skills/eval")
+    lake = tmp_path / rm.SKILLS_DIR / "inference/lake"
+    (lake / "eval").mkdir(parents=True)
+    (lake / "SKILL.md").touch()
+    (lake / "eval/eval.config").write_text(json.dumps({"evals": [{"id": "sample"}]}))
+    config = rm.Config(BACKENDS, "img:v1", DASH, tmp_path / "launch", tmp_path)
+    for diff in (
+        [
+            compare_entry(".agents/skills/inference/lake/SKILL.md", "modified"),
+            compare_entry(".agents/skills/inference/optimizations/README.md", "removed"),
+        ],
+        [
+            compare_entry(
+                ".agents/skills/inference/lake/SKILL.md",
+                "renamed",
+                previous=".agents/skills/inference/optimizations/SKILL.md",
+            )
+        ],
+    ):
+        github = FakeGitHub()
+        github.compare_files = diff
+        api = rm.GitHubApi("https://github.com", REPO, "t", transport=github)
+        _, plans, cells, _ = rm.prepare_matrix(
+            config, run_info(), tmp_path, api, rm.Deps(urlopen=FakeDashboard()), rm.TriggerOptions()
+        )
+        assert [p.cases for p in plans] == [["sample"]] and len(cells) == len(BACKENDS)
+    monkeypatch.setattr(rm, "SKILLS_DIR", PurePosixPath("skills"))
+    for name in ("eval", "inference", "optimizations"):
+        (tmp_path / "skills" / name / "eval").mkdir(parents=True)
+        (tmp_path / "skills" / name / "SKILL.md").touch()
+    rm.validate_skill_sources(tmp_path)
+    assert rm.targets_in_paths(
+        ["skills/eval/SKILL.md", "skills/inference/SKILL.md", "skills/optimizations/eval/eval.config"]
+    ) == {
+        "eval": {"*"},
+        "inference": {"*"},
+        "optimizations": {"*"},
+    }
+    assert rm.skill_dir("inference", checkout=tmp_path) == PurePosixPath("skills/inference")
+    assert rm.skill_dir("eval", checkout=tmp_path) == PurePosixPath("skills/eval")
 
 
 def test_compare_changed_paths_reads_the_whole_files_list_and_includes_renamed_from_names():

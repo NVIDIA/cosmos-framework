@@ -169,7 +169,7 @@ def test_muon_requires_float32_storage_during_precision_preflight() -> None:
 @pytest.mark.CPU
 def test_build_optimizer_reuses_shared_muon_and_carries_posttrain_policy(monkeypatch: pytest.MonkeyPatch) -> None:
     captured: dict[str, Any] = {}
-    module_name = "cosmos_framework.utils.generator.muon_with_aux_adamw"
+    module_name = "cosmos_framework.trainer.optimization.muon_with_aux_adamw"
     fake_module = types.ModuleType(module_name)
 
     class _FakeMuon:

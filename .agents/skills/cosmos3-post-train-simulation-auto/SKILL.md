@@ -293,6 +293,11 @@ for installation in your selected checkout, then check the additional
 [Auto requirements](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-simulation-auto/references/framework-runtime.md).
 Reuse a working Framework environment.
 
+The locked install uses Triton for multiview replay when the optional cuDNN Flex
+dependencies are unavailable. Keep the recipe's `maskless` setting and the
+default post-saturation mode for both training and released-checkpoint inference.
+An explicit `flex_cudnn` request requires the [cuDNN Flex prerequisites](../../../cosmos_framework/docs/flex_cudnn.md).
+
 ### Quickstart: train Stage 1
 
 #### 1. Activate the Framework environment

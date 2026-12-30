@@ -6,8 +6,7 @@
 The model stores expert weights output-dimension first (see
 ``model.reasoner.qwen3_vl_moe.routed_experts.expert_layout``). DCP checkpoints written before that
 layout hold the transposed ``[E,D,2I]`` / ``[E,I,D]`` weights and optimizer state; this planner reads
-them into the model's layout. Expert parallelism postdates the legacy layout, so loading a legacy
-checkpoint into expert-parallel weights is an error.
+them into the model's layout, including into expert-parallel (and expert-FSDP) DTensor weights.
 """
 
 from typing import Any
@@ -15,7 +14,6 @@ from typing import Any
 import torch
 from torch.distributed.checkpoint import DefaultLoadPlanner, Metadata
 from torch.distributed.checkpoint.metadata import TensorStorageMetadata
-from torch.distributed.tensor import DTensor
 
 from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.expert_layout import (
     is_transposed_expert_weight,
@@ -42,8 +40,6 @@ class ExpertLayoutLoadPlanner(DefaultLoadPlanner):
                 continue
             if not is_transposed_expert_weight(name, saved.size, tensor.shape):
                 continue
-            if isinstance(tensor, DTensor) and "ep" in (tensor.device_mesh.mesh_dim_names or ()):
-                raise ValueError(f"{name}: legacy-layout expert checkpoints do not support expert parallelism")
             views[name] = tensor.mT
         if views:
             # A new dict, so the transposed views never reach the caller's state dict.

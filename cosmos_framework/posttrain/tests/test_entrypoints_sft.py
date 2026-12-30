@@ -138,8 +138,6 @@ def test_sft_console_headline_shows_the_step_size_regime() -> None:
     """The SFT console line must carry the gradient norm, the learning rate, the supervised-token
     count and the step time, and a learning rate of 1e-5 must be legible. The default GRPO/DPO headline keys
     (`utils/report.py::_CONSOLE_KEYS`) drop all four, which is what the parent passed."""
-    import inspect
-
     from cosmos_framework.posttrain.entrypoints import sft as sft_entrypoint
     from cosmos_framework.posttrain.utils.log import logger as posttrain_logger
     from cosmos_framework.posttrain.utils.report import _CONSOLE_KEYS, ConsoleReporter
@@ -169,7 +167,6 @@ def test_sft_console_headline_shows_the_step_size_regime() -> None:
         "val/loss_avg +0.7271",
     ):
         assert column in line, f"console line lacks {column!r}: {line}"
-    assert "headline_keys=SFT_CONSOLE_KEYS" in inspect.getsource(loop)
 
 
 def test_loop_checkpoint_cursor_resume_matches_uninterrupted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -133,8 +133,110 @@ def test_profile_env_requires_string_mapping(env: object, tmp_path: Path) -> Non
 def test_overrides_extend_existing_separator(monkeypatch: pytest.MonkeyPatch) -> None:
     submit = Mock()
     monkeypatch.setattr(launcher, "submit_multinode", submit)
-    launcher.main(["--run", "-m application -- rl.max_steps=2", "--dry-run", "--", "job.name=two words"])
+    launcher.main(
+        [
+            "--run",
+            "-m application -- rl.max_steps=2",
+            "--log-dir",
+            "/shared/logs",
+            "--dry-run",
+            "--",
+            "job.name=two words",
+        ]
+    )
     assert shlex.split(submit.call_args.args[0]) == ["-m", "application", "--", "rl.max_steps=2", "job.name=two words"]
+
+
+def test_overrides_extend_a_quoted_separator(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bash hands a quoted "--" to the entrypoint as a plain one, so the launcher extends it instead of refusing."""
+    submit = Mock()
+    monkeypatch.setattr(launcher, "submit_multinode", submit)
+    launcher.main(
+        ["--run", '-m application "--" rl.max_steps=2', "--log-dir", "/shared/logs", "--dry-run", "--", "x=1"]
+    )
+    assert shlex.split(submit.call_args.args[0]) == ["-m", "application", "--", "rl.max_steps=2", "x=1"]
+
+
+@pytest.mark.parametrize("override_location", [None, "payload", "launcher"])
+def test_grpo_profile_uses_service_image_and_preserves_explicit_training_overrides(
+    override_location: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    submit = Mock()
+    monkeypatch.setattr(launcher, "submit_multinode", submit)
+    run = "python -m cosmos_framework.posttrain.entrypoints.grpo --config recipe.py"
+    explicit = "rollout.weight_transfer_backend=null"
+    if override_location == "payload":
+        run += f" -- {explicit}"
+    profile = tmp_path / "grpo.json"
+    profile.write_text(
+        json.dumps(
+            {
+                "container_image": "/shared/grpo-serving.sqsh",
+                "mode": "ray",
+                "training_overrides": ["rollout.weight_transfer_backend=ipc"],
+            }
+        )
+    )
+    args = [
+        "--launch-config",
+        str(profile),
+        "--run",
+        run,
+        "--output-root",
+        str(tmp_path),
+        "--dry-run",
+    ]
+    if override_location == "launcher":
+        args += ["--", explicit]
+    launcher.main(args)
+    assert submit.call_args.kwargs["container_image"] == "/shared/grpo-serving.sqsh"
+    tokens = shlex.split(submit.call_args.args[0])
+    assert tokens.count("--") == 1
+    assert tokens[tokens.index("--") + 1 :] == [
+        explicit if override_location else "rollout.weight_transfer_backend=ipc"
+    ]
+
+
+def test_overrides_before_an_appended_separator_refuse_before_submission(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The entry reads only the words after a --, so appending one would silently drop the payload's overrides."""
+    submit = Mock()
+    monkeypatch.setattr(launcher, "submit_multinode", submit)
+    entrypoint = "python -m cosmos_framework.posttrain.entrypoints.grpo --config X"
+    overrides = "rl.max_steps=10 rollout.weight_transfer_backend=nccl"
+    with pytest.raises(SystemExit) as error:
+        launcher.main(["--run", f"{entrypoint} {overrides}", "--dry-run", "--job-name", "exp"])
+    assert error.value.code == 2
+    submit.assert_not_called()
+    message = " ".join(capsys.readouterr().err.split())
+    assert f"would silently drop {overrides}. Put them after '--' at the end of --run" in message
+    assert message.endswith(f"--run '{entrypoint} -- {overrides}'")
+
+
+def test_shell_syntax_before_appended_overrides_refuses_before_submission(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Overrides appended after a pipe would reach the pipe's reader, not the entrypoint."""
+    submit = Mock()
+    monkeypatch.setattr(launcher, "submit_multinode", submit)
+    with pytest.raises(SystemExit) as error:
+        launcher.main(
+            ["--run", "python -m entry --config X -- rl.max_steps=10 | tee train.log", "--job-name", "exp", "--dry-run"]
+        )
+    assert error.value.code == 2
+    submit.assert_not_called()
+    message = " ".join(capsys.readouterr().err.split())
+    assert "appends 'job.name=exp' at the end of --run, after the shell syntax '|' that follows" in message
+
+
+@pytest.mark.parametrize("overrides", ["rollout.weight_transfer_backend=ipc", [None], ["missing_value"]])
+def test_profile_training_overrides_require_dotlist(overrides: object, tmp_path: Path) -> None:
+    profile = tmp_path / "invalid.json"
+    profile.write_text(json.dumps({"run": "x", "training_overrides": overrides}))
+    with pytest.raises(SystemExit) as error:
+        launcher.main(["--launch-config", str(profile)])
+    assert error.value.code == 2
 
 
 def test_submit_only_records_acceptance_without_polling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -147,25 +249,33 @@ def test_submit_only_records_acceptance_without_polling(tmp_path: Path, monkeypa
     monkeypatch.setattr(subprocess, "run", run)
     result = launcher.submit_multinode(
         "echo training",
-        container_image="/<runtime-image>",
-        container_mounts=f"{tmp_path}:{tmp_path}",
-        account="example-account",
+        container_image="/image.sqsh",
+        container_mounts="/shared:/shared",
+        account="test-account",
         partition="batch",
         log_dir=str(tmp_path),
         submit_only=True,
         job_name="experiment",
         qos="normal",
+        reservation="allocated-reservation",
         cpus_per_task=32,
     )
     assert result is not None and result.job_id == "12345" and result.state == "SUBMITTED"
     assert not result.ok  # scheduler acceptance is not training completion
     assert [call.args[0][0] for call in run.call_args_list] == ["scontrol", "sbatch"]
-    assert run.call_args.args[0][1:-1] == ["--parsable", "--job-name=experiment", "--qos=normal", "--cpus-per-task=32"]
+    assert run.call_args.args[0][1:-1] == [
+        "--parsable",
+        "--job-name=experiment",
+        "--qos=normal",
+        "--reservation=allocated-reservation",
+        "--cpus-per-task=32",
+    ]
     record = json.loads((tmp_path / "submission.json").read_text())
     assert record["job_id"] == result.job_id and record["log_path"] == result.log_path
     script = Path(record["script"]).read_text()
     assert "#SBATCH --job-name=experiment" in script
     assert "#SBATCH --qos=normal" in script and "#SBATCH --cpus-per-task=32" in script
+    assert "#SBATCH --reservation=allocated-reservation" in script
 
 
 def test_dry_run_by_file_needs_only_stdlib(tmp_path: Path, launch_profile: Path) -> None:
@@ -218,7 +328,7 @@ def test_runtime_env_survives_container_and_venv_defaults(
         account="acct",
         partition="batch",
         time_limit="1:00:00",
-        container_image="/<runtime-image>",
+        container_image="/image.sqsh",
         container_mounts="/shared:/shared",
         container_name="test",
         repo_root=str(tmp_path),
@@ -243,7 +353,8 @@ export -f scontrol getent srun torchrun timeout
     monkeypatch.setenv("SLURM_JOB_NODELIST", "node[1-2]")
     monkeypatch.setenv("SLURM_JOB_ID", "12345")
     monkeypatch.setenv("RUN_CMD", "-m training")
-    monkeypatch.setenv("REPO_ROOT", str(tmp_path))
+    monkeypatch.setenv("REPO_ROOT", str(POSTTRAIN.parents[1]))
+    monkeypatch.setenv("CONTAINER_WORKDIR", str(tmp_path))
     monkeypatch.setenv("VENV_ACTIVATE", str(venv))
     monkeypatch.setenv("PYTORCH_KERNEL_CACHE_PATH", str(tmp_path / "kernels"))
     if mode == "torchrun":

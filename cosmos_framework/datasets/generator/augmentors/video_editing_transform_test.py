@@ -301,6 +301,48 @@ def test_pair_validation_allows_one_target_frame_of_duration_rounding() -> None:
     assert common_duration == pytest.approx(159 / 16)
 
 
+def test_native_camera_fps_policy_keeps_full_clip_and_does_not_leak_between_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transform = PairedVideoEditingToTrainingFormat(
+        target_fps=16.0, max_num_frames=161, native_fps_frame_limits={24.0: 241}, resolution_hw=(16, 32)
+    )
+    selected: list[list[int]] = []
+    probed: list[bytes] = []
+
+    def probe(payload: bytes, *, include_dimensions: bool, num_threads: int) -> VideoMetadata:
+        assert include_dimensions
+        probed.append(payload)
+        return metadata
+
+    def decode(payload: bytes, indices: list[int], **kwargs: object) -> tuple[torch.Tensor, VideoMetadata]:
+        selected.append(indices)
+        # The last-frame marker catches temporal prefix truncation.
+        frames = torch.zeros((len(indices), 3, 16, 32), dtype=torch.uint8)
+        frames[:, 0, 0, 0] = torch.tensor(indices, dtype=torch.uint8)
+        return frames, metadata
+
+    monkeypatch.setattr(module, "probe_video", probe)
+    monkeypatch.setattr(module, "decode_frames_tchw_uint8", decode)
+    for fps, frames, expected in [(24.0, 241, 241), (16.0, 161, 161), (24.0, 121, 121)]:
+        metadata = VideoMetadata(num_frames=frames, average_fps=fps, height=16, width=32)
+        probed.clear()
+        result = transform({"texts": _conversation(), "media": {"video_0.mp4": b"source", "video_1.mp4": b"target"}})
+        assert result is not None and result["fps"] == fps and result["num_frames"] == expected
+        assert probed == [b"source", b"target"]
+        assert selected[-1] == selected[-2] == list(range(expected))
+        assert all(video.shape[1] == expected for video in result["video"])
+        assert int(result["video"][-1][0, -1, 0, 0]) == expected - 1
+        assert transform.target_fps == 16.0 and transform.max_num_frames == 161
+
+
+def test_native_fps_policy_cannot_override_fixed_bernini_contract() -> None:
+    with pytest.raises(ValueError, match="fixed Bernini"):
+        PairedVideoEditingToTrainingFormat(
+            max_num_frames=77, bernini_77f_source_sampling=True, native_fps_frame_limits={24.0: 241}
+        )
+
+
 def test_pair_validation_rejects_duration_difference_over_one_target_frame() -> None:
     transform = PairedVideoEditingToTrainingFormat(target_fps=16.0)
     source = VideoMetadata(num_frames=160, average_fps=16.0, height=64, width=96)

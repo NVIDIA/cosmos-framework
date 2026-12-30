@@ -22,7 +22,9 @@ from typing import TypeAlias, cast
 MetricScalar: TypeAlias = int | float | str | bool
 FinalMetricReport: TypeAlias = dict[str, MetricScalar]
 
-PUBLIC_METRIC_NAMESPACES = frozenset({"train", "rollout", "val", "optim", "timer"})
+PUBLIC_METRIC_NAMESPACES = frozenset(
+    {"train", "rollout", "val", "optim", "timer", "timer-rollout", "timer-train", "vllm"}
+)
 
 # Integer `train/*` counts that aggregate by SUM over data-parallel ranks (`LLMTrainer._reduce_metrics`)
 # and over the chunks of one collected batch (`utils/report.py::merge_training_metric_window`, called by

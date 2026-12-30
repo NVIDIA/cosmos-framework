@@ -70,29 +70,14 @@ from cosmos_framework.model.mot.sequence_pack import (
 )
 
 
-def reject_mixed_caption_layouts(caption_view_ids: Sequence[Sequence[int]]) -> None:
-    """Refuse a pack that is captioned per view and per sample at once.
+def reject_mixed_caption_layouts(
+    caption_view_ids: Sequence[Sequence[int]], *, allow_mixed_samples: bool = False
+) -> None:
+    """Validate caption layout before building masks and folds.
 
-    A caption names the camera view it describes, or ``-1`` for the sample-level caption that
-    describes the whole rig -- and those are layouts of a *batch*, not choices a sample makes on
-    its own. :func:`resolve_caption_scope` takes one ``per_view_captions`` for the pack, the
-    causal stream's per-caption boundaries are built for the pack, and both backends label every
-    token from that single decision. A pack carrying both kinds has no one answer to give them:
-    the folds would let the ``-1`` caption reach every view while the mask refuses the same
-    sample outright, which is the two backends disagreeing about one batch.
-
-    Here rather than in either backend for the same reason the choice between them is here: it
-    is a property of the pack, settled before anything is built from the captions, and the
-    caller runs it before the mask's items and the folds' plan alike.
-
-    Nothing that packs a sequence produces such a mix -- ``_apply_per_view_caption_plan`` sets
-    the layout for every sample of the batch or none of them -- so this states that invariant
-    where a pack built by hand or by a future packer would meet it, rather than leaving it to be
-    discovered as a backend disagreement.
-
-    Raises:
-        ValueError: when one sample carries both kinds, or when the batch carries a sample-level
-            sample beside a per-view one.
+    Each sample has either a shared caption (view ID -1) or per-view captions. Legacy
+    attention selects a single layout for the pack. Physical-clock action masks can
+    use different layouts across samples when ``allow_mixed_samples`` is set.
     """
     sample_level: list[int] = []
     per_view: list[int] = []
@@ -102,9 +87,7 @@ def reject_mixed_caption_layouts(caption_view_ids: Sequence[Sequence[int]]) -> N
         if own_sample_level and own_per_view:
             raise ValueError(
                 f"Sample {sample_idx} carries both a sample-level caption (view id -1) and "
-                f"captions written for views {own_per_view}. A caption layout is the batch's, so "
-                "a sample is described either by one caption covering its whole rig or by one "
-                "caption per camera view -- not by both."
+                f"captions written for views {own_per_view}. Choose one layout per sample."
             )
         if own_sample_level:
             sample_level.append(sample_idx)
@@ -112,7 +95,7 @@ def reject_mixed_caption_layouts(caption_view_ids: Sequence[Sequence[int]]) -> N
             # A sample with no caption at all states no layout, so it is neither side of this
             # comparison; the backends refuse it on their own terms.
             per_view.append(sample_idx)
-    if sample_level and per_view:
+    if sample_level and per_view and not allow_mixed_samples:
         raise ValueError(
             f"This pack mixes caption layouts: sample(s) {sample_level} carry a sample-level "
             f"caption (view id -1) while sample(s) {per_view} carry captions written for "
@@ -220,7 +203,7 @@ def radar_item_groups(packed_seq: PackedSequence, radar_counts: list[int]) -> tu
     return controls, item_slots
 
 
-def validate_multiview_pack(packed_seq: PackedSequence) -> ActionMaskMetadata:
+def validate_multiview_pack(packed_seq: PackedSequence, *, semantic_actions: bool = False) -> ActionMaskMetadata:
     """Validate an ordinary multiview pack before any attention backend reads its items.
 
     Each sample owns at most one target and one preceding control per sensor stream,
@@ -280,9 +263,9 @@ def validate_multiview_pack(packed_seq: PackedSequence) -> ActionMaskMetadata:
                 f"for {len(vision.token_shapes)} vision items."
             )
 
-    action_metadata = _validate_multiview_action_metadata(packed_seq, num_samples)
+    action_metadata = _validate_multiview_action_metadata(packed_seq, num_samples, semantic_actions=semantic_actions)
     if any(
-        count and vision_count != 1
+        count and (vision_count < 1 if semantic_actions else vision_count != 1)
         for count, vision_count in zip(action_metadata.counts_per_sample, sensor_counts["vision"])
     ):
         # A transfer sample's two camera items already share view groups. An action
@@ -298,7 +281,9 @@ def validate_multiview_pack(packed_seq: PackedSequence) -> ActionMaskMetadata:
     return action_metadata
 
 
-def _validate_multiview_action_metadata(packed_seq: PackedSequence, num_samples: int) -> ActionMaskMetadata:
+def _validate_multiview_action_metadata(
+    packed_seq: PackedSequence, num_samples: int, *, semantic_actions: bool = False
+) -> ActionMaskMetadata:
     """Resolve ordinary camera-pose action controls for the shared pack validator."""
     vision, lidar, radar, action = packed_seq.vision, packed_seq.lidar, packed_seq.radar, packed_seq.action
     if action is None:
@@ -306,7 +291,7 @@ def _validate_multiview_action_metadata(packed_seq: PackedSequence, num_samples:
 
     if vision is None:
         raise ValueError("Multiview FlexAttention requires vision tokens for action controls.")
-    if lidar is not None or radar is not None:
+    if not semantic_actions and (lidar is not None or radar is not None):
         raise ValueError("Multiview FlexAttention does not support joint LiDAR/radar and action-control batches.")
 
     num_action_items = len(action.token_shapes)

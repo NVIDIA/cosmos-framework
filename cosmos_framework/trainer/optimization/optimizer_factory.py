@@ -833,13 +833,14 @@ def build_dion2withauxadamw_adamh_optimizer(
         raise ValueError("AdamH only supports weight_decay=0")
     patterns = [re.compile(pattern) for pattern in adamh_patterns]
     params_with_metadata = _select_params_with_metadata(model, "Dion2WithAuxAdamW", optimizer_kwargs)
-    adamh_metadata, remaining_metadata = _partition_adamh_params(model.net, params_with_metadata, patterns)
+    net = model.get_submodule("net")
+    adamh_metadata, remaining_metadata = _partition_adamh_params(net, params_with_metadata, patterns)
     if not remaining_metadata:
         raise ValueError("The mixed optimizer requires parameters outside adamh_patterns for Dion2/AdamW")
 
     adamh = AdamH(_build_param_groups(adamh_metadata), lr=optimizer_kwargs["lr"], **adamh_kwargs)
     dion = _build_optimizer_internal(remaining_metadata, "Dion2WithAuxAdamW", **optimizer_kwargs)
-    dion.categorize_params(model.net)
+    dion.categorize_params(net)
     return OptimizersContainer.from_optimizers(model, [dion, adamh])
 
 
@@ -933,7 +934,8 @@ class LRSchedulersContainer(Stateful):
         lr_scheduler = _lr_scheduler_cls(lr_scheduler_type, **lr_scheduler_kwargs)
 
         self.schedulers = [LambdaLR(optimizer, lr_scheduler.schedule) for optimizer in optimizers]
-        self._configured_base_lrs = [list(scheduler.base_lrs) for scheduler in self.schedulers]
+        # DCP loads tensor learning rates in place. Keep the configured values separate from every load target.
+        self._configured_base_lrs = [copy.deepcopy(scheduler.base_lrs) for scheduler in self.schedulers]
         log.info(f"Created {len(self.schedulers)} schedulers")
 
     def __iter__(self) -> Iterator[LRScheduler]:
@@ -1006,7 +1008,7 @@ class LRSchedulersContainer(Stateful):
             )
 
         migrated_state = copy.deepcopy(state_dict)
-        migrated_state["base_lrs"] = list(configured_base_lrs)
+        migrated_state["base_lrs"] = copy.deepcopy(configured_base_lrs)
         migrated_state["lr_lambdas"] = scheduler.state_dict()["lr_lambdas"]
         last_epoch = int(migrated_state["last_epoch"])
         migrated_state["_last_lr"] = [
@@ -1014,7 +1016,10 @@ class LRSchedulersContainer(Stateful):
         ]
         scheduler.load_state_dict(migrated_state)
         for param_group, lr in zip(scheduler.optimizer.param_groups, migrated_state["_last_lr"]):
-            param_group["lr"] = lr
+            if isinstance(param_group["lr"], torch.Tensor):
+                param_group["lr"].fill_(lr)  # [] keep the capturable optimizer's device scalar on resume
+            else:
+                param_group["lr"] = lr
 
     def get_last_lr(self) -> list[float | torch.Tensor]:
         # Concatenate the per-optimizer ``get_last_lr()`` lists.  Each

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import subprocess
@@ -408,3 +409,86 @@ def test_pipeline_loader_consumes_its_final_owned_config(tmp_path: Path, precisi
     assert executor.pipeline.net.config.latent_downsample_factor == 16
     config.rectified_flow_inference_config.shift = 9
     assert executor.pipeline.config.rectified_flow_inference_config.shift == 2.75
+
+
+@pytest.mark.parametrize(
+    ("use_cuda_graphs", "ar_post_saturation_mode", "expected_cuda_graphs"),
+    [(False, "default", False), (True, "default", True), (False, "cuda-graph", True)],
+)
+def test_reconfigure_passes_the_cuda_graph_setting_to_every_expert(
+    use_cuda_graphs: bool, ar_post_saturation_mode: str, expected_cuda_graphs: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import torch
+
+    from cosmos_framework.configs.base.defaults.compile import CompileConfig
+    from cosmos_framework.inference.loading.mot import reconfigure_moe_backend
+    from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.contracts import MoEBackendConfig
+    from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.interface import MoEExperts
+
+    model = torch.nn.ModuleList([MoEExperts(16, 8, 4, 2).eval(), MoEExperts(16, 8, 4, 2).eval()])
+    calls: list[tuple[torch.nn.Module, bool]] = []
+
+    def reconfigure(self: MoEExperts, config: MoEBackendConfig, *, use_cuda_graphs: bool = False) -> bool:
+        calls.append((self, use_cuda_graphs))
+        return False
+
+    monkeypatch.setattr(MoEExperts, "reconfigure_moe_backend", reconfigure)
+    config = CompileConfig(use_cuda_graphs=use_cuda_graphs, ar_post_saturation_mode=ar_post_saturation_mode)
+    reconfigure_moe_backend(model, config, None)
+    assert calls == [(module, expected_cuda_graphs) for module in model]
+
+
+def _moe_towers() -> Any:
+    import torch
+
+    from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts import (
+        MoEBackendConfig,
+        MoEExperts,
+    )
+
+    constructed = MoEExperts(16, 8, 4, 2)  # the factory's default: native BF16
+    configured = MoEExperts(16, 8, 4, 2, backend_config=MoEBackendConfig("flash_infer_cutlass"))
+    quantized = MoEExperts(16, 8, 4, 2, backend_config=MoEBackendConfig("flash_infer_cutlass", "nvfp4"))
+    return torch.nn.ModuleList([constructed, configured, quantized])
+
+
+@pytest.mark.parametrize("moe_backend", [None, "native", "flash_infer_hopper_mega_moe", "deep_gemm"])
+def test_reconfigure_moe_backend(moe_backend: str | None) -> None:
+    from cosmos_framework.configs.base.defaults.compile import CompileConfig
+    from cosmos_framework.inference.loading.mot import reconfigure_moe_backend
+    from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts import MoEBackendConfig
+
+    towers = _moe_towers()  # includes NVFP4 experts, in training mode so nothing is reordered
+    configured = [module.backend_config for module in towers]
+    towers[0]._requires_native = True  # stale preparation state is cleared when the backend is applied
+    if moe_backend == "deep_gemm":
+        with pytest.raises(ValueError, match="moe_backend must be one of"):
+            reconfigure_moe_backend(towers, CompileConfig(), moe_backend)
+        assert [module.backend_config for module in towers] == configured
+        return
+    reconfigure_moe_backend(towers, CompileConfig(), moe_backend)
+    assert not any(module._requires_native for module in towers)
+    if moe_backend is None:
+        # Unset keeps every configured backend, including NVFP4.
+        assert [module.backend_config for module in towers] == configured
+        return
+    # Both explicit choices run BF16, so the NVFP4 expert's precision is reset rather than rejected.
+    assert [module.backend_config for module in towers] == [MoEBackendConfig(moe_backend)] * 3
+
+
+@pytest.mark.parametrize("moe_backend", [None, "native"])
+def test_reconfigure_moe_backend_keeps_the_native_grouped_gemm(moe_backend: str | None) -> None:
+    """An explicit inference backend replaces backend and precision only: the grouped GEMM the loader selected from
+    ``model.config.moe`` (``configure_moe_grouped_gemm``) stays."""
+    from cosmos_framework.configs.base.defaults.compile import CompileConfig
+    from cosmos_framework.inference.loading.mot import reconfigure_moe_backend
+
+    towers = _moe_towers()  # in training mode, so nothing is reordered
+    for module in towers:
+        module.backend_config = dataclasses.replace(module.backend_config, grouped_gemm="quack_dynamic")
+    reconfigure_moe_backend(towers, CompileConfig(), moe_backend)
+    assert [module.backend_config.grouped_gemm for module in towers] == ["quack_dynamic"] * 3
+    if moe_backend is not None:
+        assert [(module.backend_config.backend, module.backend_config.precision) for module in towers] == [
+            (moe_backend, "bf16")
+        ] * 3

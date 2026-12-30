@@ -5,11 +5,12 @@
 The four helpers are the original ``packages/cosmos3/cosmos3/vision.py`` bodies at T (f29a23915ed), moved verbatim
 (manifest rows RF-032-4, M-10.6): ``detect_aspect_ratio`` (:379-384), ``read_and_resize_media`` (:428-442),
 ``uint8_to_normalized_float`` (:445-447), ``pad_temporal_frames`` (:450-465). ``load_transfer_control_frames`` is the
-original ``cosmos3/transfer.py:787-839`` with its import spellings rewritten. The decoder and resize are the original's:
-``torchvision.io.read_video`` through ``images.read_media_frames`` and ``TF.resize`` with its defaults on the uint8
-``[T,C,H,W]`` frames (BILINEAR, antialias) for every hint, then the centre crop -- cosmos-framework's TorchCodec decode
-and NEAREST-for-seg are a later drift, not this route's reference (transfer_plan.md section 0g). Everything here is
-uint8 and device-free; the chunk loop casts and pads (the original's :2062-2064 and :873-874).
+original ``cosmos3/transfer.py:787-839`` with its import spellings rewritten. The resize is the original's and the
+decoder stands in for its ``torchvision.io.read_video``: TorchCodec's ``images.read_video_frames`` through
+``images.read_media_frames`` and ``TF.resize`` with its defaults on the uint8 ``[T,C,H,W]`` frames (BILINEAR,
+antialias) for every hint, then the centre crop -- cosmos-framework's NEAREST-for-seg is a later drift, not this
+route's reference (transfer_plan.md section 0g). Everything here is uint8 and device-free; the chunk loop casts and
+pads (the original's :2062-2064 and :873-874).
 """
 
 from pathlib import Path

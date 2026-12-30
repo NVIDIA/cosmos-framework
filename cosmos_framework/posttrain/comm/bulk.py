@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """metadata/bulk split — the bulk side.
 
 A data item = lightweight **metadata** that travels on the control flow + **bulk**
@@ -159,11 +158,13 @@ class BulkStore:
                 self._readers[ref.key] = left
 
     def discard_unconsumed(self, refs: Iterable[BulkRef]) -> None:
-        """Retire exclusively owned staging after a failed or abandoned peer call.
+        """Retire exclusively owned staging after a failed or abandoned peer call, or a result nobody reads.
 
-        A peer has one reader and may already have consumed these entries. Callers must pass
-        only refs they created for that call, never previously published or shared refs.
+        A peer may already have consumed these entries. Callers must own the refs exclusively:
+        either created for that call or handed to an aborted round whose readers have all settled.
+        Never discard refs another consumer could still read.
         Successful calls may transfer ownership to a metadata-only peer and must not discard it.
+        A context-parallel lane that dispatch never routes discards what its result just packed.
         """
         with self._lock:
             for ref in refs:
@@ -182,7 +183,7 @@ class BulkStore:
 
 
 def store_for(ref: BulkRef) -> BulkStore:
-    # v0: same-process registry. TODO(v1+): locate via connection registry + transport.
+    # v0: same-process registry.
     return _STORE_REGISTRY[ref.store_id]
 
 

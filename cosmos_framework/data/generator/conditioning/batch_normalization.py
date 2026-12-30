@@ -16,6 +16,7 @@ from typing import Any
 import torch
 
 from cosmos_framework.data.sequence_packing.common.sequence import SequencePlan
+from cosmos_framework.datasets.generator.utils import SR_PAIRED_SAMPLE_TYPE, SR_SAMPLE_TYPE_KEY
 
 
 def _items(value: Any) -> list[torch.Tensor]:
@@ -84,6 +85,16 @@ def normalize_vision_batch_inplace(
             raise ValueError("SequencePlan.has_vision must match its sample's vision items.")
         normalized_plans.append(plan)
         sample_size = None
+        supplied_sizes = _items(sizes[sample_index])
+        if SR_SAMPLE_TYPE_KEY in batch and batch[SR_SAMPLE_TYPE_KEY][sample_index] == SR_PAIRED_SAMPLE_TYPE:
+            if (
+                views_per_sample[sample_index] is not None
+                or frames_per_view[sample_index] is not None
+                or (per_camera and batch["enable_per_camera_vae_encoding"][sample_index])
+            ):
+                raise ValueError("Paired SR training does not support multiview or per-camera VAE encoding.")
+            if len(items) != 2 or len(supplied_sizes) != 2:
+                raise ValueError("Paired SR samples require two vision items and two corresponding image sizes.")
         for item_index, item in enumerate(items):
             if not isinstance(item, torch.Tensor):
                 raise TypeError("Vision items must be tensors.")
@@ -98,7 +109,6 @@ def normalize_vision_batch_inplace(
             elif item.dtype != torch.uint8:
                 raise TypeError(f"Vision pixels must be uint8 or normalized floats, got {item.dtype}.")
             flat_vision.append(item)
-            supplied_sizes = _items(sizes[sample_index])
             if supplied_sizes:
                 size = supplied_sizes[min(item_index, len(supplied_sizes) - 1)]  # [4] or [1,4]
             else:

@@ -9,7 +9,6 @@ lifecycle hooks for native activation checkpointing, FSDP, materialization, and 
 
 from __future__ import annotations
 
-import importlib
 import re
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -19,24 +18,23 @@ from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn as nn
-from transformers.cache_utils import Cache
-from transformers.utils.import_utils import is_torchdynamo_compiling
 
-from cosmos_framework.posttrain.comm.weight_transfer import WeightWitnessSpec
+from cosmos_framework.data.sequence_packing.reasoner.true_packing import build_packed_position_ids
+from cosmos_framework.posttrain.comm.weight_transfer import BucketPlan, WeightWitnessSpec, WireManifest
+from cosmos_framework.posttrain.model.policy_projection import (
+    forward_projection,
+    projection_vocab_size,
+    validate_projection_parallelism,
+)
 from cosmos_framework.posttrain.model.protocol import VLMPolicyOutput
 from cosmos_framework.posttrain.model.sft_source import register_native_sft_source
+from cosmos_framework.posttrain.model.tiled_projection import ProjectionRequest, ProjectionScores
 
 if TYPE_CHECKING:
     from cosmos_framework.posttrain.config.model import Qwen3VLModelConfig
 
 _SUPPORTED_MODEL_TYPES: frozenset[str] = frozenset({"qwen3_vl", "qwen3_vl_moe"})
-_NATIVE_BACKBONE_IDENTITIES: frozenset[tuple[str, str]] = frozenset(
-    {
-        ("cosmos_framework.model.reasoner.qwen3_vl.qwen3_vl", "Qwen3VLModel"),
-        ("cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe", "Qwen3VLMoeModel"),
-    }
-)
-_NON_MODEL_BATCH_KEYS: frozenset[str] = frozenset(
+NON_MODEL_BATCH_KEYS: frozenset[str] = frozenset(
     {
         "logprob_masks",
         "label_ids",
@@ -44,259 +42,9 @@ _NON_MODEL_BATCH_KEYS: frozenset[str] = frozenset(
         "collated",
         "completion_text",
         "completion_token_count",
+        "sequence_lengths",
     }
 )
-
-
-# =============================================================================
-# TEMPORARY NATIVE QWEN3-VL COMPATIBILITY BOUNDARY — DELETE WHEN UPSTREAM SUPPORTS IT
-#
-# The forward override below and the native config, causal-mask, RoPE, and padded-MoE adapters in
-# this module and `qwen3_vl_moe.py` bridge the currently vendored upstream modeling snapshot. They must
-# not become a second permanent model implementation. Remove them once upstream natively supports the
-# same multimodal forward contract, installed Transformers version, and padded MoE policy batches.
-# The compatibility code below is scoped to these native policy builders.
-# =============================================================================
-def override_qwen3_vl_forward(model: nn.Module) -> None:
-    """Override one native ``Qwen3VLModel`` / ``Qwen3VLMoeModel`` instance's forward.
-
-       **Single visual forward per batch**: Under FSDP, every rank must call
-       ``self.visual(...)`` the same number of times each forward step so that
-       collective all-gather operations stay in sync. Image and video inputs are
-       encoded together in one visual call. When a batch contains only text, a
-       lightweight dummy image (16x16 zeros) is pushed through the full ViT ->
-       merger -> deepstack pipeline, then outputs are sliced to ``[0:0]`` so
-       they carry ``grad_fn`` but contribute no features.
-
-       Handles both the dense (``Qwen3VLModel``) and MoE (``Qwen3VLMoeModel``)
-       backbones: their ``self.visual`` return signature, ``get_placeholder_mask``,
-       ``get_rope_index`` and language-model call signature are identical for the
-       purposes of this patch; only the output dataclass differs (resolved below).
-
-    Args:
-        model: The ``Qwen3VLModel`` / ``Qwen3VLMoeModel`` instance (i.e.
-            ``net.model`` below the native conditional-generation module).
-    """
-    model_identity = (type(model).__module__, type(model).__name__)
-    if model_identity not in _NATIVE_BACKBONE_IDENTITIES:
-        raise ValueError(
-            "Qwen3-VL forward override requires an exact native Qwen3VLModel/Qwen3VLMoeModel, "
-            f"got {type(model).__module__}.{type(model).__name__}"
-        )
-    if bool(getattr(model, "_posttrain_forward_override", False)):
-        return
-
-    # Resolve the output dataclass from the actual runtime module. Both dense and
-    # MoE name it "<ModelClass>OutputWithPast" (Qwen3VLModel -> Qwen3VLModelOutputWithPast,
-    # Qwen3VLMoeModel -> Qwen3VLMoeModelOutputWithPast) and both expose the only fields
-    # this patch populates: (last_hidden_state, past_key_values, rope_deltas).
-    model_module = importlib.import_module(type(model).__module__)
-    output_cls = getattr(model_module, f"{type(model).__name__}OutputWithPast")
-
-    # Replaces Qwen3VLModel/Qwen3VLMoeModel.forward from:
-    #   transformers.models.qwen3_vl.modeling_qwen3_vl          (transformers v4.57.1)
-    #   transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe  (transformers v4.57.1)
-    def patched_forward(
-        self: Any,
-        input_ids: torch.LongTensor | None = None,
-        attention_mask: torch.Tensor | None = None,
-        position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
-        inputs_embeds: torch.FloatTensor | None = None,
-        pixel_values: torch.Tensor | None = None,
-        pixel_values_videos: torch.FloatTensor | None = None,
-        image_grid_thw: torch.LongTensor | None = None,
-        video_grid_thw: torch.LongTensor | None = None,
-        cache_position: torch.LongTensor | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        r"""
-        image_grid_thw (`torch.LongTensor` of shape `(num_images, 3)`, *optional*):
-            The temporal, height and width of feature shape of each image in LLM.
-        video_grid_thw (`torch.LongTensor` of shape `(num_videos, 3)`, *optional*):
-            The temporal, height and width of feature shape of each video in LLM.
-        """
-        if (input_ids is None) ^ (inputs_embeds is not None):
-            raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
-
-        if inputs_embeds is None:
-            inputs_embeds = self.get_input_embeddings()(input_ids)  # [B,N_token,C]
-
-        image_mask = None
-        video_mask = None
-        deepstack_image_embeds = None
-        deepstack_video_embeds = None
-
-        visual_pixel_values_list: list[torch.Tensor] = []
-        visual_grid_thw_list: list[torch.Tensor] = []
-        image_embed_len = 0
-        video_embed_len = 0
-        has_image = pixel_values is not None
-        has_video = pixel_values_videos is not None
-
-        if has_image:
-            if image_grid_thw is None:
-                raise ValueError("image_grid_thw must be provided when pixel_values is provided")
-            visual_pixel_values_list.append(pixel_values)
-            visual_grid_thw_list.append(image_grid_thw)
-            image_embed_len = int((image_grid_thw.prod(-1) // self.visual.spatial_merge_size**2).sum().item())
-
-        if has_video:
-            if video_grid_thw is None:
-                raise ValueError("video_grid_thw must be provided when pixel_values_videos is provided")
-            visual_pixel_values_list.append(pixel_values_videos)
-            visual_grid_thw_list.append(video_grid_thw)
-            video_embed_len = int((video_grid_thw.prod(-1) // self.visual.spatial_merge_size**2).sum().item())
-
-        if has_image or has_video:
-            visual_pixel_values = torch.cat(visual_pixel_values_list, dim=0).type(self.visual.dtype)  # [N_patch,D]
-            visual_grid_thw = torch.cat(visual_grid_thw_list, dim=0)  # [N_media,3]
-            visual_embeds, deepstack_visual_feature_lists = self.visual(
-                visual_pixel_values, grid_thw=visual_grid_thw
-            )  # visual_embeds: [N_visual,C]
-            image_embeds = visual_embeds[:image_embed_len]  # [N_image_visual,C]
-            video_embeds = visual_embeds[image_embed_len : image_embed_len + video_embed_len]  # [N_video_visual,C]
-            deepstack_image_embeds = [
-                deepstack_visual_embeds[:image_embed_len] for deepstack_visual_embeds in deepstack_visual_feature_lists
-            ]  # each: [N_image_visual,C]
-            deepstack_video_embeds = [
-                deepstack_visual_embeds[image_embed_len : image_embed_len + video_embed_len]
-                for deepstack_visual_embeds in deepstack_visual_feature_lists
-            ]  # each: [N_video_visual,C]
-
-            if has_image:
-                image_embeds = image_embeds.to(inputs_embeds.device, inputs_embeds.dtype)  # [N_image_visual,C]
-                image_mask, _ = self.get_placeholder_mask(
-                    input_ids, inputs_embeds=inputs_embeds, image_features=image_embeds
-                )  # image_mask: [B,N_token,C]
-                inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)  # [B,N_token,C]
-
-            if has_video:
-                video_embeds = video_embeds.to(inputs_embeds.device, inputs_embeds.dtype)  # [N_video_visual,C]
-                _, video_mask = self.get_placeholder_mask(
-                    input_ids, inputs_embeds=inputs_embeds, video_features=video_embeds
-                )  # video_mask: [B,N_token,C]
-                inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds)  # [B,N_token,C]
-
-        # Dummy visual forward for text-only data
-        else:
-            dummy_h, dummy_w = 16, 16
-            dummy_pixels = torch.zeros(
-                dummy_h * dummy_w,
-                self.visual.config.temporal_patch_size * self.visual.config.patch_size**2 * 3,
-                device=inputs_embeds.device,
-                dtype=self.visual.dtype,
-            )  # [N_dummy_patch,D]
-            dummy_thw = torch.tensor([[1, dummy_h, dummy_w]], device=inputs_embeds.device)  # [1,3]
-            image_embeds, deepstack_image_embeds = self.visual(  # [N_dummy_visual,C], list[[N_dummy_visual,C]]
-                dummy_pixels,
-                grid_thw=dummy_thw,
-            )
-            image_embeds = image_embeds[0:0]  # [0,C]
-            deepstack_image_embeds = [e[0:0] for e in deepstack_image_embeds]  # each: [0,C]
-
-            # no-op to mask scatter empty embeddings into inputs to preserve computation graph
-            image_embeds = image_embeds.to(inputs_embeds.device, inputs_embeds.dtype)  # [0,C]
-            image_mask, _ = self.get_placeholder_mask(
-                input_ids, inputs_embeds=inputs_embeds, image_features=image_embeds
-            )  # image_mask: [B,N_token,C]
-            inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)  # [B,N_token,C]
-
-        visual_pos_masks = None
-        deepstack_visual_embeds = None
-        if image_mask is not None and video_mask is not None:
-            # aggregate visual_pos_masks and deepstack_visual_embeds
-            image_mask = image_mask[..., 0]  # [B,N_token]
-            video_mask = video_mask[..., 0]  # [B,N_token]
-            visual_pos_masks = image_mask | video_mask  # [B,N_token]
-            deepstack_visual_embeds = []
-            image_mask_joint = image_mask[visual_pos_masks]  # [N_visual]
-            video_mask_joint = video_mask[visual_pos_masks]  # [N_visual]
-            for img_embed, vid_embed in zip(deepstack_image_embeds, deepstack_video_embeds):
-                embed_joint = img_embed.new_zeros(visual_pos_masks.sum(), img_embed.shape[-1]).to(  # [N_visual,C]
-                    img_embed.device
-                )
-                embed_joint[image_mask_joint, :] = img_embed
-                embed_joint[video_mask_joint, :] = vid_embed
-                deepstack_visual_embeds.append(embed_joint)
-        elif image_mask is not None:
-            image_mask = image_mask[..., 0]  # [B,N_token]
-            visual_pos_masks = image_mask
-            deepstack_visual_embeds = deepstack_image_embeds
-        elif video_mask is not None:
-            video_mask = video_mask[..., 0]  # [B,N_token]
-            visual_pos_masks = video_mask
-            deepstack_visual_embeds = deepstack_video_embeds
-
-        if position_ids is None:
-            attention_mask_tensor = (
-                attention_mask if not isinstance(attention_mask, dict) else attention_mask["full_attention"]
-            )
-            if attention_mask_tensor is not None and attention_mask_tensor.ndim == 4:
-                attention_mask_tensor = torch.diagonal(  # [B,N_token]
-                    attention_mask_tensor[:, 0], dim1=1, dim2=2
-                )
-                # Only apply conversion for floating point tensors (inverted masks)
-                if attention_mask_tensor.dtype.is_floating_point:
-                    attention_mask_tensor = (  # [B,N_token]
-                        attention_mask_tensor / torch.finfo(attention_mask_tensor.dtype).min
-                    )
-                    attention_mask_tensor = (1.0 - attention_mask_tensor).int()  # [B,N_token]
-
-            # Calculate RoPE index once per generation in the pre-fill stage only.
-            # When compiling, we can't check tensor values thus we check only input length
-            # It is safe to assume that `length!=1` means we're in pre-fill because compiled
-            # models currently cannot do asssisted decoding
-            prefill_compiled_stage = is_torchdynamo_compiling() and (
-                (input_ids is not None and input_ids.shape[1] != 1)
-                or (inputs_embeds is not None and inputs_embeds.shape[1] != 1)
-            )
-            prefill_noncompiled_stage = not is_torchdynamo_compiling() and (
-                (cache_position is not None and cache_position[0] == 0)
-                or (past_key_values is None or past_key_values.get_seq_length() == 0)
-            )
-            if (prefill_compiled_stage or prefill_noncompiled_stage) or self.rope_deltas is None:
-                position_ids, rope_deltas = self.get_rope_index(
-                    input_ids,
-                    image_grid_thw,
-                    video_grid_thw,
-                    attention_mask=attention_mask_tensor,
-                )
-                self.rope_deltas = rope_deltas
-            # then use the prev pre-calculated rope-deltas to get the correct position ids
-            else:
-                batch_size, seq_length, _ = inputs_embeds.shape
-                delta = (
-                    (cache_position[0] + self.rope_deltas).to(inputs_embeds.device) if cache_position is not None else 0
-                )  # [B,1] or scalar
-                position_ids = torch.arange(seq_length, device=inputs_embeds.device)  # [N_token]
-                position_ids = position_ids.view(1, -1).expand(batch_size, -1)  # [B,N_token]
-                if cache_position is not None:  # otherwise `deltas` is an int `0`
-                    delta = delta.repeat_interleave(batch_size // delta.shape[0], dim=0)  # [B,1]
-                position_ids = position_ids.add(delta)  # [B,N_token]
-                position_ids = position_ids.unsqueeze(0).expand(3, -1, -1)  # [3,B,N_token]
-
-        outputs = self.language_model(
-            input_ids=None,
-            position_ids=position_ids,
-            attention_mask=attention_mask,
-            past_key_values=past_key_values,
-            inputs_embeds=inputs_embeds,
-            cache_position=cache_position,
-            visual_pos_masks=visual_pos_masks,
-            deepstack_visual_embeds=deepstack_visual_embeds,
-            **kwargs,
-        )
-
-        return output_cls(
-            last_hidden_state=outputs.last_hidden_state,
-            past_key_values=outputs.past_key_values,
-            rope_deltas=self.rope_deltas,
-        )
-
-    # Replace the forward method
-    model.forward = patched_forward.__get__(model, type(model))
-    model._posttrain_forward_override = True
 
 
 @dataclass(frozen=True)
@@ -310,18 +58,53 @@ class Qwen3VLBuildHooks:
     load_weights: Callable[[nn.Module, str, str | None, Any], None] | None = None
 
 
-def validate_qwen3_vl_parallelism(parallel_dims: Any | None) -> None:
-    """Accept FSDP/HSDP inside one policy WorkerGroup; reject unsupported model axes.
+def override_qwen3_vl_forward(model: nn.Module) -> None:
+    """Compatibility entry point for callers that previously installed the native forward directly."""
+    from cosmos_framework.model.reasoner.qwen3_vl.single_vision_forward import (
+        _NATIVE_BACKBONES,
+        install_single_vision_forward,
+    )
+
+    if (type(model).__module__, type(model).__name__) not in _NATIVE_BACKBONES:
+        raise ValueError("Qwen3-VL forward override requires a native Qwen3VLModel or Qwen3VLMoeModel")
+    if not getattr(model, "_posttrain_forward_override", False):
+        install_single_vision_forward(model)
+        model._posttrain_forward_override = True
+
+
+def _qwen3_vl_causal_mask(
+    config: Any,
+    input_embeds: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    cache_position: torch.Tensor,
+    past_key_values: Any | None,
+    position_ids: torch.Tensor | None = None,
+    **kwargs: Any,
+) -> torch.Tensor | None:
+    """Delegate the legacy mask entry point to the framework's native mask builder."""
+    from cosmos_framework.model.reasoner.qwen3_vl.utils import create_causal_mask
+
+    return create_causal_mask(
+        config, input_embeds, attention_mask, cache_position, past_key_values, position_ids, **kwargs
+    )
+
+
+def validate_qwen3_vl_parallelism(parallel_dims: Any | None, *, projection_backend: str | None = None) -> None:
+    """Accept FSDP/HSDP inside one policy WorkerGroup, optionally with context parallelism.
 
     Both data-parallel axes consume distinct samples. FSDP2 owns gradient averaging over
     ``dp_replicate * dp_shard`` ranks; the framework must not reduce replica gradients again.
+    Context parallelism overlays those ranks; ``apply_cp`` validates its model-side constraints.
     """
+    validate_projection_parallelism(parallel_dims, setting=projection_backend)
     if parallel_dims is None:
         return
-    for axis in ("tp", "ep", "cp", "pp", "cfgp"):
+    for axis in ("tp", "ep", "pp", "cfgp"):
         value = int(getattr(parallel_dims, axis, 1))
         if value != 1:
-            raise ValueError(f"Qwen3-VL policy requires {axis}=1, got {value}; only FSDP2 is supported")
+            raise ValueError(
+                f"Qwen3-VL policy requires {axis}=1, got {value}; only FSDP2 and context parallelism are supported"
+            )
     replicate = int(getattr(parallel_dims, "dp_replicate", 1))
     world_size = int(getattr(parallel_dims, "world_size", 1))
     shard = int(getattr(parallel_dims, "dp_shard", world_size))
@@ -347,62 +130,126 @@ def _native_qwen3_vl_classes(model_type: str) -> tuple[type[Any], type[nn.Module
     raise ValueError(f"unsupported Qwen3-VL model_type {model_type!r}; expected {sorted(_SUPPORTED_MODEL_TYPES)}")
 
 
-def _qwen3_vl_causal_mask(
-    config: Any,
-    input_embeds: torch.Tensor,
-    attention_mask: torch.Tensor | None,
-    cache_position: torch.Tensor,
-    past_key_values: Any | None,
-    position_ids: torch.Tensor | None = None,
-    **kwargs: Any,
-) -> torch.Tensor | None:  # returns [B,1,N_q,N_kv] or None
-    """Create the native Qwen3-VL eager mask without Transformers-version registry coupling."""
-    del position_ids, kwargs
-    if isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 4:
-        return attention_mask  # [B,1,N_q,N_kv]
-    if getattr(config, "_attn_implementation", "eager") != "eager":
-        # Non-eager attention (flash or native kernels) is causal internally. Policy batches are right padded, so valid
-        # queries never attend a future padding key; padded query outputs are masked from the loss.
-        return None
-    from cosmos_framework.model.reasoner.qwen3_vl.utils import eager_mask
+# =============================================================================
+# TEMPORARY NATIVE QWEN3-VL COMPATIBILITY BOUNDARY — DELETE WHEN UPSTREAM SUPPORTS IT
+#
+# The native causal-mask selection and config conversion below, and the padded-MoE adapter in
+# `qwen3_vl_moe.py`, bridge the currently vendored i4 modeling snapshot. They must not become a second
+# permanent model implementation. Remove them once i4 natively supports the same installed
+# Transformers version and padded MoE policy batches. The one-vision-call forward is the framework's
+# own installer (`cosmos_framework/model/reasoner/qwen3_vl/single_vision_forward.py`).
+# The compatibility code below is scoped to these native policy builders.
+# =============================================================================
+def _select_native_causal_mask(model_type: str) -> None:
+    """Build both native Qwen3-VL families' masks with the framework's vendored helper.
 
-    if attention_mask is not None and attention_mask.ndim == 2:
-        # Match native mask preprocessing: HF/SFT padding masks may contain integer 0/1 values.
-        attention_mask = attention_mask.to(device=cache_position.device, dtype=torch.bool)  # [B,N_kv]
-    if past_key_values is None:
-        kv_length, kv_offset = input_embeds.shape[1], 0
-    else:
-        kv_length, kv_offset = past_key_values.get_mask_sizes(cache_position, 0)
-    return eager_mask(
-        batch_size=input_embeds.shape[0],
-        cache_position=cache_position,
-        kv_length=kv_length,
-        kv_offset=kv_offset,
-        attention_mask=attention_mask,
-        dtype=input_embeds.dtype,
-    )  # [B,1,N_q,N_kv]
-
-
-def _override_native_attention_mask_compatibility(model_type: str) -> None:
-    """Bind both native Qwen3-VL families to this module's version-stable causal-mask helper.
-
-    The dense snapshot carries an incomplete local mask registry, while the MoE snapshot imports
-    the Transformers helper whose keyword contract changed in Transformers 5. The adapter helper
-    has the exact ``input_embeds`` contract both native decoders call and uses the reasoner's ``eager_mask``
-    primitive without consulting the installed Transformers registry implementation.
+    The dense snapshot always calls ``qwen3_vl.utils.create_causal_mask``. The MoE snapshot calls the
+    Transformers helper, whose keyword contract changed in Transformers 5, until the framework's
+    ``use_vendored_causal_mask`` switches it to the same vendored helper (process-wide). That helper
+    returns ``None`` for non-eager attention: native flash/i4 attention is causal internally, policy
+    batches are right padded so valid queries never attend a future padding key, and padded query
+    outputs are masked from the loss. ``Qwen3VLPolicy.validate_policy_padding`` refuses any other layout.
     """
-    if model_type == "qwen3_vl":
-        from cosmos_framework.model.reasoner.qwen3_vl import qwen3_vl as native_model
-    elif model_type == "qwen3_vl_moe":
-        from cosmos_framework.model.reasoner.qwen3_vl_moe import qwen3_vl_moe as native_model
-    else:
-        raise ValueError(f"unsupported Qwen3-VL model_type {model_type!r}")
-    native_model.create_causal_mask = _qwen3_vl_causal_mask
+    if model_type == "qwen3_vl_moe":
+        from cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe import (
+            use_vendored_causal_mask,
+        )
+
+        use_vendored_causal_mask()
+
+
+def _checkpoint_text_config(model_config: Any) -> Mapping[str, Any] | None:
+    """Return ``text_config`` as written in the ``config.json`` a loaded config came from.
+
+    ``None`` when the config was not loaded from a checkpoint (no ``name_or_path``). Parsing fills an
+    omitted RoPE base with the installed Transformers class default (4.x: 5e6, 5.x: 5e5), and 4.x also
+    sets that default beside a 5.x ``rope_parameters`` it does not read, so only the file says which
+    base the checkpoint pins.
+    """
+    name_or_path = getattr(model_config, "name_or_path", None)
+    if not name_or_path:
+        return None
+    from transformers import PretrainedConfig
+
+    text_values = PretrainedConfig.get_config_dict(name_or_path)[0].get("text_config")
+    return text_values if isinstance(text_values, Mapping) else {}
+
+
+def _pinned_rope_theta(text_values: Mapping[str, Any]) -> Any:
+    """Return the RoPE base a serialized text config pins in either layout, or ``None`` if it pins none."""
+    rope_theta = text_values.get("rope_theta")
+    rope_parameters = text_values.get("rope_parameters")
+    folded_theta = rope_parameters.get("rope_theta") if isinstance(rope_parameters, Mapping) else None
+    if rope_theta is not None and folded_theta is not None and rope_theta != folded_theta:
+        raise ValueError(
+            f"Qwen3-VL text config rope_theta={rope_theta!r} conflicts with rope_parameters rope_theta={folded_theta!r}"
+        )
+    return folded_theta if rope_theta is None else rope_theta
+
+
+def _vendored_text_config_values(
+    text_values: Mapping[str, Any],
+    tie_word_embeddings: Any,
+    checkpoint_text_values: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Express a serialized text config in the keys the vendored (Transformers 4) text config reads.
+
+    Transformers 5 serializes RoPE as one ``rope_parameters`` dict with ``rope_theta`` folded in and
+    writes neither ``rope_theta`` nor ``rope_scaling``. The vendored config reads only those two keys:
+    ``mrope_section`` survives through Transformers 5's ``rope_scaling`` alias, but ``rope_theta``
+    silently falls back to the class default 5e6, which every published Qwen3-VL happens to use.
+    Transformers 5 also serializes the MoE text default ``tie_word_embeddings=True`` beside the
+    composite ``False``; Transformers 4 ties the LM head from the text flag while Transformers 5 and
+    this adapter read the composite one, so the text flag mirrors the composite flag.
+
+    ``checkpoint_text_values`` is the checkpoint file's own text config (see ``_checkpoint_text_config``).
+    With it, ``rope_parameters`` wins over a parsed ``rope_theta`` that can be a Transformers 4 class
+    default, and the result must carry exactly the base the file pins: a file that pins none is refused,
+    because Transformers 4 and 5 (and the rollout engine on each) would build different RoPE from it.
+    """
+    values = dict(text_values)
+    rope_parameters = values.pop("rope_parameters", None)
+    if rope_parameters is not None:
+        if not isinstance(rope_parameters, Mapping) or rope_parameters.get("rope_theta") is None:
+            raise ValueError(
+                f"Qwen3-VL text rope_parameters must be a mapping with rope_theta, got {rope_parameters!r}"
+            )
+        rope_scaling = {key: value for key, value in rope_parameters.items() if key != "rope_theta"}
+        if values.get("rope_scaling") is not None and values["rope_scaling"] != rope_scaling:
+            raise ValueError(
+                f"Qwen3-VL text config rope_scaling={values['rope_scaling']!r} conflicts with "
+                f"rope_parameters ({rope_scaling!r})"
+            )
+        explicit_theta = values.get("rope_theta")
+        if checkpoint_text_values is None and explicit_theta not in (None, rope_parameters["rope_theta"]):
+            raise ValueError(
+                f"Qwen3-VL text config rope_theta={explicit_theta!r} conflicts with rope_parameters "
+                f"({rope_parameters['rope_theta']!r}); Transformers 4 sets its class default rope_theta beside "
+                "the rope_parameters of a Transformers 5 config, so pass the loaded config object or drop rope_theta"
+            )
+        values["rope_theta"] = rope_parameters["rope_theta"]
+        values["rope_scaling"] = rope_scaling
+    if checkpoint_text_values is not None:
+        pinned_theta = _pinned_rope_theta(checkpoint_text_values)
+        if pinned_theta is None:
+            raise ValueError(
+                "Qwen3-VL checkpoint config.json text_config pins no rope_theta; Transformers 4 and 5 default "
+                "it differently (5e6 vs 5e5), so the native policy and rollout engine could disagree"
+            )
+        if values.get("rope_theta") != pinned_theta:
+            raise ValueError(
+                f"Qwen3-VL config rope_theta={values.get('rope_theta')!r} differs from the "
+                f"rope_theta={pinned_theta!r} its checkpoint config.json pins"
+            )
+    if tie_word_embeddings is not None:
+        values["tie_word_embeddings"] = tie_word_embeddings
+    return values
 
 
 def _coerce_native_config(config_cls: type[Any], model_config: Any, attn_implementation: str) -> Any:
     """Convert an HF-compatible config/dict into the selected vendored config class."""
     source_num_experts: int | None = None
+    checkpoint_text_values: Mapping[str, Any] | None = None
     if isinstance(model_config, config_cls):
         native_config = model_config
     else:
@@ -416,8 +263,13 @@ def _coerce_native_config(config_cls: type[Any], model_config: Any, attn_impleme
                     f"got {type(model_config).__name__}"
                 )
             values = dict(to_dict())
+            checkpoint_text_values = _checkpoint_text_config(model_config)
             source_text_config = getattr(model_config, "text_config", None)
             raw_num_experts = getattr(source_text_config, "num_experts", None)
+            if checkpoint_text_values is not None and checkpoint_text_values.get("num_experts") is None:
+                # A Transformers 5 file carries the count only as ``num_local_experts``, which
+                # Transformers 4 does not read: its parsed ``num_experts`` is the 60-expert default.
+                raw_num_experts = checkpoint_text_values.get("num_local_experts", raw_num_experts)
             if raw_num_experts is not None:
                 if isinstance(raw_num_experts, bool) or not isinstance(raw_num_experts, int) or raw_num_experts < 1:
                     raise ValueError(f"Qwen3-VL-MoE num_experts must be a positive integer, got {raw_num_experts!r}")
@@ -430,6 +282,11 @@ def _coerce_native_config(config_cls: type[Any], model_config: Any, attn_impleme
                 # lossy dictionary to the vendored config silently selects its 60-expert default,
                 # which no longer matches either the 128-expert checkpoint or FSDP shard shapes.
                 values["text_config"] = {**text_values, "num_experts": source_num_experts}
+        text_values = values.get("text_config")
+        if isinstance(text_values, Mapping):
+            values["text_config"] = _vendored_text_config_values(
+                text_values, values.get("tie_word_embeddings"), checkpoint_text_values
+            )
         from_dict = getattr(config_cls, "from_dict", None)
         native_config = from_dict(values) if callable(from_dict) else config_cls(**values)
     setattr(native_config, "_attn_implementation", attn_implementation)
@@ -442,6 +299,10 @@ def _coerce_native_config(config_cls: type[Any], model_config: Any, attn_impleme
         )
     if text_config is not None:
         setattr(text_config, "_attn_implementation", attn_implementation)
+        # Transformers 5 no longer supplies this inherited Transformers 4 default, but the
+        # native decoder still reads it when constructing its embedding. Preserve explicit IDs.
+        if not hasattr(text_config, "pad_token_id"):
+            text_config.pad_token_id = None
     if vision_config is not None:
         setattr(vision_config, "_attn_implementation", attn_implementation)
     return native_config
@@ -504,7 +365,7 @@ def _default_load_weights(
     credential_path: str | None,
     parallel_dims: Any,
 ) -> None:
-    """Use the native dense/MoE safetensors loader."""
+    """Use the i4-native dense/MoE safetensors loader."""
     from cosmos_framework.checkpoint.formats.huggingface import load_vlm_model
 
     load_vlm_model(
@@ -527,6 +388,39 @@ def _move_to_device(value: Any, device: torch.device) -> Any:
     return value
 
 
+def _position_input_ids(
+    config: Any,
+    input_ids: torch.Tensor,  # [1,S]
+    lengths: list[int],
+    has_media: bool,
+) -> torch.Tensor:  # returns [1,S]
+    """Give the packed RoPE builder a layout in which only media openings read as vision-start.
+
+    The unpacked ``get_rope_index`` opens media only at a vision-start followed by an image or video
+    pad; any other vision-start is a text position. The shared packed builder refuses one instead, so
+    sampled text (a completion's vision-start followed by an ordinary token, or ending the sample) would
+    abort the update. So would the outer opening that vLLM 0.30 can retain around one or more
+    timestamp + start + video pads + end groups. Each such opening reads here as vision-end, also a text
+    position, so packed positions equal the unpacked ones. The model keeps the real IDs. Openings
+    followed by a pad run stay, and the shared builder checks each run against its grid. Without media the
+    builder assigns text positions and never scans the layout.
+    """
+    if not has_media:
+        return input_ids
+    total = sum(lengths)
+    tokens = input_ids[0, :total]  # [S]
+    follower = torch.full_like(tokens, -1)  # [S]
+    follower[:-1] = tokens[1:]
+    follower[torch.tensor(lengths).cumsum(0) - 1] = -1  # [S]: a sample's last token has no follower
+    opens_media = (follower == config.image_token_id) | (follower == config.video_token_id)  # [S]
+    text_starts = (tokens == config.vision_start_token_id) & ~opens_media  # [S]
+    if not bool(text_starts.any()):
+        return input_ids
+    layout = input_ids.clone()  # [1,S]
+    layout[0, :total].masked_fill_(text_starts, config.vision_end_token_id)
+    return layout
+
+
 class Qwen3VLPolicy:
     """Posttrain capability adapter over a native Qwen3-VL family module."""
 
@@ -545,6 +439,9 @@ class Qwen3VLPolicy:
         if "input_ids" not in batch:
             raise ValueError("Qwen3-VL policy batch is missing input_ids")
         input_ids = batch["input_ids"]
+        if batch.get("cu_seq_lens_q") is not None:
+            if self.net.config.text_config._attn_implementation != "cosmos":
+                raise ValueError("Packed Qwen policy inputs require attn_impl='cosmos'")
         if not isinstance(input_ids, torch.Tensor) or input_ids.ndim != 2:
             raise ValueError(
                 f"Qwen3-VL input_ids must be a [B,T] tensor, got {type(input_ids).__name__} "
@@ -563,23 +460,84 @@ class Qwen3VLPolicy:
                     f"input_ids {tuple(input_ids.shape)}"
                 )
 
+    def prepare_policy_batch_cpu(self, batch: dict[str, Any]) -> dict[str, Any]:
+        """Compute packed positions while tokens and media grids are still on CPU."""
+        if "sequence_lengths" in batch and "position_ids" not in batch:
+            batch = dict(batch)
+            batch["position_ids"] = build_packed_position_ids(
+                self.net.config,
+                _position_input_ids(
+                    self.net.config,
+                    batch["input_ids"],
+                    batch["sequence_lengths"],
+                    has_media=batch.get("image_grid_thw") is not None or batch.get("video_grid_thw") is not None,
+                ),
+                batch["sequence_lengths"],
+                image_grid_thw=batch.get("image_grid_thw"),
+                video_grid_thw=batch.get("video_grid_thw"),
+            )  # [3,1,S]
+        return batch
+
+    def validate_policy_padding(self, attention_mask: torch.Tensor | None) -> None:  # attention_mask: [B,T] or None
+        """Refuse a CPU padding layout that the configured attention would silently ignore.
+
+        Only eager attention receives a mask (``_select_native_causal_mask``). sdpa, flash and ``cosmos`` attend
+        causally over the whole row, which is exact only when every row is right padded: a valid query then never
+        attends a later padding key, and padded queries are masked from the loss.
+
+        The attention mode is read first, and a mask already on an accelerator is left unread, so this never
+        synchronizes the device. Callers that copy before ``prepare_policy_batch`` check their CPU inputs through
+        ``algorithm/primitives/policy_forward.py::validate_policy_padding`` (every PPO role); the SFT collator
+        builds right padding itself (``data/packer/sft.py``).
+        """
+        if attention_mask is None:
+            return
+        attn_implementation = self.net.config.text_config._attn_implementation
+        if attn_implementation == "eager" or attention_mask.device.type != "cpu":
+            return
+        valid = attention_mask != 0  # [B,T]
+        reopened = valid[:, 1:] & ~valid[:, :-1]  # [B,T-1]: a valid token after padding
+        if not bool(reopened.any()):
+            return
+        rows = torch.nonzero(reopened.any(dim=1)).flatten().tolist()
+        raise ValueError(
+            f"Qwen3-VL attention_mask rows {rows} have valid tokens after padding, but attn_impl="
+            f"{attn_implementation!r} applies no padding mask, so those tokens would attend padding. "
+            "Pad policy batches on the right."
+        )
+
     def prepare_policy_batch(self, batch: dict[str, Any]) -> dict[str, Any]:
         """Validate and move the complete batch before peers enter FSDP forward."""
         self.validate_policy_batch(batch)
+        self.validate_policy_padding(batch.get("attention_mask"))
         try:
             device = next(self.net.parameters()).device
         except StopIteration as error:
             raise ValueError("Qwen3-VL policy has no parameters") from error
+        batch = self.prepare_policy_batch_cpu(batch)
         prepared = {
-            key: _move_to_device(value, device) for key, value in batch.items() if key not in _NON_MODEL_BATCH_KEYS
+            key: _move_to_device(value, device) for key, value in batch.items() if key not in NON_MODEL_BATCH_KEYS
         }
+        if "cu_seq_lens_q" in prepared:
+            # Self-attention uses the identical boundary object; separate H2D copies would
+            # violate the native attention adapter's shared-Q/K-boundary contract.
+            prepared["cu_seq_lens_k"] = prepared["cu_seq_lens_q"]  # [B+1]
         return prepared
+
+    def tiled_policy_vocab_size(self) -> int | None:
+        return projection_vocab_size(self.net)
+
+    def forward_policy_projection(
+        self, batch: dict[str, Any], requests: tuple[ProjectionRequest, ...]
+    ) -> tuple[ProjectionScores, ...]:
+        filtered = {key: value for key, value in batch.items() if key not in NON_MODEL_BATCH_KEYS}
+        return forward_projection(self.net, filtered, requests)
 
     def forward_policy_batch(self, batch: dict[str, Any]) -> VLMPolicyOutput:
         """Forward a batch already prepared by the rank-converged preflight."""
         self.validate_policy_batch(batch)
         input_ids = batch["input_ids"]  # [B,T]
-        model_batch = {key: value for key, value in batch.items() if key not in _NON_MODEL_BATCH_KEYS}
+        model_batch = {key: value for key, value in batch.items() if key not in NON_MODEL_BATCH_KEYS}
         output = self.net(**model_batch, use_cache=False)  # output.logits: [B,T,V]
         # Do not validate post-forward rank-local output here. The OPD objective extracts and checks
         # logits inside its rank-converged finalization phase, so a malformed lane cannot strand a
@@ -600,6 +558,7 @@ def build_qwen3_vl_policy(
     attn_implementation: str = "eager",
     hooks: Qwen3VLBuildHooks | None = None,
     initialize_on_meta: bool = True,
+    projection_backend: str | None = None,
 ) -> Qwen3VLPolicy:
     """Build a native Qwen3-VL in explicit lifecycle order.
 
@@ -608,11 +567,18 @@ def build_qwen3_vl_policy(
     inject the native parallelization hook; silently running an unsharded copy on each
     rank is forbidden.
     """
-    validate_qwen3_vl_parallelism(parallel_dims)
+    validate_qwen3_vl_parallelism(parallel_dims, projection_backend=projection_backend)
     hooks = hooks or Qwen3VLBuildHooks()
     config_cls, model_cls = _native_qwen3_vl_classes(model_type)
-    _override_native_attention_mask_compatibility(model_type)
+    _select_native_causal_mask(model_type)
     native_config = _coerce_native_config(config_cls, model_config, attn_implementation)
+    if attn_implementation == "cosmos":
+        # Load the native attention backend only when selected; eager does not require it.
+        from transformers import AttentionInterface
+
+        from cosmos_framework.model.attention.hf_attention_cosmos import hf_attention_cosmos
+
+        AttentionInterface.register("cosmos", hf_attention_cosmos)
     if initialize_on_meta and not checkpoint_path and hooks.load_weights is None:
         raise ValueError("meta-initialized Qwen3-VL requires checkpoint_path or an injected load_weights hook")
     if parallel_dims is not None and hooks.parallelize is None:
@@ -629,6 +595,7 @@ def build_qwen3_vl_policy(
         net = factory(native_config)
     if not isinstance(net, nn.Module):
         raise TypeError(f"Qwen3-VL model factory returned {type(net).__name__}, expected torch.nn.Module")
+    net._posttrain_projection_backend = projection_backend
     _normalize_parameter_dtype(net, dtype)
 
     if hooks.prepare_model is not None:
@@ -697,6 +664,8 @@ def build_qwen3_vl_native_value_model(
     """Build a Qwen3-VL backbone and attach the shared scalar value head."""
     from cosmos_framework.posttrain.model.value import DenseValueModel
 
+    # Retain the native preparation capability; DenseValueModel registers its underlying network
+    # as well, so optimization, checkpointing and residency include the critic backbone.
     return DenseValueModel(build_qwen3_vl_native_policy(model_id, cfg, pdims), pdims=pdims)
 
 
@@ -704,7 +673,7 @@ def build_qwen3_vl_model(cfg: "Qwen3VLModelConfig", pdims: Any = None) -> Qwen3V
     """Build a native dense/MoE Qwen3-VL policy with model-owned AC and FSDP setup."""
     if not cfg.name_or_path:
         raise ValueError("Qwen3VLModelConfig.name_or_path must be non-empty")
-    validate_qwen3_vl_parallelism(pdims)
+    validate_qwen3_vl_parallelism(pdims, projection_backend=cfg.policy_projection_backend)
 
     from transformers import AutoConfig
 
@@ -712,7 +681,11 @@ def build_qwen3_vl_model(cfg: "Qwen3VLModelConfig", pdims: Any = None) -> Qwen3V
         ActivationCheckpointingConfig,
     )
     from cosmos_framework.configs.base.defaults.parallelism import ParallelismConfig
-    from cosmos_framework.model.reasoner.parallelize import apply_ac, apply_fsdp
+    from cosmos_framework.model.reasoner.parallelize import apply_ac, apply_cp, apply_fsdp
+    from cosmos_framework.model.reasoner.qwen3_vl.context_parallel import (
+        qwen3_vl_context_parallel_spec,
+    )
+    from cosmos_framework.posttrain.model.parallel_dims import context_parallel_size
 
     # One artifact owns both architecture semantics and rollout identity. A separate config path
     # would let RoPE/vision defaults drift while parameter names and shapes still appeared valid.
@@ -737,21 +710,30 @@ def build_qwen3_vl_model(cfg: "Qwen3VLModelConfig", pdims: Any = None) -> Qwen3V
     parallelism_config = ParallelismConfig(
         data_parallel_shard_degree=1 if pdims is None else int(pdims.dp_shard),
         data_parallel_replicate_degree=1 if pdims is None else int(pdims.dp_replicate),
-        context_parallel_shard_degree=1,
+        context_parallel_shard_degree=context_parallel_size(pdims),
         cfg_parallel_shard_degree=1,
         fsdp_master_dtype=cfg.dtype,
         fsdp_reduce_dtype=cfg.fsdp_reduce_dtype,
     )
 
     def prepare_native(net: nn.Module) -> None:
+        from cosmos_framework.model.reasoner.qwen3_vl.rope import configure_qwen3_vl_fp32_rope
+        from cosmos_framework.model.reasoner.qwen3_vl.single_vision_forward import (
+            install_single_vision_forward,
+        )
         from cosmos_framework.posttrain.model.qwen3_vl_moe import override_qwen3_vl_moe_for_padded_batches
 
         backbone = getattr(net, "model", None)
         if backbone is None:
             raise TypeError(f"native Qwen3-VL {type(net).__name__} exposes no `.model` VLM backbone")
-        # Every policy rank enters the vision FSDP units once per forward. The temporary override
+        # Every policy rank enters the vision FSDP units once per forward. The framework's forward
         # uses a graph-connected empty image for text-only shards and real media otherwise.
-        override_qwen3_vl_forward(backbone)
+        install_single_vision_forward(backbone)
+        # The native RoPE phases are a float32 outer-product matmul. When TF32 is allowed (NGC
+        # containers force it on), cuBLAS rounds both operands to TF32 for some forward lengths, and the
+        # phase error grows with position, so log-probabilities would depend on how many tokens a
+        # forward holds. Elementwise float32 phases do not depend on that.
+        configure_qwen3_vl_fp32_rope(backbone.language_model.rotary_emb)
         if resolved_model_type == "qwen3_vl_moe":
             overridden = override_qwen3_vl_moe_for_padded_batches(net)
             if overridden < 1:
@@ -767,13 +749,22 @@ def build_qwen3_vl_model(cfg: "Qwen3VLModelConfig", pdims: Any = None) -> Qwen3V
             model: nn.Module = net
             sound_und: bool = False
             hf_config: Any = model_config
+            context_parallel_batch_policy: Any = None
+
+            def context_parallel_spec(self) -> Any:
+                # The PPO roles score and train on the per-position outputs of each CP rank's slice
+                # (`model/context_parallel.py`), so the objective is external rather than the fused CE.
+                return qwen3_vl_context_parallel_spec(net, external_objective=True)
 
         shim = NativeVLMShim()
+        if context_parallel_size(parallel_dims) > 1:
+            # Before activation checkpointing and FSDP wrap the attention modules it binds.
+            apply_cp(shim, parallel_dims.cp_mesh.get_group())
         slots = apply_ac(shim, activation_checkpointing)
         if parallel_dims is not None:
             apply_fsdp(shim, slots, parallel_dims, parallelism_config, cfg.dtype)
 
-    return build_qwen3_vl_policy(
+    policy = build_qwen3_vl_policy(
         model_type=resolved_model_type,
         model_config=model_config,
         checkpoint_path=cfg.checkpoint_path or cfg.name_or_path,
@@ -783,7 +774,30 @@ def build_qwen3_vl_model(cfg: "Qwen3VLModelConfig", pdims: Any = None) -> Qwen3V
         attn_implementation=cfg.attn_impl,
         hooks=Qwen3VLBuildHooks(prepare_model=prepare_native, parallelize=parallelize_native),
         initialize_on_meta=True,
+        projection_backend=cfg.policy_projection_backend,
     )
+    if (
+        type(policy) is Qwen3VLPolicy
+        and type(policy.weight_mapper) is Qwen3VLWeightMapper
+        and resolved_model_type == "qwen3_vl"
+        and cfg.dtype == "bfloat16"
+        and policy.weight_mapper.tie_word_embeddings is False
+        and getattr(model_config, "architectures", None) == ["Qwen3VLForConditionalGeneration"]
+        and all(
+            part is not None
+            and not any(getattr(part, key, None) is not None for key in ("quantization_config", "compression_config"))
+            for part in (
+                model_config,
+                getattr(model_config, "text_config", None),
+                getattr(model_config, "vision_config", None),
+            )
+        )
+    ):
+        # Only the qualified native dense/untied loader declares this default. The wire plan is built later.
+        from cosmos_framework.posttrain.comm.vllm_weight_transfer import plan_for_reserved_ipc_capacity
+
+        policy.weight_mapper.native_ipc_default_bucket_plan = plan_for_reserved_ipc_capacity
+    return policy
 
 
 _WRAPPER_PREFIXES: tuple[str, ...] = ("_orig_mod.", "_checkpoint_wrapped_module.")
@@ -919,6 +933,8 @@ def _validate_moe_tensor(
 class Qwen3VLWeightMapper:
     """Build and validate the semantic native-policy -> vLLM manifest."""
 
+    native_ipc_default_bucket_plan: Callable[[WireManifest, int], BucketPlan] | None = None
+
     def __init__(self, model_type: str, *, tie_word_embeddings: bool | None = None) -> None:
         if model_type not in _SUPPORTED_MODEL_TYPES:
             raise ValueError(
@@ -987,13 +1003,16 @@ class Qwen3VLWeightMapper:
                 )
 
             shape = tuple(int(dim) for dim in tensor.shape)
+            engine_targets, layout, packed_part = _semantic_layout(wire_name)
+            # Native experts store [E,out,in]; HF/vLLM checkpoint tensors store [E,in,out].
+            if layout in {"moe_gate_up_fused", "moe_down_fused"} and len(shape) == 3:
+                shape = (shape[0], shape[2], shape[1])
             _validate_moe_tensor(
                 wire_name=wire_name,
                 shape=shape,
                 model_type=self.model_type,
                 num_experts=num_experts,
             )
-            engine_targets, layout, packed_part = _semantic_layout(wire_name)
             if tied and wire_name == _EMBEDDING_NAME:
                 engine_targets = (*engine_targets, _engine_name(_LM_HEAD_NAME))
             specs.append(
@@ -1094,12 +1113,12 @@ class Qwen3VLWeightMapper:
             packed_part=str(selected.packed_part),
         )
 
-    def export_bucket(
+    def _bucket_specs(
         self,
         model: Any,
         bucket: Iterable[WeightTensorSpec | tuple[str, tuple[int, ...], str]],
-    ) -> dict[str, torch.Tensor]:
-        """Materialize one generic wire bucket while preserving every source tensor unchanged."""
+    ) -> list[WeightTensorSpec]:
+        """Resolve one generic wire bucket to its validated semantic specs."""
         self.manifest(model)
         selected: list[WeightTensorSpec] = []
         for entry in bucket:
@@ -1117,14 +1136,30 @@ class Qwen3VLWeightMapper:
                     f"to {(normalized_shape, dtype)!r}"
                 )
             selected.append(spec)
-        return self._export_specs(model, selected)
+        return selected
+
+    def export_bucket(
+        self,
+        model: Any,
+        bucket: Iterable[WeightTensorSpec | tuple[str, tuple[int, ...], str]],
+    ) -> dict[str, torch.Tensor]:
+        """Materialize one generic wire bucket in the HF layout vLLM's loader consumes."""
+        return self._export_specs(model, self._bucket_specs(model, bucket))
+
+    def export_sources(
+        self,
+        model: Any,
+        bucket: Iterable[WeightTensorSpec | tuple[str, tuple[int, ...], str]],
+    ) -> dict[str, torch.Tensor]:
+        """Project each source shard to wire layout, so its all-gather targets the transfer buffer."""
+        return self._source_tensors(model, self._bucket_specs(model, bucket))
 
     def export_state(self, model: Any) -> dict[str, torch.Tensor]:
         """Materialize the complete mapped state for the legacy whole-model batch API."""
         return self._export_specs(model, self.manifest(model))
 
-    def _export_specs(self, model: Any, bucket: Iterable[WeightTensorSpec]) -> dict[str, torch.Tensor]:
-        """Materialize already-validated semantic specs from canonical source tensors."""
+    def _source_tensors(self, model: Any, bucket: Iterable[WeightTensorSpec]) -> dict[str, torch.Tensor]:
+        """Look up and validate the canonical source of already-validated semantic specs, shards ungathered."""
         # Direct bucket/whole-model calls outside a publication still read fresh source tensors.
         state = self._export_state if self._export_state is not None else _net(model).state_dict()  # values: shards
         out: dict[str, torch.Tensor] = {}
@@ -1132,18 +1167,29 @@ class Qwen3VLWeightMapper:
             tensor = state.get(spec.source_name)
             if tensor is None:
                 raise ValueError(f"mapped source tensor {spec.source_name!r} disappeared before export")
-            full_tensor = getattr(tensor, "full_tensor", None)
-            full = full_tensor() if callable(full_tensor) else tensor  # [*weight]
-            exported = full.detach()  # [*weight]
-            if tuple(int(dim) for dim in exported.shape) != spec.shape:
+            source_shape = (
+                (spec.shape[0], spec.shape[2], spec.shape[1])
+                if spec.layout in {"moe_gate_up_fused", "moe_down_fused"}
+                else spec.shape
+            )
+            if tuple(int(dim) for dim in tensor.shape) != source_shape:
                 raise ValueError(
-                    f"mapped tensor {spec.wire_name!r} shape changed from {spec.shape} to {tuple(exported.shape)}"
+                    f"mapped tensor {spec.wire_name!r} shape changed from {source_shape} to {tuple(tensor.shape)}"
                 )
-            if str(exported.dtype) != spec.dtype:
-                raise ValueError(
-                    f"mapped tensor {spec.wire_name!r} dtype changed from {spec.dtype} to {exported.dtype}"
-                )
+            if str(tensor.dtype) != spec.dtype:
+                raise ValueError(f"mapped tensor {spec.wire_name!r} dtype changed from {spec.dtype} to {tensor.dtype}")
             if spec.wire_name in out:
                 raise ValueError(f"duplicate mapped bucket output {spec.wire_name!r}")
-            out[spec.wire_name] = exported
+            if spec.layout in {"moe_gate_up_fused", "moe_down_fused"}:
+                tensor = tensor.transpose(-1, -2)  # [E,in,out], local shards retain the expert axis
+            out[spec.wire_name] = tensor
+        return out
+
+    def _export_specs(self, model: Any, bucket: Iterable[WeightTensorSpec]) -> dict[str, torch.Tensor]:
+        """Materialize already-validated semantic specs from canonical source tensors."""
+        out: dict[str, torch.Tensor] = {}
+        for wire_name, tensor in self._source_tensors(model, bucket).items():
+            full_tensor = getattr(tensor, "full_tensor", None)
+            full = full_tensor() if callable(full_tensor) else tensor  # [*weight]
+            out[wire_name] = full.detach()  # [*weight]
         return out

@@ -35,11 +35,13 @@ import math
 import re
 from collections.abc import Callable, Generator, MutableMapping
 from dataclasses import dataclass, field
+from functools import cache
 from typing import Any, cast
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, Shard
 
 from cosmos_framework.parallelism.context import get_local_tensor_if_DTensor
 from cosmos_framework.runtime.logging import log
@@ -73,24 +75,17 @@ def split_orthogonalizable_params(
             each expert slice as its own matrix. Empty (default) keeps expert
             params on AdamW, i.e. no behavior change.
 
-            NOTE (sharding assumption): the optimizer orthogonalizes these per
-            expert slice assuming the tensor is sharded on dim 0 (the expert axis),
-            which holds for the FSDP2 ``fully_shard`` path used here (FSDP2 shards
-            every parameter on dim 0) and makes the update communication-free. It is
-            NOT guaranteed if tensor/expert parallelism shards *within* an expert
-            matrix (dim 1/2); that case is unsupported and rejected at step time by
-            ``MuonWithAuxAdamW._step_stacked_muon`` / ``Dion2WithAuxAdamW._step_stacked_dion2``.
-            This was not exhaustively audited across every parallelization config,
-            hence the runtime guard there.
-
-            TODO(expert-parallelism): support 2-D sharding of stacked expert params.
-            With expert parallelism, dim 0 would be sharded along the expert axis and
-            dim 1 along the FSDP axis simultaneously, so each rank holds a shard of a
-            *slice* of each expert matrix rather than whole expert matrices. The
-            per-expert-slice orthogonalization here assumes dim-0-only sharding (whole
-            expert matrices are local), so it would need to reconstruct each expert
-            matrix across the FSDP axis (an all-gather along dim 1, like the dense
-            2-D path) before running Newton-Schulz. Doable, but needs changes.
+            NOTE (sharding assumption): without expert parallelism, FSDP2 shards
+            these on dim 0 (the expert axis), so whole expert matrices are local and
+            the per-expert orthogonalization is communication-free. With expert
+            parallelism, dim 0 is sharded along the EP axis and dim 2 (each
+            output-first expert matrix's input features, i.e. the rows of its
+            transpose) along the expert-FSDP axis, so each rank holds a slice of
+            its experts. ``Dion2WithAuxAdamW`` supports that layout: it reassembles
+            whole expert matrices with an all-to-all over the shard group before
+            Newton-Schulz and returns the slices afterwards (see
+            :func:`expert_row_shard_spec`). ``MuonWithAuxAdamW`` still supports only
+            dim-0 sharding and rejects any other layout at step time.
         orthogonalize_skip_patterns: Extra regex patterns matched (``re.search``)
             against each 2-D ``nn.Linear`` weight's parameter name. Concatenated with
             the built-in ``DEFAULT_ORTHOGONALIZE_SKIP_PATTERNS`` (output heads) into a
@@ -255,8 +250,7 @@ def zeropower_via_newtonschulz5_batched(G: torch.Tensor, steps: int = 5) -> torc
     return X
 
 
-@torch.compile(fullgraph=True)
-def zeropower_via_newtonschulz_quintic(G: torch.Tensor, steps: int = 5) -> torch.Tensor:  # G: [M,N] or [...,M,N]
+def _quintic_impl(G: torch.Tensor, steps: int = 5) -> torch.Tensor:  # G: [M,N] or [...,M,N]
     """Megatron-LM MuonH's ``newton_schulz_bf16`` with ``--muon-coefficient-type quintic``.
 
     Dion's per-iteration triples, eps 1e-8 in the normalization and ``b * A + c * (A @ A)``, for one
@@ -275,10 +269,31 @@ def zeropower_via_newtonschulz_quintic(G: torch.Tensor, steps: int = 5) -> torch
     return X.mT if tall else X  # [...,M,N]
 
 
-def newton_schulz_batched(G: torch.Tensor, steps: int, coefficients: str = "keller_jordan") -> torch.Tensor:
+_quintic_compiled = torch.compile(_quintic_impl, fullgraph=True)
+
+
+@cache
+def _deterministic_reduction(fn: Callable, *, combo: bool = False) -> Callable:
+    # Dynamo can reset the process-wide Inductor flags when it restores ATen state. Put the
+    # options on each graph so they survive retracing, without changing unrelated kernels.
+    options = dict(_PRE_NS_COMPILE_OPTIONS) if combo else {}
+    options.update(deterministic=True, dynamic_scale_rblock=False)
+    return torch.compile(fn, fullgraph=True, options=options)
+
+
+def zeropower_via_newtonschulz_quintic(
+    G: torch.Tensor, steps: int = 5, *, deterministic: bool = False
+) -> torch.Tensor:  # G/returns: [...,M,N]
+    kernel = _deterministic_reduction(_quintic_impl) if deterministic else _quintic_compiled
+    return kernel(G, steps)
+
+
+def newton_schulz_batched(
+    G: torch.Tensor, steps: int, coefficients: str = "keller_jordan", *, deterministic: bool = False
+) -> torch.Tensor:
     """Orthogonalize a stack ``[..., M, N]`` with the named coefficient set."""
     if coefficients == "quintic":
-        return zeropower_via_newtonschulz_quintic(G, steps=steps)
+        return zeropower_via_newtonschulz_quintic(G, steps=steps, deterministic=deterministic)
     return zeropower_via_newtonschulz5_batched(G, steps=steps)
 
 
@@ -330,7 +345,7 @@ def compute_pre_ns_update(
     return _compute_pre_ns_update_impl(grad, momentum_buffer, momentum, nesterov, output_dtype)  # [M,N]
 
 
-_PRE_NS_COMPILE_OPTIONS: dict[str, bool | int] = {
+_PRE_NS_COMPILE_OPTIONS: dict[str, str | int | bool | Callable] = {
     name: value
     for name, value in {
         "combo_kernels": True,
@@ -374,14 +389,20 @@ def _compute_pre_ns_update_moe_expert_impl(
     momentum_buffer: torch.Tensor,
     momentum: float,
     nesterov: bool,
-) -> tuple[torch.Tensor, torch.Tensor]:  # grad/momentum_buffer: [E,M,N], returns ([E,M,N], [E])
+    active: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:  # grad/momentum_buffer: [E,M,N], active: [E], returns ([E,M,N], [E])
     """Tensor implementation shared by the single- and multi-matrix compiled entry points.
 
     Kept undecorated so it inlines into whichever compiled graph calls it (mirrors
     ``_compute_pre_ns_update_impl`` on the dense path); nesting ``torch.compile``
     inside ``torch.compile`` would otherwise force a graph break per matrix.
+
+    ``active`` overrides the locally derived per-expert mask. Row-sharded experts
+    pass the mask reduced over the row-shard group, so every row slice of one expert
+    agrees on whether it was routed to.
     """
-    active = (grad != 0).flatten(1).any(dim=1)  # [E] bool
+    if active is None:
+        active = (grad != 0).flatten(1).any(dim=1)  # [E] bool
     a = active.view(-1, 1, 1).to(momentum_buffer.dtype)  # [E,1,1] in {0, 1}
     momentum_buffer.mul_(1 - a * (1 - momentum)).add_(grad)  # [E,M,N]
     if nesterov:
@@ -397,7 +418,8 @@ def compute_pre_ns_update_moe_expert(
     momentum_buffer: torch.Tensor,
     momentum: float = 0.95,
     nesterov: bool = True,
-) -> tuple[torch.Tensor, torch.Tensor]:  # grad/momentum_buffer: [E,M,N], returns ([E,M,N], [E])
+    active: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:  # grad/momentum_buffer: [E,M,N], active: [E], returns ([E,M,N], [E])
     """
     Per-expert masked momentum for stacked MoE experts.
 
@@ -423,6 +445,8 @@ def compute_pre_ns_update_moe_expert(
         momentum_buffer: Momentum buffer ``[E, M, N]``, modified in place.
         momentum: Momentum coefficient.
         nesterov: Whether to use Nesterov momentum.
+        active: Optional precomputed per-expert mask ``[E]``. ``None`` derives it from
+            ``grad``; row-sharded experts pass the mask reduced over their row-shard group.
 
     Returns:
         pre_ns: Pre-Newton-Schulz update, shape ``[E, M, N]``.
@@ -432,7 +456,7 @@ def compute_pre_ns_update_moe_expert(
     # element. An expert with no tokens routed produces an exactly-zero gradient
     # slice, so this is an exact "was this expert updated" test. Masked SGD-style
     # momentum keeps inactive experts frozen; see the impl for the arithmetic.
-    return _compute_pre_ns_update_moe_expert_impl(grad, momentum_buffer, momentum, nesterov)
+    return _compute_pre_ns_update_moe_expert_impl(grad, momentum_buffer, momentum, nesterov, active)
 
 
 @torch.compile(fullgraph=True, options=_PRE_NS_COMPILE_OPTIONS)
@@ -441,9 +465,10 @@ def compute_pre_ns_updates_moe_expert(
     momentum_buffers: list[torch.Tensor],
     momentum: float = 0.95,
     nesterov: bool = True,
+    actives: list[torch.Tensor] | None = None,
 ) -> tuple[
     list[torch.Tensor], list[torch.Tensor]
-]:  # grads/momentum_buffers: [E,M,N] each, returns ([E,M,N] each, [E] each)
+]:  # grads/momentum_buffers: [E,M,N] each, actives: [E] each, returns ([E,M,N] each, [E] each)
     """Batched :func:`compute_pre_ns_update_moe_expert` over many expert matrices.
 
     Mirrors the dense path's :func:`compute_pre_ns_updates_and_pack`: a plain Python loop over
@@ -474,15 +499,24 @@ def compute_pre_ns_updates_moe_expert(
         momentum_buffers: Matching momentum buffers, modified in place.
         momentum: Momentum coefficient.
         nesterov: Whether to use Nesterov momentum.
+        actives: Optional precomputed per-expert masks ``[E]``, one per input. ``None``
+            derives each mask from its gradient; row-sharded experts pass the masks
+            reduced over their row-shard group.
 
     Returns:
         pre_ns_list: Pre-Newton-Schulz updates, one per input.
         active_list: Per-expert bool masks ``[E]``, one per input.
     """
-    results = [
-        _compute_pre_ns_update_moe_expert_impl(grad, buf, momentum, nesterov)
-        for grad, buf in zip(grads, momentum_buffers)
-    ]
+    if actives is None:
+        results = [
+            _compute_pre_ns_update_moe_expert_impl(grad, buf, momentum, nesterov)
+            for grad, buf in zip(grads, momentum_buffers)
+        ]
+    else:
+        results = [
+            _compute_pre_ns_update_moe_expert_impl(grad, buf, momentum, nesterov, active)
+            for grad, buf, active in zip(grads, momentum_buffers, actives, strict=True)
+        ]
     return [r[0] for r in results], [r[1] for r in results]
 
 
@@ -527,8 +561,7 @@ def _apply_stacked_expert_update_impl(
         target.mul_(retract.to(target.dtype))
 
 
-@torch.compile(fullgraph=True, options=_PRE_NS_COMPILE_OPTIONS)
-def _apply_stacked_expert_updates_compiled(
+def _apply_stacked_expert_updates(
     targets: list[torch.Tensor],
     orthos: list[torch.Tensor],
     actives: list[torch.Tensor],
@@ -556,6 +589,11 @@ def _apply_stacked_expert_updates_compiled(
         )
 
 
+_apply_stacked_expert_updates_compiled = torch.compile(
+    _apply_stacked_expert_updates, fullgraph=True, options=_PRE_NS_COMPILE_OPTIONS
+)
+
+
 def apply_stacked_expert_updates_batched(
     local_params: list[torch.Tensor],
     orthos: list[torch.Tensor],
@@ -567,6 +605,8 @@ def apply_stacked_expert_updates_batched(
     hyperball_radii: list[torch.Tensor | None] | None = None,
     normalize_hyperball_updates: bool = False,
     hyperball_eps: float = 1e-8,
+    *,
+    deterministic: bool = False,
 ) -> None:
     """Batched form of :func:`_apply_stacked_expert_matrix_update`.
 
@@ -624,7 +664,12 @@ def apply_stacked_expert_updates_batched(
             device=device,
         ).view(-1, 1, 1, 1)
 
-    _apply_stacked_expert_updates_compiled(
+    apply = (
+        _deterministic_reduction(_apply_stacked_expert_updates, combo=True)
+        if deterministic
+        else _apply_stacked_expert_updates_compiled
+    )
+    apply(
         targets,
         orthos,
         actives,
@@ -839,10 +884,285 @@ def validate_split_expert_ns_config(
         )
 
 
+# -----------------------------------------------------------------------------
+# Row-sharded stacked experts (expert parallelism + expert FSDP)
+#
+# With expert parallelism, a stacked expert parameter [E, M, N] is sharded on dim 0
+# across the EP axis and on one matrix dim across the expert-FSDP axis. Expert weights
+# are stored output-dimension first, and expert FSDP shards their input-feature dim 2,
+# so each rank holds a column slice [E_local, M, N_local] of its experts, i.e. a row
+# slice of each matrix's transpose (``ExpertRowShardSpec.row_view``). Newton-Schulz
+# needs whole matrices. The helpers below give these params the same transpose the
+# dense DION2 path uses: momentum runs on the local slices, a forward all-to-all over
+# the shard group hands every rank whole matrices, each rank orthogonalizes its own,
+# and a reverse all-to-all returns the slices. NS commutes with transposition, so
+# working on the transposed view does not change the result. A dim-1 (row) shard is
+# handled the same way without the transpose.
+# -----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ExpertRowShardSpec:
+    """Shard group of a stacked expert parameter whose expert matrices are split.
+
+    "Rows" are the rows of :meth:`row_view`: the matrix rows (dim 1) when
+    ``shard_dim == 1``, or the rows of each matrix's transpose (dim 2, the input
+    features of output-first expert weights) when ``shard_dim == 2``.
+
+    Attributes:
+        process_group: Process group of the mesh dimension that shards ``shard_dim``.
+        group_size: Number of ranks in ``process_group`` (always > 1).
+        group_rank: This rank's coordinate along that mesh dimension, which is also
+            its rank in ``process_group`` and the index of the row chunk it holds.
+        expert_shards: Product of the mesh-dimension sizes that shard dim 0 (the
+            expert axis), i.e. how many ways the experts are partitioned.
+        shard_dim: The split matrix dim of the stacked ``[E, M, N]`` parameter, 1 or 2.
+    """
+
+    process_group: dist.ProcessGroup
+    group_size: int
+    group_rank: int
+    expert_shards: int
+    shard_dim: int = 1
+
+    def row_view(self, tensor: torch.Tensor) -> torch.Tensor:  # [...,M,N] -> [...,M,N] or [...,N,M]
+        """View ``tensor`` so that the split dim is the row dim (dim -2); self-inverse."""
+        return tensor.mT if self.shard_dim == 2 else tensor
+
+
+def expert_row_shard_spec(p: nn.Parameter, name: str = "unknown") -> ExpertRowShardSpec | None:
+    """Validate a stacked expert parameter's layout and return its row-shard group.
+
+    Supported layouts shard dim 0 (the expert axis) on any number of mesh dimensions
+    and one matrix dim (1 or 2) on at most one. A matrix-dim shard over a size-1 mesh
+    dimension leaves the matrices whole, so it is treated like no row sharding.
+
+    Args:
+        p: Stacked expert parameter ``[E, M, N]``, plain tensor or DTensor.
+        name: Parameter name used in error messages.
+
+    Returns:
+        ``None`` when every local expert matrix is whole (no Newton-Schulz
+        communication needed), otherwise the row-shard group.
+
+    Raises:
+        NotImplementedError: For strided shards, or matrix dims sharded on more than
+            one mesh dimension.
+    """
+    if not isinstance(p, DTensor):
+        return None
+    mesh = p.device_mesh
+    expert_shards = 1
+    row_mesh_dim: int | None = None
+    row_shard_dim = 1
+    for mesh_dim, placement in enumerate(p.placements):
+        if not placement.is_shard():
+            continue
+        # ``type(...) is Shard`` rejects ``_StridedShard``, whose local slices are not
+        # contiguous row ranges.
+        shard_dim = placement.dim if type(placement) is Shard else None  # type: ignore[attr-defined]
+        if shard_dim not in (0, 1, 2):
+            raise NotImplementedError(
+                "Stacked-expert orthogonalization supports plain shards of the expert dim (0) and "
+                f"one expert-matrix dim (1 or 2) only; got placement {placement} for '{name}'."
+            )
+        if shard_dim == 0:
+            expert_shards *= mesh.size(mesh_dim)
+        elif row_mesh_dim is not None:
+            raise NotImplementedError(
+                f"Stacked-expert orthogonalization supports row sharding on one mesh dim; '{name}' has "
+                f"placements {p.placements}."
+            )
+        else:
+            row_mesh_dim = mesh_dim
+            row_shard_dim = shard_dim
+    if row_mesh_dim is None or mesh.size(row_mesh_dim) == 1:
+        return None
+    return ExpertRowShardSpec(
+        process_group=mesh.get_group(row_mesh_dim),
+        group_size=mesh.size(row_mesh_dim),
+        group_rank=mesh.get_local_rank(row_mesh_dim),
+        expert_shards=expert_shards,
+        shard_dim=row_shard_dim,
+    )
+
+
+def expert_axis_shards(p: nn.Parameter) -> int | None:
+    """How many ways a stacked expert parameter's expert axis (dim 0) is partitioned.
+
+    Returns:
+        The product of the mesh-dimension sizes that shard dim 0 of a DTensor (1 when
+        none does), or ``None`` for a plain tensor, whose layout does not record it.
+    """
+    if not isinstance(p, DTensor):
+        return None
+    return math.prod(p.device_mesh.size(mesh_dim) for mesh_dim, pl in enumerate(p.placements) if pl.is_shard(0))
+
+
+def _gather_whole_expert_matrices(
+    local: torch.Tensor,
+    rows: int,
+    spec: ExpertRowShardSpec,
+) -> torch.Tensor:  # local: [T,local_M,N], returns [W,M,N]
+    """Forward all-to-all: turn row slices of ``T`` matrices into whole matrices.
+
+    Every rank of the row-shard group holds the same ``T`` matrices (one row chunk
+    each, ``torch.chunk`` semantics, so trailing chunks may be short or empty). After
+    the exchange, rank ``r`` holds whole matrices ``[r * W, (r + 1) * W)`` with
+    ``W = ceil(T / G)``; slots past ``T`` are zero padding. The pack is BF16, the
+    precision Newton-Schulz casts its input to anyway.
+
+    Args:
+        local: This rank's row slices, ``[T, local_M, N]``.
+        rows: Global row count ``M`` of each matrix.
+        spec: Row-shard group.
+
+    Returns:
+        Whole matrices owned by this rank, ``[W, M, N]`` BF16.
+    """
+    group_size = spec.group_size
+    num_matrices, local_rows, cols = local.shape
+    chunk = math.ceil(rows / group_size)
+    expected_rows = max(0, min(rows - spec.group_rank * chunk, chunk))
+    if local_rows != expected_rows:
+        raise RuntimeError(
+            f"Row-sharded expert slice has {local_rows} rows on group rank {spec.group_rank}; expected "
+            f"{expected_rows} for {rows} rows over {group_size} ranks."
+        )
+    width = math.ceil(num_matrices / group_size)
+    send = local.new_zeros((group_size * width, chunk, cols), dtype=torch.bfloat16)  # [G*W,C,N]
+    send[:num_matrices, :local_rows].copy_(local)
+    recv = torch.empty_like(send)  # [G*W,C,N]
+    # Block j of ``send`` (matrices [j*W, (j+1)*W)) goes to rank j; block s of
+    # ``recv`` is rank s's row chunk of the matrices this rank owns.
+    dist.all_to_all_single(recv, send, group=spec.process_group)
+    del send
+    return (
+        recv.view(group_size, width, chunk, cols).transpose(0, 1).reshape(width, group_size * chunk, cols)[:, :rows]
+    )  # [W,M,N]
+
+
+def _scatter_whole_expert_matrices(
+    owned: torch.Tensor,
+    num_matrices: int,
+    local_rows: int,
+    spec: ExpertRowShardSpec,
+) -> torch.Tensor:  # owned: [W,M,N], returns [T,local_M,N]
+    """Reverse all-to-all: return each rank's row slice of the matrices this rank owns.
+
+    Inverse of :func:`_gather_whole_expert_matrices`.
+
+    Args:
+        owned: Whole matrices owned by this rank, ``[W, M, N]``.
+        num_matrices: ``T``, the number of real (non-padding) matrices.
+        local_rows: Number of rows of each matrix this rank holds.
+        spec: Row-shard group.
+
+    Returns:
+        This rank's row slices of all ``T`` matrices, ``[T, local_M, N]``.
+    """
+    group_size = spec.group_size
+    width, rows, cols = owned.shape
+    chunk = math.ceil(rows / group_size)
+    padded = owned.new_zeros((width, group_size * chunk, cols))  # [W,G*C,N]
+    padded[:, :rows].copy_(owned)
+    send = padded.view(width, group_size, chunk, cols).transpose(0, 1).contiguous()  # [G,W,C,N]
+    del padded
+    recv = torch.empty_like(send)  # [G,W,C,N]
+    # Block j of ``send`` is row chunk j of the owned matrices, returned to rank j;
+    # block s of ``recv`` is this rank's row chunk of matrices [s*W, (s+1)*W).
+    dist.all_to_all_single(recv, send, group=spec.process_group)
+    del send
+    return recv.view(group_size * width, chunk, cols)[:num_matrices, :local_rows]  # [T,local_M,N]
+
+
+def _all_reduce_expert_activity(
+    grads_by_role: list[list[torch.Tensor]],
+    spec: ExpertRowShardSpec,
+) -> list[list[torch.Tensor]]:  # grads: [E,local_M,N] each, returns [E] each
+    """Return per-expert "was routed to" masks agreed across the row-shard group.
+
+    Each rank sees only a row slice of an expert's gradient, so a slice-local test
+    could disagree across ranks. One MAX all-reduce of all masks makes an expert
+    active on every rank if any of its row slices has a nonzero gradient.
+
+    Args:
+        grads_by_role: Local gradient slices grouped by role (e.g. gate, up, down).
+        spec: Row-shard group shared by every gradient.
+
+    Returns:
+        Bool masks ``[E]`` with the same nesting as ``grads_by_role``.
+    """
+    local = [grad.ne(0).any(dim=-1).any(dim=-1) for role in grads_by_role for grad in role]  # [E] each
+    if not local:
+        return [[] for _ in grads_by_role]
+    flat = torch.cat(local).to(torch.uint8)  # [sum E]
+    dist.all_reduce(flat, op=dist.ReduceOp.MAX, group=spec.process_group)
+    masks = list(flat.bool().split([mask.numel() for mask in local]))
+    out: list[list[torch.Tensor]] = []
+    offset = 0
+    for role in grads_by_role:
+        out.append(masks[offset : offset + len(role)])
+        offset += len(role)
+    return out
+
+
+def _orthogonalize_row_sharded_expert_stacks(
+    stacks: list[tuple[torch.Tensor, int, bool]],
+    spec: ExpertRowShardSpec,
+    ns_steps: int,
+    ns_coefficients: str = "keller_jordan",
+    *,
+    deterministic: bool = False,
+) -> list[torch.Tensor]:
+    """Newton-Schulz on row-sharded expert matrices via forward/reverse all-to-all.
+
+    Args:
+        stacks: ``(local, rows, transpose)`` per stack. ``local`` is ``[T, local_M, N]``
+            row slices of ``T`` matrices with ``rows`` global rows; ``transpose`` runs
+            NS on the transposed whole matrices so stacks of transposed layouts (e.g.
+            ``down`` ``[I, H]`` next to gate/up ``[H, I]``) share one batched NS call.
+            NS commutes with transposition, so this does not change the result.
+        spec: Row-shard group shared by every stack.
+        ns_steps: Number of Newton-Schulz iterations.
+        ns_coefficients: Newton-Schulz coefficient set in :data:`NS_COEFFICIENT_SETS`.
+        deterministic: Use deterministic reductions in the quintic graph.
+
+    Returns:
+        Orthogonalized row slices, one ``[T, local_M, N]`` BF16 tensor per stack.
+    """
+    owned: list[torch.Tensor] = []
+    for local, rows, transpose in stacks:
+        whole = _gather_whole_expert_matrices(local, rows, spec)  # [W,M,N]
+        owned.append(whole.mT if transpose else whole)  # [W,M,N] or [W,N,M]
+    counts = [matrices.shape[0] for matrices in owned]
+    if all(matrices.shape[-2:] == owned[0].shape[-2:] for matrices in owned):
+        packed = torch.cat(owned, dim=0)  # [sum W,M,N]
+        del owned
+        orthos = list(
+            newton_schulz_batched(
+                packed, steps=ns_steps, coefficients=ns_coefficients, deterministic=deterministic
+            ).split(counts, dim=0)
+        )
+        del packed
+    else:
+        orthos = [
+            newton_schulz_batched(matrices, steps=ns_steps, coefficients=ns_coefficients, deterministic=deterministic)
+            for matrices in owned
+        ]
+        del owned
+    results: list[torch.Tensor] = []
+    for (local, _rows, transpose), ortho in zip(stacks, orthos, strict=True):
+        whole_ortho = ortho.mT if transpose else ortho  # [W,M,N]
+        results.append(_scatter_whole_expert_matrices(whole_ortho, local.shape[0], local.shape[1], spec))
+    return results
+
+
 def create_moe_megabatches(
     split_expert_pairs: list[tuple[nn.Parameter, nn.Parameter]],
     world_size: int,
     max_moe_expert_ns_matrices: int,
+    row_shard_spec_for: Callable[[nn.Parameter], ExpertRowShardSpec | None] | None = None,
 ) -> list[list[tuple[nn.Parameter, nn.Parameter]]]:
     """Group split expert pairs into K-layer Newton-Schulz batches.
 
@@ -851,19 +1171,31 @@ def create_moe_megabatches(
 
         K = max(1, max_moe_expert_ns_matrices // (3 * E_local))
 
-    where ``E_local = ceil(gate_up.shape[0] / world_size)``. Expressing the knob as a
-    matrix budget rather than a layer count keeps the NS working set stable when the
+    where ``E_local = ceil(gate_up.shape[0] / S)`` and ``S`` is how many ways the
+    experts are partitioned: :func:`expert_axis_shards` for a DTensor, ``world_size``
+    for a plain tensor. Expressing the knob as a matrix budget rather than a layer count keeps the NS working set stable when the
     expert shard count changes, so one config does not silently blow up memory on a
     different mesh.
+
+    Row-sharded experts (see :func:`expert_row_shard_spec`) are redistributed over
+    their ``G``-rank row-shard group before NS, so each rank orthogonalizes about
+    ``3 * K * E_local / G`` whole matrices per round, with ``E_local`` taken from the
+    expert-axis sharding. For them, ``K = max(1, max_moe_expert_ns_matrices * G //
+    (3 * E_local))``.
 
     Called once at ``categorize_params`` time; the plan is frozen for the run.
 
     Args:
         split_expert_pairs: ``(gate_up, down)`` parameter pairs to group.
-        world_size: Expert shard count used to derive ``E_local``.
+        world_size: Expert shard count used to derive ``E_local`` for plain-tensor
+            experts. DTensor experts take it from their placements instead: a caller's
+            world size (e.g. DION2's dense FSDP shard size) need not match their expert
+            axis under expert parallelism.
         max_moe_expert_ns_matrices: Matrix budget per NS call; ``<= 0`` means K=1
             (one pair per NS call, equivalent to single-layer split batching but
             routed through the megabatch dispatch).
+        row_shard_spec_for: Optional lookup returning a parameter's row-shard group;
+            ``None`` (the default) treats every expert matrix as whole on its rank.
 
     Returns:
         Batches of pairs, each batch being one NS round.
@@ -880,16 +1212,26 @@ def create_moe_megabatches(
     megabatches: list[list[tuple[nn.Parameter, nn.Parameter]]] = []
     for (gu_shape, _down_shape), pairs in shape_groups.items():
         E_total = gu_shape[0]
-        E_local = max(1, math.ceil(E_total / max(1, world_size)))
+        row_shard = row_shard_spec_for(pairs[0][0]) if row_shard_spec_for is not None else None
+        if row_shard is None:
+            row_group_size = 1
+            expert_shards = expert_axis_shards(pairs[0][0])
+            if expert_shards is None:
+                expert_shards = max(1, world_size)
+            E_local = max(1, math.ceil(E_total / expert_shards))
+        else:
+            row_group_size = row_shard.group_size
+            E_local = max(1, math.ceil(E_total / row_shard.expert_shards))
         if max_moe_expert_ns_matrices <= 0:
             K = 1
         else:
-            K = max(1, max_moe_expert_ns_matrices // (3 * E_local))
+            K = max(1, max_moe_expert_ns_matrices * row_group_size // (3 * E_local))
         for i in range(0, len(pairs), K):
             megabatches.append(pairs[i : i + K])
         log.info(
             f"MoE megabatch: shape {gu_shape}, {len(pairs)} pairs, "
-            f"E_local={E_local}, K={K}, {math.ceil(len(pairs) / K)} NS rounds"
+            f"E_local={E_local}, row_shard_group={row_group_size}, K={K}, "
+            f"{math.ceil(len(pairs) / K)} NS rounds"
         )
 
     log.info(
@@ -960,6 +1302,10 @@ class _StackedExpertStepContext:
     normalize_hyperball_updates: bool = False
     hyperball_eps: float = 1e-8
     ns_coefficients: str = "keller_jordan"
+    deterministic_reductions: bool = False
+    # Opt-in support for row-sharded experts (expert parallelism + expert FSDP).
+    # ``None`` keeps the original contract: only expert-axis (dim 0) sharding.
+    row_shard_spec_for: Callable[[nn.Parameter], ExpertRowShardSpec | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -986,10 +1332,15 @@ def _prepare_stacked_expert_param(
         :class:`_PreparedStackedExpertParam` with validated local tensor views.
 
     Raises:
-        NotImplementedError: If the DTensor is sharded on a non-expert dim (dim != 0).
+        NotImplementedError: If the DTensor is sharded on a non-expert dim (dim != 0),
+            unless ``context.row_shard_spec_for`` is set, in which case
+            :func:`expert_row_shard_spec` decides which layouts are supported.
         NotImplementedError: If the local tensor is not 3-D.
     """
-    if isinstance(p, DTensor):
+    if context.row_shard_spec_for is not None:
+        # Validates the layout; row-sharded experts are redistributed by the callers.
+        context.row_shard_spec_for(p)
+    elif isinstance(p, DTensor):
         for placement in p.placements:
             if placement.is_shard() and placement.dim != 0:
                 raise NotImplementedError(
@@ -1092,6 +1443,7 @@ def _apply_stacked_expert_matrix_update(
             [radius],
             context.normalize_hyperball_updates,
             context.hyperball_eps,
+            deterministic=context.deterministic_reductions,
         )
 
     if context.post_update is not None:
@@ -1106,15 +1458,43 @@ def _step_one_stacked_expert_param(
 
     Used for stacked expert params that are NOT part of a gate_up / down pair (i.e.
     ``split_expert_gate_up`` is False, or the param has no matching counterpart).
+    Row-sharded params agree on expert activity across their row-shard group and
+    run NS on whole matrices reassembled by all-to-all.
     """
     prep = _prepare_stacked_expert_param(p, context)
-    pre_ns, active = compute_pre_ns_update_moe_expert(
-        prep.local_grad,
-        prep.momentum,
-        momentum=context.momentum,
-        nesterov=context.nesterov,
-    )
-    ortho = newton_schulz_batched(pre_ns, steps=context.ns_steps, coefficients=context.ns_coefficients)
+    row_shard = context.row_shard_spec_for(p) if context.row_shard_spec_for is not None else None
+    if row_shard is None:
+        pre_ns, active = compute_pre_ns_update_moe_expert(
+            prep.local_grad,
+            prep.momentum,
+            momentum=context.momentum,
+            nesterov=context.nesterov,
+        )
+    else:
+        ((group_active,),) = _all_reduce_expert_activity([[prep.local_grad]], row_shard)
+        pre_ns, active = compute_pre_ns_update_moe_expert(
+            prep.local_grad,
+            prep.momentum,
+            momentum=context.momentum,
+            nesterov=context.nesterov,
+            active=group_active,
+        )
+    if row_shard is None:
+        ortho = newton_schulz_batched(
+            pre_ns,
+            steps=context.ns_steps,
+            coefficients=context.ns_coefficients,
+            deterministic=context.deterministic_reductions,
+        )
+    else:
+        (ortho,) = _orthogonalize_row_sharded_expert_stacks(
+            [(row_shard.row_view(pre_ns), p.shape[row_shard.shard_dim], False)],
+            row_shard,
+            context.ns_steps,
+            context.ns_coefficients,
+            deterministic=context.deterministic_reductions,
+        )  # row view of the local slice
+        ortho = row_shard.row_view(ortho)  # [E,local_M,N] or [E,M,local_N], matching the local slice
     ortho = ortho * active.view(-1, 1, 1).to(ortho.dtype)
     _apply_stacked_expert_matrix_update(
         prep.local_param,
@@ -1289,6 +1669,157 @@ def _nvtx_phase(name: str, enabled: bool) -> Generator[None, None, None]:
         yield
 
 
+def _pairs_row_shard_spec(
+    pairs: list[tuple[nn.Parameter, nn.Parameter]],
+    context: _StackedExpertStepContext,
+) -> ExpertRowShardSpec | None:
+    """Return the row-shard group shared by every parameter in ``pairs``, if any.
+
+    Raises:
+        NotImplementedError: If only some of the parameters are row-sharded, they are
+            row-sharded over different groups, or they shard dim 1: that would split the
+            output-first ``gate_up`` rows between the gate and up halves.
+    """
+    if context.row_shard_spec_for is None:
+        return None
+    specs = [context.row_shard_spec_for(param) for pair in pairs for param in pair]
+    if all(spec is None for spec in specs):
+        return None
+    first = specs[0]
+    if first is None or any(
+        spec is None
+        or spec.process_group is not first.process_group
+        or spec.group_size != first.group_size
+        or spec.group_rank != first.group_rank
+        for spec in specs
+    ):
+        names = [context.param_to_name.get(param, "unknown") for pair in pairs for param in pair]
+        raise NotImplementedError(
+            f"Stacked-expert megabatch mixes expert parameters with different row sharding: {names}."
+        )
+    if any(spec.shard_dim != 2 for spec in specs if spec is not None):
+        names = [context.param_to_name.get(param, "unknown") for pair in pairs for param in pair]
+        raise NotImplementedError(
+            f"Split gate/up orthogonalization supports expert FSDP on the input-feature dim (2) only: {names}."
+        )
+    return first
+
+
+def _orthogonalize_local_megabatch(
+    gate_pre_list: list[torch.Tensor],
+    up_pre_list: list[torch.Tensor],
+    down_pre_list: list[torch.Tensor],
+    context: _StackedExpertStepContext,
+) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
+    """Phase 2 for whole local expert matrices: one batched NS over all of them.
+
+    Args:
+        gate_pre_list: Gate pre-NS updates, ``[E, I, H]`` each.
+        up_pre_list: Up pre-NS updates, ``[E, I, H]`` each.
+        down_pre_list: Transposed down pre-NS updates, ``[E, I, H]`` each.
+        context: Optimizer context.
+
+    Returns:
+        Orthogonalized ``(gate, up, transposed_down)`` updates, ``[E, I, H]`` each.
+    """
+    all_pre = gate_pre_list + up_pre_list + down_pre_list
+    assert all(t.shape[-2:] == all_pre[0].shape[-2:] for t in all_pre), (
+        f"Shape mismatch in megabatch: expected all matrices to share shape "
+        f"{all_pre[0].shape[-2:]}, got shapes {[tuple(t.shape) for t in all_pre]}."
+    )
+
+    # Phase 2 — NS: cat all [E, I, H] pre-NS tensors and run one batched NS call.
+    with _nvtx_phase("moe.megabatch.ns", context.profile_phases):
+        E = all_pre[0].shape[0]
+        # Capture the block counts before dropping the lists (Phase 3 only needs
+        # their lengths, not the tensors).
+        n_g = len(gate_pre_list)
+        n_d = len(down_pre_list)
+        packed = torch.cat(all_pre, dim=0)  # [N_total * E, I, H]
+        # ``torch.cat`` already copied every pre-NS tensor into ``packed``, but the
+        # lists keep the originals alive for the whole NS call -- an extra buffer the
+        # size of the NS input (~0.14 GB per K at [E=16, H=2048, I=768] bf16). Drop
+        # them here so peak memory during NS is the iteration working set only.
+        # Clear in place: the caller's lists are the same objects.
+        del all_pre
+        gate_pre_list.clear()
+        up_pre_list.clear()
+        down_pre_list.clear()
+        packed_ortho = newton_schulz_batched(packed, steps=context.ns_steps, coefficients=context.ns_coefficients)
+
+    # Split output per role and per pair.
+    gate_block, up_block, down_block = packed_ortho.split([n_g * E, n_g * E, n_d * E], dim=0)
+    gate_per = gate_block.split(E, dim=0) if n_g else ()
+    up_per = up_block.split(E, dim=0) if n_g else ()
+    down_per = down_block.split(E, dim=0) if n_d else ()
+    return gate_per, up_per, down_per
+
+
+def _orthogonalize_row_sharded_megabatch(
+    pairs: list[tuple[nn.Parameter, nn.Parameter]],
+    gate_pre_list: list[torch.Tensor],
+    up_pre_list: list[torch.Tensor],
+    down_pre: list[torch.Tensor],
+    row_shard: ExpertRowShardSpec,
+    context: _StackedExpertStepContext,
+) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
+    """Phase 2 for column-sharded expert matrices: redistribute, one batched NS, return.
+
+    Expert FSDP shards the input-feature dim (2) of the output-first weights, so the
+    local gate/up slices are ``[E, I, H_local]`` and the down slices ``[E, H, I_local]``.
+    Their transposes, ``[E, H_local, I]`` and ``[E, I_local, H]``, are row slices of
+    differently shaped matrices, so each role family is redistributed in that
+    transposed layout; whole down matrices are transposed once more so all three
+    roles share one NS call, as in the local path.
+
+    Args:
+        pairs: The megabatch's ``(gate_up, down)`` parameters (for global shapes).
+        gate_pre_list: Gate pre-NS column slices, ``[E, I, H_local]`` each.
+        up_pre_list: Up pre-NS column slices, ``[E, I, H_local]`` each.
+        down_pre: Down pre-NS column slices in native layout, ``[E, H, I_local]`` each.
+        row_shard: Shard group shared by the megabatch (``shard_dim == 2``).
+        context: Optimizer context.
+
+    Returns:
+        Orthogonalized ``(gate, up, transposed_down)`` slices, shaped
+        ``[E, I, H_local]``, ``[E, I, H_local]`` and ``[E, I_local, H]``, matching
+        the local path's layout so Phase 3 is shared.
+    """
+    with _nvtx_phase("moe.megabatch.ns", context.profile_phases):
+        n_g = len(gate_pre_list)
+        n_d = len(down_pre)
+        E = (gate_pre_list or down_pre)[0].shape[0]
+        hidden_rows = pairs[0][0].shape[2]  # H of gate_up [E, 2I, H]
+        intermediate_rows = pairs[0][1].shape[2]  # I of down [E, H, I]
+        stacks: list[tuple[torch.Tensor, int, bool]] = []
+        if n_g:
+            gate_up_rows = [t.mT for t in gate_pre_list + up_pre_list]  # [E,H_l,I] each
+            stacks.append((torch.cat(gate_up_rows, dim=0), hidden_rows, False))  # [2nE,H_l,I]
+            del gate_up_rows
+        if n_d:
+            down_rows = [t.mT for t in down_pre]  # [E,I_l,H] each
+            stacks.append((torch.cat(down_rows, dim=0), intermediate_rows, True))  # [nE,I_l,H]
+            del down_rows
+        # ``torch.cat`` copied the pre-NS slices; clear the caller's lists in place so
+        # the originals are not alive during the all-to-alls and NS.
+        gate_pre_list.clear()
+        up_pre_list.clear()
+        down_pre.clear()
+        orthos = _orthogonalize_row_sharded_expert_stacks(stacks, row_shard, context.ns_steps, context.ns_coefficients)
+        del stacks
+
+    gate_per: tuple[torch.Tensor, ...] = ()
+    up_per: tuple[torch.Tensor, ...] = ()
+    down_per: tuple[torch.Tensor, ...] = ()
+    if n_g:
+        gate_up_blocks = tuple(block.mT for block in orthos[0].split(E, dim=0))  # [E,I,H_l] each
+        gate_per, up_per = gate_up_blocks[:n_g], gate_up_blocks[n_g:]
+    if n_d:
+        # Already the transposed-down layout Phase 3 expects (it applies ``.mT``).
+        down_per = orthos[-1].split(E, dim=0)  # [E,I_l,H] each
+    return gate_per, up_per, down_per
+
+
 def _step_stacked_moe_megabatch(
     pairs: list[tuple[nn.Parameter, nn.Parameter]],
     context: _StackedExpertStepContext,
@@ -1303,11 +1834,21 @@ def _step_stacked_moe_megabatch(
     None-grad pairs are excluded entirely (no zero-padding), since NS is local
     and no collective requires uniform batch size.
 
+    Row-sharded experts (expert parallelism + expert FSDP, see
+    :func:`expert_row_shard_spec`) hold slices of each expert matrix, so NS cannot run locally. For
+    them, the per-expert activity masks are first agreed across the row-shard group,
+    and NS runs on whole matrices reassembled by a forward all-to-all, with a reverse
+    all-to-all returning the row slices before the unchanged local apply. Every rank
+    of a row-shard group holds the same experts, and FSDP2 gives all of them a
+    gradient for a parameter or none, so excluding None-grad pairs keeps the
+    collectives matched across the group.
+
     Args:
         pairs: List of ``(gate_up_param, down_param)`` tuples; all must share the
             same gate_up / down shapes.
         context: Optimizer context.
     """
+    row_shard = _pairs_row_shard_spec(pairs, context)
     gate_pre_list: list[torch.Tensor] = []
     up_pre_list: list[torch.Tensor] = []
     down_pre_list: list[torch.Tensor] = []
@@ -1350,51 +1891,52 @@ def _step_stacked_moe_megabatch(
             else:
                 down_preps.append(None)
 
+        # Row slices of one expert must agree on whether it was routed to before the
+        # momentum update, so reduce the masks over the row-shard group first.
+        gate_actives_in: list[torch.Tensor] | None = None
+        up_actives_in: list[torch.Tensor] | None = None
+        down_actives_in: list[torch.Tensor] | None = None
+        if row_shard is not None:
+            gate_actives_in, up_actives_in, down_actives_in = _all_reduce_expert_activity(
+                [gate_grads, up_grads, down_grads], row_shard
+            )
+
         # Three batched momentum recurrences, one per role. Inputs within each call
         # are storage-disjoint because each layer is its own FSDP unit.
         def _pre_ns(
-            grads: list[torch.Tensor], moms: list[torch.Tensor]
+            grads: list[torch.Tensor],
+            moms: list[torch.Tensor],
+            actives: list[torch.Tensor] | None,
         ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
             if not grads:
                 return [], []
-            return compute_pre_ns_updates_moe_expert(grads, moms, momentum=context.momentum, nesterov=context.nesterov)
+            if actives is None:
+                # Unchanged call for whole local experts.
+                return compute_pre_ns_updates_moe_expert(
+                    grads, moms, momentum=context.momentum, nesterov=context.nesterov
+                )
+            return compute_pre_ns_updates_moe_expert(
+                grads, moms, momentum=context.momentum, nesterov=context.nesterov, actives=actives
+            )
 
-        gate_pre_list, gate_active_list = _pre_ns(gate_grads, gate_moms)
-        up_pre_list, up_active_list = _pre_ns(up_grads, up_moms)
-        down_pre, down_active_list = _pre_ns(down_grads, down_moms)
-        down_pre_list = [t.mT for t in down_pre]  # [E, I, H] aligned with gate/up
+        gate_pre_list, gate_active_list = _pre_ns(gate_grads, gate_moms, gate_actives_in)
+        up_pre_list, up_active_list = _pre_ns(up_grads, up_moms, up_actives_in)
+        down_pre, down_active_list = _pre_ns(down_grads, down_moms, down_actives_in)
+        if row_shard is None:
+            down_pre_list = [t.mT for t in down_pre]  # [E, I, H] aligned with gate/up
 
-    if not gate_pre_list and not down_pre_list:
+    if not gate_pre_list and not down_pre:
         return
 
-    all_pre = gate_pre_list + up_pre_list + down_pre_list
-    assert all(t.shape[-2:] == all_pre[0].shape[-2:] for t in all_pre), (
-        f"Shape mismatch in megabatch: expected all matrices to share shape "
-        f"{all_pre[0].shape[-2:]}, got shapes {[tuple(t.shape) for t in all_pre]}."
-    )
+    if row_shard is not None:
+        gate_per, up_per, down_per = _orthogonalize_row_sharded_megabatch(
+            pairs, gate_pre_list, up_pre_list, down_pre, row_shard, context
+        )
+    else:
+        gate_per, up_per, down_per = _orthogonalize_local_megabatch(gate_pre_list, up_pre_list, down_pre_list, context)
 
-    # Phase 2 — NS: cat all [E, I, H] pre-NS tensors and run one batched NS call.
-    with _nvtx_phase("moe.megabatch.ns", context.profile_phases):
-        E = all_pre[0].shape[0]
-        # Capture the block counts before dropping the lists (Phase 3 only needs
-        # their lengths, not the tensors).
-        n_g = len(gate_pre_list)
-        n_d = len(down_pre_list)
-        packed = torch.cat(all_pre, dim=0)  # [N_total * E, I, H]
-        # ``torch.cat`` already copied every pre-NS tensor into ``packed``, but the
-        # lists keep the originals alive for the whole NS call -- an extra buffer the
-        # size of the NS input (~0.14 GB per K at [E=16, H=2048, I=768] bf16). Drop
-        # them here so peak memory during NS is the iteration working set only.
-        del all_pre, gate_pre_list, up_pre_list, down_pre_list
-        packed_ortho = newton_schulz_batched(packed, steps=context.ns_steps, coefficients=context.ns_coefficients)
-
-    # Phase 3 — apply: split output and write back per-pair weight updates.
+    # Phase 3 — apply: write back per-pair weight updates.
     with _nvtx_phase("moe.megabatch.apply", context.profile_phases):
-        gate_block, up_block, down_block = packed_ortho.split([n_g * E, n_g * E, n_d * E], dim=0)
-        gate_per = gate_block.split(E, dim=0) if n_g else ()
-        up_per = up_block.split(E, dim=0) if n_g else ()
-        down_per = down_block.split(E, dim=0) if n_d else ()
-
         # Apply each role separately so aliased gate/up slices do not share a compiled graph.
         gate_group = _ExpertApplyGroup(
             update_transform=context.update_transform,
@@ -1423,7 +1965,10 @@ def _step_stacked_moe_megabatch(
             gu = gate_up_preps[k]
             if gu is not None:
                 gate_rows = gu.local_param.shape[-2] // 2
-                matrix_shape = (gate_rows, gu.local_param.shape[-1])
+                # LR scaling and update transforms take the logical per-expert matrix dims: a
+                # column-sharded gate_up holds only H / shard_group columns locally, as down
+                # already handles via its global shape below.
+                matrix_shape = (gate_up_param.shape[-2] // 2, gate_up_param.shape[-1])
                 base_lr = context.base_lr_for(gate_up_param)
                 wd = context.weight_decay_for(gate_up_param)
                 adj_lr = (
@@ -1496,6 +2041,7 @@ def step_stacked_expert_params(
     nesterov: bool,
     ns_steps: int,
     ns_coefficients: str = "keller_jordan",
+    deterministic_reductions: bool = False,
     batch_split_expert_ns: bool,
     base_lr_for: Callable,
     weight_decay_for: Callable,
@@ -1508,6 +2054,7 @@ def step_stacked_expert_params(
     hyperball_radius_for: Callable | None = None,
     normalize_hyperball_updates: bool = False,
     hyperball_eps: float = 1e-8,
+    row_shard_spec_for: Callable[[nn.Parameter], ExpertRowShardSpec | None] | None = None,
 ) -> None:
     """Orthogonalize all stacked MoE expert parameters.
 
@@ -1519,6 +2066,10 @@ def step_stacked_expert_params(
       pair independently via :func:`_step_split_stacked_expert_pair`.
     * Remaining stacked params not in ``split_expert_param_ids``: processed via
       :func:`_step_one_stacked_expert_param` (the pre-split historical path).
+
+    Row-sharded pairs (see :func:`expert_row_shard_spec`) always go through
+    :func:`_step_stacked_moe_megabatch`, including single-pair batches, because that
+    path owns the all-to-all redistribution.
 
     Args:
         stacked_params: All stacked ``[E, M, N]`` expert parameters managed by the
@@ -1536,6 +2087,7 @@ def step_stacked_expert_params(
         nesterov: Whether to use Nesterov momentum.
         ns_steps: Number of Newton-Schulz iterations.
         ns_coefficients: Newton-Schulz coefficient set in :data:`NS_COEFFICIENT_SETS`.
+        deterministic_reductions: Use deterministic quintic and Hyperball graphs for unsplit MuonH experts.
         batch_split_expert_ns: Whether to batch gate+up+down into one NS call
             (used by :func:`_step_split_stacked_expert_pair` when megabatching is off).
         base_lr_for: Callable ``(p) -> lr``.
@@ -1555,6 +2107,9 @@ def step_stacked_expert_params(
         normalize_hyperball_updates: Whether to normalize each orthogonalized
             update to its Hyperball radius before applying it.
         hyperball_eps: Positive denominator floor for Hyperball norms.
+        row_shard_spec_for: Optional lookup returning a parameter's row-shard group
+            (expert parallelism + expert FSDP). ``None`` (the default) supports only
+            expert-axis sharding and rejects any other layout.
     """
     context = _StackedExpertStepContext(
         optimizer_state=optimizer_state,
@@ -1565,6 +2120,7 @@ def step_stacked_expert_params(
         nesterov=nesterov,
         ns_steps=ns_steps,
         ns_coefficients=ns_coefficients,
+        deterministic_reductions=deterministic_reductions,
         batch_split_expert_ns=batch_split_expert_ns,
         profile_phases=profile_phases,
         base_lr_for=base_lr_for,
@@ -1576,18 +2132,22 @@ def step_stacked_expert_params(
         hyperball_radius_for=hyperball_radius_for,
         normalize_hyperball_updates=normalize_hyperball_updates,
         hyperball_eps=hyperball_eps,
+        row_shard_spec_for=row_shard_spec_for,
     )
 
     if moe_megabatches is not None:
         # Megabatch path: process groups of K pairs, one NS call per group.
         for batch in moe_megabatches:
-            if len(batch) == 1:
+            if len(batch) == 1 and _pairs_row_shard_spec(batch, context) is None:
                 _step_split_stacked_expert_pair(batch[0][0], batch[0][1], context)
             else:
                 _step_stacked_moe_megabatch(batch, context)
     elif split_expert_pairs:
         for gate_up_param, down_param in split_expert_pairs:
-            _step_split_stacked_expert_pair(gate_up_param, down_param, context)
+            if _pairs_row_shard_spec([(gate_up_param, down_param)], context) is None:
+                _step_split_stacked_expert_pair(gate_up_param, down_param, context)
+            else:
+                _step_stacked_moe_megabatch([(gate_up_param, down_param)], context)
 
     for p in stacked_params:
         if id(p) in split_expert_param_ids or p.grad is None:

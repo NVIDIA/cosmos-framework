@@ -290,12 +290,7 @@ def _write_flat_export(
     return {k.removeprefix("model.net."): v for k, v in tensors.items()}
 
 
-def test_no_ema_selects_the_regular_namespace_and_a_document_drives_the_metadata(tmp_path: Path) -> None:
-    _write_dcp(tmp_path / "dcp")
-    regular = _net_state(1)
-    base = tmp_path / "base"
-    _write_base_snapshot(base)
-    out = tmp_path / "out"
+def _full_model_document() -> dict[str, Any]:
     # the DCP carries the base's full tensor set, so the document must describe the base architecture (action + sound)
     document = json.loads(json.dumps(STUDENT_DOCUMENT))
     document["config"].update(
@@ -307,6 +302,49 @@ def test_no_ema_selects_the_regular_namespace_and_a_document_drives_the_metadata
             "video_temporal_causal": False,
         }
     )
+    return document
+
+
+@pytest.mark.parametrize("base_geometry", [None, True])
+@pytest.mark.parametrize(
+    "source",
+    [None, {}, {"generation_geometry_captions": False}, {"generation_geometry_captions": True}],
+    ids=["use-base", "unspecified", "disabled", "enabled"],
+)
+def test_dcp_geometry_captions_follow_the_selected_model_document(
+    tmp_path: Path, base_geometry: bool | None, source: dict[str, bool] | None
+) -> None:
+    from cosmos_framework.checkpoint.formats.diffusers import DiffusersSnapshot
+    from cosmos_framework.inference.loading.settings import published_inference_config
+
+    _write_dcp(tmp_path / "dcp")
+    base = tmp_path / "base"
+    _write_base_snapshot(base)
+    base_config = json.loads((base / "config.json").read_text())
+    base_config["per_view_captions"] = True
+    if base_geometry is not None:
+        base_config["generation_geometry_captions"] = base_geometry
+    (base / "config.json").write_text(json.dumps(base_config))
+
+    document = None if source is None else {**_full_model_document(), "per_view_captions": True, **source}
+    out = tmp_path / "out"
+    hf_snapshot.export_snapshot(
+        checkpoint_path=tmp_path / "dcp", base_snapshot=base, output=out, model_config=document, log=lambda *_: None
+    )
+    root = json.loads((out / "config.json").read_text())
+    view = published_inference_config(DiffusersSnapshot(out, root, {}, {}, {}))
+    expected = base_geometry if source is None else source.get("generation_geometry_captions")
+    assert view["per_view_captions"] is True
+    assert view.get("generation_geometry_captions") is expected
+
+
+def test_no_ema_selects_the_regular_namespace_and_a_document_drives_the_metadata(tmp_path: Path) -> None:
+    _write_dcp(tmp_path / "dcp")
+    regular = _net_state(1)
+    base = tmp_path / "base"
+    _write_base_snapshot(base)
+    out = tmp_path / "out"
+    document = _full_model_document()
     summary = hf_snapshot.export_snapshot(
         checkpoint_path=tmp_path / "dcp",
         base_snapshot=base,
@@ -468,14 +506,17 @@ def test_output_first_moe_experts_export_in_the_published_layout(tmp_path: Path)
     with safe_open(str(shard), framework="pt", device="cpu") as file:
         tensors = {name: file.get_tensor(name) for name in file.keys()}
     tensors.update({name: torch.zeros(shape, dtype=torch.bfloat16) for name, shape in published.items()})
+    bias_name = "layers.0.mlp_moe_gen.expert_bias"
+    bias = torch.tensor([0.010033, -0.026017], dtype=torch.float32)
+    tensors[bias_name] = torch.zeros_like(bias, dtype=torch.bfloat16)
     save_file(tensors, shard, {"format": "pt"})
-    index["weight_map"].update(dict.fromkeys(published, shard.name))
+    index["weight_map"].update(dict.fromkeys((*published, bias_name), shard.name))
     base_index.write_text(json.dumps(index))
     experts = {name: torch.randn(shape[0], shape[2], shape[1]) for name, shape in published.items()}  # output-first
     extra = {
         f"{namespace}.{_diffusers_to_net_key(name, 'transformer/x.safetensors')}": tensor
         for namespace in ("net", "net_ema")
-        for name, tensor in experts.items()
+        for name, tensor in {**experts, bias_name: bias}.items()
     }
     _write_dcp(tmp_path / "dcp", extra=extra)
 
@@ -486,6 +527,7 @@ def test_output_first_moe_experts_export_in_the_published_layout(tmp_path: Path)
     for name, tensor in experts.items():
         assert exported[name].shape == published[name]
         assert torch.equal(exported[name], tensor.mT.to(torch.bfloat16))
+    torch.testing.assert_close(exported[bias_name], bias, rtol=0, atol=0)
 
 
 def test_a_vision_tower_equal_to_the_base_vision_encoder_is_exported_from_the_copied_encoder(tmp_path: Path) -> None:

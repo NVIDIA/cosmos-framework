@@ -55,7 +55,7 @@ def completed_case_counts(
 
 def evaluation_identity(config, manifest: LiberoTrialManifest) -> dict:
     """Test-tool identity for explicit trials, independent of training validation state."""
-    from cosmos_framework.utils.lazy_config import instantiate
+    from cosmos_framework.configs.core import instantiate
 
     recipe = instantiate(config.environment.config)
     return {

@@ -126,9 +126,10 @@ model.config.lbl.method=global
 
 Keep the chosen weighted-CE exponent, GAS and auxiliary configuration identical
 when comparing runs. Logical packs per optimizer update are
-`(WORLD_SIZE / CP) * packs_per_batch * GAS`. FSDP reduction precision and optional
-fixed-order expert summation affect numerical variability; neither promises
-bitwise equivalence between different topologies.
+`(WORLD_SIZE / CP) * packs_per_batch * GAS`. FSDP reduction precision affects
+numerical variability, and grouped-MM experts always sum each token's top-k outputs
+in a fixed order in FP32; neither promises bitwise equivalence between different
+topologies.
 
 Both train and validation schedules must name the same CP/logical-DP topology.
 As in CP1, the default `trainer.prefetch_validation=False` repeats the same fixed

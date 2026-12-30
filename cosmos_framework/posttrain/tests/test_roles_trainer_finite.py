@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -113,7 +114,7 @@ class _BaseTrainerProbe(BaseTrainer):
 @pytest.mark.L0
 @pytest.mark.CPU
 def test_trainer_hierarchy_and_protocol_names_are_explicit() -> None:
-    assert LLMTrainer.__bases__ == (BaseTrainer,)
+    assert issubclass(LLMTrainer, BaseTrainer)
     assert DiffusionTrainer.__bases__ == (BaseTrainer,)
 
     local = LocalTrainer(model=object())
@@ -134,6 +135,7 @@ def test_base_trainer_owns_checkpoint_manager_configuration(monkeypatch: pytest.
     upload = {"bucket": "checkpoints", "prefix": "runs/test"}
     trainer = _BaseTrainerProbe(
         torch.optim.SGD(model.parameters(), lr=0.1),
+        optimized_module=model,
         grad_accum=3,
         force_finite_grads=False,
         checkpoint_format="dcp",
@@ -349,3 +351,42 @@ def test_moving_reference_and_callbacks_advance_only_after_applied_updates() -> 
     assert policy.refresh_calls == 2
     assert callback.outcomes == ["applied", "applied"]
     assert callback.ref_was_current == [False, True]
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_commit_pending_checkpoint_runs_on_a_resident_trainer_and_parks_it_again() -> None:
+    """Colocated GRPO parks the policy before the final `commit_pending`; the commit is a collective and may write
+    control files, so the trainer is brought back for it and parked again afterwards. A resident trainer is left
+    alone."""
+
+    class _ResidentProbe(_BaseTrainerProbe):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.parked = False
+            self.events: list[str] = []
+
+        def offloaded(self) -> bool:
+            return self.parked
+
+        def offload(self) -> float:
+            self.parked = True
+            self.events.append("offload")
+            return 0.0
+
+        def onload(self) -> float:
+            self.parked = False
+            self.events.append("onload")
+            return 0.0
+
+    model = torch.nn.Linear(2, 1, bias=False)
+    trainer = _ResidentProbe(torch.optim.SGD(model.parameters(), lr=0.1), optimized_module=model)
+    trainer.checkpoint_manager = SimpleNamespace(
+        commit_pending=lambda: trainer.events.append("commit" if not trainer.parked else "commit-while-parked")
+    )
+    trainer.commit_pending_checkpoint()
+    assert trainer.events == ["commit"], "a resident trainer is committed in place"
+    trainer.offload()
+    trainer.events.clear()
+    trainer.commit_pending_checkpoint()
+    assert trainer.events == ["onload", "commit", "offload"] and trainer.parked

@@ -74,10 +74,9 @@ Install cosmos-framework once, following the [shared setup guide](https://github
 ```bash
 export PATH="$HOME/.local/bin:$PATH"
 sudo apt-get update && sudo apt-get install -y ffmpeg git git-lfs
-command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
-export PATH="$HOME/.local/bin:$PATH"
-
 cd /absolute/path/to/cosmos-framework    # the checkout that contains this skill
+# Reuse uvx or verify the pinned uv installer before running it.
+bash .agents/skills/cosmos3-edge-worker-safety/scripts/run_subset.sh ensure_uvx
 uvx --from uv==0.11.29 uv sync --all-extras --group=cu130-train    # r575: --group=cu128-train
 ```
 

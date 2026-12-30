@@ -68,7 +68,7 @@ def dump_resolved(config: Any, out: str, *, provenance: bool = False) -> None:
     The stamp is ``<out>/provenance.<attempt_ts>.json`` plus the same mapping under the YAML's
     top-level ``provenance`` key (see ``utils/provenance.py``); it is best effort and never raises.
     """
-    from cosmos_framework.utils.lazy_config import LazyConfig
+    from cosmos_framework.configs.core.lazy import LazyConfig
 
     if int(os.environ.get("RANK", 0)) == 0:
         os.makedirs(out, exist_ok=True)
@@ -101,8 +101,8 @@ def _artifact_remedies(run_dir: str, committed: list[str]) -> str:
     return (
         "Model-only artifacts are not exact-resume sources. Either "
         f"continue from the artifact as a NEW run under a new job.name (rl.init_from={artifact}, its pool "
-        f"advanced by the exact consumed-source count for {run_dir} "
-        "before restart, with fresh optimizer state), or pass rl.resume=off "
+        f"sliced by `examples/rlvr_mm/tools/pool_offset.py slice-run --run-dir {run_dir} --local-steps <steps "
+        "completed> [--consumed <exact prompt draws>]`, optimizer state starts fresh), or pass rl.resume=off "
         "explicitly to mint a fresh attempt directory beside this one and start from step 0 on purpose. Save a "
         "full component plan when exact resume across requeues is required."
     )

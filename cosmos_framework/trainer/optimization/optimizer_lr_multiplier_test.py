@@ -9,13 +9,16 @@ Run with:
 """
 
 import collections
+from pathlib import Path
 from typing import Any
 
 import pytest
 import torch
+import torch.distributed.checkpoint as dcp
 import torch.nn as nn
 
 from cosmos_framework.trainer.optimization import optimizer_factory as optimizer_module
+from cosmos_framework.trainer.optimization.adamh import AdamH
 from cosmos_framework.trainer.optimization.optimizer_factory import (
     _DEFAULT_WEIGHT_DECAY_BY_OPTIMIZER,
     LRSchedulersContainer,
@@ -426,6 +429,47 @@ class TestLRSchedulersContainer:
         assert new_scheduler.schedulers[0].last_epoch == old_scheduler.schedulers[0].last_epoch
         assert new_scheduler.schedulers[0].base_lrs == [0.1, 0.1]
         assert new_scheduler.schedulers[0].get_last_lr() == [0.1, 0.1]
+
+    @pytest.mark.parametrize("resume_lr", [0.1, 0.2])
+    def test_dcp_resume_keeps_configured_tensor_and_float_lrs(self, tmp_path: Path, resume_lr: float) -> None:
+        """Reloading scheduler progress must not overwrite the current run's base learning rates."""
+
+        def build(lr: float) -> tuple[OptimizersContainer, LRSchedulersContainer]:
+            model = nn.Sequential(nn.Linear(2, 2, bias=False), nn.Linear(2, 2, bias=False))
+            # Use a CPU tensor LR to exercise the same in-place load as Dion's CUDA scalar.
+            tensor_lr = torch.tensor(lr)  # []
+            optimizers = OptimizersContainer.from_optimizers(
+                model, [torch.optim.AdamW(model[0].parameters(), lr=tensor_lr), AdamH(model[1].parameters(), lr=2 * lr)]
+            )
+            schedulers = LRSchedulersContainer(
+                optimizers,
+                "wsd",
+                warm_up_steps=0,
+                total_steps=4,
+                decay_steps=4,
+                decay_type="linear",
+                f_start=1.0,
+                f_max=1.0,
+                f_min=0.0,
+            )
+            return optimizers, schedulers
+
+        optimizers, schedulers = build(0.1)
+        for parameter in optimizers.model.parameters():
+            parameter.grad = torch.ones_like(parameter)  # [2,2]
+        optimizers.step()
+        schedulers.step()
+        dcp.save({"optim": optimizers, "scheduler": schedulers}, checkpoint_id=tmp_path, no_dist=True)
+
+        restored, restored_scheduler = build(resume_lr)
+        # A second load catches aliasing introduced by the first restore.
+        for _ in range(2):
+            dcp.load({"optim": restored, "scheduler": restored_scheduler}, checkpoint_id=tmp_path, no_dist=True)
+            groups = _all_param_groups(restored)
+            assert [float(group["lr"]) for group in groups] == pytest.approx([resume_lr * 0.75, 2 * resume_lr * 0.75])
+            restored.step()
+            restored_scheduler.step()
+            assert [float(group["lr"]) for group in groups] == pytest.approx([resume_lr * 0.5, 2 * resume_lr * 0.5])
 
     def test_scheduler_migrates_changed_base_lrs_when_group_count_is_unchanged(self) -> None:
         """Equal group counts must not restore checkpoint LRs onto different current groups."""

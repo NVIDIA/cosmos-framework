@@ -12,6 +12,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -25,9 +26,10 @@ from cosmos_framework.posttrain.algorithm.annotators.advantage import (
     GROUP_REWARD_SPREAD,
     distributed_group_relative,
 )
-from cosmos_framework.posttrain.config.rl import VideoRewardConfig
+from cosmos_framework.posttrain.config.rl import RewardRequestSchedulingConfig, VideoRewardConfig
 from cosmos_framework.posttrain.roles.reward import RewardWorker
 from cosmos_framework.posttrain.roles.reward.video import (
+    REMOTE_TRANSPORT_IDENTITY_KEYS,
     HTTPVideoRewardClient,
     VideoRewardError,
     VideoRewardProvider,
@@ -35,6 +37,7 @@ from cosmos_framework.posttrain.roles.reward.video import (
     VideoRewardResult,
     _HTTPResponse,
     build_video_reward_provider,
+    reward_scoring_identity,
 )
 from cosmos_framework.posttrain.schema import (
     WFM_CONDITIONING_KEY,
@@ -144,6 +147,11 @@ def test_video_reward_provider_returns_bound_result_and_typed_diagnostics() -> N
     assert provider.is_remote is True
     assert provider.semantic_identity["adapter"] == "decoded_video_v1"
     assert provider.semantic_identity["provider_revision"] == "dance-grpo-2026-08"
+    # Continuation binds the scoring contract; transport bounds stay out of it.
+    scoring = reward_scoring_identity(provider)
+    assert set(REMOTE_TRANSPORT_IDENTITY_KEYS) <= set(provider.semantic_identity)
+    assert set(scoring) == set(provider.semantic_identity) - set(REMOTE_TRANSPORT_IDENTITY_KEYS)
+    assert scoring["scale"] == 2.0
     worker.score_with_provider_report([trajectory])
     report = worker.provider_report()
     metrics = finalize_metric_report(report.metrics)
@@ -223,6 +231,244 @@ def test_video_reward_failure_leaves_singleton_worker_input_unmodified() -> None
     assert client_error.value.category == "transport"
 
 
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_concurrent_video_uses_native_multiframe_protocol_and_isolated_clients(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Exercise the real enqueue/pull state machine with an in-process HTTP boundary."""
+    monkeypatch.setenv("REMOTE_REWARD_ENQUEUE_URL", "https://reward/enqueue")
+    monkeypatch.setenv("REMOTE_REWARD_FETCH_URL", "https://reward/pull")
+    monkeypatch.setenv("REMOTE_REWARD_TOKEN", "test-secret")
+    config = _config(
+        request_scheduling=RewardRequestSchedulingConfig(max_concurrency=2),
+        video_fps=24.0,
+        spool_dir=str(tmp_path),
+        reward_clip_max=10.0,
+    )
+    caller = threading.get_ident()
+    decode_threads: list[int] = []
+    transport_threads: list[int] = []
+    completion_order: list[int] = []
+    payloads: list[Path] = []
+    second_finished = threading.Event()
+    lock = threading.Lock()
+    active = peak = 0
+
+    class Decoder:
+        output_range: str = "neg_one_to_one"
+
+        def __call__(self, latents: list[torch.Tensor]) -> torch.Tensor:  # [1,C,T,H,W] -> [1,3,T,H,W]
+            decode_threads.append(threading.get_ident())
+            assert not torch.is_grad_enabled()
+            return (latents[0].mean() / 10).expand(1, 3, 2, 2, 2).clone()  # [1,3,T,H,W]
+
+    class Client(HTTPVideoRewardClient):
+        def __init__(self, index: int) -> None:
+            super().__init__(config)
+            self.index = index
+            self.enqueues = 0
+            self.pulls = 0
+
+        def score(self, request: VideoRewardRequest, *, deadline_monotonic: float) -> VideoRewardResult:
+            nonlocal active, peak
+            assert request.sample_id == f"sample-r{self.index}"
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                return super().score(request, deadline_monotonic=deadline_monotonic)
+            finally:
+                with lock:
+                    active -= 1
+                    completion_order.append(self.index)
+                if self.index == 1:
+                    second_finished.set()
+
+        def _post(
+            self,
+            url: str,
+            *,
+            payload: bytes | Path,
+            content_type: str,
+            deadline_monotonic: float,
+            headers: dict[str, str] | None = None,
+        ) -> _HTTPResponse:
+            assert deadline_monotonic > time.monotonic()
+            transport_threads.append(threading.get_ident())
+            if url.endswith("enqueue"):
+                self.enqueues += 1
+                assert content_type == "application/octet-stream"
+                assert isinstance(payload, Path)
+                payloads.append(payload)
+                metadata_raw, media_raw = payload.read_bytes().split(b"\n", 1)
+                assert json.loads(metadata_raw) == {
+                    "media_type": "video",
+                    "prompts": ["a dancer"],
+                    "reward_fn": {"dance_grpo": 1.0},
+                    "video_infos": [{"video_fps": 24.0}],
+                }
+                media = np.load(io.BytesIO(media_raw), allow_pickle=False)  # [1,3,T,H,W]
+                assert media.shape == (1, 3, 2, 2, 2)
+                assert media.dtype == np.uint8
+                return _HTTPResponse(200, json.dumps({"uuid": f"service-{self.index}"}).encode())
+            assert content_type == "application/x-www-form-urlencoded"
+            assert payload == f"uuid=service-{self.index}&type=dance_grpo".encode()
+            assert headers == {}
+            self.pulls += 1
+            if self.index == 0:
+                assert second_finished.wait(timeout=2.0)
+                if self.pulls == 1:
+                    return _HTTPResponse(503, b"unavailable")
+                if self.pulls == 2:
+                    return _HTTPResponse(202, b'{"uuid":"service-0","status":"pending"}')
+            return _HTTPResponse(200, json.dumps({"scores": {"overall_reward": [self.index + 0.5]}}).encode())
+
+    clients: list[Client] = []
+
+    def factory() -> HTTPVideoRewardClient:
+        assert threading.get_ident() == caller
+        client = Client(len(clients))
+        clients.append(client)
+        return client
+
+    serial_client = _SuccessClient(-1.0)
+    provider = build_video_reward_provider(config, serial_client, Decoder(), run_id="run-a", client_factory=factory)
+    trajectories = [_trajectory(index) for index in range(6)]
+    worker = RewardWorker([provider], training_group_size=len(trajectories))
+    worker.score_with_provider_report(trajectories)
+    metrics = finalize_metric_report(worker.provider_report().metrics)
+
+    assert [trajectory.final_reward for trajectory in trajectories] == [index + 0.5 for index in range(6)]
+    assert len(clients) == len(trajectories)
+    assert all(client.enqueues == 1 for client in clients)
+    assert [client.poll_attempts for client in clients] == [2, 1, 1, 1, 1, 1]
+    assert [client.transport_retries for client in clients] == [1, 0, 0, 0, 0, 0]
+    assert metrics["train/reward_provider/dance_grpo/poll_attempts"] == 7
+    assert metrics["train/reward_provider/dance_grpo/transport_retries"] == 1
+    assert completion_order.index(1) < completion_order.index(0)
+    assert peak == 2 and active == 0
+    assert decode_threads == [caller] * len(trajectories)
+    assert transport_threads and all(thread != caller for thread in transport_threads)
+    assert serial_client.requests == []
+    assert len(payloads) == len(trajectories) and all(not payload.exists() for payload in payloads)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_serial_video_keeps_injected_client_on_caller_and_does_not_call_factory() -> None:
+    caller = threading.get_ident()
+
+    class Client(_SuccessClient):
+        def score(self, request: VideoRewardRequest, *, deadline_monotonic: float) -> VideoRewardResult:
+            assert threading.get_ident() == caller
+            return super().score(request, deadline_monotonic=deadline_monotonic)
+
+    def unused_factory() -> Client:
+        raise AssertionError("serial execution must use the injected client")
+
+    client = Client(1.25)
+    provider = build_video_reward_provider(_config(), client, _decoder, run_id="run-a", client_factory=unused_factory)
+    trajectory = _trajectory()
+    RewardWorker([provider], training_group_size=1).score([trajectory])
+    assert trajectory.final_reward == client.score_value
+    assert len(client.requests) == 1
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_video_parallel_requires_explicit_factory_and_rejects_shared_client() -> None:
+    config = _config(request_scheduling=RewardRequestSchedulingConfig(max_concurrency=2))
+    client = _SuccessClient(1.0)
+    with pytest.raises(ValueError, match="explicit per-request client_factory"):
+        build_video_reward_provider(config, client, _decoder, run_id="run-a")
+    with pytest.raises(TypeError, match="must be callable"):
+        build_video_reward_provider(config, client, _decoder, run_id="run-a", client_factory=object())  # type: ignore[arg-type]
+    provider = build_video_reward_provider(config, client, _decoder, run_id="run-a", client_factory=lambda: client)
+    trajectory = _trajectory()
+    worker = RewardWorker([provider], training_group_size=1)
+    with pytest.raises(ValueError, match="reused an active or serial client"):
+        worker.score_with_provider_report([trajectory])
+    assert trajectory.transitions[-1].reward is None
+    assert client.requests == []
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_concurrent_video_failure_settles_requests_before_atomic_worker_failure() -> None:
+    config = _config(request_scheduling=RewardRequestSchedulingConfig(max_concurrency=2))
+    second_started = threading.Event()
+    first_settled = threading.Event()
+    clients: list[_SuccessClient] = []
+
+    class Client(_SuccessClient):
+        def __init__(self, index: int) -> None:
+            super().__init__(float(index))
+            self.index = index
+
+        def score(self, request: VideoRewardRequest, *, deadline_monotonic: float) -> VideoRewardResult:
+            if self.index == 0:
+                assert second_started.wait(timeout=2.0)
+                try:
+                    return super().score(request, deadline_monotonic=deadline_monotonic)
+                finally:
+                    first_settled.set()
+            second_started.set()
+            raise VideoRewardError("protocol", "candidate failed")
+
+    def factory() -> Client:
+        client = Client(len(clients))
+        clients.append(client)
+        return client
+
+    provider = build_video_reward_provider(
+        config, _SuccessClient(0.0), _decoder, run_id="run-a", client_factory=factory
+    )
+    trajectories = [_trajectory(index) for index in range(2)]
+    worker = RewardWorker([provider], training_group_size=len(trajectories))
+    with pytest.raises(VideoRewardError, match="candidate failed"):
+        worker.score_with_provider_report(trajectories)
+    assert first_settled.is_set()
+    assert len(clients) == 2
+    assert all(trajectory.transitions[-1].reward is None for trajectory in trajectories)
+    assert all(trajectory.transitions[-1].advantage is None for trajectory in trajectories)
+    with pytest.raises(RuntimeError, match="score_with_provider_report must succeed"):
+        worker.provider_report()
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_video_scheduler_timeout_is_a_reward_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cosmos_framework.posttrain.roles.reward import video
+
+    def expired(*_args: Any, **_kwargs: Any) -> object:
+        raise video.RequestDeadlineExceeded("test deadline")
+
+    monkeypatch.setattr(video.RequestScheduler, "run", expired)
+    provider = build_video_reward_provider(_config(), _SuccessClient(1.0), _decoder, run_id="run-a")
+    with pytest.raises(VideoRewardError, match="absolute deadline") as caught:
+        RewardWorker([provider], training_group_size=1).score([_trajectory()])
+    assert caught.value.category == "timeout"
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_video_scheduling_changes_bound_semantic_identity() -> None:
+    serial = build_video_reward_provider(_config(), _SuccessClient(1.0), _decoder, run_id="run-a")
+    concurrent = build_video_reward_provider(
+        _config(request_scheduling=RewardRequestSchedulingConfig(max_concurrency=2)),
+        _SuccessClient(1.0),
+        _decoder,
+        run_id="run-a",
+        client_factory=lambda: _SuccessClient(1.0),
+    )
+    assert serial.semantic_identity["request_scheduling"] == {"max_concurrency": 1}
+    assert concurrent.semantic_identity["request_scheduling"] == {"max_concurrency": 2}
+    assert serial.identity_hash != concurrent.identity_hash
+    # Concurrency bounds execution, not scores, so continuation compatibility ignores it.
+    assert reward_scoring_identity(serial) == reward_scoring_identity(concurrent)
+
+
 def _http_client(monkeypatch: pytest.MonkeyPatch, **overrides: object) -> HTTPVideoRewardClient:
     monkeypatch.setenv("REMOTE_REWARD_ENQUEUE_URL", "https://reward/enqueue")
     monkeypatch.setenv("REMOTE_REWARD_FETCH_URL", "https://reward/pull")
@@ -291,6 +537,48 @@ def test_http_video_reward_post_success_recovers_exact_status_and_body(monkeypat
 
 @pytest.mark.L0
 @pytest.mark.CPU
+@pytest.mark.serial
+def test_http_reward_ignores_ambient_curl_retries(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # A user curl config must not bypass the Python adapter's POST-retry policy.
+    (tmp_path / ".curlrc").write_text("retry = 1\nretry-delay = 1\n", encoding="utf-8")
+    monkeypatch.setenv("CURL_HOME", str(tmp_path))
+    received: list[bytes] = []
+
+    class _RetryHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            received.append(self.rfile.read(int(self.headers["Content-Length"])))
+            status = 503 if len(received) == 1 else 200
+            self.send_response(status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RetryHandler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    client = _http_client(monkeypatch)
+    try:
+        response = client._post(
+            f"http://127.0.0.1:{server.server_port}/enqueue",
+            payload=b"must-not-replay",
+            content_type="application/octet-stream",
+            deadline_monotonic=time.monotonic() + 5.0,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=1.0)
+
+    assert received == [b"must-not-replay"]
+    assert response.status_code == 503
+    assert client.transport_retries == 0
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
 def test_http_video_reward_uses_private_scrubbed_streaming_curl_config(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -308,7 +596,7 @@ def test_http_video_reward_uses_private_scrubbed_streaming_curl_config(
         timeout: float,
     ) -> subprocess.CompletedProcess[bytes]:
         del check, capture_output, timeout
-        config_path = Path(args[2])
+        config_path = Path(args[3])
         config = config_path.read_text(encoding="utf-8")
         config_paths.append(config_path)
         config_modes.append(stat.S_IMODE(config_path.stat().st_mode))

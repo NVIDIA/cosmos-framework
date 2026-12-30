@@ -29,11 +29,17 @@ from cosmos_framework.checkpoint.formats.huggingface import (
 )
 from cosmos_framework.checkpoint.formats.safetensors_loader_test import _StubConfig, _StubModel
 
-_REPO_ROOT = Path(__file__).resolve().parents[4]
+_PACKAGE_DIR = Path(__file__).resolve().parents[2]
+_REPO_ROOT = next(
+    (p for p in _PACKAGE_DIR.parents if (p / ".git").exists()),
+    _PACKAGE_DIR.parents[2]
+    if _PACKAGE_DIR.parent.name == "cosmos3" and len(_PACKAGE_DIR.parents) > 2
+    else _PACKAGE_DIR.parent,
+)
 
 # Canonical converter output: its key list is the authoritative target set
 # (identical to Cosmos3EdgeForConditionalGeneration.state_dict().keys()).
-_CANONICAL_VLM_FILE = _REPO_ROOT / "examples" / "checkpoints" / "Cosmos3-Edge-Reasoner-VLM" / "model.safetensors"
+_CANONICAL_VLM_FILE = _REPO_ROOT / "examples" / "checkpoints" / "Cosmos3-Edge-VLM" / "model.safetensors"
 
 
 def _find_local_edge_snapshot() -> str | None:
@@ -157,7 +163,7 @@ def test_edge_index_remap_miniature_manifest_bijection():
 @pytest.mark.CPU
 def test_edge_index_remap_full_root_index_bijection_onto_canonical():
     """Map ALL reasoner root-index keys of the real snapshot and assert an exact
-    bijection onto the canonical Cosmos3-Edge-Reasoner-VLM key list (the 28
+    bijection onto the canonical VLM key list (the 28
     gen-only k_norm_und_for_gen keys are skipped by detection)."""
     snapshot = _find_local_edge_snapshot()
     if snapshot is None:

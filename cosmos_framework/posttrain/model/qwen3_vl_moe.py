@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 """Native Qwen3-VL-MoE policy differences.
 
-Shared Qwen3-VL construction, forward compatibility, and weight semantics live in
-``model/qwen3_vl.py``. This module owns the sparse-MoE batch adaptation, the routing-replay
+Shared Qwen3-VL construction, mask/config compatibility, and weight semantics live in
+``model/qwen3_vl.py``; the one-vision-call backbone forward is the framework's
+``install_single_vision_forward``. This module owns the sparse-MoE batch adaptation, the routing-replay
 capability (``ForwardReplayPolicy``: pin the per-token top-k expert selection of every adapted block
 to the routing the policy batch carries) and the MoE forward-noise tolerance (``ForwardNoisePolicy``).
 
@@ -86,8 +87,8 @@ def override_qwen3_vl_moe_for_padded_batches(net: nn.Module) -> int:
             # The LBL metadata is kept only for an objective that asked for it (`set_lbl_collection`, the
             # SFT load-balancing term) and only by the REAL forward: non-reentrant activation checkpointing
             # re-runs this forward inside backward, after the objective has popped the stash, and a
-            # re-stash would pin that layer's recomputed graph for the rest of the backward (the same
-            # rule `cosmos3/utils/monkey_patch.py`'s patched block follows). OPD never asks, so its
+            # re-stash would pin that layer's recomputed graph for the rest of the backward (the hazard the
+            # framework's HF MoE block documents in `cosmos_framework/model/reasoner/adapters.py`). OPD never asks, so its
             # path stays byte-identical: nothing is stashed across optimizer steps.
             if getattr(self, "_posttrain_collect_lbl", False) and not _in_autograd_backward():
                 self._posttrain_lbl_metadata = metadata
@@ -200,6 +201,20 @@ class Qwen3VLMoePolicy(Qwen3VLPolicy):
         super().__init__(net, "qwen3_vl_moe")
         self._replay_pinned = False
         self._replay_pinned_extent = (0, 0)  # (unpadded token rows, blocks) of the current pin
+
+    def validate_sample_mean_ppo_projection(self) -> None:
+        """Reject the measured BF16 compact-projection mismatch on the 30B layout."""
+        text = self.net.config.text_config
+        if (text.hidden_size, text.num_hidden_layers, text.num_experts) != (2048, 48, 128):
+            return
+        weight = self.net.lm_head.weight
+        device = weight.device.type
+        dtype = torch.get_autocast_dtype(device) if torch.is_autocast_enabled(device) else weight.dtype
+        if dtype == torch.bfloat16:
+            raise NotImplementedError(
+                "Native Qwen3-VL-MoE 30B BF16 Agent-PPO sample_mean has no qualified tiled or fused "
+                "projection. Unset POSTTRAIN_POLICY_PROJECTION to use dense vocabulary logits at kept positions."
+            )
 
     def _adapted_blocks(self) -> list[nn.Module]:
         from cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe import (

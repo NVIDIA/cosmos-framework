@@ -1,0 +1,26 @@
+{
+  "vllm/config/vllm.py": {
+    "original_sha256": "956b812e5a719bcbfa3a3958801361b38b9c928c96b8c073311bbb96376dfb7a",
+    "patched_sha256": "927427e642db4696aefa8603e16b460a039022e952f50a1a8017da98bb7bcf40"
+  },
+  "vllm/distributed/kv_transfer/kv_connector/v1/base.py": {
+    "original_sha256": "97af64220475c6c9e8273438d7b5138b105ebe6944beb783facb36a3bb76f31b",
+    "patched_sha256": "de66483354f15cf7401513e6321222a887b022deae16b765e9dbfcb461986ac3"
+  },
+  "vllm/v1/core/sched/scheduler.py": {
+    "original_sha256": "b38e670dee997a5ec7621abcd67935d0960843027bbeade155781f0fd1d52236",
+    "patched_sha256": "25ba7b328de0b056e1cd7f7252abe045d63dd9713da971c02d04257ac5a9ec13"
+  },
+  "vllm/v1/kv_offload/cpu/gpu_worker.py": {
+    "original_sha256": "c10d4fc17bc46ed0a2f557203f4eb63c0332da0af0c619a2f0b904bae5ea5037",
+    "patched_sha256": "329dc63a84529875b1622b9a17cac8b8146ac32a810e435e3de2885f0f33d5b8"
+  },
+  "vllm/v1/kv_offload/cpu/shared_offload_region.py": {
+    "original_sha256": "d5006fca1aadc9627c20c53fcac7620f95f3d690a45bc8600bbcd3c5aebe4d6b",
+    "patched_sha256": "46b61d70e9823d7f2ff0edc5a28997b717a0539a1d1b24f7907648cf9aecfd4c"
+  },
+  "vllm/v1/engine/core.py": {
+    "original_sha256": "46445c70687c065743202ef078aaa1e21a0c8fddf74e5bdbb9f6db5c8fc4333f",
+    "patched_sha256": "51932ccb67dd17a5881b7304cfd6d5c4469dcffe06ab61ccbf8c74e58e735461"
+  }
+}

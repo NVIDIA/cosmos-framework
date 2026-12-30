@@ -9,7 +9,11 @@ from collections import defaultdict
 
 import torch
 import torch.distributed as dist
-import wandb
+
+try:
+    import wandb
+except ImportError:
+    wandb = None  # type: ignore[assignment]
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor
 
@@ -299,6 +303,8 @@ class GradClip(Callback):
       error_if_nonfinite: if True, raise before clipping or optimizer update
         whenever the global gradient norm is NaN/Inf. Takes precedence over
         ``force_finite``.
+      release_cuda_cache_before_first_step: release unused allocator blocks once after the first backward,
+        before NCCL may lazily allocate the clipping communicator. Live tensors and clipping math are unchanged.
       track_per_modality: if True, route stats into image/video buckets via
         ``model.is_image_batch(data_batch)``. If False, accumulate into a
         single un-bucketed log group.
@@ -310,11 +316,14 @@ class GradClip(Callback):
         force_finite: bool = True,
         error_if_nonfinite: bool = False,
         track_per_modality: bool = False,
-    ):
+        release_cuda_cache_before_first_step: bool = False,
+    ) -> None:
         self.clip_norm = clip_norm
         self.force_finite = force_finite
         self.error_if_nonfinite = error_if_nonfinite
         self.track_per_modality = track_per_modality
+        self.release_cuda_cache_before_first_step: bool = release_cuda_cache_before_first_step
+        self._first_step_cache_released: bool = False
 
         # Outer key: modality bucket name. For VLM we use a single bucket "" so
         # wandb keys are short (`clip_grad_norm/{mesh}`); for VFM the bucket is
@@ -411,6 +420,13 @@ class GradClip(Callback):
         if not grouped_params:
             return
 
+        if self.release_cuda_cache_before_first_step and not self._first_step_cache_released:
+            # NCCL allocates outside PyTorch's caching allocator. The first long-context backward can leave
+            # almost all free device memory in that cache before clipping initializes its communicator.
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            self._first_step_cache_released = True
+
         # 4. Compute per-mesh L2 norms (from the local DTensor shards, all-reduced
         #    over their sharded mesh dims) and combine them into the single global norm that will
         #    rescale every mesh group.
@@ -487,5 +503,5 @@ class GradClip(Callback):
                 log_dict[key] = avg
                 if mesh_str == "global":
                     log.info(f"{key}: {avg:.5f} (iteration {iteration})")
-        if wandb.run:
+        if wandb is not None and wandb.run:
             wandb.log(log_dict, step=iteration)

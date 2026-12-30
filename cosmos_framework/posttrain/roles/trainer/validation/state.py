@@ -83,6 +83,19 @@ class ValidationState:
                 raise RuntimeError("trainer checkpoint validation state has an unsupported schema")
             restored_identity = self._normalizer(restored["identity"])
             if not self._identity_equal(restored_identity, normalized):
+                previous = restored_identity.get("rollout_semantics")
+                current = normalized.get("rollout_semantics")
+                if (
+                    isinstance(previous, dict)
+                    and isinstance(current, dict)
+                    and previous.get("backend") == "vllm"
+                    and current.get("backend") == "agent-serving"
+                ):
+                    raise RuntimeError(
+                        "trainer checkpoint validation identity differs: its held-out journal was collected by "
+                        "in-process vLLM. Resume the original run with that implementation, or start a new served "
+                        "run from the exported model weights with a fresh validation journal."
+                    )
                 differing = sorted(
                     key
                     for key in set(normalized) | set(restored_identity)

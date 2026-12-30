@@ -5,7 +5,7 @@ Default assets live on GCS (S3 API):
 - Checkpoint: `s3://bucket/lidar/tokenizer/checkpoints/ckpt.pt`
 - Latent stats: `s3://bucket/lidar/tokenizer/latent_stats.pt`
 - Samples: `s3://bucket/lidar/data`
-- Credential: `credentials/gcp_checkpoint.secret`
+- Credential: `credentials/<credential>.secret`
 
 The data root follows the LidarGEN layout:
 

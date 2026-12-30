@@ -352,6 +352,58 @@ def test_the_tri_sensor_batch_places_a_measured_lidar_prefix_as_camera_lidar_doe
         )
 
 
+def test_measured_front_scan_times_fill_the_front_rows_beside_the_corners_and_must_match_the_scan_ids() -> None:
+    from cosmos_framework.datasets.generator.multiview.surround_radar import (
+        ScanTimeReferenceMismatch,
+        SurroundSensorClip,
+    )
+
+    corner = SurroundSensorClip(
+        name="radar_corner_front_left",
+        slot=1,
+        radar_grid=torch.ones(6, 2, 4, 4),
+        map_grid=torch.ones(6, 2, 4, 4),
+        frame_ids=torch.tensor([45, 47]),
+        scan_seconds=torch.tensor([0.0, 2.0 / 30.0]),
+        true_ambiguity=torch.full((2,), 30.0),
+        model_ambiguity=torch.full((2,), 21.0),
+        ego_velocity=torch.zeros(2, 3),
+    )
+    kwargs: dict[str, Any] = dict(
+        camera_control=_controls(2),
+        radar_control=torch.rand(6, 3, 4, 4),
+        radar_frame_ids=torch.tensor(
+            [46, 48, 49]
+        ),  # the front's first scan trails the window start (45) by 1.25 frames
+        radar_doppler_ambiguity=torch.full((3,), 12.5),
+        surround_clips=[corner],
+        radar_sensors=["radar_corner_front_left", "radar_front_center"],
+        first_camera_frame_id=45.0,
+        num_camera_frames=5,
+        camera_height=8,
+        camera_width=8,
+        camera_fps=30.0,
+        prompt_key="caption",
+        prompt="A car.",
+        negative_prompt=None,
+        device="cpu",
+    )
+    front = torch.tensor([1.25, 3.1, 4.4]) / 30.0  # fractional positions 46.25, 48.1, 49.4 -> ids 46, 48, 49
+    batch = joint.build_joint_cam_radar_batch(front_scan_seconds=front, **kwargs)
+    rows = batch["radar_scan_seconds"]
+    assert isinstance(rows, list) and len(rows) == 4
+    assert torch.equal(rows[0], corner.scan_seconds) and torch.equal(rows[1], corner.scan_seconds)  # the corner first
+    assert torch.equal(rows[2], front) and torch.equal(rows[3], front)  # then the front's map and target
+    # Without them the front keeps its grid placement (None rows), as before.
+    grid = joint.build_joint_cam_radar_batch(**{**kwargs, "first_camera_frame_id": None})
+    assert grid["radar_scan_seconds"][2] is None and grid["radar_scan_seconds"][3] is None  # type: ignore[index]
+    # A time that rounds onto another camera frame than the scan's id is refused (the whole request, not just radar).
+    with pytest.raises(ScanTimeReferenceMismatch, match="radar_front_center"):
+        joint.build_joint_cam_radar_batch(front_scan_seconds=front + 2.0 / 30.0, **kwargs)
+    with pytest.raises(ValueError, match="first_camera_frame_id"):
+        joint.build_joint_cam_radar_batch(front_scan_seconds=front, **{**kwargs, "first_camera_frame_id": None})
+
+
 def test_the_radar_batches_carry_the_physical_camera_ids_a_rig_embedding_checkpoint_needs() -> None:
     """GTC Berlin Nano + front radar learned a rig view embedding: every radar sample trained with
     ``view_indices_selection``, so the radar batches carry the cameras' physical IDs as camera + LiDAR does."""
@@ -418,6 +470,51 @@ def test_a_prepared_radar_tensor_is_coerced_and_its_scan_ids_spread_over_the_cam
         with_codec, SimpleNamespace(control_path=path), num_camera_frames=7
     )
     assert control_path == str(path) and tuple(loaded.shape) == (6, 4, 8, 8) and ids.tolist() == [0, 2, 4, 6]
+
+
+def _radar_manifest_tar(path: Path, scans: list[dict[str, Any]]) -> Path:
+    import io
+    import tarfile
+
+    payload = json.dumps({"sensor": "front_radar_ars620", "framerate": 30.0, "scans": scans}).encode()
+    with tarfile.open(path, "w") as tar:
+        info = tarfile.TarInfo("manifest.json")
+        info.size = len(payload)
+        tar.addfile(info, io.BytesIO(payload))
+    return path
+
+
+def test_the_front_scan_seconds_are_the_measured_times_of_the_scans_the_window_loader_selects(tmp_path: Path) -> None:
+    from cosmos_framework.data.tokenizer.radar.preprocessing import (
+        load_radar_bev_manifest,
+        select_scans_for_camera_window,
+    )
+
+    def scan(frame_id: int, video_frame: Any) -> dict[str, Any]:
+        return {
+            "file": f"{frame_id}.npz",
+            "camera_frame_id": frame_id,
+            "doppler_ambiguity": 30.0,
+            "video_frame": video_frame,
+        }
+
+    scans = [scan(44, 44.3), scan(46, 46.4), scan(48, 47.75), scan(50, 49.6)]
+    path = _radar_manifest_tar(tmp_path / "radar.tar", scans)
+    # Window 46..49 (4 frames from 46): the scans on camera frames 46 and 48, timed from frame 46 on the 30 fps clock.
+    seconds = joint.load_front_scan_seconds(path, num_camera_frames=4, first_camera_frame_id=46)
+    assert seconds.dtype == torch.float32 and seconds.shape == (2,)
+    torch.testing.assert_close(seconds, torch.tensor([0.4, 1.75]) / 30.0, rtol=0, atol=1e-7)
+    chosen = select_scans_for_camera_window(
+        load_radar_bev_manifest(path.read_bytes()), min_camera_frame_id=46, max_camera_frame_id=49
+    )
+    assert [scan["camera_frame_id"] for scan in chosen] == [46, 48]  # one row per scan the grid loader decodes
+    # A measured time that is missing or not finite cannot be filled in: refuse, never fall back to the grid.
+    for bad in (None, float("nan"), "late"):
+        broken = _radar_manifest_tar(tmp_path / "broken.tar", [scan(46, 46.4), scan(48, bad)])
+        with pytest.raises(ValueError, match="video_frame"):
+            joint.load_front_scan_seconds(broken, num_camera_frames=4, first_camera_frame_id=46)
+    with pytest.raises(IndexError, match="no scan lands on camera frames"):
+        joint.load_front_scan_seconds(path, num_camera_frames=2, first_camera_frame_id=60)
 
 
 # --- the camera side ----------------------------------------------------------------------------------------------------------
@@ -597,16 +694,14 @@ def test_joint_caption_selection(tmp_path: Path, first_only: bool) -> None:
         path.write_text(
             json.dumps(
                 {
-                    "chunks": [
-                        {
+                    "caption_structured": {
+                        "chunk_0_13": {
                             "start_frame": 0,
                             "end_frame": 13,
-                            "caption": "Plain text.",
-                            "caption_with_json": f"Structured caption {view.camera_key}.",
+                            "caption": f"Opening caption {view.camera_key}.",
                         },
-                        {"start_frame": 26, "end_frame": 39, "caption": "Later.", "caption_with_json": "Later JSON."},
-                    ],
-                    "failed_chunks": [{"start_frame": 13, "end_frame": 26}],
+                        "chunk_26_39": {"start_frame": 26, "end_frame": 39, "caption": "Later."},
+                    },
                 }
             )
         )
@@ -618,7 +713,6 @@ def test_joint_caption_selection(tmp_path: Path, first_only: bool) -> None:
                     "views": views,
                     "load_caption_from_data": True,
                     "use_first_chunk_only": first_only,
-                    "caption_text_field": "caption_with_json",
                 }
             )
         }
@@ -646,16 +740,20 @@ def test_joint_caption_selection(tmp_path: Path, first_only: bool) -> None:
     assert side.num_camera_frames == 9
     assert side.view_prompts is not None
     for view, prompt in zip(views, side.view_prompts, strict=True):
-        assert f"Structured caption {view.camera_key}." in prompt
-        assert "Plain text" not in prompt
-    assert "Structured caption" in side.sample.prompt and "Plain text" not in side.sample.prompt
+        assert f"Opening caption {view.camera_key}." in prompt
+        assert "Later." not in prompt
+    assert "Opening caption" in side.sample.prompt and "Later." not in side.sample.prompt
 
 
 def test_joint_caption_frames_follow_the_explicit_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     control = tmp_path / "lidar.pt"
     control.touch()
     caption = tmp_path / "caption.json"
-    caption.write_text(json.dumps({"chunks": [{"start_frame": 0, "end_frame": 351, "caption": "A driving scene."}]}))
+    caption.write_text(
+        json.dumps(
+            {"caption_structured": {"chunk_0_351": {"start_frame": 0, "end_frame": 351, "caption": "A driving scene."}}}
+        )
+    )
     video = tmp_path / "control.mp4"
     video.touch()
     sample = _joint_sample(

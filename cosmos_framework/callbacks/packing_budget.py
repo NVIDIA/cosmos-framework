@@ -45,6 +45,24 @@ class PackingBudgetMetrics:
 
     Threshold names separate the limiting budget from the measured utilization:
     ``time_limited/token_below_95pct`` and ``token_limited/time_below_95pct``.
+
+    Batches from a length-bucketed mixed packer also report ``length_bucket/*``:
+    the fraction of those batches packed from the long bucket, the producing
+    rank's queued samples per bucket, its long-queue depth in tokens and summed
+    per-sample projected seconds, samples rerouted to the long queue while
+    packing, tokens and projected seconds per bucket, and the long payloads topped
+    up beyond their long queue because a peer's long queue went over its cap
+    (``long_top_up``), with the queued short and fresh samples each packed. Their fractions use
+    length-bucketed batches as the denominator.
+
+    ``record_step`` adds the measured duration of a training microstep (a step
+    without gradient accumulation) that consumed one length-bucketed batch:
+    ``length_bucket/{bucket}_step_sec`` and its ratio to that batch's projected
+    seconds, ``length_bucket/{bucket}_actual_over_projected``.
+    Every data-parallel replica consumes a batch of the same bucket in a step,
+    so the replica's own projection is compared with a step whose duration is
+    set by the slowest replica; a ratio above one can therefore come from the
+    cost model or from imbalance across replicas.
     """
 
     _COUNT_KEYS: tuple[str, ...] = (
@@ -60,6 +78,9 @@ class PackingBudgetMetrics:
         "token_limited/time_below_95pct_batches",
         "token_limited/time_below_90pct_batches",
         "token_limited/time_below_75pct_batches",
+        "length_bucket_batches",
+        "length_bucket/long_batches",
+        "length_bucket/long_top_up_batches",
     )
     _STAT_KEYS: tuple[str, ...] = (
         "tokens",
@@ -68,13 +89,29 @@ class PackingBudgetMetrics:
         "time_utilization",
         "time_limited/token_utilization",
         "token_limited/time_utilization",
+        "length_bucket/short_pending_samples",
+        "length_bucket/long_pending_samples",
+        "length_bucket/long_queued_tokens",
+        "length_bucket/long_queued_sec",
+        "length_bucket/rerouted_samples",
+        "length_bucket/long_top_up_samples",
+        "length_bucket/short_tokens",
+        "length_bucket/long_tokens",
+        "length_bucket/short_projected_sec",
+        "length_bucket/long_projected_sec",
+        "length_bucket/short_step_sec",
+        "length_bucket/long_step_sec",
+        "length_bucket/short_actual_over_projected",
+        "length_bucket/long_actual_over_projected",
     )
 
     def __init__(self) -> None:
         self._counts: dict[str, int] = dict.fromkeys(self._COUNT_KEYS, 0)
         self._stats: dict[str, _ValueStats] = {key: _ValueStats() for key in self._STAT_KEYS}
 
-    def record_batch(self, model: Any, data_batch: dict[str, Any], *, cp_window_slot: int | None = None) -> None:
+    def record_batch(
+        self, model: Any, data_batch: dict[str, Any], *, cp_window_slot: int | None = None
+    ) -> tuple[str, float] | None:
         """Called after every training microstep with the post-fetch CP window slot.
 
         The callback batch remains rank-local across the CP window. Only its owner
@@ -82,17 +119,20 @@ class PackingBudgetMetrics:
         handles logging windows that end partway through a CP rotation.
         The trainer slot advances even when model updates are skipped; direct
         callers may omit it when the model advances normally.
+
+        Returns the bucket and projected seconds of a recorded length-bucketed
+        batch that has a projection, so the caller can time its step; otherwise None.
         """
         budget = data_batch.get("_packing_budget")
         if budget is None:
-            return
+            return None
         parallel_dims = getattr(model, "parallel_dims", None)
         if parallel_dims is not None and parallel_dims.cp_enabled:
             if cp_window_slot is None:
                 cp_window_slot = model._cp_window_slot
             owner = (cp_window_slot - 1) % parallel_dims.cp_mesh.size()
             if parallel_dims.cp_rank != owner:
-                return
+                return None
 
         self._counts["window_batches"] += 1
         tokens = int(data_batch["_num_tokens"])
@@ -105,6 +145,25 @@ class PackingBudgetMetrics:
 
         target = budget["time_target_sec"]
         projected = budget["projected_sec"]
+        length_bucket = budget.get("length_bucket")
+        consumed: tuple[str, float] | None = None
+        if length_bucket is not None:
+            name = length_bucket["bucket"]
+            self._counts["length_bucket_batches"] += 1
+            if name == "long":
+                self._counts["length_bucket/long_batches"] += 1
+            self._stats["length_bucket/short_pending_samples"].add(float(length_bucket["short_pending_samples"]))
+            self._stats["length_bucket/long_pending_samples"].add(float(length_bucket["long_pending_samples"]))
+            self._stats["length_bucket/long_queued_tokens"].add(float(length_bucket["long_queued_tokens"]))
+            self._stats["length_bucket/long_queued_sec"].add(float(length_bucket["long_queued_sec"]))
+            self._stats["length_bucket/rerouted_samples"].add(float(length_bucket["rerouted_samples"]))
+            if length_bucket.get("topped_up", False):
+                self._counts["length_bucket/long_top_up_batches"] += 1
+                self._stats["length_bucket/long_top_up_samples"].add(float(length_bucket["top_up_samples"]))
+            self._stats[f"length_bucket/{name}_tokens"].add(tokens)
+            if projected is not None:
+                self._stats[f"length_bucket/{name}_projected_sec"].add(projected)
+                consumed = (name, float(projected))
         if target is not None and projected is not None:
             self._counts["time_budget_batches"] += 1
             utilization = projected / target
@@ -132,6 +191,13 @@ class PackingBudgetMetrics:
                     if utilization < 0.75:
                         self._counts["token_limited/time_below_75pct_batches"] += 1
                     self._stats["token_limited/time_utilization"].add(utilization)
+        return consumed
+
+    def record_step(self, bucket: str, step_sec: float, projected_sec: float) -> None:
+        """Record the measured duration of a microstep that consumed one batch of ``bucket``."""
+        self._stats[f"length_bucket/{bucket}_step_sec"].add(step_sec)
+        if projected_sec > 0:
+            self._stats[f"length_bucket/{bucket}_actual_over_projected"].add(step_sec / projected_sec)
 
     def summary(self) -> list[float]:
         """Return a fixed-size payload; no per-batch objects or tensors are retained."""
@@ -148,10 +214,18 @@ class PackingBudgetMetrics:
         metrics: dict[str, float] = {}
         for key, count in counts.items():
             # Keep denominator counts internal rather than publishing them.
-            if key in {"window_batches", "token_budget_batches", "time_budget_batches", "joint_budget_batches"}:
+            if key in {
+                "window_batches",
+                "token_budget_batches",
+                "time_budget_batches",
+                "joint_budget_batches",
+                "length_bucket_batches",
+            }:
                 continue
             metrics[key] = count
-            if key.startswith("time_limited/"):
+            if key.startswith("length_bucket/"):
+                denominator_key = "length_bucket_batches"
+            elif key.startswith("time_limited/"):
                 denominator_key = "time_limited_batches"
             elif key.startswith("token_limited/"):
                 denominator_key = "token_limited_batches"

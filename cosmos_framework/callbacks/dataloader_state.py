@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import MutableMapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -41,6 +42,49 @@ VAL_STATE_KEY = "val"
 _STATE_LABELS = {"train": "dataloader", "val": "validation dataloader"}
 
 
+def _cursor_int(value: Any, field: str) -> int:
+    # Cursor values are emitted from integer tensors and restored as signed int64.
+    if type(value) is not int or not 0 <= value < 2**63:
+        raise ValueError(f"{field} must be a non-negative 64-bit integer")
+    return value
+
+
+def _resume_workers(workers: dict[Any, Any]) -> dict[int, Any]:
+    """Accept integer IDs and their decimal JSON keys without aliasing workers."""
+    if not isinstance(workers, dict):
+        raise TypeError("Checkpoint worker state must be a dictionary")
+    result = {}
+    for key, state in workers.items():
+        worker = int(key) if isinstance(key, str) and key.isascii() and key.isdecimal() and len(key) <= 19 else key
+        worker = _cursor_int(worker, "worker_id")
+        if isinstance(key, str) and str(worker) != key:
+            raise ValueError("Worker IDs must use canonical decimal keys")
+        if worker in result:
+            raise ValueError(f"Duplicate worker ID {worker}")
+        if not isinstance(state, dict):
+            raise ValueError(f"Invalid resume state for worker {worker}")
+        result[worker] = state
+    return result
+
+
+def _publish_resume_environment(
+    environ: MutableMapping[str, str], updates: dict[str, str], previous_keys: set[str]
+) -> None:
+    """Update only this callback's keys, rolling back a failed environment write."""
+    previous = {key: environ.get(key) for key in previous_keys.union(updates)}
+    try:
+        environ.update(updates)
+        for key in previous_keys.difference(updates):
+            environ.pop(key, None)
+    except (OSError, ValueError):
+        for key, value in previous.items():
+            if value is None:
+                environ.pop(key, None)
+            elif environ.get(key) != value:
+                environ[key] = value
+        raise
+
+
 def no_replace_resume_env_names(split: str, worker_id: int) -> tuple[str, str]:
     """Return the env vars that carry one worker's last consumed (epoch, index) for a split."""
     prefix = "NSL_STATE_WORKER" if split == "train" else "NSL_STATE_VAL_WORKER"
@@ -71,11 +115,16 @@ class DataLoaderStateCallback(Callback):
         self.last_validation_iteration: int | None = None
         self._pending_lance_state: dict[str, Any] | list[dict[str, Any]] | None = None
         self._pending_val_lance_state: dict[str, Any] | None = None
+        self._resume_env_keys: set[str] = set()
         self.verbose = True
 
     def _tracks_validation(self) -> bool:
         """Validation cursors only carry over when the trainer keeps one validation iterator alive."""
-        return self.distributor_type == "no_replace" and persistent_validation_enabled(self.config.trainer)
+        return (
+            self.distributor_type == "no_replace"
+            and self.config is not None
+            and persistent_validation_enabled(self.config.trainer)
+        )
 
     def on_training_step_batch_start(
         self,
@@ -97,40 +146,50 @@ class DataLoaderStateCallback(Callback):
                 raise TypeError(f"{LANCE_VLM_RESUME_STATE_KEY} must be a dict or a non-empty list of cursor dicts.")
         self._pending_lance_state = lance_state
 
-    def _update_lance_state(self, update: dict[str, Any], split: str = "train") -> None:
+    @staticmethod
+    def _validate_lance_cursor(update: dict[str, Any], *, restoring: bool = False) -> None:
         if update.get("format") != LANCE_VLM_RESUME_FORMAT:
             raise ValueError(f"Unsupported Lance VLM resume state format {update.get('format')!r}.")
-        worker_id = update.get("worker_id")
-        draw_count = update.get("draw_count")
+        _cursor_int(update.get("worker_id"), "worker_id")
+        _cursor_int(update.get("draw_count"), "draw_count")
         fingerprint = update.get("fingerprint")
         source_cursors = update.get("source_cursors")
         source_drops = update.get("source_drops")
         pool = update.get("pool")
-        if not isinstance(worker_id, int) or worker_id < 0:
-            raise ValueError(f"Lance VLM resume worker_id must be non-negative, got {worker_id!r}.")
-        if not isinstance(draw_count, int) or draw_count < 0:
-            raise ValueError(f"Lance VLM resume draw_count must be non-negative, got {draw_count!r}.")
         if not isinstance(fingerprint, str) or not fingerprint or not isinstance(source_cursors, dict):
             raise TypeError("Lance VLM resume fingerprint must be non-empty and source_cursors must be a dictionary.")
         if any(
-            not isinstance(name, str) or not isinstance(cursor, int) or cursor < 0
+            not isinstance(name, str) or type(cursor) is not int or not 0 <= cursor < 2**63
             for name, cursor in source_cursors.items()
         ):
             raise ValueError("Lance VLM source cursors must map source names to non-negative integers.")
         if not isinstance(source_drops, dict) or any(
-            not isinstance(name, str) or type(count) is not int or count < 0 for name, count in source_drops.items()
+            not isinstance(name, str) or type(count) is not int or not 0 <= count < 2**63
+            for name, count in source_drops.items()
         ):
             raise ValueError("Lance VLM source drops must map names to non-negative counts")
+        # Legacy offline checkpoints may lack a pool. Preserve absence so the
+        # dynamic loader can reject a truncated single-source checkpoint.
+        if restoring and "pool" not in update and len(source_cursors) == 1:
+            return
         if not isinstance(pool, list) or any(
             not isinstance(entry, list)
             or len(entry) != 5
             or not isinstance(entry[0], str)
-            or any(type(value) is not int or value < 0 for value in entry[1:])
+            or any(type(value) is not int or not 0 <= value < 2**63 for value in entry[1:])
             or entry[4] < 1
             for entry in pool
         ):
             raise ValueError("Lance VLM pool entries must contain source, group, epoch, position and source cursor")
 
+    def _update_lance_state(self, update: dict[str, Any], split: str = "train") -> None:
+        self._validate_lance_cursor(update)
+        worker_id = update["worker_id"]
+        draw_count = update["draw_count"]
+        fingerprint = update["fingerprint"]
+        source_cursors = update["source_cursors"]
+        source_drops = update["source_drops"]
+        pool = update["pool"]
         states = self.lance_state if split == "train" else self.val_lance_state
         saved = states.get(worker_id)
         previous_current = saved["current"] if saved is not None else None
@@ -281,61 +340,107 @@ class DataLoaderStateCallback(Callback):
         if self.distributor_type != "no_replace":
             return
 
-        if not state_dict:
-            log.info("No dataloader state found in checkpoint")
-            return
+        if not isinstance(state_dict, dict):
+            raise TypeError("Dataloader state must be a dictionary")
 
+        # Validate both splits before publishing any cursor to workers or the trainer.
+        environment: dict[str, str] = {}
         state_dict = dict(state_dict)
-        val_state_dict = state_dict.pop(VAL_STATE_KEY, None)
-        if val_state_dict is not None:
-            if self._tracks_validation():
-                val_state_dict = dict[Any, Any](val_state_dict)
-                self.last_validation_iteration = val_state_dict.pop("last_validation_iteration", None)
-                if self.last_validation_iteration is not None:
-                    if type(self.last_validation_iteration) is not int or self.last_validation_iteration < 0:
-                        raise ValueError("Validation completion iteration must be a non-negative integer")
-                trainer = getattr(self, "trainer", None)
-                if trainer is not None:
-                    trainer.last_validation_iteration = self.last_validation_iteration
-                if val_state_dict.get("format") == LANCE_VLM_RESUME_FORMAT:
-                    batch_count = val_state_dict.get("batch_count")
-                    if type(batch_count) is not int or batch_count < 0:
-                        raise ValueError("Lance validation checkpoint requires a non-negative batch_count")
-                    self.val_lance_state = self._load_lance_state(val_state_dict, "val")
-                    self.val_lance_batches = batch_count
-                    os.environ[LANCE_VLM_VAL_RESUME_BATCH_COUNT_ENV] = str(batch_count)
-                elif "format" in val_state_dict:
-                    raise ValueError(f"Unsupported validation sampler state {val_state_dict['format']!r}")
-                else:
-                    self.val_state = self._load_shardlist_state(val_state_dict, "val")
-            else:
-                log.info("Ignoring validation dataloader state because the validation iterator is not persistent")
+        val = state_dict.pop(VAL_STATE_KEY, None)
+        if val is not None and not isinstance(val, dict):
+            raise TypeError("Validation dataloader state must be a dictionary")
 
+        train_lance: dict[int, dict[str, Any]] = {}
+        train_shards: dict[int, NoReplaceShardlistState] = {}
+        val_lance: dict[int, dict[str, Any]] = {}
+        val_shards: dict[int, NoReplaceShardlistState] = {}
+        iteration = None
+        batch_count = 0
         if state_dict.get("format") == LANCE_VLM_RESUME_FORMAT:
-            self.lance_state = self._load_lance_state(state_dict, "train")
-            if val_state_dict is None and self.config is not None and self._tracks_validation():
-                log.warning("Checkpoint has no validation dataloader state; validation will start from epoch zero")
-            return
-
-        if "format" in state_dict:
+            train_lance = self._load_lance_state(state_dict, "train", environment)
+        elif "format" in state_dict:
             raise ValueError(f"Unsupported sampler state {state_dict['format']!r}; finite sampling requires a new run")
-        self.state = self._load_shardlist_state(state_dict, "train")
+        else:
+            train_shards = self._load_shardlist_state(state_dict, "train", environment)
+
+        tracks_validation = self._tracks_validation()
+        if val is not None and tracks_validation:
+            val = val.copy()
+            iteration = val.pop("last_validation_iteration", None)
+            if iteration is not None:
+                _cursor_int(iteration, "last_validation_iteration")
+            if val.get("format") == LANCE_VLM_RESUME_FORMAT:
+                batch_count = _cursor_int(val.get("batch_count"), "batch_count")
+                val_lance = self._load_lance_state(val, "val", environment)
+                environment[LANCE_VLM_VAL_RESUME_BATCH_COUNT_ENV] = str(batch_count)
+            elif "format" in val:
+                raise ValueError(f"Unsupported validation sampler state {val['format']!r}")
+            else:
+                val_shards = self._load_shardlist_state(val, "val", environment)
+
+        _publish_resume_environment(os.environ, environment, self._resume_env_keys)
+        self._resume_env_keys = set(environment)
+        self.state, self.lance_state = train_shards, train_lance
+        self.val_state, self.val_lance_state = val_shards, val_lance
+        self.val_lance_batches = batch_count
+        self.last_validation_iteration = iteration
+        trainer = getattr(self, "trainer", None)
+        if trainer is not None and tracks_validation:
+            trainer.last_validation_iteration = iteration
+
+        if val is None and tracks_validation and train_lance:
+            log.warning("Checkpoint has no validation dataloader state; validation will start from epoch zero")
+        elif val is not None and not tracks_validation:
+            log.info("Ignoring validation dataloader state because the validation iterator is not persistent")
+        for split, shards, lance in (("train", train_shards, train_lance), ("val", val_shards, val_lance)):
+            for worker_id, shard in shards.items():
+                log.info(
+                    f"Loaded no replace {_STATE_LABELS[split]} state for worker {worker_id}: epoch={shard.epoch}, index={shard.index}"
+                )
+            for worker_id, pair in lance.items():
+                log.info(
+                    f"Loaded Lance VLM {_STATE_LABELS[split]} state for worker {worker_id}: draw_count={pair['current']['draw_count']}"
+                )
 
     @staticmethod
-    def _load_lance_state(state_dict: dict[str, Any], split: str) -> dict[int, dict[str, Any]]:
+    def _load_lance_state(
+        state_dict: dict[str, Any], split: str, environment: dict[str, str]
+    ) -> dict[int, dict[str, Any]]:
         workers = state_dict.get("workers")
         if not isinstance(workers, dict):
             raise TypeError("Lance VLM checkpoint workers state must be a dictionary.")
-        states = {int(worker_id): state_pair for worker_id, state_pair in workers.items()}
+        states: dict[int, dict[str, Any]] = {}
         prefix = lance_resume_worker_env_prefix(split)
-        for worker_id, state_pair in states.items():
-            if not isinstance(state_pair, dict) or not isinstance(state_pair.get("current"), dict):
-                raise ValueError(f"Invalid Lance VLM resume state for worker {worker_id}.")
-            os.environ[f"{prefix}{worker_id}"] = json.dumps(state_pair, separators=(",", ":"), sort_keys=True)
-            log.info(
-                f"Loaded Lance VLM {_STATE_LABELS[split]} state for worker {worker_id}: "
-                f"draw_count={state_pair['current']['draw_count']}"
-            )
+        for worker_id, raw_pair in _resume_workers(workers).items():
+            pair: dict[str, Any] = {"previous": None}
+            for name in ("current", "previous"):
+                cursor = raw_pair.get(name)
+                if name == "previous" and cursor is None:
+                    continue
+                if not isinstance(cursor, dict) or cursor.get("worker_id") != worker_id:
+                    raise ValueError(f"Invalid Lance VLM resume state for worker {worker_id}.")
+                DataLoaderStateCallback._validate_lance_cursor(cursor, restoring=True)
+                pair[name] = {
+                    key: cursor[key]
+                    for key in (
+                        "format",
+                        "worker_id",
+                        "fingerprint",
+                        "draw_count",
+                        "source_cursors",
+                        "source_drops",
+                        "pool",
+                    )
+                    if key in cursor
+                }
+            states[worker_id] = pair
+            key = f"{prefix}{worker_id}"
+            value = json.dumps(pair, separators=(",", ":"), sort_keys=True, allow_nan=False)
+            # Use a conservative 128 KiB budget per worker, including '=' and NUL.
+            # json.dumps uses ASCII escapes, so character and byte counts agree.
+            if len(key) + len(value) + 2 > 128 * 1024:
+                raise ValueError(f"Lance VLM resume state for worker {worker_id} exceeds the environment limit")
+            environment[key] = value
         return states
 
     @staticmethod
@@ -350,17 +455,16 @@ class DataLoaderStateCallback(Callback):
         return state_dict
 
     @staticmethod
-    def _load_shardlist_state(state_dict: dict[int, dict[str, int]], split: str) -> dict[int, NoReplaceShardlistState]:
+    def _load_shardlist_state(
+        state_dict: dict[Any, Any], split: str, environment: dict[str, str]
+    ) -> dict[int, NoReplaceShardlistState]:
         """Restore per-worker cursors and export them to the split's dataloader workers, which start after loading."""
         state: dict[int, NoReplaceShardlistState] = {}
-        for worker_id, per_worker_state in state_dict.items():
-            epoch = per_worker_state["epoch"]
-            index = per_worker_state["index"]
+        for worker_id, per_worker_state in _resume_workers(state_dict).items():
+            epoch = _cursor_int(per_worker_state.get("epoch"), "epoch")
+            index = _cursor_int(per_worker_state.get("index"), "index")
             state[worker_id] = NoReplaceShardlistState(epoch=epoch, index=index)
             epoch_env, index_env = no_replace_resume_env_names(split, worker_id)
-            os.environ[epoch_env] = str(epoch)
-            os.environ[index_env] = str(index)
-            log.info(
-                f"Loaded no replace {_STATE_LABELS[split]} state for worker {worker_id}: epoch={epoch}, index={index}"
-            )
+            environment[epoch_env] = str(epoch)
+            environment[index_env] = str(index)
         return state

@@ -74,7 +74,7 @@ class ExperienceBuffer:
         self._items: list[Trajectory] = []
 
     def insert(self, trajectories: list[Trajectory]) -> None:
-        # v0: store whole trajectories. TODO: store metadata only + bulk lease.
+        # v0: store whole trajectories.
         self._items.extend(t for t in trajectories if t.status != Status.ABORTED)
 
     # convenience alias matching the naive surface (buffer.put_samples)
@@ -87,7 +87,8 @@ class ExperienceBuffer:
         ``where`` is a `MetadataGate` or nothing: the only filtering the buffer performs compares a
         precomputed metadata scalar, so no caller can make it peek at trajectory content or bulk.
         TODO(v1+): drop entries older than `staleness` weight versions (async/off-policy);
-        v0 is sync/on-policy so `staleness` is accepted but ignored. Also curriculum, on metadata.
+        `staleness` is accepted but ignored. Served async GRPO bounds staleness via ``AsyncRolloutBuffer``
+        and never relies on this filter. Also curriculum, on metadata.
         """
         if where is not None:
             where = _declared_gate(where, argument="where")
@@ -179,7 +180,7 @@ class ExperienceBuffer:
 
     def evict(self, predicate: MetadataGate) -> None:
         """Drop every buffered trajectory whose stamped metadata passes ``predicate`` (a `MetadataGate`)."""
-        # TODO: release bulk lease on evict; spill HBM→host→NVMe for kept-but-cold
+
         predicate = _declared_gate(predicate, argument="predicate")
         self._items = [t for t in self._items if not predicate(t)]
 

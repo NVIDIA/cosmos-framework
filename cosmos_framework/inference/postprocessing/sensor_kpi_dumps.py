@@ -273,6 +273,8 @@ def save_radar_kpi_dump(
         payload["clean_a_hat"] = clean_a_hat.reshape(-1).float().cpu().numpy()
     if joint_output.generated_a_hat is not None:
         payload["generated0_a_hat"] = joint_output.generated_a_hat.reshape(-1).float().numpy()
+    if joint_output.radar_scan_seconds is not None:  # absent for a front on the radar grid, as in the sampler's dump
+        payload["radar_scan_seconds"] = joint_output.radar_scan_seconds.reshape(-1).float().numpy()  # [T]
     # The latents, as the sampler's radar_kpi_dump_latents writes them, so the scorer can re-decode both rows at its own
     # calibrated occupancy cutoff: the clean target's latent and the generated one (the DiT's normalised scale, float16
     # [C,T,H,W]) and the tokenizer's raw latent statistics.

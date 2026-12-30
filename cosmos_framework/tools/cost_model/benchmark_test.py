@@ -38,6 +38,11 @@ TARGET = 20_000
 FRAME_LADDER = (5, 17, 33, 61, 121, 181, 241, 297)
 
 
+def _executor_without_cp() -> SimpleNamespace:
+    """An executor stand-in whose pipeline runs without context parallelism."""
+    return SimpleNamespace(pipeline=SimpleNamespace(parallel_dims=SimpleNamespace(cp_size=1)))
+
+
 def video_spec(frames: int, resolution: str = "480", text_tokens: int = 512) -> SampleSpec:
     return SampleSpec(modality="video", resolution=resolution, num_pixel_frames=frames, text_tokens=text_tokens)
 
@@ -143,12 +148,14 @@ def test_benchmark_retains_raw_video(extra_overrides: list[str], monkeypatch: py
             {
                 "model": {"config": {"release_cp_raw_batch_after_preprocessing": True}},
                 "trainer": {
+                    "memory_format": "preserve_format",
                     "compile_config": {
                         "recompile_limit": 100,
                         "use_duck_shape": False,
                         "mix_order_reduction_non_strict_mode": True,
-                    }
+                    },
                 },
+                "executor": {"_target_": "executor"},
                 "optimizer": {},
                 "scheduler": {},
             }
@@ -156,22 +163,30 @@ def test_benchmark_retains_raw_video(extra_overrides: list[str], monkeypatch: py
         config.merge_with_dotlist([f"experiment={experiment}", *overrides])
         return config
 
-    model = Mock()
-    model.cuda.return_value = model
-    model.init_optimizer_scheduler.return_value = (None, None)
+    pipeline = Mock()
+    pipeline.cuda.return_value = pipeline
+    executor = Mock()
+    executor.init_optimizer_scheduler.return_value = (None, None)
 
-    def instantiate_test_model(model_config: DictConfig) -> Mock:
-        assert model_config.config.release_cp_raw_batch_after_preprocessing is False
-        return model
+    def instantiate_test_model(config: DictConfig, **kwargs: Mock) -> Mock:
+        # config.executor wraps the pipeline built from config.model, as the trainer does.
+        if config.get("_target_") == "executor":
+            executor.pipeline = kwargs["pipeline"]
+            return executor
+        assert config.config.release_cp_raw_batch_after_preprocessing is False
+        return pipeline
 
     monkeypatch.setattr(benchmark, "load_config", load_test_config)
     monkeypatch.setattr(benchmark, "instantiate", instantiate_test_model)
     set_torch_compile_options = Mock()
     monkeypatch.setattr(benchmark.misc, "set_torch_compile_options", set_torch_compile_options)
 
-    build_model(
+    built, _, _ = build_model(
         "release-enabled-experiment", world_size=32, extra_overrides=extra_overrides, context_parallel_shard_degree=32
     )
+    assert built is executor
+    assert executor.pipeline is pipeline
+    executor.on_train_start.assert_called_once_with("preserve_format")
     # The benchmark compiles with the experiment's compile settings, as the trainer does.
     set_torch_compile_options.assert_called_once_with(100, False, True)
 
@@ -184,7 +199,7 @@ def test_benchmark_retains_raw_video(extra_overrides: list[str], monkeypatch: py
 )
 def test_timed_steps_and_fresh_cp_windows(cp_size: int, steps: int, monkeypatch: pytest.MonkeyPatch) -> None:
     model = SimpleNamespace(
-        parallel_dims=SimpleNamespace(cp_size=cp_size),
+        pipeline=SimpleNamespace(parallel_dims=SimpleNamespace(cp_size=cp_size)),
         _cp_window_slot=5,
         _cp_local_training_payload={"shape": "old"},
         _cp_prepared_training_payload=prepare_batch_transport({"latent": torch.empty(2048)}),  # [N_latent]
@@ -284,7 +299,7 @@ def test_profiler_and_gc_boundaries(gc_enabled: bool, monkeypatch: pytest.Monkey
         return 10.0 * events.count("timer")
 
     monkeypatch.setattr(benchmark, "run_step", fake_step)
-    monkeypatch.setattr(gc, "collect", collect)
+    monkeypatch.setattr(benchmark, "gc", Mock(wraps=gc, collect=collect))
     monkeypatch.setattr(benchmark.time, "perf_counter", perf_counter)
     monkeypatch.setattr(benchmark.torch.cuda, "synchronize", lambda: events.append("synchronize"))
     monkeypatch.setattr(benchmark.dist, "is_initialized", lambda: False)
@@ -292,7 +307,7 @@ def test_profiler_and_gc_boundaries(gc_enabled: bool, monkeypatch: pytest.Monkey
     try:
         gc.enable() if gc_enabled else gc.disable()
         seconds, _, _, _ = benchmark.time_bucket(
-            SimpleNamespace(), None, None, {}, steps=2, warmup=2, profiler=profiler
+            _executor_without_cp(), None, None, {}, steps=2, warmup=2, profiler=profiler
         )
         assert seconds == 5.0
         assert gc.isenabled() == gc_enabled
@@ -320,7 +335,7 @@ def test_profiler_and_gc_boundaries(gc_enabled: bool, monkeypatch: pytest.Monkey
 @pytest.mark.CPU
 @pytest.mark.parametrize("gc_enabled", [True, False])
 def test_gc_cleanup_after_oom(gc_enabled: bool, monkeypatch: pytest.MonkeyPatch) -> None:
-    model = SimpleNamespace(parallel_dims=SimpleNamespace(cp_size=2))
+    model = SimpleNamespace(pipeline=SimpleNamespace(parallel_dims=SimpleNamespace(cp_size=2)))
     model.reset_cp_data_window = MethodType(MoTPipelineExecutor.reset_cp_data_window, model)
 
     def fail_step(model: SimpleNamespace, *args: object, **kwargs: object) -> dict:
@@ -332,7 +347,7 @@ def test_gc_cleanup_after_oom(gc_enabled: bool, monkeypatch: pytest.MonkeyPatch)
 
     collect = Mock(return_value=0)
     monkeypatch.setattr(benchmark, "run_step", fail_step)
-    monkeypatch.setattr(gc, "collect", collect)
+    monkeypatch.setattr(benchmark, "gc", Mock(wraps=gc, collect=collect))
     monkeypatch.setattr(benchmark.torch.cuda, "synchronize", lambda: None)
     monkeypatch.setattr(benchmark.dist, "is_initialized", lambda: False)
     previous_gc_state = gc.isenabled()
@@ -384,7 +399,7 @@ def test_collective_debug_boundaries(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     monkeypatch.setattr(benchmark.time, "perf_counter", perf_counter)
     monkeypatch.setattr(benchmark, "dump_collective_debug", dump)
     seconds, _, _, _ = benchmark.time_bucket(
-        SimpleNamespace(), None, None, {}, steps=2, warmup=1, collective_debug_output=tmp_path / "video_720_173f"
+        _executor_without_cp(), None, None, {}, steps=2, warmup=1, collective_debug_output=tmp_path / "video_720_173f"
     )
 
     assert seconds == 5.0
@@ -416,3 +431,114 @@ def test_collective_dump_waits_for_gpu_duration_retirement(monkeypatch: pytest.M
     assert (metadata["rank"], metadata["world_size"]) == (7, 128)
     assert metadata["steps"] == step_times
     assert metadata["timed_end_ns"] == 789
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize(
+    ("device_name", "peak"),
+    [
+        ("NVIDIA GB300", 2500.0),
+        ("NVIDIA B300 SXM6 AC", 2250.0),
+        ("NVIDIA GB200", 2500.0),
+        ("NVIDIA B200", 2250.0),
+        ("NVIDIA H200", 989.0),
+        ("NVIDIA H100 80GB HBM3", 989.0),
+        ("NVIDIA L40S", None),
+    ],
+)
+def test_peak_tflops_by_device_name(device_name: str, peak: float | None) -> None:
+    # GB300 must not be matched by the B300 entry, and an unknown device has no peak rather than a zero one.
+    assert benchmark._peak_tflops(device_name) == peak
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_hardware_counter_summary_without_peak() -> None:
+    counters = {
+        "hardware_tflops_per_gpu": None,
+        "ofu": 0.5,
+        "mmaact": 0.6,
+        "pclk_mhz": 1650.0,
+        "max_pclk_mhz": 1980.0,
+        "ofu_min": 0.45,
+        "ofu_max": 0.55,
+        "gpus": 4,
+        "rows": 12,
+    }
+    summary = benchmark._hardware_counter_summary("video_480_81f", 1.0, 400.0, counters, None, "NVIDIA L40S")
+    assert "MFU" not in summary
+    assert "TFLOP/s unavailable (no peak for NVIDIA L40S)" in summary
+    assert "OFU 50.0%" in summary
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_hardware_counter_summary_prices_the_transformer_beside_full_step_counters() -> None:
+    counters = {
+        "hardware_tflops_per_gpu": 1250.0,
+        "ofu": 0.5,
+        "mmaact": 0.6,
+        "pclk_mhz": 1650.0,
+        "max_pclk_mhz": 1980.0,
+        "ofu_min": 0.45,
+        "ofu_max": 0.55,
+        "gpus": 4,
+        "rows": 12,
+    }
+    summary = benchmark._hardware_counter_summary("video_480_81f", 1.0, 1000.0, counters, 2500.0, "NVIDIA GB200")
+    # MFU comes from the transformer-only analytic figure; the counters span the whole step.
+    assert "analytic 1000.0 TFLOP/s/GPU (40.0% MFU) (transformer, VAE excluded)" in summary
+    assert "hardware 1250.0 TFLOP/s/GPU over the full 1000.0 ms step, VAE encode included" in summary
+
+
+def _sr_capabilities(lr: str, hr: str, frames: dict[str, int]) -> SimpleNamespace:
+    """A high_resolution config declaring one LR-to-HR route at the given modality frame counts."""
+    return SimpleNamespace(
+        capabilities=[
+            SimpleNamespace(modality=modality, hr_resolution=hr, lr_resolution=lr, num_frames=count)
+            for modality, count in frames.items()
+        ]
+    )
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_unsupported_sr_points_match_route_modality_and_frame_count() -> None:
+    # The 2x sequence-LR recipe: images at 1 frame, videos at 17 frames only.
+    high_resolution = _sr_capabilities("544", "1080", {"image2image": 1, "video2video": 17, "text2video": 61})
+    points = [("1080", "544", 1), ("1080", "544", 17), ("1080", "544", 61), ("1440", "720", 17)]
+    # 61 frames is declared only for text2video, which the synthetic paired-SR batch never uses.
+    assert benchmark.unsupported_sr_points(high_resolution, points) == ["1080:544@61f", "1440:720@17f"]
+    assert benchmark.unsupported_sr_points(None, [("1080", "544", 1)]) == ["1080:544@1f"]
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_unsupported_sr_point_fails_before_the_model_is_built(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = Mock()
+    config.model.config.get.return_value = _sr_capabilities("544", "1080", {"image2image": 1, "video2video": 17})
+    monkeypatch.setattr(benchmark, "load_config", lambda *args, **kwargs: config)
+    instantiate = Mock()
+    monkeypatch.setattr(benchmark, "instantiate", instantiate)
+
+    with pytest.raises(ValueError, match=r"no paired-SR capability for 1080:544@121f"):
+        build_model("sr-experiment", world_size=1, extra_overrides=[], sr_points=[("1080", "544", 121)])
+    instantiate.assert_not_called()
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_retained_tiers_cover_only_points_that_run() -> None:
+    def sr(hr: str, lr: str, frames: int, text_tokens: int = 512) -> SampleSpec:
+        modality = "image" if frames == 1 else "video"
+        return SampleSpec(
+            modality=modality, resolution=hr, num_pixel_frames=frames, text_tokens=text_tokens, lr_resolution=lr
+        )
+
+    # --max-tokens kept 1080:544 at 1 and 17 frames (twice, at two caption lengths) and dropped its
+    # 121-frame point and the whole 1440:720 route, so neither is checked nor warmed up.
+    retained = [sr("1080", "544", 1), sr("1080", "544", 17), sr("1080", "544", 17, text_tokens=2048)]
+    assert benchmark.retained_tiers(retained) == (["1080", "544"], [("1080", "544", 1), ("1080", "544", 17)])
+    plain = [SampleSpec(modality="video", resolution="480", num_pixel_frames=81, text_tokens=512)]
+    assert benchmark.retained_tiers(plain) == (["480"], [])

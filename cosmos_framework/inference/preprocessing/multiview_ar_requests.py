@@ -18,6 +18,9 @@ from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+from cosmos_framework.configs.base.defaults.interactive_replay_attention import (
+    canonical_teacher_forcing_kv_implementation,
+)
 from cosmos_framework.data.generator.processors.multiview import is_causal_multiview_config
 from cosmos_framework.inference.preprocessing.multiview_entries import PER_VIEW_CAPTIONS_KEY
 from cosmos_framework.runtime.logging import log
@@ -26,7 +29,7 @@ if TYPE_CHECKING:  # the request schema imports this module function-locally (T 
     from cosmos_framework.inference.preprocessing.omni_requests import OmniSampleOverrides
 
 MULTIVIEW_KV_IMPLEMENTATIONS: tuple[str, ...] = ("multiview_flex_kv", "multiview_maskless_kv")
-"""The two-way multiview replay layouts (``_uses_multiview_replay_kv``)."""
+"""The two-way multiview replay selector (``_uses_multiview_replay_kv``) and its former name, which published configs carry."""
 
 AR_MULTIVIEW_SEPARATE_DECODE_REFUSED = "Causal multiview inference does not support a separate VAE decode GPU."
 """Legacy's text (inference_simulation.py:794, the causal entry); the route's --use-separate-pipeline-vision-decode-gpu knob."""
@@ -50,7 +53,7 @@ class MultiviewStudent:
     """What the published ``model.config`` says about a multiview causal student beyond the single-view facts."""
 
     kv_implementation: str
-    """``teacher_forcing_kv_implementation``: ``multiview_flex_kv`` or ``multiview_maskless_kv``."""
+    """``teacher_forcing_kv_implementation``: ``multiview_flex_kv``, or its former name ``multiview_maskless_kv``."""
     attention_scope: str | None
     """``teacher_forcing_replay_policy.multiview_attention_scope`` (``decomposed`` on the production rigs)."""
     num_view_embeddings: int
@@ -107,10 +110,10 @@ AR_MULTIVIEW_VISION_ONLY = "Multiview transfer AR supports vision-only models."
 AR_MULTIVIEW_PREFIX_REFUSED = "Multiview transfer AR only supports contiguous prefix conditioning from frame 0; got condition frame indexes {indexes}."
 """Legacy's text (multiview_ar.py ``multiview_conditioned_prefix_length``), raised here before the model sees the pack."""
 AR_MULTIVIEW_STUDENT_REQUIRED = (
-    "Multiview transfer AR requires model.config.teacher_forcing_kv_implementation='multiview_flex_kv' or "
-    "'multiview_maskless_kv' (the layouts the causal entry admits), got {implementation!r}."
+    "Multiview transfer AR requires model.config.teacher_forcing_kv_implementation='multiview_flex_kv' "
+    "(or its former name 'multiview_maskless_kv'), got {implementation!r}."
 )
-"""Legacy-faithful wording of the generic path's check (inference.py:4101-4111), naming both layouts the causal entry admits."""
+"""The generic path's check (legacy inference.py:4101-4111), naming the multiview replay selector the causal entry admits."""
 JOINT_SINGLE_CHUNK_REQUIRED = "Joint inference supports one caption chunk; set use_first_chunk_only=True."
 """Legacy's text (inference_simulation.py:313): the joint camera + LiDAR arm of a student without segmented prompts generates one
 caption chunk (a segmented one never reaches the check, :287)."""
@@ -232,11 +235,11 @@ def check_causal_multiview_options(sample: OmniSampleOverrides, config: Any) -> 
         raise ValueError("Causal multiview inference requires autoregressive=True without view completion.")
     if sample.ar_use_text_cache:
         if (
-            config.teacher_forcing_kv_implementation != "multiview_maskless_kv"
+            canonical_teacher_forcing_kv_implementation(config.teacher_forcing_kv_implementation) != "multiview_flex_kv"
             or getattr(config, "rolling_prompt_policy", None) != "segmented"
             or getattr(config, "rolling_kv_cache_chunks", None) is None
         ):
-            raise ValueError("--ar-use-text-cache requires segmented rolling maskless AR inference.")
+            raise ValueError("--ar-use-text-cache requires segmented rolling multiview_flex_kv replay AR inference.")
         if (
             config.compile.enabled
             or config.compile.use_cuda_graphs

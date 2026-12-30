@@ -3,12 +3,14 @@
 
 import ast
 import copy
+import json
 import os
 import subprocess
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -328,6 +330,38 @@ def test_verify_reads_the_sample_where_the_inference_entry_writes_it(tmp_path: P
     (sample_dir / "0").mkdir(parents=True)
     assert _verify_sample_output_dir(sample_dir) == sample_dir / "0"
     assert _verify_sample_output_dir(tmp_path / "absent") == tmp_path / "absent"
+
+
+def test_geometry_caption_layout_survives_hf_snapshot_and_diffusers_export(tmp_path: Path) -> None:
+    from cosmos_framework.checkpoint.formats.diffusers import DiffusersSnapshot
+    from cosmos_framework.inference.loading.settings import published_inference_config
+    from cosmos_framework.tools.export.export_model import export_caption_metadata
+    from cosmos_framework.tools.export.hf_snapshot import write_root_config
+    from cosmos_framework.tools.export.multiview_export import carry_exported_caption_metadata
+
+    stream = {
+        "_target_": "datasets.get_multiview_lance_generation_dataset",
+        "separate_view_text_tokenization": True,
+        "unified_camera_geometry": True,
+        "add_camera_pose_info_to_caption": True,
+        "append_camera_role_to_caption": True,
+    }
+    training = {"dataloader_train": [stream]}
+    exported = export_caption_metadata(training)
+    assert exported == {"per_view_captions": True, "generation_geometry_captions": True}
+    assert export_caption_metadata(training, mode="off") == {"per_view_captions": False}
+    base = {"model": {"config": {}}, **exported}
+    (tmp_path / "config.json").write_text(json.dumps(base))
+    output = tmp_path / "snapshot"
+    output.mkdir()
+    for metadata, enabled in ((exported, True), ({"per_view_captions": True}, False)):
+        write_root_config(tmp_path, output, None, input_root=metadata)
+        converted = dict(base)
+        carry_exported_caption_metadata(converted, metadata)
+        for root in (json.loads((output / "config.json").read_text()), converted):
+            view = published_inference_config(DiffusersSnapshot(output, root, {}, {}, {}))
+            assert view.get("per_view_captions") is True
+            assert view.get("generation_geometry_captions", False) is enabled
 
 
 @pytest.mark.parametrize(

@@ -39,6 +39,7 @@ from cosmos_framework.data.generator.processors.multiview import (
     is_causal_multiview_config,
     safe_multiview_camera_name,
 )
+from cosmos_framework.inference.loading.mot import MoEBackendChoice
 from cosmos_framework.inference.preprocessing.request_types import (
     CameraPoseConvention as PoseConvention,
 )
@@ -809,10 +810,6 @@ class MultiviewArgs(ArgsBase, _MultiviewBase):
     """If True, treat per-view video vision_path files as single-frame image conditions."""
     load_caption_from_data: bool = False
     """If True, read MADS caption chunks per camera and run chunkwise multiview generation."""
-    caption_text_field: Literal["caption", "caption_with_json"] = pydantic.Field(
-        default="caption", exclude_if=lambda value: value == "caption"
-    )
-    """Stored AV chunk text selected for both merged and per-camera prompts."""
     caption_style: Literal["short", "medium", "long"] | None = pydantic.Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -869,10 +866,6 @@ class MultiviewOverrides(OverridesBase, _MultiviewBase):
     """If True, treat per-view video vision_path files as single-frame image conditions."""
     load_caption_from_data: bool = False
     """If True, read MADS caption chunks per camera and run chunkwise multiview generation."""
-    caption_text_field: Literal["caption", "caption_with_json"] = pydantic.Field(
-        default="caption", exclude_if=lambda value: value == "caption"
-    )
-    """Stored AV chunk text selected for both merged and per-camera prompts."""
     caption_style: Literal["short", "medium", "long"] | None = pydantic.Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -1635,16 +1628,13 @@ class CaptionFileArgs(ArgsBase):
     """A downloaded caption file driving a single text prompt, such as LiDAR."""
 
     path: ResolvedFilePath
-    text_field: Literal["caption", "caption_with_json"] = "caption"
     style: Literal["short", "medium", "long"] | None = None
     first_paragraph_only: bool = False
 
     def opening_caption(self) -> tuple[str, tuple[int, int]]:
         """Load the opening caption; generation checks its coverage once the sweep count is known."""
         try:
-            chunks = load_multiview_caption_chunks(
-                self.path, caption_text_field=self.text_field, caption_style=self.style, require_caption_style=True
-            )
+            chunks = load_multiview_caption_chunks(self.path, caption_style=self.style, require_caption_style=True)
         except ValueError as error:
             raise ValueError(f"Caption file {self.path} has no valid caption coverage: {error}") from error
         first = chunks[0]
@@ -1717,7 +1707,6 @@ class TextDataOverrides(OverridesBase):
                 "caption_provenance": {
                     "mode": "caption_file",
                     "caption_path": str(self.caption.path),
-                    "caption_text_field": self.caption.text_field,
                     "frame_range": list(frame_range),
                     "caption_style": self.caption.style,
                     "first_caption_paragraph_only": self.caption.first_paragraph_only,
@@ -2960,7 +2949,7 @@ class InteractiveDataOverrides(OverridesBase):
     joint_ar_use_persistent_kv: Training[Annotated[bool | None, tyro_arg(constructor=bool)]] = None
     """Use the full-history joint AR cache. Incompatible with rolling KV profiles."""
     ar_use_text_cache: Annotated[bool | None, tyro_arg(constructor=bool)] = None
-    """Reuse caption computation and communication within each rolling maskless AR chunk."""
+    """Reuse caption computation and communication within each rolling multiview_flex_kv replay AR chunk."""
     lidar_condition_path: Training[ResolvedFilePath | None] = None
     """Local tokenizer-ready metric LiDAR tensor (.pt), including target intensity."""
     num_lidar_condition_frames: Training[Literal[0, 1] | None] = None
@@ -3779,6 +3768,13 @@ class OmniSetupArgs(SetupArgs):
     Incompatible with fsdp_cpu_offload.
     """
 
+    moe_backend: MoEBackendChoice | None = None
+    """Inference-only. Routed-expert backend for published (Diffusers) and training (DCP) checkpoints.
+
+    Unset keeps the model config's backend (native PyTorch by default). ``native`` forces native PyTorch;
+    ``flash_infer_hopper_mega_moe`` opts in to the Hopper kernel and fails instead of falling back.
+    """
+
     @override
     @classmethod
     def get_sample_overrides_cls(cls) -> type[SampleOverrides]:
@@ -3883,6 +3879,13 @@ class OmniSetupOverrides(SetupOverrides):
 
     A generator-only denoising step then skips the all-gather of the reasoner MLP weights.
     Incompatible with fsdp_cpu_offload.
+    """
+
+    moe_backend: MoEBackendChoice | None = None
+    """Inference-only. Routed-expert backend for published (Diffusers) and training (DCP) checkpoints.
+
+    Unset keeps the model config's backend (native PyTorch by default). ``native`` forces native PyTorch;
+    ``flash_infer_hopper_mega_moe`` opts in to the Hopper kernel and fails instead of falling back.
     """
 
     # Override defaults
@@ -4023,9 +4026,11 @@ class OmniSetupOverrides(SetupOverrides):
             self.model_memory_bytes = MODEL_MEMORY_BYTES_BY_SIZE[self.model_size]
         self._build_model_parallelism(world_size=world_size, device_memory_bytes=device_memory_bytes)
         self._build_context_parallelism(world_size=world_size)
-        if self.cfgp_size > 1 and self.use_batched_cfg:
-            log.warning("CFG parallelism takes precedence over batched CFG; disabling batched CFG.")
-            self.use_batched_cfg = False
+        if self.cfgp_size > 1 and self.use_batched_cfg != "off":
+            # Only an explicit "on" is worth a warning: "auto" is a default, not a request.
+            if self.use_batched_cfg == "on":
+                log.warning("CFG parallelism takes precedence over batched CFG; disabling batched CFG.")
+            self.use_batched_cfg = "off"
 
     @override
     def build_setup(

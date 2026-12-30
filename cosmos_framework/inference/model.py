@@ -681,6 +681,13 @@ class Cosmos3OmniModel(transformers.PreTrainedModel):
         self.executor = None
         with contextlib.chdir(_ROOT_DIR):
             if isinstance(target, type) and issubclass(target, MoTPipeline):
+                # Released Transfer-Auto snapshots predate the routed-expert option.
+                # Restore its current default only in the runtime copy.
+                if "moe" not in model_dict.config:
+                    from cosmos_framework.configs.base.defaults.moe import MoEConfig
+
+                    with omegaconf.open_dict(model_dict.config):
+                        model_dict.config.moe = omegaconf.OmegaConf.structured(MoEConfig())
                 # Historical HF recipes stored execution and network settings in model.config.
                 execution = omegaconf.OmegaConf.structured(MoTExecutorConfig(), flags={"allow_objects": True})
                 for key in execution:

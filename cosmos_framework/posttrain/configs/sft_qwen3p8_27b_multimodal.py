@@ -58,5 +58,5 @@ def build_config() -> PosttrainSFTConfig:
 
 
 def make_config() -> PosttrainSFTConfig:
-    """The cosmos_framework.utils.config.load_config entry point."""
+    """The imaginaire.config.load_config entry point."""
     return build_config()

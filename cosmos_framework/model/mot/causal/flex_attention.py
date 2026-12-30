@@ -10,7 +10,6 @@ from dataclasses import dataclass, fields
 from typing import Literal, get_args
 
 import torch
-from torch.nn.attention.flex_attention import BlockMask
 
 from cosmos_framework.configs.base.defaults.interactive_replay_attention import (
     TeacherForcingReplayPolicyConfig,
@@ -22,12 +21,12 @@ from cosmos_framework.configs.base.defaults.multiview_attention import (
 )
 from cosmos_framework.model.attention.flex.block_mask import (
     MaskMod,
-    build_block_mask_from_metadata_runs,
     metadata_run_groups,
 )
 from cosmos_framework.model.mot.attention.multiview_mask import (
     CaptionMaskItem,
     SensorMaskItem,
+    _with_radar_camera_rule,
     build_multiview_flex_metadata,
 )
 from cosmos_framework.model.mot.attention.multiview_mask import FlexMetadata as BaseFlexMetadata
@@ -75,6 +74,11 @@ class TeacherForcingFlexMetadata:
     query: FlexQueryMetadata
     teacher_forcing_replay_policy: TeacherForcingReplayPolicyConfig
     caption_time_bounds: tuple[torch.Tensor, torch.Tensor] | None = None  # 2*[KV], segmented prompts only
+    radar_id: torch.Tensor | None = None  # [KV]
+    camera_id: torch.Tensor | None = None  # [KV]
+    radar_camera_visibility: torch.Tensor | None = None  # [R+1,V+2]
+    clean_target_indexes: torch.Tensor | None = None  # [M_real] in unpadded GEN order
+    full_teacher_forcing: bool = False  # Two-pass TF without an AR, rolling or persistent cache.
 
     def __post_init__(self) -> None:
         if not isinstance(self.teacher_forcing_replay_policy, TeacherForcingReplayPolicyConfig):
@@ -93,6 +97,9 @@ class TeacherForcingFlexMetadata:
             field_value = getattr(self, field_name)
             if field_value.numel() != kv_len:
                 raise ValueError(f"{field_name} has {field_value.numel()} entries, expected {kv_len}.")
+        for ids in (self.radar_id, self.camera_id):
+            if (ids is None) != (self.radar_camera_visibility is None) or (ids is not None and ids.numel() != kv_len):
+                raise ValueError("Radar visibility requires physical IDs across the entire key stream.")
         if self.caption_time_bounds is not None and any(
             tensor.numel() != kv_len for tensor in self.caption_time_bounds
         ):
@@ -210,6 +217,8 @@ class _StreamFields:
     causal_step_id: torch.Tensor  # [S]
     caption_start: torch.Tensor | None = None  # [S]
     caption_end: torch.Tensor | None = None  # [S]
+    radar_id: torch.Tensor | None = None  # [S]
+    camera_id: torch.Tensor | None = None  # [S]
 
 
 def _key_stream_fields(metadata: TeacherForcingFlexMetadata) -> _StreamFields:
@@ -224,6 +233,8 @@ def _key_stream_fields(metadata: TeacherForcingFlexMetadata) -> _StreamFields:
         caption_scope=metadata.caption_scope,
         token_role_id=metadata.token_role_id,
         causal_step_id=metadata.causal_step_id,
+        radar_id=metadata.radar_id,
+        camera_id=metadata.camera_id,
         caption_start=(
             metadata.caption_time_bounds[0] if metadata.caption_time_bounds is not None else None
         ),  # [KV]|None
@@ -246,6 +257,12 @@ def _query_stream_fields(metadata: TeacherForcingFlexMetadata) -> _StreamFields:
         caption_scope=query.caption_scope,
         token_role_id=query.token_role_id,
         causal_step_id=query.causal_step_id,
+        radar_id=None
+        if metadata.radar_id is None
+        else metadata.radar_id[metadata.num_und : metadata.num_und + metadata.q_len].clone(),
+        camera_id=None
+        if metadata.camera_id is None
+        else metadata.camera_id[metadata.num_und : metadata.num_und + metadata.q_len].clone(),
     )
 
 
@@ -394,7 +411,7 @@ def _sensor_causal_steps(
         if not items:
             continue
         reference_interval = items[0].seconds_per_frame
-        if all(item.seconds_per_frame == reference_interval for item in items):
+        if all(item.seconds_per_frame == reference_interval and item.frame_timestamps is None for item in items):
             continue
         if reference_interval <= 0:
             raise ValueError("Joint teacher forcing requires a positive RGB latent frame interval")
@@ -420,6 +437,7 @@ def build_teacher_forcing_multiview_flex_metadata(
     teacher_forcing_replay_policy: TeacherForcingReplayPolicyConfig,
     materialized_target_frame_ranges: Sequence[tuple[int, int]] | None = None,
     clean_memory_seq_len: int = 0,
+    radar_camera_visibility: torch.Tensor | None = None,
     caption_mask_items: Sequence[Sequence[CaptionMaskItem]] | None = None,
 ) -> TeacherForcingFlexMetadata:
     """Build metadata for clean replay or noisy replay with a clean K/V suffix.
@@ -446,6 +464,7 @@ def build_teacher_forcing_multiview_flex_metadata(
         causal_offsets=causal_offsets,
         attention_scope=teacher_forcing_replay_policy.multiview_attention_scope,
         decomposed_temporal_window_seconds=None if window_seconds is None else (-window_seconds, 0.0),
+        radar_camera_visibility=radar_camera_visibility,
         # The replay policy expresses control visibility itself, through ``control_visibility``
         # and ``controls_read_strict_past_clean_rgb``: the replay predicate reads this metadata's
         # token fields, never the base predicate's control->sensor edge.
@@ -500,6 +519,8 @@ def build_teacher_forcing_multiview_flex_metadata(
         token_role_id=token_role_id[num_und:].clone(),  # [Q]
         causal_step_id=causal_step_id[num_und:].clone(),  # [Q]
     )
+    radar_id, camera_id = base.radar_id, base.camera_id
+    clean_indexes = None
     if pass_kind == "noisy":
         clean_indexes = build_teacher_forcing_clean_target_token_indexes(
             sensor_mask_items=sensor_mask_items,
@@ -517,6 +538,16 @@ def build_teacher_forcing_multiview_flex_metadata(
         clean_timestamp = base.timestamp[clean_source_indexes]  # [N_clean]
         clean_step_id = causal_step_id[clean_source_indexes]  # [N_clean]
         clean_pad = clean_memory_seq_len - clean_indexes.numel()
+        if base.radar_camera_visibility is not None:
+            assert radar_id is not None and camera_id is not None
+            # Only generated targets are copied to memory. Padding uses the table's unrestricted sentinels.
+            rows, cols = base.radar_camera_visibility.shape
+            radar_id = torch.cat(
+                (radar_id, torch.nn.functional.pad(radar_id[clean_source_indexes], (0, clean_pad), value=rows - 1))
+            )
+            camera_id = torch.cat(
+                (camera_id, torch.nn.functional.pad(camera_id[clean_source_indexes], (0, clean_pad), value=cols - 1))
+            )
         if clean_pad:
             sentinel = torch.full((clean_pad,), -1, device=device, dtype=torch.long)  # [P]
             clean_sample_id = torch.cat((clean_sample_id, sentinel))  # [M]
@@ -554,6 +585,10 @@ def build_teacher_forcing_multiview_flex_metadata(
         caption_scope=caption_scope,
         token_role_id=token_role_id,
         causal_step_id=causal_step_id,
+        radar_id=radar_id,
+        camera_id=camera_id,
+        radar_camera_visibility=base.radar_camera_visibility,
+        clean_target_indexes=clean_indexes,
         num_und=num_und,
         query=query,
         teacher_forcing_replay_policy=teacher_forcing_replay_policy,
@@ -840,6 +875,7 @@ def _teacher_forcing_pair_predicate(
     q_fields: _StreamFields,
     kv_fields: _StreamFields,
     teacher_forcing_replay_policy: TeacherForcingReplayPolicyConfig,
+    radar_camera_visibility: torch.Tensor | None = None,
 ) -> MaskMod:
     """Return replayed teacher-forcing visibility in query/key coordinates."""
     device = q_fields.view_id.device
@@ -899,7 +935,6 @@ def _teacher_forcing_pair_predicate(
         q_is_control = q_role == _ROLE_CONTROL  # [Q,1]
         q_is_target_condition = q_role == _ROLE_TARGET_CONDITION  # [Q,1]
         q_is_condition = q_is_control | q_is_target_condition  # [Q,1]
-        kv_is_noisy_rgb = kv_fields.is_noisy[kv_idx] & (~kv_fields.is_control[kv_idx])  # [1,KV]
         kv_is_clean_rgb = (kv_role == _ROLE_TARGET_CONDITION) | (kv_role == _ROLE_CLEAN_TARGET)  # [1,KV]
         control_step_allowed = (
             control_is_global | (control_is_causal & (kv_step <= q_step)) | (control_is_current & (kv_step == q_step))
@@ -932,7 +967,11 @@ def _teacher_forcing_pair_predicate(
         # Target-condition K/V is reused during AR. It must not encode a noisy target
         # from the same or a future replay chunk because neither is available when
         # the condition state is prefetched at inference.
-        condition_to_noisy_rgb = q_is_target_condition & kv_is_noisy_rgb & (kv_step < q_step) & in_scope  # [Q,KV]
+        # Use the live clean target in pass one and its cached copy in pass two.
+        # Otherwise given cameras relay earlier noisy scans to later predictions.
+        condition_to_clean_history = (
+            q_is_target_condition & (kv_role == _ROLE_CLEAN_TARGET) & (kv_step < q_step) & in_scope
+        )  # [Q,KV]
         target_to_current = q_is_current & (kv_role == _ROLE_CURRENT_TARGET) & (kv_step == q_step) & in_scope  # [Q,KV]
         clean_pass_causal = torch.where(
             clean_pass_is_frame_causal,
@@ -956,7 +995,7 @@ def _teacher_forcing_pair_predicate(
             | control_to_clean_rgb_history
             | target_condition_to_itself
             | target_condition_to_control
-            | condition_to_noisy_rgb
+            | condition_to_clean_history
             | target_to_current
             | target_to_clean
             | target_to_control
@@ -964,7 +1003,7 @@ def _teacher_forcing_pair_predicate(
         )  # [Q,KV]
         return (same_sample & allowed) | padding_to_padding  # [Q,KV]
 
-    return pair_allowed
+    return _with_radar_camera_rule(pair_allowed, q_fields, kv_fields, radar_camera_visibility)
 
 
 def _stream_metadata_groups(fields_: _StreamFields, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
@@ -983,42 +1022,3 @@ def _stream_metadata_groups(fields_: _StreamFields, device: torch.device) -> tup
             value = value.to(torch.float64).view(torch.int64)  # [S]
         group_fields.append(value)
     return metadata_run_groups(tuple(group_fields), device=device)
-
-
-def build_teacher_forcing_block_mask(
-    metadata: TeacherForcingFlexMetadata,
-    device: torch.device,
-    block_size: tuple[int, int],
-) -> BlockMask:
-    """Build a memory-augmented rectangular block mask without a dense token mask."""
-    q_block_size, kv_block_size = block_size
-    if metadata.q_len % q_block_size != 0:
-        raise ValueError(f"Query length {metadata.q_len} is not aligned to block size {q_block_size}.")
-    if metadata.num_und % kv_block_size != 0 or metadata.seq_len % kv_block_size != 0:
-        raise ValueError(f"UND/key lengths {(metadata.num_und, metadata.seq_len)} are not aligned to {kv_block_size}.")
-    query_fields = _query_stream_fields(metadata)
-    key_fields = _key_stream_fields(metadata)
-    pair_allowed = _teacher_forcing_pair_predicate(
-        query_fields,
-        key_fields,
-        metadata.teacher_forcing_replay_policy,
-    )
-    query_group_id, query_representatives = _stream_metadata_groups(query_fields, device)  # [Q], [GQ]
-    key_group_id, key_representatives = _stream_metadata_groups(key_fields, device)  # [KV], [GKV]
-    mask_mod = _teacher_forcing_pair_predicate(
-        query_fields,
-        key_fields,
-        metadata.teacher_forcing_replay_policy,
-    )
-    return build_block_mask_from_metadata_runs(
-        q_group_id=query_group_id,
-        kv_group_id=key_group_id,
-        q_representatives=query_representatives,
-        kv_representatives=key_representatives,
-        pair_allowed=pair_allowed,
-        mask_mod=mask_mod,
-        q_len=metadata.q_len,
-        kv_len=metadata.seq_len,
-        device=device,
-        block_size=block_size,
-    )

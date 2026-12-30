@@ -60,6 +60,7 @@ from cosmos_framework.tools.export.public_model_config import (
     check_exported_model_config_is_current,
     model_config_uses_public_aliases,
     restore_model_config_from_public_model_config,
+    strip_internal_context_parallel,
 )
 from cosmos_framework.tools.export.source_config_view import LegacyDefaultsView
 from cosmos_framework.trainer.pipelines.mot.config import MoTPipelineConfig
@@ -124,6 +125,8 @@ def write_source_config(output_dir: Path, model: Mapping[str, Any]) -> Path:
     restored, public = _wrapper_model(copy.deepcopy(dict(model)))
     config = restored.setdefault("config", {})
     config["parallelism"] = unstructure_config(LazyCall(ParallelismConfig)(**attrs.asdict(ParallelismConfig())))
+    if public:
+        strip_internal_context_parallel(config)
     config["attention_io_layout"] = ATTENTION_IO_LAYOUT
     config["compile"] = unstructure_config(LazyCall(CompileConfig)(**attrs.asdict(CompileConfig())))
     config["quantization"] = unstructure_config(LazyCall(QuantizationConfig)(**attrs.asdict(QuantizationConfig())))
@@ -274,10 +277,11 @@ def _source_network_construction(snapshot: Any) -> tuple[Any | None, AbstractCon
     ``Cosmos3VFMNetwork`` refuses the published ``multiview`` + causal combination outright (``model/mot/network.py``). Returns
     ``(None, nullcontext())`` for a bidirectional snapshot so :func:`load_mot_network` resolves the published config itself.
 
-    No ``require_gapped_replay`` here: that check guards the gapped same-view replay at RUN time (the inference loader calls it
-    before constructing a maskless replay network, on the CUDA construction device); a conversion loads weights and runs no
-    attention, so the exporter -- which constructs on the CPU like legacy's -- converts the maskless-replay students that
-    legacy's CPU-forced exporter cannot build (P1 acceptance finding F7, run_2950581_v2).
+    No ``require_replay_cudnn`` here: that check guards cuDNN replay at RUN time (the inference loader calls it before
+    constructing a cuDNN replay network, on the CUDA construction device); a conversion loads weights and runs no attention,
+    so the exporter -- which constructs on the CPU like legacy's -- takes the architecture-only construction, whose
+    device-independent geometry builds the same modules, and converts the replay students that legacy's CPU-forced exporter
+    cannot build (P1 acceptance finding F7, run_2950581_v2).
     """
     # the published causal flag as inference/config/hf.py reads it (the transformer metadata keeps precedence over model.config)
     published = getattr(snapshot, "config", None)
@@ -307,7 +311,8 @@ def _source_network_construction(snapshot: Any) -> tuple[Any | None, AbstractCon
             "installation."
         ) from exc
     causal = causal_pipeline_config(config, snapshot.config)
-    replay = causal_selectors.resolve_construction(causal)
+    # Export runs no attention: build the device-independent replay geometry.
+    replay = causal_selectors.resolve_construction(causal, device=None)
     if (
         replay is None
     ):  # single-view causal students build the base network from the causal config (three_way attention)

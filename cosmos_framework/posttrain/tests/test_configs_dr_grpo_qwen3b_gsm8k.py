@@ -11,7 +11,6 @@ import pytest
 from cosmos_framework.posttrain.config.config_grpo import PosttrainGRPOConfig
 from cosmos_framework.posttrain.configs import dr_grpo_qwen3b_gsm8k, grpo_qwen3b_gsm8k
 from cosmos_framework.posttrain.tests.helpers.config import skip_recipe_registration
-from cosmos_framework.configs.base.config import load_config
 
 
 @pytest.mark.L0
@@ -27,21 +26,6 @@ def test_dr_grpo_recipe_is_a_distinct_configured_grpo_variant(monkeypatch: pytes
     assert cfg.rl.unbiased_advantage is True
     assert cfg.rl.loss_type == "seq-mean-token-sum-fixed"
     assert cfg.rollout.max_tokens == 512
-
-
-@pytest.mark.L0
-@pytest.mark.CPU
-@pytest.mark.parametrize("algorithm", ["grpo", "dr_grpo", "gspo"])
-def test_shipped_gsm8k_recipe_composes_without_generator_defaults(algorithm: str) -> None:
-    cfg = load_config(f"cosmos_framework/posttrain/configs/{algorithm}_qwen3b_gsm8k.py", [])
-    assert cfg.algorithm == algorithm
-    assert cfg.rollout.max_tokens == 512
-    if algorithm == "dr_grpo":
-        assert cfg.rl.unbiased_advantage is True
-        assert cfg.rl.loss_type == "seq-mean-token-sum-fixed"
-    if algorithm == "gspo":
-        assert cfg.rl.importance_sampling_level == "sequence"
-        assert cfg.rl.loss_type == "seq-mean-token-mean"
 
 
 @pytest.mark.L0

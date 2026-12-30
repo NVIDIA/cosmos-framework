@@ -91,7 +91,6 @@ def _rolling_model_config(*, joint: bool) -> dict[str, Any]:
             "clean_pass_causality": "chunk",
             "multiview_attention_scope": "decomposed",
             "decomposed_temporal_window_seconds": 0.4,
-            "deduplicate_cross_view": True,
         },
         "multiview_attention": {
             "backend": "maskless",
@@ -308,6 +307,7 @@ def test_build_manifest_rejects_non_rolling_configs(tmp_path: Path, field: str, 
 
 
 def test_build_manifest_rejects_legacy_double_counting_policy(tmp_path: Path) -> None:
+    """A saved student trained with the removed deduplicate_cross_view=False double-counted keys; serving cannot."""
     config = _rolling_model_config(joint=False)
     config["teacher_forcing_replay_policy"]["deduplicate_cross_view"] = False
     with pytest.raises(ValueError, match="replay.deduplicate_cross_view"):

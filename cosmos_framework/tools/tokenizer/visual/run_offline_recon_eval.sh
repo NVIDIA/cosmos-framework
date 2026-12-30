@@ -9,9 +9,9 @@ IMAGINAIRE_ROOT="$(cd "${SCRIPT_DIR}/../../../../../.." && pwd)"
 
 cd "${IMAGINAIRE_ROOT}"
 
-QWEN0P6_CONFIG="${QWEN0P6_CONFIG:-${CONFIG:-projects/cosmos3/cosmos3/configs/base/experiment/tokenizer/visual/experiment/uniae_s3_siglip2_so400m_singledec_l48_textdec_qwen0p6b_32node_gcp.py}}"
+QWEN0P6_CONFIG="${QWEN0P6_CONFIG:-${CONFIG:-cosmos_framework/configs/base/experiment/tokenizer/visual/experiment/uniae_s3_siglip2_so400m_singledec_l48_textdec_qwen0p6b_32node_gcp.py}}"
 QWEN0P6_CKPT="${QWEN0P6_CKPT:-${CKPT:-s3://bucket/uniae/tok_experiments/uniae_s3_prod32_ditval_video_b1_50k_r1/checkpoints/iter_000050000.pt}}"
-NEMO2B_CONFIG="${NEMO2B_CONFIG:-projects/cosmos3/cosmos3/configs/base/experiment/tokenizer/visual/experiment/uniae_s3_siglip2_so400m_singledec_l48_textdec_nemotron2b_unified_32node_gcp.py}"
+NEMO2B_CONFIG="${NEMO2B_CONFIG:-cosmos_framework/configs/base/experiment/tokenizer/visual/experiment/uniae_s3_siglip2_so400m_singledec_l48_textdec_nemotron2b_unified_32node_gcp.py}"
 NEMO2B_CKPT="${NEMO2B_CKPT:-s3://bucket/uniae/tok_experiments/unified_nemotron2b_vqa25to45cap25to5_v25i25_bmuon8_decadamw_dec0p1_qkeps1e5_imix553_capalignv1_capkeepalive_encpezero_decapekeep_encpad8m_wrecover2q64_ncclasync_dephase_vw3_syncwin_metricwin50_decfullckpt_100k_r4_seed42/checkpoints/iter_000050000}"
 WAN22_CKPT="${WAN22_CKPT:-s3://bucket/pretrained/tokenizers/video/wan2pt2/Wan2.2_VAE.pth}"
 DCAE_CKPT="${DCAE_CKPT:-s3://bucket/pretrained/tokenizers/video/cosmos/dcae4x32x32_c64_t120_256p_fps_all_encoder_causal_decoder_chunk_causal_4_nogan_cosmos_pad_7_v0.2.pt}"

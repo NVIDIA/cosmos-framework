@@ -24,6 +24,12 @@ from cosmos_framework.posttrain.data.packer.base import (
     collapse_contiguous_token_runs,
 )
 from cosmos_framework.posttrain.data.packer.forward_routing import add_forward_routing
+from cosmos_framework.posttrain.data.packer.frame_video import (
+    FRAME_VIDEO_DECODE,
+    FRAME_VIDEO_FORMAT,
+    frozen_video_uuids,
+    materialize_frame_video,
+)
 from cosmos_framework.posttrain.schema import ObsBundle
 from cosmos_framework.posttrain.utils.identity import (
     canonical_json_sha256,
@@ -49,6 +55,7 @@ class Qwen3VLPolicyInput:
     logprob_masks: list[int]
     model_inputs: dict[str, torch.Tensor] = field(default_factory=dict)
     forward_routing: torch.Tensor | None = None  # [T-1,L,K] integer expert ids | None
+    frozen_video_uuids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -228,6 +235,33 @@ class Qwen3VLDataPacker(DataPacker):
                 if "video" not in block:
                     raise ValueError("video content block carries no video handle")
                 videos.append(block["video"])
+        for handle in videos:
+            if (
+                isinstance(handle, Mapping)
+                and ("format" in handle or "frames" in handle)
+                and handle.get("format") != FRAME_VIDEO_FORMAT
+            ):
+                raise ValueError("unsupported frozen video manifest format")
+        frozen = [isinstance(handle, Mapping) and handle.get("format") == FRAME_VIDEO_FORMAT for handle in videos]
+        if any(frozen):
+            if not all(frozen):
+                raise ValueError("a request cannot mix frozen frame manifests with opaque video handles")
+            if images:
+                raise ValueError("frozen video v1 does not mix separate images into the same request")
+            for index, (block, handle) in enumerate(zip(video_blocks, videos, strict=True)):
+                if any(key in block for key in ("fps", "num_frames", "min_frames", "max_frames")):
+                    raise ValueError("frozen video manifest owns sampling; block-level overrides are forbidden")
+                frames, metadata, uuid = materialize_frame_video(handle)
+                block.update(
+                    {
+                        "type": "video",
+                        "video": frames,
+                        "fps": metadata["fps"],
+                        "_frozen_video_metadata": metadata,
+                        "_frozen_video_uuid": uuid,
+                    }
+                )
+                videos[index] = np.stack(frames)  # [T,H,W,3], exact payload sent to vLLM
         return messages, images, videos
 
     @staticmethod
@@ -250,6 +284,19 @@ class Qwen3VLDataPacker(DataPacker):
     @staticmethod
     def _processor_kwargs(messages: list[dict[str, Any]]) -> dict[str, Any]:
         """Derive one processor contract shared by policy shaping and vLLM rollout requests."""
+        frozen_metadata = [
+            block["_frozen_video_metadata"]
+            for message in messages
+            for block in message["content"]
+            if "_frozen_video_metadata" in block
+        ]
+        if frozen_metadata:
+            return {
+                "videos_kwargs": {
+                    "do_sample_frames": False,
+                    "video_metadata": frozen_metadata[0] if len(frozen_metadata) == 1 else frozen_metadata,
+                }
+            }
         # The generic posttrain packer registry is imported by text-only CPU/Ray entrypoints. Keep
         # the optional Cosmos3 vision stack lazy so those imports do not require torchvision; the
         # Qwen packer resolves these helpers only when it actually shapes a Qwen request.
@@ -423,6 +470,7 @@ class Qwen3VLDataPacker(DataPacker):
             "processor": self.processor_semantics_identity(),
             "video_token_id": self.video_token_id,
             "spatial_merge_size": self.spatial_merge_size,
+            "frozen_video": {"format": FRAME_VIDEO_FORMAT, "decode": FRAME_VIDEO_DECODE},
         }
 
     @staticmethod
@@ -605,6 +653,7 @@ class Qwen3VLDataPacker(DataPacker):
 
     def _request(self, item: ObsBundle, *, prompt_token_ids: list[int] | None = None) -> dict[str, Any]:
         messages, images, videos = self._messages_and_media(item)
+        video_uuids = frozen_video_uuids(messages)
         materialized_images, image_uuids = self._materialize_vllm_images(images)
         self._bind_image_payloads(messages, materialized_images)
         if prompt_token_ids is None:
@@ -648,6 +697,8 @@ class Qwen3VLDataPacker(DataPacker):
             request["multi_modal_data"] = multi_modal_data
         if materialized_images:
             request["multi_modal_uuids"] = {"image": list(image_uuids)}
+        if video_uuids:
+            request.setdefault("multi_modal_uuids", {})["video"] = list(video_uuids)
         if vllm_kwargs:
             request["mm_processor_kwargs"] = vllm_kwargs
         return request
@@ -781,16 +832,49 @@ class Qwen3VLDataPacker(DataPacker):
         videos: list[Any],
     ) -> tuple[list[int], list[bool], dict[str, torch.Tensor]]:
         """Process already-resolved media and message bytes once for policy input."""
+        return self._hf_processor_inputs(messages, images, videos, keep_outer_video_markers=False)
+
+    def _hf_processor_inputs(
+        self, messages: list[dict[str, Any]], images: list[Any], videos: list[Any], *, keep_outer_video_markers: bool
+    ) -> tuple[list[int], list[bool], dict[str, torch.Tensor]]:
         chat_template = self._resolved_chat_template()
-        processed = self.processor.apply_chat_template(
-            messages,
-            tokenize=True,
-            add_generation_prompt=True,
-            return_dict=True,
-            return_tensors="pt",
-            chat_template=chat_template,
-            **self._processor_kwargs(messages),
-        )
+        processor_kwargs = self._processor_kwargs(messages)
+        if videos and callable(getattr(self.processor, "replace_video_token", None)):
+            # Token-replacement processors expand video_pad into timestamps and per-frame
+            # vision delimiters. Some engines replace the template's complete triplet, others only its
+            # video pad. Apply the matching layout to the logical input before HF computes any output IDs.
+            prompt = self.processor.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+                chat_template=chat_template,
+            )
+            video_token = self.processor.video_token
+            if prompt.count(video_token) != len(videos):
+                raise ValueError("Qwen3-VL rendered video placeholders do not match the media handles")
+            wrapped_video = self.processor.vision_start_token + video_token + self.processor.vision_end_token
+            if not keep_outer_video_markers:
+                prompt = prompt.replace(wrapped_video, video_token)
+            bos_token = getattr(self.tokenizer, "bos_token", None)
+            if bos_token is not None and prompt.startswith(bos_token):
+                processor_kwargs["add_special_tokens"] = False
+            processed = self.processor(
+                text=prompt,
+                images=[images] if images else None,
+                videos=[videos],
+                return_tensors="pt",
+                **processor_kwargs,
+            )
+        else:
+            processed = self.processor.apply_chat_template(
+                messages,
+                tokenize=True,
+                add_generation_prompt=True,
+                return_dict=True,
+                return_tensors="pt",
+                chat_template=chat_template,
+                **processor_kwargs,
+            )
         if not isinstance(processed, Mapping):
             items = getattr(processed, "items", None)
             if not callable(items):
@@ -891,6 +975,25 @@ class Qwen3VLDataPacker(DataPacker):
                 f"visual token count {expected_placeholders}"
             )
 
+    def _policy_processor_inputs(
+        self,
+        messages: list[dict[str, Any]],
+        images: list[Any],
+        videos: list[Any],
+        rollout_prefix: list[int] | None,
+    ) -> tuple[list[int], list[bool], dict[str, torch.Tensor]]:
+        """Shape the policy view. A video packer can match the engine's recorded placeholder layout."""
+        if videos and rollout_prefix and callable(getattr(self.processor, "replace_video_token", None)):
+            # Every inner group opens directly onto image/video pads. An outer video marker opens
+            # onto the first timestamp instead. get_policy_input checks ALL recomputed IDs below.
+            keep_outer = any(
+                token == self.vision_start_token_id and following not in (self.image_token_id, self.video_token_id)
+                for token, following in zip(rollout_prefix, rollout_prefix[1:], strict=False)
+            )
+            if keep_outer:
+                return self._hf_processor_inputs(messages, images, videos, keep_outer_video_markers=True)
+        return self._processor_inputs_from_messages(messages, images, videos)
+
     def get_policy_input(
         self,
         sample: ObsBundle,
@@ -901,7 +1004,10 @@ class Qwen3VLDataPacker(DataPacker):
     ) -> Qwen3VLPolicyInput:
         if n_ignore_prefix_tokens < 0:
             raise ValueError(f"n_ignore_prefix_tokens must be >= 0, got {n_ignore_prefix_tokens}")
-        processed_prompt_ids, prompt_attention, model_inputs = self._processor_inputs(sample)
+        messages, images, videos = self._messages_and_media(sample)
+        processed_prompt_ids, prompt_attention, model_inputs = self._policy_processor_inputs(
+            messages, images, videos, prompt_ids
+        )
         if prompt_ids is None:
             exact_prompt_ids = processed_prompt_ids
         else:
@@ -946,6 +1052,7 @@ class Qwen3VLDataPacker(DataPacker):
             attention_mask=attention_mask,
             logprob_masks=logprob_masks,
             model_inputs=model_inputs,
+            frozen_video_uuids=frozen_video_uuids(messages),
         )
 
     def policy_compute_max_len(self, processed_samples: list[Qwen3VLPolicyInput]) -> int:

@@ -12,7 +12,7 @@ Verifies that:
 
 import random
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import numpy as np
@@ -381,3 +381,166 @@ def test_tokenizer_trainer_validation_end_observes_ema_scope(monkeypatch: pytest
     ]
     assert model.training is True
     assert model.ema_active is False
+
+
+class _FakeOneLoggerBackend:
+    """In-memory stand-in for ``one_logger.core.OneLogger``: a key-value store plus logged metrics."""
+
+    store: dict[str, object]
+    logged: list[dict[str, object]]
+
+    def __init__(self, config: dict[str, object]) -> None:
+        del config
+        self.store = {}
+        self.logged = []
+
+    def store_has_key(self, key: str) -> bool:
+        return key in self.store
+
+    def store_set(self, key: str, value: object) -> None:
+        self.store[key] = value
+
+    def store_get(self, key: str) -> object:
+        return self.store[key]
+
+    def log_metrics(self, metrics: dict[str, object]) -> None:
+        self.logged.append(dict(metrics))
+
+    def log_app_tag(self, app_tag: object) -> None:
+        del app_tag
+
+
+def test_tokenizer_trainer_times_onelogger_train_iterations(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tokenizer loop must drive the OneLogger iteration timer, or goodput reports count zero iterations."""
+    import sys
+    import types
+
+    from cosmos_framework.runtime.launch.one_logger import one_logger_utils
+    from cosmos_framework.trainer.pipelines.tokenizer.visual import trainer as trainer_module
+
+    one_logger_package = types.ModuleType("one_logger")
+    one_logger_core = types.ModuleType("one_logger.core")
+    one_logger_core.OneLogger = _FakeOneLoggerBackend  # type: ignore[attr-defined]
+    one_logger_package.core = one_logger_core  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "one_logger", one_logger_package)
+    monkeypatch.setitem(sys.modules, "one_logger.core", one_logger_core)
+    monkeypatch.setattr(one_logger_utils, "one_logger", None)
+    one_logger_utils.initialize_one_logger(
+        dict(
+            enable_for_current_rank=True,
+            one_logger_project="test",
+            one_logger_run_name="test",
+            one_logger_async=False,
+            log_every_n_train_iterations=1,
+            app_tag="test",
+            app_tag_run_name="test",
+            app_tag_run_version="0.0.0",
+            world_size=1,
+            batch_size=1,
+            micro_batch_size=1,
+            global_batch_size=1,
+            train_iterations_target=2,
+            train_samples_target=2,
+            is_baseline_run=False,
+            is_train_iterations_enabled=True,
+            is_validation_iterations_enabled=False,
+            is_test_iterations_enabled=False,
+            is_save_checkpoint_enabled=False,
+            is_log_throughput_enabled=False,
+        )
+    )
+    one_logger = one_logger_utils.get_one_logger()
+    backend = one_logger.one_logger
+    assert isinstance(backend, _FakeOneLoggerBackend)
+
+    events: list[str] = []
+    grad_accum_iter = 2
+    max_iter = 2
+
+    class Pipeline(nn.Module):
+        def to(self, *args: object, **kwargs: object) -> "Pipeline":
+            del args, kwargs
+            return self
+
+    class Callbacks:
+        def on_train_start(self, model: object, *, iteration: int) -> None:
+            del model
+            one_logger.on_train_start(set_barrier=False, train_iterations_start=iteration)
+
+        def on_training_step_batch_start(self, *args: object, iteration: int) -> None:
+            del args, iteration
+            one_logger.on_train_batch_start(set_barrier=False)
+
+        def on_training_step_batch_end(self, *args: object, iteration: int) -> None:
+            del args, iteration
+            one_logger.on_train_batch_end(set_barrier=False)
+
+        def __getattr__(self, name: str) -> object:
+            def record(*args: object, **kwargs: object) -> None:
+                del args, kwargs
+                events.append(name)
+
+            return record
+
+    executor = SimpleNamespace(
+        on_train_start=lambda memory_format: None,
+        init_optimizer_scheduler=lambda optimizer, scheduler: (SimpleNamespace(), SimpleNamespace()),
+    )
+    trainer = object.__new__(trainer_module.TokenizerTrainer)
+    trainer.config = SimpleNamespace(
+        executor=None,
+        optimizer=None,
+        scheduler=None,
+        checkpoint=SimpleNamespace(save_enabled=False, save_iter=1),
+        trainer=SimpleNamespace(
+            memory_format=torch.preserve_format,
+            grad_scaler_args={"enabled": False},
+            max_iter=max_iter,
+            grad_accum_iter=grad_accum_iter,
+            distributed_parallelism="fsdp",
+            run_validation=False,
+            timeout_period=0,
+        ),
+    )
+    trainer.callbacks = Callbacks()
+    trainer.checkpointer = SimpleNamespace(load=lambda *args: 0, finalize=lambda: None)
+    trainer.straggler_detector = SimpleNamespace(generate_report=lambda iteration: None)
+    batches = iter([{"index": torch.tensor(index)} for index in range(grad_accum_iter * max_iter)])  # [] each
+    trainer._fetch_training_batch = lambda dataloader_iter, iteration: next(batches, None)  # type: ignore[method-assign]
+    trainer._poll_async_checkpoint_completion = lambda: events.append("poll")  # type: ignore[method-assign]
+
+    def training_step(data_batch: dict[str, torch.Tensor], iteration: int) -> tuple[dict, torch.Tensor]:
+        del data_batch, iteration
+        trainer.grad_accum_iter = (trainer.grad_accum_iter + 1) % grad_accum_iter
+        return {}, torch.zeros(())  # []
+
+    trainer.training_step = training_step  # type: ignore[method-assign]
+    real_start, real_end = (
+        trainer_module.one_logger_train_step_timer_start,
+        trainer_module.one_logger_train_step_timer_end,
+    )
+
+    def timer_start() -> None:
+        events.append("timer_start")
+        real_start()
+
+    def timer_end() -> None:
+        events.append("timer_end")
+        real_end()
+
+    monkeypatch.setattr(trainer_module, "one_logger_train_step_timer_start", timer_start)
+    monkeypatch.setattr(trainer_module, "one_logger_train_step_timer_end", timer_end)
+    monkeypatch.setattr(trainer_module, "instantiate", lambda config, pipeline: executor)
+    monkeypatch.setattr(trainer_module, "validate_lr_schedule_horizon", lambda *args, **kwargs: None)
+    monkeypatch.setattr(trainer_module, "maybe_enable_profiling", lambda config, global_step: nullcontext())
+    monkeypatch.setattr(trainer_module, "maybe_enable_memory_snapshot", lambda config, global_step: nullcontext())
+    monkeypatch.setattr(trainer_module, "_move_training_batch_to_cuda", lambda host_batch: host_batch)
+    monkeypatch.setattr(trainer_module.distributed, "barrier", lambda: None)
+
+    trainer.train(Pipeline(), [], None)
+
+    step_events = [event for event in events if event in {"timer_start", "on_training_step_end", "poll", "timer_end"}]
+    assert step_events == ["timer_start", "timer_start", "on_training_step_end", "poll", "timer_end"] * max_iter
+    assert backend.store["train_iterations"] == max_iter
+    assert backend.store["train_iterations_end"] == max_iter
+    assert backend.store["train_iterations_time_total"] > 0

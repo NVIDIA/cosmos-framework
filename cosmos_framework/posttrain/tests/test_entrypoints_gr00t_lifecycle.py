@@ -90,7 +90,7 @@ def local_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         rollout, gateway = Rollout(), Gateway("sim")
         evaluation_enabled = recipe.validation.enabled if evaluation is None else evaluation
         evaluation_gateway = Gateway("eval_sim") if evaluation_enabled else None
-        from cosmos_framework.utils.lazy_config import instantiate
+        from cosmos_framework.configs.core import instantiate
         from cosmos_framework.posttrain.control.buffer import ExperienceBuffer
         from cosmos_framework.posttrain.roles.reward.worker import RewardWorker
 
@@ -581,8 +581,8 @@ def test_partial_initialization_error_survives_bounded_pending_sdk_finish(
         observers.append(result)
         return result
 
-    def fail_after_client(self, sdk_config):
-        initialize(self, sdk_config)
+    def fail_after_client(self, sdk_config, **kwargs):
+        initialize(self, sdk_config, **kwargs)
         finish = self.one_logger.finish
 
         def blocked_finish():

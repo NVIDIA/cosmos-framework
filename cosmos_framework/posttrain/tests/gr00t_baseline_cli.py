@@ -140,7 +140,7 @@ class CalibrationWorker:
         import torch
         from gr00t.policy.gr00t_policy import Gr00tPolicy
 
-        from cosmos_framework.utils.lazy_config import instantiate
+        from cosmos_framework.configs.core import instantiate
         from cosmos_framework.posttrain.config.config_joint_ppo import resolve_joint_config
         from cosmos_framework.posttrain.tests.helpers.gr00t_parity_gate import isaac_auto_classes
 
@@ -250,7 +250,7 @@ class CalibrationWorker:
         return {"tasks": tasks, "complete": True}
 
     def start_omni(self):
-        from cosmos_framework.utils.lazy_config import instantiate
+        from cosmos_framework.configs.core import instantiate
         from cosmos_framework.posttrain.tests.helpers.gr00t_calibration import CalibrationGr00tBody
 
         self.omni = CalibrationGr00tBody(
@@ -471,7 +471,7 @@ def main():
     import ray
 
     from cosmos_framework.configs.base.config import load_config
-    from cosmos_framework.utils.lazy_config import instantiate
+    from cosmos_framework.configs.core import instantiate
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)

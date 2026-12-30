@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """GPU-less objective-specific policy/rollout temperature contracts.
 
 Sampling temperature, policy-loss temperature, and teacher-scoring temperature are distinct
@@ -15,8 +14,9 @@ from dataclasses import dataclass
 from numbers import Real
 from typing import Any, Literal
 
-Algorithm = Literal["grpo", "opd"]
-_VLLM_MIN_TEMPERATURE = 0.01
+from cosmos_framework.posttrain.roles.rollout.serving.sampling import VLLM_MIN_TEMPERATURE
+
+Algorithm = Literal["grpo", "opd", "mopd"]
 
 
 @dataclass(frozen=True)
@@ -84,7 +84,7 @@ def _boolean(name: str, value: Any) -> bool:
 
 def _sampling(rollout: Any) -> SamplingSemantics:
     temperature = _positive_real("rollout.temperature", rollout.temperature)
-    if temperature < _VLLM_MIN_TEMPERATURE:
+    if temperature < VLLM_MIN_TEMPERATURE:
         raise ValueError(
             "rollout.temperature must be 0.01 or greater for the current vLLM backend: "
             f"vLLM rewrites values in (0, 0.01) to 0.01, got {rollout.temperature!r}"
@@ -120,6 +120,21 @@ def opd_temperature_contract(rl: Any, rollout: Any) -> TemperatureContract:
         use_rollout_logprobs_for_loss=_boolean("rl.use_rollout_logprobs_for_loss", rl.use_rollout_logprobs_for_loss),
         teacher_signal_mode=str(rl.teacher.signal_mode),
         teacher_temperature=_positive_real("teacher.scoring_temperature", rl.teacher.scoring_temperature),
+    )
+
+
+def mopd_temperature_contract(rl: Any, rollout: Any) -> TemperatureContract:
+    """Resolve the MOPD contract: teachers score raw logits, so their temperature is fixed at 1."""
+    objective = rl.distillation.objective.resolved()
+    return TemperatureContract(
+        algorithm="mopd",
+        objective=objective.name,
+        rollout=_sampling(rollout),
+        policy_temperature=_positive_real("rl.temperature", rl.temperature),
+        # The rollout score enters only the sampled-token advantage, never a ratio.
+        use_rollout_logprobs_for_loss=objective.student_logprob_source == "rollout",
+        teacher_signal_mode=objective.payload,
+        teacher_temperature=1.0,
     )
 
 
@@ -160,6 +175,22 @@ def check_temperature(contract: TemperatureContract) -> TemperatureCheck:
                     "rollout.temperature == rl.temperature == 1.0; the current vLLM rollout backend "
                     "returns raw, untempered logprobs"
                 )
+        return TemperatureCheck(tuple(errors))
+
+    if contract.algorithm == "mopd":
+        if policy_temperature != 1.0:
+            errors.append(
+                f"MOPD requires rl.temperature=1.0 to match the raw teacher logprobs, got {policy_temperature:g}"
+            )
+        if contract.use_rollout_logprobs_for_loss:
+            # The recorded vLLM logprobs (raw for the single-turn engine, processed at the service temperature for
+            # Harbor) are the student score only for an unwarped T=1 behavior distribution, where both coincide.
+            if rollout.temperature != 1.0:
+                errors.append(
+                    "MOPD student_logprob_source='rollout' requires rollout.temperature=1.0, "
+                    f"got {rollout.temperature:g}"
+                )
+            errors.extend(_rollout_warp_errors(rollout, owner="MOPD student_logprob_source='rollout'"))
         return TemperatureCheck(tuple(errors))
 
     if contract.algorithm != "opd":

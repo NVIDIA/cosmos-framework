@@ -12,12 +12,10 @@ types.  The dispatch is installed on each attention layer by
 from typing import Any
 
 import torch
-from torch.nn.attention.flex_attention import BlockMask
 
 from cosmos_framework.configs.base.defaults.interactive_replay_attention import (
     TeacherForcingReplayPolicyConfig,
 )
-from cosmos_framework.model.attention.flex.torch_backend import FlexBackend, flex_attention
 from cosmos_framework.model.attention.frontend import (
     attention,
     multi_dimensional_attention,
@@ -25,9 +23,18 @@ from cosmos_framework.model.attention.frontend import (
 )
 from cosmos_framework.model.attention.masks import CausalType
 from cosmos_framework.model.attention.merge_bridge import MergeAttentionsBridge
+from cosmos_framework.model.attention.rotary_cape import _rotary_cape_transform
+from cosmos_framework.model.mot.attention.av_rotary_cape import apply_av_cape
 from cosmos_framework.model.mot.attention.mot_attention import SplitInfo
 from cosmos_framework.model.mot.attention.mot_attention import (
     dispatch_attention as vfm_dispatch_attention,
+)
+from cosmos_framework.model.mot.causal.cudnn_replay import (
+    ReplayCudnnPlan,
+    ReplayFlexPlan,
+    ReplayPlan,
+    cat_replay_kv,
+    replay_attention,
 )
 from cosmos_framework.model.mot.causal.kv_cache import (
     ARMemoryValue,
@@ -37,11 +44,6 @@ from cosmos_framework.model.mot.causal.kv_cache import (
     TFNoisyMemoryValue,
     TFReplayCleanMemoryValue,
     write_current_kv_to_static_buffer,
-)
-from cosmos_framework.model.mot.causal.maskless_attention import (
-    ReplayMasklessPlan,
-    cat_replay_kv,
-    replay_maskless_attention,
 )
 from cosmos_framework.model.mot.causal.memory_modules import ARTextLayerCache, KVToStore, MemoryValue
 from cosmos_framework.model.mot.causal.merge_attention import merge_attentions_ac_safe
@@ -410,14 +412,12 @@ def multiview_attention_with_memory(
     packed_key_states_normalized: SequencePack | None,
     memory_k: torch.Tensor | None,  # [1,N_memory,H,D]
     memory_v: torch.Tensor | None,  # [1,N_memory,H,D]
-    flex_block_mask: BlockMask | None,
-    flex_backend: FlexBackend | None,
-    replay_maskless_plan: ReplayMasklessPlan | None = None,
+    replay_plan: ReplayPlan,
     text_sink_layer: RollingTextSinkLayer | None = None,
     prompt_layout: RollingPromptLayout | None = None,
     text_cache: ARTextLayerCache | None = None,
 ) -> SequencePack:
-    """Run Flex or maskless multiview replay with an optional key-only K/V suffix."""
+    """Run multiview replay (a cuDNN or PyTorch FlexAttention plan) with an optional key-only K/V suffix."""
     if (memory_k is None) != (memory_v is None):
         raise ValueError("memory_k and memory_v must be provided together.")
     packed_key_normalized = (
@@ -472,26 +472,15 @@ def multiview_attention_with_memory(
         assert memory_v is not None
         key_parts.append(memory_k.squeeze(0))  # [N_memory,H,D]
         value_parts.append(memory_v.squeeze(0))  # [N_memory,H,D]
-    concatenate = cat_replay_kv if replay_maskless_plan is not None and memory_k is not None else torch.cat
+    concatenate = cat_replay_kv if memory_k is not None else torch.cat
     flex_keys = concatenate(key_parts).unsqueeze(0)  # [1,N_und+N_gen+N_memory,H,D]
     flex_values = concatenate(value_parts).unsqueeze(0)  # [1,N_und+N_gen+N_memory,H,D]
-    if replay_maskless_plan is not None:
-        full_res = replay_maskless_attention(
-            full_q.unsqueeze(0),
-            flex_keys,
-            flex_values,
-            replay_maskless_plan,  # [1,N_gen,H,D], [1,KV,H,D], [1,KV,H,D]
-        )  # [1,N_gen,H,D]
-    else:
-        if flex_block_mask is None or flex_backend is None:
-            raise ValueError("Two-way Flex replay requires its mask and backend.")
-        full_res = flex_attention(
-            full_q.unsqueeze(0),  # [1,N_gen,H,D]
-            flex_keys,
-            flex_values,
-            flex_block_mask,
-            flex_backend,
-        )  # [1,N_gen,H,D]
+    full_res = replay_attention(
+        full_q.unsqueeze(0),
+        flex_keys,
+        flex_values,
+        replay_plan,  # [1,N_gen,H,D], [1,KV,H,D], [1,KV,H,D]
+    )  # [1,N_gen,H,D]
     full_out = full_res.squeeze(0).flatten(-2, -1)  # [N_gen,H*D]
     return from_mode_splits(causal_out, full_out, packed_query_states)
 
@@ -2133,10 +2122,11 @@ def dispatch_attention_with_memory(
 ) -> tuple[SequencePack, KVToStore | None]:
     """Dispatch that routes memory-augmented attention to the appropriate kernel.
 
-    - Joint persistent sensor K/V requires a maskless replay plan.
-    - Two-way replay metadata with TF or multiview AR memory →
-      ``multiview_attention_with_memory`` (Flex or maskless). Maskless plans
-      require a replay-memory value even when its cached K/V tensors are absent.
+    - Joint persistent sensor K/V requires a replay plan (cuDNN or PyTorch FlexAttention).
+    - Two-way replay metadata with TF or multiview AR memory and its replay plan →
+      ``multiview_attention_with_memory``. Replay plans require a replay-memory value
+      even when its cached K/V tensors are absent, and replay memory on two-way
+      metadata requires a replay plan.
     - ``KVTrainMemoryValue`` → ``three_way_attention_with_memory``
       (rolling-KV *training* path)
     - ``ARMemoryValue`` with ``frame_idx > 0`` → ``attention_AR_gen_only``
@@ -2147,37 +2137,44 @@ def dispatch_attention_with_memory(
     - ``ARMemoryValue`` with ``frame_idx == 0`` → interactive no-memory dispatch
     - ``None`` without a replay plan → interactive no-memory dispatch
     """
-    replay_maskless_plan = getattr(attention_mask, "replay_maskless_plan", None)
-    if replay_maskless_plan is not None and not isinstance(replay_maskless_plan, ReplayMasklessPlan):
-        raise TypeError("Maskless attention requires a ReplayMasklessPlan.")
-    if isinstance(memory_value, JointARMemoryValue) and replay_maskless_plan is None:
-        raise ValueError("Joint AR memory requires a maskless replay plan.")
+    replay_plan = getattr(attention_mask, "replay_plan", None)
+    if replay_plan is not None and not isinstance(replay_plan, (ReplayCudnnPlan, ReplayFlexPlan)):
+        raise TypeError("Multiview replay attention requires a ReplayCudnnPlan or a ReplayFlexPlan.")
+    if isinstance(memory_value, JointARMemoryValue) and replay_plan is None:
+        raise ValueError("Joint AR memory requires a replay plan.")
     is_replay_memory = isinstance(
         memory_value, (TFReplayCleanMemoryValue, TFNoisyMemoryValue, MultiviewARMemoryValue, JointARMemoryValue)
     )
-    if replay_maskless_plan is not None and not is_replay_memory:
-        raise TypeError("Maskless multiview replay requires a replay memory value.")
+    if replay_plan is not None and not is_replay_memory:
+        raise TypeError("Multiview replay requires a replay memory value.")
+    two_way = isinstance(attention_mask, SplitInfo) and not attention_mask.is_three_way
+    if two_way and is_replay_memory and replay_plan is None:
+        raise ValueError("Multiview replay memory requires the replay plan the interactive network builds per pack.")
 
-    if (
-        isinstance(attention_mask, SplitInfo)
-        and not attention_mask.is_three_way
-        and is_replay_memory
-        and (replay_maskless_plan is not None or attention_mask.flex_block_mask is not None)
-    ):
+    if two_way and is_replay_memory:
         if isinstance(memory_value, TFNoisyMemoryValue):
             memory_k, memory_v = memory_value.cached_clean_gen_k, memory_value.cached_clean_gen_v  # each [1,M,H,D]
         elif isinstance(memory_value, (MultiviewARMemoryValue, JointARMemoryValue)):
             memory_k, memory_v = memory_value.cached_gen_k, memory_value.cached_gen_v  # each [1,M,H,D]
         else:
             memory_k, memory_v = None, None
+        if (payload := attention_mask.rotary_cape_payload) is not None:
+            packed_query_states = apply_av_cape(packed_query_states, payload)
+            packed_key_states = apply_av_cape(packed_key_states, payload)
+            if packed_key_states_normalized is not None:
+                packed_key_states_normalized = apply_av_cape(packed_key_states_normalized, payload)
+            if memory_k is not None:
+                history = attention_mask.clean_key_cape_payload
+                if history is None or memory_k.shape[:2] != (1, history.shape[0]):
+                    raise ValueError("CaPE requires the physical poses of all selected TF history keys.")
+                # Stored K is pre-CaPE. Apply the same rotation as pass one exactly once, leaving V unchanged.
+                memory_k = _rotary_cape_transform(memory_k.squeeze(0), history, 31, 55).unsqueeze(0)
         output = multiview_attention_with_memory(
             packed_query_states,
             packed_key_states,
             packed_value_states,
             packed_key_states_normalized=packed_key_states_normalized,
-            flex_block_mask=attention_mask.flex_block_mask,
-            flex_backend=attention_mask.flex_backend,
-            replay_maskless_plan=replay_maskless_plan,
+            replay_plan=replay_plan,
             memory_k=memory_k,
             memory_v=memory_v,
             text_sink_layer=memory_value.text_sink_layer if isinstance(memory_value, MultiviewARMemoryValue) else None,

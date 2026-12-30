@@ -10,7 +10,11 @@ from typing import Any
 
 import torch
 import torchvision
-import wandb
+
+try:
+    import wandb
+except ImportError:
+    wandb = None  # type: ignore[assignment]
 
 from cosmos_framework.callbacks.every_n import EveryN
 from cosmos_framework.parallelism import context as distributed

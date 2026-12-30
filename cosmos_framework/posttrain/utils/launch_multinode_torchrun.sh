@@ -12,10 +12,10 @@
 # Env overrides: REPO_ROOT, CONTAINER_NAME, GPUS_PER_NODE, RAY_PORT (reused as the rendezvous port),
 # RUN_CMD (the torchrun payload, e.g. "-m cosmos_framework.posttrain.entrypoints.dpo -- experiment=..."),
 # VENV_ACTIVATE, POSTTRAIN_RUNTIME_ENV (launcher-generated literal exports after venv activation).
-# See operator-provided multinode documentation for the full tutorial.
+# See cosmos_framework/posttrain/docs/howto/multinode.md for the full tutorial.
 set -uo pipefail
 
-REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)}"
+REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}"
 CONTAINER_WORKDIR="${CONTAINER_WORKDIR:-$REPO_ROOT}"
 CONTAINER_NAME="${CONTAINER_NAME:-posttrain_mn}"
 GPUS_PER_NODE="${GPUS_PER_NODE:-8}"

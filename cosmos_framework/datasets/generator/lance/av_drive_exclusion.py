@@ -37,7 +37,20 @@ _NAME_PATTERN = re.compile(r"^[a-z0-9_]+$")
 _UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 _DRIVE_ID_PATTERN = re.compile(rf"^{_UUID}$")
 _GROUP_STATUSES = ("active", "placeholder")
-_REPO_ROOT = Path(__file__).resolve().parents[6]
+
+
+def _resolve_repo_root() -> Path:
+    resolved = Path(__file__).resolve()
+    for parent in resolved.parents:
+        if (parent / ".git").exists():
+            return parent
+    pkg_root = resolved.parents[3]
+    if pkg_root.parent.name == "cosmos3" and len(pkg_root.parents) > 2:
+        return pkg_root.parents[2]
+    return pkg_root.parent
+
+
+_REPO_ROOT = _resolve_repo_root()
 
 
 @dataclass

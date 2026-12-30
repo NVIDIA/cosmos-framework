@@ -28,7 +28,8 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, runtime_check
 
 import torch
 
-from cosmos_framework.posttrain.checkpoint import CheckpointManager
+from cosmos_framework.trainer.optimization.optimizer_factory import OptimizersContainer
+from cosmos_framework.posttrain.checkpoint.manager import CheckpointManager
 from cosmos_framework.posttrain.schema.checkpoint import CheckpointComponentPlan
 
 if TYPE_CHECKING:
@@ -158,9 +159,12 @@ class _PristineOptimizerGuard:
         what gets written, so a pristine checkpoint would otherwise persist the probe's moments
         and any group key it created -- handing every later reader an optimizer that has stepped
         once. Group keys present before the probe are kept: they are this run's real
-        hyperparameters, and restore needs them.
+        hyperparameters, and restore needs them. Flattened ``OptimizersContainer`` state dicts
+        initialize zero-step buffers directly without a synthetic step and pass through unchanged.
         """
         if not self.pristine or optim_state is None:
+            return optim_state
+        if "state" not in optim_state and "param_groups" not in optim_state:
             return optim_state
         groups = [
             {key: value for key, value in group.items() if key == "params" or key in keys}
@@ -230,6 +234,15 @@ class TrainerProtocol(Protocol):
         """Drain asynchronous checkpoint work before this trainer's process group is destroyed."""
         ...
 
+    def commit_pending_checkpoint(self) -> None:
+        """Make the last ``save`` durable (control files and pointer written) when a background writer still holds its
+        shards; a no-op otherwise. Collective across this trainer's ranks."""
+        ...
+
+    def checkpoint_commit_status(self, location: str) -> str:
+        """``"pending"`` / ``"committed"`` / ``"failed"`` for a location this trainer saved (`CheckpointManager.commit_status`)."""
+        ...
+
     def set_loaded_checkpoint_provenance(self, provenance: dict[str, int | str]) -> None:
         """Bind the exact directory generation read by setup for cross-role resume checks."""
         ...
@@ -265,7 +278,6 @@ class ObjectiveValidatingTrainerProtocol(TrainerProtocol, Protocol):
 class BaseTrainer(ABC):
     """Shared finite-update state and checkpoint lifecycle for concrete trainer engines."""
 
-    opt: torch.optim.Optimizer
     force_finite_grads: bool
     nonfinite_update: _NonFiniteUpdatePolicy
     require_gradients: bool
@@ -286,7 +298,7 @@ class BaseTrainer(ABC):
 
     def __init__(
         self,
-        optimizer: torch.optim.Optimizer,
+        optimizer: torch.optim.Optimizer | OptimizersContainer,
         *,
         grad_accum: int = 1,
         force_finite_grads: bool = True,
@@ -299,8 +311,13 @@ class BaseTrainer(ABC):
         upload: dict[str, Any] | None = None,
         checkpoint_store: Mapping[str, Any] | CheckpointStore | None = None,
         checkpoint_manager: CheckpointManager | None = None,
+        optimized_module: torch.nn.Module | None = None,
     ) -> None:
-        self.opt = optimizer
+        # A role owns one `OptimizersContainer` for `step` and `zero_grad`; callers may supply it directly.
+        # Single-optimizer runs retain the raw `self.opt` for state inspection and nested-FQN checkpoints.
+        # Multi-optimizer roles inspect all members and use the container's flattened checkpoint layout.
+        self._optimized_module = optimized_module
+        self.optimizers = self._containerize(optimizer)
         self.grad_accum = max(1, int(grad_accum))
         # TOKEN_SUM + grad_accum>1 is not refused here: `backward` (algorithm/primitives/objective.py)
         # recovers the chunk sum and normalizes once at the step via the objective's weight sum,
@@ -356,6 +373,10 @@ class BaseTrainer(ABC):
         """No-op default; engine trainers with GPU-resident state override it."""
         return 0.0
 
+    def offloaded(self) -> bool:
+        """Whether this trainer currently sits on the host (engine trainers override it with their residency)."""
+        return False
+
     @property
     def checkpoint_format(self) -> str:
         """Checkpoint format selected by the shared lifecycle manager."""
@@ -399,6 +420,40 @@ class BaseTrainer(ABC):
         self.onload()
         self.checkpoint_manager.finalize()
 
+    def commit_pending_checkpoint(self) -> None:
+        """Commit the last save's deferred control tail on this rank's manager (`CheckpointManager.commit_pending`).
+
+        The controller's coordinator calls this on every trainer rank before it promotes an external-copy staging
+        directory or needs the save durable at exit: the manager holding the pending tail is this trainer's, not the
+        coordinator's own (the SFT entry builds one lifecycle for the trainer and another for the loop).
+
+        The commit is collective (`run_rank_converged` puts its flag on the device) and may write control files, so it
+        needs a resident trainer. The loop may have parked it already (colocated GRPO offloads the policy before the
+        final commit, and the memory saver forbids device access while paused): the trainer comes back for the commit
+        and is parked again, so the caller's residency is unchanged.
+        """
+        parked = self.offloaded()
+        if parked:
+            self.onload()
+        try:
+            self.checkpoint_manager.commit_pending()
+        finally:
+            if parked:
+                self.offload()
+
+    def checkpoint_commit_status(self, location: str) -> str:
+        """This trainer's manager's verdict on a save it wrote (`CheckpointManager.commit_status`), for the
+        coordinator's save-success credit."""
+        return self.checkpoint_manager.commit_status(location)
+
+    def _poll_checkpoint_writes(self) -> None:
+        """Let the manager commit a save whose shards a background writer finished (`CheckpointManager.poll_async`).
+
+        Called at the top of every ``train`` call: that is where every trainer rank is converged, which the
+        commit (a collective) requires. A no-op unless a tail is deferred.
+        """
+        self.checkpoint_manager.poll_async()
+
     def _save_dcp_components(
         self,
         path: str,
@@ -411,7 +466,7 @@ class BaseTrainer(ABC):
         update_latest: bool,
     ) -> str:
         """Commit engine-extracted DCP state through the shared manager lifecycle."""
-        from cosmos_framework.posttrain.checkpoint import rank0_snapshot_is_immutable_cpu
+        from cosmos_framework.posttrain.checkpoint.manager import rank0_snapshot_is_immutable_cpu
 
         return self.checkpoint_manager.save_dcp(
             path,
@@ -477,9 +532,59 @@ class BaseTrainer(ABC):
         """Return the loaded directory generation, when available."""
         return None if self._loaded_checkpoint_provenance is None else dict(self._loaded_checkpoint_provenance)
 
+    _supports_multi_optimizer: bool = False
+
+    def _has_multi_optimizers(self) -> bool:
+        return len(self.optimizers.optimizers) > 1
+
+    def _containerize(self, optimizer: Any) -> OptimizersContainer:
+        if isinstance(optimizer, OptimizersContainer):
+            container = optimizer
+        else:
+            if self._optimized_module is None:
+                raise TypeError(
+                    "a raw optimizer needs `optimized_module` (the module it optimizes) to be containerized"
+                )
+            container = OptimizersContainer.from_optimizers(self._container_root(optimizer), [optimizer])
+        if len(container.optimizers) != 1 and not self._supports_multi_optimizer:
+            raise NotImplementedError(
+                f"a trainer role drives one optimizer; got a container with {len(container.optimizers)} "
+                "(multi-role partitions build one trainer per role)"
+            )
+        return container
+
+    def _container_root(self, optimizer: Any) -> torch.nn.Module:
+        """The module the container is built over: `optimized_module` when it owns every optimized parameter, else
+        that module plus the parameters outside it (a head, a value network, an adapter wrapper's own tensors that a
+        recipe optimizes alongside `model.net`). The container only needs the root for parameter ownership here (the
+        checkpoint ports read the raw optimizer), so a recipe that optimized such parameters before keeps working."""
+        module = self._optimized_module
+        assert module is not None
+        owned = {id(p) for p in module.parameters()}
+        outside = [p for group in optimizer.param_groups for p in group["params"] if id(p) not in owned]
+        if not outside:
+            return module
+        from cosmos_framework.posttrain.utils.log import logger
+
+        logger.info(
+            f"{len(outside)} optimized parameters live outside the optimized module ({type(module).__name__}); the "
+            "optimizer container is rooted at a module that joins both"
+        )
+        return torch.nn.ModuleDict({"optimized": module, "outside": torch.nn.ParameterList(outside)})
+
+    @property
+    def opt(self) -> Any:
+        """The first raw optimizer. Operations on every partition must use `self.optimizers`."""
+        return self.optimizers.optimizers[0]
+
+    @opt.setter
+    def opt(self, optimizer: Any) -> None:
+        # Rebinding (tests swap in another optimizer on a built trainer) rebuilds the container around it.
+        self.optimizers = self._containerize(optimizer)
+
     def _begin_update_attempt(self) -> None:
         if self._accum == 0:
-            self.opt.zero_grad(set_to_none=True)
+            self.optimizers.zero_grad(set_to_none=True)
             self._attempt_id += 1
 
     def _completed_update_outcomes(self) -> int:
@@ -612,7 +717,9 @@ class BaseTrainer(ABC):
             metrics["optim/zero_grad_skips_total"] = self._zero_grad_skips_total
         return metrics
 
-    def _skip_nonfinite(self, metrics: dict[str, Any], reason: _NonFiniteReason) -> dict[str, Any]:
+    def _skip_nonfinite(
+        self, metrics: dict[str, Any], reason: _NonFiniteReason, *, clear_gradients: bool = True
+    ) -> dict[str, Any]:
         """Reject the current accumulation window without optimizer-side mutation.
 
         Under the default ``skip`` policy the window is discarded and training continues. Under
@@ -623,7 +730,8 @@ class BaseTrainer(ABC):
         ``_require_checkpoint_boundary`` permanently unsatisfiable, so the clean rejection this
         error documents would still cost the caller its ability to checkpoint.
         """
-        self.opt.zero_grad(set_to_none=True)
+        if clear_gradients:
+            self.optimizers.zero_grad(set_to_none=True)
         if self.nonfinite_update == "fail_stop":
             self._accum = 0
             self._denom_accum = 0.0
@@ -665,11 +773,30 @@ class BaseTrainer(ABC):
         able to change the answer, so the condition is asked before any state extraction and
         recorded in the checkpoint (`optimizer_pristine`) for restore to honor.
 
-        `optimizer.state` alone does not answer it. `utils/fused_adam.py::FusedAdam`, which
-        `config_ppo.py::_validate_optimizer` accepts, keeps ONE shared counter per param group
-        and builds `param_groups_master` lazily inside `step()`. Reading only the per-parameter
-        dictionary would call a stepped FusedAdam pristine.
+        `optimizer.state` alone does not answer it. The framework's Transformer Engine `FusedAdam`
+        (`cosmos_framework/trainer/optimization/fused_adam.py`), which `config_ppo.py::_validate_optimizer`
+        accepts, keeps ONE shared counter per param group and builds `param_groups_master` lazily
+        inside `step()`. Reading only the per-parameter dictionary would call a stepped FusedAdam pristine.
         """
+        if self._has_multi_optimizers():
+            for opt in self.optimizers.optimizers:
+                if getattr(opt, "param_groups_master", None) is not None:
+                    return False
+                for group in opt.param_groups:
+                    if "step" in group:
+                        step_val = group["step"]
+                        if int(step_val.item() if torch.is_tensor(step_val) else step_val) != 0:
+                            return False
+                for entry in opt.state.values():
+                    if "step" in entry:
+                        step_val = entry["step"]
+                        if int(step_val.item() if torch.is_tensor(step_val) else step_val) != 0:
+                            return False
+                    else:
+                        for key, val in entry.items():
+                            if key != "hyperball_radius" and torch.is_tensor(val) and bool(torch.any(val != 0)):
+                                return False
+            return True
         if self.opt.state:
             return False
         if any("step" in group for group in self.opt.param_groups):
@@ -692,6 +819,13 @@ class BaseTrainer(ABC):
         that keeps its counter on the group would otherwise survive the rollback, be seen as
         pristine by the NEXT save, and be advanced again.
         """
+        if self._has_multi_optimizers():
+            # Multi-optimizer containers (`OptimizersContainer.state_dict`) materialize cold state via
+            # `initialize_state_for_checkpoint` with step=0 rather than a synthetic `step()`, and
+            # `Dion2WithAuxAdamW` eagerly allocates zero buffers in `categorize_params`. Clearing
+            # `opt.state` would discard those buffers.
+            yield _PristineOptimizerGuard(pristine=self.optimizer_is_pristine(), group_keys=())
+            return
         guard = _PristineOptimizerGuard(
             pristine=self.optimizer_is_pristine(),
             group_keys=tuple(frozenset(group) for group in self.opt.param_groups),
@@ -718,13 +852,19 @@ class BaseTrainer(ABC):
         pristine save wrote: DCP's planner is strict, and a target field the checkpoint omits
         fails the load before any later cleanup could run.
         """
-        self.opt.state.clear()
-        for group in self.opt.param_groups:
-            # Group-owned counters belong to an optimizer that has stepped; a pristine one has
-            # none (`utils/fused_adam.py::FusedAdam`).
-            group.pop("step", None)
-        if hasattr(self.opt, "param_groups_master"):
-            self.opt.param_groups_master = None
+        for opt in self.optimizers.optimizers:
+            opt.state.clear()
+            for group in opt.param_groups:
+                # Group-owned counters belong to an optimizer that has stepped; a pristine one has
+                # none (the framework's `FusedAdam`).
+                group.pop("step", None)
+            if hasattr(opt, "param_groups_master"):
+                opt.param_groups_master = None
+            if hasattr(opt, "_dense_owner_radii"):
+                opt._dense_owner_radii.clear()
+            init_eager = getattr(opt, "_initialize_optimizer_state", None)
+            if callable(init_eager):
+                init_eager()
 
     def _apply_saved_param_groups(self, optim_state: Mapping[str, Any] | None) -> None:
         """Apply saved group OPTIONS without creating moments or advancing the optimizer.
@@ -738,12 +878,13 @@ class BaseTrainer(ABC):
         key, while the live group holds this process's tensors.
         """
         saved = (optim_state or {}).get("param_groups") or ()
-        if len(saved) != len(self.opt.param_groups):
+        live_groups = [group for opt in self.optimizers.optimizers for group in opt.param_groups]
+        if len(saved) != len(live_groups):
             raise RuntimeError(
                 f"checkpoint has {len(saved)} optimizer param groups but this run has "
-                f"{len(self.opt.param_groups)}; resume requires the same optimizer grouping"
+                f"{len(live_groups)}; resume requires the same optimizer grouping"
             )
-        for group, values in zip(self.opt.param_groups, saved):
+        for group, values in zip(live_groups, saved):
             for key, value in values.items():
                 if key != "params":
                     group[key] = value
@@ -768,6 +909,10 @@ class BaseTrainer(ABC):
             # indistinguishable from one that has stepped once. Absent means "not recorded",
             # which is exactly how every checkpoint written before this marker behaves.
             state["optimizer_pristine"] = 1
+        if any(getattr(opt, "masters_in_state", False) for opt in self.optimizers.optimizers):
+            # The optimizer state written beside this carries fp32 masters (the framework's `FusedAdam`). Restore
+            # reads it before shaping its load target; absent, it asks for the moments alone.
+            state["optimizer_master_weights"] = 1
         if bool(getattr(self, "skip_zero_grad", False)):
             # The marker makes a behavior-changing checkpoint impossible to resume silently with
             # the legacy update rule. It is absent when disabled, preserving the old schema.
@@ -886,7 +1031,7 @@ class BaseTrainer(ABC):
         cuda_device: Any = None,
     ) -> int:
         """Apply validated clocks and their rank-local RNG state."""
-        from cosmos_framework.posttrain.checkpoint import restore_rng_state
+        from cosmos_framework.posttrain.checkpoint.rng import restore_rng_state
 
         restore_rng_state(rng_state, cuda_device=cuda_device)  # no-op for legacy / world-size change
         self._iter = state.optimizer_step

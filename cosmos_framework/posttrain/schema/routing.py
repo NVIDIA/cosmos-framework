@@ -15,7 +15,7 @@ Two keys, two layouts:
 * ``ROLLOUT_ROUTED_EXPERTS_KEY`` in ``Transition.policy_info``: the engine's per-token top-k expert
   ids for every INPUT position of prompt + completion, an integer tensor ``[T-1, L, K]`` for a
   ``T``-token sequence (the last sampled token is never fed back, so it has no row) in the narrow
-  dtype the engine sized by its expert count (uint8 up to 256 experts, else int16). ``L`` is the
+  dtype the engine sized by its expert count (uint8 up to 256 experts, else uint16). ``L`` is the
   engine's routed-layer axis; what an expert id means and which blocks ``L`` indexes are model
   details the consuming adapter checks against itself.
 * ``FORWARD_REPLAY_BATCH_KEY`` in the collated policy batch: the same ids token-aligned to

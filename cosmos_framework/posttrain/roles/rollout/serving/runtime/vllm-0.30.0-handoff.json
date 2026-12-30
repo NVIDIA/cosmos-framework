@@ -1,0 +1,6 @@
+{
+  "vllm/v1/worker/gpu_worker.py": {
+    "original_sha256": "6994436e4547c0996ab555b3e814e8ccea26b650dfc1b378b97d640745309347",
+    "patched_sha256": "c3ea28874f929cda2fe15672f209c43b44e2f5b8e9a10c50667b109160d06bf9"
+  }
+}

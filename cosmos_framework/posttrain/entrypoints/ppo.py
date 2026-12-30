@@ -79,7 +79,7 @@ def _role_hf_config(config: Any, role: str) -> Any:
     return model_config
 
 
-def _model_parallelism(config: Any, role: str, ranks: int) -> tuple[int, int]:
+def model_parallelism(config: Any, role: str, ranks: int) -> tuple[int, int]:
     """Resolve one model role's data-parallel factorization."""
     from cosmos_framework.posttrain.config.build import (
         normalize_model_backend,
@@ -96,6 +96,13 @@ def _model_parallelism(config: Any, role: str, ranks: int) -> tuple[int, int]:
         field_name=f"config.{field}.parallelism",
         ranks_field_name=f"grid.{role}_shape",
     )
+
+
+def _context_parallel(config: Any) -> int:
+    """The context-parallel degree shared by the policy, reference and critic (1 without CP)."""
+    from cosmos_framework.posttrain.config.build import resolve_policy_context_parallel
+
+    return resolve_policy_context_parallel(config)
 
 
 def _model_source_identity(config: Any, role: str) -> dict[str, Any]:
@@ -161,6 +168,7 @@ def declare_wgs(config: Any) -> dict[str, Any]:
         "rm": roles.reward("rm", replicas=rollout_replicas, ranks=1, needs_bulk=True),
         "replay": roles.buffer("replay", replicas=1, ranks=1),
     }
+    context_parallel = _context_parallel(config)
     for role, factory, ranks in (
         ("reference", roles.reference, int(grid.reference_ranks)),
         ("critic", roles.critic, int(grid.critic_ranks)),
@@ -170,18 +178,22 @@ def declare_wgs(config: Any) -> dict[str, Any]:
             role,
             replicas=policy_replicas if role == "policy" else 1,
             ranks=ranks,
-            model_parallelism=_model_parallelism(config, role, ranks),
+            model_parallelism=model_parallelism(config, role, ranks),
+            context_parallel=context_parallel,
         )
     return groups
 
 
-def _build_model_role(config: Any, role: str) -> tuple[Any, Any]:
+def _build_model_role(config: Any, role: str, rl: Any) -> tuple[Any, Any]:
     """Build one PPO model role on the placement-injected model mesh."""
+    from types import SimpleNamespace
+
     from cosmos_framework.posttrain.config.build import (
         build_native_model,
         build_native_policy,
         build_native_value_model,
         normalize_model_backend,
+        resolve_precision,
     )
     from cosmos_framework.posttrain.model.hf import build_hf_model
     from cosmos_framework.posttrain.model.value import DenseValueModel
@@ -191,7 +203,11 @@ def _build_model_role(config: Any, role: str) -> tuple[Any, Any]:
         raise ValueError(f"unsupported PPO model role {role!r}")
     pdims = current_pdims()
     if normalize_model_backend(str(config.model_backend)) == "hf":
-        model = build_hf_model(_role_hf_config(config, role), pdims)
+        model_config = _role_hf_config(config, role)
+        # `rl.*_dtype` split storage from compute exactly as for GRPO; unset fields resolve to the role's
+        # own model dtype, which is what a precision-free build used.
+        precision = resolve_precision(SimpleNamespace(rl=rl, model_config=model_config, model_backend="hf"))
+        model = build_hf_model(model_config, pdims, precision=precision)
         return (DenseValueModel(model, pdims=pdims) if role == "critic" else model), pdims
     builder = {
         "policy": build_native_policy,
@@ -202,20 +218,34 @@ def _build_model_role(config: Any, role: str) -> tuple[Any, Any]:
     return model, pdims
 
 
-def build_policy(config: Any, rl: Any) -> Any:
-    """Build the policy model and inject the PPO policy objective."""
+def build_policy(config: Any, rl: Any, *, recorded_rows: bool = False) -> Any:
+    """Build the policy model and inject the PPO policy objective; ``recorded_rows`` for multi-response rows."""
+    from types import SimpleNamespace
+
     from cosmos_framework.posttrain.config.build import (
         build_lr_scheduler,
         build_optimizer,
+        refuse_rounding_or_unavailable_optimizer_for_parameters,
+        resolve_precision,
     )
     from cosmos_framework.posttrain.control.checkpointing import CheckpointLifecycle
-    from cosmos_framework.posttrain.roles.trainer import PPOPolicyTrainer
+    from cosmos_framework.posttrain.roles.trainer.factory import ppo_role_type
 
-    model, pdims = _build_model_role(config, "policy")
+    model, pdims = _build_model_role(config, "policy", rl)
+    refuse_rounding_or_unavailable_optimizer_for_parameters(model, rl.optimizer, "policy")
+    # Recorded rows serve an HF policy; the rollout receives its compute dtype, never fp32 master storage.
+    transfer = (
+        resolve_precision(
+            SimpleNamespace(rl=rl, model_config=_role_hf_config(config, "policy"), model_backend="hf")
+        ).transfer
+        if recorded_rows
+        else None
+    )
     optimizer = build_optimizer(model, rl.optimizer)
     scheduler = build_lr_scheduler(optimizer, rl.optimizer)
     checkpoint_manager = CheckpointLifecycle.from_config(config, rl).manager
-    return PPOPolicyTrainer(
+    # `rl.trainer_backend` picks the engine under the same role lifecycle; the checkpoint store above follows it.
+    return ppo_role_type(str(getattr(rl, "trainer_backend", "posttrain")), "policy")(
         model,
         optimizer,
         scheduler=scheduler,
@@ -232,35 +262,45 @@ def build_policy(config: Any, rl: Any) -> Any:
         checkpoint_identity=_checkpoint_identity(config, rl, "policy"),
         parallel_dims=pdims,
         checkpoint_manager=checkpoint_manager,
+        recorded_rows=recorded_rows,
+        loss_reduction=str(rl.loss_reduction),
+        old_logprob_source=str(rl.old_logprob_source),
+        dual_clip=None if rl.dual_clip is None else float(rl.dual_clip),
+        transfer_dtype=transfer,
     )
 
 
-def build_reference(config: Any, rl: Any) -> Any:
+def build_reference(config: Any, rl: Any, *, recorded_rows: bool = False) -> Any:
     """Build the frozen reference model."""
     from cosmos_framework.posttrain.roles.reference import PPOReferenceRole
 
-    model, _pdims = _build_model_role(config, "reference")
+    model, pdims = _build_model_role(config, "reference", rl)
     return PPOReferenceRole(
         model,
         top_k=int(rl.jsd_top_k),
         temperature=float(config.rollout.temperature),
+        recorded_rows=recorded_rows,
+        parallel_dims=pdims,
     )
 
 
-def build_critic(config: Any, rl: Any) -> Any:
+def build_critic(config: Any, rl: Any, *, recorded_rows: bool = False) -> Any:
     """Build the value model and inject the PPO value objective."""
     from cosmos_framework.posttrain.config.build import (
         build_lr_scheduler,
         build_optimizer,
+        refuse_rounding_or_unavailable_optimizer_for_parameters,
     )
     from cosmos_framework.posttrain.control.checkpointing import CheckpointLifecycle
-    from cosmos_framework.posttrain.roles.critic import PPOCriticRole
+    from cosmos_framework.posttrain.roles.trainer.factory import ppo_role_type
 
-    model, pdims = _build_model_role(config, "critic")
+    model, pdims = _build_model_role(config, "critic", rl)
+    # The critic trains its own storage (critic_model_hf or the native value model) under its own optimizer.
+    refuse_rounding_or_unavailable_optimizer_for_parameters(model, rl.critic_optimizer, "critic")
     optimizer = build_optimizer(model, rl.critic_optimizer)
     scheduler = build_lr_scheduler(optimizer, rl.critic_optimizer)
     checkpoint_manager = CheckpointLifecycle.from_config(config, rl).manager
-    return PPOCriticRole(
+    return ppo_role_type(str(getattr(rl, "trainer_backend", "posttrain")), "critic")(
         model,
         optimizer,
         scheduler=scheduler,
@@ -271,6 +311,8 @@ def build_critic(config: Any, rl: Any) -> Any:
         checkpoint_identity=_checkpoint_identity(config, rl, "critic"),
         parallel_dims=pdims,
         checkpoint_manager=checkpoint_manager,
+        recorded_rows=recorded_rows,
+        loss_reduction=str(rl.loss_reduction),
     )
 
 
@@ -278,6 +320,7 @@ def build_rollout(config: Any, rl: Any) -> Any:
     """Build the PPO vLLM rollout through the shared rollout construction seam."""
     import torch
 
+    from cosmos_framework.configs.core import instantiate
     from cosmos_framework.posttrain.config.build import build_ppo_vllm_rollout, policy_data_packer_build_spec
     from cosmos_framework.posttrain.config.model import DataPackerConfig
     from cosmos_framework.posttrain.utils.dist import run_rank_converged
@@ -407,6 +450,8 @@ def make_setup(config_path: str, opts: list[str], role: str) -> Any:
         raise ValueError(f"unknown PPO role {role!r}")
 
     def _setup() -> dict[str, Any]:
+        from cosmos_framework.configs.base.config import load_config
+        from cosmos_framework.configs.core import instantiate
         from cosmos_framework.posttrain.control import ExperienceBuffer
         from cosmos_framework.posttrain.utils.determinism import enable_determinism
         from cosmos_framework.configs.base.config import load_config
@@ -437,11 +482,22 @@ def _actor_groups(
     config_path: str,
     opts: list[str],
 ) -> dict[str, Any]:
-    """Create one process-isolated ActorGroup per role."""
-    from cosmos_framework.posttrain.control.placement import ActorGroup
+    """Create one process-isolated ActorGroup per role.
 
+    The rollout actor receives this attempt's provenance hand-off, so its engine's vLLM config record lands beside
+    the attempt's provenance stamp (`utils/provenance.py::stamp_vllm_config`).
+    """
+    from cosmos_framework.posttrain.control.placement import ActorGroup
+    from cosmos_framework.posttrain.utils.provenance import attempt_env
+
+    provenance_env = attempt_env() or None
     return {
-        role: ActorGroup((groups[role],), make_setup(config_path, opts, role), name=f"ppo_{role}")
+        role: ActorGroup(
+            (groups[role],),
+            make_setup(config_path, opts, role),
+            name=f"ppo_{role}",
+            env_vars=provenance_env if role == "rollout" else None,
+        )
         for role, _kind in ROLE_SPECS
     }
 
@@ -473,12 +529,14 @@ def _device_groups(actors: Mapping[str, Any], gpu_placement: str) -> list[Any]:
 
 def loop(units: Mapping[str, Any], config: Any, out_dir: str) -> dict[str, Any]:
     """Run the PPO role interaction sequence as plain imperative Python."""
+    from cosmos_framework.configs.core import instantiate
     from cosmos_framework.posttrain.algorithm.ppo.batch import make_ppo_update_plan
     from cosmos_framework.posttrain.algorithm.ppo.records import merge_ppo_step_metrics
     from cosmos_framework.posttrain.control.checkpointing import CheckpointLifecycle
     from cosmos_framework.posttrain.control.loop.batching import resolve_prepared_batch
     from cosmos_framework.posttrain.control.loop.weight_sync import weight_sync
     from cosmos_framework.posttrain.control.termination import TerminationWatch
+    from cosmos_framework.posttrain.utils.profile import ProfileRecord
     from cosmos_framework.posttrain.utils.report import (
         emit_metric_frame,
         finish_best_effort,
@@ -557,42 +615,42 @@ def loop(units: Mapping[str, Any], config: Any, out_dir: str) -> dict[str, Any]:
     try:
         weight_sync(rollout, policy, validation_step=policy_version)
         for outer_iteration in range(iteration, int(rl.max_steps)):
+            step_profile = ProfileRecord("ppo_step")
+            actor_update = outer_iteration >= warmup
             prompts = data.get_samples(int(rl.prompts_per_iteration))
             trajectories = rollout.generate(prompts, policy_version=policy_version)
             scored = reward.score(trajectories)
             resolve_all(replay.put_samples(scored))
+            step_profile.checkpoint("experience")
             batch = replay.get_exact_samples(int(rl.prompts_per_iteration))
             referenced = reference.score(batch)
             valued = critic.predict(referenced)
             targets = policy.prepare_batch(valued)
             prepared = resolve_prepared_batch(policy, targets, operation="PPO batch preparation")
+            step_profile.checkpoint("score")
 
             succeeded = False
             try:
-                resolve_identical(
-                    critic.install_targets(targets),
-                    operation="PPO critic target installation",
-                )
-                on_policy = resolve_identical(
-                    policy.score_cached_on_policy_metrics(prepared.batch_id),
-                    operation="PPO on-policy validation",
-                )
+                # The critic always has its own GPUs, so each critic/policy pair below is dispatched
+                # before either is resolved and the two roles run concurrently.
+                target_installation = critic.install_targets(targets)
+                on_policy_scoring = policy.score_cached_on_policy_metrics(prepared.batch_id)
+                resolve_identical(target_installation, operation="PPO critic target installation")
+                on_policy = resolve_identical(on_policy_scoring, operation="PPO on-policy validation")
+                step_profile.checkpoint("targets")
                 # ONE plan for both roles, seeded by the OUTER iteration: the critic's schedule must
                 # keep shuffling while the actor is frozen, and both roles pinned this plan's
                 # epoch/minibatch shape into their checkpoint identity, so warmup may not vary it.
                 plan = make_ppo_update_plan(rl, outer_iteration)
+                policy_training = policy.train_batch(prepared.batch_id, plan) if actor_update else None
+                critic_training = critic.train_batch(prepared.batch_id, plan)
                 policy_update = (
                     None
-                    if outer_iteration < warmup
-                    else resolve_identical(
-                        policy.train_batch(prepared.batch_id, plan),
-                        operation="PPO policy update",
-                    )
+                    if policy_training is None
+                    else resolve_identical(policy_training, operation="PPO policy update")
                 )
-                critic_update = resolve_identical(
-                    critic.train_batch(prepared.batch_id, plan),
-                    operation="PPO critic update",
-                )
+                critic_update = resolve_identical(critic_training, operation="PPO critic update")
+                step_profile.checkpoint("train")
                 if policy_update is not None:
                     policy_version += 1
                     resolve_all(policy.set_policy_version(policy_version))
@@ -601,9 +659,11 @@ def loop(units: Mapping[str, Any], config: Any, out_dir: str) -> dict[str, Any]:
                     # equality check that already holds. Re-pushing identical weights would only add
                     # a full model transfer, and a transport failure, to an iteration with no delta.
                     weight_sync(rollout, policy, validation_step=policy_version)
+                step_profile.checkpoint("weight_sync")
                 iteration = outer_iteration + 1
                 if int(rl.save_every) > 0 and (iteration % int(rl.save_every) == 0 or iteration == int(rl.max_steps)):
                     checkpoints.save_configured_if_needed(iteration, loop_state)
+                step_profile.checkpoint("save")
                 final_metrics = reportable_metrics(
                     merge_ppo_step_metrics(prepared, on_policy, policy_update, critic_update)
                 )
@@ -613,11 +673,14 @@ def loop(units: Mapping[str, Any], config: Any, out_dir: str) -> dict[str, Any]:
                     iteration,
                     failed_reporters=failed_reporters,
                 )
+                step_profile.checkpoint("report")
                 succeeded = True
             finally:
                 cleanup = "clear_batch" if succeeded else "abort_batch"
                 resolve_all(getattr(policy, cleanup)(prepared.batch_id))
                 resolve_all(getattr(critic, cleanup)(prepared.batch_id))
+            step_profile.checkpoint("cleanup")
+            step_profile.emit(step=iteration, actor_update=actor_update)
 
             preempted = watch.should_stop()
             if preempted:
@@ -646,6 +709,7 @@ def loop(units: Mapping[str, Any], config: Any, out_dir: str) -> dict[str, Any]:
 
 def run(config: Any, config_path: str, opts: list[str], out_dir: str) -> dict[str, Any]:
     """Validate, bind shared placement, and execute the PPO loop."""
+    from cosmos_framework.configs.core import instantiate
     from cosmos_framework.posttrain.config.config_ppo import validate_ppo_config
     from cosmos_framework.posttrain.control.bind import bind_check
     from cosmos_framework.posttrain.control.placement import (
@@ -665,7 +729,7 @@ def run(config: Any, config_path: str, opts: list[str], out_dir: str) -> dict[st
     report = bind_check(manifest(config, weight_relationship=weight_relationship))
     info0(report.format())
     report.raise_for_status()
-    dump_resolved(config, out_dir)
+    dump_resolved(config, out_dir, provenance=True)
 
     groups = declare_wgs(config)
     actors = _actor_groups(groups, config_path, opts)
@@ -675,14 +739,17 @@ def run(config: Any, config_path: str, opts: list[str], out_dir: str) -> dict[st
         backend=backend,
         weight_sync=True,
         weight_sync_transport=rl.weight_sync_transport,
+        weight_sync_bucket_bytes=rl.weight_sync_bucket_bytes,
+        weight_sync_probe_bytes=rl.weight_sync_probe_bytes,
+        weight_sync_min_gbps=rl.weight_sync_min_gbps,
         gpu_node_domains=getattr(config.grid, "gpu_node_domains", None),
     )
     return loop(groups, config, out_dir)
 
 
 def main() -> None:
-    from cosmos_framework.posttrain.config.config_ppo import validate_ppo_config
     from cosmos_framework.configs.base.config import load_config
+    from cosmos_framework.posttrain.config.config_ppo import validate_ppo_config
 
     config_path, opts, validate = cli(
         "Cosmos3 synchronous PPO",

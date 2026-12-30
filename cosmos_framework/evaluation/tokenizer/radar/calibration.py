@@ -30,6 +30,10 @@ scan with the same gate as the model. Two definitions are kept; both are selecta
   that rotation and translation, and their Doppler is unfolded around the earlier static-world value, moved to the
   later one at the new line of sight, and re-wrapped with the current scan's ambiguity. Moving points keep their
   measured position, but their Doppler is unfolded the same way and re-wrapped with the current scan's ambiguity.
+  The official gate's Doppler half-width reads the scored scan's fitted sensor velocity (``gt["ego_vxy"]`` via
+  :func:`gate_gt` / :func:`gate_velocity`), on the model's side and the ceiling's alike (the default,
+  :data:`SENSOR_VELOCITY_GATE`). With ``sensor_velocity_gate=False`` it reads the scan's ego speed as motion along the
+  boresight, the definition of every number published up to 2026-11-23.
 * ``ceiling_v1`` (published numbers up to 2026-11-05; :func:`ceiling_counts_v1`). Static points are translated along
   the boresight by the ego speed only (no yaw, no lever arm), over the clip's mean scan period from its rounded camera
   frame ids; moving points are kept as measured, Doppler included, i.e. still wrapped with the previous scan's
@@ -375,7 +379,8 @@ def match(pred: dict, gt: dict, ambiguity: float, metric: str = OFFICIAL_METRIC)
     """One-to-one matched ``(gt, pred)`` indices with a gate of :data:`sensor_noise.PRIMARY_METRICS`.
 
     The default, :data:`OFFICIAL_METRIC` (``sn_snrrange_sd``, gate v2), and gate v1 (``sn_osnr_sd``) need
-    ``gt["snr_db"]`` and the scan's ego speed ``gt["ego_mps"]``.
+    ``gt["snr_db"]`` and the scan's ego speed ``gt["ego_mps"]``; optional ``gt["ego_vxy"]`` (the sensor's own velocity,
+    :func:`gate_gt`) sets the Doppler half-width.
     """
     sn = _sensor_noise()
     if len(pred["range_m"]) == 0 or len(gt["range_m"]) == 0:
@@ -390,6 +395,62 @@ def match_counts(pred: dict, gt: dict, ambiguity: float, metric: str = OFFICIAL_
     """``(matched pairs, predicted points, real points)`` of one scan."""
     gi, _ = match(pred, gt, ambiguity, metric)
     return int(gi.size), len(pred["range_m"]), len(gt["range_m"])
+
+
+# Which sensor motion the official gate's Doppler half-width reads under ceiling_v2 (a KPI definition switch, one
+# setting for the model's side, the ceiling's side and RadarBench, which reads it too; a count file records it as
+# DOPPLER_GATE_VELOCITY_FIELD). On by default since 2026-11-23 (KPI definition change, see below); opt out with this
+# line set to False, ``sensor_velocity_gate=False`` or ``dit_headline_counts --no-sensor-velocity-gate``:
+#   False  "ego_speed": the scan's ego speed as motion along the radar's boresight (every number published up to 2026-11-23);
+#   True   "sensor":    the scan's fitted sensor velocity (vx, vy) at the radar's mount (ClipMotion.velocity: rig velocity,
+#                       yaw rate x lever arm and the mount yaw), the motion ceiling_v2 already moves the previous scan by.
+# Preliminary check: the same dumps of three trained models scored both ways,
+# about 255 clips each, move Strict F1 / ceiling_v2 by +0.0000 to +0.0002 per model, arm-to-arm differences unchanged
+# (the turning scans carry it: about 0.6 m/s of sideways sensor speed, up to 3 m/s).
+SENSOR_VELOCITY_GATE = True
+DOPPLER_GATE_VELOCITY_FIELD = "doppler_gate_velocity"
+# The count file's record of which per-clip motion cache entry its ceiling_v2 and sensor-velocity gate used:
+# ``{"id": <entry file stem>, "sha256": <hash of the entry's bytes>}``. ``dit_headline_kpi`` warns when arms compared
+# on a clip recorded different entries.
+MOTION_ENTRY_FIELD = "motion_entry"
+DOPPLER_GATE_VELOCITY = {False: "ego_speed", True: "sensor"}
+
+
+def sensor_velocity_gate_on(sensor_velocity_gate: bool | None = None) -> bool:
+    """The explicit choice, else :data:`SENSOR_VELOCITY_GATE`."""
+    return SENSOR_VELOCITY_GATE if sensor_velocity_gate is None else bool(sensor_velocity_gate)
+
+
+def gate_velocity(motion: ClipMotion, t: int, sensor_velocity_gate: bool | None = None) -> np.ndarray | None:
+    """Scan ``t``'s fitted sensor velocity for the gate when the sensor-velocity gate is on, else ``None``."""
+    if not sensor_velocity_gate_on(sensor_velocity_gate):
+        return None
+    if t not in motion.velocity:
+        raise ValueError(f"the sensor-velocity gate of scan {t} needs its motion")
+    return np.asarray(motion.velocity[t], np.float64)
+
+
+def gate_gt(real_t: dict, ego_mps: float, sensor_velocity: Sequence[float] | np.ndarray | None = None) -> dict:
+    """The real scan as the official gate reads it: ``ego_mps`` (scalar, required) and, when given, the sensor's own
+    velocity ``(vx, vy)`` in its frame as ``ego_vxy`` (the Doppler half-width then follows the actual sensor motion at
+    its mount, :func:`sensor_noise.sigma_doppler_fit_vec`). Build both sides of a comparison with it, from the same
+    :func:`gate_velocity`. When ``sensor_velocity`` is ``None`` (the gate off), any ``ego_vxy`` already on ``real_t``
+    is dropped so a caller's opt-out cannot be overridden by a stale field on the input dict. A non-finite ego speed or
+    sensor velocity is a ``ValueError``: a NaN tolerance would make every comparison against it false and silently
+    drop the scan's matches instead of failing the score."""
+    if not np.isfinite(float(ego_mps)):
+        raise ValueError(f"the gate's ego speed must be finite, got {ego_mps!r}")
+    gt = {**real_t, "ego_mps": float(ego_mps)}
+    if sensor_velocity is not None:
+        v = np.asarray(sensor_velocity, np.float64).reshape(-1)
+        if v.size < 2:
+            raise ValueError(f"sensor velocity needs (vx, vy), got {v.size} value(s)")
+        if not np.isfinite(v[:2]).all():
+            raise ValueError(f"the gate's sensor velocity (vx, vy) must be finite, got {v[:2].tolist()}")
+        gt["ego_vxy"] = v[:2].copy()
+    else:
+        gt.pop("ego_vxy", None)
+    return gt
 
 
 def ceiling_counts_v1(
@@ -746,16 +807,20 @@ def ceiling_counts_v2(
     motion: ClipMotion,
     scans: Sequence[int],
     metric: str = OFFICIAL_METRIC,
+    sensor_velocity_gate: bool | None = None,
 ) -> dict[str, int]:
     """``ceiling_v2`` counts of a clip, summed over the scored ``scans`` (each scan ``t`` uses ``t - 1``).
 
     ``motion`` (:func:`clip_motion`) must cover ``min(scans) - 1 .. max(scans)``; ``ego_mps`` is the gate's ego speed.
+    ``sensor_velocity_gate`` (default :data:`SENSOR_VELOCITY_GATE`): the gate's Doppler half-width uses scan ``t``'s
+    fitted sensor velocity ``motion.velocity[t]`` instead of ``ego_mps`` along the boresight. Score the model's side
+    with the same choice: ``gate_gt(real[t], ego_mps[t], gate_velocity(motion, t, sensor_velocity_gate))``.
     """
     out = {"ceiling_tp": 0, "ceiling_npred": 0, "ceiling_ngt": 0}
     for t in scans:
         if t < 1 or t - 1 not in motion.velocity or t not in motion.velocity:
             raise ValueError(f"the ceiling of scan {t} needs scan {t - 1} and the motion of both")
-        gt = {**real[t], "ego_mps": float(ego_mps[t])}
+        gt = gate_gt(real[t], ego_mps[t], gate_velocity(motion, t, sensor_velocity_gate))
         pred = ceiling_cloud_v2(real[t - 1], motion, t - 1, t, float(ambiguity[t - 1]), float(ambiguity[t]))
         tp, n_pred, n_gt = match_counts(pred, gt, float(ambiguity[t]), metric)
         out["ceiling_tp"] += tp
@@ -782,18 +847,21 @@ def persistent_mask(
     a_next: float,
     ego_mps_next: float,
     metric: str = OFFICIAL_METRIC,
+    sensor_velocity_gate: bool | None = None,
 ) -> np.ndarray:
     """Boolean mask over ``real_t``'s points: True where scan ``t + 1`` sees the point again.
 
     ``real_t`` moved to ``t + 1`` by :func:`ceiling_cloud_v2` (the ceiling's motion model) and matched one-to-one to
-    ``real_next`` with ``metric``. Points that leave the field of view are not persistent.
+    ``real_next`` with ``metric``. Points that leave the field of view are not persistent. ``sensor_velocity_gate``:
+    as :func:`ceiling_counts_v2` (the gate reads scan ``t + 1``'s fitted sensor velocity).
     """
     n = len(real_t["range_m"])
     if t not in motion.velocity or t + 1 not in motion.velocity:
         raise ValueError(f"persistence of scan {t} needs the motion of scans {t} and {t + 1}")
     tagged = {**real_t, "_source_index": np.arange(n)}
     forward = ceiling_cloud_v2(tagged, motion, t, t + 1, a_t, a_next)
-    _, matched = match(forward, {**real_next, "ego_mps": float(ego_mps_next)}, a_next, metric)
+    gt_next = gate_gt(real_next, ego_mps_next, gate_velocity(motion, t + 1, sensor_velocity_gate))
+    _, matched = match(forward, gt_next, a_next, metric)
     mask = np.zeros(n, bool)
     mask[forward["_source_index"][matched]] = True
     return mask
@@ -825,19 +893,21 @@ def persistent_counts_v2(
     motion: ClipMotion,
     scans: Sequence[int],
     metric: str = OFFICIAL_METRIC,
+    sensor_velocity_gate: bool | None = None,
 ) -> dict[str, dict[str, int]]:
     """Persistent-point counters of a clip for the model (``"dit"``) and ``ceiling_v2`` (``"ceiling"``).
 
     Summed over the scored ``scans`` that have a next real scan (a clip's last scan may not; it is left out of these
     counters only, the headline still counts it). Each side's dict has :data:`PERSISTENT_FIELDS`.
+    ``sensor_velocity_gate``: as :func:`ceiling_counts_v2`, for both sides and the persistence match.
     """
     out = {side: dict.fromkeys(PERSISTENT_FIELDS, 0) for side in ("dit", "ceiling")}
     for t in scans:
         if t + 1 >= len(real):
             continue
-        gt = {**real[t], "ego_mps": float(ego_mps[t])}
+        gt = gate_gt(real[t], ego_mps[t], gate_velocity(motion, t, sensor_velocity_gate))
         mask = persistent_mask(real[t], real[t + 1], motion, t, float(ambiguity[t]), float(ambiguity[t + 1]),
-                               float(ego_mps[t + 1]), metric)  # fmt: skip
+                               float(ego_mps[t + 1]), metric, sensor_velocity_gate)  # fmt: skip
         ceiling = ceiling_cloud_v2(real[t - 1], motion, t - 1, t, float(ambiguity[t - 1]), float(ambiguity[t]))
         for side, pred in (("dit", generated[t]), ("ceiling", ceiling)):
             out[side]["pers_scans"] += 1

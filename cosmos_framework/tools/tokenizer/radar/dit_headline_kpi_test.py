@@ -297,6 +297,199 @@ def test_cli_records_the_ceiling_definition(tmp_path: Path) -> None:
         hk.main([*argv, "--ceiling", "ceiling_v3"])
 
 
+def test_gate_label_comes_from_the_same_read_as_the_counts_and_the_library_refuses_mixed_gates(tmp_path: Path) -> None:
+    """``load_counts_and_gate`` returns the counts and the gate of one read pass (no second read of the directory to
+    disagree with it); ``score`` and the loader refuse mixed gates at the library level, not only the CLI."""
+    keys, history = _clips(n_drives=4, per_drive=1, history_of_drive=lambda d: 0)
+    rows = {k: _row(30, 100, 100, 50) for k in keys}
+    _write_counts(tmp_path / "old", rows)
+    _write_counts(tmp_path / "new", rows)
+    for f in (tmp_path / "new").rglob("*.json"):
+        f.write_text(json.dumps({**json.loads(f.read_text()), "doppler_gate_velocity": "sensor"}))
+    old, old_gate = hk.load_counts_and_gate(tmp_path / "old", G)
+    new, new_gate = hk.load_counts_and_gate(tmp_path / "new", G)
+    assert (old_gate, new_gate) == ("ego_speed", "sensor") and old == new == hk.load_counts(tmp_path / "old", G)
+    with pytest.raises(hk.MixedDopplerGateError, match="different Doppler gates"):
+        hk.score({"a": new, "b": old}, history, [("a", "b")], gate=G, doppler_gates={"a": new_gate, "b": old_gate})
+    hk.score({"a": new, "b": new}, history, [("a", "b")], gate=G, doppler_gates={"a": new_gate, "b": new_gate})
+    # the files of one arm disagreeing is refused by the same read
+    first = sorted((tmp_path / "new").rglob("*.json"))[0]
+    first.write_text(json.dumps({**json.loads(first.read_text()), "doppler_gate_velocity": "ego_speed"}))
+    with pytest.raises(hk.MixedDopplerGateError, match="different Doppler gates"):
+        hk.load_counts_and_gate(tmp_path / "new", G)
+
+
+def test_python_callers_cannot_compare_arms_with_different_or_unchecked_doppler_gates(tmp_path: Path) -> None:
+    """The label travels with the counts (``load_counts``), so ``score(load_counts(...))`` refuses mixed gates without a
+    ``doppler_gates`` map; a map must name every arm; a labelled arm beside an unlabelled one cannot be checked."""
+    keys, history = _clips(n_drives=4, per_drive=1, history_of_drive=lambda d: 0)
+    rows = {k: _row(30, 100, 100, 50) for k in keys}
+    for name in ("old", "new"):
+        _write_counts(tmp_path / name, rows)
+    for f in (tmp_path / "new").rglob("*.json"):
+        f.write_text(json.dumps({**json.loads(f.read_text()), "doppler_gate_velocity": "sensor"}))
+    old, new = hk.load_counts(tmp_path / "old", G), hk.load_counts(tmp_path / "new", G)
+    assert (old.doppler_gate, new.doppler_gate) == ("ego_speed", "sensor")
+    floor = hk.Floor(0, 0, 0, 0)
+    with pytest.raises(hk.MixedDopplerGateError, match="different Doppler gates"):
+        hk.score({"a": new, "b": old}, history, [("a", "b")], gate=G, floor=floor)
+    # the same gate on both: scored
+    hk.score({"a": new, "b": hk.load_counts(tmp_path / "new", G)}, history, [("a", "b")], gate=G, reps=10, floor=floor)
+    # a map cannot relabel an arm whose counts record another gate (the ego-speed arm called 'sensor')
+    with pytest.raises(hk.MixedDopplerGateError, match="cannot override the recorded label"):
+        hk.score(
+            {"a": old, "b": new},
+            history,
+            [("a", "b")],
+            gate=G,
+            floor=floor,
+            doppler_gates={"a": "sensor", "b": "sensor"},
+        )
+    # a map fills in the label of plain counts
+    hk.score(
+        {"a": dict(old), "b": dict(new)},
+        history,
+        [("a", "b")],
+        gate=G,
+        reps=10,
+        floor=floor,
+        doppler_gates={"a": "sensor", "b": "sensor"},
+    )
+    # a map naming only one of the compared arms is refused, not waved through
+    with pytest.raises(ValueError, match="label every arm"):
+        hk.score({"a": old, "b": new}, history, [("a", "b")], gate=G, floor=floor, doppler_gates={"a": "ego_speed"})
+    # a labelled arm paired with plain (unlabelled) counts cannot be checked
+    with pytest.raises(ValueError, match="carry no Doppler gate label"):
+        hk.score({"a": new, "b": dict(old)}, history, [("a", "b")], gate=G, floor=floor)
+    # hand-built counts that no arm labels are scored as before
+    hk.score({"a": dict(old), "b": dict(old)}, history, [("a", "b")], gate=G, reps=10, floor=floor)
+
+
+def test_compare_from_python_refuses_counts_labelled_with_different_doppler_gates(tmp_path: Path) -> None:
+    """``compare`` (not only ``score`` and the CLI) enforces the Doppler-gate label of the counts it is given."""
+    keys, _ = _clips(n_drives=4, per_drive=1, history_of_drive=lambda d: 0)
+    rows = {k: _row(30, 100, 100, 50) for k in keys}
+    for name in ("old", "new"):
+        _write_counts(tmp_path / name, rows)
+    for f in (tmp_path / "new").rglob("*.json"):
+        f.write_text(json.dumps({**json.loads(f.read_text()), "doppler_gate_velocity": "sensor"}))
+    old, new = hk.load_counts(tmp_path / "old", G), hk.load_counts(tmp_path / "new", G)
+    with pytest.raises(hk.MixedDopplerGateError, match="different Doppler gates"):
+        hk.compare(new, old, keys, G, 10, 0)
+    hk.compare(new, hk.load_counts(tmp_path / "new", G), keys, G, 10, 0)  # same gate: a pair
+    with pytest.raises(ValueError, match="carries a Doppler gate label"):
+        hk.compare(new, dict(old), keys, G, 10, 0)  # a labelled side beside an unlabelled one cannot be checked
+    hk.compare(dict(old), dict(new), keys, G, 10, 0)  # hand-built counts carry no label: compared as before
+
+
+def test_cli_refuses_arms_scored_with_different_doppler_gates(tmp_path: Path) -> None:
+    """Count files without the field were scored with the ego speed along the boresight; an arm scored with the sensor
+    velocity cannot be paired with them (nor its own files mixed), and the result records the gate it used."""
+    keys, history = _clips(n_drives=4, per_drive=1, history_of_drive=lambda d: 0)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"entries": [{"key": k, hk.HISTORY_FIELD: history[k]} for k in keys]}))
+    rows = {k: _row(30, 100, 100, 50) for k in keys}
+    _write_counts(tmp_path / "old", rows)
+    _write_counts(tmp_path / "new", rows)
+    for f in (tmp_path / "new").rglob("*.json"):
+        f.write_text(json.dumps({**json.loads(f.read_text()), "doppler_gate_velocity": "sensor"}))
+    out = tmp_path / "out.json"
+    base = ["--manifest", str(manifest), "--out", str(out)]
+    assert hk.main([*base, "--counts", f"a={tmp_path / 'new'}"]) == 0
+    assert json.loads(out.read_text())["meta"]["doppler_gate_velocity"] == "sensor"
+    assert hk.main([*base, "--counts", f"a={tmp_path / 'old'}"]) == 0
+    assert json.loads(out.read_text())["meta"]["doppler_gate_velocity"] == "ego_speed"
+    with pytest.raises(SystemExit):
+        hk.main([*base, "--counts", f"a={tmp_path / 'new'}", "--counts", f"b={tmp_path / 'old'}", "--pair", "a:b"])
+
+
+def _write_arm(root: Path, rows: dict[str, dict[str, float]], entries: dict[str, str] | None, gate: str) -> None:
+    """Count files of one arm: Doppler gate ``gate`` and, when given, the motion cache entry hash of each clip."""
+    _write_counts(root, rows)
+    for f in root.rglob("*.json"):
+        data = json.loads(f.read_text())
+        data["doppler_gate_velocity"] = gate
+        if entries is not None:
+            data["motion_entry"] = {"id": "e" + entries[data["key"]][:8], "sha256": entries[data["key"]]}
+        f.write_text(json.dumps(data))
+
+
+def test_differing_motion_cache_entries_warn_side_by_side_and_paired_in_sensor_mode(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    keys, history = _clips(n_drives=4, per_drive=1, history_of_drive=lambda d: 0)
+    rows = {k: _row(30, 100, 100, 50) for k in keys}
+    same = {k: f"{i:064x}" for i, k in enumerate(keys)}
+    other = {**same, keys[1]: "f" * 64, keys[3]: "e" * 64}  # arm b used different entries on two clips
+    _write_arm(tmp_path / "a", rows, same, "sensor")
+    _write_arm(tmp_path / "b", rows, other, "sensor")
+    _write_arm(tmp_path / "c", rows, same, "sensor")
+    arms = {name: hk.load_counts(tmp_path / name, G) for name in "abc"}
+    floor = hk.Floor(0, 0, 0, 0)
+    # side by side (no pair): the warning is in the result and in the printed table
+    side = hk.score(arms, history, [], gate=G, reps=10, floor=floor)
+    check = side["motion_entry_check"]["side_by_side"]
+    assert sorted(check["mismatched"]) == sorted([keys[1], keys[3]]) and check["shared_clips"] == len(keys)
+    assert set(check["mismatched"][keys[1]]) == {"a", "b", "c"}
+    text = hk.format_table(side)
+    assert "WARNING: side by side" in text and keys[1] in text and "2 of 4 shared clips" in text
+    # paired: a pair that includes b lists them, the clean pair a:c does not
+    paired = hk.score(arms, history, [("a", "b"), ("a", "c")], gate=G, reps=10, floor=floor)
+    pairs = paired["motion_entry_check"]["pairs"]
+    assert len(pairs["a-vs-b"]["mismatched"]) == 2 and pairs["a-vs-c"]["mismatched"] == {}
+    paired_text = hk.format_table(paired)
+    assert "WARNING: pair a-vs-b" in paired_text and "WARNING: pair a-vs-c" not in paired_text
+    # the CLI prints it and still scores (no refusal)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"entries": [{"key": k, hk.HISTORY_FIELD: history[k]} for k in keys]}))
+    out = tmp_path / "out.json"
+    argv = [
+        "--manifest",
+        str(manifest),
+        "--out",
+        str(out),
+        "--counts",
+        f"a={tmp_path / 'a'}",
+        "--counts",
+        f"b={tmp_path / 'b'}",
+    ]
+    assert hk.main([*argv, "--pair", "a:b"]) == 0
+    printed = capsys.readouterr().out
+    assert "WARNING: side by side" in printed and "WARNING: pair a-vs-b" in printed
+    assert "motion_entry_check" in json.loads(out.read_text())
+    # the same entries everywhere: no warning
+    clean = hk.score({"a": arms["a"], "c": arms["c"]}, history, [("a", "c")], gate=G, reps=10, floor=floor)
+    assert "WARNING" not in hk.format_table(clean)
+
+
+def test_an_arm_without_a_recorded_entry_is_flagged_but_never_refused(tmp_path: Path) -> None:
+    keys, history = _clips(n_drives=4, per_drive=1, history_of_drive=lambda d: 0)
+    rows = {k: _row(30, 100, 100, 50) for k in keys}
+    entries = {k: f"{i:064x}" for i, k in enumerate(keys)}
+    _write_arm(tmp_path / "new", rows, entries, "sensor")
+    _write_arm(tmp_path / "old", rows, None, "sensor")  # scored before the entry was recorded
+    _write_arm(tmp_path / "old2", rows, None, "sensor")
+    floor = hk.Floor(0, 0, 0, 0)
+    arms = {n: hk.load_counts(tmp_path / n, G) for n in ("new", "old", "old2")}
+    mixed = hk.score({n: arms[n] for n in ("new", "old")}, history, [("new", "old")], gate=G, reps=10, floor=floor)
+    assert len(mixed["motion_entry_check"]["side_by_side"]["mismatched"]) == len(keys)
+    assert "WARNING: pair new-vs-old" in hk.format_table(mixed)
+    neither = hk.score({n: arms[n] for n in ("old", "old2")}, history, [("old", "old2")], gate=G, reps=10, floor=floor)
+    assert "cannot be verified" in hk.format_table(neither)
+
+
+def test_ego_speed_ceiling_v1_comparisons_are_not_checked_for_motion_entries(tmp_path: Path) -> None:
+    """Count files that do not read the fitted motion (ceiling_v1, ego-speed gate) compare exactly as before, even when
+    their entries (if any) differ or are absent."""
+    keys, history = _clips(n_drives=4, per_drive=1, history_of_drive=lambda d: 0)
+    rows = {k: _row(30, 100, 100, 50, ceiling="ceiling_v1") for k in keys}
+    _write_arm(tmp_path / "a", rows, None, "ego_speed")
+    _write_arm(tmp_path / "b", rows, {k: f"{i:064x}" for i, k in enumerate(keys)}, "ego_speed")
+    arms = {n: hk.load_counts(tmp_path / n, G, "ceiling_v1") for n in "ab"}
+    result = hk.score(arms, history, [("a", "b")], gate=G, ceiling="ceiling_v1", reps=10, floor=hk.Floor(0, 0, 0, 0))
+    assert "motion_entry_check" not in result and "WARNING" not in hk.format_table(result)
+
+
 def test_fail_below_floor_covers_single_arm_runs(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1125,3 +1318,112 @@ def test_the_printed_table_names_its_gate_without_out(
     )
     hk.main(["--manifest", str(manifest), "--counts", f"a={tmp_path / 'a'}", "--reps", "10", *gate_args])
     assert f"Strict F1 gate: {metric}" in capsys.readouterr().out
+
+
+def test_the_printed_table_names_its_doppler_gate_velocity(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A copied table says whether the Doppler tolerance read the sensor velocity or the ego speed."""
+    keys, history = _clips(n_drives=2, per_drive=1, history_of_drive=lambda d: 0)
+    _write_counts(tmp_path / "a", {k: _row(30, 100, 100, 50) for k in keys})
+    for f in (tmp_path / "a").rglob("*.json"):
+        f.write_text(json.dumps({**json.loads(f.read_text()), "doppler_gate_velocity": "sensor"}))
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps({"entries": [{"key": k, "camera_condition_latents": h} for k, h in history.items()]})
+    )
+    hk.main(["--manifest", str(manifest), "--counts", f"a={tmp_path / 'a'}", "--reps", "10"])
+    assert "Doppler gate velocity: sensor" in capsys.readouterr().out
+
+
+def test_explicit_doppler_gate_labels_pair_a_loaded_arm_with_a_plain_arm(tmp_path: Path) -> None:
+    """Vincent's example (note 93499891): a loaded sensor arm beside a plain arm with ``doppler_gates`` naming both
+    'sensor' scores side by side AND paired; ``compare`` gets the validated labels, not the bare plain counts."""
+    keys, history = _clips(n_drives=4, per_drive=1, history_of_drive=lambda d: 0)
+    rows = {k: _row(30, 100, 100, 50) for k in keys}
+    _write_arm(tmp_path / "new", rows, {k: f"{i:064x}" for i, k in enumerate(keys)}, "sensor")
+    loaded = hk.load_counts(tmp_path / "new", G)
+    plain = {k: dict(v) for k, v in loaded.items()}
+    floor = hk.Floor(0, 0, 0, 0)
+    gates = {"a": "sensor", "b": "sensor"}
+    side = hk.score({"a": loaded, "b": plain}, history, [], gate=G, reps=10, floor=floor, doppler_gates=gates)
+    assert side["arms"]["a"]
+    for counts in ({"a": loaded, "b": plain}, {"a": plain, "b": loaded}, {"a": plain, "b": dict(plain)}):
+        paired = hk.score(counts, history, [("a", "b")], gate=G, reps=10, floor=floor, doppler_gates=gates)
+        assert paired["pairs"]["a-vs-b"]["all"]["metrics"]["headline"]["diff"] == pytest.approx(0.0)
+    # a map that contradicts a loaded arm's recorded label is still refused, paired or not
+    with pytest.raises(hk.MixedDopplerGateError):
+        hk.score(
+            {"a": loaded, "b": plain},
+            history,
+            [("a", "b")],
+            gate=G,
+            floor=floor,
+            doppler_gates={"a": "ego_speed", "b": "ego_speed"},
+        )
+    # and a map that labels the two arms differently is refused before any comparison
+    with pytest.raises(hk.MixedDopplerGateError):
+        hk.score(
+            {"a": plain, "b": dict(plain)},
+            history,
+            [("a", "b")],
+            gate=G,
+            floor=floor,
+            doppler_gates={"a": "sensor", "b": "ego_speed"},
+        )
+
+
+def test_partially_unrecorded_motion_entries_warn_in_the_table_side_by_side_and_paired(tmp_path: Path) -> None:
+    """Vincent's example (note 93499862): two shared sensor-mode clips, both arms record the same entry on one and
+    neither records an entry on the other. Every unverified clip is listed in the table, side by side and per pair."""
+    keys, history = _clips(n_drives=4, per_drive=1, history_of_drive=lambda d: 0)
+    rows = {k: _row(30, 100, 100, 50) for k in keys[:2]}
+    entries = {k: f"{i:064x}" for i, k in enumerate(keys)}
+    for name in ("a", "b"):
+        _write_arm(tmp_path / name, rows, entries, "sensor")
+        for f in (tmp_path / name).rglob("*.json"):
+            data = json.loads(f.read_text())
+            if data["key"] == keys[1]:  # neither arm recorded an entry for the second clip
+                del data["motion_entry"]
+                f.write_text(json.dumps(data))
+    arms = {n: hk.load_counts(tmp_path / n, G) for n in "ab"}
+    floor = hk.Floor(0, 0, 0, 0)
+    side = hk.score(arms, history, [], gate=G, reps=10, floor=floor)
+    paired = hk.score(arms, history, [("a", "b")], gate=G, reps=10, floor=floor)
+    assert side["motion_entry_check"]["side_by_side"]["unrecorded"] == 1
+    side_text, paired_text = hk.format_table(side), hk.format_table(paired)
+    assert "WARNING: side by side" in side_text and keys[1] in side_text and "1 of 2 shared clips" in side_text
+    assert keys[0] not in side_text.split("WARNING")[1].split("\n\n")[0]  # the verified clip is not listed
+    assert "WARNING: pair a-vs-b" in paired_text and keys[1] in paired_text.split("WARNING: pair a-vs-b")[1]
+    # every unverified clip is listed, not just the first few
+    many = hk.motion_entry_mismatches(
+        {"a": {f"c{i}": None for i in range(12)}, "b": {f"c{i}": None for i in range(12)}}
+    )
+    text = "\n".join(hk.format_motion_entry_warnings({"side_by_side": many, "pairs": {}}))
+    assert many["unrecorded"] == 12 and all(f"  c{i}\n" in text + "\n" for i in range(12))
+
+
+def test_a_plain_arm_beside_a_loaded_arm_with_recorded_entries_is_flagged_unverified(tmp_path: Path) -> None:
+    """Vincent's example (note 93503598): a loaded sensor arm paired with a plain arm (explicit gate map) still runs, and
+    both the side-by-side and the paired table warn that the plain arm's motion cannot be verified. With no recorded
+    entry on any arm there is nothing to compare and no warning."""
+    keys, history = _clips(n_drives=4, per_drive=1, history_of_drive=lambda d: 0)
+    rows = {k: _row(30, 100, 100, 50) for k in keys[:2]}
+    _write_arm(tmp_path / "new", rows, {k: f"{i:064x}" for i, k in enumerate(keys)}, "sensor")
+    loaded = hk.load_counts(tmp_path / "new", G)
+    plain = {k: dict(v) for k, v in loaded.items()}
+    floor = hk.Floor(0, 0, 0, 0)
+    gates = {"a": "sensor", "b": "sensor"}
+    for counts in ({"a": loaded, "b": plain}, {"a": plain, "b": loaded}):
+        side = hk.score(counts, history, [], gate=G, reps=10, floor=floor, doppler_gates=gates)
+        paired = hk.score(counts, history, [("a", "b")], gate=G, reps=10, floor=floor, doppler_gates=gates)
+        assert "WARNING: side by side" in hk.format_table(side)
+        assert paired["pairs"]["a-vs-b"]["all"]["metrics"]["headline"]["diff"] == pytest.approx(0.0)
+        text = hk.format_table(paired)
+        assert "WARNING: pair a-vs-b" in text and "WARNING: side by side" in text
+        assert all(key in text for key in keys[:2]) and "mismatch" not in text.lower().replace("mismatched", "")
+    # no arm records an entry: not checked
+    _write_arm(tmp_path / "bare", rows, None, "sensor")
+    bare = hk.load_counts(tmp_path / "bare", G)
+    result = hk.score(
+        {"a": bare, "b": dict(bare)}, history, [("a", "b")], gate=G, reps=10, floor=floor, doppler_gates=gates
+    )
+    assert "motion_entry_check" not in result

@@ -14,8 +14,8 @@ Run the 8B recipe on one four-GPU node::
       rl.reward.provider_revision=<immutable-service-revision>
 
 Use ``--validate`` for a GPU-less manifest/config/environment preflight. The live reward
-client reads ``REMOTE_REWARD_ENQUEUE_URL``, ``REMOTE_REWARD_FETCH_URL``, and
-``REMOTE_REWARD_TOKEN`` from the environment.
+client reads its selected endpoint(s) and ``REMOTE_REWARD_TOKEN`` from the
+environment; image chat gateways use ``REMOTE_REWARD_CHAT_URL``.
 """
 
 from __future__ import annotations
@@ -24,10 +24,12 @@ import math
 import os
 import time
 from collections.abc import Callable, Mapping
+from functools import partial
 from typing import Any, Literal, cast
 
-from cosmos_framework.posttrain.config.experiment.nft import NFT_T2I_PROFILES
-from cosmos_framework.posttrain.config.rl import VIDEO_REWARD_REVISION_REQUIRED, ImageRewardConfig
+from cosmos_framework.posttrain.config.experiment.nft import NFT_T2I_PROFILES, NFTT2IRecipeContract
+from cosmos_framework.posttrain.config.nft_batch import NFTBatchConfig
+from cosmos_framework.posttrain.config.rl import VIDEO_REWARD_REVISION_REQUIRED, ImageRewardConfig, reward_environment
 from cosmos_framework.posttrain.utils.entry import cli, dump_resolved, render_manifest_validation, resolve
 from cosmos_framework.posttrain.utils.entry import out_dir as _out_dir
 from cosmos_framework.posttrain.utils.log import info0, logger
@@ -39,11 +41,6 @@ ROLE_SPECS = [
     ("replay", "buffer"),
     ("policy", "trainer"),
 ]
-_REWARD_ENVIRONMENT = (
-    "REMOTE_REWARD_ENQUEUE_URL",
-    "REMOTE_REWARD_FETCH_URL",
-    "REMOTE_REWARD_TOKEN",
-)
 _WFM_SEED_STRIDE = 10_000
 _NFT_CONSOLE_KEYS = (
     "train/loss_avg",
@@ -126,6 +123,18 @@ def _all_execution_values(value: Any, *, operation: str) -> list[Any]:
     return [item for rank in sorted(gathered) for item in gathered[rank]]
 
 
+def _identical_source_state(value: Any, *, operation: str) -> dict[str, Any]:
+    """Compare complete small cursor state without discarding nested seed identity."""
+    from cosmos_framework.posttrain.utils.identity import json_identity_equal, normalize_json_dict
+
+    states = [
+        normalize_json_dict(item, context=operation) for item in _all_execution_values(value, operation=operation)
+    ]
+    if not states or any(not json_identity_equal(item, states[0], context=operation) for item in states[1:]):
+        raise RuntimeError(f"{operation} returned missing or inconsistent source states")
+    return states[0]
+
+
 def _identical_metric_frame(value: Any, *, operation: str) -> dict[str, Any]:
     """Require one primitive metric frame from every participating execution cell."""
     from cosmos_framework.posttrain.utils.dist import run_rank_converged
@@ -147,7 +156,23 @@ def _identical_metric_frame(value: Any, *, operation: str) -> dict[str, Any]:
     if not frames:
         raise RuntimeError(f"{operation} returned no metric frames")
     first = frames[0]
-    if any(frame != first for frame in frames[1:]):
+
+    def same_frame(frame: dict[str, Any]) -> bool:
+        if set(frame) != set(first):
+            return False
+        return all(
+            value == first[key]
+            or (
+                first.get("optim/update_outcome") == "skipped"
+                and isinstance(value, float)
+                and isinstance(first[key], float)
+                and math.isnan(value)
+                and math.isnan(first[key])
+            )
+            for key, value in frame.items()
+        )
+
+    if any(not same_frame(frame) for frame in frames[1:]):
         raise RuntimeError(f"{operation} returned inconsistent metric frames: {frames!r}")
     return first
 
@@ -211,6 +236,26 @@ def _provider_reports(value: Any, *, operation: str) -> list[Any]:
     return reports
 
 
+def _image_previews(value: Any, *, operation: str) -> tuple[Any, ...]:
+    """Resolve bounded image-preview tuples from every reward execution cell."""
+    from cosmos_framework.posttrain.roles.reward.image import ImageRewardPreview
+
+    batches = _all_execution_values(value, operation=operation)
+    previews: list[ImageRewardPreview] = []
+    for batch in batches:
+        if not isinstance(batch, tuple):
+            raise TypeError(f"{operation} must return preview tuples from every cell, got {type(batch).__name__}")
+        if any(not isinstance(preview, ImageRewardPreview) for preview in batch):
+            raise TypeError(f"{operation} returned a non-ImageRewardPreview payload")
+        previews.extend(batch)
+    return tuple(
+        sorted(
+            previews,
+            key=lambda preview: (preview.model_step, preview.prompt_group, preview.selection, preview.sample_id),
+        )
+    )
+
+
 def declare_wgs(
     ranks: int,
     *,
@@ -263,7 +308,7 @@ def _is_sha256(value: Any) -> bool:
     return isinstance(value, str) and len(value) == 64 and all(character in "0123456789abcdef" for character in value)
 
 
-def _nft_role_shapes(config: Any, group_size: int) -> dict[str, tuple[int, int]]:
+def _nft_role_shapes(config: Any, group_size: int, batch: NFTBatchConfig | None = None) -> dict[str, tuple[int, int]]:
     """Resolve the uniform one-member-per-rank WFM shape at the config boundary."""
     raw_shapes = _nested_value(config, "grid", "shapes")
     if raw_shapes:
@@ -285,12 +330,13 @@ def _nft_role_shapes(config: Any, group_size: int) -> dict[str, tuple[int, int]]
             raise ValueError(f"grid.ranks must be a positive integer, got {ranks!r}")
         policy_shape = (1, ranks)
         rollout_shape = (replicas, ranks)
-    expected = (1, group_size)
+    expected = (1, policy_shape[1] if batch is not None and batch.ranks_per_group else group_size)
     if policy_shape != expected or rollout_shape != expected:
         raise ValueError(
             "online NFT currently requires one execution replica and one WFM member per model rank: "
             f"policy={policy_shape}, rollout={rollout_shape}, expected={expected}"
         )
+    (batch or NFTBatchConfig()).resolve(world_size=expected[1], group_size=group_size)
     return {name: expected for name, _kind in ROLE_SPECS}
 
 
@@ -311,20 +357,42 @@ def validate_nft_runtime_config(
     if _nested_value(config, "grid", "gpus_per_role") not in ({}, None):
         errors.append("colocated online NFT does not accept grid.gpus_per_role overrides")
     try:
-        role_shapes = _nft_role_shapes(config, int(rl.group_size))
+        role_shapes = _nft_role_shapes(config, int(rl.group_size), getattr(rl, "batch", None))
     except (TypeError, ValueError) as error:
         errors.append(f"online NFT role topology is invalid: {error}")
         role_shapes = None
     modality = str(rl.modality)
     profile_name = str(rl.profile)
-    image_profile = NFT_T2I_PROFILES.get(profile_name) if modality == "image" else None
+    profiles = NFT_T2I_PROFILES
+    is_signed_rf = str(_nested_value(config, "algorithm")) == "signed_rf"
+    if is_signed_rf:  # same runner, its own T2I profiles
+        from cosmos_framework.posttrain.config.experiment.signed_rf import SIGNED_RF_T2I_PROFILES
+
+        profiles = SIGNED_RF_T2I_PROFILES
+    image_profile = profiles.get(profile_name) if modality == "image" else None
     if modality == "video" and profile_name:
         errors.append("video NFT uses the native unprofiled contract; rl.profile must be empty")
     elif modality == "image" and image_profile is None:
-        supported = ", ".join(sorted(NFT_T2I_PROFILES))
+        supported = ", ".join(sorted(profiles))
         errors.append(
             f"image NFT requires an explicit supported rl.profile; got {profile_name!r}; supported profiles: {supported}"
         )
+    if modality == "video" and rl.reward.image_gateway.model:
+        errors.append("video NFT does not support rl.reward.image_gateway")
+    if modality != "image" and rl.visualization.enabled:
+        errors.append("NFT rollout visualization currently requires modality='image'")
+    if modality == "video" and (
+        rl.batch.ranks_per_group
+        or rl.loss_type != "adaptive"
+        or rl.prediction_mode != "snapshot"
+        or rl.advantage_correction != 1
+        or rl.init_source != "net"
+    ):
+        errors.append(
+            "video NFT requires its original batching, adaptive loss, snapshot and net initialization semantics"
+        )
+    if rl.batch.ranks_per_group and rl.grad_accum != 1:
+        errors.append("explicit NFT batching requires rl.grad_accum=1")
     if _nested_value(config, "dataloader_train") is None:
         errors.append("dataloader_train must be configured")
     elif modality == "video":
@@ -348,7 +416,9 @@ def validate_nft_runtime_config(
             "rl.reward.provider_revision must identify the immutable deployed scorer contract; "
             f"override {VIDEO_REWARD_REVISION_REQUIRED!r} before launch"
         )
-    if not bool(rl.old.build_old) or int(rl.old.update_every) < 1:
+    if getattr(rl, "prediction_mode", "snapshot") == "snapshot" and (
+        not bool(rl.old.build_old) or int(rl.old.update_every) < 1
+    ):
         errors.append("online NFT requires a moving old policy with rl.old.build_old=true and update_every>=1")
     if int(rl.ref.update_every) != 0:
         errors.append("online NFT keeps the KL reference frozen; rl.ref.update_every must be 0")
@@ -358,6 +428,11 @@ def validate_nft_runtime_config(
     base_shift = _nested_value(config, "model", "config", "rectified_flow_inference_config", "shift")
     if not _matches_number(base_shift, 1.0):
         errors.append("native UniPC base shift must be 1.0; rl.sampler_shift applies the runtime shift once")
+    if bool(_nested_value(config, "model", "config", "rectified_flow_inference_config", "use_dynamic_shifting")):
+        errors.append(
+            "model.config.rectified_flow_inference_config.use_dynamic_shifting must be false; "
+            "rl.sampler_shift applies the runtime shift once"
+        )
     training_shift = _nested_value(config, "model", "config", "rectified_flow_training_config", "shift")
     expected_training_shift = (
         1.0 if modality == "video" else image_profile.training_shift if image_profile is not None else None
@@ -406,9 +481,27 @@ def validate_nft_runtime_config(
     if modality == "image":
         if not isinstance(rl.reward, ImageRewardConfig):
             errors.append("image NFT requires ImageRewardConfig")
+    from cosmos_framework.posttrain.utils.identity import repo_relative_paths
+
     if image_profile is not None:
+        image_profile = cast(NFTT2IRecipeContract, image_profile)
         from cosmos_framework.posttrain.data.datasets import NFTPromptImageDataLoader
 
+        # A profile may name its own loss type and prediction mode (Signed-RF runs without an old policy).
+        prediction_mode = getattr(image_profile, "prediction_mode", "snapshot")
+        if (
+            getattr(rl, "batch", NFTBatchConfig()) != NFTBatchConfig()
+            or getattr(rl, "loss_type", "adaptive") != getattr(image_profile, "loss_type", "adaptive")
+            or getattr(rl, "prediction_mode", "snapshot") != prediction_mode
+            or getattr(rl, "advantage_correction", 1) != 1
+            or getattr(rl, "init_source", "net") != "net"
+        ):
+            errors.append(
+                f"the qualified HPSv3 profile requires its original batching, loss, {prediction_mode} and "
+                "initialization semantics"
+            )
+        if rl.reward.image_gateway.model:
+            errors.append("the qualified T2I HPSv3 profile requires the enqueue/fetch image reward protocol")
         if (
             str(rl.reward.provider_name) != image_profile.provider_name
             or str(rl.reward.score_key) != image_profile.score_key
@@ -447,7 +540,8 @@ def validate_nft_runtime_config(
         ):
             errors.append(
                 "the matched T2I HPSv3 source requires NFTPromptImageDataLoader, an explicit lowercase SHA-256, "
-                "10,000 rows, 720x720 at 24 fps, and rank-zero DistributedSampler(seed=0, replicas=8) ordering"
+                f"{image_profile.expected_rows:,} rows, 720x720 at 24 fps, and rank-zero "
+                "DistributedSampler(seed=0, replicas=8) ordering"
             )
         if (
             int(rl.group_size) != image_profile.group_size
@@ -487,11 +581,22 @@ def validate_nft_runtime_config(
             or not _matches_number(rl.r_tau, image_profile.r_tau)
             or bool(rl.uniform_timestep) is not image_profile.uniform_timestep
         ):
-            errors.append(
-                "the matched T2I HPSv3 objective/continuation profile requires beta=1, kl_beta=0, "
-                "policy loss scale 5, sigmoid tau=0.3, bounds [-5,5], eps=1e-4, uniform RF time, "
-                "no frozen reference, and moving-old refresh every 10 applied updates"
+            reference = "a frozen reference" if image_profile.build_ref else "no frozen reference"
+            moving_old = (
+                f"moving-old refresh every {image_profile.old_update_every} applied updates"
+                if image_profile.old_update_every
+                else "no moving old policy"
             )
+            errors.append(
+                "the matched T2I HPSv3 objective/continuation profile requires beta=1, "
+                f"kl_beta={image_profile.kl_beta:g}, "
+                "policy loss scale 5, sigmoid tau=0.3, bounds [-5,5], eps=1e-4, uniform RF time, "
+                f"{reference}, and {moving_old}"
+            )
+        if is_signed_rf:
+            from cosmos_framework.posttrain.config.experiment.signed_rf import signed_rf_profile_errors
+
+            errors.extend(signed_rf_profile_errors(rl, profile_name))
         optimizer = rl.optimizer
         if (
             str(optimizer.name) != image_profile.optimizer_name
@@ -504,7 +609,7 @@ def validate_nft_runtime_config(
             or bool(optimizer.force_finite_grads) is not image_profile.optimizer_force_finite_grads
         ):
             errors.append(
-                "the matched T2I HPSv3 optimizer requires AdamW lr=3e-4, betas=(0.9,0.95), "
+                f"the matched T2I HPSv3 optimizer requires AdamW lr={image_profile.optimizer_lr:g}, betas=(0.9,0.95), "
                 "eps=1e-6, zero weight decay, finite gradients, grad clip 1, and LoRA-only ownership"
             )
         scheduler = rl.scheduler
@@ -551,7 +656,7 @@ def validate_nft_runtime_config(
             "base_config",
             "json_file",
         )
-        if str(json_file) != image_profile.vlm_json_file:
+        if repo_relative_paths(str(json_file)) != image_profile.vlm_json_file:
             errors.append(f"the matched T2I HPSv3 recipe requires VLM JSON {image_profile.vlm_json_file!r}")
         qk_norm_for_text = _nested_value(
             config,
@@ -589,20 +694,25 @@ def validate_nft_runtime_config(
             errors.append(
                 "T2I backbone_path must be a string; a nonempty path is required unless pretrained_weights.enabled=false"
             )
+    seed_group_size = (
+        role_shapes["policy"][1] * rl.batch.local_rollouts
+        if role_shapes is not None and rl.batch.explicit
+        else int(rl.group_size)
+    )
     try:
         from cosmos_framework.posttrain.roles.env import WFMSeedContract
 
         WFMSeedContract(
             base_seed=int(rl.seed),
             clock=cast(Literal["optimizer_step", "source_row"], str(rl.rollout_seed_clock)),
-            group_size=int(rl.group_size),
+            group_size=seed_group_size,
         )
     except (TypeError, ValueError) as error:
         errors.append(f"invalid online NFT rollout seed contract: {error}")
     declared_world = int(rl.group_size)
-    if declared_world > _WFM_SEED_STRIDE:
+    if seed_group_size > _WFM_SEED_STRIDE:
         errors.append(
-            f"online NFT group_size={declared_world} exceeds the seed stride {_WFM_SEED_STRIDE}; "
+            f"online NFT global rollout cardinality={seed_group_size} exceeds the seed stride {_WFM_SEED_STRIDE}; "
             "adjacent source rows would overlap"
         )
     try:
@@ -615,7 +725,7 @@ def validate_nft_runtime_config(
     else:
         declared_world = replicate * shard
     environment = os.environ if environ is None else environ
-    missing = [name for name in _REWARD_ENVIRONMENT if not str(environment.get(name, "")).strip()]
+    missing = [name for name in reward_environment(rl.reward) if not str(environment.get(name, "")).strip()]
     if missing:
         errors.append(f"missing reward environment variable(s): {', '.join(missing)}")
     return errors
@@ -637,7 +747,7 @@ def validate_nft_dataloader(
     if config.dataloader_train is None:
         raise ValueError("dataloader_train must be configured")
     if instantiate_fn is None:
-        from cosmos_framework.utils.lazy_config import instantiate
+        from cosmos_framework.configs.core import instantiate
 
         instantiate_fn = instantiate
     from cosmos_framework.posttrain.roles.env import WFMDataEnv
@@ -690,6 +800,26 @@ def restore_wfm_source(source: Any, trainer: Any, data_state: dict[str, Any]) ->
     raise_if_any_rank_failed(restore_error, "online NFT source restore")
 
 
+def bind_nft_continuation(trainer: Any, rollout: Any, provider: Any, rl: Any) -> None:
+    """Converge identity producers before any rank enters the trainer's binding collective."""
+    from cosmos_framework.posttrain.roles.reward.video import reward_scoring_identity
+    from cosmos_framework.posttrain.utils.dist import run_rank_converged
+
+    identity = run_rank_converged(
+        lambda: {
+            "rollout": rollout.validation_semantics_identity(),
+            "reward": {
+                "name": provider.provider_name,
+                "revision": provider.provider_revision,
+                "scoring": reward_scoring_identity(provider),
+            },
+            "advantage": {"eps": float(rl.advantage_eps), "group_size": int(rl.group_size), "correction": 1},
+        },
+        "online NFT continuation identity construction",
+    )
+    trainer.configure_continuation(identity, changes=rl.continuation_changes)
+
+
 def build_shared_bodies(
     config: Any,
     rl: Any,
@@ -698,21 +828,28 @@ def build_shared_bodies(
     reward_client: Any | None = None,
 ) -> dict[str, Any]:
     """Build all roles around one shared Cosmos3 model instance."""
+    from cosmos_framework.configs.core import instantiate
     from cosmos_framework.posttrain.algorithm.annotators.advantage import distributed_group_relative
     from cosmos_framework.posttrain.algorithm.nft import NFTObjectiveConfig, make_objective
     from cosmos_framework.posttrain.algorithm.reward import RewardCombiner
-    from cosmos_framework.posttrain.config.build import build_backbone, build_optimizer, build_wfm_lr_scheduler
+    from cosmos_framework.posttrain.config.build import (
+        build_backbone,
+        build_mot_executor,
+        build_optimizer,
+        build_wfm_lr_scheduler,
+    )
     from cosmos_framework.posttrain.control import ExperienceBuffer
     from cosmos_framework.posttrain.control.checkpointing import CheckpointLifecycle
     from cosmos_framework.posttrain.model.cosmos3 import Cosmos3FlowPolicy, validate_cosmos3_cold_lora_inventory
-    from cosmos_framework.posttrain.model.unipc import build_unipc_sampler
     from cosmos_framework.posttrain.roles.env import WFMDataEnv, WFMSeedContract
     from cosmos_framework.posttrain.roles.reward import RewardWorker
-    from cosmos_framework.posttrain.roles.reward.image import HTTPImageRewardClient, build_image_reward_provider
+    from cosmos_framework.posttrain.roles.reward.image import build_image_reward_provider
+    from cosmos_framework.posttrain.roles.reward.image_gateway import build_image_reward_client
     from cosmos_framework.posttrain.roles.reward.video import HTTPVideoRewardClient, build_video_reward_provider
     from cosmos_framework.posttrain.roles.rollout import WFMOnlineRollout
     from cosmos_framework.posttrain.roles.trainer import CopyInventoryPolicy, DiffusionTrainer
     from cosmos_framework.posttrain.utils.dist import raise_if_any_rank_failed, world_size_or_1
+    from cosmos_framework.posttrain.utils.identity import canonical_config_value
     from cosmos_framework.posttrain.utils.rank_state import state_for_current_rank
     from cosmos_framework.utils.lazy_config import instantiate
 
@@ -724,21 +861,39 @@ def build_shared_bodies(
         resume_checkpoint=resume_checkpoint,
     )
     process_world = world_size_or_1()
-    if str(_nested_value(config, "grid", "backend")) == "ray" and process_world != int(rl.group_size):
+    batch_config = getattr(rl, "batch", NFTBatchConfig())
+    batch_plan = batch_config.resolve(world_size=process_world, group_size=int(rl.group_size))
+    if (
+        str(_nested_value(config, "grid", "backend")) == "ray"
+        and not batch_plan.explicit
+        and process_world != int(rl.group_size)
+    ):
         raise ValueError(
             "Ray-colocated online NFT requires one WFM member per actor rank before model construction: "
             f"live world={process_world}, group_size={rl.group_size}"
         )
-    local_group_size = int(rl.group_size) if process_world == 1 else 1
+    if batch_plan.explicit and int(rl.grad_accum) != 1:
+        raise ValueError("explicit NFT sample-reuse windows require rl.grad_accum=1 source row")
+    local_group_size = batch_plan.local_rollouts
     model = build_backbone(config, process_world)
     policy_model = Cosmos3FlowPolicy(
-        model,
+        build_mot_executor(config, model),
         build_ref=bool(rl.ref.build_ref),
         build_old=bool(rl.old.build_old),
+        **(
+            {"nft_prediction_mode": rl.prediction_mode}
+            if getattr(rl, "prediction_mode", "snapshot") != "snapshot"
+            else {}
+        ),
     )
     uses_frozen_reference = bool(rl.ref.build_ref) and int(rl.ref.update_every) <= 0
     optimizer = build_optimizer(model, rl.optimizer)
     scheduler = build_wfm_lr_scheduler(optimizer, rl.scheduler)
+    callbacks = []
+    if rl.gradient_monitor.enabled:
+        from cosmos_framework.posttrain.callbacks.gradient_monitor import GradientMonitorCallback
+
+        callbacks.append(GradientMonitorCallback(every_n=int(rl.gradient_monitor.every_n)))
     objective_config = NFTObjectiveConfig(
         beta=float(rl.beta),
         kl_beta=float(rl.kl_beta),
@@ -748,20 +903,67 @@ def build_shared_bodies(
         r_map=cast(Literal["linear", "sigmoid"], str(rl.r_map)),
         r_tau=float(rl.r_tau),
         uniform_timestep=bool(rl.uniform_timestep),
+        loss_type=getattr(rl, "loss_type", "adaptive"),
     )
+    objective = (
+        make_objective(objective_config, batch_plan=batch_plan)
+        if batch_plan.explicit
+        else make_objective(objective_config)
+    )
+    if str(_nested_value(config, "algorithm")) == "signed_rf":  # same runner, Signed-RF objective
+        from cosmos_framework.posttrain.algorithm.signed_rf import make_objective as make_signed_rf_objective
+
+        objective = make_signed_rf_objective(rl.objective_config())
+    if batch_plan.explicit:
+        from dataclasses import asdict
+
+        from cosmos_framework.posttrain.config.rl import continuation_optimizer_identity
+        from cosmos_framework.posttrain.roles.reward.video import REMOTE_TRANSPORT_IDENTITY_KEYS
+
+        reward_identity = {
+            key: value for key, value in asdict(rl.reward).items() if key not in REMOTE_TRANSPORT_IDENTITY_KEYS
+        }
+        if not rl.reward.image_gateway.response_model:
+            reward_identity["image_gateway"].pop("response_model")
+        # The continuation identity embeds the objective identity, so exact resume checks these
+        # settings under rl.continuation_changes. Native config overrides may retain OmegaConf
+        # lists inside dataclasses.
+        objective.identity.update(
+            canonical_config_value(
+                {
+                    "prediction_mode": rl.prediction_mode,
+                    "init_source": rl.init_source,
+                    "init_from": str(rl.init_from),
+                    "advantage_correction": rl.advantage_correction,
+                    "advantage_std_type": rl.advantage_std_type,
+                    "reward": reward_identity,
+                    "model": policy_model.reference_semantics_identity(),
+                    "optimizer": continuation_optimizer_identity(rl.optimizer),
+                    "rollout": {
+                        "steps": rl.sample_steps,
+                        "shift": rl.sampler_shift,
+                        "guidance": rl.guidance,
+                        "seed": rl.seed,
+                        "clock": rl.rollout_seed_clock,
+                    },
+                    "advantage_eps": rl.advantage_eps,
+                }
+            )
+        )
     trainer = DiffusionTrainer(
         policy_model,
-        make_objective(objective_config),
+        objective,
         optimizer,
         scheduler=scheduler,
         update_ema_after_iter=policy_model.net_ema is not None,
-        grad_accum=int(rl.grad_accum),
+        grad_accum=int(rl.grad_accum) * batch_plan.backward_calls,
         update_old_every_iter=int(rl.old.update_every),
         update_ref_every_iter=int(rl.ref.update_every),
         grad_clip_norm=float(rl.optimizer.grad_clip_norm),
         force_finite_grads=bool(rl.optimizer.force_finite_grads),
         checkpoint_manager=checkpoint_lifecycle.manager,
         defer_frozen_reference_identity=bool(rl.init_from) and uses_frozen_reference,
+        callbacks=callbacks,
     )
     modality = cast(Literal["image", "video"], str(rl.modality))
     if rl.init_from:
@@ -769,6 +971,7 @@ def build_shared_bodies(
             CopyInventoryPolicy(
                 source_only_keys=tuple(rl.init_keys_to_skip_loading),
                 target_only_validator=validate_cosmos3_cold_lora_inventory,
+                source_name=getattr(rl, "init_source", "net"),
             )
             if modality == "image"
             else None
@@ -778,12 +981,12 @@ def build_shared_bodies(
             copy_mode=True,
             copy_inventory_policy=inventory_policy,
         )
-        info0(f"initialized policy+old+reference from base {rl.init_from}")
+        info0(f"initialized configured policy states from base {rl.init_from} ({getattr(rl, 'init_source', 'net')})")
 
     seed_contract = WFMSeedContract(
         base_seed=int(rl.seed),
         clock=cast(Literal["optimizer_step", "source_row"], str(rl.rollout_seed_clock)),
-        group_size=int(rl.group_size),
+        group_size=batch_plan.global_rollouts,
     )
     source = WFMDataEnv(
         _IdentifiedLoader(
@@ -793,22 +996,27 @@ def build_shared_bodies(
         grad_accum=int(rl.grad_accum),
         modality=modality,
         seed_contract=seed_contract,
+        ranks_per_group=batch_config.ranks_per_group,
     )
     rollout = WFMOnlineRollout(
         policy_model,
-        sampler=build_unipc_sampler(policy_model),
+        # The executor's native UniPC, built from rectified_flow_inference_config; preflight pins its base shift
+        # to 1.0 and fixed shifting so rl.sampler_shift is the only runtime shift.
+        sampler=policy_model.executor.sampler,
         num_steps=int(rl.sample_steps),
         shift=float(rl.sampler_shift),
         guidance=float(rl.guidance),
         group_size=int(rl.group_size),
+        batch_config=batch_config if batch_plan.explicit else None,
     )
     if modality == "image":
-        client = reward_client or HTTPImageRewardClient(rl.reward)
+        client = reward_client or build_image_reward_client(rl.reward)
         provider = build_image_reward_provider(
             rl.reward,
             client,
             policy_model.video_reward_decoder(),
             run_id=str(rl.run_ts or config.job.name),
+            visualization=rl.visualization,
         )
     else:
         client = reward_client or HTTPVideoRewardClient(rl.reward)
@@ -817,6 +1025,9 @@ def build_shared_bodies(
             client,
             policy_model.video_reward_decoder(),
             run_id=str(rl.run_ts or config.job.name),
+            # An injected client keeps its caller-owned lifecycle. Parallel use
+            # requires an explicit factory; never assume it is thread-safe.
+            client_factory=partial(HTTPVideoRewardClient, rl.reward) if reward_client is None else None,
         )
     reward = RewardWorker(
         [provider],
@@ -825,7 +1036,9 @@ def build_shared_bodies(
             distributed_group_relative(
                 eps=float(rl.advantage_eps),
                 group_size=int(rl.group_size),
-                correction=1,
+                correction=getattr(rl, "advantage_correction", 1),
+                ranks_per_group=batch_config.ranks_per_group,
+                advantage_std_type=rl.advantage_std_type,
             ),
         ),
         # Live v1 uses one trajectory on every model rank. The world-size-one
@@ -836,6 +1049,7 @@ def build_shared_bodies(
     replay = ExperienceBuffer(staleness=0, exact_batch_size=local_group_size)
     if rollout.policy is not trainer.model:
         raise RuntimeError("online NFT rollout and trainer must share one policy object")
+    bind_nft_continuation(trainer, rollout, provider, rl)
     selected_resume = checkpoint_lifecycle.resume_checkpoint
     if selected_resume:
         # Construct every component before exact-load restores RNG. No setup work may
@@ -870,8 +1084,9 @@ def make_setup(config_path: str, opts: list[str], resume_checkpoint: str | None)
     """Return the one-colocation setup closure run independently in each Ray actor."""
 
     def setup() -> dict[str, Any]:
+        from cosmos_framework.checkpoint.registrations import register_checkpoints
         from cosmos_framework.configs.base.config import load_config
-        from cosmos_framework.utils.lazy_config import instantiate
+        from cosmos_framework.configs.core import instantiate
         from cosmos_framework.runtime.launch.process import set_random_seed
 
         config = load_config(config_path, ["--", *opts])
@@ -889,6 +1104,9 @@ def make_setup(config_path: str, opts: list[str], resume_checkpoint: str | None)
 
             torch.backends.cudnn.deterministic = bool(getattr(torch_cudnn, "deterministic", False))
             torch.backends.cudnn.benchmark = bool(getattr(torch_cudnn, "benchmark", False))
+        # Native OmniMoT construction bypasses the package model wrapper, so each
+        # actor must register its tokenizer/reasoner checkpoint mirrors itself.
+        register_checkpoints()
         return build_shared_bodies(config, rl, resume_checkpoint=resume_checkpoint)
 
     return setup
@@ -929,10 +1147,14 @@ def online_nft_step(units: dict[str, Any], rl: Any, *, step: int) -> dict[str, A
             raise RuntimeError(
                 f"online NFT loop step={step} differs from authoritative policy weight_version={weight_version}"
             )
+        seed_group_size = int(rl.group_size)
+        if getattr(rl, "batch", NFTBatchConfig()).explicit:
+            source_contract = _identical_source_state(data.state_dict(), operation="NFT source seed contract")
+            seed_group_size = int(source_contract["seed_contract"]["group_size"])
         seed_contract = WFMSeedContract(
             base_seed=int(rl.seed),
             clock=cast(Literal["optimizer_step", "source_row"], str(rl.rollout_seed_clock)),
-            group_size=int(rl.group_size),
+            group_size=seed_group_size,
         )
 
         for accumulation_row in range(grad_accum):
@@ -1007,7 +1229,15 @@ def online_nft_step(units: dict[str, Any], rl: Any, *, step: int) -> dict[str, A
             onload_trainer(policy)
             try:
                 metrics = _identical_metric_frame(
-                    policy.train(batch),
+                    (
+                        policy.train_window(
+                            batch,
+                            microbatch_size=rl.batch.loss_microbatch_size or rl.batch.local_rollouts,
+                            repeats=rl.batch.timestep_samples,
+                        )
+                        if getattr(rl, "batch", NFTBatchConfig()).explicit
+                        else policy.train(batch)
+                    ),
                     operation="online NFT trainer",
                 )
             finally:
@@ -1047,12 +1277,13 @@ def online_nft_step(units: dict[str, Any], rl: Any, *, step: int) -> dict[str, A
             aggregated.update(
                 finalize_metric_report(merge_metric_reports([report.metrics for report in provider_reports]))
             )
-            from cosmos_framework.posttrain.algorithm.nft import optimality_weight_std
+            if "train/optimality_mean" in aggregated:  # DiffusionNFT weights; Signed-RF has none
+                from cosmos_framework.posttrain.algorithm.nft import optimality_weight_std
 
-            aggregated["train/optimality_std"] = optimality_weight_std(
-                aggregated["train/optimality_mean"],
-                aggregated["train/optimality_second_moment"],
-            )
+                aggregated["train/optimality_std"] = optimality_weight_std(
+                    aggregated["train/optimality_mean"],
+                    aggregated["train/optimality_second_moment"],
+                )
             aggregated["rollout/source_window_rows"] = grad_accum
             aggregated["rollout/reward_trajectory_count"] = int(aggregated["rollout/reward_group_size"]) * grad_accum
         except Exception as error:  # noqa: BLE001 — converge schema drift before weight/source publication
@@ -1071,7 +1302,7 @@ def online_nft_step(units: dict[str, Any], rl: Any, *, step: int) -> dict[str, A
             stage_seconds["timer/source_commit_s"] += time.monotonic() - stage_started
         raise_if_any_rank_failed(commit_error, "online NFT source-window commit")
 
-        source_state = _identical_metric_frame(
+        source_state = _identical_source_state(
             data.state_dict(),
             operation="online NFT committed source state",
         )
@@ -1083,6 +1314,10 @@ def online_nft_step(units: dict[str, Any], rl: Any, *, step: int) -> dict[str, A
                 f"rows={committed_rows!r}, optimizer_step={optimizer_step!r}, model_step={step + 1}"
             )
         aggregated["rollout/source_committed_rows"] = int(committed_rows)
+        if getattr(rl, "batch", NFTBatchConfig()).explicit:
+            global_rollouts = int(source_state["seed_contract"]["group_size"])
+            aggregated["rollout/reward_trajectory_count"] = global_rollouts * grad_accum
+            aggregated["rollout/reward_group_count"] = global_rollouts // int(rl.group_size)
 
         # Source publication and weight-version publication are both post-update
         # barriers. Any failure here is process-fatal; no later rollout may begin.
@@ -1105,6 +1340,8 @@ def online_nft_step(units: dict[str, Any], rl: Any, *, step: int) -> dict[str, A
 
 def loop(units: dict[str, Any], config: Any, out_dir: str) -> dict[str, Any]:
     """Drive synchronous online steps and checkpoint only committed boundaries."""
+    from cosmos_framework.configs.core import instantiate
+    from cosmos_framework.posttrain.callbacks.visualization import ImageVisualizationCallback
     from cosmos_framework.posttrain.control.checkpointing import CheckpointLifecycle
     from cosmos_framework.posttrain.control.termination import TerminationWatch
     from cosmos_framework.posttrain.utils.report import (
@@ -1129,6 +1366,10 @@ def loop(units: dict[str, Any], config: Any, out_dir: str) -> dict[str, Any]:
     )
     if start:
         info0(f"resuming online NFT loop at step {start}/{rl.max_steps}")
+        # Trainer logs stay in the Ray workers, so the driver reports an accepted change.
+        accepted = resolve(units["policy"].continuation_resume_summary())
+        if accepted:
+            info0(f"resumed with continuation changes (rl.continuation_changes=allow): {accepted}")
     watch = TerminationWatch()
     reporters = make_reporters(
         config,
@@ -1138,6 +1379,7 @@ def loop(units: dict[str, Any], config: Any, out_dir: str) -> dict[str, Any]:
     )
     failed_reporters: set[int] = set()
     start_best_effort(reporters, failed_reporters=failed_reporters)
+    visualization_callback = ImageVisualizationCallback(reporters, failed_reporters)
 
     history: list[float] = []
     preempted: str | None = None
@@ -1160,8 +1402,19 @@ def loop(units: dict[str, Any], config: Any, out_dir: str) -> dict[str, Any]:
             if not math.isfinite(loss):
                 raise RuntimeError(f"applied online NFT update returned non-finite loss {loss}")
             history.append(loss)
+            if rl.visualization.enabled:
+                try:
+                    previews = _image_previews(
+                        units["rm"].visualization_previews(),
+                        operation="online NFT image visualization",
+                    )
+                except Exception as error:  # noqa: BLE001 -- visualization is a best-effort observer
+                    logger.warning(f"image visualization collection failed at step {model_step} ({error})")
+                    previews = ()
+                visualization_callback.on_train_step(previews, model_step)
             metrics = reportable_metrics({**metrics, "timer/e2e_step_s": time.monotonic() - started})
             emit_metric_frame(reporters, metrics, model_step, failed_reporters=failed_reporters)
+            checkpoints.poll_commits()  # credit a save the trainer ranks committed in this step (`rl.save_async`)
             if rl.save_every and model_step % int(rl.save_every) == 0:
                 checkpoints.save_configured_if_needed(model_step)
             preempted = watch.should_stop()
@@ -1177,6 +1430,7 @@ def loop(units: dict[str, Any], config: Any, out_dir: str) -> dict[str, Any]:
         else:
             if rl.save_every and int(rl.max_steps) > start:
                 checkpoints.save_configured_if_needed(int(rl.max_steps))
+            checkpoints.commit_pending()  # the horizon's save: durable and credited before the reporters close
     finally:
         finish_best_effort(reporters, failed_reporters=failed_reporters)
     summary = {
@@ -1204,16 +1458,17 @@ def run(config: Any, config_path: str, opts: list[str], out_dir: str) -> None:
             "production online NFT requires grid.backend=ray and grid.grouping=single; "
             "the Ray binder owns every GPU process and process group"
         )
-    from cosmos_framework.utils.lazy_config import instantiate
+    from cosmos_framework.configs.core import instantiate
 
     rl = instantiate(config.rl)
     preflight_errors = validate_nft_runtime_config(config, rl)
     if preflight_errors:
         raise ValueError("online NFT preflight failed: " + "; ".join(preflight_errors))
-    from cosmos_framework.posttrain.config.build import resolve_policy_parallelism
+    from cosmos_framework.posttrain.config.build import require_no_context_parallel, resolve_policy_parallelism
 
-    role_shapes = _nft_role_shapes(config, int(rl.group_size))
+    role_shapes = _nft_role_shapes(config, int(rl.group_size), getattr(rl, "batch", None))
     policy_parallelism = resolve_policy_parallelism(config, role_shapes["policy"][1])
+    require_no_context_parallel(config, "online NFT")
     attempt = pin_run_attempt(config, list(opts), out_dir)
     out_dir = attempt.out_dir
     opts_effective = list(attempt.opts)
@@ -1245,8 +1500,8 @@ def run(config: Any, config_path: str, opts: list[str], out_dir: str) -> None:
 
 
 def _validate_and_exit(config: Any) -> None:
+    from cosmos_framework.configs.core import instantiate
     from cosmos_framework.posttrain.control.recipe import nft_manifest
-    from cosmos_framework.utils.lazy_config import instantiate
 
     output, ok = render_manifest_validation(nft_manifest(ROLE_SPECS))
     print(output)

@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 
 pytest.importorskip("torch")
@@ -81,3 +84,32 @@ def test_hf_text_fallback_rejects_non_causal_transformers_architectures(model_ty
     config = type("_Config", (), {"model_type": model_type})()
     with pytest.raises(ValueError, match="cannot classify"):
         _select_packer_cls(config, model_backend="hf")
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_chat_template_kwargs_reach_every_render_and_bind_the_identity(tmp_path: Path) -> None:
+    """Rollout prompts and policy prefixes must render with the same kwargs, or the policy-side
+    prefix check refuses every stored rollout; the identity changes only when kwargs are set."""
+    from cosmos_framework.posttrain.data.packer.hf_vlm import HFVLMDataPacker
+    from cosmos_framework.posttrain.schema import ObsBundle
+    from cosmos_framework.posttrain.tests.helpers.sft_packer import CHAT_TEMPLATE, local_processor, local_tokenizer
+
+    tokenizer = local_tokenizer()
+    template = CHAT_TEMPLATE + "{% if enable_thinking is false %}<think></think>{% endif %}"
+    local_processor(tokenizer, chat_template=template).save_pretrained(tmp_path)
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3_vl", "vision_config": {}}))
+    packer = pk.init_data_packer(str(tmp_path), model_backend="hf")
+    assert isinstance(packer, HFVLMDataPacker)
+    obs = ObsBundle(representations={"prompt": "hi"}, id="i")
+    original = packer.get_rollout_input(obs)["prompt"]
+    assert "chat_template_kwargs" not in packer.validation_semantics_identity()
+
+    packer.configure_chat_template_kwargs({"enable_thinking": False})
+    prompt = packer.get_rollout_input(obs)["prompt"]
+    assert prompt == original + "<think></think>"
+    ids = tokenizer(prompt, add_special_tokens=False).input_ids
+    policy_input = packer.get_policy_input(obs, "ok", prompt_ids=ids)
+    assert policy_input.input_ids[: len(ids)] == ids
+    assert packer.validation_semantics_identity()["chat_template_kwargs"] == {"enable_thinking": False}
+    assert HFVLMDataPacker.chat_template_kwargs == {}  # the class default is not shared mutable state

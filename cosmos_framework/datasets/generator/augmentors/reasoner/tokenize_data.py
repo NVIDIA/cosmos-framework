@@ -3,9 +3,12 @@
 
 """Visual-Text Transformations or Augmentations."""
 
+import json
 import re
+from collections.abc import Callable
 from typing import Any, Dict, Optional, Protocol, cast
 
+import jinja2
 import numpy as np
 import torch
 from PIL import Image
@@ -15,7 +18,15 @@ from cosmos_framework.contracts.training import IGNORE_INDEX
 from cosmos_framework.data.augmentors.augmentor import Augmentor
 from cosmos_framework.data.reasoner.chat_template import (
     resolve_chat_template_path,
+    supports_reasoning_effort,
     validate_chat_template_model,
+)
+from cosmos_framework.data.reasoner.literal_text_escape import (
+    canonicalize_assistant_thinking,
+    escape_text,
+    install_escape_in_tokenizer_state,
+    unescapable_added_tokens,
+    unescape_text,
 )
 from cosmos_framework.data.reasoner.processors.audio_utils import (
     AUDIO_END_TOKEN,
@@ -30,6 +41,7 @@ from cosmos_framework.data.reasoner.processors.audio_utils import (
     get_qwen_video_timestamps,
     splice_audio_segments_after_video_chunks,
 )
+from cosmos_framework.data.reasoner.processors.base import convert_string_content_to_list_content
 from cosmos_framework.data.reasoner.processors.constants import MEDIA_ROLES, PROCESSOR_KEYS_TO_ADD
 from cosmos_framework.data.reasoner.processors.qwen3vl_processor import VIDEO_BUDGET_RESIZED_KEY
 from cosmos_framework.data.reasoner.processors.qwen3vl_processor import Qwen3VLProcessor as Processor
@@ -43,6 +55,7 @@ from cosmos_framework.data.reasoner.processors.video_source_metadata import (
     VIDEO_METADATA_KEY,
     validate_source_video_metadata,
 )
+from cosmos_framework.data.reasoner.structured_conversation import restore_agentic_messages
 from cosmos_framework.datasets.generator.augmentors.reasoner.sample_data_stats import (
     SampleDataStats,
     system_prompt_from,
@@ -139,61 +152,81 @@ def maybe_subsample_frames(model_name_or_path, list_of_pil_image, max_video_toke
         return list_of_pil_image
 
 
-_LITERAL_SPECIAL_TOKEN_ESCAPE = "\u200b"  # zero-width space
+# Warnings about a tokenizer the literal-text escape cannot be installed on, logged once per process.
+_LOGGED_ESCAPE_WARNINGS: set[str] = set()
 # Content items whose values reference media instead of carrying rendered text.
 _MEDIA_CONTENT_TYPES = frozenset({"image", "video", "audio"})
 
 
-def literal_special_token_pattern(tokenizer: Any) -> re.Pattern[str] | None:
-    """Match the ``<|...|>`` added tokens of ``tokenizer`` when they appear as literal text."""
-    get_added_vocab = getattr(tokenizer, "get_added_vocab", None)
-    if get_added_vocab is None:
-        return None
-    literals = sorted(
-        (token for token in get_added_vocab() if token.startswith("<|") and token.endswith("|>")),
-        key=len,
-        reverse=True,
-    )
-    return re.compile("|".join(re.escape(token) for token in literals)) if literals else None
+def install_literal_text_escape(tokenizer: Any) -> bool:
+    """Make ``tokenizer`` read data text escaped by ``escape_text`` as the same text without the escape.
 
+    The normalizer step ``ESCAPE_NORMALIZER`` deletes the escape after each ``<`` before the text is split into
+    tokens, and every added token is matched on the raw text, where escaped data spells none of them (they all start
+    with ``<``). Tokens the chat template and the audio expansion write are not escaped and match as before. The
+    tokenizer backend is rebuilt from its serialized state, because the matcher of an existing added token is not
+    refreshed in place. The change is idempotent and affects only the in-memory tokenizer.
+    Training does not save this tokenizer. Calling ``save_pretrained`` on it would persist the change.
 
-def escape_literal_special_tokens(conversation: list[dict[str, Any]], pattern: re.Pattern[str] | None) -> int:
-    """Keep ``<|...|>`` strings that occur inside source message text from becoming special tokens.
-
-    Special tokens must come only from the chat template and from media/audio expansion. Text can
-    still contain their literal spelling (e.g. a printed tokenizer special-token list), which the
-    tokenizer would otherwise turn into real ids such as a stray vision-start. A zero-width space
-    after ``<|`` makes the tokenizer read the literal as ordinary text. Every string the chat
-    template can render is covered: message content and text items, ``reasoning_content``, and
-    nested values such as tool calls, whose arguments the template prints whole (keys included).
-    Only the template's own structure is skipped: a message's ``role``, a content item's ``type``
-    and media content items (image/video/audio, whose values are keys into ``data_dict["media"]``).
-    A message's ``tools`` is skipped as well: the template renders a single tool menu, which the
-    caller passes to this function on its own.
-    Escaping content but not reasoning would leave the template's ``<|im_start|>``/``<|im_end|>``
-    frames unbalanced. Strings without such literals are untouched, so their tokenization is
-    unchanged. Must run before any augmentor step that inserts special tokens into text (audio
-    placeholder expansion).
+    A tokenizer without the ``tokenizers`` backend cannot take a normalizer step, and one with an added token that does
+    not start with ``<`` (the Nemotron family's ``[INST]``) is outside the rule: either is left as it is and a warning
+    is logged once per process; its data text is then not escaped.
 
     Returns:
-        The number of escaped literals.
-    """
-    if pattern is None:
-        return 0
-    escaped = 0
+        Whether the rule is installed.
 
-    def _escape(text: str) -> str:
-        nonlocal escaped
-        new_text, count = pattern.subn(
-            lambda match: match.group(0)[:2] + _LITERAL_SPECIAL_TOKEN_ESCAPE + match.group(0)[2:], text
-        )
-        escaped += count
-        return new_text
+    Raises:
+        ValueError: The installed rule does not take effect.
+    """
+    if tokenizer is None:
+        return False
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    reason = None
+    if backend is None or not hasattr(tokenizer, "_tokenizer"):
+        reason = "is not a fast tokenizer"
+    elif unescapable_added_tokens(tokenizer.get_added_vocab()):
+        reason = "has added tokens that do not start with '<'"
+    if reason is not None:
+        message = f"{type(tokenizer).__name__} {reason}: data text that spells an added token is not escaped"
+        if message not in _LOGGED_ESCAPE_WARNINGS:
+            _LOGGED_ESCAPE_WARNINGS.add(message)
+            log.warning(message)
+        return False
+    state = json.loads(backend.to_str())
+    installed = install_escape_in_tokenizer_state(state)
+    if installed != state:
+        tokenizer._tokenizer = type(backend).from_str(json.dumps(installed, ensure_ascii=False))
+    normalizer = tokenizer.backend_tokenizer.normalizer
+    for token, token_id in tokenizer.get_added_vocab().items():
+        if (
+            tokenizer.encode(token, add_special_tokens=False) != [token_id]
+            or token_id in tokenizer.encode(escape_text(token), add_special_tokens=False)
+            or normalizer.normalize_str(escape_text(token)) != normalizer.normalize_str(token)
+        ):
+            raise ValueError(f"the tokenizer does not read an escaped {token!r} as text")
+    return True
+
+
+def escape_conversation(conversation: list[dict[str, Any]], text_function: Callable[[str], str] = escape_text) -> None:
+    """Escape every data string of ``conversation`` that the chat template can print (``escape_text``), in place.
+
+    Real added tokens must come only from the chat template and from media/audio expansion. Text can still spell
+    them (a printed tokenizer special-token list, a tag a document quotes), which the tokenizer would otherwise turn
+    into real ids such as a stray vision-start or ``<tool_call>``. Every string the chat template can render is
+    covered: message content and text items, ``reasoning_content``, and nested values such as tool calls, whose
+    arguments the template prints whole (keys included). Only the template's own structure is skipped: a message's
+    ``role``, a content item's ``type`` and media content items (image/video/audio, whose values are keys into
+    ``data_dict["media"]``). A message's ``tools`` is skipped as well: the template renders a single tool menu, which
+    the caller passes to this function on its own. Strings without ``<`` are untouched. Must run before any augmentor
+    step that inserts special tokens into text (audio placeholder expansion).
+
+    ``text_function`` is applied to those strings in place of the escape (``unescape_text``).
+    """
 
     def _escape_value(value: Any) -> Any:
         """Escape every string of a rendered value, such as tool-call arguments."""
         if isinstance(value, str):
-            return _escape(value)
+            return text_function(value)
         if isinstance(value, dict):
             return {_escape_value(key): _escape_value(item) for key, item in value.items()}
         if isinstance(value, list):
@@ -218,42 +251,6 @@ def escape_literal_special_tokens(conversation: list[dict[str, Any]], pattern: r
                 message[key] = [_escape_content_item(item) for item in value]
             else:
                 message[key] = _escape_value(value)
-    return escaped
-
-
-def drop_literal_escape_tokens(
-    tokenizer_output: dict[str, Any], escape_token_id: int | None, expected_count: int
-) -> bool:
-    """Remove the escape tokens inserted by ``escape_literal_special_tokens``, in place.
-
-    With the escape removed, each literal is tokenized exactly as ``split_special_tokens=True``
-    would split it (the escape is its own token and does not change neighbouring merges). That
-    option leaves added tokens that are not marked special whole (e.g. ``<|file_sep|>``); the
-    escape turns those into text as well. Removal
-    happens only when the row holds exactly ``expected_count`` escape tokens; otherwise (e.g. the
-    source text already contained zero-width spaces) the row keeps them and the literals stay
-    text either way. ``input_ids`` may be ``[S]`` (the reasoner ``Qwen3VLProcessor``) or ``[1,S]``
-    (HF processors); every tensor with the same shape as ``input_ids`` is filtered together.
-
-    Returns:
-        Whether the escape tokens were removed.
-    """
-    if expected_count == 0 or escape_token_id is None:
-        return False
-    input_ids = tokenizer_output["input_ids"]  # [S] or [1,S]
-    if input_ids.ndim == 1:
-        keep = input_ids != escape_token_id  # [S]
-    elif input_ids.ndim == 2 and input_ids.shape[0] == 1:
-        keep = input_ids[0] != escape_token_id  # [S]
-    else:
-        return False
-    if int((~keep).sum()) != expected_count:
-        return False
-    aligned_shape = input_ids.shape
-    for key, value in list(tokenizer_output.items()):
-        if isinstance(value, torch.Tensor) and value.shape == aligned_shape:
-            tokenizer_output[key] = value[keep] if value.ndim == 1 else value[:, keep]  # [S'] or [1,S']
-    return True
 
 
 def convert_all_images_to_rgb(conversation):
@@ -358,6 +355,12 @@ class TokenizeData(Augmentor):
                 (``ITEM_VIEW_KEYS``), when media sit in a turn the chat template renders without media, or when the
                 processor resized a video the dataloader sized (its returned grid is not the grid of the frames).
                 Over-length rows are left to FilterSeqLength (max_tokens): media are never shrunk to fit.
+
+        Data text never produces an added token: an assistant answer's inline thinking prefix is moved to
+        ``reasoning_content`` (``canonicalize_assistant_thinking``), every data string the chat template can print is
+        escaped (``escape_conversation``), and the processor's tokenizer is changed in memory to read the escape as
+        nothing (``install_literal_text_escape``). Real added tokens come only from the chat template and from media
+        and audio expansion.
         """
         validate_video_timestamp_mode(video_timestamp_mode)
         if media_policy not in MEDIA_POLICIES:
@@ -383,7 +386,12 @@ class TokenizeData(Augmentor):
         self.processor = processor  # Expecting a ImageTextTokenizer
         if chat_template_path is not None:
             validate_chat_template_model(self.processor.name)
-            self.processor.set_chat_template(resolve_chat_template_path(chat_template_path).read_text())
+            template = resolve_chat_template_path(chat_template_path).read_text()
+            self.processor.set_chat_template(template)
+        else:
+            # A saved checkpoint can already carry the opt-in preset.
+            template = getattr(getattr(self.processor, "processor", None), "chat_template", None)
+        self._uses_reasoning_effort: bool = supports_reasoning_effort(template)
         self.min_video_token_length = min_video_token_length
         self.max_video_token_length = max_video_token_length
         self.max_video_frames = max_video_frames
@@ -447,6 +455,51 @@ class TokenizeData(Augmentor):
                 audio_pad_token=audio_pad_token,
                 audio_end_token=audio_end_token,
             )
+        # After the audio tokens are registered, so that they are matched on the raw text like every added token.
+        self._escape_literal_text: bool = install_literal_text_escape(getattr(self.processor, "tokenizer", None))
+
+    def _template_refusal(
+        self, conversation: list[dict[str, Any]], tools: Any, template_kwargs: dict[str, Any]
+    ) -> str | None:
+        """The error the chat template raises (``raise_exception``) for ``conversation`` not yet escaped, else ``None``.
+
+        Escaped data hides text from the template's own checks on it (an XML tool-call template refuses reserved
+        delimiters in argument values), so the template is rendered once, to text only, on the data before it is
+        escaped. The caller has removed the escapes the data itself held (``unescape_text``), so those checks read the
+        text the model reads. Media items are passed without their payload. Only template errors count here.
+        Other errors are left to the real rendering.
+        """
+        render = getattr(getattr(self.processor, "processor", None), "apply_chat_template", None)
+        if render is None:
+            return None
+        light = [
+            {
+                **message,
+                "content": [
+                    {"type": item["type"]}
+                    if isinstance(item, dict) and item.get("type") in _MEDIA_CONTENT_TYPES
+                    else item
+                    for item in message["content"]
+                ],
+            }
+            if isinstance(message, dict) and isinstance(message.get("content"), list)
+            else message
+            for message in conversation
+        ]
+        messages, stored_tools = restore_agentic_messages(light)
+        try:
+            render(
+                convert_string_content_to_list_content(messages),
+                tools=tools if tools is not None else stored_tools,
+                tokenize=False,
+                add_generation_prompt=False,
+                **template_kwargs,
+            )
+        except jinja2.exceptions.TemplateError as error:
+            return str(error)
+        except Exception:  # noqa: BLE001 - only the template's own refusals count here
+            return None
+        return None
 
     def _per_item_items_are_plain(self, conversation: list[dict], url: str) -> bool:
         """media_policy="per_item": every image and video sits in a user or tool turn and asks for no view of its own.
@@ -684,23 +737,38 @@ class TokenizeData(Augmentor):
             data_dict (dict): Output dict
         """
         conversation = data_dict["conversation"]
-        # Literal "<|...|>" strings in source text stay text; only the template and media
-        # expansion below may emit special tokens.
-        if not hasattr(self, "_literal_special_token_pattern"):
-            self._literal_special_token_pattern = literal_special_token_pattern(self.processor.tokenizer)
-            escape_ids = (
-                self.processor.tokenizer.encode(_LITERAL_SPECIAL_TOKEN_ESCAPE, add_special_tokens=False)
-                if self._literal_special_token_pattern is not None
-                else []
-            )
-            self._literal_escape_token_id = escape_ids[0] if len(escape_ids) == 1 else None
-        num_escaped_literals = escape_literal_special_tokens(conversation, self._literal_special_token_pattern)
-        # The template renders one tool menu (selected the same way below): the one kept from a
-        # system message that the prompt policy removed, else the first message's. Both can be the
-        # same list, so it is escaped here once, in place.
-        tools_menu = data_dict.get(SYSTEM_PROMPT_TOOLS_KEY, conversation[0].get("tools") if conversation else None)
-        if isinstance(tools_menu, list):
-            num_escaped_literals += escape_literal_special_tokens(tools_menu, self._literal_special_token_pattern)
+        template_kwargs: dict[str, Any] = {}
+        effort = data_dict.pop("reasoning_effort", None)
+        if self._uses_reasoning_effort and effort is not None and not data_dict.get("is_thinking_stripped"):
+            template_kwargs["reasoning_effort"] = effort
+        # Thinking has one data form: an assistant answer's inline thinking prefix moves to reasoning_content,
+        # whatever the chat template; the content is data after that.
+        for message in conversation:
+            if isinstance(message, dict):
+                canonicalize_assistant_thinking(message)
+        # Data text never spells an added token; only the template and media expansion below may emit them.
+        if self._escape_literal_text:
+            # The template renders one tool menu (selected the same way below): the one kept from a
+            # system message that the prompt policy removed, else the first message's. Both can be the
+            # same list, so it is escaped here once, in place.
+            tools_menu = data_dict.get(SYSTEM_PROMPT_TOOLS_KEY, conversation[0].get("tools") if conversation else None)
+            # An escape the data already holds is deleted by the tokenizer with the ones written below: it is removed
+            # first, so that the template checks the text the model reads. The thinking above was moved on the answer
+            # as stored.
+            escape_conversation(conversation, text_function=unescape_text)
+            if isinstance(tools_menu, list):
+                escape_conversation(tools_menu, text_function=unescape_text)
+            refusal = self._template_refusal(conversation, tools_menu, template_kwargs)
+            if refusal is not None:
+                log.critical(
+                    f"[TokenizerDataError]the chat template refuses this conversation: {refusal} "
+                    f"key: {data_dict.get('__key__')}",
+                    rank0_only=False,
+                )
+                return None
+            escape_conversation(conversation)
+            if isinstance(tools_menu, list):
+                escape_conversation(tools_menu)
         if self.video_timestamp_mode == "source_pts":
             for message in conversation:
                 contents = message.get("content")
@@ -1163,17 +1231,9 @@ class TokenizeData(Augmentor):
                 tokenize=True,
                 add_generation_prompt=False,
                 add_vision_id=add_vision_id,
+                **template_kwargs,
                 **processor_kwargs,
             )
-            # Match split_special_tokens=True for escaped literals.
-            if num_escaped_literals and not drop_literal_escape_tokens(
-                tokenizer_output, self._literal_escape_token_id, num_escaped_literals
-            ):
-                log.warning(
-                    f"[TokenizerLiteralEscape]kept the zero-width escapes of {num_escaped_literals} literal special "
-                    f"tokens in the text (escape token count mismatch). url: {url}",
-                    rank0_only=False,
-                )
             if self.audio_layout == "interleaved_av" and any(
                 segment_lengths is not None for segment_lengths in audio_segment_lengths_by_video
             ):

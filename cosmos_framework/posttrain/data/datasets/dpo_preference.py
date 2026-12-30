@@ -19,17 +19,18 @@ under its routing key, `ai_caption`, `image_size`, `conditioning_fps`), so
 Behavior is ported (not imported) from cosmos-rl's `DPOPreferenceDataset`
 (`cosmos_rl/tools/dataset/wfm/dpo_preference_dataset.py`): score-gap filtering,
 canonical {VIDEO,IMAGE}_RES_SIZE_INFO bucket-snap (contain-fit resize + reflection pad,
-mirroring the cosmos3 `ResizeLargestSideAspectPreserving` + `ReflectionPadding`
-augmentors), and classifier-free-guidance caption dropout. Two DPO-critical
-invariants are preserved:
+mirroring the framework `ResizeLargestSideAspectPreserving` + `ReflectionPadding`
+augmentors, with cosmos-rl's bilinear kernel), and classifier-free-guidance caption
+dropout. Two DPO-critical invariants are preserved:
   - **symmetric cfg-dropout**: the dropout decision is made ONCE per pair and the
     (possibly emptied) caption is shared by winner and loser, so their text tokens
     stay identical (the DPO log-ratio is only defined for a fixed prompt);
   - **identical shapes**: bucket-snap lands both sides in the same canonical (H,W); a
     residual cross-bin mismatch raises rather than silently broadcasting.
 
-The {VIDEO,IMAGE}_RES_SIZE_INFO tables are imported from `cosmos_framework.data.generator.utils` —
-the canonical resolution tables the loaded checkpoint was trained on, not cosmos-rl's.
+The {VIDEO,IMAGE}_RES_SIZE_INFO tables and the aspect-ratio binning (`get_aspect_ratio`) are
+imported from the framework (`cosmos_framework`) — the canonical resolution
+buckets the loaded checkpoint was trained on; the framework, not cosmos-rl.
 
 Data format (one JSON object per line):
     {"prompt": "...", "winner_video": "a.mp4", "loser_video": "b.mp4",
@@ -49,16 +50,11 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from cosmos_framework.datasets.generator.utils import IMAGE_RES_SIZE_INFO, VIDEO_RES_SIZE_INFO
-
-# Canonical aspect-ratio binning, mirroring
-# cosmos_framework.data.generator.local_datasets.helper.get_aspect_ratio (`<` = [lo,hi)).
-_AR_BINS: tuple[tuple[float, str], ...] = (
-    (0.65, "9,16"),  # ratio < 0.65 -> 9:16
-    (0.88, "3,4"),  # ratio < 0.88 -> 3:4
-    (1.16, "1,1"),  # ratio < 1.16 -> 1:1
-    (1.55, "4,3"),  # ratio < 1.55 -> 4:3
+from cosmos_framework.data.generator.processors.data_utils import (
+    IMAGE_RES_SIZE_INFO,
+    VIDEO_RES_SIZE_INFO,
 )
+from cosmos_framework.datasets.generator.local_datasets.helper import get_aspect_ratio
 
 
 def _canonical_sha256_digest(value: Any, key: str) -> str:
@@ -73,26 +69,23 @@ def _canonical_sha256_digest(value: Any, key: str) -> str:
     return normalized
 
 
-def _aspect_ratio_bin(width: int, height: int) -> str:
-    """Aspect-ratio bucket key for `VIDEO_RES_SIZE_INFO` lookup ("16,9" = catch-all)."""
-    ratio = width / height
-    for hi, key in _AR_BINS:
-        if ratio < hi:
-            return key
-    return "16,9"
-
-
 def _snap_to_bucket(
     frames: torch.Tensor, resolution: str, table: dict = VIDEO_RES_SIZE_INFO
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Snap `[C,T,H,W]` uint8 frames to the canonical bucket of `table` (VIDEO/IMAGE
-    RES_SIZE_INFO): contain-fit bilinear resize (half-up rounding) + reflection pad
-    (bottom/right), matching the cosmos3 resize+pad augmentor pair. Returns
+    RES_SIZE_INFO), `table[resolution][get_aspect_ratio(width, height)]`.
+
+    Contain-fit resize to `(new_h, new_w)`, each side `int(scale * side + 0.5)` (half-up, at least 1),
+    by float bilinear interpolation (`antialias=True`, `align_corners=False`) on values scaled to [0, 1];
+    skipped when the size is unchanged. Then a bottom/right pad to the bucket, by reflection, or by
+    replication when a pad is not smaller than the resized side, and rounding back to uint8. The
+    interpolation is cosmos-rl's bilinear kernel (see the module docstring), not the framework resize
+    augmentor's default bicubic one, so the two are not interchangeable. Returns
     `(frames, image_size)` where `image_size = [target_h, target_w, new_h, new_w]`."""
     if frames.dtype != torch.uint8:
         raise ValueError(f"_snap_to_bucket expected uint8 frames, got {frames.dtype}.")
     _, _, height, width = frames.shape
-    ar_bin = _aspect_ratio_bin(width, height)
+    ar_bin = get_aspect_ratio(width, height)  # the framework's canonical bins; "16,9" is the catch-all
     target_w, target_h = table[resolution][ar_bin]
 
     scale = min(target_w / width, target_h / height)  # contain-fit

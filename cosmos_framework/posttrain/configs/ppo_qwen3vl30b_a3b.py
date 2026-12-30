@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 from cosmos_framework.posttrain.config.config_ppo import PosttrainPPOConfig
 from cosmos_framework.posttrain.config.config_ppo import make_config as _make_root_config
 from cosmos_framework.posttrain.config.model import (
@@ -60,4 +62,9 @@ def make_config() -> PosttrainPPOConfig:
     config.rollout.processor_revision = QWEN3_VL_30B_A3B_REVISION
     config.rollout.trust_remote_code = False
     config.rollout.dtype = "bfloat16"
+    # The native seat stores the policy and the value model in bfloat16, where torch adamw rounds most updates away
+    # (config/build.py::refuse_rounding_or_unavailable_optimizer); apex fusedadam keeps fp32 masters and moments. Only
+    # the optimizer class changes: the PPO learning rates, betas, decay and clipping stay the defaults'.
+    config.rl.optimizer = dataclasses.replace(config.rl.optimizer, name="fusedadam")
+    config.rl.critic_optimizer = dataclasses.replace(config.rl.critic_optimizer, name="fusedadam")
     return config

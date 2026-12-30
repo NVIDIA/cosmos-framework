@@ -31,6 +31,10 @@ from typing import Any
 import torch
 from packaging.version import Version
 
+# Compute capabilities cudnn.flex_attention ships kernels for: its kernels/ package holds only
+# sm90 and sm100 code (runtime.arch.SUPPORTED_ARCHES), with no SM8x kernel.
+FLEX_CUDNN_CAPABILITIES: tuple[tuple[int, int], ...] = ((9, 0), (10, 0), (10, 3))
+
 _INSTALL_HINT = (
     "flex_cudnn requires nvidia-cudnn-frontend>=1.32.0 and nvidia-cutlass-dsl>=4.8.0 "
     "(tested with 1.32.0 and 4.8.1). Install them in the Python environment before importing attention libraries."
@@ -57,7 +61,7 @@ def flex_cudnn_unavailable_reason(device: torch.device) -> str | None:
     if device.type != "cuda" or not torch.cuda.is_available():
         return "flex_cudnn requires a CUDA device"
     major, minor = torch.cuda.get_device_capability(device)
-    if (major, minor) not in ((9, 0), (10, 0), (10, 3)):
+    if (major, minor) not in FLEX_CUDNN_CAPABILITIES:
         return f"flex_cudnn supports SM90, SM100, and SM103; got SM{major}{minor}"
     try:
         _native_modules()
@@ -69,6 +73,7 @@ def flex_cudnn_unavailable_reason(device: torch.device) -> str | None:
 @dataclass
 class _Runtime:
     native_plan: Any
+    deterministic_backward: bool
 
 
 class _PlanHandleStorage(bytearray):
@@ -95,9 +100,11 @@ class FlexCudnnPlan:
     kv_seq_len: int
 
 
-def _register_plan(native_plan: Any, q_seq_len: int, kv_seq_len: int) -> FlexCudnnPlan:
+def _register_plan(
+    native_plan: Any, q_seq_len: int, kv_seq_len: int, *, deterministic_backward: bool = False
+) -> FlexCudnnPlan:
     identifier = next(_NEXT_PLAN_ID)
-    runtime = _Runtime(native_plan=native_plan)
+    runtime = _Runtime(native_plan=native_plan, deterministic_backward=deterministic_backward)
     storage = _PlanHandleStorage(identifier.to_bytes(8, byteorder=sys.byteorder, signed=True))
     storage.runtime = runtime
     _RUNTIMES[identifier] = runtime
@@ -122,6 +129,7 @@ def create_flex_cudnn_plan(
     num_kv_heads: int,
     head_dim: int,
     dtype: torch.dtype,
+    deterministic_backward: bool = False,
 ) -> FlexCudnnPlan:
     """Compile fixed B=1 visibility endpoints before entering compiled decoder layers.
 
@@ -129,6 +137,7 @@ def create_flex_cudnn_plan(
     Planning reads only Q/K/V geometry, so expanded tiny tensors describe a large
     pack without allocating dummy Q/K/V activations. The native plan owns its
     compiled topology and does not depend on these tensors or the endpoint input.
+    The handle also pins the backward reduction mode across recomputation and saved-tensor aliases.
     """
     api, _ = _native_modules()
     q_seq_len = endpoints.shape[-1]
@@ -137,7 +146,7 @@ def create_flex_cudnn_plan(
     q_geometry = q_sample.expand(1, q_seq_len, num_q_heads, head_dim)  # [1,Q,Hq,D]
     kv_geometry = kv_sample.expand(1, kv_seq_len, num_kv_heads, head_dim)  # [1,K,Hkv,D]
     native_plan = api.create_mask_plan(endpoints, q_geometry, kv_geometry, kv_geometry, build_backward=True)
-    return _register_plan(native_plan, q_seq_len=q_seq_len, kv_seq_len=kv_seq_len)
+    return _register_plan(native_plan, q_seq_len, kv_seq_len, deterministic_backward=deterministic_backward)
 
 
 @torch.library.custom_op(
@@ -188,8 +197,9 @@ def _native_backward(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:  # [1,Q,Hq,D], [1,K,Hkv,D], [1,K,Hkv,D]
     _, execution = _native_modules()
     dout = dout.contiguous()  # [1,Q,Hq,D]
+    runtime = _runtime(handle)
     dq, dk, dv = execution._flex_attention_backward(
-        q, k, v, out, dout, lse, mask_plan=_runtime(handle).native_plan
+        q, k, v, out, dout, lse, mask_plan=runtime.native_plan, deterministic=runtime.deterministic_backward
     )  # [1,Q,Hq,D], [1,K,Hkv,D], [1,K,Hkv,D]
     return dq, dk, dv
 

@@ -106,15 +106,16 @@ class JointPPOOneLogger(OneLoggerLifecycleObserver):
         return {"enable_one_logger": True, "one_logger_iteration_unit": ITERATION_UNIT} if self.initialized else {}
 
     def _initialize_one_logger(self) -> None:
-        # This driver owns its wrapper, including a partially initialized instance.
+        # This driver owns its wrapper, including a partially initialized instance; its named timer
+        # reads the observer's emission clock like the base observer's wrapper.
         wrapper = self._utils.OneLoggerUtils
         self._one_logger = wrapper.__new__(wrapper)
-        self._one_logger.__init__(self._config)
+        self._one_logger.__init__(self._config, clock=self.now)
         if not getattr(self._one_logger, "one_logger", None):
             raise RuntimeError("OneLogger SDK initialization did not create a telemetry client")
 
     def _release_one_logger(self) -> None:
-        # No imaginaire global wrapper was borrowed or registered by this adapter.
+        # No framework global wrapper was borrowed or registered by this adapter.
         pass
 
     def _checkpoint_iteration(self, model_step: int) -> int:

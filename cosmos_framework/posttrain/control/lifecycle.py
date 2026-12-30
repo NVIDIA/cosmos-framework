@@ -13,7 +13,11 @@ implementation (`callbacks/one_logger.py`); `build_controller_observers` assembl
 run has asked for. GRPO/OPD construction is best effort; Joint PPO retains fail-fast admission
 and synchronous initialization before creating model roles.
 
-Two kinds of event have different delivery contracts:
+WorkerGroup-scoped operational gates are registered with ``worker_gate``. Their start, completed-cycle,
+and cleanup hooks run directly on the controller thread and propagate operation failures. They never
+enter the best-effort observer queue; ``on_cycle_end`` returns their metrics after worker completion.
+
+Two kinds of observer event, §2.6's two kinds of callback:
 
 - The interval events (train step/batch, checkpoint save) are *observer* events: queued, delivered on
   the worker in emission order, dropped when the queue is full. Every queued event carries the clocks
@@ -50,15 +54,32 @@ Event vocabulary, in imaginaire's trainer semantics so cross-job dashboards comp
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from typing import TYPE_CHECKING, Any, Literal
 
 from cosmos_framework.posttrain.control.dispatch import BoundedEventDispatcher, LifecycleEvent
 from cosmos_framework.posttrain.utils.log import logger
 
 if TYPE_CHECKING:
+    from cosmos_framework.posttrain.config.rl import GRPOConfig
     from cosmos_framework.posttrain.control.validation.lifecycle import ValidationReport, ValidationTrigger
     from cosmos_framework.posttrain.control.validation.transaction import ValidationEvaluator
+    from cosmos_framework.posttrain.workers.worker_group import WorkerGroup
+
+
+class WorkerGroupGate:
+    """Synchronous worker-scoped lifecycle hook; failures propagate to the controller."""
+
+    def __init__(self, worker: WorkerGroup) -> None:
+        self.worker: WorkerGroup = worker
+
+    def on_start(self) -> None: ...
+
+    def on_cycle_end(self, step: int) -> dict[str, float]:
+        return {}
+
+    def on_end(self) -> None: ...
+
 
 # Start events and the followers that close them, for the dispatcher's pair-preserving overflow: a start
 # is queued only with room for its followers, a dropped start drops its followers. The train interval
@@ -90,6 +111,9 @@ class ControllerLifecycleObserver:
         keep their signatures."""
         if event.name == "on_checkpoint_save_success" and "location" in event.kwargs:
             self.on_checkpoint_committed(*event.args, **event.kwargs)
+        elif event.name == "on_train_batch_end":
+            # Optional sample counts are event metadata; existing interval hooks keep their signature.
+            self.on_train_batch_end()
         else:
             getattr(self, event.name)(*event.args, **event.kwargs)
 
@@ -136,6 +160,8 @@ def deliver_event(observer: Any, event: LifecycleEvent) -> None:
                 committed(*event.args, **event.kwargs)
             else:
                 observer.on_checkpoint_save_success(*event.args)
+        elif event.name == "on_train_batch_end":
+            observer.on_train_batch_end()
         else:
             getattr(observer, event.name)(*event.args, **event.kwargs)
 
@@ -193,6 +219,7 @@ class ControllerLifecycleObservers(ControllerLifecycleObserver):
         if dispatch not in ("async", "sync"):
             raise ValueError(f"lifecycle observers: dispatch must be 'async' or 'sync', got {dispatch!r}")
         self._observers: list[ControllerLifecycleObserver] = list(observers or [])
+        self._worker_gates: list[WorkerGroupGate] = []
         self._dispatch = dispatch
         self._dispatcher = BoundedEventDispatcher(self._deliver, pairs=LIFECYCLE_PAIRS) if dispatch == "async" else None
 
@@ -210,6 +237,43 @@ class ControllerLifecycleObservers(ControllerLifecycleObserver):
 
     def add(self, observer: ControllerLifecycleObserver) -> None:
         self._observers.append(observer)
+
+    @contextmanager
+    def worker_gate(self, gate: WorkerGroupGate) -> Iterator[None]:
+        """Own a synchronous gate for one loop, including cleanup after partial startup failure."""
+        failed = False
+        try:
+            gate.on_start()
+            self._worker_gates.append(gate)
+            yield
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            if gate in self._worker_gates:
+                self._worker_gates.remove(gate)
+            try:
+                gate.on_end()
+            except Exception:
+                if not failed:
+                    raise
+                # A dead worker must not replace the original training/startup failure during teardown.
+                logger.exception(f"failed to clean up worker gate {type(gate).__name__}; preserving primary failure")
+
+    @contextmanager
+    def worker_gates(self, gates: Iterable[WorkerGroupGate]) -> Iterator[None]:
+        """Start configured gates and unwind all of them, including on partial startup failure."""
+        with ExitStack() as stack:
+            for gate in gates:
+                stack.enter_context(self.worker_gate(gate))
+            yield
+
+    def on_cycle_end(self, step: int) -> dict[str, float]:
+        """Wait for worker gates after publication/handoff; never queue or drop these calls."""
+        metrics: dict[str, float] = {}
+        for gate in self._worker_gates:
+            metrics.update(gate.on_cycle_end(step))
+        return metrics
 
     def __len__(self) -> int:
         return len(self._observers)
@@ -302,8 +366,9 @@ class ControllerLifecycleObservers(ControllerLifecycleObserver):
     def on_train_batch_start(self) -> None:
         self._fan("on_train_batch_start")
 
-    def on_train_batch_end(self) -> None:
-        self._fan("on_train_batch_end")
+    def on_train_batch_end(self, *, samples: int | None = None) -> None:
+        """Close a trainer call, optionally carrying its global consumed sample count."""
+        self._fan("on_train_batch_end", **({"samples": samples} if samples is not None else {}))
 
     def on_validation_start(self) -> None:
         self._fan("on_validation_start")
@@ -356,6 +421,13 @@ class ControllerLifecycleObservers(ControllerLifecycleObserver):
         is logged."""
         self._gate("on_app_end")
         self.shutdown(self.DRAIN_TIMEOUT_S)
+
+
+def build_worker_gates(rl: GRPOConfig, workers: dict[str, WorkerGroup]) -> list[WorkerGroupGate]:
+    """Build the configured operational callbacks shared by the online GRPO/OPD entrypoints."""
+    from cosmos_framework.posttrain.callbacks.manual_gc import ManualGC
+
+    return [ManualGC(workers["policy"], rl.manual_gc_every, rl.manual_gc_warm_up, rl.manual_gc_generation)]
 
 
 def build_controller_observers(

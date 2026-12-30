@@ -69,8 +69,8 @@ def test_parallel_entry_dispatches_raw_class_and_returns_wrapper(family_index: i
     register_model_family({"model_class": First, "parallelize": first_policy})
     register_model_family({"model_class": Second, "parallelize": second_policy})
     model = (First, Second)[family_index]()
-    dims, compile_config, ac_config, mp_policy = object(), object(), object(), object()
-    result = parallelize_model(model, dims, compile_config, ac_config, "replicated", mp_policy)
+    dims, compile_config, ac_config, mp_policy, ep_backend_config = object(), object(), object(), object(), object()
+    result = parallelize_model(model, dims, compile_config, ac_config, "replicated", mp_policy, ep_backend_config)
     assert result is (first_result, second_result)[family_index]
     assert len(calls) == 1
     selected, original, forwarded = calls[0]
@@ -82,6 +82,7 @@ def test_parallel_entry_dispatches_raw_class_and_returns_wrapper(family_index: i
         "ac_config": ac_config,
         "attention_io_layout": "replicated",
         "mp_policy": mp_policy,
+        "ep_backend_config": ep_backend_config,
     }
     with pytest.raises(KeyError):
         get_model_manifest(type(result))

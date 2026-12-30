@@ -32,8 +32,10 @@ def _restore_saved_mask(saved_mask: dict[str, Any]) -> Cosmos3VFMNetworkConfig:
     return Cosmos3VFMNetworkConfig(multiview_attention_config=config)
 
 
-def test_nested_temporal_windows_survive_checkpoint_roundtrip() -> None:
+@pytest.mark.parametrize("pattern", ["legacy", "cross_view", "own_view"])
+def test_nested_temporal_windows_survive_checkpoint_roundtrip(pattern: str) -> None:
     mask = MultiviewAttentionMaskConfig(
+        action_pattern=pattern,
         cross_view=CrossViewAttentionMaskConfig(
             temporal_window_bounds=(-0.25, 0.125), attends_first_frame=True, action_attends_sensor=True
         ),

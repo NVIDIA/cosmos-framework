@@ -2,11 +2,10 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 """Observation keys, declared once.
 
-These three ``::``-flattened camera keys are declared in two other places, and nothing
-compares either declaration with the map below. ``roles/env/the external simulator backend:42-44`` carries
-them under a comment reading "If these ever diverge the flatten test catches it" -- no such
-test exists. Outside this package,
-``cosmos3/evaluation/action/websocket_policy_server/serve_policy_the external simulator backend:262-264``
+These three ``::``-flattened camera keys are also declared in the Cosmos serving code.
+The removed legacy BEHAVIOR-1K role kept another copy under a comment claiming a
+flatten test checked it, but no such test existed. Outside this package,
+``cosmos3/evaluation/action/websocket_policy_server/serve_policy_behavior1k.py:262-264``
 declares ``_HEAD_KEY`` / ``_LWRIST_KEY`` / ``_RWRIST_KEY`` as its own. Divergence is silent
 until a policy call raises
 ``KeyError`` on the head camera, after the scene has loaded and an 8B checkpoint is resident.
@@ -161,7 +160,7 @@ class ArraySpec:
     #: came from a pod printing it, and the raw payload reconciles to the byte
     #: (`720^2*4 + 2*480^2*4` + 61 float32 + a 3x7 block = 3,917,128).
     #:
-    #: This declares the observation AT THE BOUNDARY: ``the external simulator backend::detach_frames``
+    #: This declares the observation AT THE BOUNDARY: ``the Behavior1K runtime::detach_frames``
     #: copies frames out of the engine's buffer WITHOUT narrowing, and every reader narrows
     #: for itself. ``describe_obs`` reports the measured width once per unit into the pod
     #: log, so a declaration that stops matching the engine is visible. Still NOT asserted
@@ -370,10 +369,9 @@ def describe_obs(obs: ObsBundle, emb: EmbodimentMap) -> dict:
 def to_policy_obs(obs: ObsBundle, emb: EmbodimentMap, *, task: str) -> dict:
     """The wire payload the policy expects: flattened obs plus ``task_name``.
 
-    **NOT byte-identical to what ``roles/env/the external simulator backend::_obs_for_policy`` sends**, and
-    that path is still in the tree and still live. The difference is exactly one: this
-    payload carries ``robot2cam``, injected by the session, and the eval role never produces
-    it. Both wires carry 4-channel cameras; ``serve_policy_behavior1k._to_hwc_uint8`` narrows
+    Compared with the removed legacy BEHAVIOR-1K role's ``_obs_for_policy``, this
+    payload may carry ``robot2cam``, injected by the session; the legacy eval role never
+    produced it. Both paths carry 4-channel cameras; ``serve_policy_behavior1k._to_hwc_uint8`` narrows
     for the model.
 
     Why that does not move a score: ``serve_policy_behavior1k._adapt_obs`` names exactly four keys

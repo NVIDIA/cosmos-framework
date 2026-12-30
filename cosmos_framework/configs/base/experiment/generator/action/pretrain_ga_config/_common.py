@@ -46,7 +46,7 @@ def configure_action_optimizer(exp: dict, optimizer_name: ActionOptimizerName) -
         optimizer = exp["optimizer"]
         optimizer["adam_betas"] = optimizer.pop("betas")
         optimizer.update(
-            # Match the Cosmos 3.5 MoE training recipe. Dense models do not
+            # Match the Cosmos MoE training recipe. Dense models do not
             # have stacked expert tensors, so expert_param_keywords is a no-op.
             expert_param_keywords=["gate_up_proj", "down_proj"],
             muon_lr_scale=0.5,

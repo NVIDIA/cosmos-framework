@@ -133,6 +133,7 @@ def _build_no_control_inference_state(
 
     gdc_nc = GenerationDataClean(
         rotary_cape_poses_per_sample=gen_data_clean.rotary_cape_poses_per_sample,
+        camera_pose_sets=gen_data_clean.camera_pose_sets,
         batch_size=gen_data_clean.batch_size,
         is_image_batch=gen_data_clean.is_image_batch,
         raw_state_vision=new_raw_state_vision,
@@ -146,6 +147,8 @@ def _build_no_control_inference_state(
         x0_tokens_lidar=new_x0_tokens_lidar,
         fps_lidar=gen_data_clean.fps_lidar,
         num_lidar_items_per_sample=None,
+        action_stream_views=gen_data_clean.action_stream_views,
+        num_views_per_action_item=gen_data_clean.num_views_per_action_item,
         raw_state_action=gen_data_clean.raw_state_action,
         x0_tokens_action=gen_data_clean.x0_tokens_action,
         action_domain_id=gen_data_clean.action_domain_id,

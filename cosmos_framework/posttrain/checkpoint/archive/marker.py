@@ -18,11 +18,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from cosmos_framework.posttrain.checkpoint.io import atomic_write_json
+from cosmos_framework.checkpoint import archive as framework_archive
 from cosmos_framework.posttrain.checkpoint.manifest import is_canonical_relative_path, is_sha256
 
-MARKER_NAME = ".uploaded"
-PROTOCOL = "posttrain.archive-marker.v1"
+MARKER_NAME = framework_archive.MARKER_NAME  # ".uploaded"
+PROTOCOL = framework_archive.MARKER_PROTOCOL  # "posttrain.archive-marker.v1": the framework carries the v1 protocol
 ARCHIVE_RECORD = ".posttrain-archive.json"
 ARCHIVE_PROTOCOL = "posttrain.artifact-archive.v1"
 _MARKER_KEYS = frozenset({"protocol", "destination", "files", "manifest_sha256"})
@@ -100,17 +100,10 @@ def _validated_file_entry(relative: str, entry: Mapping[str, object]) -> dict[st
 def payload_inventory(iter_dir: str) -> dict[str, int]:
     """Return the size of every file below ``iter_dir`` that an archive marker must cover.
 
-    The marker itself and the temporary of an interrupted marker write are not payload.
+    The marker itself and the temporary of an interrupted marker write are not payload. This is the framework's
+    inventory (`cosmos_framework.checkpoint.archive.payload_inventory`): one rule for what a marker must cover.
     """
-    inventory: dict[str, int] = {}
-    for root, _dirs, names in os.walk(iter_dir):
-        for name in names:
-            path = os.path.join(root, name)
-            relative = os.path.relpath(path, iter_dir).replace(os.sep, "/")
-            if relative in (MARKER_NAME, MARKER_NAME + ".tmp"):
-                continue
-            inventory[relative] = os.path.getsize(path)
-    return inventory
+    return framework_archive.payload_inventory(iter_dir)
 
 
 def write_marker(
@@ -125,20 +118,17 @@ def write_marker(
     ``files`` maps archive-relative paths to ``{"size": int, "sha256": str | None}``; ``sha256`` is
     None for payloads the archive path did not hash (bulk model/optimizer bytes), so the marker is
     destination-bound for full checkpoints and destination- and digest-bound for hashed payloads.
-    The write is atomic (same-directory temporary, fsync, rename): a crash leaves either no marker or
-    a complete one, and an existence-only retention gate never honours a torn file.
+    The bytes are the framework's v1 marker (`cosmos_framework.checkpoint.archive.write_upload_marker`: same
+    protocol string, sorted inventory, same-directory temporary + fsync + rename, so a crash leaves either no marker
+    or a complete one); posttrain validates the entries first and adds the optional ``manifest_sha256`` of a
+    hashed artifact publication, which the framework's full-checkpoint path never sets.
     """
     if manifest_sha256 is not None and not is_sha256(manifest_sha256):
         raise ValueError("archive marker manifest_sha256 must be a lowercase SHA-256 or None")
-    payload = {
-        "protocol": PROTOCOL,
-        "destination": _validated_destination(destination),
-        "files": {relative: _validated_file_entry(relative, entry) for relative, entry in sorted(files.items())},
-        "manifest_sha256": manifest_sha256,
-    }
-    path = os.path.join(iter_dir, MARKER_NAME)
-    atomic_write_json(path, payload)
-    return path
+    validated = {relative: _validated_file_entry(relative, entry) for relative, entry in sorted(files.items())}
+    return framework_archive.write_upload_marker(
+        iter_dir, destination=_validated_destination(destination), files=validated, manifest_sha256=manifest_sha256
+    )
 
 
 def _parse_protocol_marker(value: dict[str, Any]) -> Marker | None:

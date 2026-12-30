@@ -42,10 +42,6 @@ from cosmos_framework.model.mot.attention.mot_attention import (
 from cosmos_framework.model.mot.nemotron import Nemotron3DenseVLTextForCausalLM
 from cosmos_framework.model.mot.network import Cosmos3VFMNetwork, Cosmos3VFMNetworkConfig
 from cosmos_framework.model.mot.parallel_spec import COSMOS3_VFM_PARALLEL_SPEC
-from cosmos_framework.model.mot.parallelize import apply_cp, parallelize_vfm_network
-from cosmos_framework.model.mot.parallelize import (
-    materialize_non_offloaded_state as materialize_non_offloaded_state,
-)
 from cosmos_framework.model.mot.qwen3_vl import Qwen3VLTextForCausalLM
 from cosmos_framework.model.mot.qwen3_vl_moe import Qwen3VLMoeTextForCausalLM
 from cosmos_framework.model.mot.sequence_pack import (
@@ -64,6 +60,11 @@ from cosmos_framework.parallelism.strategies.context_parallel import (
 from cosmos_framework.parallelism.strategies.context_parallel_inputs import ContextParallelInput
 from cosmos_framework.parallelism.strategies.context_parallel_predictions import (
     ContextParallelOutput,
+)
+from cosmos_framework.parallelism.strategies.ep_backends import ExpertParallelBackendConfig
+from cosmos_framework.parallelism.strategies.mot import apply_cp, parallelize_vfm_network
+from cosmos_framework.parallelism.strategies.mot import (
+    materialize_non_offloaded_state as materialize_non_offloaded_state,
 )
 from cosmos_framework.runtime.backends.torch import configure_torch_compiler
 from cosmos_framework.runtime.registry import register_model_family
@@ -282,6 +283,7 @@ def parallelize_cosmos3_vfm_network(
     ac_config: ActivationCheckpointingConfig,
     attention_io_layout: str = "sequence_sharded",
     mp_policy: MixedPrecisionPolicy | None = None,
+    ep_backend_config: ExpertParallelBackendConfig | None = None,
 ) -> Cosmos3VFMNetwork:
     pack_ops = build_sequence_pack_ops()
     return parallelize_vfm_network(
@@ -291,6 +293,7 @@ def parallelize_cosmos3_vfm_network(
         ac_config=ac_config,
         attention_io_layout=attention_io_layout,
         mp_policy=mp_policy,
+        ep_backend_config=ep_backend_config,
         sequence_cp_installer=partial(
             apply_cp,
             dispatch_factory=partial(build_context_parallel_dispatch, pack_ops=pack_ops),
@@ -492,6 +495,7 @@ def parallelize_model(
     ac_config: ActivationCheckpointingConfig,
     attention_io_layout: str = "sequence_sharded",
     mp_policy: MixedPrecisionPolicy | None = None,
+    ep_backend_config: ExpertParallelBackendConfig | None = None,
 ) -> nn.Module:
     """Bind startup and the non-owning inference entry before the selected family policy."""
     configure_torch_compiler()
@@ -504,6 +508,7 @@ def parallelize_model(
         ac_config=ac_config,
         attention_io_layout=attention_io_layout,
         mp_policy=mp_policy,
+        ep_backend_config=ep_backend_config,
     )
 
 

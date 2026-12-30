@@ -393,7 +393,7 @@ class JointSelfForcingDMDExecutor(SelfForcingDMDExecutor):
     def _can_use_persistent_joint_kv(self, pack: PackedSequence, views: int, chunks: list[JointARChunk]) -> bool:
         """Choose one rollout backend across both HSDP axes before any forward."""
         eligible = (
-            self.pipeline._get_teacher_forcing_kv_implementation() == "multiview_maskless_kv"
+            self.pipeline._get_teacher_forcing_kv_implementation() == "multiview_flex_kv"
             and self.pipeline.config.kv_cache_inference_size is None
             and self.pipeline.config.attention_sink_size == 0
             and self.pipeline.config.rolling_kv_cache_chunks is None

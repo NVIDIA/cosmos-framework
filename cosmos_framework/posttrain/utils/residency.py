@@ -9,7 +9,7 @@ Two mechanisms with one interface (``offload`` / ``onload`` returning MiB moved)
   ``resume`` maps them back at the same addresses. Nothing in the process changes device or
   identity. Used for a trainer that owns its process, such as the GRPO policy actor.
 - ``HostOffload``: public torch APIs only. Networks move with ``Module.to`` (FSDP2 keeps its sharded
-  parameters consistent through that path), gradients by reassigning ``param.grad``, and optimizer
+  parameters consistent through that path), gradients by parking detached host copies, and optimizer
   moments by replacing the entries of ``optimizer.state`` with pinned host copies. Used when the
   trainer shares its process with a rollout that must keep running.
 """
@@ -20,8 +20,13 @@ import importlib.util
 import os
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Any
 
 import torch
+from torch.distributed.tensor import DTensor
+
+from cosmos_framework.posttrain.utils.profile import ProfileRecord
 
 MEMORY_SAVER_ENABLE_ENV = "TMS_INIT_ENABLE"
 
@@ -99,7 +104,7 @@ class MemorySaverOffload:
         self,
         modules: Iterable[torch.nn.Module] = (),
         *,
-        optimizer: torch.optim.Optimizer | None = None,
+        optimizer: Any | None = None,
         grads_of: Iterable[torch.nn.Parameter] = (),
     ) -> float:
         """Pause every tracked allocation. The arguments are accepted for interface parity; the saver
@@ -128,12 +133,16 @@ def make_offload() -> "MemorySaverOffload | HostOffload":
     return MemorySaverOffload() if memory_saver_active() else HostOffload()
 
 
-def trim_device_memory() -> None:
+def trim_device_memory(profile: ProfileRecord | None = None) -> None:
     """Return every fully free allocator segment to the driver so a colocated process can use it."""
     if not torch.cuda.is_available():
         return
     torch.cuda.synchronize()
+    if profile is not None:
+        profile.checkpoint("copy_wait")
     torch.cuda.empty_cache()
+    if profile is not None:
+        profile.checkpoint("empty_cache")
 
 
 def _local_bytes(tensor: torch.Tensor) -> int:
@@ -142,30 +151,84 @@ def _local_bytes(tensor: torch.Tensor) -> int:
     return local.numel() * local.element_size()
 
 
-def _pinned_host_copy(tensor: torch.Tensor) -> torch.Tensor:
-    host = torch.empty_like(tensor, device="cpu", pin_memory=True)
-    host.copy_(tensor, non_blocking=True)
+@dataclass(frozen=True)
+class _ParkedDTensor:
+    """Host-pinned local shard plus the DTensor metadata needed to rebuild it on restore."""
+
+    host_local: torch.Tensor
+    device_mesh: Any
+    placements: Any
+    shape: torch.Size
+    stride: tuple[int, ...]
+
+
+def _pinned_host_copy(tensor: torch.Tensor) -> torch.Tensor | _ParkedDTensor:  # [*shape] -> [*shape]
+    if isinstance(tensor, DTensor):
+        local = tensor.to_local()
+        host_local = torch.empty_like(local, device="cpu", pin_memory=True)  # [*local.shape]
+        host_local.copy_(local, non_blocking=True)  # [*local.shape]
+        return _ParkedDTensor(
+            host_local=host_local,
+            device_mesh=tensor.device_mesh,
+            placements=tensor.placements,
+            shape=tensor.shape,
+            stride=tensor.stride(),
+        )
+    host = torch.empty_like(tensor, device="cpu", pin_memory=True)  # [*shape]
+    host.copy_(tensor, non_blocking=True)  # [*shape]
     return host
 
 
-def _optimizer_device_entries(optimizer: torch.optim.Optimizer) -> list[tuple[dict | list, str | int]]:
-    """Every CUDA tensor the optimizer owns, as ``(container, key)`` so it can be replaced in place.
-
-    Covers the per-parameter ``state`` (moments, steps), tensor-valued group options (capturable
-    ``lr`` / ``step``), and fp32 master copies kept in ``param_groups_master`` by ``FusedAdam``. The
-    model parameters listed in ``param_groups`` are the modules' own and are not included here.
-    """
-    entries: list[tuple[dict | list, str | int]] = []
-    for state in optimizer.state.values():
-        entries.extend((state, key) for key, value in state.items() if torch.is_tensor(value) and value.is_cuda)
-    for group in optimizer.param_groups:
-        entries.extend(
-            (group, key) for key, value in group.items() if key != "params" and torch.is_tensor(value) and value.is_cuda
+def _restore_device_copy(parked: torch.Tensor | _ParkedDTensor, device: torch.device) -> torch.Tensor:
+    if isinstance(parked, _ParkedDTensor):
+        local = parked.host_local.to(device, non_blocking=True)  # [*local.shape]
+        return DTensor.from_local(
+            local,
+            device_mesh=parked.device_mesh,
+            placements=parked.placements,
+            run_check=False,
+            shape=parked.shape,
+            stride=parked.stride,
         )
-    for group in getattr(optimizer, "param_groups_master", None) or []:
-        masters = group.get("params", [])
-        entries.extend((masters, i) for i, value in enumerate(masters) if torch.is_tensor(value) and value.is_cuda)
-    return entries
+    return parked.to(device, non_blocking=True)
+
+
+_Slot = tuple[dict | list, str | int]
+
+
+def _optimizer_device_entries(optimizer: Any) -> list[list[_Slot]]:
+    """Every CUDA tensor the optimizer (or ``OptimizersContainer``) owns, as ``(container, key)`` slots.
+
+    Covers the per-parameter ``state`` (moments, steps, Hyperball radii), tensor-valued group options
+    (capturable ``lr`` / ``step``), ``Dion2WithAuxAdamW``'s cached ``_dense_owner_radii``, and fp32
+    master copies kept in ``param_groups_master`` by ``FusedAdam``. The model parameters listed in
+    ``param_groups`` are the modules' own and are not included here. One tensor referenced from several
+    slots is moved once, counted once, and restored to every slot so aliases survive the round trip.
+    """
+    slots: dict[int, list[_Slot]] = {}
+
+    def record(container: dict | list, key: str | int, value: object) -> None:
+        if torch.is_tensor(value) and value.is_cuda:
+            slots.setdefault(id(value), []).append((container, key))
+
+    members = getattr(optimizer, "optimizers", (optimizer,))
+    for member in members:
+        for state in member.state.values():
+            for key, value in state.items():
+                record(state, key, value)
+        for group in member.param_groups:
+            for key, value in group.items():
+                if key != "params":
+                    record(group, key, value)
+        for group in getattr(member, "param_groups_master", None) or []:
+            masters = group.get("params", [])
+            for i, value in enumerate(masters):
+                record(masters, i, value)
+        owner_radii = getattr(member, "_dense_owner_radii", None)
+        if isinstance(owner_radii, dict):
+            for key, value in owner_radii.items():
+                record(owner_radii, key, value)
+    return list(slots.values())
 
 
 class HostOffload:
@@ -178,8 +241,8 @@ class HostOffload:
     def __init__(self) -> None:
         self._device: torch.device | None = None
         self._modules: list[torch.nn.Module] = []
-        self._grad_params: list[torch.nn.Parameter] = []
-        self._states: list[tuple[dict | list, str | int]] = []
+        self._grads: list[tuple[torch.nn.Parameter, torch.Tensor]] = []
+        self._states: list[list[_Slot]] = []
         self._bytes = 0
 
     @property
@@ -193,7 +256,7 @@ class HostOffload:
         self,
         modules: Iterable[torch.nn.Module] = (),
         *,
-        optimizer: torch.optim.Optimizer | None = None,
+        optimizer: Any | None = None,
         grads_of: Iterable[torch.nn.Parameter] = (),
     ) -> float:
         """Move ``modules`` (parameters, buffers and their grads), the listed grads and every tensor
@@ -201,8 +264,13 @@ class HostOffload:
         on a GPU)."""
         if self.offloaded:
             return 0.0
+        profile = ProfileRecord("host_offload", memory=False)
         modules = list(modules)
-        grad_params = [p for p in grads_of if p.grad is not None and p.grad.device.type == "cuda"]
+        # Module.to already moves a module's own gradients along with its parameters.
+        module_param_ids = {id(p) for module in modules for p in module.parameters()}
+        grad_params = [
+            p for p in grads_of if id(p) not in module_param_ids and p.grad is not None and p.grad.device.type == "cuda"
+        ]
         states = _optimizer_device_entries(optimizer) if optimizer is not None else []
         device = next(
             (
@@ -213,45 +281,74 @@ class HostOffload:
             None,
         )
         if device is None and states:
-            device = states[0][0][states[0][1]].device
+            container, key = states[0][0]
+            device = container[key].device
         if device is None:
             return 0.0
 
+        profile.checkpoint("bookkeeping")
         moved = 0
         for module in modules:
             moved += sum(_local_bytes(t) for t in (*module.parameters(), *module.buffers()) if t.is_cuda)
             moved += sum(_local_bytes(p.grad) for p in module.parameters() if p.grad is not None and p.grad.is_cuda)
-            module.to("cpu")
+            # Nonblocking D2H selects pinned host storage. trim_device_memory waits for the copies below.
+            module.to("cpu", non_blocking=os.environ.get("POSTTRAIN_PINNED_HANDOFF", "1") == "1")
+        profile.checkpoint("modules_submit")
+        grads: list[tuple[torch.nn.Parameter, torch.Tensor]] = []
         for param in grad_params:
             moved += _local_bytes(param.grad)
-            param.grad = param.grad.to("cpu")
-        for state, key in states:
-            moved += _local_bytes(state[key])
-            state[key] = _pinned_host_copy(state[key])
-        trim_device_memory()
+            # A GPU parameter cannot own a CPU ``.grad``. Keep the host copy here while the shared
+            # policy stays on the GPU for the next rollout.
+            grads.append((param, param.grad.detach().to("cpu")))  # [*param.shape]
+            param.grad = None
+        profile.checkpoint("gradients_submit")
+        for aliases in states:
+            container, key = aliases[0]
+            moved += _local_bytes(container[key])
+            host = _pinned_host_copy(container[key])  # [*state.shape]
+            for container, key in aliases:
+                container[key] = host
+        profile.checkpoint("optimizer_submit")
+        trim_device_memory(profile)
 
-        self._device, self._modules, self._grad_params, self._states, self._bytes = (
+        self._device, self._modules, self._grads, self._states, self._bytes = (
             device,
             modules,
-            grad_params,
+            grads,
             states,
             moved,
         )
+        profile.emit(moved_mib=moved / 2**20)
         return moved / 2**20
+
+    def discard_gradients(self) -> None:
+        """Drop parked gradients so a later ``onload`` cannot restore an aborted accumulation window."""
+        self._bytes -= sum(_local_bytes(grad) for _, grad in self._grads)
+        self._grads.clear()
 
     def onload(self) -> float:
         """Move everything ``offload`` parked back to its device. Returns the MiB moved."""
         if not self.offloaded:
             return 0.0
+        profile = ProfileRecord("host_onload", memory=False)
         device = self._device
+        pinned = os.environ.get("POSTTRAIN_PINNED_HANDOFF", "1") == "1"
         for module in self._modules:
-            module.to(device)
-        for param in self._grad_params:
-            param.grad = param.grad.to(device)
-        for state, key in self._states:
-            state[key] = state[key].to(device, non_blocking=True)
+            module.to(device, non_blocking=pinned)
+        profile.checkpoint("modules_submit")
+        for param, grad in self._grads:
+            param.grad = grad.to(param.device)  # [*param.shape]
+        profile.checkpoint("gradients_submit")
+        for aliases in self._states:
+            container, key = aliases[0]
+            restored = _restore_device_copy(container[key], device)  # [*state.shape]
+            for container, key in aliases:
+                container[key] = restored
+        profile.checkpoint("optimizer_submit")
         if torch.cuda.is_available():
             torch.cuda.synchronize()
+        profile.checkpoint("copy_wait")
         mib = self._bytes / 2**20
-        self._device, self._modules, self._grad_params, self._states, self._bytes = None, [], [], [], 0
+        self._device, self._modules, self._grads, self._states, self._bytes = None, [], [], [], 0
+        profile.emit(moved_mib=mib)
         return mib

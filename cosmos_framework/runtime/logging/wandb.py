@@ -7,9 +7,14 @@ import os
 from typing import TYPE_CHECKING, Literal, cast
 
 import attrs
-import wandb
 from omegaconf import DictConfig
-from wandb.sdk.lib.runid import generate_id
+
+try:
+    import wandb
+    from wandb.sdk.lib.runid import generate_id
+except ImportError:
+    wandb = None  # type: ignore[assignment]
+    generate_id = None  # type: ignore[assignment]
 
 from cosmos_framework.configs.core.lazy import LazyConfig
 from cosmos_framework.parallelism import context as distributed
@@ -42,6 +47,10 @@ def init_wandb(config: Config, model: PipelineBase) -> None:
         config (Config): The config object for the Imaginaire codebase.
         model (PipelineBase): The PyTorch model.
     """
+    if wandb is None or generate_id is None:
+        raise ModuleNotFoundError(
+            "wandb is required for training W&B logging; install cosmos-framework[train] or disable W&B logging."
+        )
     if isinstance(config.job, DictConfig):
         from cosmos_framework.configs.core.config import JobConfig
 

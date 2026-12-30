@@ -31,7 +31,8 @@ class PromptFormat(Augmentor):
             strip_thinking_prob: Per-sample probability of dropping assistant thinking traces.
             require_single_conversation: Require a nested input to contain
                 exactly one conversation and unwrap it without random choice.
-            chat_template_path: Optional template override. None preserves legacy reasoning merging.
+            chat_template_path: Optional template override. Reasoning stays in ``reasoning_content`` either way; the
+                chat template TokenizeData renders with prints it.
             mask_inserted_reasoning_prefix: Exclude the inserted <think> and newline
                 from loss. Opt in only to reproduce a preprocessing contract that
                 used this mask; otherwise preserve the processor-specific mask.
@@ -128,13 +129,20 @@ class PromptFormat(Augmentor):
                 )
                 if not has_text and not has_media and not message.get("tool_calls"):
                     return None
-        elif self.chat_template_path is not None:
-            # Keep reasoning separate; the selected chat template owns its rendering.
+        else:
+            # Keep reasoning separate; the chat template owns its rendering.
             for message in selected_conversation:
                 reasoning = message.get("reasoning_content", "")
                 if isinstance(reasoning, list):
                     reasoning = "".join(item["text"] for item in reasoning if item.get("type") == "text")
-                    message["reasoning_content"] = reasoning
+                    # Without an override, reasoning stays the list of text items the augmentors after this one saw
+                    # when it was merged into the answer here; TokenizeData joins it (canonicalize_assistant_thinking),
+                    # and the model's own template prints it in its own format, which can differ from the merged block
+                    # (the Qwen3-VL Instruct-Nemo-Chat template writes one newline after </think>, the merged block
+                    # had two). For a template that does not name reasoning_content (stock Qwen3-VL Instruct) the
+                    # processor puts the merged block back after the escape (prepend_reasoning_content_unless_named).
+                    if self.chat_template_path is not None:
+                        message["reasoning_content"] = reasoning
                 if (
                     self.mask_inserted_reasoning_prefix
                     and message.get("role") == "assistant"
@@ -142,18 +150,6 @@ class PromptFormat(Augmentor):
                     and reasoning.strip()
                 ):
                     message[REASONING_PREFILL_KEY] = True
-        else:
-            # Merge reasoning_content into assistant message content
-            for message in selected_conversation:
-                if message.get("role") == "assistant" and message.get("reasoning_content"):
-                    # Wrap reasoning items in <think>...</think> tags
-                    reasoning_items = message["reasoning_content"]
-                    think_start = [{"type": "text", "text": "<think>\n"}]
-                    think_end = [{"type": "text", "text": "\n</think>\n\n"}]
-                    message["content"] = think_start + reasoning_items + think_end + message["content"]
-                    if self.mask_inserted_reasoning_prefix:
-                        message[REASONING_PREFILL_KEY] = True
-                    del message["reasoning_content"]
 
         data_dict["is_thinking_stripped"] = is_thinking_stripped
         data_dict["conversation"] = selected_conversation

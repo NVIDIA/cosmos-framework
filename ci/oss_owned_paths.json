@@ -101,6 +101,7 @@
   ],
   "owned_files": [
     "cosmos_framework/callbacks/cosmos_dataloader_state.py",
+    "cosmos_framework/callbacks/dataloader_state_test.py",
     "cosmos_framework/callbacks/dmd2_metrics_test.py",
     "cosmos_framework/callbacks/initialize_ema.py",
     "cosmos_framework/callbacks/initialize_ema_test.py",

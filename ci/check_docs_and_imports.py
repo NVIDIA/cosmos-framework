@@ -10,10 +10,12 @@ import ast
 import hashlib
 import json
 import re
+import shlex
 import subprocess
 import symtable
 from collections import deque
 from dataclasses import dataclass
+from functools import cache
 from importlib.util import resolve_name
 from pathlib import Path
 
@@ -22,11 +24,18 @@ DEFAULT_BASELINE = Path(__file__).with_name("oss_compliance_baseline.json")
 DEFAULT_EXTERNAL_BASELINE = Path(__file__).with_name("cosmos_skills_baseline.json")
 
 _CODE_AREAS = ("cosmos_framework", "examples", "tests", "tools")
+_SKILL_AREAS = (".agents/skills/", ".claude/", "cookbooks/")
 _SKIP_DOC_PREFIXES = (".agents/skills/evaluation/cosmos3/reasoner/vlmevalkit/",)
 _FILE_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_./-])(cosmos_framework/[A-Za-z0-9_./-]+\.(?:py|toml|yaml|yml|json|txt|sh|md|ckpt|pth|safetensors))"
 )
-_MOD_CLI_RE = re.compile(r"(?:python(?:3)?|torchrun[^#\n]*?)\s+-m\s+(cosmos_framework\.[A-Za-z0-9_.]+)")
+# Fold shell continuations before matching. Distributed launchers consume
+# their own options before selecting the user module with -m or --module.
+_MOD_CLI_RE = re.compile(
+    r"""(?:python(?:3(?:\.\d+)?)?["']?(?:[ \t]+-[BIuO]+)*|\$\{?(?:PYTHON_BIN|PYTHON|python)\}?["']?"""
+    r"""|(?:torchrun|torch\.distributed\.run|\$\{?TORCHRUN_BIN\}?)[^#\n;`|&]*?)"""
+    r"""[ \t]+(?:-m[ \t]+|--module(?:[ \t]+|=))(?P<quote>["']?)(?P<module>cosmos_framework\.[A-Za-z0-9_.]+)(?P=quote)"""
+)
 _FENCED_PY_RE = re.compile(r"```(?:python|py)\n(.*?)```", re.DOTALL)
 _HEREDOC_PY_RE = re.compile(r"python(?:3)?\s+-\s+<<['\"]?PY['\"]?\n(.*?)\nPY\b", re.DOTALL)
 _PARENTS_INDEX_RE = re.compile(r"(?:pathlib\.)?Path\(__file__\)(?:\.resolve\(\))?\.parents\[(\d+)\]")
@@ -35,6 +44,7 @@ _INLINE_PY_C_RE = re.compile(
     r"""(?:python(?:3)?|"\$python"|"\$\{?[A-Za-z0-9_]+\}?")\s+-c\s+(?:\\\n\s*)?(?:"((?:[^"\\]|\\.)*)"|'([^']*)')""",
     re.DOTALL,
 )
+_DOC_LINK_RE = re.compile(r"\]\(([^\s()#?:]+\.(?:md|sh|sbatch|py|json|toml|yaml|yml))(?:[?#][^)]*)?\)")
 _BACKTICK_DOTTED_RE = re.compile(r"`(cosmos_framework(?:\.[A-Za-z0-9_]+){2,})(?:\([^`\n]*\))?`")
 _CONVERTER_PIN_RE = re.compile(r"""^\s*(CONVERTER(?:_IMPL)?)_(MODULE|SHA256)\s*=\s*["']([^"']*)["']""", re.MULTILINE)
 _JSON_TARGET_RE = re.compile(r'"_target_?"\s*:\s*"(cosmos_framework(?:\.[A-Za-z0-9_]+)+)"')
@@ -264,12 +274,126 @@ def _broken_imports_in_source(
     return visit_stmts(tree.body)
 
 
+# Follow the documented entry points to their parser declarations. Read only
+# Python syntax so this check also runs in the dependency-free compliance job.
+_TYRO_SCHEMAS = {
+    "scripts.training.train_yaml": ("scripts/training/train_yaml", "Args"),
+    "scripts.export_model": ("tools/export/export_model", "Args", "CheckpointOverrides"),
+    "tools.export.export_model": ("tools/export/export_model", "Args", "CheckpointOverrides"),
+    "scripts.convert_model_to_dcp": ("tools/export/convert_model_to_dcp", "Args", "CheckpointOverrides"),
+    "tools.export.convert_model_to_dcp": ("tools/export/convert_model_to_dcp", "Args", "CheckpointOverrides"),
+    "scripts.inference": ("inference/runner", "InferenceArgs", "OmniSampleOverrides"),
+    "inference": ("inference/runner", "InferenceArgs", "OmniSampleOverrides"),
+    "scripts.eval": ("scripts/eval", "EvalArgs", "SetupOverrides", "dataset.DatasetArgs"),
+}
+_ARGPARSE_MODULES = {
+    "scripts.export_vlm_dcp": "scripts/export_vlm_dcp",
+    "scripts.train": "scripts/train",
+    "scripts.train_experiment": "scripts/training/train",
+    "scripts.training.train": "scripts/training/train",
+}
+
+
+def _make_cli_checker(root: Path):
+    @cache
+    def parse(source: str) -> ast.Module:
+        path = root / "cosmos_framework" / (source + ".py")
+        return ast.parse(path.read_text(encoding="utf-8") if path.is_file() else "", filename=str(path))
+
+    @cache
+    def options(mod: str) -> set[str] | None:
+        entry = mod.removeprefix("cosmos_framework.")
+        if entry in _ARGPARSE_MODULES:
+            return {
+                value.value
+                for node in ast.walk(parse(_ARGPARSE_MODULES[entry]))
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "add_argument"
+                for value in node.args
+                if isinstance(value, ast.Constant) and isinstance(value.value, str) and value.value.startswith("-")
+            }
+        if entry not in _TYRO_SCHEMAS:
+            return None
+        source, *pending = _TYRO_SCHEMAS[entry]
+        sources = [source, "inference/preprocessing/requests"]
+        if source == "inference/runner":
+            sources.append("inference/preprocessing/omni_requests")
+        if entry == "scripts.eval":
+            sources.append("inference/preprocessing/dataset_requests")
+        classes = {c.name: c for path in sources for c in parse(path).body if isinstance(c, ast.ClassDef)}
+        seen = set()
+        flags = set()
+        while pending:
+            name = pending.pop()
+            prefix, _, cls = name.rpartition(".")
+            if name in seen or cls not in classes:
+                continue
+            seen.add(name)
+            prefix = prefix + "." if prefix else ""
+            pending.extend(prefix + base.id for base in classes[cls].bases if isinstance(base, ast.Name))
+            for field in classes[cls].body:
+                if not isinstance(field, ast.AnnAssign) or not isinstance(field.target, ast.Name):
+                    continue
+                annotation = ast.unparse(field.annotation)
+                if field.target.id.startswith("_") or "Suppress[" in annotation:
+                    continue
+                key = prefix + field.target.id.replace("_", "-")
+                flags.add("--" + key)
+                if "bool" in annotation:
+                    flags.add("--" + prefix + "no-" + field.target.id.replace("_", "-"))
+                for node in ast.walk(field.annotation):
+                    if isinstance(node, ast.keyword) and node.arg == "aliases":
+                        flags.update(
+                            v.value
+                            for v in ast.walk(node.value)
+                            if isinstance(v, ast.Constant) and isinstance(v.value, str)
+                        )
+        if source == "inference/runner":
+            # The runner rewrites this legacy switch before calling Tyro.
+            for fn in parse(source).body:
+                if isinstance(fn, ast.FunctionDef) and fn.name == "_normalize_batched_cfg_flags":
+                    flags.update(
+                        node.value
+                        for node in ast.walk(fn)
+                        if isinstance(node, ast.Constant)
+                        and isinstance(node.value, str)
+                        and node.value.startswith("--")
+                    )
+        return flags
+
+    def invalid_flags(mod: str, arguments: str) -> set[str]:
+        allowed = options(mod)
+        if allowed is None:
+            return set()
+        lexer = shlex.shlex(arguments, posix=True, punctuation_chars=";&|`")
+        lexer.whitespace_split = True
+        invalid = set()
+        try:
+            for token in lexer:
+                if token == "--" or token.startswith((";", "&", "|", "`")):
+                    break
+                flag = token.partition("=")[0]
+                if re.fullmatch(r"--[A-Za-z][\w.-]*|-[a-zA-Z]", flag) and flag not in {"--help", "-h"}:
+                    if flag not in allowed and not (
+                        mod.removeprefix("cosmos_framework.") in _TYRO_SCHEMAS and flag.replace("_", "-") in allowed
+                    ):
+                        invalid.add(flag)
+        except ValueError:
+            # A Markdown excerpt can end in an unmatched quote. Keep complete tokens already read.
+            pass
+        return invalid
+
+    return invalid_flags
+
+
 def _scan_doc_or_script_text(
     root: Path,
     rel: str,
     suffix: str,
     text: str,
     defines_or_exports,
+    check_cli=None,
 ) -> list[RefFinding]:
     findings: list[RefFinding] = []
 
@@ -281,12 +405,21 @@ def _scan_doc_or_script_text(
             findings.append(RefFinding(path=rel, rule="missing-doc-file-path", target=target))
 
     if suffix in {".md", ".sh", ".sbatch"}:
-        for match in _MOD_CLI_RE.finditer(text):
-            mod = match.group(1).rstrip(".,;:`'\")")
-            if any(ch in mod for ch in "*<{}$"):
+        # Shell continuations can occur before or after -m and between CLI arguments.
+        commands = re.sub(r"\\\r?\n", "", text)
+        for match in _MOD_CLI_RE.finditer(commands):
+            mod = match["module"].rstrip(".")
+            if match["module"].endswith(".") and commands[match.end() :].startswith(("<", "$", "{", "*")):
                 continue
-            if not _module_exists(root, mod):
+            # A package is executable via -m only when it contains __main__.py.
+            module = root.joinpath(*mod.split("."))
+            if not (module.with_suffix(".py").is_file() or (module / "__main__.py").is_file()):
                 findings.append(RefFinding(path=rel, rule="missing-doc-module-cli", target=mod))
+            else:
+                end = commands.find("\n", match.end())
+                args = commands[match.end() : end if end >= 0 else None]
+                for flag in (check_cli or _make_cli_checker(root))(mod, args):
+                    findings.append(RefFinding(path=rel, rule="invalid-doc-cli-flag", target=f"{mod} {flag}"))
 
         for snippet_re in (_FENCED_PY_RE, _HEREDOC_PY_RE):
             for match in snippet_re.finditer(text):
@@ -307,6 +440,21 @@ def _scan_doc_or_script_text(
                 findings.append(RefFinding(path=rel, rule="broken-doc-code-import", target=mod))
 
     if suffix == ".md":
+        # Check actionable links without treating migration tables of retired paths as instructions.
+        if not rel.startswith("external:"):
+            for target in _DOC_LINK_RE.findall(text):
+                if target.startswith("/") or not (
+                    rel.startswith(_SKILL_AREAS) or any(area in target for area in _SKILL_AREAS)
+                ):
+                    continue
+                try:
+                    resolved = (root / rel).parent.joinpath(target).resolve()
+                    exists = resolved.is_relative_to(root.resolve()) and resolved.is_file()
+                except (OSError, RuntimeError):
+                    exists = False
+                if not exists:
+                    findings.append(RefFinding(path=rel, rule="missing-skill-link", target=target))
+
         for match in _BACKTICK_DOTTED_RE.finditer(text):
             dotted = match.group(1)
             if any(tok in dotted for tok in (".my_", "*")):
@@ -410,6 +558,16 @@ def scan_repo(root: Path) -> list[RefFinding]:
     findings: list[RefFinding] = []
     tracked = _tracked_files(root)
     defines_or_exports = _make_symbol_checker(root)
+    check_cli = _make_cli_checker(root)
+    mirror = root / ".claude/skills"
+    declared = any(
+        path.is_file() and ".claude/skills" in path.read_text(encoding="utf-8")
+        for path in (root / "AGENTS.md", root / "README.md")
+    )
+    if mirror.is_symlink() and mirror.readlink() != Path("../.agents/skills"):
+        findings.append(RefFinding(path=".claude/skills", rule="broken-skill-mirror", target=str(mirror.readlink())))
+    elif (declared or mirror.is_symlink()) and not mirror.is_dir():
+        findings.append(RefFinding(path=".claude/skills", rule="broken-skill-mirror", target="missing skill directory"))
 
     mod_imports: dict[str, set[str]] = {}
     mod_to_rel: dict[str, str] = {}
@@ -423,7 +581,7 @@ def scan_repo(root: Path) -> list[RefFinding]:
         rel = rel_obj.as_posix()
         if any(rel.startswith(prefix) for prefix in _SKIP_DOC_PREFIXES):
             continue
-        in_scope = any(rel.startswith(area + "/") for area in _CODE_AREAS) or rel.startswith(".agents/skills/")
+        in_scope = any(rel.startswith(area + "/") for area in _CODE_AREAS) or rel.startswith(_SKILL_AREAS)
         if not in_scope:
             continue
         text = path.read_text(encoding="utf-8", errors="ignore")
@@ -439,7 +597,7 @@ def scan_repo(root: Path) -> list[RefFinding]:
         ):
             findings.append(RefFinding(path=rel, rule="broken-import", target=mod))
 
-        if rel.startswith(".agents/skills/"):
+        if rel.startswith(_SKILL_AREAS):
             findings.extend(_converter_findings(root, rel, text))
         if rel.startswith("examples/") and "cosmos_framework" in text:
             # Several integration walkthroughs document paths inside Python docstrings.
@@ -451,7 +609,7 @@ def scan_repo(root: Path) -> list[RefFinding]:
                 if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
                     doc = ast.get_docstring(node)
                     if doc and "cosmos_framework" in doc:
-                        findings.extend(_scan_doc_or_script_text(root, rel, ".md", doc, defines_or_exports))
+                        findings.extend(_scan_doc_or_script_text(root, rel, ".md", doc, defines_or_exports, check_cli))
 
         depth_to_root = len(rel_obj.parts) - 1
         for lineno, line in enumerate(text.splitlines(), 1):
@@ -530,11 +688,16 @@ def scan_repo(root: Path) -> list[RefFinding]:
         rel = path.relative_to(root).as_posix()
         if any(rel.startswith(prefix) for prefix in _SKIP_DOC_PREFIXES):
             continue
-        in_doc_scope = rel in {"AGENTS.md", "README.md"} or rel.startswith(("docs/", "examples/", ".agents/skills/"))
+        in_doc_scope = (
+            rel == "AGENTS.md"
+            or path.name in {"README.md", "SKILL.md"}
+            or rel.startswith(("docs/", "examples/", "packages/", *_SKILL_AREAS))
+            or (rel.startswith("cosmos_framework/") and path.suffix == ".md")
+        )
         if not in_doc_scope:
             continue
         text = path.read_text(encoding="utf-8", errors="ignore")
-        findings.extend(_scan_doc_or_script_text(root, rel, path.suffix, text, defines_or_exports))
+        findings.extend(_scan_doc_or_script_text(root, rel, path.suffix, text, defines_or_exports, check_cli))
 
     return sorted(set(findings), key=lambda f: (f.path, f.rule, f.target))
 
@@ -543,6 +706,7 @@ def scan_external_skills(framework_root: Path, skills_dir: Path) -> list[RefFind
     """Validate an external skills tree (e.g. NVIDIA/cosmos/skills) against ``framework_root``."""
     findings: list[RefFinding] = []
     defines_or_exports = _make_symbol_checker(framework_root)
+    check_cli = _make_cli_checker(framework_root)
     files = _tracked_files(skills_dir)
     if not any(p.is_file() and p.suffix in {".py", ".md", ".sh", ".sbatch", ".json"} for p in files):
         raise ValueError(f"No supported external skill files found in {skills_dir}")
@@ -557,10 +721,14 @@ def scan_external_skills(framework_root: Path, skills_dir: Path) -> list[RefFind
                 framework_root, text, check_symbols=True, defines_or_exports=defines_or_exports
             ):
                 findings.append(RefFinding(path=rel, rule="broken-import", target=mod))
-            findings.extend(_scan_doc_or_script_text(framework_root, rel, path.suffix, text, defines_or_exports))
+            findings.extend(
+                _scan_doc_or_script_text(framework_root, rel, path.suffix, text, defines_or_exports, check_cli)
+            )
         elif path.suffix in {".md", ".sh", ".sbatch", ".json"}:
             text = path.read_text(encoding="utf-8", errors="ignore")
-            findings.extend(_scan_doc_or_script_text(framework_root, rel, path.suffix, text, defines_or_exports))
+            findings.extend(
+                _scan_doc_or_script_text(framework_root, rel, path.suffix, text, defines_or_exports, check_cli)
+            )
 
     return sorted(set(findings), key=lambda f: (f.path, f.rule, f.target))
 

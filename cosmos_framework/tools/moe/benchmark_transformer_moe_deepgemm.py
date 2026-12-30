@@ -3,7 +3,7 @@
 
 """Compare Cosmos native experts with DeepGEMM BF16 Mega on one allocated GPU.
 
-Run from the i4 root with PYTHONPATH=. in an environment containing DeepGEMM,
+Run from the repository root with PYTHONPATH=. in an environment containing DeepGEMM,
 PyTorch, Transformers, and Triton. The default scope times routed experts.
 --scope block adds the production RMSNorm, optional shared expert, and residual.
 Router and attention costs remain excluded; --num-layers gives an extrapolation,
@@ -23,12 +23,12 @@ Add --cuda-graph for a separate graph-replay comparison. Results default to
 build/fused_moe/results/bf16.json. BF16 Mega requires a compatible DeepGEMM
 build on an SM10x GPU; weights and routing are synthetic.
 
-Cosmos 3.5 Super generation-shaped block (33 frames, 256/480/720 presets):
+Cosmos MoE Super generation-shaped block (33 frames, 256/480/720 presets):
     PYTHONPATH=. python -m cosmos_framework.tools.moe.benchmark_transformer_moe_deepgemm \
         --scope block --tokens 540 3510 8280 --hidden 2048 --intermediate 768 \
         --shared-intermediate 768 --experts 128 --topk 8 --num-layers 48
 
-For Cosmos 3.5 Ultra, use --hidden 4096 --intermediate 1536
+For Cosmos MoE Ultra, use --hidden 4096 --intermediate 1536
 --shared-intermediate 1536 --num-layers 94 --atol 0.03125. The larger absolute
 tolerance accounts for native BF16 variation at this shape; the relative-L2
 limit remains 0.02. Tolerances are recorded in the output metadata.
@@ -262,7 +262,7 @@ def run_case(args: argparse.Namespace, tokens: int, pattern: str) -> list[dict[s
         route_logits[:, : args.topk].add_(3.0)  # [T,K]
     ids = route_logits.topk(args.topk, dim=-1).indices  # [T,K]
     scores = torch.rand(tokens, args.topk, device="cuda")  # [T,K]
-    scores = (scores / scores.sum(dim=-1, keepdim=True)).bfloat16()  # [T,K]
+    scores = scores / scores.sum(dim=-1, keepdim=True)  # [T,K] fp32, as the routers produce them
     ones = torch.ones(tokens * args.topk, device="cuda", dtype=torch.int32)  # [T*K]
     norm = Qwen3VLMoeTextRMSNorm(args.hidden).to(device="cuda", dtype=torch.bfloat16).eval()
     shared = None

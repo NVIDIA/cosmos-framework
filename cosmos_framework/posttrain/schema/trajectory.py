@@ -33,6 +33,10 @@ if TYPE_CHECKING:
 FINAL_REWARD_KEY = "final"
 WFM_CONDITIONING_KEY = "wfm_conditioning"
 """Key into ``Transition.obs.representations`` holding the group's shared WFM conditioning."""
+WIRE_OMIT_WHEN_DEFAULT = "wire_omit_when_default"
+"""Dataclass field metadata key: canonical encodings (``algorithm/ppo/wire.py``) leave the field out
+while it holds its default, so a field appended after a wire format was fixed keeps every earlier
+payload's digest."""
 FINISH_REASON_KEY = "finish_reason"
 """``Transition.policy_info`` key: how the rollout engine ended this completion.
 
@@ -62,6 +66,31 @@ identical sampler and trainer and injects a correction with no cause (k = 128 x 
 the consumer reads it as float32. Values are ``log q`` of the distribution the token was sampled from — the
 engine's PROCESSED logprobs (after temperature), not its raw temperature-1 ones.
 """
+
+
+def completion_boundary(prompt_tokens: int, completion_tokens: int) -> dict[str, int]:
+    return {
+        "prompt_token_count": prompt_tokens,
+        "completion_token_count": completion_tokens,
+        "full_sequence_token_count": prompt_tokens + completion_tokens,
+    }
+
+
+def completion_policy_info(
+    prompt_ids: torch.Tensor,  # [P]
+    completion_ids: list[int],  # [T]
+    text: str,
+) -> dict[str, Any]:
+    """Fields shared by a sampled text response in training and validation."""
+    # Exact realized ids stay inline even when `action` is externalized to a BulkRef.
+    # A text-only cross-token teacher can align the completion without materializing the media in its ObsBundle.
+    return {
+        "prompt_ids": prompt_ids,
+        "completion_ids": completion_ids,
+        "completion_text": text,
+        "completion_token_count": len(completion_ids),
+        "completion_boundary": completion_boundary(len(prompt_ids), len(completion_ids)),
+    }
 
 
 def is_length_verdict(finish_reason: str | None) -> bool:
@@ -206,12 +235,69 @@ class SFTTarget:
     tools: list[dict[str, Any]] | None = None
     supervise: str = SFT_SUPERVISE_ALL
     opener: str = SFT_OPENER_SELF
+    supervise_last_k: int | None = None
 
     def __post_init__(self) -> None:
         if self.supervise not in SFT_SUPERVISE_VALUES:
             raise ValueError(f"SFTTarget.supervise must be one of {list(SFT_SUPERVISE_VALUES)}, got {self.supervise!r}")
         if self.opener not in SFT_OPENER_VALUES:
             raise ValueError(f"SFTTarget.opener must be one of {list(SFT_OPENER_VALUES)}, got {self.opener!r}")
+        if self.supervise_last_k is not None:
+            if type(self.supervise_last_k) is not int or self.supervise_last_k < 1:
+                raise ValueError(
+                    f"SFTTarget.supervise_last_k must be a positive int when set, got {self.supervise_last_k!r}"
+                )
+            if self.supervise != SFT_SUPERVISE_ALL:
+                raise ValueError(
+                    f"SFTTarget.supervise_last_k requires supervise={SFT_SUPERVISE_ALL!r}, got {self.supervise!r}"
+                )
+
+
+@dataclass(frozen=True)
+class RecordedSegment:
+    """One agent-serving segment a training row replays, by reference to its stored trajectory.
+
+    The serving proxy records each segment as the exact token sequence the engine scored, an
+    unshifted loss mask (1 where the policy sampled the token) and the sampled logprobs in the
+    service's recorded mode; ``segments/<index:06d>.json`` under ``directory`` holds it and ``sha256`` pins those
+    bytes. The processed media of the segment are the ``features`` of its last request
+    (``requests/<last_request_id>/input.json``), whose prompt covers every earlier one. Training
+    ranks materialize the row from these files (``data/packer/agent_episode.py``), so the control
+    plane carries no token arrays or pixels.
+
+    ``failed`` marks a generation the proxy refused after sampling (a malformed tool call, say): it
+    owns no segment, so the row is that request's prompt plus its sampled tokens, and ``sha256`` pins
+    its request record in ``trace.json`` (``index`` is -1).
+
+    ``excluded_spans`` lists sampled ranges ``(start, length)`` retained as context only. The stored
+    recording stays intact; replay removes these ranges from the loss mask and behavior logprobs.
+    """
+
+    directory: str
+    index: int
+    sha256: str
+    last_request_id: str
+    session_id: str
+    segment_id: str
+    tokens: int  # len(token_ids)
+    trained_tokens: int  # sum(loss_mask) after excluded_spans
+    weight_version: int | None
+    failed: bool = False
+    excluded_spans: tuple[tuple[int, int], ...] = field(default=(), metadata={WIRE_OMIT_WHEN_DEFAULT: True})
+
+
+@dataclass(frozen=True)
+class RecordedSFTTarget:
+    """Text-only SFT over immutable recorded tokens and their original sampled-token mask.
+
+    The recording owns token/mask bytes and excluded spans. Tokenizer identity prevents
+    interpreting the IDs with another vocabulary; content identity and item bind held-out splits.
+    """
+
+    recording: RecordedSegment
+    tokenizer_sha256: str
+    content_sha256: str
+    item: str
 
 
 @dataclass
@@ -273,6 +359,8 @@ class Transition:
     source: SampleSource | None = None
     feedback: EnvironmentFeedback | None = None
     collection_end: bool = False
+    # A replayed agent-serving segment (multi-turn agent RL); None for every other producer.
+    recorded: RecordedSegment | None = field(default=None, metadata={WIRE_OMIT_WHEN_DEFAULT: True})
 
 
 @dataclass
@@ -288,6 +376,7 @@ class Trajectory:
     # lease together at the synchronous step boundary. ``Any`` keeps this public schema Ray-free.
     pool_leases: tuple[Any, ...] = ()
     # TODO(v2): parent / sub_trajectories for hierarchical (macro→micro) ops
+
 
     @property
     def final_reward(self) -> Optional[float]:
@@ -366,32 +455,43 @@ class TeacherSignal:
     and PPO use (see `Transition`). Keeping a second advantage here would mean two advantage
     concepts in one codebase for no gain.
 
-    Exactly one of two payloads, each all-or-nothing:
+    Shared-vocab payloads (either or both) or the cross-tokenizer payload, each all-or-nothing:
 
     - **top-k, the shared-vocab path (v1).** `topk_ids [T, k]` are ids in the ROLLOUT's own token
       space — the objective scores vLLM's `prompt_token_ids` rather than a re-tokenization, so the
       teacher's ids must align to that space, not merely to a tokenizer with the same vocab size.
       `topk_logprobs [T, k]` are the teacher's logprobs for those ids.
+    - **sampled, the shared-vocab realized-token path.** `sampled_logprobs [T]` is the teacher's
+      logprob of the token the student actually sampled at each scored position (MOPD's sampled-token
+      policy gradient). It may ride alone or beside the top-k pair, which then covers the same T positions.
     - **chunk, the cross-tokenizer DPCA path.** `chunk_bounds [C, 2]` are full-completion
       student-token `[start, end)` spans and `chunk_teacher_logprob [C]` the teacher's
-      log-likelihood per chunk.
+      log-likelihood per chunk. Exclusive with both shared-vocab payloads.
 
-    NOT frozen, matching `Preference`: device moves `setattr` tensor fields in place.
+    NOT frozen, matching `Preference`: device moves `setattr` tensor fields in place. ``sampled_logprobs``
+    is the last field, so payloads encoded before it existed decode with it unset.
     """
 
     topk_ids: Optional["torch.Tensor"] = None
     topk_logprobs: Optional["torch.Tensor"] = None
     chunk_bounds: Optional["torch.Tensor"] = None
     chunk_teacher_logprob: Optional["torch.Tensor"] = None
+    sampled_logprobs: Optional["torch.Tensor"] = None
 
     def __post_init__(self) -> None:
-        fields = (self.topk_ids, self.topk_logprobs, self.chunk_bounds, self.chunk_teacher_logprob)
+        fields = (
+            self.topk_ids,
+            self.topk_logprobs,
+            self.chunk_bounds,
+            self.chunk_teacher_logprob,
+            self.sampled_logprobs,
+        )
         if all(value is None for value in fields):
             raise ValueError(
-                "[TeacherSignal] all four fields are None — an empty signal carries no teacher "
+                "[TeacherSignal] all fields are None — an empty signal carries no teacher "
                 "information, so the student would be distilled against nothing while the loss "
-                "still looked healthy. Set the top-k pair (shared-vocab path) or the chunk pair "
-                "(cross-tokenizer DPCA path)."
+                "still looked healthy. Set the top-k pair and/or sampled_logprobs (shared-vocab path) "
+                "or the chunk pair (cross-tokenizer DPCA path)."
             )
         # CO-PRESENCE, not presence. A `BulkRef` is not None, so both-or-neither is exactly the
         # predicate that survives the pack/unpack round trip described in `_tensor_shape`.
@@ -412,6 +512,11 @@ class TeacherSignal:
                 "[TeacherSignal] top-k and chunk payloads are both set — one signal must carry "
                 "exactly one teacher-signal mode, never both."
             )
+        if self.sampled_logprobs is not None and has_chunks:
+            raise ValueError(
+                "[TeacherSignal] sampled_logprobs and the chunk payload are both set — realized-token "
+                "scores are a shared-vocab payload and never ride with cross-tokenizer chunks."
+            )
         ids_shape, logprobs_shape = _tensor_shape(self.topk_ids), _tensor_shape(self.topk_logprobs)
         if ids_shape is not None and logprobs_shape is not None:
             if len(ids_shape) != 2 or ids_shape != logprobs_shape:
@@ -419,6 +524,15 @@ class TeacherSignal:
                     f"[TeacherSignal] topk_ids and topk_logprobs must both be [T, k] and identically "
                     f"shaped, got {ids_shape} and {logprobs_shape} — entry (t, j) of one names the "
                     f"token entry (t, j) of the other scores."
+                )
+        sampled_shape = _tensor_shape(self.sampled_logprobs)
+        if sampled_shape is not None:
+            if len(sampled_shape) != 1:
+                raise ValueError(f"[TeacherSignal] sampled_logprobs must be [T], got {sampled_shape}.")
+            if ids_shape is not None and ids_shape[0] != sampled_shape[0]:
+                raise ValueError(
+                    f"[TeacherSignal] sampled_logprobs covers {sampled_shape[0]} positions but the top-k "
+                    f"pair covers {ids_shape[0]} — both payloads score the same T positions."
                 )
         bounds_shape = _tensor_shape(self.chunk_bounds)
         chunk_logprob_shape = _tensor_shape(self.chunk_teacher_logprob)

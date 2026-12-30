@@ -33,7 +33,7 @@ Run (16 nodes, batch_long single window — no relay needed at MaxTime=7d):
 
 from hydra.core.config_store import ConfigStore
 
-from cosmos_framework.utils.lazy_config import LazyDict
+from cosmos_framework.configs.core import LazyDict
 from cosmos_framework.posttrain.config.rl import (
     CheckpointUploadConfig,
     DPOConfig,

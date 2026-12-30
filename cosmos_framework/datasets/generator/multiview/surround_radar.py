@@ -27,11 +27,17 @@ pair. A corner that cannot be built drops the sample (logged), so every radar sa
 Nothing here draws a random number.
 
 Each corner scan carries its measured time (seconds from the first kept camera frame, on the camera clock); the
-packer places it there on the mRoPE axis. The front keeps its grid placement.
+packer places it there on the mRoPE axis. With ``radar_scan_time_positions`` (on by default for surround radar) the
+front's scans carry their measured times too, computed by :func:`scan_seconds_from_camera_frames` from the same
+reference (the first kept camera frame), so every radar of the sample sits at its own measured time
+(:func:`surround_radar_items` checks that each front scan's ``camera_frame_id`` matches its ``video_frame``). A recipe
+that sets it to False keeps the front on its grid (``index / radar_fps`` from the window opening), as runs before it
+did.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -49,8 +55,8 @@ SURROUND_RADAR_SOURCE_KEY = "radar_surround_source"
 RAW_RADAR_STREAM_ID = "radar"
 
 # Per-radar-item rows the surround recipe adds next to "radar" (one row per item, in item order).
-# The model reads RADAR_ITEM_SCAN_SECONDS_KEY (None = grid placement, the front); the other two are kept for the
-# per-sensor KPI dump.
+# The model reads RADAR_ITEM_SCAN_SECONDS_KEY (None = grid placement: the front when the recipe sets
+# radar_scan_time_positions=False); the other two are kept for the per-sensor KPI dump.
 RADAR_ITEM_SCAN_SECONDS_KEY = "radar_scan_seconds"  # [T] float32 seconds from the first kept camera frame, or None
 RADAR_ITEM_TRUE_AMBIGUITY_KEY = "radar_true_doppler_ambiguity"  # [T] the sensor's true A (m/s); the model reads A'
 RADAR_ITEM_CAMERA_FRAME_IDS_KEY = "radar_item_camera_frame_ids"  # [T] camera frame id of each scan (float32)
@@ -80,6 +86,66 @@ FRONT_SENSOR_NAME = "radar_front_center"
 RADAR_ITEMS_PER_SENSOR = 2  # [map control, radar target]
 # The camera clock the sensor-time alignment places scans on (MADS source frames).
 SOURCE_CAMERA_FPS = 30.0
+# How far a scan's measured time may sit from the camera frame it is filed under (``camera_frame_id``, the rounded
+# position), in camera frames: half a frame from rounding plus float32 slack.
+_FRAME_ID_ROUNDING_TOLERANCE = 0.5 + 1e-3
+
+
+def scan_seconds_from_camera_frames(video_frames: torch.Tensor, first_camera_frame_id: float) -> torch.Tensor:
+    """Scan times ``[T]`` float32: seconds from the first kept camera frame on the 30 fps source clock.
+
+    ``video_frames`` is each scan's fractional position on the source camera clock (the sensor-time alignment's
+    ``video_frame``; ``camera_frame_id`` is its rounding) and ``first_camera_frame_id`` the source frame id of the
+    sample's first kept camera frame. The one formula for every radar of a surround sample (corners and, under
+    ``radar_scan_time_positions``, the front), so they cannot disagree on the reference or the clock.
+    """
+    frames = video_frames.to(dtype=torch.float64).reshape(-1)  # [T]
+    return ((frames - float(first_camera_frame_id)) / SOURCE_CAMERA_FPS).to(dtype=torch.float32)  # [T]
+
+
+class ScanTimeReferenceMismatch(ValueError):
+    """The radars of a surround sample do not share one scan-time reference; the sample should be dropped.
+
+    A distinct subclass of :class:`ValueError`, not the base class, so a caller can catch exactly this (data-driven,
+    expected on real clips) without also swallowing an unrelated ``ValueError`` that signals a programming invariant
+    violation (for example a wrong item count), which should keep crashing instead of silently dropping the sample.
+    """
+
+
+def check_scan_seconds_reference(
+    name: str, scan_seconds: torch.Tensor, frame_ids: torch.Tensor, first_camera_frame_id: float
+) -> None:
+    """Raise :class:`ScanTimeReferenceMismatch` unless ``scan_seconds`` ``[T]`` are measured from
+    ``first_camera_frame_id`` on the source clock.
+
+    Each scan's time, mapped back onto the camera clock, must round onto the camera frame it is filed under
+    (``frame_ids`` ``[T]``, both 1-D and finite). A reference off by a whole camera frame or more fails (the
+    rounding tolerance is half a frame); a row that passes is within rounding of the shared reference. The check
+    is a tolerance on each scan's offset, not a from-first-principles proof: a reference error could in principle
+    still land inside the tolerance for a scan whose true fractional position sits right at the rounding boundary,
+    but that does not happen on this module's real inputs (see :data:`_FRAME_ID_ROUNDING_TOLERANCE`).
+    """
+    if scan_seconds.ndim != 1 or frame_ids.ndim != 1:
+        raise ScanTimeReferenceMismatch(
+            f"{name}: scan times and frame ids must be 1-D, got {tuple(scan_seconds.shape)} and "
+            f"{tuple(frame_ids.shape)}"
+        )
+    seconds = scan_seconds.to(dtype=torch.float64)  # [T]
+    ids = frame_ids.to(dtype=torch.float64)  # [T]
+    if seconds.shape != ids.shape:
+        raise ScanTimeReferenceMismatch(f"{name}: {seconds.numel()} scan times for {ids.numel()} scans")
+    if not bool(torch.isfinite(seconds).all()) or not bool(torch.isfinite(ids).all()):
+        raise ScanTimeReferenceMismatch(f"{name}: scan times and frame ids must be finite")
+    if not math.isfinite(first_camera_frame_id):
+        raise ScanTimeReferenceMismatch(f"{name}: first_camera_frame_id must be finite")
+    if seconds.numel() == 0:
+        return
+    offset = (seconds * SOURCE_CAMERA_FPS + float(first_camera_frame_id) - ids).abs()  # [T] camera frames
+    if float(offset.max()) > _FRAME_ID_ROUNDING_TOLERANCE:
+        raise ScanTimeReferenceMismatch(
+            f"{name}: scan times are not measured from camera frame {first_camera_frame_id} on the "
+            f"{SOURCE_CAMERA_FPS} fps clock (a scan is {float(offset.max()):.3f} frames from the frame it is filed under)"
+        )
 
 
 @dataclass
@@ -307,7 +373,7 @@ class SurroundRadarSource:
                     radar_grid=radar_grid,
                     map_grid=map_grid,
                     frame_ids=torch.round(video_frames).to(dtype=torch.int64),
-                    scan_seconds=((video_frames - ids[0]) / SOURCE_CAMERA_FPS).to(dtype=torch.float32),
+                    scan_seconds=scan_seconds_from_camera_frames(video_frames, float(ids[0].item())),
                     true_ambiguity=torch.from_numpy(true_a),
                     model_ambiguity=torch.from_numpy(multi_radar.model_ambiguity(true_a, sensor.family)),
                     ego_velocity=torch.from_numpy(velocity.astype(np.float32)),
@@ -401,21 +467,41 @@ def surround_radar_items(
     clips: list[SurroundSensorClip],
     *,
     keep_control: bool = True,
+    front_scan_seconds: torch.Tensor | None = None,
+    first_camera_frame_id: float | None = None,
 ) -> dict[str, list[Any]]:
     """The radar item list and its per-item rows: ``[map_front, radar_front, map_1, radar_1, ...]``.
 
     ``front_items`` is the front's ``[map, radar]`` pair, or ``[radar]`` alone when the sample dropped its controls
     (``keep_control=False``), in which case every corner contributes its radar alone too. Returns
-    ``{"radar": items, "radar_doppler_ambiguity": A' rows, RADAR_ITEM_SCAN_SECONDS_KEY: rows (None for the front),
+    ``{"radar": items, "radar_doppler_ambiguity": A' rows, RADAR_ITEM_SCAN_SECONDS_KEY: rows,
     RADAR_ITEM_TRUE_AMBIGUITY_KEY: rows, RADAR_ITEM_CAMERA_FRAME_IDS_KEY: rows,
     RADAR_ITEM_EGO_VELOCITY_KEY_SURROUND: rows (None for the front)}``, each one row per item.
+
+    ``front_scan_seconds`` ``[T]`` (``radar_scan_time_positions``) are the front's measured scan times, written on its
+    items' time rows; None leaves those rows None (grid placement). With them, ``first_camera_frame_id`` (the source id
+    of the first kept camera frame) is required, and every radar's times are checked against it
+    (:func:`check_scan_seconds_reference`): each scan's time must round back onto the camera frame it is filed under.
+    For the front this checks that each scan's ``camera_frame_id`` matches its ``video_frame``. The corners' frame ids
+    are their rounded ``video_frame`` and their times share this reference by construction, so for them the check
+    cannot fail. A mismatch raises :class:`ScanTimeReferenceMismatch`, and the caller drops the whole sample, not
+    only its radar.
     """
     group = RADAR_ITEMS_PER_SENSOR if keep_control else 1
     if len(front_items) != group:
         raise ValueError(f"surround needs the front's {group} radar items, got {len(front_items)}")
+    if front_scan_seconds is not None:
+        if first_camera_frame_id is None:
+            raise ValueError("front_scan_seconds needs first_camera_frame_id, the reference every radar is timed from")
+        check_scan_seconds_reference(FRONT_SENSOR_NAME, front_scan_seconds, front_frame_ids, first_camera_frame_id)
+        for clip in clips:
+            check_scan_seconds_reference(clip.name, clip.scan_seconds, clip.frame_ids, first_camera_frame_id)
     items = list(front_items)
     model_rows = [front_ambiguity.clone() for _ in range(group)]
-    second_rows: list[torch.Tensor | None] = [None] * group  # the front keeps its grid placement
+    # The front's measured times under radar_scan_time_positions; None otherwise (it keeps its grid placement).
+    second_rows: list[torch.Tensor | None] = [
+        None if front_scan_seconds is None else front_scan_seconds.clone() for _ in range(group)
+    ]
     true_rows = [front_ambiguity.clone() for _ in range(group)]
     front_ids = front_frame_ids.to(dtype=torch.float32)
     id_rows = [front_ids.clone() for _ in range(group)]

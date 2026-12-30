@@ -63,7 +63,11 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
-import wandb
+
+try:
+    import wandb
+except ImportError:
+    wandb = None  # type: ignore[assignment]
 from torch import Tensor
 
 from cosmos_framework.callbacks.every_n import EveryN

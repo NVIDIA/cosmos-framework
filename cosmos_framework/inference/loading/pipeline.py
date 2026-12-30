@@ -53,6 +53,7 @@ def load_mot_inference(
     dp_shard_size: int = 1,
     cp_size: int = 1,
     cfgp_size: int = 1,
+    ep_size: int = 1,
     fsdp_separate_reasoner_mlp: bool = False,
     cpu_offload: bool = False,
     include_visual: bool = False,
@@ -63,6 +64,7 @@ def load_mot_inference(
     model_resolution: str | None = None,
     compile_config: CompileConfig | None = None,
     attention_io_layout: str | None = None,
+    moe_backend: str | None = None,
 ) -> Any:
     """Load a published snapshot in the original order and bind it to the common pipeline executor."""
     from cosmos_framework.inference.config.hf import pipeline_config_from_hf
@@ -89,6 +91,7 @@ def load_mot_inference(
         include_visual=include_visual,
         vae_load_balance_group_size=1 if separate_vae_gpu else cp_size * cfgp_size,
     )
+    config.parallelism.expert_parallel_shard_degree = ep_size
     if cpu_offload:
         config.parallelism.inference_cpu_initialization = True
     codec_options = {}
@@ -102,13 +105,15 @@ def load_mot_inference(
             "sample_aspect_ratio": sample_aspect_ratio,
             "model_resolution": model_resolution,
         }
+    if moe_backend is not None:
+        codec_options["moe_backend"] = moe_backend
     if compile_config is not None:
         config.compile = apply_triton_ptxas_compile_fallback(compile_config, device=device)
     if attention_io_layout is not None:
         # legacy: packages/cosmos3/cosmos3/model.py:Cosmos3OmniModel.from_pretrained_dcp -- the setup's layout, on the
         # config (the published metadata resolves to the config default otherwise).
         config.attention_io_layout = attention_io_layout
-    executor = _executor_builder(config)(
+    executor = _executor_builder(config, device=device)(
         snapshot,
         component_loader=partial(
             _load_components,
@@ -117,6 +122,7 @@ def load_mot_inference(
             dp_shard_size=dp_shard_size,
             cp_size=cp_size,
             cfgp_size=cfgp_size,
+            ep_size=ep_size,
             **codec_options,
         ),
         config=config,
@@ -142,11 +148,13 @@ def _load_components(
     dp_shard_size: int = 1,
     cp_size: int = 1,
     cfgp_size: int = 1,
+    ep_size: int = 1,
     vision_codec: VisionCodecOptions | None = None,
     output_dir: Path | None = None,
     sample_resolution: str | None = None,
     sample_aspect_ratio: str | None = None,
     model_resolution: str | None = None,
+    moe_backend: str | None = None,
 ) -> LoadedPipelineComponents:
     from transformers import AutoTokenizer
 
@@ -168,7 +176,9 @@ def _load_components(
         dp_shard_size=dp_shard_size,
         cp_size=cp_size,
         cfgp_size=cfgp_size,
+        ep_size=ep_size,
         pipeline_config=pipeline_config,
+        moe_backend=moe_backend,
     )
     # legacy: projects/cosmos3/cosmos3/tokenizers/wan2pt2_vae_4x16x16.py:Wan2pt2VAEInterface
     # The temporal bucketing policy comes from the published settings (the root's embedded block, else the
@@ -282,7 +292,7 @@ INTERACTIVE_MANIFEST_ABSENT = (
 )
 
 
-def _executor_builder(config: Any) -> Callable[..., Any]:
+def _executor_builder(config: Any, *, device: str | torch.device | None = None) -> Callable[..., Any]:
     """The canonical composer, or the Interactive leaf's for a causal snapshot (RF-032-4 T4 block 1 S3)."""
     if not getattr(config, "video_temporal_causal", False):
         return build_mot_executor_from_hf
@@ -290,7 +300,7 @@ def _executor_builder(config: Any) -> Callable[..., Any]:
         manifest = importlib.import_module(INTERACTIVE_INFERENCE_MANIFEST)
     except ModuleNotFoundError as exc:  # the released package ships no Interactive leaf
         raise ValueError(INTERACTIVE_MANIFEST_ABSENT) from exc
-    return manifest.build_interactive_executor_from_hf
+    return partial(manifest.build_interactive_executor_from_hf, device=device)
 
 
 def install_loaded_post_saturation_mode(executor: Any) -> None:

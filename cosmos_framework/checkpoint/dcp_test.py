@@ -134,6 +134,30 @@ def _resume_checkpointer(save_dirname: str) -> dcp_module.DistributedCheckpointe
 
 
 @pytest.mark.L0
+@pytest.mark.CPU
+def test_latest_checkpoint_update_preserves_previous_pointer_on_failure(tmp_path: Path) -> None:
+    checkpointer = _resume_checkpointer(str(tmp_path / "checkpoints"))
+    pointer = Path(checkpointer.save_dirname) / "latest_checkpoint.txt"
+    checkpointer._write_latest_checkpoint_file("iter_000000010")
+
+    def interrupted_replace(source: str, destination: str) -> None:
+        assert Path(source).parent == pointer.parent
+        assert Path(source).read_text() == "iter_000000020\n"
+        assert destination == str(pointer)
+        assert checkpointer.latest_checkpoint_name() == "iter_000000010"
+        raise OSError("Interrupted before pointer replacement")
+
+    with mock.patch.object(dcp_module.os, "replace", side_effect=interrupted_replace):
+        with pytest.raises(OSError, match="Interrupted before pointer replacement"):
+            checkpointer._write_latest_checkpoint_file("iter_000000020")
+
+    assert checkpointer.latest_checkpoint_name() == "iter_000000010"
+    checkpointer._write_latest_checkpoint_file("iter_000000020")
+    assert checkpointer.latest_checkpoint_name() == "iter_000000020"
+    assert list(pointer.parent.iterdir()) == [pointer]
+
+
+@pytest.mark.L0
 def test_ssd_worker_repeated_saves_and_failure_do_not_corrupt_latest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -358,6 +382,7 @@ class TestResumeFromCompleteCheckpoint:
         monkeypatch.setattr(dcp_module.distributed, "is_rank0", lambda: True)
         monkeypatch.setattr(dcp_module.dist, "is_initialized", lambda: True)
         monkeypatch.setattr(dcp_module.dist, "barrier", lambda: order.append("barrier"))
+        monkeypatch.setattr(dcp_module.dist, "get_backend", lambda: "gloo")
         monkeypatch.setattr(dcp_module.dist, "get_world_size", lambda: 2)
         # The wait for the saving marker is the cross-rank agreement on its outcome; no rank fails here.
         monkeypatch.setattr(dcp_module.dist, "all_reduce", lambda *args, **kwargs: order.append("agree"))
@@ -809,3 +834,72 @@ def test_checkpoint_overlap_restores_data_position_before_loading_weights(
     assert events == (
         ["cursor", "trainer", "prefetch:128", "model", "optim", "scheduler"] if resume else ["prefetch:0"]
     )
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize(("backend", "expected_device"), [("gloo", "cpu"), ("nccl", 2)])
+@pytest.mark.parametrize(("local_failed", "peer_failed"), [(False, False), (True, False), (False, True)])
+def test_save_failure_flag_uses_collective_backend(
+    backend: str,
+    expected_device: str | int,
+    local_failed: bool,
+    peer_failed: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Gloo CPU writer must not allocate a flag on its nearly-full training GPU."""
+    monkeypatch.setattr(dcp_module.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dcp_module.dist, "get_backend", lambda: backend)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    devices: list[str | int] = []
+    tensor = torch.tensor
+
+    def current_device() -> int:
+        assert backend == "nccl", "Gloo checkpoint agreement must stay on CPU"
+        return 2
+
+    def make_flag(value: int, *, device: str | int) -> torch.Tensor:
+        devices.append(device)
+        return tensor(value, device="cpu")
+
+    def agree(flag: torch.Tensor, *, op: object) -> None:
+        assert op == dcp_module.dist.ReduceOp.MAX
+        assert flag.item() == int(local_failed)
+        flag.fill_(int(local_failed or peer_failed))
+
+    monkeypatch.setattr(torch.cuda, "current_device", current_device)
+    monkeypatch.setattr(torch, "tensor", make_flag)
+    monkeypatch.setattr(dcp_module.dist, "all_reduce", agree)
+    error = ValueError("injected local storage error") if local_failed else None
+    if local_failed or peer_failed:
+        with pytest.raises(RuntimeError, match="saving marker failed") as caught:
+            dcp_module.DistributedCheckpointer._raise_if_any_rank_failed(error, "saving marker")
+        assert caught.value.__cause__ is error
+    else:
+        dcp_module.DistributedCheckpointer._raise_if_any_rank_failed(None, "saving marker")
+    assert devices == [expected_device]
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_cpu_checkpoint_with_visible_gpu_never_opens_cuda_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real DCP filesystem writer must keep staged CPU tensors off the training GPU."""
+    checkpointer = _resume_checkpointer(str(tmp_path))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+
+    def no_cuda(*args: object, **kwargs: object) -> None:
+        raise AssertionError("CPU checkpoint attempted a CUDA device or stream operation")
+
+    for name in ("current_device", "set_device", "current_stream"):
+        monkeypatch.setattr(torch.cuda, name, no_cuda)
+    checkpoint = tmp_path / "iter_000000002"
+    expected = torch.tensor([1.0, 2.0])
+    checkpointer.save_state_dict_worker({"model": ({"weight": expected}, str(checkpoint / "model"))}, checkpoint.name)
+    restored = {"weight": torch.empty(2)}
+    dcp_module.dcp.load(restored, checkpoint_id=checkpoint / "model")
+    torch.testing.assert_close(restored["weight"], expected, rtol=0, atol=0)
+    assert (checkpoint / dcp_module.COMPLETION_MARKER).is_file()
+    assert not (checkpoint / dcp_module.SAVING_MARKER).exists()

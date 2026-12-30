@@ -189,7 +189,7 @@ model:
         - 5
         - 45
         z_dim: 128
-      object_store_credential_path_pretrained: credentials/gcp_checkpoint.secret
+      object_store_credential_path_pretrained: credentials/<credential>.secret
       range_projection:
         _target_: cosmos_framework.data.tokenizer.lidar.range_projection.LidarRangeProjectionConfig
         azimuth_end_degrees: -180.0
@@ -384,7 +384,7 @@ model:
     state_t: 300
     strict_regular_checkpoint_loading: true
     student_load_from:
-      credentials: credentials/gcp_checkpoint.secret
+      credentials: credentials/<credential>.secret
       load_path: s3://bucket/cosmos3_interactive/stage2_main_joint_mads_arma1800_20261008/joint_tfdcm_lr2e-6_128n_seed0/checkpoints/iter_000000300/model
     student_update_freq: 6
     teacher_forcing_detach_clean_kv: false
@@ -402,7 +402,7 @@ model:
     teacher_forcing_transfer_control_dropout_rate: 0.0
     teacher_guidance: 1.5
     teacher_load_from:
-      credentials: credentials/gcp_checkpoint.secret
+      credentials: credentials/<credential>.secret
       load_path: s3://bucket/cosmos3_generator/lidar_ps1_phase2p2/joint_mads1m_caption_mix_tier1_qwen_env_i15000_seed0/checkpoints/iter_000020000/model
     teacher_negative_prompt: '{"subjects": [{"description": "Blurry, poorly defined subjects with inconsistent shapes and unrealistic proportions.", "appearance_details": "Distorted features, visible compression artifacts, muddy textures lacking fine detail, color bleeding between elements, and unnatural skin tones or surface textures that appear artificial or computer-generated.", "relationship": "Subjects appear disconnected from the environment, floating or improperly grounded in the scene without proper occlusion or spatial coherence.", "location": "Subjects are poorly placed within the frame, appearing at awkward positions that violate basic compositional rules.", "relative_size": "Inconsistent scale relationships between subjects and the environment, with objects appearing too large or too small relative to their surroundings.", "orientation": "Unnatural orientations that defy physics and spatial logic.", "pose": "Stiff, mannequin-like poses with unnatural joint angles and impossible
       limb positions that look computer-generated.", "action": "Incoherent motion with visible frame-to-frame discontinuities. Movement appears as a slideshow rather than smooth animation. Limbs and appendages pop between positions without interpolation.", "state_changes": "Visual state transitions are abrupt and jarring. Colors shift without motivation. Surface textures flicker between different materials randomly. Outlines shimmer and vibrate.", "clothing": "Clothing appears painted on with no sense of material weight or drape. Fabric textures are flat and repeat visibly.", "expression": "Frozen, uncanny valley expressions or expressions that change abruptly without natural transition.", "gender": "", "age": "", "skin_tone_and_texture": "Waxy, plastic-looking skin with visible artifacts and inconsistent texture resolution across the frame.", "facial_features": "Asymmetric facial features, extra fingers or limbs, teeth that appear blurry or malformed.", "number_of_subjects": 0, "number_of_arms":
@@ -436,7 +436,7 @@ model:
       - 61
       - 73
       keep_decoder_cache: false
-      object_store_credential_path_pretrained: credentials/gcp_checkpoint.secret
+      object_store_credential_path_pretrained: credentials/<credential>.secret
       spatial_compression_factor: 16
       temporal_compression_factor: 4
       temporal_window: null
@@ -461,7 +461,7 @@ model:
         _type: cosmos_framework.configs.base.defaults.reasoner_schema.PretrainedWeightsConfig
         backbone_path: s3://bucket/cosmos3/pretrained/huggingface/Cosmos-Reason/Cosmos3-Nano-Reasoner-bb9c6f5/
         checkpoint_format: null
-        credentials_path: credentials/gcp_checkpoint.secret
+        credentials_path: credentials/<credential>.secret
         enable_gcs_patch_in_boto3: true
         enabled: false
       qk_norm: false
@@ -488,7 +488,7 @@ model:
         _type: cosmos_framework.configs.base.defaults.reasoner_schema.PretrainedWeightsConfig
         backbone_path: s3://bucket/cosmos3/pretrained/huggingface/Cosmos-Reason/Cosmos3-Nano-Reasoner-bb9c6f5/
         checkpoint_format: null
-        credentials_path: credentials/gcp_checkpoint.secret
+        credentials_path: credentials/<credential>.secret
         enable_gcs_patch_in_boto3: true
         enabled: false
       qk_norm: false
@@ -515,7 +515,7 @@ model:
         _type: cosmos_framework.configs.base.defaults.reasoner_schema.PretrainedWeightsConfig
         backbone_path: s3://bucket/cosmos3/pretrained/huggingface/Cosmos-Reason/Cosmos3-Nano-Reasoner-bb9c6f5/
         checkpoint_format: null
-        credentials_path: credentials/gcp_checkpoint.secret
+        credentials_path: credentials/<credential>.secret
         enable_gcs_patch_in_boto3: true
         enabled: false
       qk_norm: false

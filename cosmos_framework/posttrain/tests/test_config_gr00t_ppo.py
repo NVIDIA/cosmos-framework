@@ -47,16 +47,13 @@ def test_gr00t_rejects_unapproved_wandb_destination(monkeypatch):
     from cosmos_framework.posttrain.configs.gr00t_n1d7_libero_ppo import make_config
 
     monkeypatch.setenv("WANDB_PROJECT", "unapproved_project")
-    config = make_config()
-    assert config.job.wandb_mode == "disabled"
-    config.job.wandb_mode = "online"
     with pytest.raises(ValueError, match="Invalid W&B project"):
-        validate_joint_ppo_config(config, 2)
+        validate_joint_ppo_config(make_config(), 2)
 
 
 def test_shared_config_overrides_and_fixed_partition(tmp_path):
     from cosmos_framework.configs.base.config import load_config
-    from cosmos_framework.utils.lazy_config import instantiate
+    from cosmos_framework.configs.core import instantiate
 
     for split in ("train", "eval"):
         fixed_manifest(split).write(tmp_path / f"{split}.json")

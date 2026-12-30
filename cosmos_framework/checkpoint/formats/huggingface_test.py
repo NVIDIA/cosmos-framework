@@ -11,6 +11,7 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from cosmos_framework.checkpoint.formats.huggingface import (
+    _dtensor_shard_chunk,
     _load_bundled_vision_tower,
     load_nemotron_vision_tower_weights,
     resolve_nemotron_vision_tower_artifact,
@@ -139,6 +140,16 @@ def test_disabled_audio_weight_policy_is_unchanged(monkeypatch: pytest.MonkeyPat
 
     assert captured["skip_patterns"] == []
     assert "optional_missing_patterns" not in captured
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_expert_fsdp_slices_follow_dtensor_shard_for_uneven_rows() -> None:
+    """Expert-FSDP rows need not divide evenly: trailing ranks get shorter or empty ``torch.chunk`` pieces."""
+    tensor = torch.arange(2 * 5 * 3).reshape(2, 5, 3)  # [E_local,H,N]
+    pieces = [_dtensor_shard_chunk(tensor, 4, dim=1, index=rank) for rank in range(4)]
+    assert [piece.shape[1] for piece in pieces] == [2, 2, 1, 0]
+    torch.testing.assert_close(torch.cat(pieces, dim=1), tensor)
 
 
 @pytest.mark.L0

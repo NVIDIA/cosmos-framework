@@ -194,14 +194,13 @@ def make_auto_experiment(stage: int) -> LazyDict:
         causal_training_strategy="teacher_forcing_dcm" if stage == 2 else "teacher_forcing",
         teacher_forcing_detach_clean_kv=False,
         teacher_forcing_frames_per_chunk=3,
-        teacher_forcing_kv_implementation="multiview_maskless_kv",
+        teacher_forcing_kv_implementation="multiview_flex_kv",
         teacher_forcing_replay_policy=dict(
             control_visibility="causal",
             controls_read_strict_past_clean_rgb=True,
             clean_pass_causality="chunk",
             multiview_attention_scope="decomposed",
             decomposed_temporal_window_seconds=0.4,
-            deduplicate_cross_view=True,
         ),
         multiview_attention=dict(
             backend="maskless",

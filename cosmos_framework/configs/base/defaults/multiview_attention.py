@@ -334,6 +334,11 @@ class MultiviewAttentionMaskConfig:
     rather than materializing a token-level mask.
     """
 
+    # A/B use physical Action timestamps; old checkpoints keep their existing mask.
+    action_pattern: Literal["legacy", "cross_view", "own_view"] = attrs.field(
+        default="legacy", validator=attrs.validators.in_(("legacy", "cross_view", "own_view"))
+    )
+
     # Which RGB tokens of its sample an RGB token attends to, independent of whether the
     # query or key is conditioning. Cross-view attention is what lets the rig agree with
     # itself, so the full square is the default; the narrower scopes buy attention that grows

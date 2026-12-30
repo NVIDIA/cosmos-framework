@@ -6,7 +6,7 @@ reaches the Interactive leaf by name only (SPEC T-5, the D-T4-10 discovery patte
 package) refuses with one message. Mock-only: the leaf itself is exercised by runtime/manifests/interactive/mot_inference_test.py."""
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -22,13 +22,14 @@ def test_noncausal_snapshots_keep_the_canonical_composer() -> None:
 
 
 def test_causal_snapshots_reach_the_interactive_leaf_by_name() -> None:
-    leaf = SimpleNamespace(build_interactive_executor_from_hf=object())
+    leaf = SimpleNamespace(build_interactive_executor_from_hf=Mock())
     with patch.object(loading.importlib, "import_module", return_value=leaf) as import_module:
-        builder = loading._executor_builder(SimpleNamespace(video_temporal_causal=True))
+        builder = loading._executor_builder(SimpleNamespace(video_temporal_causal=True), device="cuda:1")
     import_module.assert_called_once_with(
         "cosmos_framework.runtime.manifests.interactive.mot_inference"
     )
-    assert builder is leaf.build_interactive_executor_from_hf
+    builder()
+    leaf.build_interactive_executor_from_hf.assert_called_once_with(device="cuda:1")
     assert (
         loading.INTERACTIVE_INFERENCE_MANIFEST
         == "cosmos_framework.runtime.manifests.interactive.mot_inference"

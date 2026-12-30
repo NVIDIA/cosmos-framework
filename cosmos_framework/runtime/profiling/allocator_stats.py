@@ -13,7 +13,11 @@ from pathlib import Path
 from typing import Any, TextIO
 
 import torch
-import wandb
+
+try:
+    import wandb
+except ImportError:
+    wandb = None  # type: ignore[assignment]
 
 _LOGGER = logging.getLogger(__name__)
 _COUNTERS = ("num_alloc_retries", "num_ooms", "num_sync_all_streams", "num_device_alloc", "num_device_free")
@@ -157,13 +161,21 @@ class AllocatorStats:
             except OSError:
                 _LOGGER.warning("Disabling allocator JSONL output after a write failure", exc_info=True)
                 self._close_file()
-        if status == "complete" and self.rank == 0 and wandb.run is not None and not self._wandb_failed:
+        if (
+            status == "complete"
+            and self.rank == 0
+            and wandb is not None
+            and wandb.run is not None
+            and not self._wandb_failed
+        ):
             self._window.append(record)
             if record["iteration"] % self.wandb_interval == 0:
                 self._log_wandb(record["iteration"])
 
     def _log_wandb(self, iteration: int) -> None:
         """Publish rank-zero window summaries; JSONL retains the other ranks."""
+        if wandb is None:
+            return
         payload: dict[str, int | float] = {"allocator_stats/iteration": iteration}
         payload["allocator_stats/rank0/window_steps"] = len(self._window)
         for key in _COUNTERS:

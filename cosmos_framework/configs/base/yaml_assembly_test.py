@@ -93,8 +93,9 @@ def test_preserves_whole_root_and_all_factory_sources() -> None:
     # executor factory links 40 model.config fields (41 before).
     # Sync 5: the 673ce7641df port adds rectified_flow_training_config.hr_sr_loss_scale, so 41 fields again.
     # Removing MoTExecutorConfig.multiview_action_conditioning (the separate-camera multiview action layout)
-    # leaves 40. Caption auxiliary policy uses executor-owned defaults, not model links.
-    assert len(paths) == 40
+    # leaves 40. The CAM UVA action pieces add MoTExecutorConfig.action_stream_loss and
+    # rectified_flow_training_config.video_terminal_noise_prob / action_terminal_noise_prob, so 43.
+    assert len(paths) == 43
     assert not assembled.executor.config.caption_auxiliary.roi_weighting_enabled
     for path in paths:
         expected = OmegaConf.select(assembled.model.config, path)
@@ -383,8 +384,9 @@ def test_six_delivered_serialized_roots_preserve_fields_and_assembly(
     # executor factory links 40 model.config fields (41 before).
     # Sync 5: the 673ce7641df port adds rectified_flow_training_config.hr_sr_loss_scale, so 41 fields again.
     # Removing MoTExecutorConfig.multiview_action_conditioning (the separate-camera multiview action layout)
-    # leaves 40. Caption auxiliary policy uses executor-owned defaults, not model links.
-    assert len(paths) == 40
+    # leaves 40. The CAM UVA action pieces add MoTExecutorConfig.action_stream_loss and
+    # rectified_flow_training_config.video_terminal_noise_prob / action_terminal_noise_prob, so 43.
+    assert len(paths) == 43
     assert not config.executor.config.caption_auxiliary.roi_weighting_enabled
     for field in paths:
         expected = OmegaConf.select(config.model.config, field)

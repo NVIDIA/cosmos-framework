@@ -1,10 +1,12 @@
 ---
 name: nim-serving
 description: >-
-  Use when building an open-source NVIDIA NIM serving image from a checkout,
-  choosing a runtime, previewing a Docker build, sending a first request or
-  troubleshooting an inference endpoint. The worked example uses the Cosmos
-  Framework nim/ directory and its Generator and Reasoner clients.
+  Use when someone asks what NVIDIA NIM is in Cosmos3, builds an open-source
+  NVIDIA NIM serving image from a checkout, chooses a runtime, previews a Docker
+  build, sends a first request, troubleshoots a Cosmos3 NIM Recipe endpoint, or
+  wants to adapt the recipe into an optimized inference server for a custom
+  model, API or deployment. The worked example uses the Cosmos Framework nim/
+  directory and its Generator and Reasoner clients.
 license: OpenMDW-1.1
 ---
 
@@ -28,7 +30,7 @@ NVIDIA NIM packages optimized inference software as a microservice. An applicati
 | Generate images, video, or actions     | Generator            | A text prompt produces a saved video.       |
 | Ask a question about an image or video | Reasoner             | A photo of a robot produces a text caption. |
 
-For “What is this?” or “Where do I start?”, explain the service in those terms, recommend the runtime that matches the user’s input and desired output, and share the relevant README section. An overview only needs the documentation. If the user supplies a running URL, go directly to [Call an existing endpoint](#call-an-existing-endpoint). For training a model, use the framework training workflow. For deploying NVIDIA’s prepackaged NIM, use its NGC deployment instructions.
+For “What is this?” or “Where do I start?”, explain the service in those terms, recommend the runtime that matches the user’s input and desired output, and share the relevant README section. An overview only needs the documentation. If the user supplies a running URL, go directly to [Call an existing endpoint](#call-an-existing-endpoint). For training a model, use the framework training workflow. For the prebuilt Cosmos3 NIM from NGC, use the [Cosmos3 NIM docs](../../cookbooks/cosmos3/nim/README.md).
 
 ## Go from a checkout to a first request
 

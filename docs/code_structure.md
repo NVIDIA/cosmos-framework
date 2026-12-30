@@ -181,8 +181,8 @@ role implementations in `roles/`, communication in `comm/`, orchestration in
 for post-training features. Start with the [post-training path chooser](post_training/choose_path.md).
 
 `docs/post_training/` contains the Framework path chooser and support matrix.
-`docs/posttrain/` contains synced runtime guides; follow the
-[documentation editing guide](README.md) rather than editing those generated pages locally.
+`docs/posttrain/` contains the runtime guides. Before editing a page, check
+[which repository owns it](README.md#change-a-page).
 The Python runtime is `cosmos_framework/posttrain/`; `post_training/` is a documentation directory.
 
 ## Supporting Directories

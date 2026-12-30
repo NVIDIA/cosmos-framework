@@ -9,8 +9,10 @@ now lives in `grpo.build_trainer`, pinned by `test_grpo_trainer_checkpoint_defau
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -24,6 +26,385 @@ from cosmos_framework.posttrain.config.build import (
     vllm_engine_kwargs,
 )
 from cosmos_framework.posttrain.config.rl import RolloutConfig
+
+
+def _save_draft(directory: Path, names: tuple[str, ...] = ("layers.0.mlp.down_proj.weight",)) -> str:
+    """Write a one-file safetensors draft checkpoint with ``names`` into ``directory``."""
+    import torch
+    from safetensors.torch import save_file
+
+    directory.mkdir(parents=True, exist_ok=True)
+    save_file({name: torch.zeros(2, 2) for name in names}, str(directory / "model.safetensors"))
+    return str(directory)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_rollout_telemetry_preserves_positional_engine_settings() -> None:
+    cfg = RolloutConfig("model", None, None, None, False, 4, True, 0.7)
+    assert cfg.enable_expert_parallel and cfg.gpu_memory_utilization == 0.7
+    assert not cfg.engine_metrics and not cfg.emit_all_engine_metrics
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_single_turn_recipe_writes_the_proxy_and_engine_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cosmos_framework.posttrain.config.grpo_serving import SingleTurnService
+    from cosmos_framework.posttrain.tests.helpers.agent_run_dir import agent_run_dir
+
+    image = "registry.example/posttrain/core@sha256:" + "a" * 64
+    monkeypatch.setenv("POSTTRAIN_CONTAINER_IMAGE", image)
+    recipe = RolloutConfig(name_or_path=str(tmp_path), temperature=0.8, tensor_parallel_size=2)
+    with agent_run_dir() as root:
+        service = SingleTurnService.resolve(
+            recipe, replicas=1, offload_cycle=False, out_dir=str(root), record_routed_experts=True
+        )
+        launch = json.loads(service.path.read_text())
+    assert launch["runtime"]["image"] == image
+    assert launch["proxy"]["sampling"]["temperature"] == 0.8
+    assert launch["runtime"]["tensor_parallel_size"] == 2 and launch["runtime"]["sleep_level"] is None
+    assert service.runtime.return_routed_experts
+    assert "--enable-return-routed-experts" not in service.runtime.engine_arguments
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_single_turn_recipe_forwards_the_speculative_config_to_the_served_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cosmos_framework.posttrain.config.grpo_serving import SingleTurnService
+    from cosmos_framework.posttrain.tests.helpers.agent_run_dir import agent_run_dir
+
+    monkeypatch.setenv("POSTTRAIN_CONTAINER_IMAGE", "registry.example/posttrain/core@sha256:" + "a" * 64)
+    speculative = {"method": "dspark", "model": str(tmp_path / "draft"), "num_speculative_tokens": 7}
+    with agent_run_dir() as root:
+        plain = SingleTurnService.resolve(
+            RolloutConfig(name_or_path=str(tmp_path)), replicas=1, offload_cycle=True, out_dir=str(root)
+        )
+        # Level 1 keeps a host copy of the draft, so the offload cycle is allowed.
+        service = SingleTurnService.resolve(
+            RolloutConfig(name_or_path=str(tmp_path), speculative_config=speculative),
+            replicas=1,
+            offload_cycle=True,
+            out_dir=str(root),
+        )
+    assert "--speculative-config" not in plain.runtime.engine_arguments
+    arguments = list(service.runtime.engine_arguments)
+    assert json.loads(arguments[arguments.index("--speculative-config") + 1]) == speculative
+    assert service.runtime.sleep_level == 1
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize(
+    ("speculative", "sleep_level", "offload_cycle", "refusal"),
+    [
+        pytest.param({"method": "dspark", "model": "DRAFT"}, 2, True, None, id="separate-draft-level2"),
+        pytest.param({"model": "DRAFT"}, 2, True, None, id="inferred-method-separate-draft-level2"),
+        pytest.param({"model": "MOE"}, 2, True, "has routed-expert tensors", id="inferred-method-moe-draft"),
+        pytest.param(
+            {"method": "dspark", "model": "BIN"}, 2, True, "holds no top-level \\*.safetensors", id="bin-only-draft"
+        ),
+        pytest.param({"method": "dspark", "model": "MOE"}, 2, True, "has routed-expert tensors", id="moe-draft"),
+        pytest.param({"method": "dspark", "model": "MOE"}, 1, True, None, id="moe-draft-level1"),
+        pytest.param(
+            {"method": "dspark"}, 2, True, "cannot restore the speculative draft", id="draft-in-target-level2"
+        ),
+        pytest.param(
+            {"method": "dspark", "model": "TARGET"}, 2, True, "cannot restore the speculative draft", id="target-level2"
+        ),
+        pytest.param(
+            {"method": "mtp", "num_speculative_tokens": 1}, 2, True, "cannot restore the speculative draft", id="mtp"
+        ),
+        pytest.param(
+            {"method": "dspark", "model": "MISSING"}, 2, True, "must be a local checkpoint directory", id="no-draft-dir"
+        ),
+        pytest.param({"method": "ngram", "num_speculative_tokens": 3}, 2, True, None, id="ngram-level2"),
+        pytest.param({"method": "dspark"}, 1, True, None, id="draft-in-target-level1"),
+        pytest.param({"method": "dspark"}, 2, False, None, id="no-offload-cycle"),
+    ],
+)
+def test_served_grpo_level2_offload_cycle_accepts_only_a_reloadable_draft_checkpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    speculative: dict[str, Any],
+    sleep_level: int,
+    offload_cycle: bool,
+    refusal: str | None,
+) -> None:
+    """A level-2 sleep discards the draft; served wake reloads only a separate draft checkpoint from disk."""
+    from cosmos_framework.posttrain.config.grpo_serving import SingleTurnService, validate_served_grpo
+    from cosmos_framework.posttrain.config.rl import GRPOConfig
+    from cosmos_framework.posttrain.tests.helpers.agent_run_dir import agent_run_dir
+
+    monkeypatch.setenv("POSTTRAIN_CONTAINER_IMAGE", "registry.example/posttrain/core@sha256:" + "a" * 64)
+    import torch
+
+    (tmp_path / "bin").mkdir()
+    torch.save({"layers.0.mlp.down_proj.weight": torch.zeros(2, 2)}, tmp_path / "bin" / "pytorch_model.bin")
+    paths = {
+        "DRAFT": _save_draft(tmp_path / "draft"),
+        "BIN": str(tmp_path / "bin"),
+        "MOE": _save_draft(tmp_path / "moe", ("model.layers.0.mlp.experts.3.gate_proj.weight",)),
+        "TARGET": str(tmp_path),
+        "MISSING": str(tmp_path / "missing"),
+    }
+    speculative = {key: paths.get(value, value) for key, value in speculative.items()}
+    rollout = RolloutConfig(name_or_path=str(tmp_path), sleep_level=sleep_level, speculative_config=speculative)
+    config = SimpleNamespace(
+        algorithm="grpo",
+        grid=SimpleNamespace(backend="ray", gpu_placement="colocated" if offload_cycle else "separate"),
+    )
+    if refusal is not None:
+        with pytest.raises(ValueError, match=refusal):
+            validate_served_grpo(config, rollout, GRPOConfig())
+        with agent_run_dir() as root, pytest.raises(ValueError, match=refusal):
+            SingleTurnService.resolve(rollout, replicas=1, offload_cycle=offload_cycle, out_dir=str(root))
+        return
+    with agent_run_dir() as root:
+        service = SingleTurnService.resolve(rollout, replicas=1, offload_cycle=offload_cycle, out_dir=str(root))
+    assert "--speculative-config" in service.runtime.engine_arguments
+    assert service.runtime.sleep_level == (sleep_level if offload_cycle else None)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("compilation", [{}, {"cudagraph_mode": "NONE"}], ids=["cuda-graphs", "no-graphs"])
+@pytest.mark.parametrize("method", [None, "draft_model"], ids=["omitted", "explicit-draft-model"])
+def test_rollout_config_guards_a_draft_whose_inferred_method_is_dspark(
+    tmp_path: Path, compilation: dict[str, str], method: str | None
+) -> None:
+    """A speculators-format DSpark draft meets the variable-length guard whether ``method`` is omitted or the
+    ``draft_model`` that vLLM 0.30.0 re-detects as ``dspark``."""
+    draft = _save_draft(tmp_path / "drafter_init")
+    (tmp_path / "drafter_init" / "config.json").write_text(
+        json.dumps({"architectures": ["DSparkDraftModel"], "speculators_model_type": "dspark"})
+    )
+    speculative = {
+        "model": draft,
+        "num_speculative_tokens": 7,
+        "num_speculative_tokens_per_batch_size": [[1, 16, 7], [17, 128, 5]],
+    }
+    if method is not None:
+        speculative["method"] = method
+    kwargs = {"enforce_eager": False, "compilation_config": compilation, "speculative_config": speculative}
+    if not compilation:
+        with pytest.raises(ValueError, match="num_speculative_tokens_per_batch_size with method=dspark"):
+            RolloutConfig(**kwargs)
+        return
+    assert RolloutConfig(**kwargs).speculative_config.get("method") == method
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_served_grpo_refuses_template_adaptive_verification_that_the_typed_checks_never_see(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An empty typed config skips the speculative checks; the template's flag must not reach the engines."""
+    from cosmos_framework.posttrain.config.grpo_serving import SingleTurnService, validate_served_grpo
+    from cosmos_framework.posttrain.config.rl import GRPOConfig
+    from cosmos_framework.posttrain.tests.helpers.agent_run_dir import agent_run_dir
+
+    monkeypatch.setenv("POSTTRAIN_CONTAINER_IMAGE", "registry.example/posttrain/core@sha256:" + "a" * 64)
+    spec = json.dumps({"method": "dspark", "model": "/draft", "enable_adaptive_verification": True})
+    template = tmp_path / "service.json"
+    template.write_text(json.dumps({"runtime": {"engine_arguments": ["--speculative_config", spec]}}))
+    rollout = RolloutConfig(name_or_path=str(tmp_path))
+    rollout.service_config = str(template)
+    config = SimpleNamespace(algorithm="grpo", grid=SimpleNamespace(backend="ray", gpu_placement="separate"))
+    with pytest.raises(ValueError, match="configure speculative decoding with rollout.speculative_config"):
+        validate_served_grpo(config, rollout, GRPOConfig(routing_replay="rollout"))
+    # Other engine arguments, including one that shares the --spec prefix, still pass through.
+    template.write_text(json.dumps({"runtime": {"engine_arguments": ["--specialize-active-lora"]}}))
+    with agent_run_dir() as root:
+        service = SingleTurnService.resolve(rollout, replicas=1, offload_cycle=False, out_dir=str(root))
+    assert "--specialize-active-lora" in service.runtime.engine_arguments
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_served_grpo_resolves_a_relative_draft_path_once_for_preflight_and_engines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Served engines start in the source root, so a relative draft path would name another directory there."""
+    from cosmos_framework.posttrain.config.grpo_serving import SingleTurnService
+    from cosmos_framework.posttrain.roles.rollout.serving.config import speculative_config_argument
+    from cosmos_framework.posttrain.tests.helpers.agent_run_dir import agent_run_dir
+
+    monkeypatch.setenv("POSTTRAIN_CONTAINER_IMAGE", "registry.example/posttrain/core@sha256:" + "a" * 64)
+    draft = Path(_save_draft(tmp_path / "drafts" / "q3"))
+    monkeypatch.chdir(tmp_path)
+    rollout = RolloutConfig(
+        name_or_path=str(tmp_path), sleep_level=2, speculative_config={"method": "dspark", "model": "drafts/q3"}
+    )
+    with agent_run_dir() as root:
+        service = SingleTurnService.resolve(rollout, replicas=1, offload_cycle=True, out_dir=str(root))
+    assert speculative_config_argument(service.runtime.engine_arguments)["model"] == str(draft.resolve())
+    # A relative name that is not a local path is a repository ID: forwarded unchanged (level 1, no reload).
+    hub = RolloutConfig(name_or_path=str(tmp_path), speculative_config={"method": "dspark", "model": "org/draft"})
+    with agent_run_dir() as root:
+        service = SingleTurnService.resolve(hub, replicas=1, offload_cycle=True, out_dir=str(root))
+    assert speculative_config_argument(service.runtime.engine_arguments)["model"] == "org/draft"
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("model", [123, "", ["/draft"]], ids=["int", "empty", "list"])
+def test_rollout_config_refuses_a_draft_model_that_is_not_a_path_string(model: object) -> None:
+    with pytest.raises(TypeError, match="speculative_config.model must be a non-empty string"):
+        RolloutConfig(speculative_config={"method": "dspark", "model": model})
+    assert "model" in RolloutConfig(speculative_config={"method": "mtp", "model": None}).speculative_config
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize(
+    ("adaptive", "routing_replay", "refused"),
+    [
+        pytest.param(True, "rollout", True, id="adaptive-replay"),
+        pytest.param("true", "rollout", True, id="adaptive-string-replay"),
+        pytest.param(True, "off", False, id="adaptive-no-replay"),
+        pytest.param(False, "rollout", False, id="fixed-replay"),
+    ],
+)
+def test_served_grpo_refuses_adaptive_verification_with_rollout_routing_replay(
+    adaptive: object, routing_replay: str, refused: bool
+) -> None:
+    """vLLM 0.30.0's per-accepted-token routed-expert record fails under adaptive verification."""
+    from cosmos_framework.posttrain.config.grpo_serving import _require_rl_compatible_speculation, validate_served_grpo
+    from cosmos_framework.posttrain.config.rl import GRPOConfig
+
+    rollout = RolloutConfig(
+        speculative_config={"method": "dspark", "model": "/draft", "enable_adaptive_verification": adaptive}
+    )
+    rl = SimpleNamespace(routing_replay=routing_replay)
+    if not refused:
+        _require_rl_compatible_speculation(rollout, rl)
+        return
+    with pytest.raises(ValueError, match="enable_adaptive_verification=true cannot run with rl.routing_replay"):
+        _require_rl_compatible_speculation(rollout, rl)
+    config = SimpleNamespace(algorithm="grpo", grid=SimpleNamespace(backend="ray", gpu_placement="separate"))
+    with pytest.raises(ValueError, match="cannot run with rl.routing_replay=rollout"):
+        validate_served_grpo(config, rollout, GRPOConfig(routing_replay="rollout"))
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize(
+    ("method", "enforce_eager", "compilation", "refused"),
+    [
+        pytest.param("dspark", False, {}, True, id="dspark-cuda-graphs"),
+        pytest.param("dspark", False, {"cudagraph_mode": "FULL_DECODE_ONLY"}, True, id="dspark-full-decode-graphs"),
+        pytest.param("dspark", False, {"cudagraph_mode": "NONE"}, False, id="dspark-compiled-without-graphs"),
+        pytest.param("dspark", False, {"cudagraph_mode": "none"}, False, id="dspark-lowercase-none"),
+        pytest.param("dspark", False, {"cudagraph_mode": None}, True, id="dspark-cudagraph-mode-null-is-unset"),
+        pytest.param("dspark", True, {}, False, id="dspark-eager"),
+        pytest.param("eagle", False, {}, False, id="other-method"),
+    ],
+)
+def test_rollout_config_refuses_dspark_batch_size_draft_lengths_under_cuda_graphs(
+    method: str, enforce_eager: bool, compilation: dict[str, str], refused: bool
+) -> None:
+    """DSpark with batch-size-dependent draft lengths crashed served GRPO under CUDA graphs (vLLM 0.30.0)."""
+    speculative = {
+        "method": method,
+        "model": "/draft",
+        "num_speculative_tokens": 7,
+        "num_speculative_tokens_per_batch_size": [[1, 16, 7], [17, 64, 5], [65, 128, 4]],
+    }
+    kwargs = {"enforce_eager": enforce_eager, "compilation_config": compilation, "speculative_config": speculative}
+    if refused:
+        with pytest.raises(ValueError, match="num_speculative_tokens_per_batch_size with method=dspark"):
+            RolloutConfig(**kwargs)
+        return
+    cfg = RolloutConfig(**kwargs)
+    assert cfg.speculative_config["num_speculative_tokens_per_batch_size"][0] == [1, 16, 7]
+
+
+_TEMPLATE_DRAFT = json.dumps({"method": "dspark", "model": "/draft", "num_speculative_tokens": 7})
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize(
+    "engine_arguments",
+    [
+        pytest.param(["--speculative-config", _TEMPLATE_DRAFT], id="speculative-config"),
+        pytest.param([f"--speculative-config={_TEMPLATE_DRAFT}"], id="speculative-config-equals"),
+        pytest.param(["--speculative_config", _TEMPLATE_DRAFT], id="speculative-config-underscore"),
+        pytest.param(["-sc", _TEMPLATE_DRAFT], id="short-flag"),
+        pytest.param(["--speculative-c", _TEMPLATE_DRAFT], id="abbreviated"),
+        pytest.param(["--speculative-config.enable_adaptive_verification", "true"], id="dotted-key"),
+        pytest.param(["--spec-method", "dspark", "--spec-model", "/draft"], id="per-key-flags"),
+        pytest.param(["--spec-tokens=7"], id="spec-tokens"),
+    ],
+)
+def test_served_grpo_refuses_speculative_flags_in_the_service_template(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, engine_arguments: list[str]
+) -> None:
+    """A template flag would reach the engines without the level-2 check that `rollout.speculative_config` gets."""
+    from cosmos_framework.posttrain.config.grpo_serving import SingleTurnService, validate_served_grpo
+    from cosmos_framework.posttrain.config.rl import GRPOConfig, GRPORolloutConfig
+    from cosmos_framework.posttrain.tests.helpers.agent_run_dir import agent_run_dir
+
+    monkeypatch.setenv("POSTTRAIN_CONTAINER_IMAGE", "registry.example/posttrain/core@sha256:" + "a" * 64)
+    template = tmp_path / "service.json"
+    template.write_text(json.dumps({"runtime": {"engine_arguments": engine_arguments}}))
+    # The case that bypassed the guard: colocated offload at level 2 with the draft only in the template.
+    rollout = GRPORolloutConfig(name_or_path=str(tmp_path), sleep_level=2, service_config=str(template))
+    config = SimpleNamespace(algorithm="grpo", grid=SimpleNamespace(backend="ray", gpu_placement="colocated"))
+    with pytest.raises(ValueError, match="configure speculative decoding with rollout.speculative_config"):
+        validate_served_grpo(config, rollout, GRPOConfig())
+    with agent_run_dir() as root, pytest.raises(ValueError, match="rollout.speculative_config"):
+        SingleTurnService.resolve(rollout, replicas=1, offload_cycle=True, out_dir=str(root))
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize(
+    ("engine_arguments", "message"),
+    [
+        pytest.param(None, "must be a list of arguments", id="null"),
+        pytest.param("--enforce-eager", "must be a list of arguments", id="string"),
+        pytest.param([7], "each argument is a nonempty string", id="non-string-item"),
+        pytest.param([""], "each argument is a nonempty string", id="empty-item"),
+    ],
+)
+def test_served_grpo_explains_a_malformed_template_argument_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, engine_arguments: Any, message: str
+) -> None:
+    """The flag scan validates the list first, so a malformed template gets `RuntimeConfig`'s error."""
+    from cosmos_framework.posttrain.config.grpo_serving import SingleTurnService, validate_served_grpo
+    from cosmos_framework.posttrain.config.rl import GRPOConfig, GRPORolloutConfig
+    from cosmos_framework.posttrain.tests.helpers.agent_run_dir import agent_run_dir
+
+    monkeypatch.setenv("POSTTRAIN_CONTAINER_IMAGE", "registry.example/posttrain/core@sha256:" + "a" * 64)
+    template = tmp_path / "service.json"
+    template.write_text(json.dumps({"runtime": {"engine_arguments": engine_arguments}}))
+    rollout = GRPORolloutConfig(name_or_path=str(tmp_path), service_config=str(template))
+    config = SimpleNamespace(algorithm="grpo", grid=SimpleNamespace(backend="ray", gpu_placement="colocated"))
+    with pytest.raises(ValueError, match=rf"runtime\.engine_arguments .*{message}"):
+        validate_served_grpo(config, rollout, GRPOConfig())
+    with agent_run_dir() as root, pytest.raises(ValueError, match=rf"runtime\.engine_arguments .*{message}"):
+        SingleTurnService.resolve(rollout, replicas=1, offload_cycle=False, out_dir=str(root))
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_served_grpo_keeps_template_flags_that_only_share_the_spec_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cosmos_framework.posttrain.config.grpo_serving import SingleTurnService
+    from cosmos_framework.posttrain.config.rl import GRPORolloutConfig
+    from cosmos_framework.posttrain.tests.helpers.agent_run_dir import agent_run_dir
+
+    monkeypatch.setenv("POSTTRAIN_CONTAINER_IMAGE", "registry.example/posttrain/core@sha256:" + "a" * 64)
+    template = tmp_path / "service.json"
+    template.write_text(json.dumps({"runtime": {"engine_arguments": ["--specialize-active-lora"]}}))
+    rollout = GRPORolloutConfig(name_or_path=str(tmp_path), service_config=str(template))
+    with agent_run_dir() as root:
+        service = SingleTurnService.resolve(rollout, replicas=1, offload_cycle=False, out_dir=str(root))
+    assert "--specialize-active-lora" in service.runtime.engine_arguments
 
 
 @pytest.mark.L0
@@ -80,6 +461,41 @@ def test_rollout_config_threads_only_an_explicit_dummy_load_format() -> None:
     assert vllm_engine_kwargs(RolloutConfig(load_format="dummy"))["load_format"] == "dummy"
     with pytest.raises(ValueError, match=r"load_format must be auto\|dummy"):
         RolloutConfig(load_format="safetensors")
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_generic_engine_weight_transfer_requires_compatible_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from cosmos_framework.posttrain.config.build import ppo_vllm_engine_kwargs
+    from cosmos_framework.posttrain.config.config_language_nft import PosttrainLanguageNFTConfig
+    from cosmos_framework.posttrain.config.config_opd import PosttrainOPDConfig
+    from cosmos_framework.posttrain.config.config_ppo import PosttrainPPOConfig
+    from cosmos_framework.posttrain.entrypoints.online_rollout import build_inprocess_rollout
+
+    root_kwargs: dict[str, Any] = dict(
+        model=None, optimizer=None, scheduler=None, dataloader_train=None, dataloader_val=None
+    )
+    cfg = RolloutConfig()
+    assert cfg.weight_transfer_backend is None
+    legacy = _build_with_fake_vllm(monkeypatch, cfg)
+    assert "weight_transfer_config" not in legacy.model.kwargs
+    cfg.weight_transfer_backend = "ipc"
+    assert vllm_engine_kwargs(cfg)["weight_transfer_config"] == {"backend": "ipc"}
+    assert PosttrainOPDConfig(**root_kwargs).rollout.weight_transfer_backend is None
+    assert PosttrainPPOConfig(**root_kwargs).rollout.weight_transfer_backend is None
+    assert PosttrainLanguageNFTConfig(**root_kwargs).rollout.weight_transfer_backend is None
+    for algorithm in ("opd", "language_nft"):
+        with pytest.raises(ValueError, match="IPC|weight_transfer_backend"):
+            build_inprocess_rollout(SimpleNamespace(algorithm=algorithm, rollout=cfg))
+    with pytest.raises(ValueError, match="supported only by the GRPO entrypoint"):
+        ppo_vllm_engine_kwargs(cfg, behavior_top_k=1)
+    # An old engine cannot silently change the explicitly requested backend.
+    with pytest.raises(ValueError, match="configured native vLLM IPC requires the upgraded runtime"):
+        _build_with_fake_vllm(monkeypatch, cfg)
+    with pytest.raises(ValueError, match="weight_transfer_backend"):
+        RolloutConfig(weight_transfer_backend="sharded_rdt")
 
 
 @pytest.mark.L0
@@ -196,8 +612,14 @@ def test_local_hf_config_resolution_does_not_retry_non_os_errors(
     assert sleeps == []
 
 
-def _build_with_fake_vllm(monkeypatch: pytest.MonkeyPatch, cfg: RolloutConfig) -> Any:
-    """Run `build_vllm_rollout` against a recording `vllm.LLM`; the engine kwargs land on `.model.kwargs`."""
+def _build_with_fake_vllm(
+    monkeypatch: pytest.MonkeyPatch, cfg: RolloutConfig, resolved_speculative: object | None = None
+) -> Any:
+    """Run `build_vllm_rollout` against a recording `vllm.LLM`; the engine kwargs land on `.model.kwargs`.
+
+    ``resolved_speculative`` stands in for the engine's resolved ``SpeculativeConfig``; when given, the fake
+    exposes it as ``llm_engine.vllm_config.speculative_config``.
+    """
     import sys
     from types import ModuleType, SimpleNamespace
 
@@ -209,6 +631,13 @@ def _build_with_fake_vllm(monkeypatch: pytest.MonkeyPatch, cfg: RolloutConfig) -
     class _FakeLLM:
         def __init__(self, **kwargs: object) -> None:
             self.kwargs = kwargs
+            self.rpc_calls: list[object] = []
+            if resolved_speculative is not None:
+                self.llm_engine = SimpleNamespace(vllm_config=SimpleNamespace(speculative_config=resolved_speculative))
+
+        def collective_rpc(self, method: object) -> list[int]:
+            self.rpc_calls.append(method)
+            return [1]  # one in-process worker that loaded one tensor
 
     vllm = ModuleType("vllm")
     vllm.LLM = _FakeLLM  # type: ignore[attr-defined]
@@ -229,6 +658,120 @@ def test_build_vllm_rollout_threads_sleep_level(monkeypatch: pytest.MonkeyPatch)
 
     assert rollout._sleep_level == 2
     assert rollout.model.kwargs["enable_sleep_mode"] is True
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_rollout_config_refuses_a_separate_draft_model_under_dummy_load(tmp_path: Path) -> None:
+    """A dummy-built DSpark draft aliases the target's embedding and LM head (measured on G02: 1.7 instead of
+    2.3-2.9 tokens per verifying forward), so a separate draft checkpoint requires the real load format."""
+    with pytest.raises(ValueError, match="needs rollout.load_format=auto"):
+        RolloutConfig(load_format="dummy", speculative_config={"method": "dspark", "model": str(tmp_path)})
+
+    ngram = RolloutConfig(load_format="dummy", speculative_config={"method": "ngram", "num_speculative_tokens": 4})
+    assert vllm_engine_kwargs(ngram)["speculative_config"] == {"method": "ngram", "num_speculative_tokens": 4}
+
+
+def _resolved_speculative(method: str, draft_model: str) -> SimpleNamespace:
+    """The fields of vLLM's resolved ``SpeculativeConfig`` that the rollout reads (bf16, non-MLA draft)."""
+    return SimpleNamespace(
+        method=method,
+        draft_model_config=SimpleNamespace(model=draft_model, quantization=None, use_mla=False),
+        target_model_config=SimpleNamespace(model="/ckpt/target", model_weights=""),
+    )
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_build_vllm_rollout_tracks_a_draft_model_only_when_it_must_be_reloaded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    speculative = {"method": "dspark", "model": _save_draft(tmp_path)}
+    dspark = _resolved_speculative("dspark", str(tmp_path))
+    ngram_cfg = {"method": "ngram", "num_speculative_tokens": 4}
+
+    level1 = _build_with_fake_vllm(monkeypatch, RolloutConfig(speculative_config=speculative), dspark)
+    ngram = _build_with_fake_vllm(
+        monkeypatch, RolloutConfig(sleep_level=2, speculative_config=ngram_cfg), _resolved_speculative("ngram", "ngram")
+    )
+    level2 = _build_with_fake_vllm(monkeypatch, RolloutConfig(sleep_level=2, speculative_config=speculative), dspark)
+
+    assert level1._draft_model_path is None and ngram._draft_model_path is None
+    assert level2._draft_model_path == str(tmp_path)
+    assert level1.model.rpc_calls == ngram.model.rpc_calls == level2.model.rpc_calls == []
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_build_vllm_rollout_reloads_a_draft_vllm_resolved_without_a_configured_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The draft path comes from the engine's resolved config, not from ``speculative_config.model``."""
+    cfg = RolloutConfig(sleep_level=2, speculative_config={"method": "eagle", "num_speculative_tokens": 3})
+
+    rollout = _build_with_fake_vllm(monkeypatch, cfg, _resolved_speculative("eagle", _save_draft(tmp_path)))
+
+    assert rollout._draft_model_path == str(tmp_path)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_build_vllm_rollout_refuses_a_level2_draft_its_reload_cannot_restore(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The in-process path refuses at construction what its first level-2 wake could not reload."""
+    cfg = RolloutConfig(sleep_level=2, speculative_config={"method": "eagle", "num_speculative_tokens": 3})
+    with pytest.raises(ValueError, match="holds no top-level"):
+        _build_with_fake_vllm(monkeypatch, cfg, _resolved_speculative("eagle", str(tmp_path)))
+    moe = _save_draft(tmp_path / "moe", ("model.layers.0.block_sparse_moe.experts.0.w1.weight",))
+    with pytest.raises(ValueError, match="has routed-expert tensors"):
+        _build_with_fake_vllm(monkeypatch, cfg, _resolved_speculative("eagle", moe))
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_build_vllm_rollout_refuses_a_draft_inside_the_target_checkpoint_at_level2(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """vLLM resolves ``mtp`` without ``model`` to the target's checkpoint; level 2 would discard that draft."""
+    mtp = {"method": "mtp", "num_speculative_tokens": 1}
+
+    with pytest.raises(ValueError, match="uses draft weights from the target checkpoint"):
+        _build_with_fake_vllm(
+            monkeypatch,
+            RolloutConfig(sleep_level=2, speculative_config=mtp),
+            _resolved_speculative("mtp", "/ckpt/target"),
+        )
+    level1 = _build_with_fake_vllm(
+        monkeypatch, RolloutConfig(speculative_config=mtp), _resolved_speculative("mtp", "/ckpt/target")
+    )
+    assert level1._draft_model_path is None
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_build_vllm_rollout_refuses_a_level2_draft_when_the_engine_cannot_resolve_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg = RolloutConfig(sleep_level=2, speculative_config={"method": "dspark", "model": str(tmp_path)})
+
+    with pytest.raises(ValueError, match="exposes no llm_engine.vllm_config"):
+        _build_with_fake_vllm(monkeypatch, cfg)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_build_vllm_rollout_refuses_a_reloaded_draft_model_that_is_not_a_local_directory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    speculative = {"method": "dspark", "model": "some-org/some-draft"}
+
+    with pytest.raises(ValueError, match="must be a local checkpoint directory"):
+        _build_with_fake_vllm(
+            monkeypatch,
+            RolloutConfig(sleep_level=2, speculative_config=speculative),
+            _resolved_speculative("dspark", "some-org/some-draft"),
+        )
 
 
 @pytest.mark.L0
@@ -497,9 +1040,36 @@ def test_engine_kwargs_omit_performance_knobs_by_default() -> None:
     kw = vllm_engine_kwargs(RolloutConfig())
 
     assert RolloutConfig().compilation_config == {}
+    assert RolloutConfig().speculative_config == {}
     assert "compilation_config" not in vllm_engine_kwargs(RolloutConfig(compilation_config={}))
-    for key in ("compilation_config", "async_scheduling", "max_num_seqs", "kv_cache_memory_bytes"):
+    for key in (
+        "compilation_config",
+        "speculative_config",
+        "async_scheduling",
+        "max_num_seqs",
+        "kv_cache_memory_bytes",
+    ):
         assert key not in kw
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_engine_kwargs_forward_a_materialized_copy_of_the_speculative_config() -> None:
+    authored = OmegaConf.create(
+        {"method": "dspark", "model": "/drafts/q3", "num_speculative_tokens": 7, "enable_adaptive_verification": True}
+    )
+
+    cfg = RolloutConfig(speculative_config=authored)
+    kw = vllm_engine_kwargs(cfg)
+
+    assert type(cfg.speculative_config) is dict
+    assert kw["speculative_config"] == {
+        "method": "dspark",
+        "model": "/drafts/q3",
+        "num_speculative_tokens": 7,
+        "enable_adaptive_verification": True,
+    }
+    assert kw["speculative_config"] is not cfg.speculative_config
 
 
 @pytest.mark.L0
@@ -573,6 +1143,8 @@ def test_compilation_config_takes_a_hydra_dict_override() -> None:
     ("overrides", "error"),
     [
         pytest.param({"enforce_eager": False, "compilation_config": [("mode", 0)]}, TypeError, id="compilation-list"),
+        pytest.param({"speculative_config": [("method", "ngram")]}, TypeError, id="speculative-list"),
+        pytest.param({"speculative_config": {1: "ngram"}}, TypeError, id="speculative-int-key"),
         pytest.param({"async_scheduling": 1}, TypeError, id="async-scheduling-int"),
         pytest.param({"max_num_seqs": True}, TypeError, id="max-num-seqs-bool"),
         pytest.param({"max_num_seqs": 0}, ValueError, id="max-num-seqs-zero"),
@@ -644,6 +1216,22 @@ def test_hf_sampling_matches_vllm_sampling_for_the_same_config():
     hf, vl = hf_sampling_params(rc), sampling_params(rc)
     assert hf["top_k"] == vl["top_k"] == 20
     assert hf["repetition_penalty"] == vl["repetition_penalty"] == 1.05
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_stop_controls_are_emitted_only_when_set_and_refused_by_hf() -> None:
+    # The vLLM sampling dict feeds the persisted rollout identity; omit unset stop options.
+    assert "stop" not in sampling_params(RolloutConfig())
+    config = OmegaConf.to_object(
+        OmegaConf.structured(RolloutConfig(stop=["</answer>"], include_stop_str_in_output=True))
+    )
+    assert isinstance(config, RolloutConfig)
+    params = sampling_params(config)
+    assert params["stop"] == ["</answer>"] and params["include_stop_str_in_output"] is True
+    # HF `generate` would need a tokenizer-bound stopping criterion this mapping does not own.
+    with pytest.raises(ValueError, match="vLLM rollout only"):
+        hf_sampling_params(config)
 
 
 @pytest.mark.L0
@@ -856,3 +1444,120 @@ def test_limit_mm_per_prompt_is_checked_against_the_built_engines_supported_moda
             engine_config={"model": "m", "limit_mm_per_prompt": {"image": 40}},
         )  # type: ignore[arg-type]
     VLLMRollout(object(), packer=fake_packer, engine_config={"model": "m"})  # type: ignore[arg-type]  # no key -> no check
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_engine_kwargs_thread_an_fp8_kv_cache_only_when_requested() -> None:
+    assert "kv_cache_dtype" not in vllm_engine_kwargs(RolloutConfig())
+    for dtype in ("fp8", "fp8_e4m3"):
+        assert vllm_engine_kwargs(RolloutConfig(kv_cache_dtype=dtype))["kv_cache_dtype"] == dtype
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize(
+    ("overrides", "error", "message"),
+    [
+        ({"kv_cache_dtype": "fp8_e5m2"}, ValueError, "rollout.kv_cache_dtype must be one of"),
+        ({"kv_cache_dtype": "bfloat16"}, ValueError, "rollout.kv_cache_dtype must be one of"),
+        ({"enable_prefix_caching": 1}, TypeError, "rollout.enable_prefix_caching must be a bool"),
+    ],
+)
+def test_rollout_config_rejects_malformed_cache_knobs(
+    overrides: dict[str, Any], error: type[Exception], message: str
+) -> None:
+    with pytest.raises(error, match=message):
+        RolloutConfig(**overrides)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_inprocess_engines_refuse_prefix_caching(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The in-process engine keeps its cache across a weight sync; only the served publication resets it.
+    cfg = RolloutConfig(enable_prefix_caching=True)
+    assert vllm_engine_kwargs(cfg)["enable_prefix_caching"] is False
+    with pytest.raises(ValueError, match="requires the served GRPO rollout"):
+        _build_with_fake_vllm(monkeypatch, cfg)
+    with pytest.raises(ValueError, match="requires the served GRPO rollout"):
+        ppo_vllm_engine_kwargs(cfg, behavior_top_k=8)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("prefix_caching", [False, True])
+def test_single_turn_service_threads_the_cache_knobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefix_caching: bool
+) -> None:
+    from cosmos_framework.posttrain.config.grpo_serving import SingleTurnService
+    from cosmos_framework.posttrain.tests.helpers.agent_run_dir import agent_run_dir
+
+    monkeypatch.setenv("POSTTRAIN_CONTAINER_IMAGE", "registry.example/posttrain/core@sha256:" + "a" * 64)
+    recipe = RolloutConfig(name_or_path=str(tmp_path), kv_cache_dtype="fp8", enable_prefix_caching=prefix_caching)
+    with agent_run_dir() as root:
+        arguments = list(
+            SingleTurnService.resolve(
+                recipe, replicas=1, offload_cycle=False, out_dir=str(root)
+            ).runtime.engine_arguments
+        )
+    assert arguments[arguments.index("--kv-cache-dtype") + 1] == "fp8"
+    chosen = "--enable-prefix-caching" if prefix_caching else "--no-enable-prefix-caching"
+    other = "--no-enable-prefix-caching" if prefix_caching else "--enable-prefix-caching"
+    assert chosen in arguments and other not in arguments
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_single_turn_service_keeps_the_default_engine_arguments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cosmos_framework.posttrain.config.grpo_serving import SingleTurnService
+    from cosmos_framework.posttrain.tests.helpers.agent_run_dir import agent_run_dir
+
+    monkeypatch.setenv("POSTTRAIN_CONTAINER_IMAGE", "registry.example/posttrain/core@sha256:" + "a" * 64)
+    with agent_run_dir() as root:
+        arguments = SingleTurnService.resolve(
+            RolloutConfig(name_or_path=str(tmp_path)), replicas=1, offload_cycle=False, out_dir=str(root)
+        ).runtime.engine_arguments
+    assert "--no-enable-prefix-caching" in arguments and "--kv-cache-dtype" not in arguments
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_single_turn_service_serves_fp8_weights_only_when_requested(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cosmos_framework.posttrain.config.grpo_serving import SingleTurnService
+    from cosmos_framework.posttrain.roles.rollout.vllm_quantization import engine_arguments
+    from cosmos_framework.posttrain.tests.helpers.agent_run_dir import agent_run_dir
+
+    monkeypatch.setenv("POSTTRAIN_CONTAINER_IMAGE", "registry.example/posttrain/core@sha256:" + "a" * 64)
+    served = {}
+    with agent_run_dir() as root:
+        for quantization in ("none", "mxfp8"):
+            recipe = RolloutConfig(name_or_path=str(tmp_path), quantization=quantization)
+            service = SingleTurnService.resolve(recipe, replicas=1, offload_cycle=False, out_dir=str(root))
+            served[quantization] = list(service.runtime.engine_arguments)
+    assert "--quantization" not in served["none"]
+    fp8 = engine_arguments("mxfp8")
+    start = served["mxfp8"].index("--quantization")
+    assert served["mxfp8"][start : start + len(fp8)] == fp8
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_inprocess_engines_refuse_fp8_weights(monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = RolloutConfig(quantization="fp8_per_channel")
+    assert "quantization" not in vllm_engine_kwargs(cfg)
+    with pytest.raises(ValueError, match="rollout.quantization requires the served GRPO rollout"):
+        _build_with_fake_vllm(monkeypatch, cfg)
+    with pytest.raises(ValueError, match="rollout.quantization requires the served GRPO rollout"):
+        ppo_vllm_engine_kwargs(cfg, behavior_top_k=8)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("value", ["fp8", "FP8", "int8", "mxfp4", None])
+def test_rollout_config_rejects_an_unknown_quantization(value: Any) -> None:
+    with pytest.raises(ValueError, match="rollout.quantization must be one of"):
+        RolloutConfig(quantization=value)

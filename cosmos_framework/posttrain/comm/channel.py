@@ -1,6 +1,5 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-
 """Channel + transport.
 
 A channel connects two WG ports. Its semantics are `capacity / staleness / plane`;
@@ -47,6 +46,7 @@ class Channel:
 
     def __len__(self) -> int:
         return len(self._q)
+
 
 
 # TODO(v1+): resolve_transport(payload, placement_relationship, plane, capability)

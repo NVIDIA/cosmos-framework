@@ -754,14 +754,22 @@ must load at startup.
 
 To disable guardrails server-wide (you are responsible for
 [license compliance](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license)),
-add `--no-guardrails` to any `vllm serve` command below:
+add `--no-guardrails` to the `vllm serve` arguments.
+
+**Native launch example.** For Docker, add only `--no-guardrails` to the
+server arguments in the [Docker examples](#option-1-docker-recommended).
+Keep the loopback binding on the host's published port. Binding the server
+to loopback inside the container prevents access through that port.
 
 ```bash
+export COSMOS3_MEDIA_ROOT="${COSMOS3_MEDIA_ROOT:-$PWD/media}"
+mkdir -p "$COSMOS3_MEDIA_ROOT"
 vllm serve nvidia/Cosmos3-Nano \
+  --host 127.0.0.1 \
   --omni \
   --model-class-name Cosmos3OmniDiffusersPipeline \
   --no-guardrails \
-  --allowed-local-media-path / \
+  --allowed-local-media-path "$COSMOS3_MEDIA_ROOT" \
   --port 8000 \
   --init-timeout 1800
 ```
@@ -780,33 +788,52 @@ timeouts, and media mounts. Pull once:
 docker pull vllm/vllm-omni:cosmos3
 ```
 
-Set paths once from the cookbook root (`.agents/skills`); adjust for your checkout and cache location:
+Run these commands in the same Bash session from `.agents/skills`. Use a
+dedicated Hub cache so the container can reuse model files without mounting
+your Hugging Face login directory.
 
 ```bash
-export HF_HOME="${HF_HOME:-$HOME/.cache/huggingface}"
+export COSMOS3_HUB_CACHE="${COSMOS3_HUB_CACHE:-$HOME/.cache/cosmos3/hub}"
+(umask 077 && mkdir -p "$COSMOS3_HUB_CACHE")
 export COSMOS3_WORKDIR="${COSMOS3_WORKDIR:-$(pwd)}"
 export COSMOS3_HOST_PORT="${COSMOS3_HOST_PORT:-8000}"
+COSMOS3_HF_AUTH=()
 ```
 
-The container listens on port 8000; `-p "${COSMOS3_HOST_PORT}:8000"` publishes it
-on the host. Generator notebooks often use `COSMOS3_HOST_PORT=8001` so port 8000
-stays free for a Reasoner server. The Docker commands run from `/workspace`, so
-repo-local paths such as `cookbooks/...` resolve inside the container.
+For gated downloads, including the default guardrail model, export a
+fine-grained `HF_TOKEN` with read access only to the required repositories.
+Opt in to forwarding it by name for the launch. Leave the array empty when
+access is unnecessary, even if your shell already has a token.
+
+```bash
+# Only when the server needs gated downloads
+COSMOS3_HF_AUTH=(-e HF_TOKEN)
+```
+
+Reset `COSMOS3_HF_AUTH=()` before a launch that does not need the token.
+
+The container listens on port 8000. The examples publish that port on the
+host loopback interface only. Generator notebooks often use
+`COSMOS3_HOST_PORT=8001` to leave port 8000 available for a Reasoner server.
+The container sees `$COSMOS3_WORKDIR/cookbooks/cosmos3` at
+`/workspace/cookbooks/cosmos3`.
 
 **Cosmos3-Nano** (single GPU):
 
 ```bash
 docker run --runtime nvidia --gpus '"device=0"' \
   -e CUDA_DEVICE_ORDER=PCI_BUS_ID \
-  -v "${HF_HOME}:/root/.cache/huggingface" \
+  "${COSMOS3_HF_AUTH[@]}" \
+  -e HF_HUB_CACHE=/model-cache/hub \
+  -v "${COSMOS3_HUB_CACHE}:/model-cache/hub" \
   -v "${COSMOS3_WORKDIR}:/workspace" \
-  -p "${COSMOS3_HOST_PORT}:8000" --ipc=host \
+  -p "127.0.0.1:${COSMOS3_HOST_PORT}:8000" --ipc=host \
   -w /workspace \
   vllm/vllm-omni:cosmos3 \
   vllm serve nvidia/Cosmos3-Nano \
     --omni \
     --model-class-name Cosmos3OmniDiffusersPipeline \
-    --allowed-local-media-path / \
+    --allowed-local-media-path /workspace/cookbooks/cosmos3 \
     --port 8000 \
     --init-timeout 1800
 ```
@@ -815,15 +842,17 @@ docker run --runtime nvidia --gpus '"device=0"' \
 
 ```bash
 docker run --runtime nvidia --gpus all \
-  -v "${HF_HOME}:/root/.cache/huggingface" \
+  "${COSMOS3_HF_AUTH[@]}" \
+  -e HF_HUB_CACHE=/model-cache/hub \
+  -v "${COSMOS3_HUB_CACHE}:/model-cache/hub" \
   -v "${COSMOS3_WORKDIR}:/workspace" \
-  -p "${COSMOS3_HOST_PORT}:8000" --ipc=host \
+  -p "127.0.0.1:${COSMOS3_HOST_PORT}:8000" --ipc=host \
   -w /workspace \
   vllm/vllm-omni:cosmos3 \
   vllm serve nvidia/Cosmos3-Super \
     --omni \
     --model-class-name Cosmos3OmniDiffusersPipeline \
-    --allowed-local-media-path / \
+    --allowed-local-media-path /workspace/cookbooks/cosmos3 \
     --tensor-parallel-size 4 \
     --enable-layerwise-offload \
     --port 8000 \
@@ -834,14 +863,16 @@ docker run --runtime nvidia --gpus all \
 
 ```bash
 docker run --runtime nvidia --gpus all \
-  -v "${HF_HOME}:/root/.cache/huggingface" \
+  "${COSMOS3_HF_AUTH[@]}" \
+  -e HF_HUB_CACHE=/model-cache/hub \
+  -v "${COSMOS3_HUB_CACHE}:/model-cache/hub" \
   -v "${COSMOS3_WORKDIR}:/workspace" \
-  -p "${COSMOS3_HOST_PORT}:8000" --ipc=host \
+  -p "127.0.0.1:${COSMOS3_HOST_PORT}:8000" --ipc=host \
   vllm/vllm-omni:cosmos3 \
   vllm serve nvidia/Cosmos3-Edge \
     --omni \
     --model-class-name Cosmos3OmniDiffusersPipeline \
-    --allowed-local-media-path / \
+    --allowed-local-media-path /workspace/cookbooks/cosmos3 \
     --port 8000 \
     --init-timeout 1800
 ```
@@ -850,14 +881,16 @@ docker run --runtime nvidia --gpus all \
 
 ```bash
 docker run --runtime nvidia --gpus all \
-  -v "${HF_HOME}:/root/.cache/huggingface" \
+  "${COSMOS3_HF_AUTH[@]}" \
+  -e HF_HUB_CACHE=/model-cache/hub \
+  -v "${COSMOS3_HUB_CACHE}:/model-cache/hub" \
   -v "${COSMOS3_WORKDIR}:/workspace" \
-  -p "${COSMOS3_HOST_PORT}:8000" --ipc=host \
+  -p "127.0.0.1:${COSMOS3_HOST_PORT}:8000" --ipc=host \
   vllm/vllm-omni:cosmos3 \
   vllm serve nvidia/Cosmos3-Super-Text2Image-4Step \
     --omni \
     --model-class-name Cosmos3OmniDiffusersPipeline \
-    --allowed-local-media-path / \
+    --allowed-local-media-path /workspace/cookbooks/cosmos3 \
     --tensor-parallel-size 4 \
     --enable-layerwise-offload \
     --port 8000 \
@@ -868,23 +901,25 @@ docker run --runtime nvidia --gpus all \
 
 ```bash
 docker run --runtime nvidia --gpus all \
-  -v "${HF_HOME}:/root/.cache/huggingface" \
+  "${COSMOS3_HF_AUTH[@]}" \
+  -e HF_HUB_CACHE=/model-cache/hub \
+  -v "${COSMOS3_HUB_CACHE}:/model-cache/hub" \
   -v "${COSMOS3_WORKDIR}:/workspace" \
-  -p "${COSMOS3_HOST_PORT}:8000" --ipc=host \
+  -p "127.0.0.1:${COSMOS3_HOST_PORT}:8000" --ipc=host \
   vllm/vllm-omni:cosmos3 \
   vllm serve nvidia/Cosmos3-Super-Image2Video-4Step \
     --omni \
     --model-class-name Cosmos3OmniDiffusersPipeline \
-    --allowed-local-media-path / \
+    --allowed-local-media-path /workspace/cookbooks/cosmos3 \
     --tensor-parallel-size 4 \
     --enable-layerwise-offload \
     --port 8000 \
     --init-timeout 1800
 ```
 
-Mount any directory that holds local media or action JSON files referenced in
-requests. Set `--allowed-local-media-path /` (as above) when the whole container
-filesystem should be readable.
+Use container paths under `/workspace/cookbooks/cosmos3` for local media and
+action JSON files. For external inputs, mount a dedicated directory read-only
+and set `--allowed-local-media-path` to that mount point.
 
 vLLM-Omni prints `Application startup complete.` when the API is ready.
 
@@ -907,14 +942,18 @@ uv pip install --torch-backend=cu130 \
 #   "vllm-omni @ git+https://github.com/vllm-project/vllm-omni.git@main"
 ```
 
-Run the same `vllm serve` arguments as in the Docker commands above, directly on
-the host (no `docker run` wrapper):
+Place only the files the server should read under `COSMOS3_MEDIA_ROOT`. Use
+absolute paths inside that directory in local media requests. Keep the service
+on loopback unless an authenticated gateway restricts access.
 
 ```bash
+export COSMOS3_MEDIA_ROOT="${COSMOS3_MEDIA_ROOT:-$PWD/media}"
+mkdir -p "$COSMOS3_MEDIA_ROOT"
 vllm serve nvidia/Cosmos3-Nano \
+  --host 127.0.0.1 \
   --omni \
   --model-class-name Cosmos3OmniDiffusersPipeline \
-  --allowed-local-media-path / \
+  --allowed-local-media-path "$COSMOS3_MEDIA_ROOT" \
   --port 8000 \
   --init-timeout 1800
 ```
@@ -959,13 +998,13 @@ container, chosen at launch with `NIM_MODEL_TYPE`:
 - **Reasoner** — OpenAI-compatible image and video understanding through Chat
   Completions and the Responses API.
 
-Start the Nano Generator runtime:
+Start the Nano Generator runtime with the `NGC_API_KEY` set above. If the
+container runs under a different UID, follow the [cache access instructions](nim/deployment.md#prepare-the-model-cache)
+before starting it.
 
 ```bash
-export NGC_API_KEY=<your_key>
-export LOCAL_NIM_CACHE="${LOCAL_NIM_CACHE:-$HOME/.cache/nim}"
-mkdir -p "$LOCAL_NIM_CACHE"
-chmod -R 777 "$LOCAL_NIM_CACHE" 2>/dev/null || true
+export LOCAL_NIM_CACHE="${LOCAL_NIM_CACHE:-$HOME/.cache/nim/cosmos3}"
+(umask 077 && mkdir -p "$LOCAL_NIM_CACHE")
 
 docker run -d --name cosmos3-generator \
   --gpus '"device=0"' \
@@ -973,7 +1012,7 @@ docker run -d --name cosmos3-generator \
   --ulimit memlock=-1 \
   --ulimit stack=67108864 \
   --ulimit nofile=65536:65536 \
-  -p 8000:8000 \
+  -p 127.0.0.1:8000:8000 \
   -e NGC_API_KEY \
   -e NIM_MODEL_TYPE=generator \
   -e NIM_MODEL_VARIANT=nano \

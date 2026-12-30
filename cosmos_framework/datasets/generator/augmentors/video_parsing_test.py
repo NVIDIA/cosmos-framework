@@ -176,6 +176,83 @@ def test_stride_config_validation_rejects_bad_input(bad: dict[int, float]) -> No
         _make(OmegaConf.create({str(k): v for k, v in bad.items()}))
 
 
+def _make_fitted(max_num_frames: int) -> VideoParsingChunkedFrames:
+    args = dict(_BASE_ARGS)
+    args.update(fit_stride_to_max_num_frames=True, max_num_frames=max_num_frames, min_stride=1, max_stride=3)
+    return VideoParsingChunkedFrames(input_keys=["metas", "video"], output_keys=None, args=args)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize(
+    ("chunk_num_frames", "max_num_frames", "expected_stride"),
+    [
+        (1, 400, 1),
+        (217, 400, 1),
+        (400, 400, 1),
+        (401, 400, 2),
+        (800, 400, 2),
+        (801, 400, 3),
+        (1911, 400, 5),
+        (350, 300, 2),
+        (1911, 300, 7),
+    ],
+)
+def test_fitted_stride_is_the_smallest_that_fits_the_chunk(
+    chunk_num_frames: int, max_num_frames: int, expected_stride: int
+) -> None:
+    augmentor = _make_fitted(max_num_frames)
+    stride = augmentor._chunk_stride(chunk_num_frames)
+    assert stride == expected_stride
+    assert len(range(0, chunk_num_frames, stride)) <= max_num_frames
+    if stride > 1:
+        assert len(range(0, chunk_num_frames, stride - 1)) > max_num_frames
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize(
+    ("start", "stop", "budget", "expected"),
+    [
+        (0, 1000, 400, 333),
+        (400, 651, 400, 249),
+        (80, 480, 400, 397),
+        (7, 308, 300, 149),
+        (9, 12, 300, 1),
+        (7, 304, 300, 297),
+    ],
+)
+def test_fitted_stride_only_trims_the_vae_remainder(start: int, stop: int, budget: int, expected: int) -> None:
+    augmentor = _make_fitted(max_num_frames=budget)
+    decoder = _video_decoder_mock(num_frames=1200, video_fps=30.0, pts_offset_seconds=0.0)
+    data_dict = _video_data(num_frames=1200, video_fps=30.0)
+    data_dict.update(chunk_start_frame=start, chunk_end_frame=stop)
+    augmentor.extract_audio = True
+    with (
+        patch.object(video_parsing, "VideoDecoder", return_value=decoder),
+        patch.object(augmentor, "_extract_audio_chunk", return_value=torch.ones((1, 1))) as extract_audio,
+    ):
+        output = augmentor(data_dict)
+    assert output is not None
+    indices = decoder.get_frames_at.call_args.args[0]
+    stride = augmentor._chunk_stride(stop - start)
+    sampled = list(range(start, stop, stride))
+    assert indices == sampled[:expected]
+    assert 0 <= len(sampled) - len(indices) <= 3
+    assert len(indices) % 4 == 1
+    assert output["video"]["conditioning_fps"] == pytest.approx(30.0 / stride)
+    assert extract_audio.call_args.kwargs["start_seconds"] == pytest.approx(start / 30.0)
+    assert extract_audio.call_args.kwargs["stop_seconds"] == pytest.approx(min(stop, indices[-1] + stride) / 30.0)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_fitted_stride_is_off_by_default() -> None:
+    augmentor = _make(None)
+    assert augmentor.fit_stride_to_max_num_frames is False
+    assert augmentor._chunk_stride(5000) == 2  # _BASE_ARGS pins the sampled stride to 2.
+
+
 @pytest.mark.L0
 @pytest.mark.CPU
 @pytest.mark.parametrize(

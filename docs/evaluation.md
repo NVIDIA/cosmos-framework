@@ -107,3 +107,28 @@ file to distinguish numeric sample names from output indices.
   Predictions at the top level are grouped under `default`. Each `metrics.json` is written to the
   same relative location under `-o`. The vision summary in `metrics_aggregate.json` uses only
   scores written by this run. Older per-sample files can still be present in a reused directory.
+
+### From a Nano training run to a video score
+
+After [exporting the checkpoint](./training.md#export-checkpoint-to-hugging-face-safetensors),
+keep `RUN_DIR` set to the same training run. Set `REQUEST` to a single
+[video request](./inference.md#quick-start) with `name` set to `i2v/sample`
+and `num_outputs` set to `1`. Set `GT_DIR` to the directory containing the
+matching `sample.mp4`. Keep the default [guardrails](./inference.md#guardrails) enabled.
+Use the same resolution and time interval for both clips.
+
+Run the following commands from the repository root with four GPUs.
+Each invocation of `mktemp` creates a clean directory for one comparison.
+
+```bash
+WORK_DIR=$(mktemp -d "$RUN_DIR/eval.XXXXXXXX")
+torchrun --standalone --nproc-per-node=4 -m cosmos_framework.scripts.inference \
+  --parallelism-preset=throughput --checkpoint-path "$RUN_DIR/model" \
+  -i "$REQUEST" -o "$WORK_DIR/predictions" --seed=0 --prompt-upsampling=False
+python -m cosmos_framework.scripts.eval \
+  --checkpoint-path "" --dataset.model-mode vision \
+  --predictions-dir "$WORK_DIR/predictions" --gt-dir "$GT_DIR" -o "$WORK_DIR/scores"
+```
+
+Check `$WORK_DIR/scores/metrics_aggregate.json`. For this single request,
+`i2v.psnr.count` should be 1 and `i2v.psnr.mean` should be finite.

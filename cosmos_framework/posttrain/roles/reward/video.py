@@ -10,14 +10,15 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.parse
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass
 from math import isfinite
 from numbers import Real
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 import numpy as np
 import torch
@@ -32,7 +33,12 @@ from cosmos_framework.posttrain.algorithm.reward import (
     RewardProviderResult,
     RewardProviderSpec,
 )
-from cosmos_framework.posttrain.config.rl import VideoRewardConfig
+from cosmos_framework.posttrain.config.rl import VideoRewardConfig, reward_environment
+from cosmos_framework.posttrain.roles.reward.scheduling import (
+    RequestDeadline,
+    RequestDeadlineExceeded,
+    RequestScheduler,
+)
 from cosmos_framework.posttrain.schema import (
     WFM_CONDITIONING_KEY,
     MetricContribution,
@@ -40,6 +46,7 @@ from cosmos_framework.posttrain.schema import (
     Trajectory,
     WFMConditioningInput,
 )
+from cosmos_framework.posttrain.utils.identity import canonical_config_value
 
 
 class VideoDecoder(Protocol):
@@ -73,10 +80,19 @@ class VideoRewardError(RuntimeError):
     """Stable categorized failure at the decoded-video reward boundary."""
 
     category: VideoRewardFailureCategory
+    # curl's nonzero exit code when the HTTP transport process failed; None for other failures.
+    transport_exit_code: int | None
 
-    def __init__(self, category: VideoRewardFailureCategory, message: str) -> None:
+    def __init__(
+        self,
+        category: VideoRewardFailureCategory,
+        message: str,
+        *,
+        transport_exit_code: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.category = category
+        self.transport_exit_code = transport_exit_code
 
 
 @dataclass(frozen=True)
@@ -98,6 +114,10 @@ class VideoRewardResult:
 
     score: float
     service_id: str
+    # Concurrent clients return request-local counters. Serial enqueue/poll clients
+    # retain their existing client-counter contract when these fields are absent.
+    poll_attempts: int | None = None
+    transport_retries: int | None = None
 
 
 class VideoRewardClient(Protocol):
@@ -157,31 +177,21 @@ def _scrub_private_file(path: Path) -> None:
         pass
 
 
-class HTTPVideoRewardClient:
-    """Hard-bounded client for the deployed DanceGRPO enqueue/pull service.
-
-    Each HTTP operation runs in a separate curl process with both curl's ``--max-time`` and a
-    parent-process timeout. A trickling peer therefore cannot hold a training rank indefinitely.
-    Enqueue is attempted once because the service exposes no idempotency key; only pull retries.
-    """
+class BoundedHTTPRewardClient:
+    """Shared deadline and credential handling for decoded-media HTTP operations."""
 
     def __init__(self, config: VideoRewardConfig) -> None:
         self.config = config
-        self.enqueue_url = os.environ.get("REMOTE_REWARD_ENQUEUE_URL", "").strip()
-        self.fetch_url = os.environ.get("REMOTE_REWARD_FETCH_URL", "").strip()
+        self.endpoints = {
+            name: os.environ.get(name, "").strip()
+            for name in reward_environment(config)
+            if name != "REMOTE_REWARD_TOKEN"
+        }
         self.token = os.environ.get("REMOTE_REWARD_TOKEN", "").strip()
-        missing = [
-            name
-            for name, value in (
-                ("REMOTE_REWARD_ENQUEUE_URL", self.enqueue_url),
-                ("REMOTE_REWARD_FETCH_URL", self.fetch_url),
-                ("REMOTE_REWARD_TOKEN", self.token),
-            )
-            if not value
-        ]
+        missing = [name for name, value in {**self.endpoints, "REMOTE_REWARD_TOKEN": self.token}.items() if not value]
         if missing:
             raise ValueError(f"video reward client needs environment variable(s): {', '.join(missing)}")
-        for name, url in (("enqueue", self.enqueue_url), ("fetch", self.fetch_url)):
+        for name, url in self.endpoints.items():
             parsed = urllib.parse.urlparse(url)
             if parsed.scheme not in ("http", "https") or not parsed.netloc:
                 raise ValueError(f"video reward {name} URL must be absolute HTTP(S), got {url!r}")
@@ -243,7 +253,8 @@ class HTTPVideoRewardClient:
             try:
                 try:
                     completed = subprocess.run(
-                        [self.curl, "--config", str(config_path)],
+                        # Must be first: ambient curlrc retries can silently replay a scoring POST.
+                        [self.curl, "--disable", "--config", str(config_path)],
                         check=False,
                         capture_output=True,
                         timeout=operation_timeout,
@@ -261,11 +272,28 @@ class HTTPVideoRewardClient:
             raise VideoRewardError(
                 category,
                 f"video reward HTTP transport exited {completed.returncode}: {detail or 'no diagnostic'}",
+                transport_exit_code=completed.returncode,
             )
         body, separator, status = completed.stdout.rpartition(b"\n")
         if not separator or len(status) != 3 or not status.isdigit():
             raise VideoRewardError("protocol", "video reward curl response omitted an HTTP status code")
         return _HTTPResponse(status_code=int(status), body=body)
+
+
+class HTTPVideoRewardClient(BoundedHTTPRewardClient):
+    """Hard-bounded client for the deployed DanceGRPO enqueue/pull service.
+
+    Each HTTP operation runs in a separate curl process with both curl's ``--max-time`` and a
+    parent-process timeout. A trickling peer therefore cannot hold a training rank indefinitely.
+    Enqueue is attempted once because the service exposes no idempotency key; only pull retries.
+    """
+
+    def __init__(self, config: VideoRewardConfig) -> None:
+        if config.image_gateway.model:
+            raise ValueError("the enqueue/pull client does not support image_gateway")
+        super().__init__(config)
+        self.enqueue_url = self.endpoints["REMOTE_REWARD_ENQUEUE_URL"]
+        self.fetch_url = self.endpoints["REMOTE_REWARD_FETCH_URL"]
 
     @staticmethod
     def _pending(response: _HTTPResponse, *, service_id: str) -> bool:
@@ -556,15 +584,32 @@ class VideoRewardProvider:
 
     def evaluate(self, trajectory: Trajectory) -> RewardProviderResult:
         started = time.monotonic()
-        deadline = started + self.config.total_deadline_s
         request = self._request(trajectory)
+        return self.evaluate_prepared(request, started=started)
+
+    def evaluate_prepared(
+        self,
+        request: Any,
+        *,
+        started: float,
+        client: VideoRewardClient | None = None,
+    ) -> RewardProviderResult:
+        """Evaluate a CPU request prepared on the model-owning thread.
+
+        The supplied start includes decode time in the existing absolute deadline.
+        Transport-only executors may call this method without touching a GPU model.
+        Concurrent clients must return request-local diagnostics or use isolated clients
+        when polling diagnostics are mutable.
+        """
+        selected_client = self.client if client is None else client
+        deadline = started + self.config.total_deadline_s
         if time.monotonic() >= deadline:
             raise VideoRewardError(
                 "timeout",
                 f"video reward evaluation exceeded its {self.config.total_deadline_s:.3f}s absolute deadline",
             )
         try:
-            result = self.client.score(
+            result = selected_client.score(
                 request,
                 deadline_monotonic=deadline,
             )
@@ -599,15 +644,23 @@ class VideoRewardProvider:
             max=self.config.reward_clip_max,
         )
         transformed = clipped * self.config.scale  # []
+        if self.config.image_gateway.model and self.config.image_gateway.score_divisor != 1.0:
+            # Preserve the source scorer's fp32 division, not multiplication by
+            # a rounded reciprocal before population-standard-deviation scaling.
+            transformed = transformed / self.config.image_gateway.score_divisor  # []
         if not bool(torch.isfinite(transformed)):
             raise VideoRewardError("nonfinite", "video reward clipping/scaling produced a non-finite value")
+        counters: dict[str, int] = {}
         for name in ("poll_attempts", "transport_retries"):
-            value = getattr(self.client, name, None)
+            value = getattr(result, name)
+            if value is None:
+                value = getattr(selected_client, name, None)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise VideoRewardError(
                     "protocol",
                     f"video reward client {name} must be a non-negative integer, got {value!r}",
                 )
+            counters[name] = value
         clipped_count = int(bool(raw != clipped))
         elapsed = time.monotonic() - started
         return RewardProviderResult(
@@ -617,8 +670,8 @@ class VideoRewardProvider:
                 "raw_score": MetricContribution.weighted_mean(float(raw)),
                 "transformed_score": MetricContribution.weighted_mean(float(transformed)),
                 "clipped_count": MetricContribution.sum(clipped_count),
-                "poll_attempts": MetricContribution.sum(self.client.poll_attempts),
-                "transport_retries": MetricContribution.sum(self.client.transport_retries),
+                "poll_attempts": MetricContribution.sum(counters["poll_attempts"]),
+                "transport_retries": MetricContribution.sum(counters["transport_retries"]),
                 "clip_min": MetricContribution.identical(self.config.reward_clip_min),
                 "clip_max": MetricContribution.identical(self.config.reward_clip_max),
                 "scale": MetricContribution.identical(self.config.scale),
@@ -653,20 +706,66 @@ class _PreparedVideoRewardGroupRequest(RewardGroupRequest):
 class _VideoGroupProvider:
     """Adapt the specialized trajectory decoder to the canonical group result boundary."""
 
-    def __init__(self, provider: VideoRewardProvider) -> None:
+    def __init__(
+        self,
+        provider: VideoRewardProvider,
+        *,
+        client_factory: Callable[[], VideoRewardClient] | None = None,
+    ) -> None:
         self.provider = provider
+        if client_factory is not None and not callable(client_factory):
+            raise TypeError("video reward client_factory must be callable")
+        if provider.config.request_scheduling.max_concurrency > 1 and client_factory is None:
+            raise ValueError("concurrent video reward requires an explicit per-request client_factory")
+        self.client_factory = client_factory
 
     def evaluate(self, request: RewardGroupRequest) -> RewardGroupResult:
         if not isinstance(request, _PreparedVideoRewardGroupRequest):
             raise RewardContractError("decoded-video reward provider requires its prepared trajectory group request")
+        concurrency = self.provider.config.request_scheduling.max_concurrency
+        active_clients: set[int] = set()
+        clients_lock = threading.Lock()
+
+        def prepare(trajectory: Trajectory, deadline: RequestDeadline) -> tuple[VideoRewardRequest, VideoRewardClient]:
+            del deadline  # The scheduler includes actor-thread preparation in the absolute deadline.
+            wire_request = self.provider._request(trajectory)
+            if concurrency == 1:
+                return wire_request, self.provider.client
+            if self.client_factory is None:
+                raise AssertionError("parallel video reward lost its explicit client factory")
+            client = self.client_factory()
+            if not callable(getattr(client, "score", None)):
+                raise TypeError("video reward client_factory must return a scoring client")
+            with clients_lock:
+                if client is self.provider.client or id(client) in active_clients:
+                    raise ValueError("video reward client_factory reused an active or serial client")
+                active_clients.add(id(client))
+            return wire_request, client
+
+        def evaluate(
+            prepared: tuple[VideoRewardRequest, VideoRewardClient], deadline: RequestDeadline
+        ) -> RewardProviderResult:
+            wire_request, client = prepared
+            try:
+                return self.provider.evaluate_prepared(wire_request, started=deadline.started_monotonic, client=client)
+            finally:
+                with clients_lock:
+                    active_clients.discard(id(client))
+
+        try:
+            results = RequestScheduler(concurrency, self.provider.config.total_deadline_s).run(
+                request.trajectories, prepare=prepare, evaluate=evaluate
+            )
+        except RequestDeadlineExceeded as error:
+            raise VideoRewardError("timeout", "video reward request exceeded its absolute deadline") from error
         return RewardGroupResult(
             group_id=request.group_id,
             items=tuple(
                 RewardCandidateResult(
                     trajectory_id=candidate.trajectory_id,
-                    result=self.provider.evaluate(trajectory),
+                    result=result,
                 )
-                for candidate, trajectory in zip(request.candidates, request.trajectories, strict=True)
+                for candidate, result in zip(request.candidates, results, strict=True)
             ),
         )
 
@@ -715,16 +814,38 @@ class _BoundVideoRewardProvider(BoundRewardProvider):
         )
 
 
+# These bound how many remote requests run and whether one fails, not the score it returns, so
+# continuation compatibility excludes them; each run's resolved config still records their values.
+REMOTE_TRANSPORT_IDENTITY_KEYS: tuple[str, ...] = (
+    "connect_timeout_s",
+    "operation_timeout_s",
+    "total_deadline_s",
+    "poll_interval_s",
+    "pull_max_attempts",
+    "request_scheduling",
+)
+
+
+def reward_scoring_identity(provider: BoundRewardProvider) -> dict[str, object]:
+    """Return a bound provider's semantic identity as plain JSON, without its remote transport bounds."""
+    scoring = {
+        key: value for key, value in provider.semantic_identity.items() if key not in REMOTE_TRANSPORT_IDENTITY_KEYS
+    }
+    # The bound identity is deeply frozen; nested entries such as the image gateway are mapping proxies.
+    return canonical_config_value(scoring)
+
+
 def build_video_reward_provider(
     config: VideoRewardConfig,
     client: VideoRewardClient,
     decoder: VideoDecoder,
     *,
     run_id: str,
+    client_factory: Callable[[], VideoRewardClient] | None = None,
 ) -> BoundRewardProvider:
     """Bind the specialized adapter to the canonical catalog result/provenance contract."""
     video_provider = VideoRewardProvider(config, client, decoder, run_id=run_id)
-    group_provider = _VideoGroupProvider(video_provider)
+    group_provider = _VideoGroupProvider(video_provider, client_factory=client_factory)
     spec = RewardProviderSpec(
         factory=lambda: group_provider,
         revision=config.provider_revision,
@@ -744,6 +865,7 @@ def build_video_reward_provider(
             "reward_clip_min": config.reward_clip_min,
             "reward_clip_max": config.reward_clip_max,
             "scale": config.scale,
+            "request_scheduling": asdict(config.request_scheduling),
         },
         is_remote=True,
     )
@@ -753,6 +875,7 @@ def build_video_reward_provider(
 __all__ = [
     "HTTPVideoRewardClient",
     "DECODED_MEDIA_REWARD_DIAGNOSTICS",
+    "REMOTE_TRANSPORT_IDENTITY_KEYS",
     "VIDEO_REWARD_DIAGNOSTICS",
     "VideoRewardClient",
     "VideoRewardConfig",
@@ -761,4 +884,5 @@ __all__ = [
     "VideoRewardRequest",
     "VideoRewardResult",
     "build_video_reward_provider",
+    "reward_scoring_identity",
 ]

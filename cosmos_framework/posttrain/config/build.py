@@ -6,7 +6,8 @@
 building blocks that entries compose:
 
   - `build_backbone(config, world)` — backend dispatch (legacy LazyConfig tree | generic native
-    policy build spec | HF from_pretrained) → the model/capability.
+    policy build spec | HF from_pretrained) → the model/capability; `build_mot_executor` binds the
+    legacy pipeline's executor.
   - `build_optimizer(model, opt_cfg)` — RL-owned optimizer (freeze backbone, train the subset);
     `opt_cfg.name` picks the class and `opt_cfg.impl` the torch kernel.
   - `resolve_precision(config)` — the ONE `rl.*_dtype` → `model_hf.*` fallback chain, splitting
@@ -28,6 +29,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from omegaconf import OmegaConf
+
 from cosmos_framework.posttrain.config.model import (
     HF,
     NATIVE,
@@ -36,8 +39,11 @@ from cosmos_framework.posttrain.config.model import (
     HFModelConfig,
     NativePolicyBuildSpec,
     NativePolicyParallelismConfig,
+    Qwen3VLModelConfig,
 )
 from cosmos_framework.posttrain.config.rl import (
+    AUTOCAST_PRECISION_MODES,
+    DEPRECATED_FUSEDADAM_IMPL,
     OPTIMIZER_NAMES,
     GRPOConfig,
     OPDConfig,
@@ -150,16 +156,20 @@ class DataPackerBuildSpec:
     factory: str = ""
     model_backend: str | None = None
     trust_remote_code: bool = False
+    # Sorted ``(key, value)`` pairs of ``DataPackerConfig.chat_template_kwargs``; a tuple keeps the spec immutable.
+    chat_template_kwargs: tuple[tuple[str, Any], ...] = ()
 
     def build(self) -> "DataPacker":
         """Construct a fresh packer from this shared identity."""
         from cosmos_framework.posttrain.data.packer import init_data_packer_from_factory
 
+        extra = {"chat_template_kwargs": dict(self.chat_template_kwargs)} if self.chat_template_kwargs else {}
         return init_data_packer_from_factory(
             self.model_id,
             self.factory,
             trust_remote_code=self.trust_remote_code,
             model_backend=self.model_backend,
+            **extra,
         )
 
 
@@ -174,6 +184,7 @@ def policy_data_packer_build_spec(
         factory=data_packer_config.factory,
         model_backend=selection.backend,
         trust_remote_code=selection.trust_remote_code,
+        chat_template_kwargs=tuple(sorted(dict(data_packer_config.chat_template_kwargs).items())),
     )
 
 
@@ -249,6 +260,42 @@ def select_policy_backend(config: Any) -> PolicyBackendSelection:
     )
 
 
+def validate_selective_determinism(config: Any, rl: Any) -> None:
+    """Require a policy whose packed attention and optimizer both support the requested mode."""
+    if not getattr(rl, "selective_determinism", False):
+        return
+    raise ValueError("rl.selective_determinism is not supported in the public release")
+
+
+def configure_sequence_packing(config: Any, rl: Any) -> None:
+    """Select packed policy attention in both controller and independently loaded worker configs."""
+    if not getattr(rl, "sequence_packing", False):
+        return
+    selection = select_policy_backend(config)
+    model_config = selection.model_config
+    config_type = OmegaConf.get_type(model_config) if OmegaConf.is_config(model_config) else type(model_config)
+    if selection.backend != NATIVE or config_type is not Qwen3VLModelConfig:
+        raise ValueError("sequence_packing currently requires a native Qwen3-VL policy")
+    model_config.attn_impl = "cosmos"
+
+
+def _lambda_lr(optimizer: Any, lr_lambda: Any) -> Any:
+    """Build a ``LambdaLR`` for one optimizer, or an ``LRSchedulersContainer`` for a multi-optimizer container."""
+    import torch
+
+    members = getattr(optimizer, "optimizers", None)
+    if members is None:
+        return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+    if len(members) == 1:
+        return torch.optim.lr_scheduler.LambdaLR(members[0], lr_lambda)
+    from cosmos_framework.trainer.optimization.optimizer_factory import LRSchedulersContainer
+
+    container = LRSchedulersContainer.__new__(LRSchedulersContainer)
+    container.schedulers = [torch.optim.lr_scheduler.LambdaLR(member, lr_lambda) for member in members]
+    container._configured_base_lrs = [list(scheduler.base_lrs) for scheduler in container.schedulers]
+    return container
+
+
 def build_lr_scheduler(optimizer: Any, opt_cfg: OptimizerConfig):
     """Linear LR warmup for `opt_cfg.warmup_steps`, then constant — cosmos-rl `optm_warmup_steps`.
 
@@ -273,14 +320,12 @@ def build_lr_scheduler(optimizer: Any, opt_cfg: OptimizerConfig):
         opt_cfg: supplies `warmup_steps`.
 
     Returns:
-        A `LambdaLR`, or None when warmup is disabled.
+        A `LambdaLR` (or `LRSchedulersContainer` for a multi-optimizer container), or None when warmup is disabled.
     """
-    import torch
-
     w = int(getattr(opt_cfg, "warmup_steps", 0) or 0)
     if w <= 0:
         return None
-    return torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: min(1.0, (step + 1) / w))
+    return _lambda_lr(optimizer, lambda step: min(1.0, (step + 1) / w))
 
 
 def warmup_cosine_factor(
@@ -309,7 +354,6 @@ def build_warmup_cosine_lr_scheduler(
     """A ``LambdaLR`` over :func:`warmup_cosine_factor`, stepped once per applied optimizer update, with its resume
     identity bound like the WFM schedule. A cycle shorter than the warmup (a 2-step canary of a 1,000-step warmup) is
     legal and stays on the ramp, as the backbone's scheduler does; ``0 < f_start, f_min <= f_max``."""
-    import torch
 
     if isinstance(warmup_steps, bool) or not isinstance(warmup_steps, int) or warmup_steps < 0:
         raise ValueError(f"warmup_steps={warmup_steps!r} must be an integer >= 0")
@@ -318,7 +362,7 @@ def build_warmup_cosine_lr_scheduler(
     for name, value in (("f_start", f_start), ("f_min", f_min), ("f_max", f_max)):
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.0 < float(value) <= float(f_max):
             raise ValueError(f"{name}={value!r} must satisfy 0 < {name} <= f_max={f_max!r}")
-    scheduler = torch.optim.lr_scheduler.LambdaLR(
+    scheduler = _lambda_lr(
         optimizer,
         lambda step: warmup_cosine_factor(
             step, warmup_steps=warmup_steps, cycle_steps=cycle_steps, f_start=f_start, f_min=f_min, f_max=f_max
@@ -363,7 +407,6 @@ def build_sft_lr_scheduler(
 
 def build_wfm_lr_scheduler(optimizer: Any, scheduler_cfg: WFMLRSchedulerConfig) -> Any:
     """Build the pinned Cosmos-RL WFM schedule and bind its exact-resume semantics."""
-    import torch
 
     warmup = int(scheduler_cfg.warm_up_steps)
     cycle = int(scheduler_cfg.cycle_length)
@@ -378,7 +421,7 @@ def build_wfm_lr_scheduler(optimizer: Any, scheduler_cfg: WFMLRSchedulerConfig) 
         progress = max(0.0, (cycle - step) / (cycle - warmup))
         return f_min + (f_max - f_min) * progress
 
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, factor)
+    scheduler = _lambda_lr(optimizer, factor)
     bind_scheduler_resume_identity(
         scheduler,
         {
@@ -526,8 +569,14 @@ def _group_by_decay_and_lr(net: Any, params: list, opt_cfg: OptimizerConfig) -> 
     return groups
 
 
+
+
 def build_optimizer(
-    model: Any, opt_cfg: OptimizerConfig, *, parameter_groups: tuple[OptimizerParameterGroup, ...] | None = None
+    model: Any,
+    opt_cfg: OptimizerConfig,
+    *,
+    parameter_groups: tuple[OptimizerParameterGroup, ...] | None = None,
+    deterministic_reductions: bool = False,
 ) -> Any:
     """RL owns the optimizer: freeze everything except params whose name contains a
     `train_keys` substring, then the optimizer `opt_cfg.name` selects (`OPTIMIZER_NAMES`) over the
@@ -541,13 +590,14 @@ def build_optimizer(
     # over `net.named_parameters()` is correct. Mesh-aware per-bucket optimizers (grouping
     # params by device_mesh) are a follow-up for multi-mesh parallelism (TP/EP).
     net = getattr(model, "net", model)
+    name = getattr(opt_cfg, "name", "adamw")
     # An explicit partition is complete by construction; the train-key and decay-group paths
     # below see already-populated groups (and validated-empty knobs) and leave them alone.
     params: list = [] if parameter_groups is None else _explicit_parameter_groups(net, opt_cfg, parameter_groups)
     if opt_cfg.train_keys:
         keys = tuple(opt_cfg.train_keys)
-        for name, p in net.named_parameters():
-            if any(k in name for k in keys):
+        for param_name, p in net.named_parameters():
+            if any(k in param_name for k in keys):
                 params.append(p)
             else:
                 p.requires_grad_(False)
@@ -587,13 +637,51 @@ def build_optimizer(
                 "weight_decay": 0.0,
             },
         ]
-    name = getattr(opt_cfg, "name", "adamw")
+    if name == "i4_fusedadam":
+        # The recovered PickScore recipe uses the Transformer Engine optimizer
+        # on FP32 LoRA parameters, without an additional master-parameter copy.
+        if any(parameter.dtype != torch.float32 for parameter in net.parameters() if parameter.requires_grad):
+            raise ValueError("i4_fusedadam without master weights requires FP32 trainable parameters")
+        from cosmos_framework.trainer.optimization.fused_adam import FusedAdam as I4FusedAdam
+
+        return I4FusedAdam(
+            params,
+            lr=opt_cfg.lr,
+            weight_decay=opt_cfg.weight_decay,
+            betas=tuple(opt_cfg.betas),
+            eps=opt_cfg.eps,
+            capturable=True,
+            master_weights=False,
+        )
     if name == "fusedadam":
         # fp32 master weights + fp32 moments (bf16-net correctness — see OptimizerConfig
         # docstring). cosmos-rl reference construction: capturable=True, master_weights=True.
-        from cosmos_framework.posttrain.utils.fused_adam import FusedAdam
+        if str(getattr(opt_cfg, "impl", "") or "") == DEPRECATED_FUSEDADAM_IMPL:
+            # The former default, kept for configs that name it: the compatibility and fallback route of existing
+            # jobs until they migrate (its removal is a separate change). Same `master_param` state key as the TE
+            # route, so a checkpoint written by either loads into the other.
+            from cosmos_framework.posttrain.utils.fused_adam import FusedAdam
 
-        return FusedAdam(
+            logger.warning(
+                "OptimizerConfig(name='fusedadam', impl='apex') selects the deprecated apex implementation; the "
+                "default is now the framework's Transformer Engine FusedAdam (impl='te' or unset), which loads this "
+                "run's checkpoints unchanged. Drop impl='apex' when this job next restarts."
+            )
+            return FusedAdam(
+                params,
+                lr=opt_cfg.lr,
+                weight_decay=opt_cfg.weight_decay,
+                betas=tuple(opt_cfg.betas),
+                eps=opt_cfg.eps,
+                capturable=True,
+                master_weights=True,
+                masters_in_state=opt_cfg.checkpoint_master_weights,
+            )
+        # The framework's Transformer Engine implementation (the one its trainer and the Reasoner recipes
+        # use), with the masters checkpointed through its `masters_in_state`.
+        from cosmos_framework.trainer.optimization.fused_adam import FusedAdam as TEFusedAdam
+
+        return TEFusedAdam(
             params,
             lr=opt_cfg.lr,
             weight_decay=opt_cfg.weight_decay,
@@ -601,6 +689,7 @@ def build_optimizer(
             eps=opt_cfg.eps,
             capturable=True,
             master_weights=True,
+            masters_in_state=opt_cfg.checkpoint_master_weights,
         )
     if name == "muon":
         # Reuse the model-stack Muon rather than maintaining a posttrain fork. Its shared
@@ -666,33 +755,86 @@ def refuse_rounding_or_unavailable_optimizer(config: Any, opt_cfg: OptimizerConf
     FSDP master dtype and requires bfloat16 for qwen3_vl_moe); on the HF seat ``resolve_precision(config).master``
     (``rl.master_dtype``, falling back to ``rl.param_dtype`` and then ``model_hf.dtype``). torch ``adamw``
     keeps its moments and the update in the parameter dtype, so below float32 most updates at lr 1e-5 round
-    to zero (84.5 % measured on std-0.02 weights; ``config/rl.py::OptimizerConfig``). ``fusedadam`` (apex)
-    keeps fp32 master weights and moments inside the optimizer but imports apex only when the trainer
-    builds it, so a runtime without apex is refused here, before any model is built.
+    to zero (84.5 % measured on std-0.02 weights; ``config/rl.py::OptimizerConfig``). ``fusedadam`` (the
+    framework's Transformer Engine FusedAdam) keeps fp32 master weights and moments inside the optimizer but
+    imports Transformer Engine only when the trainer builds it, so a runtime without it is refused here,
+    before any model is built.
     """
-    import importlib.util
-
+    validate_selective_determinism(config, getattr(config, "rl", None))
     selection = select_policy_backend(config)
     if selection.backend == "hf":
         storage = str(resolve_precision(config).master)
         seat = "the HF seat (rl.master_dtype, else rl.param_dtype, else model_hf.dtype)"
     elif selection.native_spec is not None:
-        storage = str(getattr(selection.native_spec.model_config, "dtype", "") or "the model dtype")
-        seat = "the native seat (Qwen3VLModelConfig.dtype is the builder's FSDP master dtype)"
+        mc = selection.native_spec.model_config
+        storage = str(getattr(mc, "master_dtype", None) or getattr(mc, "dtype", "") or "the model dtype")
+        seat = "the native seat (model_config.master_dtype, else model_config.dtype)"
     else:
         return
+    _refuse_optimizer_for_storage(storage, seat, opt_cfg)
+
+
+def refuse_rounding_or_unavailable_optimizer_for_parameters(model: Any, opt_cfg: OptimizerConfig, role: str) -> None:
+    """The rule of :func:`refuse_rounding_or_unavailable_optimizer`, judged on the parameters a built ``model`` will
+    train: a worker's last check before :func:`build_optimizer`, which also covers a role whose storage no config-level
+    preflight sees (a native PPO critic). The trained set is :func:`build_optimizer`'s: the parameters whose names
+    carry one of ``opt_cfg.train_keys`` when set, else every parameter with ``requires_grad``."""
+    net = getattr(model, "net", model)
+    keys = tuple(opt_cfg.train_keys or ())
+    trained = [
+        parameter
+        for name, parameter in net.named_parameters()
+        if (any(key in name for key in keys) if keys else parameter.requires_grad)
+    ]
+    if not trained:
+        return  # build_optimizer names an empty trained set itself
+    dtypes = sorted({str(parameter.dtype).removeprefix("torch.") for parameter in trained})
+    _refuse_optimizer_for_storage("+".join(dtypes), f"the {role} role's trained parameters", opt_cfg)
+
+
+def _refuse_optimizer_for_storage(storage: str, seat: str, opt_cfg: OptimizerConfig) -> None:
+    """The one rule of both preflights: torch ``adamw`` needs float32 parameter storage, ``fusedadam`` an importable
+    Transformer Engine (the framework's implementation; ``impl`` "" / "te") or, under the deprecated ``impl="apex"``,
+    an importable apex."""
+    import importlib.util
+
     name = getattr(opt_cfg, "name", "adamw")
     if name == "adamw" and storage != "float32":
         raise ValueError(
             f"OptimizerConfig(name='adamw') with parameter storage in {storage} on {seat} keeps its moments and "
             "update in that dtype, so most updates at lr 1e-5 round to zero; store parameters in float32 "
-            "(rl.master_dtype='float32' on the HF seat) or use OptimizerConfig(name='fusedadam') (apex fp32 master weights)"
+            "(rl.master_dtype='float32' on the HF seat) or use OptimizerConfig(name='fusedadam') (Transformer Engine "
+            "fp32 master weights)"
         )
-    if name == "fusedadam" and importlib.util.find_spec("apex") is None:
+    if name == "fusedadam" and str(getattr(opt_cfg, "impl", "") or "") == DEPRECATED_FUSEDADAM_IMPL:
+        if importlib.util.find_spec("apex") is None:
+            raise ValueError(
+                "OptimizerConfig(name='fusedadam', impl='apex') requires apex (apex.optimizers.FusedAdam) in the "
+                "training runtime and this runtime has no 'apex' module; use a runtime that carries apex, or drop "
+                "impl='apex' for the default Transformer Engine implementation (which loads apex checkpoints)"
+            )
+        return
+    if name == "fusedadam":
+        # The framework's FusedAdam imports the core package and then the Torch bindings (``transformer_engine_torch``,
+        # a separate wheel compiled against the runtime's Torch); a runtime with only the core would fail at build time.
+        # The bindings are importable only once the core package has set itself up, so this mirrors that import order
+        # instead of probing ``find_spec`` (which does not see them before the core is imported).
+        if importlib.util.find_spec("transformer_engine") is None:
+            missing = "'transformer_engine'"
+        else:
+            try:
+                importlib.import_module("transformer_engine")
+                importlib.import_module("transformer_engine_torch")
+            except ImportError as error:
+                missing = f"'transformer_engine_torch' (the Torch bindings; {error})"
+            else:
+                return
         raise ValueError(
-            "OptimizerConfig(name='fusedadam') requires apex (apex.optimizers.FusedAdam) in the training runtime and "
-            "this runtime has no 'apex' module; use a runtime that carries apex (the RL image's /opt/venv/cosmos_rl does) "
-            "or store parameters in float32 and use OptimizerConfig(name='adamw')"
+            "OptimizerConfig(name='fusedadam') requires Transformer Engine (the framework's FusedAdam) in the training "
+            f"runtime and this runtime has no {missing} module; use a runtime that carries it "
+            "(cosmos-framework_v12.0.0_posttrain_core_te.sqsh, or the core/cosmos-rl-compat/agentic images built from this "
+            "revision), set impl='apex' to stay on the deprecated apex implementation where this runtime still carries "
+            "apex, or store parameters in float32 and use OptimizerConfig(name='adamw')"
         )
 
 
@@ -713,8 +855,9 @@ class Precision:
         reduce: gradient all-reduce dtype.
         transfer: dtype weights are cast to on the policy -> rollout hop, or None to preserve
             each parameter's storage dtype for a model-owned mixed-precision preset.
-        mode: "fsdp" (MixedPrecisionPolicy parameter cast, the default) or "autocast"
-            (`torch.autocast(param)` around the forward, parameters left in `master`).
+        mode: "fsdp" (MixedPrecisionPolicy parameter cast, the default), "autocast"
+            (`torch.autocast(param)` around the forward, parameters left in `master`), or "fsdp_autocast"
+            (both); `config/rl.py` names which modes cast parameters and which autocast.
     """
 
     master: str | None
@@ -755,24 +898,25 @@ def resolve_precision(config: Any) -> Precision:
     # The typed model configs share these fallback field names. A config missing either section
     # retains the historical bfloat16/float32 defaults.
     param = _rl("param_dtype") or str(getattr(fallback_model_config, "dtype", "") or "bfloat16")
-    master = _rl("master_dtype") or param
+    master = _rl("master_dtype") or str(getattr(fallback_model_config, "master_dtype", "") or param)
     reduce = _rl("reduce_dtype") or str(getattr(fallback_model_config, "fsdp_reduce_dtype", "") or "float32")
     transfer = _rl("transfer_dtype") or master
     mode = _rl("mixed_precision_mode") or "fsdp"
     for field_name in ("optimizer", "critic_optimizer"):
         optimizer = getattr(rl, field_name, None)
-        if getattr(optimizer, "name", None) == "muon" and master != "float32":
+        opt_name = getattr(optimizer, "name", None)
+        if opt_name == "muon" and master != "float32":
             raise ValueError(
-                f"rl.{field_name}.name='muon' requires float32 parameter storage, but the resolved "
+                f"rl.{field_name}.name={opt_name!r} requires float32 parameter storage, but the resolved "
                 f"master dtype is {master!r}. Set rl.master_dtype=float32 and keep BF16 compute with "
                 "rl.param_dtype=bfloat16, or choose adamw/fusedadam."
             )
-    if mode == "autocast" and param == "float16":
+    if mode in AUTOCAST_PRECISION_MODES and param == "float16":
         # Checked on the RESOLVED dtype: an unset rl.param_dtype inherits model_hf.dtype, so
         # HFRunConfig.__post_init__ cannot see it. fp16 autocast underflows gradients without a
         # GradScaler, which the trainer does not have.
         raise ValueError(
-            "rl.mixed_precision_mode='autocast' with a float16 compute dtype needs a GradScaler; "
+            f"rl.mixed_precision_mode={mode!r} with a float16 compute dtype needs a GradScaler; "
             "use bfloat16, or mode 'fsdp'"
         )
 
@@ -900,6 +1044,31 @@ def resolve_hf_model_parallelism(
     )
 
 
+def resolve_policy_context_parallel(config: Any) -> int:
+    """Return the configured context-parallel degree of a native policy, or 1.
+
+    Only a generic native spec carries ``model.parallelism.cp``; the HF backend and the legacy
+    tree have no context parallelism.
+    """
+    native_spec = select_policy_backend(config).native_spec
+    if native_spec is None:
+        return 1
+    degree = getattr(getattr(native_spec, "parallelism"), "cp", 1)
+    if isinstance(degree, bool) or not isinstance(degree, int) or degree < 1:
+        raise ValueError(f"config.model.parallelism.cp must be a positive integer, got {degree!r}")
+    return degree
+
+
+def require_no_context_parallel(config: Any, algorithm: str) -> None:
+    """Reject a configured context-parallel degree on an algorithm that does not consume it."""
+    degree = resolve_policy_context_parallel(config)
+    if degree != 1:
+        raise ValueError(
+            f"config.model.parallelism.cp={degree}: {algorithm} does not support context parallelism yet; "
+            "text PPO, clipped text GRPO and agent GRPO support it"
+        )
+
+
 def resolve_policy_parallelism(config: Any, policy_ranks: int) -> tuple[int, int]:
     """Normalize the configured policy DeviceMesh to ``(dp_replicate, dp_shard)``.
 
@@ -969,6 +1138,7 @@ def resolve_pdims(
     device: str | None = None,
     *,
     parallelism: tuple[int, int] | None = None,
+    context_parallel: int = 1,
 ) -> Any:
     """The policy data-parallel mesh: injected, explicitly configured, or pure-FSDP fallback.
 
@@ -989,6 +1159,7 @@ def resolve_pdims(
             Ray path builds the mesh in `set_mesh`; the local path must build it here so
             `parallelize()`/`load_weights()` see a live mesh.
         parallelism: explicit ``(dp_replicate, dp_shard)`` factorization. ``None`` means pure FSDP.
+        context_parallel: number of ranks within each shard group that share one input sequence.
 
     Returns:
         A `ParallelDims`; its DeviceMesh is built for multi-rank worlds, while Ray's injected
@@ -1027,7 +1198,7 @@ def resolve_pdims(
 
     from cosmos_framework.posttrain.model.parallel_dims import ParallelDims
 
-    pdims = ParallelDims(world_size=world, dp_replicate=replicate, dp_shard=shard)
+    pdims = ParallelDims(world_size=world, dp_replicate=replicate, dp_shard=shard, cp=context_parallel)
     pdims.build_device_mesh(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     return pdims
 
@@ -1048,7 +1219,7 @@ def _resolve_dotted_callable(path: str) -> Any:
 
 def _build_native_from_spec(config: Any, pdims: Any, *, builder_field: str) -> tuple[Any, Any]:
     """Invoke one model-family builder from the selected native spec."""
-    from cosmos_framework.utils.lazy_config import instantiate
+    from cosmos_framework.configs.core import instantiate
 
     spec = select_policy_backend(config).native_spec
     if spec is None:
@@ -1072,14 +1243,22 @@ def build_native_policy(config: Any, pdims: Any = None) -> tuple[Any, Any]:
             "online model_backend='native' requires config.model=NativePolicyBuildSpec; "
             "legacy config.model trees remain supported by build_backbone for non-online callers"
         )
+    from cosmos_framework.posttrain.model.parallel_dims import context_parallel_size
+
     policy_world = int(pdims.world_size) if pdims is not None else world_size_or_1()
     configured_parallelism = resolve_policy_parallelism(config, policy_world)
+    configured_context_parallel = resolve_policy_context_parallel(config)
     if pdims is None:
-        pdims = resolve_pdims(parallelism=configured_parallelism)
+        pdims = resolve_pdims(parallelism=configured_parallelism, context_parallel=configured_context_parallel)
     elif (int(pdims.dp_replicate), int(pdims.dp_shard)) != configured_parallelism:
         raise ValueError(
             "explicit policy mesh disagrees with config.model.parallelism: "
             f"pdims={(pdims.dp_replicate, pdims.dp_shard)}, configured={configured_parallelism}"
+        )
+    if context_parallel_size(pdims) != configured_context_parallel:
+        raise ValueError(
+            "policy mesh context-parallel degree disagrees with config.model.parallelism.cp: "
+            f"pdims.cp={context_parallel_size(pdims)}, configured={configured_context_parallel}"
         )
     return _build_native_from_spec(config, pdims, builder_field="builder")
 
@@ -1109,7 +1288,7 @@ def build_backbone(config: Any, world_size: int = 1, pdims: Any = None) -> Any:
     truth for the FSDP mesh: the mesh MUST span the live process group, so a stale/default
     parameter (e.g. an entry calling `build_backbone(config)` in a 4-GPU torchrun run) can't be
     allowed to silently drop FSDP and build an unsharded single-device model on every rank."""
-    from cosmos_framework.utils.lazy_config import instantiate
+    from cosmos_framework.configs.core import instantiate
 
     selection = select_policy_backend(config)
     backend = selection.backend
@@ -1135,6 +1314,22 @@ def build_backbone(config: Any, world_size: int = 1, pdims: Any = None) -> Any:
     # `precision` splits STORAGE from COMPUTE; without it the one `model_hf.dtype` drives both
     # and fp32-master/bf16-compute -- what the reference GRPO recipe runs -- is inexpressible.
     return build_hf_model(instantiate(config.model_hf), pdims, precision=resolve_precision(config))
+
+
+def build_mot_executor(config: Any, pipeline: Any) -> Any:
+    """Bind the framework MoT executor (`config.executor`) to the pipeline `build_backbone` built.
+
+    The pipeline owns the networks, codecs and denoiser; the executor owns the training noise schedule,
+    text-token loading, EMA decay and native sample generation that the Cosmos3 flow policy drives.
+
+    Raises:
+        ValueError: the composed config has no `executor` (the `model: mot_fsdp` group sets it).
+    """
+    from cosmos_framework.configs.core import instantiate
+
+    if getattr(config, "executor", None) is None:
+        raise ValueError("MoT post-training requires config.executor; compose the `model: mot_fsdp` group")
+    return instantiate(config.executor, pipeline=pipeline)
 
 
 def vllm_engine_kwargs(
@@ -1185,16 +1380,20 @@ def vllm_engine_kwargs(
         convert="none",
         enable_expert_parallel=cfg.enable_expert_parallel,
         moe_backend=cfg.moe_backend,
-        # Forced off (vLLM defaults it to True): weight sync does NOT invalidate the prefix cache,
-        # so a cached prefix (system prompt) would reuse KV computed under PRE-sync weights —
-        # silently off-policy logprobs. Deliberately NOT a RolloutConfig knob until apply_weights
-        # resets the cache after each sync.
+        # Forced off for the in-process engine (vLLM defaults it to True): its weight sync does NOT
+        # invalidate the prefix cache, so a cached prefix (system prompt) would reuse KV computed under
+        # PRE-sync weights — silently off-policy logprobs. `rollout.enable_prefix_caching` applies only to
+        # the served GRPO engines, whose publication resets the cache (`SingleTurnService.resolve`).
         enable_prefix_caching=False,
     )
+    if cfg.kv_cache_dtype != "auto":
+        kw["kv_cache_dtype"] = cfg.kv_cache_dtype
     if cfg.seed is not None:
         kw["seed"] = cfg.seed
     if cfg.load_format != "auto":
         kw["load_format"] = cfg.load_format
+    if cfg.weight_transfer_backend is not None:
+        kw["weight_transfer_config"] = {"backend": cfg.weight_transfer_backend}
     if cfg.revision is not None:
         kw["revision"] = cfg.revision
     if cfg.tokenizer_revision is not None:
@@ -1209,6 +1408,9 @@ def vllm_engine_kwargs(
     if cfg.compilation_config:
         # A deep copy: vLLM builds its CompilationConfig from this mapping and its capture-size lists.
         kw["compilation_config"] = copy.deepcopy(cfg.compilation_config)
+    if cfg.speculative_config:
+        # A deep copy, like compilation_config: vLLM builds its SpeculativeConfig from this mapping.
+        kw["speculative_config"] = copy.deepcopy(cfg.speculative_config)
     for knob in ("async_scheduling", "max_num_seqs", "kv_cache_memory_bytes"):
         value = getattr(cfg, knob)
         if value is not None:
@@ -1243,6 +1445,9 @@ def ppo_vllm_engine_kwargs(cfg: RolloutConfig, *, behavior_top_k: int) -> dict:
     if cfg.custom_all_reduce:
         # PPO rollout actors keep one visible GPU (`validate_ppo_config` rejects this before workers start).
         raise ValueError("PPO rollout engines do not support rollout.custom_all_reduce")
+    if cfg.weight_transfer_backend is not None:
+        raise ValueError("native vLLM IPC is supported only by the GRPO entrypoint")
+    _refuse_served_only_engine_knobs(cfg)
     from cosmos_framework.posttrain.roles.rollout.sampler_head import SamplerHeadSpec
 
     return {**vllm_engine_kwargs(cfg), **SamplerHeadSpec(behavior_top_k).engine_kwargs()}
@@ -1253,8 +1458,9 @@ def sampling_params(cfg: RolloutConfig) -> dict:
     framework-owned (n = GRPO group size per generate call, logprobs = π_old) and never appear here
     — VLLMRollout rejects them in a user sampling dict.
 
-    Every knob is emitted, including neutral ones — see `hf_sampling_params` for why, and
-    `RolloutConfig.top_k` for the underlying hazard.
+    Every distribution knob is emitted, including neutral ones — see `hf_sampling_params` for why, and
+    `RolloutConfig.top_k` for the underlying hazard. The stop controls are the exception: they are
+    emitted only when set, so the rollout identity of runs that never set them is unchanged.
 
     Args:
         cfg: the rollout config.
@@ -1262,13 +1468,18 @@ def sampling_params(cfg: RolloutConfig) -> dict:
     Returns:
         kwargs for ``vllm.SamplingParams``.
     """
-    return {
+    params = {
         "temperature": cfg.temperature,
         "top_p": cfg.top_p,
         "top_k": cfg.top_k if cfg.top_k > 0 else -1,  # vLLM spells "disabled" as -1
         "repetition_penalty": cfg.repetition_penalty,
         "max_tokens": cfg.max_tokens,
     }
+    if cfg.stop is not None:
+        params["stop"] = list(cfg.stop)
+    if cfg.include_stop_str_in_output is not None:
+        params["include_stop_str_in_output"] = cfg.include_stop_str_in_output
+    return params
 
 
 def hf_sampling_params(cfg: RolloutConfig) -> dict:
@@ -1288,7 +1499,13 @@ def hf_sampling_params(cfg: RolloutConfig) -> dict:
 
     Returns:
         kwargs for ``model.generate``.
+
+    Raises:
+        ValueError: ``cfg.stop`` is set; HF ``generate`` needs a tokenizer-bound stopping criterion
+            that this mapping does not own, so the HF backend refuses rather than ignoring it.
     """
+    if cfg.stop is not None:
+        raise ValueError("rollout.stop is supported by the vLLM rollout only; the HF rollout mapping refuses it")
     return {
         "do_sample": True,
         "temperature": cfg.temperature,
@@ -1300,6 +1517,21 @@ def hf_sampling_params(cfg: RolloutConfig) -> dict:
         "repetition_penalty": cfg.repetition_penalty,
         "max_new_tokens": cfg.max_tokens,
     }
+
+
+def _refuse_served_only_engine_knobs(cfg: RolloutConfig) -> None:
+    """Refuse knobs only the served GRPO engines support: the in-process engine keeps its prefix cache across
+    weight syncs (cached KV would be off-policy) and its weight sinks expect BF16 live parameters."""
+    if cfg.enable_prefix_caching:
+        raise ValueError(
+            "rollout.enable_prefix_caching requires the served GRPO rollout, whose weight publication resets the "
+            "prefix cache; the in-process vLLM rollout does not reset it after a weight sync"
+        )
+    if cfg.quantization != "none":
+        raise ValueError(
+            "rollout.quantization requires the served GRPO rollout, whose native IPC receiver re-quantizes every "
+            "publication; the in-process vLLM rollout loads BF16 weights"
+        )
 
 
 def _require_visible_tensor_parallel_peers(cfg: RolloutConfig) -> None:
@@ -1366,10 +1598,18 @@ def build_vllm_rollout(
     from cosmos_framework.posttrain.utils.rank_state import gather_rank_states
 
     def prepare() -> tuple[Any, dict[str, Any], dict[str, Any]]:
+        _refuse_served_only_engine_knobs(cfg)
         _require_visible_tensor_parallel_peers(cfg)
         _configure_vllm_runtime()
         from vllm import LLM
 
+        if cfg.weight_transfer_backend is not None:
+            required = ("init_weight_transfer_engine", "start_weight_update", "update_weights", "finish_weight_update")
+            missing = [name for name in required if not callable(getattr(LLM, name, None))]
+            if missing:
+                raise ValueError(
+                    f"configured native vLLM IPC requires the upgraded runtime; missing LLM APIs: {missing}"
+                )
         engine_config = normalize_validation_semantics_identity(
             vllm_engine_kwargs(
                 cfg,
@@ -1406,7 +1646,8 @@ def build_vllm_rollout(
 
     # Sleep mode only swaps vLLM's allocator so the loop can release the engine between phases; it
     # does not change generation semantics, so it stays out of the recorded engine identity.
-    engine = llm_class(**engine_config, enable_sleep_mode=bool(enable_sleep_mode))
+    stats_kwargs = {"disable_log_stats": False} if cfg.engine_metrics else {}
+    engine = llm_class(**engine_config, enable_sleep_mode=bool(enable_sleep_mode), **stats_kwargs)
 
     def verify_model_config() -> None:
         post_config = normalize_typed_json_dict(
@@ -1424,6 +1665,7 @@ def build_vllm_rollout(
         engine,
         packer=packer,
         sampling=sampling_params(cfg),
+        engine_metrics=cfg.engine_metrics,
         model_identifier=cfg.name_or_path,
         engine_config=engine_config,
         resolved_model_config=resolved_model_config,
@@ -1483,12 +1725,17 @@ def _dp_coords(pdims: Any) -> tuple[int, int]:
     partitioning owner. Returning only ``dp_shard`` would hand the same samples to corresponding
     shard coordinates in different ``dp_replicate`` rows.
 
+    Context parallelism overlays those ranks: the ``cp`` adjacent ranks of one CP group split the
+    SAME samples' sequences, so the group, not the rank, is one data coordinate.
+
     Args:
         pdims: this actor's `ParallelDims`, or None.
 
     Returns:
-        The flattened ``(dp_rank, dp_world)`` over both DeviceMesh DP dimensions.
+        The flattened ``(dp_rank, dp_world)`` over both DeviceMesh DP dimensions, divided by ``cp``.
     """
+    from cosmos_framework.posttrain.model.parallel_dims import context_parallel_size
+
     if pdims is None or not getattr(pdims, "dp_enabled", False):
         return 0, 1
     mesh = pdims.dp_mesh
@@ -1500,7 +1747,10 @@ def _dp_coords(pdims: Any) -> tuple[int, int]:
     rank = 0
     for dim in range(mesh.ndim):
         rank = rank * mesh.size(dim) + mesh.get_local_rank(dim)
-    return rank, mesh.size()
+    # cosmos3 builds the CP overlay as the innermost mesh axis, so CP groups are consecutive in
+    # this row-major order.
+    cp = context_parallel_size(pdims)
+    return rank // cp, mesh.size() // cp
 
 
 def build_objective(
@@ -1548,6 +1798,16 @@ def build_objective(
     from cosmos_framework.posttrain.algorithm.grpo import make_clipped_objective, make_objective
     from cosmos_framework.posttrain.data.packer import init_data_packer
 
+    agent_only = {
+        "kl_value_clamp": rl.kl_value_clamp,
+        "trajectory_selection": rl.trajectory_selection if rl.trajectory_selection != "all" else None,
+        "trajectory_filter": rl.trajectory_filter or None,
+    }
+    if any(value is not None for value in agent_only.values()):
+        raise ValueError(
+            "agent GRPO settings reach a text GRPO objective, which does not read them: "
+            + ", ".join(f"rl.{name}={value!r}" for name, value in agent_only.items() if value is not None)
+        )
     if rl.grpo_surrogate == "clipped":
         # The clipped flavor NEEDS a packer: it shapes through `get_policy_input` and collates a
         # padded batch, so unlike legacy_pg it cannot run off stored ids alone.
@@ -1606,6 +1866,9 @@ def build_objective(
         # anchored checkpoint trained under.
         if rl.kl_coeff_clamp is not None:
             identity["kl_coeff_clamp"] = float(rl.kl_coeff_clamp)
+        # Absent means k3, the estimator every earlier anchored checkpoint trained under.
+        if rl.kl_estimator != "k3":
+            identity["kl_estimator"] = str(rl.kl_estimator)
         # Same absence convention: overlong filtering changes which tokens the loss sees, so it joins
         # the identity when on; off is what every earlier clipped checkpoint trained under.
         if rl.mask_truncated_completions:
@@ -1732,8 +1995,8 @@ def forward_replay_source(rl, model: Any) -> str | None:
     if not isinstance(model, ForwardReplayPolicy):
         raise ValueError(
             f"rl.routing_replay={rl.routing_replay!r} requires a policy that can replay its forward routing "
-            f"(ForwardReplayPolicy); {type(model).__name__} cannot. Routing replay applies to the native "
-            "sparse-MoE policy only; dense and HF backends must leave it at 'off'."
+            f"(ForwardReplayPolicy); {type(model).__name__} cannot. Routing replay applies to the sparse-MoE "
+            "policies that implement it (native Qwen3-VL-MoE, HF Qwen3.5-MoE); other models must leave it at 'off'."
         )
     return str(rl.routing_replay)
 
@@ -1776,7 +2039,11 @@ def build_reward_annotators(rl, name_or_path: str, packer=None) -> tuple:
         eos = getattr(getattr(eff_packer, "tokenizer", None), "eos_token_id", None)
         annotators.append(shared_prefix_ignore(int(rl.min_filter_prefix_tokens), eos))
     annotators.append(
-        group_relative(unbiased=bool(rl.unbiased_advantage), group_size=int(rl.group_size)),
+        group_relative(
+            unbiased=bool(rl.unbiased_advantage),
+            group_size=int(rl.group_size),
+            correction=int(rl.advantage_std_correction),
+        ),
     )
     return tuple(annotators)
 
@@ -1815,6 +2082,8 @@ def vllm_teacher_engine_kwargs(cfg: TeacherConfig) -> dict:
         enable_prefix_caching=True,
         moe_backend=cfg.moe_backend,
     )
+    if cfg.limit_mm_per_prompt is not None:
+        kw["limit_mm_per_prompt"] = dict(cfg.limit_mm_per_prompt)
     if cfg.tensor_parallel_size > 1:
         kw.update(
             tensor_parallel_size=cfg.tensor_parallel_size,
@@ -1835,6 +2104,7 @@ def _validate_native_policy_precision(rl: Any, model_config: Any) -> None:
     silently ignored.
     """
     native_dtype = getattr(model_config, "dtype", None)
+    native_master_dtype = getattr(model_config, "master_dtype", native_dtype)
     native_reduce_dtype = getattr(model_config, "fsdp_reduce_dtype", None)
     from types import SimpleNamespace
 
@@ -1843,8 +2113,8 @@ def _validate_native_policy_precision(rl: Any, model_config: Any) -> None:
     )
     mismatches: list[str] = []
     if native_dtype is not None:
-        if precision.master != str(native_dtype):
-            mismatches.append(f"master={precision.master!r}, native dtype={native_dtype!r}")
+        if precision.master != str(native_master_dtype):
+            mismatches.append(f"master={precision.master!r}, native master_dtype={native_master_dtype!r}")
         if precision.param != str(native_dtype):
             mismatches.append(f"param={precision.param!r}, native dtype={native_dtype!r}")
     if native_reduce_dtype is not None and precision.reduce != str(native_reduce_dtype):
@@ -1990,8 +2260,8 @@ def validate_opd_runtime(
     _raise_temperature_errors(opd_temperature_contract(rl, rollout))
 
 
-def _shared_vocab_tokenizer_identity(tokenizer: Any, *, owner: str) -> dict[str, Any]:
-    """Project the exact vocabulary, template, and special-token semantics."""
+def _shared_vocab_tokenizer_identity(tokenizer: Any, *, owner: str, chat_template: bool = True) -> dict[str, Any]:
+    """Project the exact vocabulary, template (unless ``chat_template=False``), and special-token semantics."""
     from cosmos_framework.posttrain.utils.identity import (
         canonical_json_sha256,
         normalize_json_dict,
@@ -2009,8 +2279,9 @@ def _shared_vocab_tokenizer_identity(tokenizer: Any, *, owner: str) -> dict[str,
 
     tokenizer_fields: dict[str, Any] = {
         "vocab_sha256": canonical_json_sha256(vocab, context=f"{owner} tokenizer vocabulary"),
-        "chat_template": getattr(tokenizer, "chat_template", None),
     }
+    if chat_template:
+        tokenizer_fields["chat_template"] = getattr(tokenizer, "chat_template", None)
     for field_name in (
         "bos_token_id",
         "eos_token_id",
@@ -2026,13 +2297,17 @@ def _shared_vocab_tokenizer_identity(tokenizer: Any, *, owner: str) -> dict[str,
     )
 
 
-def _shared_vocab_processor_identity(processor: Any, model_config: Any, *, owner: str) -> dict[str, Any]:
+def _shared_vocab_processor_identity(
+    processor: Any, model_config: Any, *, owner: str, chat_template: bool = True
+) -> dict[str, Any]:
     """Project only tokenizer/processor/placeholder semantics, never model capacity fields."""
     from cosmos_framework.posttrain.utils.identity import normalize_typed_json_dict, qualified_type
 
     if processor is None:
         raise TypeError(f"{owner} processor is unavailable")
-    tokenizer_identity = _shared_vocab_tokenizer_identity(getattr(processor, "tokenizer", None), owner=owner)
+    tokenizer_identity = _shared_vocab_tokenizer_identity(
+        getattr(processor, "tokenizer", None), owner=owner, chat_template=chat_template
+    )
 
     component_fields: dict[str, Any] = {}
     for field_name in ("image_processor", "video_processor"):
@@ -2132,10 +2407,54 @@ def _cross_token_multimodal_teacher_identity(packer: DataPacker) -> dict[str, An
     )
 
 
+def require_shared_vocabulary(
+    packer: DataPacker, teacher_path: str, teacher_model_config: Any, *, same_template: bool = True
+) -> dict[str, Any]:
+    """The teacher's tokenizer (text) or processor (VLM) identity, refused unless it equals the student's.
+
+    Same-token distillation indexes the teacher's distribution with the student's token ids, so the
+    vocabulary, chat template, special tokens and image-placeholder semantics must be the same.
+    ``same_template=False`` leaves the chat template out of the comparison, for a teacher that only scores
+    recorded token ids and never renders a prompt (MOPD ``teacher_input='recorded_text_tokens'``).
+    """
+    from transformers import AutoProcessor, AutoTokenizer
+
+    from cosmos_framework.posttrain.roles.rollout.validation import validation_semantics_equal
+
+    packer_model_config = getattr(packer, "model_config", None)
+    packer_processor = getattr(packer, "processor", None)
+    if (packer_model_config is None) != (packer_processor is None):
+        raise TypeError("shared-vocabulary VLM packer must expose both processor and model_config, or neither for text")
+    if packer_processor is None:
+        student_identity = _shared_vocab_tokenizer_identity(
+            getattr(packer, "tokenizer", None), owner="student", chat_template=same_template
+        )
+        teacher_identity = _shared_vocab_tokenizer_identity(
+            AutoTokenizer.from_pretrained(teacher_path), owner="teacher", chat_template=same_template
+        )
+    else:
+        student_identity = _shared_vocab_processor_identity(
+            packer_processor, packer_model_config, owner="student", chat_template=same_template
+        )
+        teacher_identity = _shared_vocab_processor_identity(
+            AutoProcessor.from_pretrained(teacher_path),
+            teacher_model_config,
+            owner="teacher",
+            chat_template=same_template,
+        )
+    if not validation_semantics_equal(student_identity, teacher_identity):
+        raise RuntimeError("shared-vocabulary teacher/student tokenizer, processor, or placeholder semantics differ")
+    return teacher_identity
+
+
 def build_vllm_teacher(
     cfg: TeacherConfig,
     packer: DataPacker,
     data_packer_config: DataPackerConfig | None = None,
+    *,
+    emit_topk: bool = True,
+    emit_sampled: bool = False,
+    text_only: bool = False,
 ) -> VLLMTeacher:
     """Build one ranked teacher lane after its per-replica rendezvous is live.
 
@@ -2152,6 +2471,10 @@ def build_vllm_teacher(
             constructs a teacher-owned packer from ``cfg.name_or_path``.
         data_packer_config: optional model-aware factory configuration for the teacher model's own
             packer. None preserves the built-in model-type registry behavior.
+        emit_topk: attach the top-k support pair (``VLLMTeacher`` top-k mode).
+        emit_sampled: attach realized-token logprobs (``VLLMTeacher`` top-k mode).
+        text_only: score recorded text-only rows only; the teacher's chat template may differ
+            (``VLLMTeacher``).
 
     Returns:
         A `VLLMTeacher` bound to a freshly built `vllm.LLM`.
@@ -2174,7 +2497,6 @@ def build_vllm_teacher(
         DataPacker | None,
     ]:
         _configure_vllm_runtime()
-        from transformers import AutoProcessor, AutoTokenizer
         from vllm import LLM
 
         engine_config = normalize_validation_semantics_identity(
@@ -2190,37 +2512,9 @@ def build_vllm_teacher(
         teacher_processor_identity: dict[str, Any] | None = None
         teacher_packer: DataPacker | None = None
         if cfg.input_mode == "shared_vocab_multimodal":
-            packer_model_config = getattr(packer, "model_config", None)
-            packer_processor = getattr(packer, "processor", None)
-            if (packer_model_config is None) != (packer_processor is None):
-                raise TypeError(
-                    "shared-vocabulary VLM packer must expose both processor and model_config, or neither for text"
-                )
-            if packer_processor is None:
-                student_identity = _shared_vocab_tokenizer_identity(
-                    getattr(packer, "tokenizer", None),
-                    owner="student",
-                )
-                teacher_identity = _shared_vocab_tokenizer_identity(
-                    AutoTokenizer.from_pretrained(cfg.name_or_path),
-                    owner="teacher",
-                )
-            else:
-                student_identity = _shared_vocab_processor_identity(
-                    packer_processor,
-                    packer_model_config,
-                    owner="student",
-                )
-                teacher_identity = _shared_vocab_processor_identity(
-                    AutoProcessor.from_pretrained(cfg.name_or_path),
-                    teacher_model_config,
-                    owner="teacher",
-                )
-            if not validation_semantics_equal(student_identity, teacher_identity):
-                raise RuntimeError(
-                    "shared-vocabulary teacher/student tokenizer, processor, or placeholder semantics differ"
-                )
-            shared_vocab_identity = teacher_identity
+            shared_vocab_identity = require_shared_vocabulary(
+                packer, cfg.name_or_path, teacher_model_config, same_template=not text_only
+            )
         elif cfg.input_mode == "cross_token_multimodal":
             teacher_packer = DataPackerBuildSpec(
                 model_id=cfg.name_or_path,
@@ -2278,6 +2572,9 @@ def build_vllm_teacher(
         retry_backoff_s=cfg.retry_backoff_s,
         conditional_think_prefix=cfg.conditional_think_prefix,
         max_alignment_chunk_tokens=cfg.max_alignment_chunk_tokens,
+        emit_topk=emit_topk,
+        emit_sampled=emit_sampled,
+        text_only=text_only,
     )
 
 

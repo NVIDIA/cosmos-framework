@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 """Shared update-window runtime for PPO trainable roles.
 
-PPO owns no optimizer engine of its own: both trainable roles are ``LLMTrainer`` engines driving an
-injected PPO ``Objective``. What lives here is only what the policy and critic share and the engine
-cannot own: cache validation and the nested drivers that turn the entry's one-call-per-batch
-contract into engine ``train`` calls:
+PPO owns no optimizer engine of its own: both trainable roles are causal engines (``LLMTrainer`` or
+the framework backend's ``FrameworkTrainer``, selected by ``rl.trainer_backend``) driving an injected
+PPO ``Objective``. What lives here is only what the policy and critic share and the engine cannot
+own: cache validation and the nested drivers that turn the entry's one-call-per-batch contract into
+engine ``train`` calls:
 
 * `run_ppo_batch_update` expands one `PPOUpdatePlan` into this rank's epochs and global minibatches,
   from the role's own live model-DP coordinate and its own cached shard;
@@ -21,25 +22,39 @@ from typing import Any, Literal
 
 import torch
 
-from cosmos_framework.posttrain.algorithm.ppo.batch import PPOMinibatch, PPOUpdatePlan, ppo_minibatches
+from cosmos_framework.posttrain.algorithm.ppo.batch import (
+    PPOMinibatch,
+    PPOUpdatePlan,
+    ppo_minibatches,
+    ppo_row_minibatches,
+)
 from cosmos_framework.posttrain.algorithm.ppo.objective import (
     WINDOW_SUMMED,
     WINDOW_WEIGHT_KEY,
     combine_window_metrics,
 )
 from cosmos_framework.posttrain.algorithm.ppo.records import PPORoleUpdateReceipt
+from cosmos_framework.posttrain.model.parallel_dims import context_parallel_size
 from cosmos_framework.posttrain.model.ppo import prepare_deterministic_ppo_update
 from cosmos_framework.posttrain.roles.trainer.batch_cache import BatchCache
-from cosmos_framework.posttrain.roles.trainer.llm import LLMTrainer
+from cosmos_framework.posttrain.roles.trainer.llm import CausalPolicyTrainer
 from cosmos_framework.posttrain.schema import Trajectory
-from cosmos_framework.posttrain.utils.dist import rank_identical, run_rank_converged
+from cosmos_framework.posttrain.utils.dist import context_parallel_groups, rank_identical, run_rank_converged
 
 
-class PPOTrainableRole(LLMTrainer):
-    """Shared PPO policy/critic hooks over the existing ``LLMTrainer`` engine."""
+class PPOTrainableRole(CausalPolicyTrainer):
+    """Shared PPO policy/critic hook bodies over the ``CausalPolicyTrainer`` engine seams.
+
+    A mixin, not an engine: a concrete role lists it BEFORE the engine it runs on
+    (``class PPOPolicyTrainer(PPOPolicyLifecycle, LLMTrainer)``,
+    ``class FrameworkPPOPolicyTrainer(PPOPolicyLifecycle, FrameworkTrainer)``), so the same hook bodies
+    reach whichever engine ``rl.trainer_backend`` selects. ``_begin_update_attempt`` is the one hook only
+    the posttrain engine calls: the framework engine resets gradients itself when its window opens.
+    """
 
     _ppo_role: Literal["policy", "critic"]
     _parallel_dims: Any
+    _context_parallel: int
     _ppo_cache: BatchCache[Trajectory]
 
     def _initialize_ppo_role(
@@ -52,6 +67,7 @@ class PPOTrainableRole(LLMTrainer):
         """Bind role-local cache and live model-DP coordinates after engine construction."""
         self._ppo_role = role
         self._parallel_dims = parallel_dims
+        self._context_parallel = context_parallel_size(parallel_dims)
         self._ppo_cache = BatchCache(role, digest=digest)
 
     def _prepare_update_model(self) -> None:
@@ -131,10 +147,11 @@ def run_ppo_optimizer_window(
     """Drive exactly ONE shared-engine optimizer step over ``microbatches``.
 
     The controller's contract is one global minibatch per call; the engine's ``train`` is one
-    MICRO-batch per call and closes its accumulation window on the last one. Setting ``grad_accum``
-    to the micro-batch count is therefore what makes the window close exactly once here, and the
-    engine owns everything inside it: finite checks, clipping, ``opt.step``, the scheduler, the
-    post-step validation hook, and the durable optimizer counter.
+    MICRO-batch per call and closes its accumulation window on the last one. Sizing the window to the
+    micro-batch count through ``set_accumulation_window`` (the engine seam, so the framework backend's
+    embedded session learns the size too) is therefore what makes the window close exactly once here,
+    and the engine owns everything inside it: finite checks, clipping, ``opt.step``, the scheduler,
+    the post-step validation hook, and the durable optimizer counter.
 
     Every ``train`` call returns metrics that are already data-parallel reduced for ITS chunk, so the
     whole-window value is recovered by re-weighting those per-chunk means rather than by a second
@@ -148,7 +165,7 @@ def run_ppo_optimizer_window(
     valid learning positions. Neither padding nor a transport fragment advances an optimizer.
 
     Args:
-        trainer: the role, an ``LLMTrainer`` engine carrying the injected PPO objective.
+        trainer: the role, a causal engine carrying the injected PPO objective.
         microbatches: this rank's disjoint micro-batches of prepared trajectories.
         role: ``"policy"`` or ``"critic"``; names the role-scoped controller metrics.
         weighted: public objective metric keys to recombine as token-weighted window means.
@@ -164,7 +181,7 @@ def run_ppo_optimizer_window(
         raise ValueError(f"{role} update received no microbatches")
     schedule = len(microbatches)
     rank_identical(schedule, f"{role} update schedule")
-    trainer.grad_accum = len(microbatches)
+    trainer.set_accumulation_window(len(microbatches))
     weight_map = trainer.training_metric_weight_map()
     weight_groups: dict[str, frozenset[str]] = {}
     for key in weighted:
@@ -268,6 +285,8 @@ def model_dp_coordinate(parallel_dims: Any) -> tuple[int, int]:
     rank and size are that coordinate. This is the same fallback the backend-less dispatch path
     already applies (`workers/worker_group.py::_local_select`).
 
+    Under context parallelism the coordinate is the CP group's: its ranks share one shard.
+
     Args:
         parallel_dims: the role's live ``ParallelDims``, or ``None``.
 
@@ -278,7 +297,7 @@ def model_dp_coordinate(parallel_dims: Any) -> tuple[int, int]:
         from cosmos_framework.posttrain.config.build import _dp_coords
 
         dp_rank, dp_world = _dp_coords(parallel_dims)
-        if dp_world > 1:
+        if dp_world > 1 or context_parallel_size(parallel_dims) > 1:
             return int(dp_rank), int(dp_world)
     import torch.distributed as dist
 
@@ -297,6 +316,8 @@ def run_ppo_batch_update(
     parallel_dims: Any,
     optimizer_step: Callable[[], int],
     update: Callable[[list[list[str]]], Mapping[str, Any]],
+    rows: Sequence[Trajectory] | None = None,
+    epoch_metrics: frozenset[str] = frozenset(),
 ) -> PPORoleUpdateReceipt:
     """Run ONE trainable role's complete update window over one prepared batch.
 
@@ -320,6 +341,12 @@ def run_ppo_batch_update(
         parallel_dims: the role's live ``ParallelDims`` (may be ``None``).
         optimizer_step: reads the role's durable optimizer counter.
         update: applies one global minibatch from ID-only micro-batches and returns its metrics.
+        rows: recorded rows (``algorithm/ppo/rows.py``): every rank holds the whole batch and the plan,
+            a pure function of the rows, assigns each minibatch's rows to ranks token-balanced
+            (``algorithm/ppo/batch.py::ppo_row_minibatches``, ``workers/train_order.py::lpt_rank_share``);
+            ``None`` for model-DP shards of episodes.
+        epoch_metrics: recorded rows only: the role's metrics also reported per epoch, as the mean of the
+            epoch's minibatches under ``<name>_epoch<e>`` (1-based).
 
     Returns:
         The controller-facing `PPORoleUpdateReceipt` for the whole window.
@@ -335,11 +362,26 @@ def run_ppo_batch_update(
 
     import torch.distributed as dist
 
+    if rows is not None:
+        return _run_row_batch_update(
+            role=role,
+            batch_id=batch_id,
+            plan=plan,
+            global_row_ids=global_episode_ids,
+            cached_row_ids=cached_episode_ids,
+            rows=rows,
+            parallel_dims=parallel_dims,
+            optimizer_step=optimizer_step,
+            update=update,
+            epoch_metrics=epoch_metrics,
+        )
     shard_sizes = None
     if dist.is_available() and dist.is_initialized():
         sizes: list[int] = [0] * dist.get_world_size()
         dist.all_gather_object(sizes, len(cached_episode_ids))
-        shard_sizes = tuple(sizes)
+        shard_sizes = tuple(
+            context_parallel_groups(sizes, context_parallel_size(parallel_dims), f"{role} PPO cache shard sizes")
+        )
 
     def derive() -> tuple[PPOMinibatch, ...]:
         from cosmos_framework.posttrain.workers.dispatch import select_model_dp
@@ -388,7 +430,91 @@ def run_ppo_batch_update(
     # number of windows, and that rank would enter collectives everyone else had already left.
     rank_identical(len(schedule), f"{role} PPO update window count")
 
+    return _apply_schedule(
+        role=role, batch_id=batch_id, schedule=schedule, optimizer_step=optimizer_step, update=update
+    )
+
+
+def _run_row_batch_update(
+    *,
+    role: str,
+    batch_id: str,
+    plan: PPOUpdatePlan,
+    global_row_ids: Sequence[str],
+    cached_row_ids: Sequence[str],
+    rows: Sequence[Trajectory],
+    parallel_dims: Any,
+    optimizer_step: Callable[[], int],
+    update: Callable[[list[list[str]]], Mapping[str, Any]],
+    epoch_metrics: frozenset[str],
+) -> PPORoleUpdateReceipt:
+    """The recorded-row update window: the whole batch on every rank, each forward one planned row."""
+
+    def derive() -> tuple[PPOMinibatch, ...]:
+        if not isinstance(plan, PPOUpdatePlan):
+            raise TypeError(f"{role} PPO update requires a PPOUpdatePlan, got {type(plan).__name__}")
+        dp_rank, dp_world = model_dp_coordinate(parallel_dims)
+        held = sorted(cached_row_ids)
+        if held != sorted(global_row_ids) or sorted(row.id for row in rows) != held:
+            raise RuntimeError(f"{role} PPO cache does not hold the whole recorded-row batch it was prepared with")
+        plans = [
+            ppo_row_minibatches(
+                rows,
+                epochs=plan.epochs,
+                num_minibatches=plan.num_minibatches,
+                seed=plan.seed,
+                dp_rank=rank,
+                dp_world=dp_world,
+            )
+            for rank in range(dp_world)
+        ]
+        # Ownership: across the ranks every minibatch consumes each row of its prompts once, and each
+        # epoch the whole batch once; every rank walks the same number of forwards per window.
+        for epoch in range(plan.epochs):
+            consumed = sorted(
+                row_id
+                for ranked in plans
+                for entry in ranked
+                if entry.epoch == epoch
+                for micro in entry.microbatches
+                for row_id in micro
+            )
+            if consumed != held:
+                raise RuntimeError(f"{role} PPO row plan does not consume the batch exactly once in epoch {epoch}")
+        for entries in zip(*plans, strict=True):
+            if len({len(entry.microbatches) for entry in entries}) != 1:
+                raise RuntimeError(f"{role} PPO row plan gives the ranks different forward counts")
+        return plans[dp_rank]
+
+    schedule = run_rank_converged(derive, f"{role} PPO row plan expansion")
+    rank_identical(len(schedule), f"{role} PPO update window count")
+    return _apply_schedule(
+        role=role,
+        batch_id=batch_id,
+        schedule=schedule,
+        optimizer_step=optimizer_step,
+        update=update,
+        epoch_metrics=epoch_metrics,
+    )
+
+
+def _apply_schedule(
+    *,
+    role: str,
+    batch_id: str,
+    schedule: Sequence[PPOMinibatch],
+    optimizer_step: Callable[[], int],
+    update: Callable[[list[list[str]]], Mapping[str, Any]],
+    epoch_metrics: frozenset[str] = frozenset(),
+) -> PPORoleUpdateReceipt:
+    """Apply each global minibatch as one optimizer step; the counter must advance by exactly one each.
+
+    Every metric is the mean over the minibatches; each of ``epoch_metrics`` is also reported per epoch,
+    the mean of that epoch's minibatches, as ``<name>_epoch<e>`` (1-based).
+    """
     metric_sums: dict[str, float] = {}
+    epoch_sums: dict[tuple[str, int], float] = {}
+    epoch_windows: dict[int, int] = {}
     expected_metric_names: set[str] | None = None
     counter_key = f"{role}_optimizer_step"
     expected_counter = optimizer_step()
@@ -409,6 +535,7 @@ def run_ppo_batch_update(
                 f"{role} optimizer counter after global minibatch {index} is {counter!r}; expected {expected_counter}"
             )
         final_counter = counter
+        epoch_windows[entry.epoch] = epoch_windows.get(entry.epoch, 0) + 1
         for name, value in result.items():
             if name == counter_key:
                 continue
@@ -418,7 +545,11 @@ def run_ppo_batch_update(
             if not math.isfinite(scalar):
                 raise ValueError(f"{role} metric {name!r} is non-finite")
             metric_sums[name] = metric_sums.get(name, 0.0) + scalar
+            if name in epoch_metrics:
+                epoch_sums[(name, entry.epoch)] = epoch_sums.get((name, entry.epoch), 0.0) + scalar
     metrics = {name: total / len(schedule) for name, total in metric_sums.items()}
+    for (name, epoch), total in epoch_sums.items():
+        metrics[f"{name}_epoch{epoch + 1}"] = total / epoch_windows[epoch]
     metrics[counter_key] = float(final_counter)
     return PPORoleUpdateReceipt(
         role=role,

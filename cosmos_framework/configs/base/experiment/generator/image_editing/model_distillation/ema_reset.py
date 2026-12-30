@@ -96,6 +96,8 @@ class EMAResetDistributedCheckpointer(DistributedCheckpointer):
             raise ValueError("Expected full production initialization or same-experiment recovery")
         iteration = super().load(model, optimizer, scheduler, grad_scaler)
         receipt = initialize_ema(model, iteration, warm_start=source.warm_start)
+        rank = torch.distributed.get_rank()
+        attempt = int(os.environ.get("TORCHELASTIC_RESTART_COUNT", "0"))
         receipt.update(
             full_state_load_completed=True,
             checkpoint=source.path,
@@ -103,9 +105,11 @@ class EMAResetDistributedCheckpointer(DistributedCheckpointer):
             ema_rate=float(model.config.ema.rate),
             restored_scheduler_audit=audit_scheduler(scheduler),
             scheduler_state_preserved=True,
+            rank=rank,
+            restart_attempt=attempt,
         )
-        rank = int(os.environ["SLURM_PROCID"])
-        target = Path(os.environ["SLURM_LOG_DIR"]) / f"ema-reset-rank-{rank}.json"
+        # Slurm identifies the node supervisor under NVRX; workers and retries share its log directory.
+        target = Path(os.environ["SLURM_LOG_DIR"]) / f"ema-reset-rank-{rank}-attempt-{attempt}.json"
         with target.open("x") as stream:
             json.dump(receipt, stream, indent=2)
             stream.flush()

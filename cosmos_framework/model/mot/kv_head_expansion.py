@@ -22,6 +22,15 @@ GEN_KV_PROJECTION_SUFFIXES: tuple[str, ...] = (
     "v_proj_moe_gen.weight",
     "v_proj_moe_gen.bias",
 )
+_GEN_KV_WEIGHT_SUFFIXES: tuple[str, ...] = tuple(
+    suffix for suffix in GEN_KV_PROJECTION_SUFFIXES if suffix.endswith(".weight")
+)
+
+
+def is_gen_kv_projection_key(key: str, *, weight_only: bool = False) -> bool:
+    """Return True iff ``key`` names a generation-pathway K/V projection parameter (exact module segment)."""
+    suffixes = _GEN_KV_WEIGHT_SUFFIXES if weight_only else GEN_KV_PROJECTION_SUFFIXES
+    return any(key == suffix or key.endswith("." + suffix) for suffix in suffixes)
 
 
 def repeat_kv_heads(tensor: torch.Tensor, head_dim: int, n_rep: int) -> torch.Tensor:

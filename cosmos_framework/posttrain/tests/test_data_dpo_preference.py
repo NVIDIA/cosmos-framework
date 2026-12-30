@@ -19,8 +19,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from cosmos_framework.inference.preprocessing.resolution_presets import VIDEO_RES_SIZE_INFO
-from cosmos_framework.posttrain.data.datasets.dpo_preference import DPOPreferenceDataset, _aspect_ratio_bin
+from cosmos_framework.data.generator.processors.data_utils import VIDEO_RES_SIZE_INFO
+from cosmos_framework.datasets.generator.local_datasets.helper import get_aspect_ratio
+from cosmos_framework.posttrain.data.datasets.dpo_preference import DPOPreferenceDataset
 from cosmos_framework.posttrain.data.packer.preference import unpack_preferences
 from cosmos_framework.posttrain.roles.env.preference import (
     DatasetPreferenceEnv,
@@ -68,7 +69,7 @@ def test_score_gap_filter(tmp_path):
     ids=["square", "wide", "tall"],
 )
 def test_bucket_snap_shape(tmp_path, h, w, bin_key):
-    assert _aspect_ratio_bin(w, h) == bin_key
+    assert get_aspect_ratio(w, h) == bin_key
     jsonl = _write_jsonl(tmp_path, [_pair(tmp_path, "v", h, w, gap=1.0)])
     ds = DPOPreferenceDataset(jsonl, resolution="256", cfg_dropout_rate=0.0)
     _prompt, win, los = ds[0]

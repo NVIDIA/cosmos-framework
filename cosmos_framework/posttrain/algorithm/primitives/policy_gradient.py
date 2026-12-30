@@ -21,6 +21,9 @@ IMPORTANCE_SAMPLING_LEVELS: tuple[str, ...] = ("token", "sequence")
 # matching the reference GSPO implementations (verl, cosmos-rl). See ``sequence_log_ratio``.
 TOKEN_LOG_RATIO_CLAMP = 20.0
 SEQUENCE_LOG_RATIO_CLAMP_MAX = 10.0
+# Sampled estimators of the reference KL penalty: ``k3 = exp(z) - z - 1`` (verl ``low_var_kl``) and
+# ``k2 = z**2 / 2`` (verl ``mse``), with ``z = log pi_ref - log pi_theta``.
+KL_ESTIMATORS: tuple[str, ...] = ("k3", "k2")
 
 
 def sequence_sums(
@@ -98,6 +101,7 @@ def sampled_k3_penalty(
     *,
     log_ratio_limit: float | None = TOKEN_LOG_RATIO_CLAMP,
     coeff_clamp: float | None = None,
+    value_clamp: float | None = None,
 ) -> torch.Tensor:  # log probabilities: [N], returns [N]
     """Return the sampled K3 penalty ``exp(z) - z - 1`` for ``z=log_reference-log_behavior``.
 
@@ -112,11 +116,20 @@ def sampled_k3_penalty(
     magnitude and still pulling toward the reference past the band (a saturating clamp would zero
     it, which is what the outer ``log_ratio_limit`` already does and keeps doing). Detach-and-add
     keeps the value bit-identical: ``surrogate - surrogate.detach()`` is exactly ``0.0``.
+
+    ``value_clamp = c`` bounds the penalty's VALUE instead, verl's ``low_var_kl`` (``clamp(k3, -10, 10)``): a
+    token past it contributes ``c`` and no gradient. The two bounds are exclusive.
     """
     delta = log_reference - log_behavior  # [N]
     if log_ratio_limit is not None:
         delta = delta.clamp(min=-log_ratio_limit, max=log_ratio_limit)  # [N]
     k3 = torch.expm1(delta) - delta  # [N]
+    if value_clamp is not None:
+        if coeff_clamp is not None:
+            raise ValueError("value_clamp and coeff_clamp are exclusive bounds on the K3 penalty")
+        if not value_clamp > 0.0:
+            raise ValueError(f"value_clamp must be None or a positive bound, got {value_clamp!r}")
+        return k3.clamp(min=-value_clamp, max=value_clamp)  # [N]
     if coeff_clamp is None:
         return k3
     if not coeff_clamp > 0.0:
@@ -128,6 +141,29 @@ def sampled_k3_penalty(
     slope = torch.expm1(bounded)  # [N]
     surrogate = slope - bounded + slope.detach() * (delta - bounded)  # [N]
     return k3.detach() + (surrogate - surrogate.detach())  # [N]
+
+
+def sampled_k2_penalty(
+    log_reference: torch.Tensor,
+    log_behavior: torch.Tensor,
+    *,
+    log_ratio_limit: float | None = TOKEN_LOG_RATIO_CLAMP,
+) -> torch.Tensor:  # log probabilities: [N], returns [N]
+    """Return the sampled K2 penalty ``z**2 / 2`` for ``z=log_reference-log_behavior``.
+
+    Its derivative ``d k2 / d log_behavior = -z`` is linear in the log-ratio, so a token whose
+    reference forward disagrees with the policy forward by a few nats (MoE routing nondeterminism)
+    contributes a coefficient of a few units rather than K3's ``1 - exp(z)``; it needs no gradient
+    bound. ``log_ratio_limit`` clamps ``z`` as for K3, which also zeroes the gradient beyond it.
+
+    For reverse KL, i.e., KL(pi_theta || pi_ref), k2 estimator's grad is unbiased, while k3 estimator's
+    grad is not. In fact, k3 estimator's grad is unbiased estimation of grad of forward KL, see e.g.,
+    https://arxiv.org/pdf/2506.09477
+    """
+    delta = log_reference - log_behavior  # [N]
+    if log_ratio_limit is not None:
+        delta = delta.clamp(min=-log_ratio_limit, max=log_ratio_limit)  # [N]
+    return 0.5 * delta.square()  # [N]
 
 
 def clipped_policy_gradient_loss(
@@ -145,10 +181,12 @@ def clipped_policy_gradient_loss(
     importance_sampling_level: str = "token",
     token_counts: torch.Tensor | None = None,
     kl_coeff_clamp: float | None = None,
+    kl_value_clamp: float | None = None,
+    kl_estimator: str = "k3",
     token_weight: torch.Tensor | None = None,
     centering: torch.Tensor | None = None,
 ) -> torch.Tensor:  # current/behavior/advantage/reference/token_weight/centering: [N], token_counts: [B], returns [N]
-    """Compute the clipped surrogate, optional dual clip, and k3 KL at token or sequence level.
+    """Compute the clipped surrogate, optional dual clip, and reference KL at token or sequence level.
 
     ``behavior=current.detach()`` gives the on-policy policy-gradient estimator. A negative
     epsilon disables that side of the clip, matching cosmos-rl. A positive ``lower_bound_ratio``
@@ -167,7 +205,9 @@ def clipped_policy_gradient_loss(
 
     ``kl_coeff_clamp`` bounds the KL term's per-token gradient coefficient at ``exp(c) - 1`` while
     the penalty's value (and every ``kl_*`` statistic) stays the exact k3; see ``sampled_k3_penalty``.
-    ``None`` keeps the exact gradient.
+    ``None`` keeps the exact gradient. ``kl_value_clamp`` bounds the penalty's value instead (verl ``low_var_kl``).
+    ``kl_estimator`` picks the penalty: ``"k3"`` (default) or ``"k2"`` (``sampled_k2_penalty``), whose gradient is
+    linear in the log-ratio; both clamps are K3-only and refused with ``"k2"``.
 
     ``token_weight`` and ``centering`` are score centering's two hooks (``rl.score_centering``;
     ``algorithm/primitives/score_centering.py``), both ``None`` by default, in which case the returned
@@ -193,6 +233,10 @@ def clipped_policy_gradient_loss(
         raise ValueError(
             f"importance_sampling_level must be one of {IMPORTANCE_SAMPLING_LEVELS}, got {importance_sampling_level!r}"
         )
+    if kl_estimator not in KL_ESTIMATORS:
+        raise ValueError(f"kl_estimator must be one of {KL_ESTIMATORS}, got {kl_estimator!r}")
+    if kl_estimator == "k2" and (kl_coeff_clamp is not None or kl_value_clamp is not None):
+        raise ValueError("kl_coeff_clamp and kl_value_clamp bound the K3 penalty; kl_estimator='k2' takes neither")
     if importance_sampling_level == "sequence":
         if token_counts is None:
             raise ValueError("importance_sampling_level='sequence' needs token_counts to locate each response's tokens")
@@ -276,7 +320,13 @@ def clipped_policy_gradient_loss(
         # collapsed token (log-ratio in the hundreds) from overflowing fp32 into a non-finite loss.
         # Inside that band the gradient coefficient 1 - exp(z) is still unbounded below; a positive
         # `kl_coeff_clamp` caps it at exp(c) - 1 without changing the penalty's value.
-        kl = sampled_k3_penalty(reference.detach(), current, coeff_clamp=kl_coeff_clamp)  # [N]
+        # `kl_estimator="k2"` replaces the penalty with z**2 / 2, whose coefficient -z is linear in z.
+        if kl_estimator == "k2":
+            kl = sampled_k2_penalty(reference.detach(), current)  # [N]
+        else:
+            kl = sampled_k3_penalty(
+                reference.detach(), current, coeff_clamp=kl_coeff_clamp, value_clamp=kl_value_clamp
+            )  # [N]
         loss = loss + kl_beta * kl  # [N]
         if stats is not None:
             # Detached SUM (not mean) for the same reason as `clip_count`: the caller divides by the
@@ -292,8 +342,10 @@ def gather_behavior_logprobs(
     behavior_logprobs: list[Any],
     selection: torch.Tensor,
     current: torch.Tensor,
-) -> torch.Tensor:  # selection: [B,L-1], current/returns: [N]
-    """Flatten stored completion logprobs into ``current``'s masked token order.
+    *,
+    dtype: torch.dtype | None = None,
+) -> torch.Tensor:  # selection: [B,L-1], returns: [N]
+    """Flatten stored completion logprobs into the policy's masked token order.
 
     Stored values cover the full completion. The selection mask may exclude a shared completion
     prefix, so each sequence contributes its trailing selected-token span.
@@ -311,7 +363,7 @@ def gather_behavior_logprobs(
             )
         if count:
             flat.extend(float(value) for value in values[-count:])
-    return torch.tensor(flat, device=current.device, dtype=current.dtype)  # [N]
+    return torch.tensor(flat, device=current.device, dtype=current.dtype if dtype is None else dtype)  # [N]
 
 
 def reduce_policy_gradient_loss(

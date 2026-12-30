@@ -249,6 +249,13 @@ def collect_generation_manifest(
     if model_variant is None:
         issues.append(_issue("warning", "missing_model_variant", "model_variant was not provided"))
 
+    # Reject ambiguous runs before writing run IDs or materializing UUID assets for earlier rows.
+    sample_dirs = [
+        _resolve_sample_dir(
+            output_dir / row["name"], issues, sample_name=row["name"], num_outputs=row.get("num_outputs")
+        )
+        for row in samples
+    ]
     run_id, run_id_source, run_uid, run_uid_source = _resolve_generation_run_identity(
         output_dir=output_dir,
         generation_run_id=generation_run_id,
@@ -297,6 +304,7 @@ def collect_generation_manifest(
     artifacts: list[dict[str, Any]] = []
     for index, row in enumerate(samples):
         artifact, artifact_issues = _collect_artifact(
+            sample_dir=sample_dirs[index],
             row=row,
             index=index,
             output_dir=output_dir,
@@ -1568,6 +1576,7 @@ def _generation_backend_config_payload(generation_backend: dict[str, Any]) -> di
 
 def _collect_artifact(
     *,
+    sample_dir: Path,
     row: dict[str, Any],
     index: int,
     output_dir: Path,
@@ -1581,7 +1590,6 @@ def _collect_artifact(
 ) -> tuple[dict[str, Any], list[Issue]]:
     issues: list[Issue] = []
     name = str(row.get("name") or f"row_{index:06d}")
-    sample_dir = _resolve_sample_dir(output_dir / name, issues, sample_name=name)
     sample_args_path = sample_dir / "sample_args.json"
     sample_outputs_path = sample_dir / "sample_outputs.json"
 
@@ -1997,24 +2005,43 @@ def _media_record(
     }
 
 
-def _resolve_sample_dir(sample_dir: Path, issues: list[Issue], *, sample_name: str) -> Path:
-    """Resolve the effective sample directory for a row.
-
-    The generation callback writes ``<name>/sample_outputs.json`` directly, while
-    direct ``cosmos_framework.scripts.inference`` runs write an indexed layout
-    ``<name>/<generation_index>/sample_outputs.json``. Fall back to the first
-    indexed subdirectory when the flat layout has no outputs.
-    """
-    if (sample_dir / "sample_outputs.json").is_file() or _find_media_file(sample_dir, None) is not None:
-        return sample_dir
+def _resolve_sample_dir(sample_dir: Path, issues: list[Issue], *, sample_name: str, num_outputs: Any) -> Path:
+    """Accept flat and legacy indexed output layouts, without picking files left by an older run."""
     if not sample_dir.is_dir():
         return sample_dir
-    indexed = sorted(
-        (child for child in sample_dir.iterdir() if child.is_dir() and child.name.isdigit()),
-        key=lambda child: int(child.name),
-    )
+    indexed = []
+    for child in sample_dir.iterdir():
+        if not child.name.isdigit() or not child.is_dir():
+            continue
+        receipt = child / "sample_outputs.json"
+        if not receipt.is_file() and _find_media_file(child, None) is None:
+            continue
+        # A separate sample named e.g. "scene/0" is not an indexed output of "scene".
+        outputs = _dict_or_empty(_read_json_if_exists(receipt, issues, sample_name=sample_name))
+        args = _dict_or_empty(outputs.get("args"))
+        if not args:
+            args = _dict_or_empty(_read_json_if_exists(child / "sample_args.json", issues, sample_name=sample_name))
+        if args.get("name") == f"{sample_name}/{child.name}":
+            continue
+        indexed.append(child)
+    hint = "Use a fresh output directory when changing num_outputs for evaluation."
     if not indexed:
+        # A multi-output rerun may stop before writing /0. Never reuse a previous flat result.
+        # Invalid requests can still leave a sample-level skip receipt without generating media.
+        if isinstance(num_outputs, int) and num_outputs > 1:
+            flat = _read_json_if_exists(sample_dir / "sample_outputs.json", [], sample_name=sample_name)
+            if _sample_status(flat) == "success" or _find_media_file(sample_dir, None) is not None:
+                raise ValueError(f"Sample {sample_name!r} has a flat output for num_outputs={num_outputs}. {hint}")
         return sample_dir
+
+    if (sample_dir / "sample_outputs.json").is_file() or _find_media_file(sample_dir, None) is not None:
+        raise ValueError(f"Sample {sample_name!r} has both flat and indexed outputs. {hint}")
+    indexed.sort(key=lambda child: int(child.name))
+    if isinstance(num_outputs, int) and num_outputs > 0 and int(indexed[-1].name) >= num_outputs:
+        raise ValueError(f"Sample {sample_name!r} has an output index outside num_outputs={num_outputs}. {hint}")
+    # Higher indices use different seeds and cannot stand in for the first output.
+    if int(indexed[0].name) != 0:
+        raise ValueError(f"Sample {sample_name!r} is missing output index 0. {hint}")
     if len(indexed) > 1:
         issues.append(
             _issue(

@@ -51,6 +51,7 @@ def _init_export_script() -> None:
 _init_export_script()
 
 import copy
+import gc
 import inspect
 import json
 import shutil
@@ -64,20 +65,24 @@ import safetensors.torch
 import torch
 import torch.distributed as dist
 import tyro
-from torch.distributed.checkpoint.filesystem import FileSystemReader
+from torch.distributed.checkpoint.storage import StorageReader
 
 from cosmos_framework.checkpoint.formats.checkpoint_readers import (
+    GEN_EXPERT_BIAS_SUFFIX,
     DcpCheckpoint,
+    ExportDcpFileSystemReader,
     MappedCheckpointSource,
     SafetensorsCheckpoint,
     build_mapped_tensor_sources,
     key_mapping,
     stream_safetensors_checkpoint,
 )
-from cosmos_framework.checkpoint.formats.diffusers_export import export_reasoner_audio
-from cosmos_framework.checkpoint.formats.huggingface import (
-    convert_weight_from_nemotron_vl_hf,
-    convert_weight_from_qwen3_hf,
+from cosmos_framework.checkpoint.formats.diffusers_export import (
+    export_reasoner_audio,
+    reasoner_weight_sources,
+)
+from cosmos_framework.checkpoint.formats.diffusers_export import (
+    select_visual_checkpoint_tensors as _select_visual_checkpoint_tensors,
 )
 from cosmos_framework.checkpoint.loading import CheckpointConfig, CheckpointDirHf, sanitize_uri
 from cosmos_framework.checkpoint.registrations import register_checkpoints
@@ -85,10 +90,13 @@ from cosmos_framework.checkpoint.storage.s3_filesystem import S3StorageReader
 from cosmos_framework.configs.core.registry import convert_target_to_string
 from cosmos_framework.configs.core.serialization import serialize_config_dict, unstructure_config
 from cosmos_framework.inference.config.caption_layout import (
+    CAPTION_METADATA_KEYS,
+    GENERATION_GEOMETRY_CAPTIONS_KEY,
     PER_VIEW_CAPTION_TASK_KEY,
     PER_VIEW_CAPTIONS_KEY,
     per_view_caption_tasks,
     separate_view_text_caption_streams,
+    uses_generation_geometry_captions,
 )
 from cosmos_framework.inference.output_layout import single_output_dir
 from cosmos_framework.inference.preprocessing.dataset_download import _download_with_s5cmd
@@ -149,6 +157,7 @@ from cosmos_framework.tools.export.public_model_config import (
     check_exported_model_config_is_current,
     model_config_uses_public_aliases,
     restore_model_config_from_public_model_config,
+    strip_internal_context_parallel,
 )
 from cosmos_framework.tools.export.radar_vae_export import (
     export_configured_radar_vae,
@@ -159,7 +168,6 @@ if TYPE_CHECKING:
     from cosmos_framework.configs.base.config import Config
 
 _INTERNAL_VISUAL_PREFIX = "model.net.language_model.visual."
-_EXPORTED_VISUAL_PREFIXES = ("model.visual.", "visual.")
 
 _EDGE_REASONER_METADATA_FILES = (
     "chat_template.jinja",
@@ -579,6 +587,8 @@ def _write_hf_config_json(model_dict: dict[str, Any], output_dir: Path) -> None:
     check_exported_model_config_is_current(model_dict)
     public = model_config_uses_public_aliases(model_dict)
     stored = restore_model_config_from_public_model_config(model_dict) if public else model_dict
+    if public:
+        strip_internal_context_parallel(stored.get("config", {}))
     payload = {
         # The exported snapshot's public auto_map names the released ``cosmos3`` package (what legacy's
         # ``Cosmos3OmniConfig.save_pretrained`` writes), not a path inside this repository.
@@ -611,7 +621,10 @@ def _coerce_to_base_model(model_dict: dict[str, Any]) -> None:
 
     config = model_dict["config"]
     typed_action_source = None
-    if shared_slot_action_export_config(config) is not None:
+    if (
+        "cam_uva_action_streams" in (config.get("network_config_kwargs") or {})
+        and shared_slot_action_export_config(config) is not None
+    ):
         streams = config["network_config_kwargs"]["cam_uva_action_streams"]
         # The base model sanitizer removes the CAM UVA node. Keep only the plain values Stage 2 needs
         # to identify these weights; the original training class is not a dependency of the artifact.
@@ -802,21 +815,6 @@ def _load_safetensor_weights(model_dir: Path, predicate: Callable[[str], bool]) 
     return vision_weights
 
 
-def _select_visual_checkpoint_tensors(tensor_names: list[str]) -> tuple[str, list[str]]:
-    """Select one supported visual prefix without mixing duplicate keyspaces."""
-    matches = {
-        prefix: [name for name in tensor_names if name.startswith(prefix)] for prefix in _EXPORTED_VISUAL_PREFIXES
-    }
-    populated = [(prefix, names) for prefix, names in matches.items() if names]
-    if len(populated) > 1:
-        raise ValueError(
-            "Vision checkpoint mixes both supported key prefixes; provide one unambiguous visual tensor keyspace."
-        )
-    if not populated:
-        return "", []
-    return populated[0]
-
-
 def _rewrite_visual_fqns_for_vfm(state_dict: dict[str, Any]) -> dict[str, Any]:
     """Map HF visual tower FQNs to OmniMoTModel's internal visual tower FQNs."""
     source_prefix, vision_names = _select_visual_checkpoint_tensors(list(state_dict))
@@ -832,7 +830,7 @@ def _rewrite_visual_fqns_for_vfm(state_dict: dict[str, Any]) -> dict[str, Any]:
 
 def _stream_model_weights(
     *,
-    storage_reader: FileSystemReader | S3StorageReader,
+    storage_reader: StorageReader,
     output_dir: Path,
     use_ema_weights: bool,
     reasoner_path: Path | None,
@@ -859,6 +857,7 @@ def _stream_model_weights(
     checkpoint = DcpCheckpoint(
         storage_reader,
         use_ema_weights=use_ema_weights,
+        preserve_dtype_for_suffixes=(GEN_EXPERT_BIAS_SUFFIX,),
     )
     log.info(f"Streaming DCP weights from {checkpoint.prefix}")
     checkpoint_sources.append(
@@ -874,61 +873,14 @@ def _stream_model_weights(
     reasoner = SafetensorsCheckpoint(reasoner_path) if reasoner_path is not None else None
     if include_reasoner:
         assert reasoner is not None
-        converter = (
-            convert_weight_from_nemotron_vl_hf
-            if checkpoint_format == "nemotron_3_dense_vl"
-            else convert_weight_from_qwen3_hf
-        )
-
-        def map_reasoner_tensor(source_name: str, tensor: torch.Tensor) -> tuple[str | None, torch.Tensor | None]:
-            reasoner_name, tensor = converter(tensor, source_name, None)
-            return (
-                "model.net.language_model." + reasoner_name if reasoner_name is not None else None,
-                tensor,
-            )
-
         log.info(f"Streaming reasoner weights from {reasoner_path}")
-        reasoner_targets: set[str] = {
-            target_name
-            for source_name in reasoner.tensor_names
-            for target_name, metadata in [map_reasoner_tensor(source_name, reasoner.metadata(source_name))]
-            if target_name is not None and metadata is not None
-        }
-        checkpoint_sources.append(
-            MappedCheckpointSource(
-                reasoner.tensor_names,
-                reasoner.metadata,
-                reasoner.load,
-                map_reasoner_tensor,
-                reasoner.load_many,
-                overwrite=True,
+        checkpoint_sources.extend(
+            reasoner_weight_sources(
+                reasoner,
+                lambda name: "model.net.language_model." + name,
+                checkpoint_format=checkpoint_format,
             )
         )
-
-        lm_head_name = "model.net.language_model.lm_head.weight"
-        embed_name = next(
-            (
-                name
-                for name in (
-                    "model.language_model.embed_tokens.weight",
-                    "model.language_model.model.embed_tokens.weight",
-                    "model.embed_tokens.weight",
-                )
-                if name in reasoner.weight_map
-            ),
-            None,
-        )
-        if lm_head_name not in reasoner_targets and embed_name is not None:
-            checkpoint_sources.append(
-                MappedCheckpointSource(
-                    [embed_name],
-                    reasoner.metadata,
-                    reasoner.load,
-                    key_mapping(lambda _source_name: lm_head_name),
-                    reasoner.load_many,
-                    overwrite=True,
-                )
-            )
 
     if include_vision:
         assert reasoner is not None
@@ -1011,6 +963,32 @@ def resolve_per_view_caption_overrides(mode: str, task: str | None, recorded: di
             )
         fields[PER_VIEW_CAPTION_TASK_KEY] = task
     return fields
+
+
+def export_caption_metadata(training_config: Any, *, mode: str = "auto", task: str | None = None) -> dict[str, Any]:
+    """Derive the HF root fields before the training dataloaders are discarded."""
+    fields: dict[str, Any] = {}
+    per_view_caption_streams = separate_view_text_caption_streams(training_config)
+    fields[PER_VIEW_CAPTIONS_KEY] = bool(per_view_caption_streams)
+    if per_view_caption_streams:
+        if uses_generation_geometry_captions(training_config):
+            fields[GENERATION_GEOMETRY_CAPTIONS_KEY] = True
+        # The layout alone does not say which system prompt the captions carried. Record the
+        # tokenizer task too, so serving does not have to infer the prompt from the experiment
+        # name. Streams disagreeing is recorded as-is rather than resolved here.
+        caption_tasks = per_view_caption_tasks(training_config)
+        if len(caption_tasks) == 1:
+            fields[PER_VIEW_CAPTION_TASK_KEY] = caption_tasks[0]
+        elif caption_tasks:
+            log.warning(
+                f"Per-view caption streams disagree on the tokenizer task {caption_tasks}; "
+                f"not recording {PER_VIEW_CAPTION_TASK_KEY}. Serving will have to choose."
+            )
+        log.info(
+            f"Recording per-view caption layout in the export (from {per_view_caption_streams}), "
+            f"task={caption_tasks or 'unset'}"
+        )
+    return resolve_per_view_caption_overrides(mode, task, fields)
 
 
 def reasoner_vision_capable(model_dict: dict[str, Any]) -> bool:
@@ -1181,9 +1159,29 @@ def _verify_exported_checkpoint(output_dir: Path, *, run_reasoner_check: bool, f
     shutil.rmtree(verify_dir, ignore_errors=True)
 
 
-def export_model(args: Args) -> None:
+def export_model(
+    args: Args,
+    *,
+    load_config: Callable[[ConfigArgs], "Config"] | None = None,
+    ensure_local_reasoner: Callable[[str, Path], Path] | None = None,
+) -> None:
+    """Export the checkpoint selected by ``args`` to its output directory.
+
+    An optional ``load_config`` receives the effective checkpoint arguments, including
+    export overrides. By default the exporter loads the selected config directly.
+
+    For deployment-only exports, ``ensure_local_reasoner`` finds or downloads
+    the Reasoner checkpoint. It takes the source URI and credentials-file path
+    and returns a local directory, which phase 1 records for phase 2.
+    """
+    deployment_only = False
     if args.max_load_size_gib <= 0:
         raise ValueError(f"max_load_size_gib must be positive, got {args.max_load_size_gib}.")
+    if ensure_local_reasoner is not None:
+        if not deployment_only:
+            raise ValueError("ensure_local_reasoner requires --deployment-only.")
+        if get_world_size() != 1 or get_rank() != 0:
+            raise ValueError("Conversion setup requires a single export process.")
     rank, world_size = _initialize_export_process_group(args)
 
     register_checkpoints()
@@ -1199,18 +1197,24 @@ def export_model(args: Args) -> None:
         raise ValueError("--cosmos3-nano-sim-auto and --cosmos3-nano-sim-bimanual are mutually exclusive.")
     if args.cosmos3_nano_sim_auto and args.backbone_type != "cosmos3_multiview":
         raise ValueError("--cosmos3-nano-sim-auto requires --backbone-type cosmos3_multiview.")
+    log.info("Loading config...")
+    # Avoid repeated GC scans while Hydra composes the training config.
+    gc.disable()
+    try:
+        resolved_config = (load_config or _load_export_config)(checkpoint_args)
+    finally:
+        gc.enable()
+        gc.collect()
+    model_dict = unstructure_config(resolved_config.model)
+    is_edge_model = _is_edge_model_config(model_dict)
     if rank == 0:
         args.output_dir.mkdir(parents=True, exist_ok=True)
         if not args.config_only:
-            # This completion marker is rewritten only after every output shard succeeds.
+            # This completion marker is rewritten only after the export succeeds.
             (args.output_dir / "checkpoint.json").unlink(missing_ok=True)
     if world_size > 1:
         dist.barrier()
 
-    # Load config
-    log.info("Loading config...")
-    resolved_config = _load_export_config(checkpoint_args)
-    model_dict = unstructure_config(resolved_config.model)
     supports_action = bool(model_dict["config"]["action_gen"])
     causal_manifest = None
     if args.cosmos3_nano_sim_bimanual:
@@ -1283,7 +1287,11 @@ def export_model(args: Args) -> None:
     parallelism_dict["cfg_parallel_shard_degree"] = 1
 
     # Download VLM checkpoint
-    is_edge_model = _is_edge_model_config(model_dict)
+    if ensure_local_reasoner is not None:
+        pretrained = model_dict["config"]["vlm_config"]["pretrained_weights"]
+        reasoner_path = ensure_local_reasoner(pretrained["backbone_path"], Path(pretrained["credentials_path"]))
+        args = args.model_copy(update={"vit_checkpoint_path": reasoner_path})
+
     excludes_reasoner_weights = _excludes_reasoner_weights(model_dict)
     has_local_reasoner = args.vit_checkpoint_path is not None or args.edge_reasoner_path is not None
     if (
@@ -1382,14 +1390,14 @@ def export_model(args: Args) -> None:
         _write_hf_config_json(model_dict, args.output_dir)
     if world_size > 1:
         dist.barrier()
-    if not args.config_only:
+    if not args.config_only and not deployment_only:
         if checkpoint_args.checkpoint_path.startswith("s3://"):
             storage_reader = S3StorageReader(
                 credential_path=checkpoint_args.credential_path,
                 path=checkpoint_args.checkpoint_path,
             )
         else:
-            storage_reader = FileSystemReader(checkpoint_args.checkpoint_path)
+            storage_reader = ExportDcpFileSystemReader(checkpoint_args.checkpoint_path)
 
         # G2a route copy: the streaming path only (legacy's non-stream model-build branch is dropped, declared).
         log.info("Streaming model weights...")
@@ -1417,6 +1425,7 @@ def export_model(args: Args) -> None:
             assert_source_interactive_weights(exported_state, supports_action=supports_action)
             write_expected_source_inventory(args.output_dir, exported_state)
 
+    if not args.config_only:
         if vlm_checkpoint_path is not None:
             export_reasoner_audio(Path(vlm_checkpoint_path), args.output_dir, rank=rank)
 
@@ -1437,35 +1446,11 @@ def export_model(args: Args) -> None:
         reasoner_config = json.loads((Path(vlm_checkpoint_path) / "config.json").read_text())
         if "cosmos_audio" in reasoner_config:
             hf_config_json["cosmos_audio"] = reasoner_config["cosmos_audio"]
-    # The training dataloaders do not travel with an exported checkpoint, and the caption
-    # layout is only discoverable from them. Record it so inference does not have to guess:
-    # without this a per-view checkpoint silently falls back to one merged prompt, and after
-    # the rig-aware caption header landed it also picks the wrong system prompt.
-    training_config = resolved_config
-    per_view_caption_streams = separate_view_text_caption_streams(training_config)
-    hf_config_json[PER_VIEW_CAPTIONS_KEY] = bool(per_view_caption_streams)
-    if per_view_caption_streams:
-        # The layout alone does not say which system prompt the captions carried. Record the
-        # tokenizer task too, so serving does not have to infer the prompt from the experiment
-        # name. Streams disagreeing is recorded as-is rather than resolved here.
-        caption_tasks = per_view_caption_tasks(training_config)
-        if len(caption_tasks) == 1:
-            hf_config_json[PER_VIEW_CAPTION_TASK_KEY] = caption_tasks[0]
-        elif caption_tasks:
-            log.warning(
-                f"Per-view caption streams disagree on the tokenizer task {caption_tasks}; "
-                f"not recording {PER_VIEW_CAPTION_TASK_KEY}. Serving will have to choose."
-            )
-        log.info(
-            f"Recording per-view caption layout in the export (from {per_view_caption_streams}), "
-            f"task={caption_tasks or 'unset'}"
-        )
-    recorded_caption_fields = {
-        key: hf_config_json[key] for key in (PER_VIEW_CAPTIONS_KEY, PER_VIEW_CAPTION_TASK_KEY) if key in hf_config_json
-    }
-    hf_config_json.pop(PER_VIEW_CAPTION_TASK_KEY, None)
+    # Do not inherit a base model's caption layout when exporting a different training run.
+    for key in CAPTION_METADATA_KEYS:
+        hf_config_json.pop(key, None)
     hf_config_json.update(
-        resolve_per_view_caption_overrides(args.per_view_captions, args.per_view_caption_task, recorded_caption_fields)
+        export_caption_metadata(resolved_config, mode=args.per_view_captions, task=args.per_view_caption_task)
     )
     if args.student_only_checkpoint_metadata:
         sanitize_student_public_model_config(hf_config_json["model"])
@@ -1482,11 +1467,11 @@ def export_model(args: Args) -> None:
         hf_config_json["multiview"] = multiview_config
     if sim_auto_manifest is not None:
         hf_config_json[SIM_AUTO_ARTIFACT_KEY] = sim_auto_manifest
-    if lidar_config is not None and not args.config_only:
+    if lidar_config is not None and not args.config_only and not deployment_only:
         export_lidar_vae(model_dict["config"], args.output_dir, lidar_config)
     radar_config = (multiview_config or {}).get("radar")
     if radar_config is not None:
-        if not args.config_only:
+        if not args.config_only and not deployment_only:
             export_configured_radar_vae(model_dict["config"]["radar_tokenizer"], args.output_dir, radar_config)
         hf_config_json["model"]["config"].update(radar_model_declarations(radar_config))
     hf_config_json["model_type"] = "cosmos3_omni"
@@ -1556,9 +1541,14 @@ def export_model(args: Args) -> None:
         )
 
 
-def main() -> None:
-    args = tyro_cli(Args, description=__doc__, config=(tyro.conf.OmitArgPrefixes,))
-    export_model(args)
+def main(
+    argv: list[str] | None = None,
+    *,
+    load_config: Callable[[ConfigArgs], "Config"] | None = None,
+    ensure_local_reasoner: Callable[[str, Path], Path] | None = None,
+) -> None:
+    args = tyro_cli(Args, args=argv, description=__doc__, config=(tyro.conf.OmitArgPrefixes,))
+    export_model(args, load_config=load_config, ensure_local_reasoner=ensure_local_reasoner)
 
 
 if __name__ == "__main__":

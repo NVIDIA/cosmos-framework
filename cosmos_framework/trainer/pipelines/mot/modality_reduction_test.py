@@ -57,6 +57,24 @@ def test_sample_means_exclude_invalid_items_and_preserve_fixed_weights() -> None
     torch.testing.assert_close(sound_probe.grad, torch.zeros(1))
 
 
+@pytest.mark.parametrize("ordinary_scale", [1.0, 0.0])
+def test_sample_mean_drops_zero_scale_samples_from_objective_only(ordinary_scale: float) -> None:
+    losses = torch.tensor([4.0, 10.0], requires_grad=True)
+    video = ModalityLossItems(
+        weighted_losses=losses,
+        sample_ids=torch.tensor([0, 1]),
+        valid=torch.tensor([True, True]),
+        objective_scales=torch.tensor([ordinary_scale, 0.0]),
+    )
+    rows: dict[str, torch.Tensor] = {}
+    total, means, _, _ = reduce_global_modality_means_with_activity({"video": video}, {"video": 1.0}, row_metrics=rows)
+    torch.testing.assert_close(means["video"], torch.tensor(7.0))
+    torch.testing.assert_close(total, torch.tensor(4.0 * ordinary_scale))
+    torch.testing.assert_close(rows["_row_objective_stats"][1].sum(), torch.tensor(ordinary_scale))
+    total.backward()
+    torch.testing.assert_close(losses.grad, torch.tensor([ordinary_scale, 0.0]))
+
+
 def test_reordering_items_keeps_objective_and_gradients() -> None:
     values = torch.tensor([1.0, 5.0, 9.0, 11.0], requires_grad=True)  # [4]
     permutation = torch.tensor([3, 1, 0, 2])  # [4]
@@ -87,7 +105,8 @@ def test_uneven_rank_partitions_and_cp_copies_match_global_reference(cp_copies: 
     sums = torch.tensor([16.0, 48.0, 44.0, 0.0, 0.0, 0.0], dtype=torch.float64)  # [6]
     counts = torch.tensor([2.0, 2.0, 1.0, 0.0, 0.0, 0.0], dtype=torch.float64)  # [6]
     presence = torch.tensor([1.0, 1.0, 1.0, 0.0, 0.0, 0.0], dtype=torch.float64)  # [6]
-    global_stats = torch.stack((sums, counts, presence)) * cp_copies  # [3,6]
+    weighted_sums = sums * sums.new_tensor([weights.get(name, 0.0) for name in MODALITIES])
+    global_stats = torch.stack((sums, counts, presence, weighted_sums, counts)) * cp_copies  # [5,6]
     world_size = 2 * cp_copies
     local_items = [
         {"image": global_items["image"], "video": _items(video_losses[:1], [2])},
@@ -95,7 +114,7 @@ def test_uneven_rank_partitions_and_cp_copies_match_global_reference(cp_copies: 
     ]
 
     def all_reduce(tensor: torch.Tensor, **kwargs: object) -> None:
-        tensor.copy_(global_stats)  # [2,6]
+        tensor.copy_(global_stats)  # [5,6]
 
     gradients: list[torch.Tensor] = []
     with (

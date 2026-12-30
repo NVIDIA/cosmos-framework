@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from hydra.core.config_store import ConfigStore
 
-from cosmos_framework.utils.lazy_config import LazyDict
+from cosmos_framework.configs.core import LazyDict
 from cosmos_framework.posttrain.config.rl import DPOConfig, OptimizerConfig, PreferenceEnvConfig, RefConfig
 
 cosmos3_ga_16bm8b_t2i_dpo_v1 = LazyDict(

@@ -19,6 +19,7 @@ from cosmos_framework.runtime.device import host_threads_per_local_rank, torch_h
 
 def is_causal_multiview_config(config: Any) -> bool:
     """Select multiview replay, leaving single-view Sim runtimes untouched."""
+    # multiview_maskless_kv is multiview_flex_kv's former name, which saved configs still carry.
     return bool(getattr(config, "video_temporal_causal", False)) and getattr(
         config, "teacher_forcing_kv_implementation", None
     ) in {"multiview_flex_kv", "multiview_maskless_kv"}

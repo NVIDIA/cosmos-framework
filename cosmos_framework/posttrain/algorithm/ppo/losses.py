@@ -295,6 +295,11 @@ def categorical_entropy(
     logits: torch.Tensor, mask: torch.Tensor
 ) -> torch.Tensor:  # logits: [...,V], mask: [...], returns []
     """Return masked mean categorical entropy from unnormalized logits."""
+    return masked_mean(categorical_entropy_per_token(logits), mask)
+
+
+def categorical_entropy_per_token(logits: torch.Tensor) -> torch.Tensor:
+    """Categorical entropy at each unnormalized logit row."""
     if logits.ndim == 0 or logits.shape[-1] == 0:
         raise ValueError(f"logits must have a non-empty vocabulary dimension, got shape {tuple(logits.shape)}")
     validate_finite(logits, "logits")
@@ -313,4 +318,4 @@ def categorical_entropy(
     per_category_entropy = -(probs * log_probs)  # [...,V]
     entropy = per_category_entropy.sum(dim=-1)  # [...]
     validate_finite(entropy, "categorical entropy")
-    return masked_mean(entropy, mask)  # []
+    return entropy  # []

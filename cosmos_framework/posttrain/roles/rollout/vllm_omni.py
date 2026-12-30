@@ -4,7 +4,7 @@
 
 Peer of ``roles/rollout/vllm.py`` for diffusion/multimodal policies. It owns everything that is the
 same for any Omni-served model -- engine construction, the worker RPC, the ``infer``/``infer_batch``
-contract that ``the external native policy rollout body`` also satisfies, and the receiving half of the
+serving contract, and the receiving half of the
 weight plane -- and leaves the model contract to subclass hooks.
 
 Weight plane. The body is a ``WeightReceiverBase`` like ``VLLMRollout``; the difference is that the live
@@ -382,7 +382,7 @@ class OmniPolicyBody(WeightReceiverBase):
         self._live_params = None
         self._mapping = None
 
-    def set_bucket_plan(self, plan: Any) -> None:
+    def set_bucket_plan(self, plan: Any, *, version: int | None = None) -> None:
         """Open the stream: install the plan, block inference, open the worker's update bracket."""
         if getattr(self, "engine_invalidated", False):
             raise RuntimeError(

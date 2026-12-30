@@ -63,6 +63,21 @@ activate() {
   source env.sh >/dev/null
 }
 
+# Keep the release URL and the digest of its installer in sync.
+ensure_uvx() (
+  command -v uvx >/dev/null && exit 0
+  local tmp
+  tmp=$(mktemp -d)
+  trap 'rm -rf -- "$tmp"' EXIT
+  curl -fsSL --proto '=https' --proto-redir '=https' \
+    https://github.com/astral-sh/uv/releases/download/0.11.29/uv-installer.sh -o "$tmp/uv-installer.sh"
+  (
+    cd "$tmp"
+    echo '504a79fd2ed0dcd47e7f04f0792cfd0871f62e24a7fe40fa8ae0f563a369f2bd  uv-installer.sh' | sha256sum --check -
+  )
+  sh "$tmp/uv-installer.sh"
+)
+
 setup() {
   if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
     if [ "$(id -u)" = 0 ]; then
@@ -73,7 +88,7 @@ setup() {
       exit 1
     fi
   fi
-  command -v uvx >/dev/null || curl -LsSf https://astral.sh/uv/0.11.29/install.sh | sh
+  ensure_uvx
   # README: driver r580 or newer uses cu130-train, driver r575 uses cu128-train. No GPU: cu130-train.
   local group="${COSMOS_UV_GROUP:-}" driver=""
   if [ -z "$group" ]; then
@@ -143,9 +158,9 @@ score() {
 }
 
 case "$STEP" in
-  setup | download | prepare | lora | score) "$STEP" ;;
+  ensure_uvx | setup | download | prepare | lora | score) "$STEP" ;;
   *)
-    echo "usage: bash .agents/skills/cosmos3-edge-worker-safety/scripts/run_subset.sh setup|download|prepare|lora|score" >&2
+    echo "usage: bash .agents/skills/cosmos3-edge-worker-safety/scripts/run_subset.sh ensure_uvx|setup|download|prepare|lora|score" >&2
     exit 1
     ;;
 esac

@@ -50,7 +50,7 @@ def test_dispatch_import_stays_torch_free() -> None:
 def test_lookup_hit_returns_registered_sharded_spec():
     spec = lookup("trainer", "train", "batch")
     assert isinstance(spec, Sharded)
-    assert spec.reduce == "cosmos_framework.posttrain.roles.trainer.llm:concat_batches"
+    assert spec.reduce == "cosmos_framework.posttrain.workers.dispatch:concat_batches"
     assert DISPATCH[("trainer", "train", "batch")] is spec
 
 
@@ -69,11 +69,14 @@ def test_nft_profile_overrides_generic_sharded_edges_with_exact_rank_contracts()
         ("reward", "score_with_provider_report", "trajectories"),
         ("buffer", "put_samples", "trajectories"),
         ("trainer", "train", "batch"),
+        ("trainer", "train_window", "batch"),
     }
     assert set(PROFILE_DISPATCH["nft"]) == expected
     for kind, method, param in expected:
         assert isinstance(lookup(kind, method, param, dispatch_profile="nft"), RankAligned)
     assert isinstance(lookup("trainer", "train", "batch"), Sharded), "GRPO default must stay unchanged"
+    assert lookup("trainer", "train_window", "batch") is None, "grouped windows are NFT-only"
+    assert bind_param_names("trainer", "train_window", (object(),), {}) == ["batch"]
 
 
 def test_unknown_dispatch_profile_fails_loudly() -> None:
@@ -92,7 +95,7 @@ def test_lookup_miss_returns_none():
     assert lookup("reward", "score", "trajectories") is None
     buffer_spec = lookup("buffer", "put_samples", "trajectories")
     assert isinstance(buffer_spec, Sharded)
-    assert buffer_spec.reduce == "cosmos_framework.posttrain.roles.trainer.llm:concat_batches"
+    assert buffer_spec.reduce == "cosmos_framework.posttrain.workers.dispatch:concat_batches"
 
 
 @pytest.mark.parametrize(

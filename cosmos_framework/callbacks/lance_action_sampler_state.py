@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Mapping
+import threading
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -23,6 +24,10 @@ _STATE_KIND: str = "lance_action_sampler"
 _LOADED_LANCE_ACTION_SAMPLER_STATE: dict[str, Any] | None = None
 _ACCEPTED_LANCE_ACTION_SAMPLER_STATE: dict[str, Any] | None = None
 _CURRENT_LANCE_ACTION_SAMPLER_IDENTITY: dict[str, Any] | None = None
+# A hybrid loader may start the Action loader on a background thread. Its hand-over from the
+# loaded to the accepted state and a checkpoint's read of both hold this lock, so the
+# checkpoint never sees the state between the two.
+_RESUME_STATE_LOCK: threading.Lock = threading.Lock()
 
 
 def _as_list(value: Any) -> list[Any]:
@@ -70,6 +75,26 @@ def stash_accepted_lance_action_sampler_resume_state(state_dict: Mapping[str, An
     """Store a validated Lance Action sampler state for callback cursor adoption."""
     global _ACCEPTED_LANCE_ACTION_SAMPLER_STATE
     _ACCEPTED_LANCE_ACTION_SAMPLER_STATE = dict(state_dict)
+
+
+def accept_lance_action_sampler_resume_state(load_state_dict: Callable[[dict[str, Any]], bool]) -> None:
+    """Consume the loaded state and stash it for cursor adoption if ``load_state_dict`` accepts it.
+
+    Holds the lock that ``LanceActionSamplerStateCallback.state_dict`` takes, so a
+    checkpoint saved from another thread meanwhile keeps the pending state. The
+    loaded state is consumed only once ``load_state_dict`` returns, either accepting
+    it or falling back to random sampling. If it raises, the state stays pending: on
+    a background startup thread the error reaches training only at a later fetch,
+    and a checkpoint saved before then must still carry the cursor.
+    """
+    with _RESUME_STATE_LOCK:
+        state_dict = _LOADED_LANCE_ACTION_SAMPLER_STATE
+        if state_dict is None:
+            return
+        accepted = load_state_dict(state_dict)
+        consume_lance_action_sampler_resume_state()
+        if accepted:
+            stash_accepted_lance_action_sampler_resume_state(state_dict)
 
 
 def stash_current_lance_action_sampler_identity_state(state_dict: Mapping[str, Any]) -> None:
@@ -308,15 +333,18 @@ class LanceActionSamplerStateCallback(Callback):
         """Return the checkpoint payload for this rank."""
         if not self.enabled:
             return {}
-        self._adopt_accepted_resume_state_if_needed()
-        if self._next_draw_count is None:
-            # A selectively started Action child may not have been visited yet.
-            # Preserve the pending payload without adopting its cursor. The loader
-            # still validates identity/topology when it starts; rejection consumes
-            # and clears this stash, so an incompatible cursor cannot reappear.
-            if _LOADED_LANCE_ACTION_SAMPLER_STATE is not None:
-                return {self.dataloader_state_key: copy.deepcopy(_LOADED_LANCE_ACTION_SAMPLER_STATE)}
-            return {}
+        with _RESUME_STATE_LOCK:
+            self._adopt_accepted_resume_state_if_needed()
+            if self._next_draw_count is None:
+                # A selectively started Action child may not have been visited yet.
+                # Preserve the pending payload without adopting its cursor. The loader
+                # still validates identity/topology when it starts; a random fallback
+                # consumes and clears this stash, so an incompatible cursor cannot
+                # reappear. A strict rejection raises and keeps it, so the checkpoint
+                # it may still reach saves the loaded cursor, not an empty state.
+                if _LOADED_LANCE_ACTION_SAMPLER_STATE is not None:
+                    return {self.dataloader_state_key: copy.deepcopy(_LOADED_LANCE_ACTION_SAMPLER_STATE)}
+                return {}
 
         required_identity_keys = (
             "rank_group",

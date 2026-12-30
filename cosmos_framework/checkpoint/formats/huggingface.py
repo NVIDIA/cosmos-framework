@@ -58,7 +58,7 @@ import torch
 import torch.distributed as dist
 from safetensors.torch import load as load_safetensors
 from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, distribute_tensor
 
 from cosmos_framework.checkpoint.formats.hf_vlm_rules import is_moe_vlm, tensor_names_to_skip_for
 from cosmos_framework.checkpoint.replicated import load_on_rank_zero
@@ -984,27 +984,25 @@ def convert_weight_from_qwen3_hf(
 ) -> tuple[str | None, torch.Tensor | None]:
     """Map Qwen3 VL / LLM HF weights to the Cosmos3 VFM layout and shard them.
 
-    Steps:
+    Two routing classes drive the sharding behavior:
 
-    1. Strip the ``model.language_model.`` prefix (so keys from the VL
-       checkpoint variant collapse onto the LLM key namespace).
-    2. Classify the resulting ``dest_name`` against two allowlists:
+    - ``"default"`` — sharded along dim 0 by FSDP on ``dp_shard_mesh``.  Used
+      for embeddings, norms, attention/MLP projections, and (when EP is
+      *off*) the fused ``mlp.experts.*`` tensors.
+    - ``"moe"``     — only when ``parallel_dims.ep_enabled`` is True.  These
+      are the fused expert tensors. They are transposed from the HF layout
+      ``gate_up_proj [E,D,2I]`` / ``down_proj [E,I,D]`` into the model's
+      output-first ``[E,2I,D]`` / ``[E,D,I]`` here, unconditionally rather than by
+      shape, so square experts load correctly too. Dim 0 is then sharded by
+      ``ep`` and dim 2 (input features) is FSDP-sharded by
+      ``dp_shard_with_ep`` when FSDP is active, both axes from
+      ``parallel_dims.moe_mesh``. Inference with FSDP disabled keeps the full
+      input-feature dimension on each EP rank.
 
-       - **used_patterns** — embeddings, norms, attention/MLP projections,
-         fused ``mlp.experts.{gate_up_proj,down_proj}``, and
-         ``mlp.gate.weight``.  Matching keys are kept.
-       - **discarded_patterns** — ``model.visual.*`` (the vision tower is
-         loaded separately) and ``sound_und_model.*`` (audio understanding).
-         Matching keys are dropped
-         and the function returns ``(None, None)``.
-
-       A key that matches neither raises :class:`ValueError`.
-    3. Shard kept tensors along dim 0 on the FSDP ``dp_shard`` mesh via
-       :func:`_shard_tensor_on_fsdp_mesh`.  Expert parallelism is **not**
-       handled here — fused expert tensors flow through the same FSDP
-       sharding as the rest, which is correct only for ``ep == 1``; the
-       moe-mesh sharding path will need to be added back when EP support
-       lands.
+    Vision-tower keys (``model.visual.*``) and audio-understanding keys
+    (``sound_und_model.*``) are intentionally dropped — the function returns
+    ``(None, None)`` for them. Any key that matches no valid pattern raises
+    :class:`ValueError`.
 
     Args:
         tensor: Raw HF tensor.
@@ -1018,17 +1016,19 @@ def convert_weight_from_qwen3_hf(
     """
     dest_name = name.replace("model.language_model.", "model.")
 
-    used_patterns = [
-        r"^lm_head\.weight$",
-        r"^model\.embed_tokens\.weight$",
-        r"^model\.norm\.weight$",
-        r"^model\.layers\.(\d+)\.(input_layernorm|post_attention_layernorm)\.weight$",
-        r"^model\.layers\.(\d+)\.self_attn\.(q_norm|k_norm|v_norm)\.weight$",
-        r"^model\.layers\.(\d+)\.self_attn\.(q_proj|k_proj|v_proj|o_proj)\.weight$",
-        r"^model\.layers\.(\d+)\.mlp\.(gate_proj|up_proj|down_proj)\.weight$",
-        r"^model\.layers\.(\d+)\.mlp\.experts\.(gate_up_proj|down_proj)$",
-        r"^model\.layers\.(\d+)\.mlp\.gate\.weight$",
-    ]
+    uses_ep = parallel_dims is not None and parallel_dims.ep_enabled
+
+    valid_patterns = {
+        r"^lm_head\.weight$": "default",
+        r"^model\.embed_tokens\.weight$": "default",
+        r"^model\.norm\.weight$": "default",
+        r"^model\.layers\.(\d+)\.(input_layernorm|post_attention_layernorm)\.weight$": "default",
+        r"^model\.layers\.(\d+)\.self_attn\.(q_norm|k_norm|v_norm)\.weight$": "default",
+        r"^model\.layers\.(\d+)\.self_attn\.(q_proj|k_proj|v_proj|o_proj)\.weight$": "default",
+        r"^model\.layers\.(\d+)\.mlp\.(gate_proj|up_proj|down_proj)\.weight$": "default",
+        r"^model\.layers\.(\d+)\.mlp\.experts\.(gate_up_proj|down_proj)$": "moe" if uses_ep else "default",
+        r"^model\.layers\.(\d+)\.mlp\.gate\.weight$": "default",
+    }
 
     discarded_patterns = [
         r"^model\.visual\.",
@@ -1037,21 +1037,50 @@ def convert_weight_from_qwen3_hf(
         r"^sound_und_model\.",
     ]
 
-    def _is_used_pattern(dest_name: str) -> bool:
-        for used_pattern in used_patterns:
-            if re.search(used_pattern, dest_name) is not None:
-                return True
+    def _find_assigned_mesh_key(dest_name: str) -> str | None:
+        for valid_pattern, mesh_key in valid_patterns.items():
+            if re.search(valid_pattern, dest_name) is not None:
+                return mesh_key
 
         for discarded_pattern in discarded_patterns:
             if re.search(discarded_pattern, dest_name) is not None:
-                return False
+                return None
 
         raise ValueError(f"Unexpected weight found in checkpoint: {dest_name}")
 
-    if _is_used_pattern(dest_name):
+    assigned_mesh_key = _find_assigned_mesh_key(dest_name)
+    if assigned_mesh_key is None:
+        return None, None
+
+    if assigned_mesh_key == "default":
         return dest_name, _shard_tensor_on_fsdp_mesh(tensor, parallel_dims)
 
-    return None, None
+    elif assigned_mesh_key == "moe":
+        ep_rank, ep_size = _get_local_rank_and_size(parallel_dims.moe_mesh["ep"])
+        fsdp_rank, fsdp_size = (
+            _get_local_rank_and_size(parallel_dims.moe_mesh["dp_shard"]) if parallel_dims.dp_enabled else (0, 1)
+        )
+        tensor = tensor.mT  # HF [E,D,2I] / [E,I,D] -> output-first [E,2I,D] / [E,D,I]
+        if tensor.shape[0] % ep_size != 0:
+            raise ValueError(f"Shard shape {tensor.shape} is not divisible by ep_size {ep_size} on dim 0")
+        shard = tensor.chunk(chunks=ep_size, dim=0)[ep_rank]  # [E/ep,N,K]
+        # FSDP2 shards dim 2 as DTensor ``Shard`` does, so it need not divide evenly: ``torch.chunk``
+        # pieces, the trailing ones shorter or empty.
+        shard = _dtensor_shard_chunk(shard, fsdp_size, dim=2, index=fsdp_rank)  # [E/ep,N,K_local]
+        return dest_name, shard.contiguous()  # [E/ep,N,K_local], output-first
+
+    else:
+        raise ValueError(f"Unexpected mesh key: {assigned_mesh_key}")
+
+
+def _dtensor_shard_chunk(tensor: torch.Tensor, num_chunks: int, dim: int, index: int) -> torch.Tensor:
+    """Rank ``index``'s piece of ``tensor`` under ``Shard(dim)`` over ``num_chunks`` ranks.
+
+    DTensor (and FSDP2) split with ``torch.chunk``: pieces of ``ceil(size / num_chunks)``, so trailing
+    ranks hold shorter pieces, or empty ones when ``torch.chunk`` returns fewer than ``num_chunks``.
+    """
+    chunks = tensor.chunk(chunks=num_chunks, dim=dim)
+    return chunks[index] if index < len(chunks) else tensor.narrow(dim, 0, 0)
 
 
 def convert_weight_from_nemotron_vl_hf(
@@ -1565,6 +1594,7 @@ def load_vlm_model(
     keys_loaded: set[str] = set()
     skipped_model_keys: set[str] = set()
     unexpected_index_keys: set[str] = set()
+    validate_source = getattr(model, "validate_checkpoint_tensor", None)
 
     target_device = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -1598,8 +1628,15 @@ def load_vlm_model(
                 unexpected_index_keys.add(dest_name)
             continue  # extra checkpoint key — ignore (flat layouts only)
 
+        # copy_ converts to the destination dtype. Check source invariants before that can lose information.
+        if callable(validate_source):
+            validate_source(dest_name, tensor)
         target = vlm_state_dict[dest_name]
         is_dtensor = isinstance(target, DTensor)
+        if is_dtensor and "ep" in (target.device_mesh.mesh_dim_names or ()):
+            # Expert-parallel experts are sharded on their own mesh, which this dense dim-0 rule ignores.
+            # EP runs only in the MoT pipeline, whose loader (load_vfm_model) uses the target placements.
+            raise ValueError(f"{dest_name}: load_vlm_model does not load expert-parallel expert weights")
         local_view = target.to_local() if is_dtensor else target
         tensor = match_expert_layout(dest_name, tensor, target)  # HF experts are [E,D,2I] / [E,I,D]
 
@@ -1660,6 +1697,12 @@ def load_vlm_model(
             f"not found in checkpoint '{checkpoint_path}'. First up to 10: "
             f"{sorted(real_missing)[:10]}"
         )
+    # Direct tensor copies bypass nn.Module's state-dict hooks. Let each state owner
+    # validate its loaded values after the complete checkpoint has been copied.
+    for module in model.modules():
+        validate_checkpoint = getattr(module, "validate_loaded_checkpoint", None)
+        if callable(validate_checkpoint):
+            validate_checkpoint()
     log.info(
         f"load_vlm_model: loaded {len(keys_loaded)} tensors from {checkpoint_path} in {time.time() - start_time:.1f}s"
     )
@@ -1724,15 +1767,15 @@ def load_vfm_model(
     Preconditions (mirror :func:`load_language_model` /
     :func:`load_vlm_model`):
 
-    - ``parallelize()`` has been called on the network so parameters
-      are DTensors;
+    - ``parallelize()`` has been called on the network so distributed
+      parameters carry their final DTensor placements;
     - tied embeddings, if any, have been bound at the parameter level
       before this function (the loader's tied-``lm_head`` fix-up only
       copies *data*, not Parameter identity).
     - ``parallel_dims.build_meshes()`` has been called when
       ``parallel_dims`` is non-None and ``dp_shard > 1``; otherwise
-      ``dp_shard_mesh`` returns None and the loader silently falls back
-      to single-rank loading.
+      ``dp_shard_mesh`` returns None and every rank reads every file.
+      Local sharding always follows the target parameter's placements.
 
     Skip + tolerance semantics:
 
@@ -1765,31 +1808,30 @@ def load_vfm_model(
     :func:`load_vlm_model`.  This keeps the loader composable with
     superset checkpoints.
 
-    Note on MoE: Cosmos3's MoT pathway uses ``_moe_gen``-suffixed
-    *parameter* duplication of the standard dense layout — not HF-native
-    ``mlp.experts.*`` modules — so the FSDP shard rule is the same as for
-    dense models (slice on dim 0).  True HF MoE VLMs (e.g.
-    ``Qwen3-VL-30B-A3B``) inside ``language_model`` fuse their experts
-    into ``[num_experts, ...]`` tensors, whose dim 0 is likewise the FSDP
-    shard axis, so they take the same path (as they do in
-    :func:`load_vlm_model`).
+    Note on MoE: both the understanding and ``_moe_gen`` expert towers
+    follow their target DTensor placements. EP shards the expert axis
+    (dim 0), and expert FSDP, when enabled, shards dim 2: the input features
+    of the output-first ``gate_up_proj [E, 2I, D]`` and ``down_proj [E, D, I]``,
+    which keeps each expert's gate and up rows together. Dense parameters
+    retain their ordinary FSDP layout; replicated parameters and buffers
+    receive the complete checkpoint tensor.
 
     Args:
         model: A ``Cosmos3VFMNetwork`` (typically wrapped in FSDP).
             The function reads ``model.state_dict()`` and copies the
-            checkpoint into matching slots; FSDP-sharded DTensor
-            parameters are handled via ``to_local()`` + dim-0 slicing.
+            checkpoint into matching slots; DTensor parameters receive
+            the local shard selected by their device mesh and placements.
         checkpoint_path: Directory containing one or more
             ``*.safetensors`` shards.  May be a local path or an
             ``s3://`` / ``gs://`` URI (routed via ``easy_io``).
         credential_path: Path to S3/GCS credential file, or ``None``
             for local filesystem.
         parallel_dims: ``ParallelDims`` instance, or ``None`` for the
-            single-rank fallback.  When non-None and ``dp_shard > 1``,
+            single-rank I/O fallback. When non-None and ``dp_shard > 1``,
             the caller must have called ``parallel_dims.build_meshes()``
-            first; otherwise the loader silently degrades to
-            single-rank loading (every rank reads every file and slices
-            locally — correct but I/O-redundant for ``dp_shard <= 1``).
+            first to distribute file reads and broadcast tensors across
+            the FSDP group. This I/O group does not determine parameter
+            sharding; each target tensor's placements do.
         skip_patterns: Optional list of regex patterns matched
             (``re.fullmatch``) against the resolved model state-dict
             key.  See "Skip + tolerance semantics" above.
@@ -1838,15 +1880,6 @@ def load_vfm_model(
 
     target_device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    # Resolve the FSDP shard axis.
-    dp_shard_mesh = _get_dp_shard_mesh(parallel_dims)
-    if dp_shard_mesh is not None:
-        shard_rank = dp_shard_mesh.get_local_rank()
-        shard_size = dp_shard_mesh.size()
-    else:
-        shard_rank = 0
-        shard_size = 1
-
     for ckpt_name, tensor in loader.iterate_tensors(
         all_tensor_names,
         tensor_to_rank,
@@ -1883,15 +1916,20 @@ def load_vfm_model(
         if dest_name not in vfm_state_dict:
             continue  # extra checkpoint key — ignore (matches load_vlm_model)
 
-        target = vfm_state_dict[dest_name]
-        is_dtensor = isinstance(target, DTensor)
-        local_view = target.to_local() if is_dtensor else target
+        target = vfm_state_dict[dest_name]  # [*global_shape]
         tensor = match_expert_layout(dest_name, tensor, target)  # exports predating output-first experts
-
-        # Slice with the FSDP (shard_rank, shard_size), not loader.rank/world_size.
-        shard = _shard_first_dim(tensor, shard_size, shard_rank)
+        if isinstance(target, DTensor):
+            local_view = target.to_local()  # [*local_shape]
+            # The I/O group has already supplied the full tensor on every rank.
+            # Use the target's actual EP/FSDP placements without another collective.
+            shard = distribute_tensor(
+                tensor, target.device_mesh, target.placements, src_data_rank=None
+            ).to_local()  # [*local_shape]
+        else:
+            local_view = target  # [*global_shape]
+            shard = tensor  # [*global_shape], replicated parameters and buffers
         if shard.device != local_view.device:
-            shard = shard.to(local_view.device)
+            shard = shard.to(local_view.device)  # [*local_shape]
 
         if shard.shape != local_view.shape:
             raise ValueError(

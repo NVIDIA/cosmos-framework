@@ -8,6 +8,7 @@ from __future__ import annotations  # noqa: I001
 import contextlib
 import io
 import json
+import math
 import tarfile
 from collections.abc import Iterator, Sequence
 from pathlib import Path
@@ -324,6 +325,30 @@ def select_scans_for_camera_window(
     if not np.all(np.isfinite(ambiguities)) or any(value <= 0.0 for value in ambiguities):
         raise ValueError("manifest doppler_ambiguity values must be finite and positive")
     return chosen
+
+
+def scan_video_frames_for_camera_window(
+    manifest: dict[str, Any], *, min_camera_frame_id: int, max_camera_frame_id: int
+) -> torch.Tensor:
+    """Each selected scan's unrounded camera-frame position ``[T]`` float64 (the manifest's ``video_frame``).
+
+    The scans are exactly those :func:`select_scans_for_camera_window` picks for the same window, in the same order,
+    so row ``i`` belongs to scan ``i`` of :func:`load_radar_video_for_camera_window`. Raises when any is missing or
+    not finite: a measured scan time cannot be filled in.
+    """
+    chosen = select_scans_for_camera_window(
+        manifest, min_camera_frame_id=min_camera_frame_id, max_camera_frame_id=max_camera_frame_id
+    )
+    try:
+        video_frames = torch.tensor(
+            [math.nan if scan.get("video_frame") is None else float(scan["video_frame"]) for scan in chosen],
+            dtype=torch.float64,
+        )  # [T]
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"radar manifest has a non-numeric video_frame ({error})") from error
+    if not bool(torch.isfinite(video_frames).all()):
+        raise ValueError("radar manifest has no finite video_frame for every scan in the window")
+    return video_frames
 
 
 def decode_scan_grids(

@@ -55,7 +55,10 @@ def sim_side_roots() -> tuple[str, ...]:
     a measured, enforced property -- which is the precondition for ever deleting the pin from
     ``docker/Dockerfile.behavior1k``.
     """
-    return ("cosmos_framework.posttrain.roles.env.sim_server",)
+    return (
+        "cosmos_framework.posttrain.roles.env.sim_server",
+        "cosmos_framework.posttrain.roles.env.sim_supervisor",
+    )
 
 
 #: The shared data contract. Zero-dependency by construction and imported by both halves of

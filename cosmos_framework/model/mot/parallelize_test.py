@@ -14,7 +14,7 @@ from cosmos_framework.configs.base.defaults.activation_checkpointing import (
     ActivationCheckpointingConfig,
 )
 from cosmos_framework.configs.base.defaults.compile import CompileConfig
-from cosmos_framework.model.mot.parallelize import (
+from cosmos_framework.parallelism.strategies.mot import (
     apply_compile,
     apply_fsdp,
     materialize_non_offloaded_state,
@@ -48,6 +48,7 @@ class TestFSDPCPUOffload:
     ) -> None:
         model = self._model_with_two_layers()
         parallel_dims = SimpleNamespace(
+            ep_enabled=False,
             fsdp_cpu_offload=cpu_offload,
             enable_inference_mode=inference_mode,
             fsdp_separate_reasoner_mlp=False,
@@ -56,12 +57,12 @@ class TestFSDPCPUOffload:
 
         with (
             patch(
-                "cosmos_framework.model.mot.parallelize.fsdp_mesh",
+                "cosmos_framework.parallelism.strategies.mot.fsdp_mesh",
                 return_value=mesh,
             ),
-            patch("cosmos_framework.model.mot.parallelize.fully_shard") as mock_shard,
+            patch("cosmos_framework.parallelism.strategies.mot.fully_shard") as mock_shard,
             patch(
-                "cosmos_framework.model.mot.parallelize.register_fsdp_forward_method"
+                "cosmos_framework.parallelism.strategies.mot.register_fsdp_forward_method"
             ) as mock_register,
         ):
             apply_fsdp(model, parallel_dims)
@@ -85,16 +86,16 @@ class TestFSDPCPUOffload:
             block.mlp = torch.nn.Linear(4, 4)
         # ParallelDims accepts fsdp_separate_reasoner_mlp only in inference mode.
         parallel_dims = SimpleNamespace(
-            fsdp_cpu_offload=False, enable_inference_mode=True, fsdp_separate_reasoner_mlp=True
+            ep_enabled=False, fsdp_cpu_offload=False, enable_inference_mode=True, fsdp_separate_reasoner_mlp=True
         )
 
         with (
             patch(
-                "cosmos_framework.model.mot.parallelize.fsdp_mesh",
+                "cosmos_framework.parallelism.strategies.mot.fsdp_mesh",
                 return_value=object(),
             ),
-            patch("cosmos_framework.model.mot.parallelize.fully_shard") as mock_shard,
-            patch("cosmos_framework.model.mot.parallelize.register_fsdp_forward_method"),
+            patch("cosmos_framework.parallelism.strategies.mot.fully_shard") as mock_shard,
+            patch("cosmos_framework.parallelism.strategies.mot.register_fsdp_forward_method"),
         ):
             apply_fsdp(model, parallel_dims)
 
@@ -115,7 +116,7 @@ class TestFSDPCPUOffload:
         first_block = model.model.layers.get_submodule("0")
         first_block.register_buffer("positions", torch.arange(3))  # [3]
         parallel_dims = SimpleNamespace(
-            fsdp_cpu_offload=True, enable_inference_mode=True, fsdp_separate_reasoner_mlp=False
+            ep_enabled=False, fsdp_cpu_offload=True, enable_inference_mode=True, fsdp_separate_reasoner_mlp=False
         )
         mesh = SimpleNamespace(device_type="cpu")
         blocks = list(model.model.layers.children())
@@ -131,14 +132,14 @@ class TestFSDPCPUOffload:
 
         with (
             patch(
-                "cosmos_framework.model.mot.parallelize.fsdp_mesh",
+                "cosmos_framework.parallelism.strategies.mot.fsdp_mesh",
                 return_value=mesh,
             ),
             patch(
-                "cosmos_framework.model.mot.parallelize.fully_shard",
+                "cosmos_framework.parallelism.strategies.mot.fully_shard",
                 side_effect=record_wrap_order,
             ),
-            patch("cosmos_framework.model.mot.parallelize.register_fsdp_forward_method"),
+            patch("cosmos_framework.parallelism.strategies.mot.register_fsdp_forward_method"),
         ):
             apply_fsdp(model, parallel_dims)
 
@@ -167,19 +168,21 @@ class TestFSDPCPUOffload:
         calls: list[str] = []
         model = torch.nn.Module()
         compile_config = SimpleNamespace(enabled=True)
-        parallel_dims = SimpleNamespace(cp_enabled=False, dp_enabled=True, fsdp_separate_reasoner_mlp=False)
+        parallel_dims = SimpleNamespace(
+            ep_enabled=False, cp_enabled=False, dp_enabled=True, fsdp_separate_reasoner_mlp=False
+        )
 
         with (
             patch(
-                "cosmos_framework.model.mot.parallelize.apply_ac",
+                "cosmos_framework.parallelism.strategies.mot.apply_ac",
                 side_effect=lambda *_: calls.append("ac"),
             ),
             patch(
-                "cosmos_framework.model.mot.parallelize.apply_compile",
+                "cosmos_framework.parallelism.strategies.mot.apply_compile",
                 side_effect=lambda *_, **__: calls.append("compile"),
             ),
             patch(
-                "cosmos_framework.model.mot.parallelize.apply_fsdp",
+                "cosmos_framework.parallelism.strategies.mot.apply_fsdp",
                 side_effect=lambda *_: calls.append("fsdp"),
             ),
         ):
@@ -223,7 +226,7 @@ class TestCudaGraphScope:
             seen_options.append(options)
             return block
 
-        with patch("cosmos_framework.model.mot.parallelize.torch.compile", fake_compile):
+        with patch("cosmos_framework.parallelism.strategies.mot.torch.compile", fake_compile):
             apply_compile(model, CompileConfig(enabled=True, use_cuda_graphs=use_cuda_graphs, cuda_graph_scope=scope))
 
         assert len(seen_options) == 1
@@ -239,7 +242,7 @@ class TestCudaGraphScope:
             seen_dynamic.append(kwargs["dynamic"])
             return block
 
-        with patch("cosmos_framework.model.mot.parallelize.torch.compile", fake_compile):
+        with patch("cosmos_framework.parallelism.strategies.mot.torch.compile", fake_compile):
             apply_compile(
                 model, CompileConfig(enabled=True, use_cuda_graphs=True, cuda_graph_scope=scope, compile_dynamic=True)
             )

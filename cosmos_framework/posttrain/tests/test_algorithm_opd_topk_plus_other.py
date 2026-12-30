@@ -80,3 +80,22 @@ def test_malformed_teacher_support_fails_closed(
 
     with pytest.raises(ValueError, match=message):
         TopKPlusOtherDivergence(beta=1.0).per_token(logits, [signal], torch.device("cpu"))
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("beta", [0.0, 0.37, 1.0])
+def test_teacher_near_unit_support_keeps_complement_for_all_beta_values(beta: float) -> None:
+    from cosmos_framework.posttrain.algorithm.opd import _teacher_partition, topk_slice_divergence
+
+    teacher_support = torch.tensor([[-1.0e-8]], dtype=torch.float32)
+    teacher = _teacher_partition(teacher_support, 1.0e-5)
+    assert (1.0 - teacher_support.exp()).item() == 0
+    torch.testing.assert_close(teacher[:, 1].exp(), torch.tensor([1.0e-8]), rtol=1e-6, atol=0)
+
+    support = torch.tensor([[-0.02]], requires_grad=True)
+    got = topk_plus_other_divergence(support, teacher_support, beta=beta)
+    oracle = torch.cat((support, (1.0 - support.exp()).log()), dim=1)
+    want = topk_slice_divergence(oracle, teacher, beta=beta)
+    torch.testing.assert_close(got, want)
+    torch.testing.assert_close(torch.autograd.grad(got.sum(), support)[0], torch.autograd.grad(want.sum(), support)[0])

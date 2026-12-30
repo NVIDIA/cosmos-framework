@@ -23,7 +23,7 @@ MoE auxiliary losses are added by the caller after this supervised reduction.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import prod
 
 import torch
@@ -89,6 +89,9 @@ class ModalityLossItems:
     valid: torch.Tensor  # [N_items]
     num_samples: int | None = None
     token_counts: torch.Tensor | None = None  # [N_items], supervised packed tokens
+
+    # Mixed packs can disable individual targets while retaining their raw counts for activity and logging.
+    objective_scales: torch.Tensor | None = None  # [N_items], per-item SR multipliers
 
     def token_sum_and_count(self) -> tuple[torch.Tensor, torch.Tensor]:
         """Weight active-token item means by their supervised packed-token counts."""
@@ -173,6 +176,7 @@ def build_modality_loss_items(
     vision_is_image: list[bool] | None,
     is_image_batch: bool,
     token_counts: Mapping[str, torch.Tensor | None] | None = None,
+    vision_objective_scales: torch.Tensor | None = None,
 ) -> dict[str, ModalityLossItems]:
     """Associate weighted flow losses with logical owners and image/video identity.
 
@@ -229,12 +233,18 @@ def build_modality_loss_items(
             selected_counts = (
                 counts if rows is None or counts is None else counts.index_select(0, metadata[1])
             )  # [N_selected] or None
+            scales = (
+                vision_objective_scales.index_select(0, metadata[1])
+                if rows is not None and vision_objective_scales is not None
+                else None
+            )
             result[modality] = ModalityLossItems(
                 selected_losses,
                 metadata[0],
                 selected_valid,
                 num_samples=len(owner_to_index),
                 token_counts=selected_counts,
+                objective_scales=scales,
             )
     return result
 
@@ -247,6 +257,7 @@ def reduce_global_modality_means_with_activity(
     group: dist.ProcessGroup | None = None,
     gradient_average_size: int = 1,
     token_mean: bool = False,
+    row_metrics: dict[str, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
     """Return the objective, modality means, input presence, and target presence.
 
@@ -287,16 +298,27 @@ def reduce_global_modality_means_with_activity(
     reference = next(iter(items.values())).weighted_losses  # [N_items]
     local_sums: list[torch.Tensor] = []
     local_counts: list[torch.Tensor] = []
+    objective_sums: list[torch.Tensor] = []
+    objective_counts: list[torch.Tensor] = []
     for name in MODALITIES:
-        if name in items:
-            local_sum, local_count = (
-                items[name].sample_sum_and_count() if not token_mean else items[name].token_sum_and_count()
-            )  # [], []
-        else:
+        item = items.get(name)
+        if item is None:
             local_sum = reference[:0].sum()  # [], graph-connected zero without reading invalid entries
             local_count = reference.new_zeros(())  # []
+        else:
+            local_sum, local_count = item.token_sum_and_count() if token_mean else item.sample_sum_and_count()
         local_sums.append(local_sum)
         local_counts.append(local_count)
+        if item is not None and item.objective_scales is not None:
+            # Keep raw diagnostics above. A disabled SR item contributes neither loss nor count to the objective.
+            scaled = replace(
+                item,
+                weighted_losses=item.weighted_losses * item.objective_scales,
+                valid=item.valid & item.objective_scales.ne(0),
+            )
+            local_sum, local_count = scaled.token_sum_and_count() if token_mean else scaled.sample_sum_and_count()
+        objective_sums.append(local_sum)
+        objective_counts.append(local_count)
 
     sums = torch.stack(local_sums)  # [6]
     counts = torch.stack(local_counts)  # [6]
@@ -308,14 +330,16 @@ def reduce_global_modality_means_with_activity(
     # Counts are contributing samples, or supervised tokens for global_token_mean.
     # FP64 keeps the small collective stable for large distributed sample totals.
     stats = [sums.detach().double(), counts.detach().double(), input_presence]  # list[[6]]
-    if token_mean:
-        enabled = weight_tensor.ne(0)  # [6]
-        weighted_sums = torch.where(enabled, weight_tensor * sums, 0.0)  # [6]
-        enabled_counts = torch.where(enabled, counts, 0.0)  # [6]
-        # Preserve raw sums/counts for diagnostics. Aggregate weighted numerators
-        # and enabled counts locally, before mixing ranks with different SR scales.
-        stats.extend([weighted_sums.detach().double(), enabled_counts.detach().double()])
-    global_stats = torch.stack(stats)  # [3,6] or [5,6]
+    enabled = weight_tensor.ne(0)  # [6]
+    weighted_sums = torch.where(enabled, weight_tensor * torch.stack(objective_sums), 0.0)  # [6]
+    stats.append(weighted_sums.detach().double())
+    enabled_counts = torch.where(enabled, torch.stack(objective_counts), 0.0)  # [6]
+    stats.append(enabled_counts.detach().double())
+    if row_metrics is not None:
+        # Token mode shares a denominator. Sample mode keeps one per modality.
+        row_stats = torch.stack((weighted_sums.detach(), enabled_counts))
+        row_metrics["_row_objective_stats"] = row_stats.sum(dim=1, keepdim=True) if token_mean else row_stats
+    global_stats = torch.stack(stats)  # [5,6] on every rank, including ranks without SR
     if gradient_average_size > 1:
         dist.all_reduce(global_stats, group=group)
 
@@ -327,9 +351,11 @@ def reduce_global_modality_means_with_activity(
         denominator = global_stats[4].sum().clamp(min=1).to(sums.dtype)  # []
         backward_loss = weighted_sums.sum() * gradient_average_size / denominator  # []
         logged_loss = global_stats[3].sum().to(sums.dtype) / denominator  # []
-        total_loss = logged_loss + (backward_loss - backward_loss.detach())  # []
     else:
-        total_loss = sums.sum() * 0.0 + (weight_tensor * means_tensor).sum()  # []
+        objective_denominators = global_stats[4].clamp(min=1)  # [6]
+        backward_loss = (weighted_sums * gradient_average_size / objective_denominators.to(sums.dtype)).sum()
+        logged_loss = (global_stats[3] / objective_denominators).sum().to(sums.dtype)
+    total_loss = logged_loss + (backward_loss - backward_loss.detach())  # []
     means = dict(zip(MODALITIES, means_tensor.unbind(), strict=True))  # dict of []
     global_input_presence = global_stats[2].gt(0)  # [6]
     global_target_presence = global_stats[1].gt(0)  # [6]

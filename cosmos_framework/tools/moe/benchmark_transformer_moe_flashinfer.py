@@ -574,7 +574,7 @@ class PyTorchGroupedMoE(nn.Module):
             list(reference.routes), config.num_tokens, config.topk
         )  # [S,K], [S,K]
         self.register_buffer("topk_ids", ids.long())  # [S,K]
-        self.register_buffer("topk_weights", scores.bfloat16())  # [S,K]
+        self.register_buffer("topk_weights", scores)  # [S,K] fp32, as the native experts take them
         self.register_buffer("assignments", torch.ones(ids.numel(), device=ids.device, dtype=torch.int32))  # [S*K]
 
     def routed_forward(self, normalized: torch.Tensor) -> torch.Tensor:  # [S,D] -> [S,D]

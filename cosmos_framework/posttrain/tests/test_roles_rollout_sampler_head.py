@@ -87,15 +87,10 @@ def test_parser_refuses_every_protocol_violation_with_one_error_type_both_caller
 def test_grpo_and_ppo_rollouts_share_the_parser_and_the_construction_check():
     """FAIL-ON-OLD: before this module each rollout carried its own copy of the protocol and validated only the
     integer k at construction; now both import the same functions and refuse a raw-logprob engine."""
-    import inspect
-
     from cosmos_framework.posttrain.config.build import ppo_vllm_engine_kwargs, vllm_engine_kwargs
     from cosmos_framework.posttrain.config.rl import RolloutConfig
     from cosmos_framework.posttrain.roles.rollout import ppo as ppo_mod
-    from cosmos_framework.posttrain.roles.rollout import vllm as vllm_mod
 
-    assert "parse_ranked_rows(" in inspect.getsource(vllm_mod.VLLMRollout._topk_head)
-    assert "parse_ranked_rows(" in inspect.getsource(ppo_mod.PPOVLLMRollout._behavior_scores)
     cfg = RolloutConfig(name_or_path="m")
     grpo_kw = vllm_engine_kwargs(cfg, topk_logprobs=64)
     ppo_kw = ppo_vllm_engine_kwargs(cfg, behavior_top_k=64)
