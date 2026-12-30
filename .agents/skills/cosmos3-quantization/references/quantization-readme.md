@@ -35,6 +35,8 @@ quantize_fp8_checkpoint(
 )
 ```
 
+> **Skill note (not in the source):** `quantize_fp8_checkpoint` stages into `<output_dir.parent>/.quantized_transformer_<profile>.tmp` and removes an existing `transformer/` during assembly. Use the guarded runnable blocks in [`../SKILL.md`](../SKILL.md) with a fresh per-run output root and pass the printed `Exported to:` path as `CKPT_DIR` when inspecting.
+
 `calibration_behavior="framework"` is the default for new checkpoints and is
 explicit in the notebook calls. It uses the framework sampler and model
 behavior. `calibration_behavior="legacy"` is an opt-in compatibility recipe;

@@ -23,7 +23,7 @@ and apply general post-training quantization (PTQ) principles when designing or 
 recipes for diffusion and multimodal models.
 
 Concrete example: BF16 `nvidia/Cosmos3-Edge` + `DEMO=1` calibration (`t2v`, 1 prompt,
-480×720×29) → drop-in `$OUTPUT_ROOT/edge-fp8/` containing quantized `transformer/` shards,
+480×720×29) → drop-in `$OUTPUT_ROOT/edge-fp8-<id>/edge-fp8/` containing quantized `transformer/` shards,
 `hf_quant_config.json`, `quantization_metadata.json`, `modelopt_state.pth` (FP8 only), and
 relative symlinks to untouched source components.
 
@@ -128,18 +128,19 @@ print('Preflight OK:', torch.__version__, 'CUDA:', torch.cuda.is_available(), 'M
   install system graphics libraries: `apt-get install -y libgl1 libglib2.0-0` (full list in
   `../cookbooks/cosmos3/README.md#cosmos-framework`).
 
-**Pre-download fit check for 64B Super checkpoints** (after Setup; replace `REPO_ID` as needed):
+**Pre-download fit check for 64B Super checkpoints** (after Setup; replace `REPO_ID` as needed — uses PyTorch on the CUDA-visible GPU; when reporting a blocker, also record that GPU's `nvidia-smi` total memory alongside the Hub BF16 size):
 
 ```bash
+set -euo pipefail
 COSMOS3_QUANTIZE_VENV="${COSMOS3_QUANTIZE_VENV:-${FRAMEWORK_ROOT:-/path/to/cosmos-framework}/.venv}"
 test -x "$COSMOS3_QUANTIZE_VENV/bin/python" || { echo "Run Setup (once) first"; exit 1; }
 REPO_ID="${REPO_ID:-nvidia/Cosmos3-Super-Text2Image}" "$COSMOS3_QUANTIZE_VENV/bin/python" - <<'PY'
-import os, subprocess
+import os, torch
 from huggingface_hub import HfApi
-
 repo = os.environ["REPO_ID"]
-query = ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"]
-gpu_gib = float(subprocess.check_output(query, text=True).splitlines()[0]) / 1024
+if not torch.cuda.is_available():
+    raise SystemExit("No CUDA device visible")
+gpu_gib = torch.cuda.get_device_properties(0).total_memory / 1024**3
 info = HfApi().model_info(repo, files_metadata=True)
 bf16_gib = sum(s.size or 0 for s in (info.siblings or []) if s.rfilename.endswith(".safetensors")) / 1024**3
 print(f"GPU: {gpu_gib:.2f} GiB  |  {repo} bf16 safetensors: {bf16_gib:.2f} GiB")
@@ -165,30 +166,33 @@ as a Reasoner profile only.
 set -euo pipefail
 export FRAMEWORK_ROOT="${FRAMEWORK_ROOT:-/path/to/cosmos-framework}"
 export COSMOS3_QUANTIZE_VENV="${COSMOS3_QUANTIZE_VENV:-$FRAMEWORK_ROOT/.venv}"
-export RUN_ARTIFACTS="${RUN_ARTIFACTS:-$(mktemp -d /tmp/cosmos3-quantize.XXXXXX)}"
+RUN_ARTIFACTS="${RUN_ARTIFACTS:-$(mktemp -d /tmp/cosmos3-quantize.XXXXXX)}"; export RUN_ARTIFACTS
 : "${OUTPUT_ROOT:?set OUTPUT_ROOT to a large volume outside the checkout and artifacts dir}"
 test -x "$COSMOS3_QUANTIZE_VENV/bin/python" || { echo "Run Setup (once) first"; exit 1; }
-cd "$FRAMEWORK_ROOT"
 DEMO="${DEMO:-1}" "$COSMOS3_QUANTIZE_VENV/bin/python" - <<'PY' 2>&1 | tee "$RUN_ARTIFACTS/quantize_edge_fp8.log"
-import os, time
+import os, tempfile, time
 from pathlib import Path
+out_root = Path(os.environ["OUTPUT_ROOT"]).expanduser().resolve()
+out_root.mkdir(parents=True, exist_ok=True)
+os.chdir(os.environ["FRAMEWORK_ROOT"])
 import torch
-from cosmos_framework.quantization import (
-    SAMPLER_VIDEO_BASE, SHAPE_VIDEO, SHAPE_VIDEO_DEMO, quantize_fp8_checkpoint,
-)
-
+from cosmos_framework.quantization import SAMPLER_VIDEO_BASE, SHAPE_VIDEO, SHAPE_VIDEO_DEMO, quantize_fp8_checkpoint
 demo = os.environ.get("DEMO", "1") == "1"
+run_root = Path(tempfile.mkdtemp(prefix="edge-fp8-", dir=out_root))
+out_dir = run_root / "edge-fp8"
+if out_dir.exists() or (run_root / ".quantized_transformer_t2v.tmp").exists():
+    raise FileExistsError(f"Refusing to overwrite existing output or staging path under {run_root}")
 t0 = time.monotonic()
 quantize_fp8_checkpoint(
     model_name_or_path=os.environ.get("C3_EDGE_DIR", "nvidia/Cosmos3-Edge"),
-    output_dir=Path(os.environ["OUTPUT_ROOT"]).expanduser().resolve() / "edge-fp8",
+    output_dir=out_dir,
     profile="t2v",
     sampler=SAMPLER_VIDEO_BASE,
     shape=SHAPE_VIDEO_DEMO if demo else SHAPE_VIDEO,
     num_samples=1 if demo else 8,
     calibration_behavior="framework",
 )
-print(f"Wall-clock: {time.monotonic() - t0:.1f}s | Peak CUDA alloc: {torch.cuda.max_memory_allocated() / 1024**3:.2f} GiB")
+print(f"Exported to: {out_dir} | Wall-clock: {time.monotonic() - t0:.1f}s | Peak CUDA alloc: {torch.cuda.max_memory_allocated() / 1024**3:.2f} GiB")
 PY
 ```
 
@@ -210,27 +214,31 @@ swap the checkpoint, output subdir (`super-t2i-distilled-fp8`), and `SAMPLER_DIS
 set -euo pipefail
 export FRAMEWORK_ROOT="${FRAMEWORK_ROOT:-/path/to/cosmos-framework}"
 export COSMOS3_QUANTIZE_VENV="${COSMOS3_QUANTIZE_VENV:-$FRAMEWORK_ROOT/.venv}"
-export RUN_ARTIFACTS="${RUN_ARTIFACTS:-$(mktemp -d /tmp/cosmos3-quantize.XXXXXX)}"
+RUN_ARTIFACTS="${RUN_ARTIFACTS:-$(mktemp -d /tmp/cosmos3-quantize.XXXXXX)}"; export RUN_ARTIFACTS
 : "${OUTPUT_ROOT:?set OUTPUT_ROOT to a large volume outside the checkout and artifacts dir}"
 test -x "$COSMOS3_QUANTIZE_VENV/bin/python" || { echo "Run Setup (once) first"; exit 1; }
-cd "$FRAMEWORK_ROOT"
 DEMO="${DEMO:-1}" "$COSMOS3_QUANTIZE_VENV/bin/python" - <<'PY' 2>&1 | tee "$RUN_ARTIFACTS/quantize_super_t2i_fp8.log"
-import os
+import os, tempfile
 from pathlib import Path
-from cosmos_framework.quantization import (
-    SAMPLER_DISTILLED, SAMPLER_IMAGE_BASE, SHAPE_IMAGE, SHAPE_IMAGE_DEMO, quantize_fp8_checkpoint,
-)
-
+out_root = Path(os.environ["OUTPUT_ROOT"]).expanduser().resolve()
+out_root.mkdir(parents=True, exist_ok=True)
+os.chdir(os.environ["FRAMEWORK_ROOT"])
+from cosmos_framework.quantization import SAMPLER_DISTILLED, SAMPLER_IMAGE_BASE, SHAPE_IMAGE, SHAPE_IMAGE_DEMO, quantize_fp8_checkpoint
 demo = os.environ.get("DEMO", "1") == "1"
+run_root = Path(tempfile.mkdtemp(prefix="super-t2i-fp8-", dir=out_root))
+out_dir = run_root / "super-t2i-fp8"  # 4-step: "super-t2i-distilled-fp8"
+if out_dir.exists() or (run_root / ".quantized_transformer_t2i.tmp").exists():
+    raise FileExistsError(f"Refusing to overwrite existing output or staging path under {run_root}")
 quantize_fp8_checkpoint(
     model_name_or_path=os.environ.get("C3_T2I_DIR", "nvidia/Cosmos3-Super-Text2Image"),  # 4-step: C3_T2I_4STEP_DIR, ...-Text2Image-4Step
-    output_dir=Path(os.environ["OUTPUT_ROOT"]).expanduser().resolve() / "super-t2i-fp8",  # 4-step: "super-t2i-distilled-fp8"
+    output_dir=out_dir,
     profile="t2i",
     sampler=SAMPLER_IMAGE_BASE,  # use SAMPLER_DISTILLED for nvidia/Cosmos3-Super-Text2Image-4Step
     shape=SHAPE_IMAGE_DEMO if demo else SHAPE_IMAGE,
     num_samples=1 if demo else 8,
     calibration_behavior="framework",
 )
+print(f"Exported to: {out_dir}")
 PY
 ```
 
@@ -248,25 +256,29 @@ falls back to ModelOpt's `nemotron_vlm_dataset_v2` (requires Hub access). Base u
 set -euo pipefail
 export FRAMEWORK_ROOT="${FRAMEWORK_ROOT:-/path/to/cosmos-framework}"
 export COSMOS3_QUANTIZE_VENV="${COSMOS3_QUANTIZE_VENV:-$FRAMEWORK_ROOT/.venv}"
-export RUN_ARTIFACTS="${RUN_ARTIFACTS:-$(mktemp -d /tmp/cosmos3-quantize.XXXXXX)}"
+RUN_ARTIFACTS="${RUN_ARTIFACTS:-$(mktemp -d /tmp/cosmos3-quantize.XXXXXX)}"; export RUN_ARTIFACTS
 : "${OUTPUT_ROOT:?set OUTPUT_ROOT to a large volume outside the checkout and artifacts dir}"
 test -x "$COSMOS3_QUANTIZE_VENV/bin/python" || { echo "Run Setup (once) first"; exit 1; }
-cd "$FRAMEWORK_ROOT"
 DEMO="${DEMO:-1}" "$COSMOS3_QUANTIZE_VENV/bin/python" - <<'PY' 2>&1 | tee "$RUN_ARTIFACTS/quantize_super_i2v_fp8.log"
-import os
+import os, tempfile
 from pathlib import Path
-from cosmos_framework.quantization import (
-    SAMPLER_DISTILLED, SAMPLER_VIDEO_BASE, SHAPE_VIDEO, SHAPE_VIDEO_DEMO, quantize_fp8_checkpoint,
-)
-
-demo = os.environ.get("DEMO", "1") == "1"
+out_root = Path(os.environ["OUTPUT_ROOT"]).expanduser().resolve()
+out_root.mkdir(parents=True, exist_ok=True)
 cond_dir = os.environ.get("I2V_COND_DIR")
+if cond_dir:
+    cond_dir = str(Path(cond_dir).expanduser().resolve())
+os.chdir(os.environ["FRAMEWORK_ROOT"])
+from cosmos_framework.quantization import SAMPLER_DISTILLED, SAMPLER_VIDEO_BASE, SHAPE_VIDEO, SHAPE_VIDEO_DEMO, quantize_fp8_checkpoint
+demo = os.environ.get("DEMO", "1") == "1"
 cond_dataset = None if cond_dir else "nemotron_vlm_dataset_v2"
 print("conditioning from:", cond_dir or f"dataset {cond_dataset}")
-
+run_root = Path(tempfile.mkdtemp(prefix="super-i2v-fp8-", dir=out_root))
+out_dir = run_root / "super-i2v-fp8"  # 4-step: "super-i2v-distilled-fp8"
+if out_dir.exists() or (run_root / ".quantized_transformer_i2v.tmp").exists():
+    raise FileExistsError(f"Refusing to overwrite existing output or staging path under {run_root}")
 quantize_fp8_checkpoint(
     model_name_or_path=os.environ.get("C3_I2V_DIR", "nvidia/Cosmos3-Super-Image2Video"),  # 4-step: C3_I2V_4STEP_DIR, ...-Image2Video-4Step
-    output_dir=Path(os.environ["OUTPUT_ROOT"]).expanduser().resolve() / "super-i2v-fp8",  # 4-step: "super-i2v-distilled-fp8"
+    output_dir=out_dir,
     profile="i2v",
     sampler=SAMPLER_VIDEO_BASE,  # use SAMPLER_DISTILLED for nvidia/Cosmos3-Super-Image2Video-4Step
     shape=SHAPE_VIDEO_DEMO if demo else SHAPE_VIDEO,
@@ -275,6 +287,7 @@ quantize_fp8_checkpoint(
     i2v_cond_dir=cond_dir,
     i2v_cond_dataset=cond_dataset,
 )
+print(f"Exported to: {out_dir}")
 PY
 ```
 
@@ -309,23 +322,19 @@ if `output_dir` exists. This block is for Nano; for Super, run the Super script 
 set -euo pipefail
 export FRAMEWORK_ROOT="${FRAMEWORK_ROOT:-/path/to/cosmos-framework}"
 export COSMOS3_QUANTIZE_VENV="${COSMOS3_QUANTIZE_VENV:-$FRAMEWORK_ROOT/.venv}"
-export RUN_ARTIFACTS="${RUN_ARTIFACTS:-$(mktemp -d /tmp/cosmos3-quantize.XXXXXX)}"
+RUN_ARTIFACTS="${RUN_ARTIFACTS:-$(mktemp -d /tmp/cosmos3-quantize.XXXXXX)}"; export RUN_ARTIFACTS
 : "${OUTPUT_ROOT:?set OUTPUT_ROOT to a large volume outside the checkout and artifacts dir}"
 test -x "$COSMOS3_QUANTIZE_VENV/bin/python" || { echo "Run Setup (once) first"; exit 1; }
 cd "$FRAMEWORK_ROOT"
 DEMO="${DEMO:-1}" "$COSMOS3_QUANTIZE_VENV/bin/python" - <<'PY' 2>&1 | tee "$RUN_ARTIFACTS/quantize_nano_nvfp4.log"
 import os
 from pathlib import Path
-from cosmos_framework.quantization import (
-    SAMPLER_VIDEO_BASE, SHAPE_VIDEO, SHAPE_VIDEO_DEMO, quantize_nvfp4_checkpoint,
-)
-
+from cosmos_framework.quantization import SAMPLER_VIDEO_BASE, SHAPE_VIDEO, SHAPE_VIDEO_DEMO, quantize_nvfp4_checkpoint
 demo = os.environ.get("DEMO", "1") == "1"
 fp8_tail = int(os.environ.get("FP8_LAST_K_LAYERS", "6"))
 q_reasoner = os.environ.get("QUANTIZE_REASONER", "1") == "1"
 steps = int(os.environ.get("MIXED_PRECISION_STEPS", "3"))
 out_dir = Path(os.environ["OUTPUT_ROOT"]).expanduser().resolve() / f"nano-nvfp4-h{fp8_tail}-r{8 if q_reasoner else 16}-steps{steps}"
-
 quantize_nvfp4_checkpoint(
     model_name_or_path=os.environ.get("C3_NANO_DIR", "nvidia/Cosmos3-Nano"),
     output_dir=out_dir,
@@ -374,7 +383,8 @@ see the reference's "Export output" and check the CPU fixture with `assets/trans
 Inspect any exported FP8 or NVFP4 checkpoint (set `CKPT_DIR` to your exported directory):
 
 ```bash
-export CKPT_DIR="${CKPT_DIR:-${OUTPUT_ROOT:?set CKPT_DIR or OUTPUT_ROOT}/edge-fp8}"
+set -euo pipefail
+export CKPT_DIR="${CKPT_DIR:?set CKPT_DIR to the printed export directory}"
 COSMOS3_QUANTIZE_VENV="${COSMOS3_QUANTIZE_VENV:-${FRAMEWORK_ROOT:-/path/to/cosmos-framework}/.venv}"
 "$COSMOS3_QUANTIZE_VENV/bin/python" - <<'PY'
 import json, os
@@ -440,20 +450,10 @@ so relative symlinks resolve inside Docker. For vLLM-Omni, serve the local expor
 `--served-model-name <original-hf-id>` and omit `--revision`.
 
 - **[NIM Recipe](../inference/nim-serving/SKILL.md)** — Check the [Generator precision and workspace requirements](../../../nim/docs/generator-optimizations.md#precision-memory-and-vae) before serving your export.
-- **Audiovisual media (FP8):** [cosmos3-inference-generate-media](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-generate-media/SKILL.md) —
-  [vLLM-Omni](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-generate-media/references/vllm-omni.md#quantized-checkpoints),
-  [Diffusers](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-generate-media/references/diffusers.md#quantized-checkpoints-fp8),
-  [SGLang](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-generate-media/references/sglang.md#fp8).
+- **Audiovisual media (FP8):** [cosmos3-inference-generate-media](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-generate-media/SKILL.md) — [vLLM-Omni](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-generate-media/references/vllm-omni.md#quantized-checkpoints), [Diffusers](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-generate-media/references/diffusers.md#quantized-checkpoints-fp8), [SGLang](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-generate-media/references/sglang.md#fp8).
 - **NVFP4 (vLLM-Omni on Blackwell):** [`references/nvfp4.md#local-inference`](references/nvfp4.md#local-inference).
-- **Framework-native inference (FP8 only; NVFP4 does not load):** `python -m cosmos_framework.scripts.inference
-  --checkpoint-path <export>` without `--quantization-method`, plus `--mixed-precision-first-steps N
-  --mixed-precision-last-steps N` (N = `mixed_precision_steps`, default 3): it ignores the recorded
-  `diffusion_step_policy` ([`docs/inference.md`](../../../docs/inference.md)), so without them every step runs A8.
-- **Reasoner, Action, Transfer (FP8):**
-  [reasoning](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-reasoning/references/vllm.md),
-  [action-forward-dynamics](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-action-forward-dynamics/references/vllm-omni.md),
-  [action-inverse-dynamics](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-action-inverse-dynamics/references/vllm-omni.md),
-  [transfer](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-transfer/references/vllm-omni.md#quantized-checkpoints).
+- **Framework-native inference (FP8 only; NVFP4 does not load):** `python -m cosmos_framework.scripts.inference --checkpoint-path <export>` without `--quantization-method`, plus `--mixed-precision-first-steps N --mixed-precision-last-steps N` (N = `mixed_precision_steps`, default 3): it ignores the recorded `diffusion_step_policy` ([`docs/inference.md`](../../../docs/inference.md)), so without them every step runs A8.
+- **Reasoner, Action, Transfer (FP8):** [reasoning](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-reasoning/references/vllm.md), [action-forward-dynamics](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-action-forward-dynamics/references/vllm-omni.md), [action-inverse-dynamics](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-action-inverse-dynamics/references/vllm-omni.md), [transfer](https://github.com/NVIDIA/cosmos/blob/main/skills/cosmos3-inference-transfer/references/vllm-omni.md#quantized-checkpoints).
 
 ## Reference files
 
@@ -471,11 +471,11 @@ so relative symlinks resolve inside Docker. For vLLM-Omni, serve the local expor
 
 ## Things not obvious from the docs
 
-- **Staging directory and overwrite protection:** FP8 and NVFP4 stage into
-  `<OUTPUT_ROOT>/.<name>.quantized_transformer_<profile>.tmp` and raise `FileExistsError` if either target or staging
-  dir exists (`cosmos_framework/quantization/__init__.py`), so a rerun (e.g. `DEMO=0` after `DEMO=1`) needs a new
-  output name. Delete a failed run's staging dir before retrying; `OUTPUT_ROOT` needs room for both. The Variant 4
-  export stages into `<output>.partial` and refuses an existing output or `.partial`.
+- **Staging directory and overwrite protection:** NVFP4 stages into
+  `<OUTPUT_ROOT>/.<name>.quantized_transformer_<profile>.tmp` and raises `FileExistsError` if either target or staging
+  dir exists (`cosmos_framework/quantization/__init__.py`). FP8 stages into `<output_dir.parent>/.quantized_transformer_<profile>.tmp`
+  and `assemble_output_dir` removes an existing `transformer/`, so give each FP8 run a fresh output root and check both
+  paths first. Variant 4 stages into `<output>.partial` and refuses an existing output or `.partial`.
 - **Temporary linear fusion during calibration:** To match vLLM runtime fusion, calibration
   temporarily fuses sibling projections via `cosmos_framework/quantization/model_utils.py`
   (`qkv_proj` for FP8; `qkv_proj`, `qkv_proj_moe_gen`, and `gate_up_proj` for NVFP4), then

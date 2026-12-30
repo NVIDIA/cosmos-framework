@@ -236,6 +236,8 @@ def inspect_checkpoint(output_dir):
         print(f'    e.g. {k} = {v:.6g}')
 ```
 
+> **Skill note (not in the source):** `quantize_fp8_checkpoint` stages into `<output_dir.parent>/.quantized_transformer_t2i.tmp` and removes an existing `transformer/` during assembly. Do not run the fixed-path `OUTPUT_ROOT / '<name>'` cells below directly on a shared directory; execute Variant 2 in [`../SKILL.md`](../SKILL.md#variant-2--fp8-super-text-to-image-base-and-4-step-distilled-t2i), which allocates a fresh per-run root and guards both paths, and inspect the printed `Exported to:` directory.
+
 ## Cosmos3-Super Text-to-Image (Base)
 
 The full-quality text-to-image model. It is served with a 50-step UniPC sampler, so that

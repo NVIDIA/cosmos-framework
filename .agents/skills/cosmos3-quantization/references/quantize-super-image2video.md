@@ -248,6 +248,8 @@ I2V_COND_DATASET = None if I2V_COND_DIR else 'nemotron_vlm_dataset_v2'
 print('conditioning from:', I2V_COND_DIR or f'dataset {I2V_COND_DATASET}')
 ```
 
+> **Skill note (not in the source):** `quantize_fp8_checkpoint` stages into `<output_dir.parent>/.quantized_transformer_i2v.tmp` and removes an existing `transformer/` during assembly. Do not run the fixed-path `OUTPUT_ROOT / '<name>'` cells below directly on a shared directory; execute Variant 3 in [`../SKILL.md`](../SKILL.md#variant-3--fp8-super-image-to-video-base-and-4-step-distilled-i2v), which allocates a fresh per-run root and guards both paths, and inspect the printed `Exported to:` directory.
+
 ## Cosmos3-Super Image-to-Video (Base)
 
 The full-quality image-to-video model, served with a 50-step UniPC sampler.
