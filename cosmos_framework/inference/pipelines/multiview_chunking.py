@@ -121,7 +121,7 @@ def generate_caption_chunks(
     sample: OmniSampleArgs,
     prompt_port: Any,
     device: Any,
-) -> MultiviewChunkOutput:
+) -> MultiviewChunkOutput | None:
     """Run the original's chunk loop (inference.py:1783-1901, :3838-3951) through ``generate_latents`` / ``decode_batch``.
 
     ``entries`` are chunk 0's (the inferencer's); ``options`` its executor options (``seed`` = the request seed, ``multiview`` /
@@ -166,6 +166,8 @@ def generate_caption_chunks(
         # :3864-3881: one generation on the chunk's batch, decoded per camera on every rank, assembled on the CPU in [0, 1]
         latents = generate_latents(captions, **current_options)
         decoded = list(decode_batch(list(latents), [current]))
+        if not decoded and num_chunks == 1:
+            return None  # this rank only sent its views; the writer keeps the clip
         if len(decoded) != 1:
             raise ValueError(
                 f"Multiview caption-chunk generation expected one decoded clip per chunk, got {len(decoded)}."

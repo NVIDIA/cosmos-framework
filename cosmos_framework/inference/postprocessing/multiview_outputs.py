@@ -28,6 +28,7 @@ from typing import Any
 import torch
 
 from cosmos_framework.data.generator.processors.multiview import (
+    MultiviewDecode,
     decode_multiview_latent_per_view,
     iter_multiview_video_by_view,
     safe_multiview_camera_name,
@@ -54,20 +55,25 @@ def decode_camera_major(
     frames_per_view: int,
     partitioner: Any = None,
     output_range: str = "[-1,1]",
-) -> torch.Tensor:  # latent: [1,C,V*T_latent,h,w], returns [1,3,V*F,H,W] on the CPU in [0, 1]
+    collect_on: int | None = None,
+) -> torch.Tensor | None:  # latent: [1,C,V*T_latent,h,w], returns [1,3,V*F,H,W] on the CPU in [0, 1]
     """Decode the camera-major latent view by view, each view normalized to ``[0, 1]`` as the original's
     ``_decode_vision_latent`` did from the decoder's declared range (:3599-3610), assembled on the CPU (:3877)."""
 
     def decode_view(view_latent: torch.Tensor) -> torch.Tensor:  # [1,C,T_latent,h,w] -> [1,3,F,H,W]
         return normalize_decoded_vision(decode(view_latent), output_range)
 
+    if collect_on is not None and partitioner is not None:
+        camera = MultiviewDecode(decode_view, latent, num_views, frames_per_view, assemble_on_cpu=True)
+        partitioner.run(camera.units, collect_on=collect_on, on_collected=camera.collect, label="multiview decode")
+        return camera.result()
     return decode_multiview_latent_per_view(
         decode_view, latent, num_views, frames_per_view, assemble_on_cpu=True, partitioner=partitioner
     )
 
 
 def decode_camera_major_batch(
-    pipeline: Any, latents: Sequence[torch.Tensor], multiview_samples: Sequence[Any]
+    pipeline: Any, latents: Sequence[torch.Tensor], multiview_samples: Sequence[Any], *, writer_only: bool = False
 ) -> list[torch.Tensor]:
     """Decode every multiview sample of a batch per camera, on EVERY rank of the replica.
 
@@ -77,7 +83,7 @@ def decode_camera_major_batch(
     decode too and discard the result (MV3-F1)."""
     partitioner = getattr(pipeline, "replica_partitioner", None)
     output_range = decoded_vision_range(pipeline)
-    return [
+    videos = [
         decode_camera_major(
             pipeline.decode,
             latent,
@@ -85,10 +91,12 @@ def decode_camera_major_batch(
             frames_per_view=entries.multiview["frames_per_view"],
             partitioner=partitioner,
             output_range=output_range,
+            collect_on=0 if writer_only and (entries.plan is None or len(entries.plan.chunks) == 1) else None,
         )
         for latent, entries in zip(latents, multiview_samples)
         if entries is not None
     ]
+    return [video for video in videos if video is not None]
 
 
 def _available_cpu_count() -> int:
