@@ -4,8 +4,8 @@
 """Four-rank vision SFT with Qwen3-VL-30B-A3B-Instruct and MoT expert parallelism.
 
 See docs/recipes/vision_sft_qwen30b_ep.md for staged weights, the data layout,
-the four-rank command and the EP1 reference. Use a persistent, separate
-IMAGINAIRE_OUTPUT_ROOT per trial. Resume only with the same topology.
+the four-rank command and the EP1 reference. Use a separate persistent
+output root per trial. Resume only with the same topology.
 """
 
 from copy import deepcopy

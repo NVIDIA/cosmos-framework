@@ -42,7 +42,7 @@ root=/path/to/qwen30b-trial-01
 export QWEN30B_PATH="$root/qwen"
 export WAN_VAE_PATH="$root/wan/Wan2.2_VAE.pth"
 export DATASET_PATH="$root/bridge/sft_dataset_bridge"
-export IMAGINAIRE_OUTPUT_ROOT="$root/runs"
+mkdir -p "$root/runs"
 
 hf download Qwen/Qwen3-VL-30B-A3B-Instruct \
   --revision 9c4b90e1e4ba969fd3b5378b57d966d725f1b86c --local-dir "$QWEN30B_PATH"
@@ -55,6 +55,24 @@ test -s "$WAN_VAE_PATH"
 sha256sum "$DATASET_PATH/train/video_dataset_file.jsonl" "$WAN_VAE_PATH"
 export PYTORCH_ALLOC_CONF=expandable_segments:True
 export HF_HUB_OFFLINE=1 WANDB_MODE=disabled AWS_EC2_METADATA_DISABLED=true
+```
+
+Before launching, set the training output root described in
+[Environment variables](../setup.md#environment-variables) to `$root/runs`.
+The default under `/tmp` is usually too small and may be cleared between jobs.
+Verify that the trainer sees the intended path in the same shell.
+
+```bash
+python - "$root/runs" <<'PY'
+import sys
+from pathlib import Path
+from cosmos_framework.configs.core.config import JobConfig
+
+job = JobConfig(project="cosmos3", group="sft", name="vision_sft_qwen30b_ep2")
+expected = Path(sys.argv[1]) / job.path
+if Path(job.path_local) != expected:
+    raise SystemExit(f"Set the training output root to {sys.argv[1]} before continuing.")
+PY
 ```
 
 Use the same Qwen snapshot for the tokenizer, weight index and all 13 shards.
@@ -92,7 +110,7 @@ launch=(torchrun --standalone --nproc-per-node=4 -m cosmos_framework.scripts.tra
 ```
 
 The save interval is 20 updates. Before the second launch, check for step 20 in
-`$IMAGINAIRE_OUTPUT_ROOT/cosmos3/sft/vision_sft_qwen30b_ep2/checkpoints`.
+`$root/runs/cosmos3/sft/vision_sft_qwen30b_ep2/checkpoints`.
 Keep the same inputs, topology and output root. Confirm that the trainer restores
 step 20 and continues through step 25. A final save at step 25 can prevent a
 subsequent restart from replaying steps 21–25. The iterable loader does not
