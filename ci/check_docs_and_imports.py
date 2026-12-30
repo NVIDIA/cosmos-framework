@@ -301,18 +301,19 @@ def _make_cli_checker(root: Path):
         return ast.parse(path.read_text(encoding="utf-8") if path.is_file() else "", filename=str(path))
 
     @cache
-    def options(mod: str) -> set[str] | None:
-        entry = mod.removeprefix("cosmos_framework.")
+    def argparse_options(source: str) -> set[str]:
+        return {
+            value.value
+            for node in ast.walk(parse(source))
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument"
+            for value in node.args
+            if isinstance(value, ast.Constant) and isinstance(value.value, str) and value.value.startswith("-")
+        }
+
+    @cache
+    def options(entry: str) -> set[str] | None:
         if entry in _ARGPARSE_MODULES:
-            return {
-                value.value
-                for node in ast.walk(parse(_ARGPARSE_MODULES[entry]))
-                if isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "add_argument"
-                for value in node.args
-                if isinstance(value, ast.Constant) and isinstance(value.value, str) and value.value.startswith("-")
-            }
+            return argparse_options(_ARGPARSE_MODULES[entry])
         if entry not in _TYRO_SCHEMAS:
             return None
         source, *pending = _TYRO_SCHEMAS[entry]
@@ -363,25 +364,34 @@ def _make_cli_checker(root: Path):
         return flags
 
     def invalid_flags(mod: str, arguments: str) -> set[str]:
-        allowed = options(mod)
-        if allowed is None:
-            return set()
+        entry = mod.removeprefix("cosmos_framework.")
         lexer = shlex.shlex(arguments, posix=True, punctuation_chars=";&|`")
         lexer.whitespace_split = True
-        invalid = set()
+        argv = []
         try:
             for token in lexer:
                 if token == "--" or token.startswith((";", "&", "|", "`")):
                     break
-                flag = token.partition("=")[0]
-                if re.fullmatch(r"--[A-Za-z][\w.-]*|-[a-zA-Z]", flag) and flag not in {"--help", "-h"}:
-                    if flag not in allowed and not (
-                        mod.removeprefix("cosmos_framework.") in _TYRO_SCHEMAS and flag.replace("_", "-") in allowed
-                    ):
-                        invalid.add(flag)
+                argv.append(token)
         except ValueError:
             # A Markdown excerpt can end in an unmatched quote. Keep complete tokens already read.
             pass
+
+        # Mirror inference/__main__.py: only a leading selector routes to argparse.
+        if entry == "inference" and (argv[:2] == ["--backend", "diffusers"] or argv[:1] == ["--backend=diffusers"]):
+            allowed = argparse_options("inference/diffusers")
+            tyro = False
+        else:
+            allowed = options(entry)
+            if allowed is None:
+                return set()
+            tyro = entry in _TYRO_SCHEMAS
+        invalid = set()
+        for token in argv:
+            flag = token.partition("=")[0]
+            if re.fullmatch(r"--[A-Za-z][\w.-]*|-[a-zA-Z]", flag) and flag not in {"--help", "-h"}:
+                if flag not in allowed and not (tyro and flag.replace("_", "-") in allowed):
+                    invalid.add(flag)
         return invalid
 
     return invalid_flags
