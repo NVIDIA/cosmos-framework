@@ -35,13 +35,17 @@ class ControlsTest(unittest.TestCase):
         base, candidate = [run["requests"][0] for run in self.runs]
         for row in (base, candidate):
             row.update(expected="65", check="number", answer="65")
-        candidate["answer"] = "64"
-        result = self.comparison()
-        self.assertTrue(result["performance_comparable"])
-        self.assertEqual(result["quality_status"], "regression")
-        self.assertEqual(result["regressions"], ["a"])
-        with self.assertRaisesRegex(SystemExit, "Strict quality"):
-            report(self.root, self.runs, strict_quality=True)
+        for valid in ("There are 65.", "65, remaining.", "(65)"):
+            candidate["answer"] = valid
+            self.assertEqual(self.comparison()["quality_status"], "checks_passed")
+        for wrong in ("There are 65,000 bolts.", "1,65", "65e3", "65E+3", "65.5", "64"):
+            candidate["answer"] = wrong
+            result = self.comparison()
+            self.assertTrue(result["performance_comparable"])
+            self.assertEqual(result["quality_status"], "regression", wrong)
+            self.assertEqual(result["regressions"], ["a"])
+            with self.assertRaisesRegex(SystemExit, "Strict quality"):
+                report(self.root, self.runs, strict_quality=True)
         self.assertIn("regression", (self.root / "report.md").read_text())
         base["answer"] = "64"
         self.assertEqual(self.comparison()["exact_match"], 1)

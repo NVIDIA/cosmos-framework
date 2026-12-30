@@ -51,7 +51,7 @@ def passes(row):
         case "exact":
             return expected == answer
         case "number":
-            return bool(re.search(rf"(?<![\d.+-]){re.escape(expected)}(?!\d|\.\d)", answer))
+            return bool(re.search(rf"(?<![\w.+-])(?<!\d,){re.escape(expected)}(?!\w|[.,]\d)", answer))
         case "json":
             reference = json.loads(expected)
             try:
