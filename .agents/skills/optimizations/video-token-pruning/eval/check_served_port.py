@@ -64,6 +64,18 @@ def verify_budget(row, arm, key):
     require(kept == target, f"{key}: kept {kept} of {before} visual rows, expected {target}")
 
 
+def verify_step_ids(arm, short_alone, long_alone, short_batch, long_batch):
+    require(
+        short_batch.get("batch_id") and short_batch["batch_id"] == long_batch.get("batch_id"),
+        f"{arm}: mixed batch",
+    )
+    require(short_alone.get("batch_id") and long_alone.get("batch_id"), f"{arm}: standalone batch_id")
+    require(
+        len({short_alone["batch_id"], long_alone["batch_id"], short_batch["batch_id"]}) == 3,
+        f"{arm}: standalone and mixed-batch step IDs must be distinct",
+    )
+
+
 def verify(root):
     patch = (root / "adapter.patch").read_text()
     require("llava_onevision.py" in patch and "\n@@" in patch, "missing adapter diff")
@@ -108,7 +120,7 @@ def verify(root):
     )
     for arm in arms:
         short, long = (cases[arm, clip, "batch"] for clip in clips)
-        require(short["batch_id"] and short["batch_id"] == long["batch_id"], f"{arm}: mixed batch")
+        verify_step_ids(arm, cases[arm, "short", "alone"], cases[arm, "long", "alone"], short, long)
         require(short["sampled_frames"] < long["sampled_frames"], f"{arm}: equal-length features")
         for clip in clips:
             alone = cases[arm, clip, "alone"]

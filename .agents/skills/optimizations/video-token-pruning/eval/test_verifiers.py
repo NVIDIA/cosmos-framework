@@ -65,6 +65,20 @@ class PortChecks(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "vidcom2"):
                     port.verify_selector_probe(root)
 
+    def test_standalone_and_batch_step_ids_must_be_distinct(self):
+        def row(bid):
+            return {} if bid is None else {"batch_id": bid}
+
+        port.verify_step_ids("evs", row("a"), row("b"), row("c"), row("c"))
+        for ids, pattern in (
+            (("c", "c", "c", "c"), "distinct"),
+            (("a", "a", "c", "c"), "distinct"),
+            ((None, None, "c", "c"), "standalone"),
+            (("a", "b", "c", "d"), "mixed batch"),
+        ):
+            with self.assertRaisesRegex(ValueError, pattern):
+                port.verify_step_ids("evs", *(row(i) for i in ids))
+
 
 class ProfileChecks(unittest.TestCase):
     def test_all_six_launches_must_match(self):
