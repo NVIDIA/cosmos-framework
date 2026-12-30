@@ -27,8 +27,19 @@ FRONTEND_PORT="${FRONTEND_PORT:-8000}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-32768}"
 PREFIX=cosmos3-sa
 DISCOVERY_VOLUME=${PREFIX}-discovery
-OWNER_LABEL=org.nvidia.cosmos.session-affinity=demo
+STATE_DIR="${STATE_DIR:-outputs/launches}"
+RUN_ID="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$$-$(od -An -tx1 -N4 /dev/urandom | tr -d ' \n')}"
+STATE_FILE="${STATE_FILE:-${STATE_DIR}/${RUN_ID}.env}"
+LATEST_STATE="${STATE_DIR}/latest"
+OWNER_LABEL="org.nvidia.cosmos.session-affinity=${RUN_ID}"
 READY_DEADLINE_S=2400
+
+mkdir -p "$(dirname "$STATE_FILE")" "$STATE_DIR"
+printf 'RUN_ID=%s\n' "$RUN_ID" > "$STATE_FILE"
+printf '%s\n' "$STATE_FILE" > "$LATEST_STATE"
+record_resource() {
+  printf '%s=%s\n' "$1" "$2" >> "$STATE_FILE"
+}
 
 for name in ${PREFIX}-frontend ${PREFIX}-worker-0 ${PREFIX}-worker-1; do
   if docker container inspect "$name" >/dev/null 2>&1; then
@@ -78,6 +89,7 @@ docker run --rm --entrypoint /bin/sh -v "$MODEL_ROOT:/models" "$image" \
   || { echo "$MODEL_ROOT must be writable by container uid 1000." >&2; exit 1; }
 
 # Only use a fresh, labelled volume. Never clear a pre-existing discovery directory.
+record_resource VOLUME "$DISCOVERY_VOLUME"
 docker volume create --label "$OWNER_LABEL" "$DISCOVERY_VOLUME" >/dev/null
 docker run --rm --user 0 --entrypoint /bin/sh -v "$DISCOVERY_VOLUME:/dynamo-discovery" "$image" \
   -c 'chown 1000:1000 /dynamo-discovery'
@@ -85,6 +97,7 @@ docker run --rm --user 0 --entrypoint /bin/sh -v "$DISCOVERY_VOLUME:/dynamo-disc
 dyn_env=(-e DYN_FILE_KV=/dynamo-discovery -e DYN_REQUEST_PLANE=tcp
          -e DYN_TCP_MAX_MESSAGE_SIZE=67108864)
 
+record_resource CONTAINER "${PREFIX}-frontend"
 docker run -d --label "$OWNER_LABEL" --name ${PREFIX}-frontend \
   --network host \
   -v "$DISCOVERY_VOLUME:/dynamo-discovery" \
@@ -136,6 +149,7 @@ fi
 
 # Start the workers one after the other: each sizes its memory share at startup.
 for i in 0 1; do
+  record_resource CONTAINER "${PREFIX}-worker-$i"
   docker run -d --label "$OWNER_LABEL" --name ${PREFIX}-worker-$i \
     --gpus "device=$GPU_DEVICE" \
     --network host \

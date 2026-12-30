@@ -168,7 +168,8 @@ Reserve host ports 8000 and 18300–18301 on a trusted network.
    Wait for `frontend lists 2 generate instance(s)` and `READY:`. Record the
    tag, image ID and worker startup times. On failure, save the logs with
    `bash scripts/teardown_local.sh` before retrying. Teardown only removes
-   containers and the discovery volume labeled by this example. If another
+   containers and the discovery volume created and labeled by the recorded
+   launch, and is a no-op if launch failed before creating any. If another
    deployment uses a name, leave it running and choose a different host.
 
 3. **Run the check.** Four questions with a stable session ID, then the same
