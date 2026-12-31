@@ -52,6 +52,18 @@ def download_from_s3(s3_client: Any, s3_url: str, max_tries: int = 20) -> bytes 
         time.sleep(1)
 
 
+def _rotation_degrees(stream: dict) -> float:
+    """Return the rotation players apply to a video stream's stored frames, in degrees (0 when there is none).
+
+    ffprobe reports it in the stream's display matrix side data (current ffmpeg) or, from older ffmpeg, as a
+    ``rotate`` tag.
+    """
+    for side_data in stream.get("side_data_list") or []:
+        if "rotation" in side_data:
+            return float(side_data["rotation"])
+    return float((stream.get("tags") or {}).get("rotate") or 0)
+
+
 def get_video_metadata(video_path: str) -> dict:
     """
     Get video metadata using ffprobe.
@@ -60,7 +72,9 @@ def get_video_metadata(video_path: str) -> dict:
         video_path: Path to the video file
 
     Returns:
-        Dictionary containing width, height, fps, and total_frames
+        Dictionary containing width, height, fps, and total_frames. ``width`` and ``height`` are the size
+        ffmpeg decodes the frames at: a clip with a 90 or 270 degree rotation (phone footage usually is one)
+        reports its stored size swapped, because ffmpeg rotates the frames upright when it decodes them.
     """
     cmd = [
         "ffprobe",
@@ -80,6 +94,8 @@ def get_video_metadata(video_path: str) -> dict:
     stream = probe_data["streams"][0]
     width = int(stream["width"])
     height = int(stream["height"])
+    if abs(_rotation_degrees(stream)) % 180 == 90:
+        width, height = height, width
     fps_parts = stream["r_frame_rate"].split("/")
     video_fps = float(fps_parts[0]) / float(fps_parts[1])
     if "nb_frames" in stream:
