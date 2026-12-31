@@ -16,7 +16,7 @@ Inspect the per-camera metrics to assess parity.
 from cosmos_framework.runtime.launch.script_init import get_world_size, init_script
 
 if __name__ == "__main__":
-    init_script()
+    init_script(cli=True)
 
 import argparse
 import hashlib

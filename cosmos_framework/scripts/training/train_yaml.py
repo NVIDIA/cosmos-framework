@@ -7,6 +7,7 @@ init_script(
     training=True,
     env={"COSMOS_TRAINING": "1"},
     default_env={"COSMOS_VERBOSE": "1"},
+    cli=__name__ == "__main__",
 )
 
 # Preserve the original eager import order after canonical path rewrites.

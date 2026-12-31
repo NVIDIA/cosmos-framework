@@ -95,7 +95,7 @@ RUN
 
 from cosmos_framework.inference.common.init import init_script
 
-init_script(training=True)
+init_script(training=True, cli=__name__ == "__main__")
 
 import argparse
 import json

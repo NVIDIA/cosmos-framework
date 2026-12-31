@@ -3,9 +3,11 @@
 
 """Export all nodes from the config store to yaml files."""
 
-from cosmos_framework.tools.export.export_config_store import Args, export_config_store, main
-
-__all__ = ["Args", "export_config_store", "main"]
+import runpy
 
 if __name__ == "__main__":
-    main()
+    runpy.run_module("cosmos_framework.tools.export.export_config_store", run_name="__main__", alter_sys=True)
+else:
+    from cosmos_framework.tools.export.export_config_store import Args, export_config_store, main
+
+    __all__ = ["Args", "export_config_store", "main"]

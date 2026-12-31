@@ -9,7 +9,8 @@ init_script(
     env={
         "COSMOS_TRAINING": "1",
         "COSMOS_DEVICE": "cpu",
-    }
+    },
+    cli=__name__ == "__main__",
 )
 
 from typing import Annotated

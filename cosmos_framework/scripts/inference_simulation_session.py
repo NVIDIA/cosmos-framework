@@ -14,7 +14,7 @@ can select another finite horizon. Later caption chunks are not replayed.
 from cosmos_framework.runtime.launch.script_init import init_script
 
 if __name__ == "__main__":
-    init_script()
+    init_script(cli=True)
 
 import argparse
 from pathlib import Path
