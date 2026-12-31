@@ -38,6 +38,7 @@ class ProjectionRequest:
     token_tile: int = 1024
     vocab_tile: int = 4096
     clipped_grpo: bool = False
+    fp32_logits: bool = False
 
 
 @dataclass(frozen=True)
@@ -65,8 +66,19 @@ def _temper(logits: torch.Tensor, req: ProjectionRequest) -> torch.Tensor:
     return logits.float() / req.temperature
 
 
+def project_logits(inputs: torch.Tensor, weight: torch.Tensor, *, fp32: bool) -> torch.Tensor:
+    """Project [N,D] to [N,V] for inference or custom backward. Request FP32 before rounding."""
+    if not fp32:
+        return inputs @ weight.t()
+    with torch.autocast(device_type=inputs.device.type, enabled=False):
+        if inputs.is_cuda and inputs.dtype in (torch.float16, torch.bfloat16):
+            return torch.mm(inputs, weight.t(), out_dtype=torch.float32)
+        # CPU has no mm(out_dtype=...) kernel. Autocast must not round the logits to BF16.
+        return torch.mm(inputs.float(), weight.float().t())
+
+
 def _project(hidden: torch.Tensor, weight: torch.Tensor, req: ProjectionRequest) -> torch.Tensor:
-    return _temper(F.linear(hidden, weight), req)
+    return project_logits(hidden, weight, fp32=True) if req.fp32_logits else F.linear(hidden, weight)
 
 
 def _shift(base: torch.Tensor, offset: torch.Tensor) -> torch.Tensor:
@@ -151,7 +163,7 @@ def _forward_tile(
             maximum = maxima.amax(1)
             unit_stats = maximum, (masses * _shift(maxima, maximum[:, None]).exp()).sum(1)
         return (selected, *_collapse_statistics(stats[..., :5], req.entropy, req.other_start is not None)), unit_stats
-    raw = F.linear(hidden, weight)
+    raw = _project(hidden, weight, req)
     logits = _temper(raw, req)
     width = logits.shape[1]
     columns = _columns(ids, start, width)
@@ -256,7 +268,7 @@ def _backward_tile(
             other_start,
             native_output=req.native_output,
         )
-    logits = _project(hidden, weight, req)
+    logits = _temper(_project(hidden, weight, req), req)
     width = logits.shape[1]
     columns = _columns(ids, start, width)
     outside = None if other_start is None else _outside(columns, width, other_start)
@@ -274,7 +286,7 @@ def _backward_tile(
         hidden.dtype if req.native_output and hidden.dtype != torch.float32 else None,
     )
     additions = F.pad(grad, (0, 1)).scatter_add_(1, columns, d_selected)[:, :width]
-    if req.native_temperature:
+    if req.native_temperature and not req.fp32_logits:
         additions = additions.to(hidden.dtype)
     return (additions / req.temperature).to(hidden.dtype).float()
 
@@ -428,6 +440,8 @@ def tiled_projection(
         raise NotImplementedError(f"tiled policy projection does not support {hidden.dtype}")
     if backend not in ("tiled", "fused"):
         raise ValueError(f"unknown policy projection backend: {backend}")
+    if backend == "fused" and req.fp32_logits:
+        raise ValueError("FP32 output logits require the tiled backend")
     if backend == "fused" and (
         not hidden.is_cuda or torch.cuda.get_device_capability(hidden.device) not in ((10, 0), (10, 3))
     ):

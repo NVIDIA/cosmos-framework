@@ -69,6 +69,7 @@ class WeightPublication:
                     control_timeout=config.control_timeout,
                     update_timeout=config.update_timeout,
                     reloads_draft=config.speculative_draft,
+                    draft_unloaded=config.speculative_draft_unloaded,
                 )
             )
             for url in proxy.pool.urls
@@ -138,9 +139,11 @@ class WeightPublication:
                 raise HTTPException(
                     409, f"weight update refused: {len(blocking)} session(s) can still generate: {blocking[:5]}"
                 )
-            if self.mode == "retract":
+            if self.mode == "retract" and self.proxy.admission["weight_version"] is not None:
                 # Training sessions live through the update: their calls wait at admission from here, for up to
                 # serving.publication_timeout, and vLLM retracts the requests already running.
+                # Initial v0 publication has no prior committed version or live sessions to bound and runs
+                # one-shot TP shard negotiation plus initial transfer setup.
                 self.proxy.hold_session_gate()
             self.phase = "pausing"
             await self.all_engines("pause", self.mode)
@@ -169,7 +172,7 @@ class WeightPublication:
                     )
                 )
         except Exception as error:
-            self.phase = "failed"
+            self.fail()
             # submit can enqueue work before thread startup raises, without returning its Future.
             # Join the whole pool, including that command. Do not require another thread to drain
             # a pool that just failed to create one; this publication must be relaunched anyway.
@@ -221,7 +224,8 @@ class WeightPublication:
             self.phase = "publishing"
             await self.all_engines("resume", version)
             try:
-                response = await self.proxy.backend.get("/workers", timeout=self.proxy.config.control_timeout)
+                assert self.proxy.router_control is not None
+                response = await self.proxy.router_control.get("/workers")
                 response.raise_for_status()
                 workers = response.json()
                 healthy = {w["url"].rstrip("/") for w in workers["workers"] if w.get("is_healthy")}
@@ -289,6 +293,7 @@ class WeightPublication:
 
     async def apply(self, index: int, action: str, body: dict[str, Any]) -> Any:
         self.require_suspended(body.get("fence"))
+        self._raise_if_failed()
         if not 0 <= index < len(self.replicas):
             raise HTTPException(404, "unknown rollout replica")
         r = self.replicas[index]
@@ -343,7 +348,8 @@ class WeightPublication:
                         ]
                     return plans
                 except BaseException:
-                    r.phase = self.phase = "failed"
+                    r.phase = "failed"
+                    self.fail()
                     raise
             finally:
                 r.busy = False

@@ -11,6 +11,8 @@ owns their expert:
 
 * ``hybrid_ep``: NVIDIA's HybridEP (``deep_ep.HybridEPBuffer`` from DeepEP's ``hybrid-ep``
   branch), which dispatches with TMA over NVLink/MNNVL and permutes into the grouped-GEMM layout.
+* ``cudnn_mok``: CuTe MoK (``cudnn_mok.py``), which fuses communication and expert compute
+  in both directions rather than calling the local grouped GEMMs.
 
 It keeps the existing numerics contract: the router's top-k score scales each expert's output
 after ``down_proj`` (or, equivalently, its SwiGLU output before ``down_proj``), and padding tokens
@@ -56,9 +58,11 @@ from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.native_kernels 
     EP_TOKEN_GROUP_ALIGN_SIZE_M,
 )
 from cosmos_framework.parallelism import context as distributed
+from cosmos_framework.parallelism.strategies import cudnn_mok
+from cosmos_framework.parallelism.strategies.training_forward import is_training_forward
 from cosmos_framework.runtime.logging import log
 
-EP_BACKENDS = ("all_to_all", "hybrid_ep")
+EP_BACKENDS = ("all_to_all", "hybrid_ep", "cudnn_mok")
 
 
 @dataclass(frozen=True)
@@ -69,12 +73,12 @@ class ExpertParallelBackendConfig:
         backend: One of ``EP_BACKENDS``.
         max_tokens_per_rank: Largest local token count any EP rank passes to one MoE call (in MoT
             training, the longest per-rank shard of the und or gen token stream, padding included).
-            Required (> 0) for ``hybrid_ep``, which sizes its buffer from it once (HybridEP could
+            Required for ``cudnn_mok`` (>=512, multiple of 256) and ``hybrid_ep`` (>0), which sizes its buffer once (HybridEP could
             regrow its buffer, but that invalidates the handles earlier layers keep for their
             backward). A call with more tokens raises. Unused by ``all_to_all``.
-        num_sms: Optional SM budget for the ``hybrid_ep`` communication kernels. ``None`` keeps the
-            library's default.
-        sync_free: Use static, worst-case receive capacities so dispatch never reads token counts
+        num_sms: Optional communication SM budget. ``None`` keeps the HybridEP library default
+            or uses 24 for MoK's forward, backward and recomputation kernels.
+        sync_free: Must be True for ``cudnn_mok``. Use static, worst-case receive capacities so dispatch never reads token counts
             back to the host (``hybrid_ep``). ``all_to_all`` is always host-synced.
         capacity_factor: Sync-free ``hybrid_ep`` only: size the static receive capacity to this multiple
             (> 0) of the balanced load, ``max_tokens_per_rank * top_k`` rows per rank, instead of the
@@ -104,11 +108,27 @@ class ExpertParallelBackendConfig:
             raise ValueError(f"Unknown expert-parallel backend {self.backend!r}; choose one of {EP_BACKENDS}")
         if self.backend != "all_to_all" and self.max_tokens_per_rank <= 0:
             raise ValueError(f"EP backend {self.backend!r} requires max_tokens_per_rank > 0")
+        if self.backend == "cudnn_mok":
+            if not self.sync_free:
+                raise ValueError("cudnn_mok requires sync_free=True (fixed padded token slots)")
+            if self.max_tokens_per_rank < 512 or self.max_tokens_per_rank % 256:
+                raise ValueError("cudnn_mok max_tokens_per_rank must be >=512 and divisible by 256")
         if self.capacity_factor is not None:
             if self.backend != "hybrid_ep" or not self.sync_free:
                 raise ValueError("capacity_factor applies to sync-free hybrid_ep only")
             if not self.capacity_factor > 0.0:
                 raise ValueError(f"capacity_factor must be positive, got {self.capacity_factor}")
+
+
+def expert_parallel_backend_config(parallelism: Any) -> ExpertParallelBackendConfig:
+    """The EP backend settings of a parallelism config; configs saved before a field existed read its default."""
+    return ExpertParallelBackendConfig(
+        backend=getattr(parallelism, "expert_parallel_backend", "all_to_all"),
+        max_tokens_per_rank=getattr(parallelism, "expert_parallel_max_tokens_per_rank", 0),
+        num_sms=getattr(parallelism, "expert_parallel_num_sms", None),
+        sync_free=getattr(parallelism, "expert_parallel_sync_free", True),
+        capacity_factor=getattr(parallelism, "expert_parallel_capacity_factor", None),
+    )
 
 
 def _local(param: torch.Tensor) -> torch.Tensor:
@@ -219,9 +239,9 @@ def _record_token_drop(overflow_flag: torch.Tensor) -> None:
 
 
 def hybrid_ep_token_drop_counts() -> torch.Tensor | None:
-    """This rank's training-forward HybridEP dispatches (grad enabled, outside backward) with a capacity
-    factor since the last reset, and how many of
-    them dropped rows, as an int64 [2] device tensor (dispatches, dropping dispatches).
+    """This rank's training-forward HybridEP dispatches (``training_forward.is_training_forward``) with a capacity
+    factor since the last reset, and how many of them dropped rows, as an int64 [2] device tensor (dispatches,
+    dropping dispatches).
 
     ``None`` until a dispatch with a capacity factor ran. Reading the value synchronizes the host, so
     read it after a step (e.g. at a logging iteration), not per call.
@@ -771,11 +791,7 @@ class HybridEpTransport(_SplitTransport):
             handle_out,
         )  # [P,D], [P], [E_local]
         (handle,) = handle_out
-        if (
-            self.config.capacity_factor is not None
-            and torch.is_grad_enabled()
-            and torch._C._current_graph_task_id() == -1
-        ):
+        if self.config.capacity_factor is not None and is_training_forward():
             # Only training forward dispatches count. An activation-checkpoint recompute runs inside the
             # backward graph task and re-derives the forward's layout, so it would count the same drops
             # again; validation and in-training sampling run without grad and belong to no training step.
@@ -817,14 +833,20 @@ def close_ep_backends() -> None:
     Call this before ``dist.destroy_process_group()`` (the trainer does, through the pre-destroy
     hooks of ``parallelism.context``): the HybridEP buffers hold the EP group's communicators.
     """
+    # MoK owns symmetric buffers that peers can still write into; release collectively.
+    cudnn_mok.close_cudnn_mok()
     _HYBRID_EP_BUFFERS.clear()
     _SINGLE_DOMAIN_GROUPS.clear()
     global _HYBRID_EP_TOKEN_DROPS
     _HYBRID_EP_TOKEN_DROPS = None
 
 
-def create_transport(device_mesh: DeviceMesh, config: ExpertParallelBackendConfig) -> HybridEpTransport:
+def create_transport(
+    device_mesh: DeviceMesh, config: ExpertParallelBackendConfig
+) -> "HybridEpTransport | cudnn_mok.CuDNNMoKTransport":
     """Build the library transport named by ``config.backend`` (``all_to_all`` is ExpertParallelTransport)."""
+    if config.backend == "cudnn_mok":
+        return cudnn_mok.CuDNNMoKTransport(device_mesh, config)
     if config.backend == "hybrid_ep":
         _check_single_nvlink_domain(device_mesh.get_group())
         return HybridEpTransport(device_mesh, config)

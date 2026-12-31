@@ -663,14 +663,17 @@ class Trainer:
         """
         parallel_dims = getattr(self.executor.pipeline, "parallel_dims", None)
         cp_enabled = parallel_dims is not None and parallel_dims.cp_enabled
-        release = self._release_cp_raw_batch_after_preprocessing(self.executor.pipeline) if cp_enabled else False
+        release = cp_enabled and self.executor.releases_cp_raw_batch_after_preprocessing
 
         # Fast path: no release mode — fetch, move to CUDA, cache for later CP slots.
         if not release:
             data_batch, stop = self._fetch_data_batch(dataloader_iter)
             if stop:
                 return None, True
-            training = device.to(data_batch, device="cuda")
+            # Inputs the executor moves itself stay on the host (an owned pack's pixels, sent at its step).
+            training = self._to_device_keeping_host_inputs(data_batch)
+            # Before any callback: under CP pack ownership every rank then holds the step's pack.
+            self._prepare_fetched_batch(training)
             self._cp_data_window.store_device_batch(training)
             return StepBatch(training=training, _host_raw=None, _window=None, _is_fetch_slot=True), False
 
@@ -737,14 +740,33 @@ class Trainer:
             _restore_released=self.executor.restore_released_callback_inputs,
         ), False
 
-    @staticmethod
-    def _release_cp_raw_batch_after_preprocessing(model: torch.nn.Module) -> bool:
-        """Return whether this CP model keeps raw inputs on the host between slots."""
-        parallel_dims = getattr(model, "parallel_dims", None)
-        if parallel_dims is None or not parallel_dims.cp_enabled:
-            return False
-        model_config = getattr(model, "config", None)
-        return bool(getattr(model_config, "release_cp_raw_batch_after_preprocessing", False))
+    def _host_resident_keys(self, data_batch: Any) -> set[str]:
+        host_resident_batch_keys = getattr(self.executor, "host_resident_batch_keys", None)
+        if host_resident_batch_keys is None or not isinstance(data_batch, dict):
+            return set()
+        keys = host_resident_batch_keys(data_batch)
+        if not isinstance(keys, (tuple, list, set, frozenset)):
+            return set()
+        return {key for key in keys if key in data_batch}
+
+    def _prepare_fetched_batch(self, data_batch: Any, *, phase: str = "Training") -> None:
+        """Let the executor complete a fetched batch in place before any callback sees it."""
+        prepare = getattr(self.executor, "prepare_fetched_batch", None)
+        if prepare is not None and isinstance(data_batch, dict):
+            prepare(data_batch, phase=phase)
+
+    def _to_device_keeping_host_inputs(self, data_batch: Any) -> Any:
+        """Move a batch to CUDA, except the inputs the executor copies to the device itself.
+
+        Those inputs move out of the fetched batch, which the loader holds until its next fetch, so the executor's
+        batch is their only reference and they are freed as soon as it releases them.
+        """
+        host_keys = self._host_resident_keys(data_batch)
+        if not host_keys:
+            return device.to(data_batch, device="cuda")
+        moved = device.to({k: v for k, v in data_batch.items() if k not in host_keys}, device="cuda")
+        moved.update({k: data_batch.pop(k) for k in host_keys})
+        return moved
 
     def _context_parallel_size(self) -> int:
         parallel_dims = getattr(self.executor.pipeline, "parallel_dims", None)
@@ -1119,6 +1141,8 @@ class Trainer:
             maybe_enable_nsys_profiling(self.config, global_step=iteration) as nsys_profiler,
         ):
             allocator_stats = self.allocator_stats
+            # Once per run: a per-step config probe could pin each step's batch (see Executor.joint_attn_implementation).
+            attention_implementation = self.executor.joint_attn_implementation if allocator_stats else None
             while True:
                 if iteration >= self.max_iterations:
                     break
@@ -1190,9 +1214,7 @@ class Trainer:
                         )
                         allocator_stats.record_batch(
                             output_batch,
-                            attention_implementation=getattr(
-                                getattr(pipeline, "config", None), "joint_attn_implementation", None
-                            ),
+                            attention_implementation=attention_implementation,
                         )
                     step_batch.finalize()
                     self.callbacks.on_training_step_batch_end(
@@ -1301,9 +1323,14 @@ class Trainer:
         group_lrs += [float(lr) for scheduler in _members(self.scheduler, "schedulers") for lr in scheduler.base_lrs]
         if any(lr != 0.0 for lr in group_lrs):
             raise ValueError(f"trainer.sample_only needs every learning rate to be 0, got {sorted(set(group_lrs))}.")
-        if self._release_cp_raw_batch_after_preprocessing(self.executor.pipeline):
+        parallel_dims = getattr(self.executor.pipeline, "parallel_dims", None)
+        if (
+            parallel_dims is not None
+            and parallel_dims.cp_enabled
+            and self.executor.releases_cp_raw_batch_after_preprocessing
+        ):
             raise ValueError(
-                "trainer.sample_only is not validated with model.config.release_cp_raw_batch_after_preprocessing."
+                "trainer.sample_only is not validated with executor.config.release_cp_raw_batch_after_preprocessing."
             )
         if not self.executor.supports_sample_only:
             raise ValueError(f"trainer.sample_only is not supported by {type(self.executor).__name__}.")
@@ -1531,7 +1558,9 @@ class Trainer:
                             restarted_iterator = True
                             continue
                     break
-                data_batch = device.to(data_batch, device="cuda")
+                # Inputs the executor moves itself stay on the host (an owned pack's pixels, sent at its step).
+                data_batch = self._to_device_keeping_host_inputs(data_batch)
+                self._prepare_fetched_batch(data_batch, phase="Validation")
                 self.callbacks.on_validation_step_start(self.executor.pipeline, data_batch, iteration=iteration)
                 output_batch, loss = self.executor.validation_step(data_batch, iteration)
                 self.callbacks.on_validation_step_end(

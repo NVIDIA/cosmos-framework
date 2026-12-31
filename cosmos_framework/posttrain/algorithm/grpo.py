@@ -1183,11 +1183,11 @@ def make_clipped_objective(
         # gap measured below into every ratio. See GRPOConfig.use_rollout_logprobs_for_loss.
         if use_rollout_lp:
             assert rollout_logprobs is not None  # checked before the common output verdict
-            behavior = rollout_logprobs
+            anchor = rollout_logprobs
         else:
             # `current.detach()` unless an ahead pass froze π_old for this optimizer-step window; see
             # OldLogprobCache for why n_mini > 1 makes the detached form wrong.
-            behavior = old_logp_cache.old_for(current) if old_logp_cache is not None else current.detach()  # [N]
+            anchor = old_logp_cache.old_for(current) if old_logp_cache is not None else current.detach()  # [N]
         if separate_records:
             rollout_logprobs = run_rank_converged(
                 lambda: recorded_logprobs(current), "clipped GRPO rollout-logprob preparation"
@@ -1215,7 +1215,7 @@ def make_clipped_objective(
                 sc_out_of_head = int((~(head_ids == sampled[:, None]).any(-1)).sum())
         per_token = clipped_policy_gradient_loss(
             current,
-            behavior,
+            anchor,
             advantage,
             algo_cfg.epsilon_low,
             algo_cfg.epsilon_high,
@@ -1223,6 +1223,7 @@ def make_clipped_objective(
             kl_beta=pass_kl_beta,
             lower_bound_ratio=lower_bound_ratio if lower_bound_ratio > 0 else None,
             stats=clip_stats,
+            surrogate=getattr(algo_cfg, "grpo_surrogate", "clipped"),
             importance_sampling_level=level,
             token_counts=counts,
             kl_coeff_clamp=kl_coeff_clamp,

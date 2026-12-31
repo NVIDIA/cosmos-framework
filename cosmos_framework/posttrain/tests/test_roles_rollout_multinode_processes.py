@@ -15,8 +15,8 @@ from typing import IO
 
 import pytest
 
-from cosmos_framework.posttrain.roles.rollout.serving import processes
-from cosmos_framework.posttrain.roles.rollout.serving.config import RuntimeConfig
+from cosmos_framework.posttrain.roles.rollout.serving import processes, tp_ranks
+from cosmos_framework.posttrain.roles.rollout.serving.config import RuntimeConfig, runtime_topology
 from cosmos_framework.posttrain.roles.rollout.serving.runtime import patch_vllm
 from cosmos_framework.posttrain.tests.helpers.agent_run_dir import agent_run_dir
 from cosmos_framework.posttrain.tests.helpers.agent_service import service_config
@@ -42,7 +42,7 @@ def service(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
         private = root / "serving" / "private"
         private.mkdir(parents=True)
         (private / "backend.token").write_text("token")
-        monkeypatch.setattr(patch_vllm, "apply_patch", lambda **_: None)
+        monkeypatch.setattr(patch_vllm, "apply_patch", lambda **_: True)
         monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "5,2")
         monkeypatch.setenv("TMPDIR", str(root / "scratch"))
         monkeypatch.setenv("VLLM_HOST_IP", "127.0.0.1")
@@ -51,12 +51,16 @@ def service(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
         yield config
 
 
-@pytest.mark.parametrize("nodes,width", [(2, 2), (4, 4)])
+@pytest.mark.parametrize("nodes,width,verbose", [(2, 2, False), (4, 4, True)])
 def test_replica_nodes_share_rendezvous_and_seed_but_isolate_children(
-    service: Path, monkeypatch: pytest.MonkeyPatch, nodes: int, width: int
+    service: Path, monkeypatch: pytest.MonkeyPatch, nodes: int, width: int, verbose: bool
 ) -> None:
     payload = json.loads(service.read_text())
     payload["runtime"].update(nodes_per_replica=nodes, tensor_parallel_size=nodes * width)
+    monkeypatch.delenv("VLLM_LOGGING_LEVEL", raising=False)
+    if verbose:
+        payload["runtime"]["engine_environment"] = {"VLLM_LOGGING_LEVEL": "INFO"}
+        payload["runtime"]["engine_arguments"].append("--uvicorn_log_level=info")
     service.write_text(json.dumps(payload))
     # Use the real CLI, stdin watch and child reaper. A failing child ends startup before any network access.
     started: list[tuple[list[str], dict[str, str], subprocess.Popen]] = []
@@ -69,7 +73,25 @@ def test_replica_nodes_share_rendezvous_and_seed_but_isolate_children(
         return child
 
     monkeypatch.setattr(processes.subprocess, "Popen", launch)
-    runtime = RuntimeConfig(**json.loads(service.read_text())["runtime"])
+    payload = json.loads(service.read_text())
+    payload["runtime"].update(return_routed_experts=True, max_num_seqs=37, load_format="dummy" if verbose else "auto")
+    supported = width == 4
+    # Exercise both old-image compatibility and strict verification on every node.
+    method = "block" if supported else "standard"
+    payload["runtime"]["engine_arguments"].extend(
+        ["--speculative-config", json.dumps({"method": "dspark", "rejection-sample-method": method})]
+    )
+
+    def check_image(*, check: bool, require_r3_snapshot: bool, require_block_verification: bool) -> bool:
+        assert check and not require_r3_snapshot
+        assert require_block_verification is (method == "block")
+        return supported
+
+    monkeypatch.setattr(patch_vllm, "apply_patch", check_image)
+    payload["proxy"]["multi_turn_session_routing"] = "least_load"
+    service.write_text(json.dumps(payload))
+    monkeypatch.setenv("POSTTRAIN_R3_NUMA", "1")
+    runtime = RuntimeConfig(**payload["runtime"])
     output = service.parent / "serving"
     seed = 37
     master_ports = (29513, 29517)
@@ -99,6 +121,16 @@ def test_replica_nodes_share_rendezvous_and_seed_but_isolate_children(
                 with pytest.raises(RuntimeError, match="returncode=7"):
                     processes.main()
                 command, env, child = started[-1]
+                assert env["VLLM_LOGGING_LEVEL"] == ("INFO" if verbose else "WARNING")
+                if verbose:
+                    assert "--uvicorn_log_level=info" in command and "--uvicorn-log-level" not in command
+                elif node:
+                    assert "--uvicorn-log-level" not in command
+                else:
+                    assert command[command.index("--uvicorn-log-level") + 1] == "warning"
+                assert env["POSTTRAIN_R3_TARGET_GROUP"] == env["POSTTRAIN_R3_SKIP_DECODE"] == str(int(supported))
+                assert env["POSTTRAIN_R3_NUMA"] == "0"
+                assert command[command.index("--max-num-seqs") + 1] == "37"
                 for option, value in {
                     "--distributed-executor-backend": "mp",
                     "--nnodes": str(runtime.nodes_per_replica),
@@ -128,10 +160,79 @@ def test_replica_nodes_share_rendezvous_and_seed_but_isolate_children(
                 assert (output / f"engine-{label}.log").exists()
                 assert json.loads((output / f"node-{label}-exit.json").read_text())["returncodes"] == [7]
                 assert not Path(env["VLLM_RPC_BASE_PATH"]).exists()
+    resolved = json.loads((output / "resolved-serving.json").read_text())
+    assert resolved["speculative_draft_unloaded"] is (runtime.load_format == "dummy")
     assert not (output / "service-ready.json").exists()
     assert len(started) == runtime.replicas * runtime.nodes_per_replica
     for key in ("TMPDIR", "HF_HOME", "XDG_CACHE_HOME", "VLLM_CACHE_ROOT", "TRITON_HOME", "VLLM_RPC_BASE_PATH"):
         assert len({env[key] for _, env, _ in started}) == len(started)
+
+
+@pytest.mark.parametrize(("configured", "expected"), [pytest.param(None, "off"), pytest.param("check", "check")])
+def test_every_node_of_a_replica_runs_the_configured_rank_exchange(
+    service: Path, monkeypatch: pytest.MonkeyPatch, configured: str | None, expected: str
+) -> None:
+    """A rank in another exchange mode than its peers would leave them waiting in a broadcast: each node's engine
+    gets the mode the shared configuration resolves, whatever that node's own environment holds."""
+    payload = json.loads(service.read_text())
+    if configured is not None:
+        payload["runtime"]["engine_environment"] = {tp_ranks.ENVIRONMENT: configured}
+    service.write_text(json.dumps(payload))
+    modes: list[str] = []
+    popen = subprocess.Popen
+
+    def launch(command: list[str], *, env: dict[str, str], stdout: IO[str], stderr: int) -> subprocess.Popen:
+        modes.append(env[tp_ranks.ENVIRONMENT])
+        if configured is not None:
+            assert "--worker-extension-cls" in command
+            assert env["VLLM_USE_V2_MODEL_RUNNER"] == "1"
+        child = popen([sys.executable, "-c", "raise SystemExit(7)"], env=env, stdout=stdout, stderr=stderr)
+        child.wait(timeout=10)
+        return child
+
+    monkeypatch.setattr(processes.subprocess, "Popen", launch)
+    parent, stdin = socket.socketpair()
+    with parent, stdin:
+        monkeypatch.setattr(sys, "stdin", stdin)
+        for node, inherited in enumerate(("on", None)):
+            monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", str(node))
+            if inherited is None:
+                monkeypatch.delenv(tp_ranks.ENVIRONMENT, raising=False)
+            else:
+                monkeypatch.setenv(tp_ranks.ENVIRONMENT, inherited)
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                [
+                    "processes",
+                    f"--config={service}",
+                    f"--hosts={json.dumps(_HEADS)}",
+                    "--rank=0",
+                    "--launch-id=launch",
+                    f"--node-rank={node}",
+                    "--master-port=29513",
+                    f"--node-ip={'192.0.2.11' if node else _HEADS[0]}",
+                ],
+            )
+            with pytest.raises(RuntimeError, match="returncode=7"):
+                processes.main()
+    assert modes == [expected, expected]
+
+    if configured is not None:
+        runtime = payload["runtime"]
+        for settings, error in (
+            ({"engine_environment": {tp_ranks.ENVIRONMENT: "invalid"}}, "must be one of"),
+            ({"engine_environment": {tp_ranks.ENVIRONMENT: "check", "VLLM_USE_V2_MODEL_RUNNER": "0"}}, "VLLM_USE_V2"),
+            ({"weight_updates": False}, "weight_updates"),
+        ):
+            candidate = {**runtime, **settings}
+            with pytest.raises(ValueError, match=error):
+                runtime_topology(candidate)
+            with pytest.raises(ValueError, match=error):
+                RuntimeConfig(**candidate)
+        # TP1 has no peer and does not require a worker extension.
+        runtime.update(tensor_parallel_size=1, nodes_per_replica=1, weight_updates=False)
+        assert processes.rank_exchange_environment(RuntimeConfig(**runtime)) == {tp_ranks.ENVIRONMENT: "off"}
 
 
 @pytest.mark.parametrize(

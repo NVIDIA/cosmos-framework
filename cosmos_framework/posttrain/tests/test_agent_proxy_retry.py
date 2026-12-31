@@ -14,6 +14,7 @@ import asyncio
 import json
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from cosmos_framework.posttrain.roles.rollout.serving import proxy
@@ -122,6 +123,92 @@ class _Client:
 
     def run(self) -> asyncio.Task:
         return asyncio.create_task(self.harness.app(_scope(self.protocol, self.headers), self.receive, self.send))
+
+
+def test_hidden_decode_progress_is_transport_only(agent_model: AgentModel, tmp_path: Path) -> None:
+    async def run() -> None:
+        for mode in ("session_drain", "retract"):
+            async with proxy_harness(
+                agent_model,
+                tmp_path,
+                weight_updates=True,
+                routed_experts=True,
+                serving={"weight_update_mode": mode, "keepalive_interval": 1e-9},
+            ) as harness:
+                await harness.publish(3)
+                harness.text = TOOL_CALL
+                ids = agent_model.tokenizer.encode(TOOL_CALL, add_special_tokens=False)
+                sid, headers = await harness.open("training")
+                body = request_body("chat", stream=True)
+                harness.hold = asyncio.Event()
+                client = _Client(harness, "chat", headers, body)
+                call = client.run()
+                try:
+                    async with asyncio.timeout(5):
+                        while proxy.KEEPALIVE not in client.received and not call.done():
+                            await asyncio.sleep(0.01)
+                    assert client.received.count(proxy.KEEPALIVE) == 1
+                    (pending,) = harness.app.state.proxy.sessions[sid].requests.values()
+                    assert pending["first_client_delta_at"] is None
+                    # No new tokens and no publication: a stalled engine must stay silent.
+                    await asyncio.sleep(0.03)
+                    assert client.received.count(proxy.KEEPALIVE) == 1
+                finally:
+                    harness.hold.set()
+                    await asyncio.wait_for(call, 5)
+                wire = b"".join(client.received)
+                assert wire.count(proxy.KEEPALIVE) == len(ids) - 1
+                retry = await harness.client.post(ROUTES["chat"], json=body, headers=headers)
+                assert wire.replace(proxy.KEEPALIVE, b"") == retry.raise_for_status().content
+                assert len(harness.requests) == 1
+                control_sid, control_headers = await harness.open("training")
+                control = await harness.client.post(
+                    ROUTES["chat"], json={**body, "stream": False}, headers=control_headers
+                )
+                control.raise_for_status()
+                assert proxy.KEEPALIVE not in control.content
+                await harness.action(control_sid, "seal")
+                parts = ("segments", "requests", "routing")
+                control_files = await harness.trajectory(control_sid, parts)
+                await harness.action(sid, "seal")
+                files = await harness.trajectory(sid, parts)
+                trace, control_trace = files["trace.json"], control_files["trace.json"]
+                assert isinstance(trace, dict) and isinstance(control_trace, dict)
+                (baseline,) = control_trace["requests"]
+                record, replay = trace["requests"]
+                assert replay["replay_of"] == record["request_id"]
+                assert record["output_token_ids"] == baseline["output_token_ids"] == ids
+                assert record["output_logprobs"] == baseline["output_logprobs"]
+                assert record["weight_version_spans"] == baseline["weight_version_spans"]
+                routes = files[f"routing/{record['request_id']}.npy"]
+                control_routes = control_files[f"routing/{baseline['request_id']}.npy"]
+                assert isinstance(routes, np.ndarray) and isinstance(control_routes, np.ndarray)
+                assert np.array_equal(routes, control_routes)
+
+    asyncio.run(run())
+
+
+def test_progress_comment_does_not_commit_a_held_tool_on_engine_error(agent_model: AgentModel, tmp_path: Path) -> None:
+    async def run() -> None:
+        async with proxy_harness(agent_model, tmp_path, serving={"keepalive_interval": 1e-9}) as harness:
+            harness.text = TOOL_CALL
+            harness.stream_error = {"type": "InternalServerError", "message": "interrupted", "code": 500}
+            for protocol in ("chat", "responses", "anthropic"):
+                sid, headers = await harness.open()
+                response = await harness.client.post(
+                    ROUTES[protocol], json=request_body(protocol, stream=True), headers=headers
+                )
+                response.raise_for_status()
+                assert response.content.count(proxy.KEEPALIVE) == 1
+                assert b"interrupted" in response.content and LAST_EVENT[protocol] not in response.content
+                assert b"run_command" not in response.content
+                await harness.action(sid, "seal")
+                trace = (await harness.trajectory(sid))["trace.json"]
+                assert isinstance(trace, dict)
+                (record,) = trace["requests"]
+                assert record["status"] == "failed" and record["first_client_delta_at"] is None
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("protocol", PROTOCOLS)
@@ -376,6 +463,66 @@ def test_a_refused_generation_stays_a_failure_after_its_retry(agent_model: Agent
             kept, done = trace["requests"]
             assert (kept["status"], kept["refused"], done["status"]) == ("failed", True, "completed")
             assert kept["output_token_ids"] and not trace["complete"]
+            await harness.action(session_id, "release")
+
+    asyncio.run(run())
+
+
+def test_recover_tool_errors_returns_recoverable_calls_and_excludes_infrastructure_errors(
+    agent_model: AgentModel, tmp_path: Path
+) -> None:
+    async def run() -> None:
+        async with proxy_harness(
+            agent_model, tmp_path, serving={"recover_tool_errors": True, "tool_turns_by_call_id": True}
+        ) as harness:
+            session_id, headers = await harness.open()
+            body = request_body("chat", stream=False)
+
+            # Turn 1: undeclared tool completes with 200 OK and commits tokens to the TITO segment.
+            harness.text = UNDECLARED
+            first = await harness.client.post(ROUTES["chat"], json=body, headers=headers)
+            assert first.status_code == 200
+            assistant_turn = first.json()["choices"][0]["message"]
+            call = assistant_turn["tool_calls"][0]
+            assert call["function"]["name"] == "_undeclared_undeclared"
+
+            # Turn 2: agent returns recoverable tool error and model finishes on the same segment.
+            continued = dict(body)
+            continued["messages"] = [
+                *body["messages"],
+                assistant_turn,
+                {"role": "tool", "tool_call_id": call["id"], "content": "Invalid tool 'undeclared'; use run_command."},
+            ]
+            harness.text = "Recovered and answered."
+            second = await harness.client.post(ROUTES["chat"], json=continued, headers=headers)
+            assert second.status_code == 200
+
+            # Turn 3: infrastructure failure (503) still fails and never records into the segment.
+            followup = dict(continued)
+            followup["messages"] = [
+                *continued["messages"],
+                second.json()["choices"][0]["message"],
+                {"role": "user", "content": "Next?"},
+            ]
+            harness.reject = (503, {"error": {"message": "engine unavailable", "code": 503}})
+            infra = await harness.client.post(ROUTES["chat"], json=followup, headers=headers)
+            assert infra.status_code == 503
+
+            await harness.action(session_id, "seal")
+            archived = await harness.trajectory(session_id)
+            trace = archived["trace.json"]
+            r1, r2, r3 = trace["requests"]
+            assert (r1["status"], r1["segment_recorded"]) == ("completed", True)
+            assert (r2["status"], r2["segment_recorded"], r2["split_reason"]) == ("completed", True, "append")
+            assert (r3["status"], r3["segment_recorded"]) == ("failed", False) and not r3.get("refused")
+            seg = archived["segments/000000.json"]
+            assert seg["requests"] == [r1["request_id"], r2["request_id"]]
+            offending_start = r1["output_offset"]
+            offending_len = len(r1["output_token_ids"])
+            assert (
+                offending_len > 0
+                and seg["loss_mask"][offending_start : offending_start + offending_len] == [1] * offending_len
+            )
             await harness.action(session_id, "release")
 
     asyncio.run(run())

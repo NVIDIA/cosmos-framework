@@ -44,6 +44,7 @@ from cosmos_framework.posttrain.config.model import (
 from cosmos_framework.posttrain.config.rl import (
     AUTOCAST_PRECISION_MODES,
     DEPRECATED_FUSEDADAM_IMPL,
+    GRPO_RATIO_SURROGATES,
     OPTIMIZER_NAMES,
     GRPOConfig,
     OPDConfig,
@@ -53,6 +54,7 @@ from cosmos_framework.posttrain.config.rl import (
     WFMLRSchedulerConfig,
     check_data_order_seed,
 )
+from cosmos_framework.posttrain.config.speculative import uses_block_verification
 from cosmos_framework.posttrain.utils.dist import world_size_or_1
 from cosmos_framework.posttrain.utils.log import logger
 from cosmos_framework.posttrain.utils.scheduler import bind_scheduler_resume_identity
@@ -260,6 +262,20 @@ def select_policy_backend(config: Any) -> PolicyBackendSelection:
     )
 
 
+def supports_agent_routing(policy: PolicyBackendSelection) -> bool:
+    """Match the sparse policy adapters before the controller starts serving or builds a model."""
+    if policy.backend == HF:
+        model_type = "qwen3_5_moe"
+    elif policy.native_spec is not None and policy.native_spec.builder == (
+        "cosmos_framework.posttrain.model.qwen3_vl.build_qwen3_vl_native_policy"
+    ):
+        model_type = "qwen3_vl_moe"
+    else:
+        return False
+    config = _resolve_hf_config_with_local_retry(policy.model_id, trust_remote_code=policy.trust_remote_code)
+    return config.model_type == model_type
+
+
 def validate_selective_determinism(config: Any, rl: Any) -> None:
     """Require a policy whose packed attention and optimizer both support the requested mode."""
     if not getattr(rl, "selective_determinism", False):
@@ -267,13 +283,26 @@ def validate_selective_determinism(config: Any, rl: Any) -> None:
     raise ValueError("rl.selective_determinism is not supported in the public release")
 
 
-def configure_sequence_packing(config: Any, rl: Any) -> None:
+def recorded_pack_alignment(model_config: Any) -> int:
+    """The student adapter's physical document granularity before CP slicing."""
+    cls = OmegaConf.get_type(model_config) if OmegaConf.is_config(model_config) else type(model_config)
+    return getattr(cls, "recorded_pack_alignment", 1)
+
+
+def configure_sequence_packing(config: Any, rl: Any, *, recorded: bool = False) -> None:
     """Select packed policy attention in both controller and independently loaded worker configs."""
     if not getattr(rl, "sequence_packing", False):
         return
     selection = select_policy_backend(config)
     model_config = selection.model_config
     config_type = OmegaConf.get_type(model_config) if OmegaConf.is_config(model_config) else type(model_config)
+    if recorded:
+        if getattr(rl, "train_order", None) != "token_pack":
+            raise ValueError("recorded sequence_packing requires train_order='token_pack'")
+        if selection.native_spec is None or not getattr(config_type, "supports_recorded_packing", False):
+            raise ValueError("Agent token_pack requires a policy supporting recorded sequence packing")
+        # The native builder owns the attention backend for recorded batches.
+        return
     if selection.backend != NATIVE or config_type is not Qwen3VLModelConfig:
         raise ValueError("sequence_packing currently requires a native Qwen3-VL policy")
     model_config.attn_impl = "cosmos"
@@ -1601,6 +1630,10 @@ def build_vllm_rollout(
         _refuse_served_only_engine_knobs(cfg)
         _require_visible_tensor_parallel_peers(cfg)
         _configure_vllm_runtime()
+        if uses_block_verification(cfg.speculative_config):
+            from cosmos_framework.posttrain.roles.rollout.serving.runtime import patch_vllm
+
+            patch_vllm.check_inprocess_block_verification()
         from vllm import LLM
 
         if cfg.weight_transfer_backend is not None:
@@ -1697,6 +1730,11 @@ def build_ppo_vllm_rollout(
     if cfg.seed is not None and type(cfg.seed) is not int:
         raise ValueError(f"PPO sampling seed must be an exact integer or None, got {cfg.seed!r}")
     configure_ppo_vllm_environment(cfg)
+    if uses_block_verification(cfg.speculative_config):
+        from cosmos_framework.posttrain.roles.rollout.serving.runtime import patch_vllm
+        from cosmos_framework.posttrain.utils.dist import run_rank_converged
+
+        run_rank_converged(patch_vllm.check_inprocess_block_verification, "PPO vLLM block verification")
     from vllm import LLM
 
     from cosmos_framework.posttrain.roles.rollout import PPOVLLMRollout
@@ -1753,6 +1791,22 @@ def _dp_coords(pdims: Any) -> tuple[int, int]:
     return rank // cp, mesh.size() // cp
 
 
+def validate_text_grpo_objective(rl: GRPOConfig) -> None:
+    """Reject agent-only settings during text GRPO preflight and direct objective construction."""
+    agent_only = {
+        "kl_value_clamp": rl.kl_value_clamp,
+        "trajectory_selection": rl.trajectory_selection if rl.trajectory_selection != "all" else None,
+        "trajectory_filter": rl.trajectory_filter or None,
+        # Text GRPO's served mu is the raw temperature-1 logprob, while pi_old is tempered: the weight would be biased.
+        "behavior_correction.mode": rl.behavior_correction.mode if rl.behavior_correction.mode != "none" else None,
+    }
+    if any(value is not None for value in agent_only.values()):
+        raise ValueError(
+            "agent GRPO settings reach a text GRPO objective, which does not read them: "
+            + ", ".join(f"rl.{name}={value!r}" for name, value in agent_only.items() if value is not None)
+        )
+
+
 def build_objective(
     rl: GRPOConfig,
     name_or_path: str,
@@ -1791,24 +1845,15 @@ def build_objective(
         The bound `Objective`, unwrapped — scoring exactly the batch it is called with.
 
     Raises:
-        ValueError: `rl.grpo_surrogate` names no known surrogate.
+        ValueError: The text objective received agent-only settings or an unknown surrogate.
         AttributeError: the config is missing a field this reads — deliberately loud, so a rename
             cannot silently fall back to a default that disables a check.
     """
     from cosmos_framework.posttrain.algorithm.grpo import make_clipped_objective, make_objective
     from cosmos_framework.posttrain.data.packer import init_data_packer
 
-    agent_only = {
-        "kl_value_clamp": rl.kl_value_clamp,
-        "trajectory_selection": rl.trajectory_selection if rl.trajectory_selection != "all" else None,
-        "trajectory_filter": rl.trajectory_filter or None,
-    }
-    if any(value is not None for value in agent_only.values()):
-        raise ValueError(
-            "agent GRPO settings reach a text GRPO objective, which does not read them: "
-            + ", ".join(f"rl.{name}={value!r}" for name, value in agent_only.items() if value is not None)
-        )
-    if rl.grpo_surrogate == "clipped":
+    validate_text_grpo_objective(rl)
+    if rl.grpo_surrogate in GRPO_RATIO_SURROGATES:
         # The clipped flavor NEEDS a packer: it shapes through `get_policy_input` and collates a
         # padded batch, so unlike legacy_pg it cannot run off stored ids alone.
         obj = make_clipped_objective(
@@ -1829,7 +1874,9 @@ def build_objective(
         # are computed over a WHOLE group, and only the reward stage is guaranteed to hold one.
         obj = make_objective(packer=packer, temperature=rl.temperature)
     else:
-        raise ValueError(f"rl.grpo_surrogate={rl.grpo_surrogate!r} is not a known surrogate ('legacy_pg' | 'clipped')")
+        raise ValueError(
+            f"rl.grpo_surrogate={rl.grpo_surrogate!r} is not a known surrogate ('legacy_pg' | 'clipped' | 'cispo')"
+        )
 
     identity: dict[str, Any] = {
         "schema_version": 1,
@@ -1838,7 +1885,7 @@ def build_objective(
         "temperature": float(rl.temperature),
         "loss_type": "token_sum" if rl.grpo_surrogate == "legacy_pg" else str(rl.loss_type),
     }
-    if rl.grpo_surrogate == "clipped":
+    if rl.grpo_surrogate in GRPO_RATIO_SURROGATES:
         identity.update(
             logprob_dtype=str(rl.logprob_dtype),
             epsilon_low=float(rl.epsilon_low),
@@ -2604,6 +2651,11 @@ def build_opd_objective(rl: OPDConfig, packer: DataPacker, pdims: Any = None) ->
     from cosmos_framework.posttrain.algorithm.dpca import DPCATeacherCreditSource
     from cosmos_framework.posttrain.algorithm.opd import make_advantage_objective, make_direct_objective
 
+    behavior_correction = getattr(rl, "behavior_correction", None)
+    if behavior_correction is not None and behavior_correction.mode != "none":
+        raise ValueError(
+            f"OPD does not read rl.behavior_correction.mode={behavior_correction.mode!r} (agent GRPO only)"
+        )
     if rl.distillation_mode == "direct":
         if rl.teacher.signal_mode != "topk" or rl.jsd_beta is None:
             raise ValueError("direct OPD requires a top-k teacher signal and jsd_beta in [0, 1]")

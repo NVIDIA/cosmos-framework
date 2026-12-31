@@ -24,7 +24,7 @@ from cosmos_framework.posttrain.comm import weight_pipeline, weight_transfer
 from cosmos_framework.posttrain.comm.transfer.mover import MoveHandle
 from cosmos_framework.posttrain.comm.vllm_weight_transfer import NativeIpcMover
 from cosmos_framework.posttrain.comm.weight_pipeline import push_pipelined_buckets, push_serial_buckets
-from cosmos_framework.posttrain.comm.weight_shards import WeightShardPlan
+from cosmos_framework.posttrain.comm.weight_shards import WeightShardPlan, encode
 from cosmos_framework.posttrain.comm.weight_transfer import WeightSync, push_stream_to_peer
 from cosmos_framework.posttrain.control.loop import weight_sync
 from cosmos_framework.posttrain.roles.rollout import agent
@@ -36,6 +36,22 @@ from cosmos_framework.posttrain.utils.log import logger
 from cosmos_framework.posttrain.workers.worker_group import LocalPeerClient
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
+
+
+def test_tp_projection_validates_allowed_operations_before_writing() -> None:
+    source = torch.arange(12).view(3, 4)  # [3,4]
+    output = torch.full((6,), -1, dtype=source.dtype)  # [6]
+    part = {"shape": [3, 2], "ops": encode([("narrow", (1, 1, 2), ())])}
+    entry = {"shape": list(source.shape), "dtype": str(source.dtype), "parts": [part]}
+    with patch.dict(sys.modules, {"vllm.distributed.weight_transfer.sharded_rdt_common": None}):
+        WeightShardPlan({"w": entry}).project_into({"w": source}, {"w": output})
+        torch.testing.assert_close(output, source[:, 1:3].reshape(-1), rtol=0, atol=0)
+        for op in ("to", "zero_", "unknown"):
+            invalid = {**part, "ops": encode([(op, (), ())])}
+            plan = WeightShardPlan({"w": {**entry, "parts": [invalid]}})
+            with pytest.raises(ValueError, match="unsupported weight slice operation"):
+                plan.project_into({"w": source}, {"w": output})
+            torch.testing.assert_close(output, torch.tensor([1, 2, 5, 6, 9, 10]), rtol=0, atol=0)
 
 
 def _publish(producer: Any, peers: tuple[Any, ...], backend: WeightSync) -> None:
@@ -98,9 +114,6 @@ def test_native_ipc_measures_packed_buckets_through_agent_ack(
     client.command.return_value = [entries, entries]
     monkeypatch.setattr(role, "is_ready", lambda: True)
     monkeypatch.setattr(role, "_weights", lambda: client)
-    monkeypatch.setitem(
-        sys.modules, "vllm.distributed.weight_transfer.sharded_rdt_common", SimpleNamespace(ALLOWED_OPS={"narrow"})
-    )
     clock = SimpleNamespace(now=0.0)
     clock.perf_counter = lambda: clock.now
     for module in (native, weight_pipeline, weight_transfer, weight_sync):
@@ -226,11 +239,6 @@ def _native_shard_worker(rank: int, world: int, rendezvous: str, results: Any) -
         peer.apply_bucket.side_effect = receive
         with pytest.MonkeyPatch.context() as mp:
             _cpu_ipc(mp)
-            mp.setitem(
-                sys.modules,
-                "vllm.distributed.weight_transfer.sharded_rdt_common",
-                SimpleNamespace(ALLOWED_OPS={"narrow"}),
-            )
             mp.setattr(DTensor, "full_tensor", full)
             mp.setattr(torch.distributed, "all_gather_into_tensor", gather)
             mp.setattr(WeightShardPlan, "project_into", project)
@@ -300,9 +308,6 @@ def test_native_shard_failure_drops_borrowed_storage_with_retained_exception(
 ) -> None:
     from torch.multiprocessing.reductions import StorageWeakRef
 
-    monkeypatch.setitem(
-        sys.modules, "vllm.distributed.weight_transfer.sharded_rdt_common", SimpleNamespace(ALLOWED_OPS={"narrow"})
-    )
     model = torch.nn.Linear(4, 8, bias=False)
     mover = NativeIpcMover()
     backend = WeightSync(mover, transfer_dtype="bfloat16", tp_shards=True, overlap=overlap)
@@ -335,9 +340,6 @@ def test_native_shard_failure_drops_borrowed_storage_with_retained_exception(
 
 
 def test_native_shards_delay_export_writes_until_ack_and_reuse_plan(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(
-        sys.modules, "vllm.distributed.weight_transfer.sharded_rdt_common", SimpleNamespace(ALLOWED_OPS={"narrow"})
-    )
     model = torch.nn.Module()
     model.register_buffer("a", torch.arange(8).float())  # [8]
     model.register_buffer("b", -torch.arange(4).float())  # [4], replicated

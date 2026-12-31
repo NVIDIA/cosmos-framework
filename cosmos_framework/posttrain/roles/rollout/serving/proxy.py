@@ -17,10 +17,10 @@ import re
 import secrets
 import time
 from builtins import ExceptionGroup
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated, AsyncIterator, TypeVar, cast
+from typing import Annotated, TypeGuard, TypeVar, cast
 from uuid import uuid4
 
 import anyio
@@ -30,11 +30,17 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
+from cosmos_framework.posttrain.roles.rollout.serving.abort_control import AbortControl
 from cosmos_framework.posttrain.roles.rollout.serving.auth import authorize
 from cosmos_framework.posttrain.roles.rollout.serving.auth import credential as _credential
 from cosmos_framework.posttrain.roles.rollout.serving.config import ServingConfig
-from cosmos_framework.posttrain.roles.rollout.serving.engines import EnginePool
-from cosmos_framework.posttrain.roles.rollout.serving.families import SingleTurn, load_family
+from cosmos_framework.posttrain.roles.rollout.serving.engines import EnginePool, RenderRoute
+from cosmos_framework.posttrain.roles.rollout.serving.families import (
+    SingleTurn,
+    load_family,
+    uses_shared_engine_load,
+)
+from cosmos_framework.posttrain.roles.rollout.serving.generation_load import parse_engine_metrics
 from cosmos_framework.posttrain.roles.rollout.serving.media import render
 from cosmos_framework.posttrain.roles.rollout.serving.parsing import OutputParser
 from cosmos_framework.posttrain.roles.rollout.serving.policy import (
@@ -48,19 +54,26 @@ from cosmos_framework.posttrain.roles.rollout.serving.publication import WeightP
 from cosmos_framework.posttrain.roles.rollout.serving.sampling import SESSION_PURPOSES
 from cosmos_framework.posttrain.roles.rollout.serving.sessions import EvidenceError, Session
 from cosmos_framework.posttrain.roles.rollout.serving.sharding import (
+    EngineLoadReservation,
     SharedAdmission,
     SharedEngineLoad,
     admission_state,
     issue,
+    validate_hex_group_id,
+    validate_positive_siblings,
 )
 from cosmos_framework.posttrain.roles.rollout.serving.streaming import ProtocolStream, RefusedOutput
 from cosmos_framework.posttrain.roles.rollout.serving.tito import ContinuationError, PreparedPrompt
+from cosmos_framework.posttrain.roles.rollout.serving.tq_export import RoutingRef
 from cosmos_framework.posttrain.roles.rollout.serving.types import (
+    DIRECT_AGENT,
+    DIRECT_GROUPS,
     SINGLE_TURN_AGENT,
     SINGLE_TURN_ENDPOINT,
     SINGLE_TURN_PROMPTS,
     SINGLE_TURN_SIBLINGS_HEADER,
     SINGLE_TURN_STREAM_HEADER,
+    STALENESS_ABORTED,
     ClientProtocol,
     JsonObject,
     trajectory_parts,
@@ -70,7 +83,9 @@ from cosmos_framework.posttrain.roles.rollout.serving.vision import INVALID_VISI
 
 # How long a retry waits for a live generation of the same request, abandoned by its client, to end.
 DUPLICATE_GRACE_SECONDS = 2.0
-# What a streaming client receives while a retract publication keeps its generation waiting (SSE comment).
+# A registration reply can reach the forwarder without ever reaching its owner.
+REGISTRATION_LEASE_SECONDS = 60.0
+# Transport only. Neither hidden decode progress nor a publication pause is a model delta.
 KEEPALIVE = b": keepalive\n\n"
 # Why a retract publication ended its calls and training sessions: worker 0 reported the publication failed, or it
 # outlived ``serving.publication_timeout``.
@@ -121,7 +136,7 @@ class ProtocolError(Exception):
             "reason": self.reason,
             "upstream_status": self.upstream_status,
             "committed": self.committed,
-            **({"retryable": False} if self.reason == INVALID_VISION_TOKENS else {}),
+            **({"retryable": False} if self.reason in (INVALID_VISION_TOKENS, STALENESS_ABORTED) else {}),
         }
 
 
@@ -138,6 +153,17 @@ def _vision_error(*, committed: bool = False) -> ProtocolError:
 def _check_session(session: Session) -> None:
     if session.vision_issue is not None:
         raise _vision_error()
+
+
+def _render_route(pool: EnginePool, session: Session, *, generation: bool = False) -> RenderRoute:
+    """Token counting and generation share a collection. Only generation can export SFT sources."""
+    route = pool.route(session.id, lambda: _check_session(session))
+    route.retry_transient = generation and session.metadata.get("purpose") == "training"
+    if isinstance(collection := session.metadata.get("tq_collection"), str):
+        route.collection = collection
+        route.capture_sft = generation and session.metadata.get("tq_sft") is True
+        route.capture_decoded = generation and session.metadata.get("rl_decoded_images") is True
+    return route
 
 
 _Record = TypeVar("_Record")
@@ -185,6 +211,9 @@ class UpstreamError(RuntimeError):
 def _generation_failure(error: BaseException, *, committed: bool) -> ProtocolError:
     """The status and reason of a generation that failed after it was handed to vLLM. Before ``committed``, transport
     failures answer 503 and vLLM's own errors keep vLLM's status, also when vLLM sent its error inside its stream."""
+    if isinstance(error, ProtocolError):
+        # A placement waiting on qualification can itself encounter a failed publication or a stale session.
+        return error
     message = f"{type(error).__name__}: {error}"
     if isinstance(error, UpstreamError) and error.status is not None:
         client = error.status < 500
@@ -214,19 +243,26 @@ def _generation_failure(error: BaseException, *, committed: bool) -> ProtocolErr
     return ProtocolError(status, message, "InternalServerError", reason=reason, committed=committed)
 
 
-def _request_failure(error: ValueError | httpx.HTTPError | ContinuationError) -> ProtocolError:
+def _request_failure(
+    error: ValueError | httpx.HTTPError | ContinuationError, *, training: bool = False, direct_eval: bool = False
+) -> ProtocolError:
     if isinstance(error, ContinuationError):
         return ProtocolError(500, str(error), "InternalServerError")
     if isinstance(error, ValueError):
         return ProtocolError(400, str(error), "BadRequestError", getattr(error, "param", None))
     if isinstance(error, httpx.HTTPStatusError):
+        # Direct evaluation decides whether to retry on resume after checking the released session.
+        if direct_eval and error.response.status_code == 408:
+            return ProtocolError(408, "Renderer request timed out", "RequestTimeoutError")
+        if (training or direct_eval) and error.response.status_code == 429:
+            return ProtocolError(429, "Renderer rate limited", "RateLimitError")
         client = error.response.status_code < 500
         return ProtocolError(
             400 if client else 502,
             f"{error.request.url.path}: {error.response.text}",
             "BadRequestError" if client else "InternalServerError",
         )
-    return ProtocolError(502, str(error), "InternalServerError")
+    return ProtocolError(502, str(error) or type(error).__name__, "InternalServerError")
 
 
 def _context_length_error(max_model_len: int, output_tokens: int, prompt_tokens: int) -> InvalidRequestError:
@@ -239,6 +275,16 @@ def _context_length_error(max_model_len: int, output_tokens: int, prompt_tokens:
         "input prompt or the number of requested output tokens.",
         "input_tokens",
     )
+
+
+class _LeasedSession(Session):
+    """Only opted-in sessions need an acknowledgement. No separate history of confirmed IDs."""
+
+    lease: asyncio.TimerHandle | None = None
+
+
+def _registration_pending(session: Session) -> TypeGuard[_LeasedSession]:
+    return isinstance(session, _LeasedSession) and session.lease is not None
 
 
 class _RegistrationResponse(JSONResponse):
@@ -321,12 +367,10 @@ async def engine_records(response: httpx.Response, *, streaming: bool) -> AsyncG
 _engine_records = engine_records
 
 
-def _detach_routing(chunk: JsonObject, request_id: str) -> np.ndarray | None:
-    """Decode the routed experts an Engine chunk carries, replacing each in the chunk by where they are recorded.
-
-    The Engine sends a generation's routing once, base64 ``.npy`` on its finished chunk; recorded as
-    routing/<request_id>.npy (``Session.routing``) instead of inside the wire chunks, the same bytes are not kept twice.
-    """
+def _detach_routing(
+    chunk: JsonObject, request_id: str, session: Session | None = None
+) -> np.ndarray | RoutingRef | None:
+    """Validate native routing metadata or detach file-mode .npy data from a finished chunk."""
     routed = None
     for choice in chunk.get("choices", []):
         encoded = choice.get("routed_experts")
@@ -334,8 +378,17 @@ def _detach_routing(chunk: JsonObject, request_id: str) -> np.ndarray | None:
             continue
         if routed is not None:
             raise EvidenceError("one generation returned its routed experts more than once")
-        routed = np.load(io.BytesIO(base64.b64decode(encoded, validate=True)), allow_pickle=False)
-        choice["routed_experts"] = {"recorded_as": f"routing/{request_id}.npy"}
+        collection = session.metadata.get("tq_collection") if session is not None else None
+        if session is not None and isinstance(collection, str):
+            if not isinstance(encoded, dict):
+                raise EvidenceError("Engine did not return a native TQ routing reference")
+            try:
+                routed = RoutingRef.parse(encoded, collection, session.id, request_id)
+            except (KeyError, TypeError, ValueError) as error:
+                raise EvidenceError(f"Invalid TQ routing reference: {error}") from error
+        else:
+            routed = np.load(io.BytesIO(base64.b64decode(encoded, validate=True)), allow_pickle=False)
+            choice["routed_experts"] = {"recorded_as": f"routing/{request_id}.npy"}
     return routed
 
 
@@ -393,6 +446,76 @@ _KV_METRIC_RE = re.compile(
 _KV_POLL_INTERVAL_SECONDS = 2.0
 
 
+class DirectGroupPool:
+    """Proxy-owned group-level engine reservation backed by ``SharedEngineLoad`` for Direct single-turn draws.
+
+    Explicit ``POST/DELETE /admin/direct/groups`` separates group-level engine reservation from per-sibling
+    session open so unsubmitted slots (e.g., cancelled or failed before session open) are reclaimed
+    deterministically on ``DELETE`` or proxy shutdown without relying on proxy-side TTL heuristics.
+    """
+
+    def __init__(self, engines: EnginePool, load_tracker: SharedEngineLoad | None = None) -> None:
+        self.engines = engines
+        self.load_tracker = load_tracker
+        # ``None`` marks an in-flight registration before the first ``await`` so concurrent duplicate IDs fail 409.
+        self._groups: dict[str, EngineLoadReservation | None] = {}
+
+    async def acquire(self, group_id: str, *, siblings: int) -> int:
+        try:
+            validate_hex_group_id(group_id, label="a Direct group")
+            validate_positive_siblings(siblings, label="Direct group")
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+        if group_id in self._groups:
+            raise HTTPException(409, "Direct group ID already registered")
+        self._groups[group_id] = None
+        try:
+            if self.load_tracker is not None:
+                healthy = await self.engines.healthy_indices()
+                if not healthy:
+                    raise HTTPException(503, "no qualified engine for Direct group placement")
+                engine_idx = self.load_tracker.acquire(weight=siblings, healthy=healthy)
+            else:
+                worker = await self.engines.next_renderer()
+                if worker is None:
+                    raise HTTPException(503, "no qualified engine for Direct group placement")
+                engine_idx = self.engines.urls.index(worker)
+            self._groups[group_id] = EngineLoadReservation(self.load_tracker, engine_idx, siblings)
+            return engine_idx
+        except BaseException:
+            if self._groups.get(group_id) is None:
+                self._groups.pop(group_id, None)
+            raise
+
+    def replica_for(self, group_id: str) -> int | None:
+        """Return the engine index owned by an active Direct group, or ``None`` if unknown or pending."""
+        group = self._groups.get(group_id)
+        return group.engine_idx if group is not None else None
+
+    def consume_one(self, group_id: str) -> None:
+        """Release one sibling slot from this group's upfront ``SharedEngineLoad`` reservation."""
+        group = self._groups.get(group_id)
+        if group is not None:
+            group.consume_one()
+
+    def transfer_one(self, group_id: str, new_engine_idx: int) -> bool:
+        """Transfer one reserved sibling slot from the group's original engine to ``new_engine_idx`` on failover."""
+        group = self._groups.get(group_id)
+        if group is None:
+            return False
+        return group.transfer_one(new_engine_idx)
+
+    def release(self, group_id: str) -> None:
+        """Idempotently release any remaining reserved slots for ``group_id``."""
+        group = self._groups.pop(group_id, None)
+        if group is not None:
+            group.release_remaining()
+
+    def close(self) -> None:
+        for group_id in tuple(self._groups):
+            self.release(group_id)
+
+
 class AgentProxy:
     def __init__(
         self,
@@ -429,6 +552,17 @@ class AgentProxy:
         )
         # Every engine renders the sessions assigned to it and answers identity checks, single-turn draws, and aborts.
         self.engines = httpx.AsyncClient(headers=headers, timeout=config.request_timeout, limits=pool_limits)
+
+        # Render and stateless generation can hold every data connection during cancellation.
+        # Keep both cancellation and recovery independent of those streams and of each other.
+        def control_client(limit: int, timeout: float) -> httpx.AsyncClient:
+            return httpx.AsyncClient(
+                headers=headers, timeout=timeout, limits=httpx.Limits(max_connections=limit, keepalive_expiry=3.0)
+            )
+
+        self.abort_client = control_client(128, config.abort_timeout)
+        self.abort_control = AbortControl(self.abort_client, config.abort_timeout)
+        self.health_client = control_client(32, config.render_timeout)
         family = load_family(config.model_family)
         mode = SingleTurn.logprobs_mode(config.sampler_top_k) if family is SingleTurn else family.training_logprobs_mode
         self.pool = EnginePool(
@@ -438,6 +572,8 @@ class AgentProxy:
             config.render_timeout,
             logprobs_mode=mode if config.weight_updates else None,
             single_turn=family is SingleTurn,
+            process_index=process_index,
+            health_client=self.health_client,
         )
         # Official parser construction otherwise rebuilds the large vocabulary per request.
         self.tokenizer = get_cached_tokenizer(
@@ -450,21 +586,42 @@ class AgentProxy:
         family.load_parsers()
         self.family = family(self.tokenizer)
         self.vision: VisionValidator | None = None
-        self.load_tracker: SharedEngineLoad | None = (
-            shared_load
-            if shared_load is not None
-            else (
-                SharedEngineLoad(None, len(config.worker_urls), config.engine_max_num_seqs or 128)
-                if family is SingleTurn
-                else None
+        # A shared service can collect training and held-out episodes with independent placement policies.
+        self._native_purposes = {
+            purpose
+            for purpose, policy in (
+                ("training", config.multi_turn_session_routing),
+                ("evaluation", config.multi_turn_eval_session_routing),
             )
-        )
-        self.prepared_prompts = PreparedPromptPool(self.pool, load_tracker=self.load_tracker)
+            if policy == "least_load" and len(self.pool.urls) > 1 and family is not SingleTurn
+        }
+        self.load_tracker = shared_load
+        if self.load_tracker is None and uses_shared_engine_load(
+            family,
+            direct_group_affinity=config.direct_group_affinity,
+            multi_turn_session_routing=config.multi_turn_session_routing,
+            multi_turn_eval_session_routing=config.multi_turn_eval_session_routing,
+            replicas=len(config.worker_urls),
+        ):
+            self.load_tracker = SharedEngineLoad(None, len(config.worker_urls), config.engine_max_num_seqs or 128)
+        self._native_load = self.load_tracker if self._native_purposes else None
+        # Enabling Native placement alone must not change sibling placement or reserve Direct groups.
+        group_load = self.load_tracker if family is SingleTurn or config.direct_group_affinity else None
+        self.prepared_prompts = PreparedPromptPool(self.pool, load_tracker=group_load)
+        self.direct_groups = DirectGroupPool(self.pool, load_tracker=group_load)
         self.sessions: dict[str, Session] = {}
+        self._closing_registrations = False
         # Stateless one-shot single-turn generations currently in flight, by request id, with their
         # ``weight_update_mode`` (``session_mode``; checked by close_session_gate).
         self._inflight_single_turn: dict[str, str] = {}
         self.single_turn_stats: dict[str, int] = {"retries": 0, "aborts_sent": 0, "aborts_failed": 0}
+        # Training sessions this worker ended for ``serving.max_weight_version_span``.
+        self.version_span_aborts = 0
+        self.metrics_client = (
+            control_client(32, 1.0)
+            if process_index == 0 and self.load_tracker is not None and len(self.pool.urls) > 1
+            else None
+        )
         self._kv_poller: asyncio.Task[None] | None = None
         # Sessions by the SHA-256 of their credential: a request finds its session without scanning them all.
         self.credentials: dict[str, Session] = {}
@@ -485,6 +642,18 @@ class AgentProxy:
         self._background: set[asyncio.Task] = set()
 
         self.weights = WeightPublication(self, backend_token) if config.weight_updates and process_index == 0 else None
+        # Retracted generations retain their backend connections while publication verifies the router.
+        # Only the publisher needs this pool, and publication is serialized.
+        self.router_control = (
+            httpx.AsyncClient(
+                base_url=config.router_url,
+                headers=headers,
+                timeout=config.control_timeout,
+                limits=httpx.Limits(max_connections=4, max_keepalive_connections=0),
+            )
+            if self.weights is not None
+            else None
+        )
 
     @property
     def admission(self) -> JsonObject:
@@ -616,6 +785,36 @@ class AgentProxy:
             committed=committed,
         )
 
+    def version_span_error(self, detail: str = "") -> ProtocolError:
+        """A session ended for its weight version span: a client error, so no client retries it."""
+        return ProtocolError(
+            400,
+            f"the session's output would span more than max_weight_version_span="
+            f"{self.config.max_weight_version_span} weight versions{detail}; the session cannot continue",
+            "BadRequestError",
+            reason=STALENESS_ABORTED,
+        )
+
+    def check_version_span(self, session: Session, served_version: int) -> None:
+        """Retract: refuse a call, and end its session ``staleness_aborted``, when the serving version is more than
+        ``serving.max_weight_version_span`` past the oldest version of the session's recorded output. Calls still
+        running count once recorded, so a session is caught at its next call; equality is allowed."""
+        limit = self.config.max_weight_version_span
+        if limit < 0:
+            return
+        oldest = session.oldest_weight_version()
+        if oldest is None or served_version - oldest <= limit:
+            return
+        session.abort_for_version_span()
+        self.version_span_aborts += 1
+        print(
+            f"Session staleness abort: session={session.id} oldest_weight_version={oldest} "
+            f"served_version={served_version} max_weight_version_span={limit} "
+            f"(version_span_aborts={self.version_span_aborts})",
+            flush=True,
+        )
+        raise self.version_span_error(f" (oldest output v{oldest}, served v{served_version})")
+
     async def wait_at_session_gate(self, session: Session | None = None) -> list[float] | None:
         """Retract: hold a call while a publication keeps admission closed (``closed_at``), before anything is sent,
         so a failure still answers with a real status. Returns the wall-clock ``[start, end]`` of the wait, None
@@ -671,9 +870,11 @@ class AgentProxy:
         if self.weights is not None:
             # Worker 0: the transaction never resumes an engine; the trainer's next call fails and relaunches serving.
             self.weights.fail()
-        for session in self.sessions.values():
+        for session in tuple(self.sessions.values()):
             if session.metadata.get("weight_update_mode") == "retract":
                 session.abort_by_publication(reason)
+                if _registration_pending(session):
+                    self.in_background(self.abandon_registration(session))
         stateless = [rid for rid, mode in self._inflight_single_turn.items() if mode == "retract"]
         for url in self.pool.urls if stateless else ():
             for request_id in stateless:
@@ -720,25 +921,35 @@ class AgentProxy:
                 await asyncio.gather(pending, failed, return_exceptions=True)
 
     async def _poll_engine_kv(self) -> None:
-        """Background task on worker 0 that refreshes engine KV-cache pressure into ``SharedEngineLoad``."""
+        """Worker 0 refreshes placement gauges, independently timestamping Native replicas as they respond."""
         assert self.load_tracker is not None
+        client = self.metrics_client
+        assert client is not None
 
-        async def fetch_kv(url: str) -> float | None:
+        async def fetch(idx: int, url: str) -> float | None:
+            sample = None
             try:
-                reply = await self.engines.get(url + "/metrics", timeout=1.0)
+                reply = await client.get(url + "/metrics")
                 if reply.status_code != 200:
                     return None
+                if self._native_load is not None:
+                    sample = parse_engine_metrics(reply.text)
+                    # Direct training may share this service with load-aware Native evaluation.
+                    return sample.kv if self.config.direct_group_affinity else None
                 matches = _KV_METRIC_RE.findall(reply.text)
                 if not matches:
                     return None
                 return max(float(v) for v in matches)
             except Exception:
                 return None
+            finally:
+                if self._native_load is not None:
+                    self._native_load.update_engine_metrics(idx, sample)
 
         while True:
             try:
                 await asyncio.sleep(_KV_POLL_INTERVAL_SECONDS)
-                readings = await asyncio.gather(*(fetch_kv(url) for url in self.pool.urls))
+                readings = await asyncio.gather(*(fetch(i, url) for i, url in enumerate(self.pool.urls)))
                 if any(value is not None for value in readings):
                     self.load_tracker.update_kv(readings)
             except asyncio.CancelledError:
@@ -748,6 +959,12 @@ class AgentProxy:
 
     async def start(self) -> None:
         baseline = await self.pool.start()
+        if self._native_load is not None and "engine_max_num_seqs" in baseline:
+            # Auto-sized engines resolve their scheduler limit only after loading the model.
+            limit = baseline["engine_max_num_seqs"]
+            if type(limit) is not int or limit <= 0:
+                raise ValueError("Invalid Native scheduler capacity")
+            self._native_load.generation_capacity = limit
         self.vision = self.family.vision_validator(baseline)
         if baseline["return_routed_experts"] != self.config.routed_experts:
             raise ValueError(
@@ -777,12 +994,13 @@ class AgentProxy:
             baseline["runtime_image"] = json.loads(runtime_image.read_text())
         self.identity = baseline
         # Sessions are memory-only; a restart loses trajectories not yet handed to their callers.
-        if self.process_index == 0 and self.load_tracker is not None and len(self.pool.urls) > 1:
+        if self.metrics_client is not None:
             self._kv_poller = asyncio.create_task(self._poll_engine_kv())
         if self.config.weight_update_mode == "retract":
             self._publication_watcher = asyncio.create_task(self.watch_publications())
 
     async def close(self) -> None:
+        self._closing_registrations = True
         for task in (self._kv_poller, self._publication_watcher, *self._background):
             if task is not None:
                 task.cancel()
@@ -792,15 +1010,27 @@ class AgentProxy:
         # Discard handlers may remove sessions while release() yields.
         for session in tuple(self.sessions.values()):
             try:
-                await session.release()
+                if _registration_pending(session):
+                    await self.abandon_registration(session)
+                else:
+                    await session.release()
             except Exception as error:
                 errors.append(error)
         try:
             await self.prepared_prompts.close()
         except Exception as error:
             errors.append(error)
+        self.direct_groups.close()
         if self.weights is not None:
             self.weights.close()
+        if self.router_control is not None:
+            await self.router_control.aclose()
+        if self.metrics_client is not None:
+            await self.metrics_client.aclose()
+        await self.pool.close()
+        await self.health_client.aclose()
+        await self.abort_control.aclose()
+        await self.abort_client.aclose()
         await self.backend.aclose()
         await self.engines.aclose()
         if errors:
@@ -817,6 +1047,114 @@ class AgentProxy:
             return session
         raise HTTPException(401, "invalid or released session credential")
 
+    def _sync_direct_load_after_render(self, session: Session) -> None:
+        """If Direct placement fallback or ``RenderRoute.render()`` moved a session to another engine, move its 1-slot charge."""
+        slot = session.direct_load_slot
+        if slot is None:
+            return
+        group_id, old_idx = slot
+        current_url = self.pool.renderers.get(session.id)
+        if current_url is None or current_url == self.pool.urls[old_idx]:
+            return
+        try:
+            new_idx = self.pool.urls.index(current_url)
+        except ValueError:
+            return
+        if group_id is not None:
+            if self.direct_groups.transfer_one(group_id, new_idx):
+                session.transfer_direct_load(new_idx)
+        elif self.load_tracker is not None:
+            self.load_tracker.release(old_idx, 1)
+            self.load_tracker.acquire(weight=1, replica=new_idx)
+            session.transfer_direct_load(new_idx)
+        session.metadata["rollout_replica"] = new_idx
+
+    def _consume_direct_session_slot(self, session: Session) -> None:
+        """Release this Direct sibling's reserved engine slot at most once (session-owned state)."""
+        slot = session.take_direct_load()
+        if slot is None:
+            return
+        group_id, engine_idx = slot
+        if group_id is not None:
+            self.direct_groups.consume_one(group_id)
+        elif self.load_tracker is not None:
+            self.load_tracker.release(engine_idx, 1)
+
+    async def _reserve_native_generation(self, session: Session, task_id: str, served_version: int | None) -> str:
+        """Bind at the first real generation. Only the owning event loop can change a session's binding."""
+        assert self._native_load is not None
+        bound = session.generation_engine_idx
+        if bound is None:
+            healthy = await self.pool.healthy_indices()
+        else:
+            healthy = [bound] if await self.pool.qualified_url(bound) is not None else []
+        retract = session.metadata["weight_update_mode"] == "retract"
+        if retract:
+            await self.wait_at_session_gate(session)
+        _check_session(session)
+        if session.abort_reason in PUBLICATION_FAILURES:
+            raise self.publication_error(session.abort_reason, committed=False)
+        if session.abort_reason == STALENESS_ABORTED:
+            raise self.version_span_error()
+        if session.state not in ("OPEN", "SEALING"):
+            raise ProtocolError(409, "session closed before dispatch", "BadRequestError", reason="session_closed")
+        current = cast(int | None, self.admission["weight_version"])
+        if self.config.weight_updates and current != served_version:
+            if not retract or current is None or served_version is None or current < served_version:
+                raise ProtocolError(
+                    409, "weight version changed before dispatch", "BadRequestError", reason="version_error"
+                )
+        if retract and current is not None:
+            # A sibling could have recorded older tokens while this call was preparing.
+            self.check_version_span(session, current)
+        # No await from this recheck through reserve. Two first calls can race the probe, never the binding.
+        idx = session.generation_engine_idx
+        healthy = [i for i in healthy if self.pool.urls[i] not in self.pool.suspended]
+        if not healthy or (idx is not None and idx not in healthy):
+            raise ProtocolError(
+                503, "no qualified generation engine", "InternalServerError", reason="upstream_unavailable"
+            )
+        return self.pool.urls[session.reserve_generation(task_id, self._native_load, healthy)]
+
+    def expire_registration(self, session: _LeasedSession) -> None:
+        if session.lease is not None and not self._closing_registrations:
+            self.in_background(self.abandon_registration(session))
+
+    async def abandon_registration(self, session: _LeasedSession) -> None:
+        # The timer, a failed send and explicit cleanup can race. Claim ownership
+        # before yielding, and never discard a successfully acknowledged session.
+        if session.lease is None:
+            return
+        session.lease.cancel()
+        session.lease = None
+        self.sessions.pop(session.id, None)
+        with anyio.CancelScope(shield=True):
+            await self.discard_session(session)
+
+    async def confirm_registration(self, session: Session) -> JsonObject:
+        if not isinstance(session, _LeasedSession) or session.state != "OPEN" or self._closing_registrations:
+            raise HTTPException(409, "session registration cannot be confirmed")
+        if session.lease is not None:
+            # Never rely on the expiry callback running on time under event loop load.
+            # A drain already counted this session, so the gate need not be open.
+            admission = self.admission
+            if (
+                asyncio.get_running_loop().time() >= session.lease.when()
+                or admission["failed"]
+                or self.publication_failure is not None
+                or self.publication_failure_of(admission) is not None
+                or (
+                    session.metadata["weight_update_mode"] != "retract"
+                    and session.metadata["weight_version"] != admission["weight_version"]
+                )
+            ):
+                await self.abandon_registration(session)
+                raise HTTPException(409, "session registration expired or invalidated")
+            session.lease.cancel()
+            session.lease = None
+            self.credentials[_credential_digest(session.access_token)] = session
+        return {"state": session.state, "session_id": session.id}
+
     async def discard_session(self, session: Session) -> None:
         """Release an inline or abandoned session and drop its registry entries once idle."""
         # Release aborts unfinished work and waits for active calls to settle before dropping visibility.
@@ -825,6 +1163,7 @@ class AgentProxy:
         try:
             await session.release()
         finally:
+            self._consume_direct_session_slot(session)
             self.credentials.pop(credential, None)
             self.pool.renderers.pop(session.id, None)
             self.sessions.pop(session.id, None)
@@ -832,12 +1171,9 @@ class AgentProxy:
     async def cancel_backend(self, request_id: str) -> None:
         async def abort(url: str) -> str | None:
             try:
-                result = await self.engines.post(
-                    url + "/abort_requests", json={"request_ids": [request_id]}, timeout=self.config.abort_timeout
-                )
-                result.raise_for_status()
-            except httpx.HTTPError as error:
-                return f"{url}: {error}"
+                await self.abort_control.abort(url, (request_id,))
+            except RuntimeError as error:
+                return str(error)
             return None
 
         # Every engine at once: one that hangs costs one abort_timeout, not one per engine after it.
@@ -851,10 +1187,10 @@ class AgentProxy:
         streamed or not as the retry asks."""
         stream, record = session.replies[source], session.requests[source]
         session.replayed(source, request)
-        replay = ProtocolStream(request)
+        replay = ProtocolStream(request, recover_tool_errors=stream.recover_tool_errors)
         events = replay.replay(
             stream,
-            len(record["prompt_token_ids"]),
+            cast(int, record["prompt_tokens"]),
             len(record["output_token_ids"]),
             record["finish_reason"],
             skip=held,
@@ -953,6 +1289,8 @@ class AgentProxy:
                     "temperature",
                 )
             chat["temperature"] = temperature
+            if not return_sample and self.config.sampling_support_replay:
+                chat.update(self.config.sampling)
         elif not return_sample:
             if self.config.evaluation_sampling is not None:
                 chat.update(self.config.evaluation_sampling)
@@ -994,6 +1332,8 @@ class AgentProxy:
             if session.abort_reason in PUBLICATION_FAILURES:
                 # A failed publication ended the session: a retry gets the same infrastructure error, never a 400.
                 raise self.publication_error(session.abort_reason, committed=False)
+            if session.abort_reason == STALENESS_ABORTED:
+                raise self.version_span_error()
             held = await self.wait_at_session_gate(session)
         # Training admission stamps an integer version; fixed-weight sessions have none.
         admitted = cast(int | None, session.metadata.get("weight_version"))
@@ -1008,6 +1348,9 @@ class AgentProxy:
             raise HTTPException(
                 409, f"session admitted under weight version {admitted}; serving {self.admission['weight_version']}"
             )
+        if retract and served_version is not None:
+            # After the gate: a call held through a publication is judged against the version it will run under.
+            self.check_version_span(session, served_version)
         # Retract: the publications that pause this call after it passed the gate are its ``paused_intervals``.
         gate_passed_at = time.time()
         task_id = uuid4().hex
@@ -1055,7 +1398,7 @@ class AgentProxy:
                     session.release_request(task_id)
                     return self._replay(session, *source, normalized)
                 parser = OutputParser(normalized, self.tokenizer, self.family)
-                route = self.pool.route(session.id, lambda: _check_session(session))
+                route = _render_route(self.pool, session, generation=True)
                 preparation = (
                     session.tito.prepare_single_turn(
                         chat, prompt_token_ids, group_prompt.features if group_prompt else None
@@ -1063,6 +1406,7 @@ class AgentProxy:
                     if prompt_token_ids is not None
                     else await session.tito.prepare(route, parser.chat_request, parent_request_id)
                 )
+                self._sync_direct_load_after_render(session)
                 _check_session(session)
                 issue = session.tito.validate_prompt(preparation)
                 if issue is not None:
@@ -1096,13 +1440,18 @@ class AgentProxy:
                     held_interval=held,
                     paused_intervals=[],
                 )
-                formatter = ProtocolStream(normalized)
+                formatter = ProtocolStream(normalized, recover_tool_errors=self.config.recover_tool_errors)
             except (ValueError, httpx.HTTPError, ContinuationError) as error:
                 # A render that fails after a publication failed reports the publication, like the cancelled one below.
                 failure = (
                     self.publication_error(self.publication_failure, committed=False)
                     if retract and self.publication_failure is not None
-                    else _request_failure(error)
+                    else _request_failure(
+                        error,
+                        training=session.metadata["purpose"] == "training",
+                        direct_eval=session.metadata["purpose"] == "evaluation"
+                        and session.metadata.get("agent") == "direct-generate",
+                    )
                 )
                 if failure.status == 400 and (preparation is None or preparation.request_id not in session.requests):
                     session.reject_request()
@@ -1127,7 +1476,11 @@ class AgentProxy:
         prepared = cast(PreparedPrompt, preparation)
         started = False
         training_sample = return_sample and session.metadata["purpose"] == "training"
-        sampler_top_k = self.config.sampler_top_k if training_sample else 0
+        replay = not return_sample and session.metadata["purpose"] == "training" and self.config.sampling_support_replay
+        sampler_top_k = self.config.sampler_top_k if training_sample or replay else 0
+        if replay:
+            support = {"ids": [], "offsets": [0]}
+            session.requests[prepared.request_id]["sampling_support_ids"] = support
         collect_routes = training_sample and self.config.routed_experts
         sample_evidence: JsonObject = {}
         ids: list[int] = []
@@ -1139,7 +1492,7 @@ class AgentProxy:
         params.update({"logprobs": sampler_top_k, "detokenize": True, "max_tokens": effective_max})
         # Inline callers consume the completed draw. Batch the upstream deltas while keeping progress
         # during long decodes and retaining the configured idle timeout and disconnect cancellation.
-        streaming = not (collect_routes or sampler_top_k)
+        streaming = replay or not (collect_routes or sampler_top_k)
         if return_sample and streaming:
             params["stream_interval"] = self.config.single_turn_stream_interval
         # Routing replay: the Engine returns the routing of the positions from here on (`Session.routing_start`).
@@ -1157,14 +1510,17 @@ class AgentProxy:
             "stream": streaming,
             "return_token_ids": True,
         }
+        if routing_start is not None and isinstance(ns := session.metadata.get("tq_collection"), str):
+            payload["tq_route"] = [ns, session.id]
         if prepared.features is not None:
             payload["features"] = prepared.features
         owner: str | None = None
         upstream: httpx.Response | None = None
+        dispatched = False
 
         async def open_upstream() -> httpx.Response:
             """Send the generation and wait for vLLM's response headers; an error response is read and closed."""
-            nonlocal owner
+            nonlocal owner, dispatched
             # Prepared media and explicitly placed text chunks have a physical owner.
             # Unassigned sessions use the router across the qualified pool.
             owner = group_prompt.worker if group_prompt is not None else None
@@ -1175,12 +1531,25 @@ class AgentProxy:
                 headers["X-Posttrain-Training"] = "1"
             _check_session(session)
             session.tito.require_validated(prepared, 0)
-            response = await self.backend.send(
-                self.backend.build_request(
-                    "POST", (owner or "") + "/inference/v1/generate", json=payload, headers=headers
-                ),
-                stream=True,
+            native = (
+                session.metadata["purpose"] in self._native_purposes
+                and owner is None
+                and session.metadata["agent"] not in (SINGLE_TURN_AGENT, DIRECT_AGENT)
             )
+            if native:
+                owner = await self._reserve_native_generation(session, task_id, served_version)
+            submission = self.backend.build_request(
+                "POST", (owner or "") + "/inference/v1/generate", json=payload, headers=headers
+            )
+            if native:
+                session.start_generation(task_id)
+            dispatched = True
+            try:
+                response = await self.backend.send(submission, stream=True)
+            except httpx.PoolTimeout:
+                # No upstream request was sent. Avoid broadcasting a cancellation on local saturation.
+                dispatched = False
+                raise
             if response.is_error:
                 try:
                     body = await response.aread()
@@ -1213,15 +1582,15 @@ class AgentProxy:
                 with anyio.CancelScope(shield=True):
                     if upstream is not None:
                         await upstream.aclose()
-                    engine_id = (
-                        session.requests[prepared.request_id].get("engine_request_id")
-                        or "generate-tokens-" + prepared.request_id
-                    )
-                    if result.reason in PUBLICATION_FAILURES:
-                        # A replica may hang inside the weight load: its abort must not delay the client's answer.
-                        self.in_background(cancel(engine_id))
-                    else:
-                        await cancel(engine_id)
+                    if dispatched:
+                        engine_id = session.requests[prepared.request_id].get("engine_request_id")
+                        if not isinstance(engine_id, str) or not engine_id:
+                            engine_id = "generate-tokens-" + prepared.request_id
+                        if result.reason in PUBLICATION_FAILURES:
+                            # A replica may hang inside the weight load: its abort must not delay the client's answer.
+                            self.in_background(cancel(engine_id))
+                        else:
+                            await cancel(engine_id)
 
         async def cancel(engine_id: str) -> None:
             try:
@@ -1234,18 +1603,22 @@ class AgentProxy:
             if session.vision_issue is not None:
                 return _vision_error(committed=committed)
             reason = self.publication_failure if retract else None
-            return (
-                _generation_failure(error, committed=committed)
-                if reason is None
-                else self.publication_error(reason, committed=committed)
-            )
+            if reason is not None:
+                return self.publication_error(reason, committed=committed)
+            if dispatched and owner is not None and session.generation_engine_idx is not None:
+                # Exclude a broken generation endpoint from new placements. A local
+                # connection pool timeout says nothing about the target's health.
+                transport = isinstance(error, httpx.TransportError) and not isinstance(error, httpx.PoolTimeout)
+                if transport or (isinstance(error, UpstreamError) and (error.status is None or error.status >= 500)):
+                    self.pool.suspend(owner, reason=type(error).__name__)
+            return _generation_failure(error, committed=committed)
 
         async def generate() -> AsyncGenerator[bytes, None]:
             nonlocal started, upstream, finish_reason, failure
             started = True
             session.tasks[task_id] = asyncio.current_task()
             actual_prompt: list[int] | None = None
-            routed: np.ndarray | None = None
+            routed: np.ndarray | RoutingRef | None = None
             recorded = False
             try:
                 if upstream is None:
@@ -1253,6 +1626,7 @@ class AgentProxy:
                 _check_session(session)
                 for event in formatter.start():
                     yield event
+                last_sent = time.monotonic()
                 records: AsyncGenerator[str | None, None] = _engine_records(upstream, streaming=streaming)
                 if retract:
                     records = self._paced(records, keepalive=normalized.stream)
@@ -1260,6 +1634,7 @@ class AgentProxy:
                     async for data in records:
                         if data is None:
                             yield KEEPALIVE
+                            last_sent = time.monotonic()
                             continue
                         chunk = json.loads(data)
                         if chunk.get("error") is not None:
@@ -1269,9 +1644,12 @@ class AgentProxy:
                         ):
                             if routed is not None:
                                 raise EvidenceError("one generation returned its routed experts more than once")
-                            # Tens of megabytes at long context: decoded off the event loop.
-                            routed = await asyncio.to_thread(_detach_routing, chunk, prepared.request_id)
-                            data = None
+                            if "tq_route" in payload:
+                                routed = _detach_routing(chunk, prepared.request_id, session)
+                            else:
+                                # Decode the file-mode array off the event loop.
+                                routed = await asyncio.to_thread(_detach_routing, chunk, prepared.request_id, session)
+                                data = None
                         session.chunk(prepared.request_id, chunk, raw=data)
                         worker = self.pool.workers.get(chunk.get("worker_id"))
                         if worker is None or (owner is not None and worker != owner):
@@ -1294,9 +1672,23 @@ class AgentProxy:
                                 probabilities,
                                 weight_version_spans,
                                 collect_routes=collect_routes,
-                                sampler_top_k=sampler_top_k,
+                                sampler_top_k=0 if replay else sampler_top_k,
                                 sample_evidence=sample_evidence,
                             )
+                            if replay and delta_ids:
+                                from cosmos_framework.posttrain.roles.rollout.serving.sampler_head import append_support
+
+                                try:
+                                    append_support(
+                                        support,
+                                        (choice.get("logprobs") or {}).get("sampler_head"),
+                                        sampler_top_k,
+                                        delta_ids,
+                                        # extract_choice_evidence rejects missing scores in this delta.
+                                        cast(list[float], probabilities[-len(delta_ids) :]),
+                                    )
+                                except (ValueError, RuntimeError, TypeError) as exc:
+                                    raise EvidenceError(f"unusable sampling support: {exc}") from exc
                             if ended is not None:
                                 finish_reason = ended
                             if self.vision is not None:
@@ -1320,6 +1712,18 @@ class AgentProxy:
                                 session.first_visible(prepared.request_id)
                             for event in events:
                                 yield event
+                            # Parsers and protocol formatters can hold a whole tool call. Only new
+                            # sampled tokens justify a heartbeat while normal generation is running.
+                            if normalized.stream:
+                                if events:
+                                    last_sent = time.monotonic()
+                                elif (
+                                    delta_ids
+                                    and ended is None
+                                    and time.monotonic() - last_sent >= self.config.keepalive_interval
+                                ):
+                                    yield KEEPALIVE
+                                    last_sent = time.monotonic()
                 if finish_reason is None or actual_prompt is None:
                     raise UpstreamError("Engine stream ended without a terminal generation record")
                 terminal = formatter.finish(len(actual_prompt), len(ids), finish_reason)
@@ -1366,6 +1770,7 @@ class AgentProxy:
                     for event in formatter.error(failure.message, failure.fields):
                         yield event
             finally:
+                self._consume_direct_session_slot(session)
                 if normalized.stream:
                     session.release_request(task_id)
 
@@ -1406,7 +1811,7 @@ class AgentProxy:
                         reason="client_disconnected",
                     )
                 else:
-                    failure = _generation_failure(opening, committed=False)
+                    failure = call_failure(opening, committed=False)
                 try:
                     await fail(
                         failure,
@@ -1473,12 +1878,7 @@ class AgentProxy:
         """Best-effort abort of an in-flight vLLM request on disconnect or cancellation."""
         self.single_turn_stats["aborts_sent"] += 1
         try:
-            reply = await self.engines.post(
-                target_url + "/abort_requests",
-                json={"request_ids": [request_id, "generate-tokens-" + request_id]},
-                timeout=self.config.abort_timeout,
-            )
-            reply.raise_for_status()
+            await self.abort_control.abort(target_url, (request_id, "generate-tokens-" + request_id))
             print(
                 f"Single-turn abort sent: engine={target_url} request_id={request_id} "
                 f"(aborts_sent={self.single_turn_stats['aborts_sent']}, "
@@ -1486,7 +1886,7 @@ class AgentProxy:
                 flush=True,
             )
             return True
-        except httpx.HTTPError as error:
+        except RuntimeError as error:
             self.single_turn_stats["aborts_failed"] += 1
             print(
                 f"Single-turn abort failed: engine={target_url} request_id={request_id} error={error!r} "
@@ -1592,9 +1992,8 @@ def create_app(
         try:
             session.reserve(task_id)
             normalized = app.state.proxy.normalize("anthropic", {"max_tokens": 1, **body})
-            rendered = await render(
-                app.state.proxy.pool.route(session.id, lambda: _check_session(session)), normalized.chat
-            )
+            route = _render_route(app.state.proxy.pool, session)
+            rendered = await render(route, normalized.chat)
             _check_session(session)
         except asyncio.CancelledError:
             _check_session(session)
@@ -1642,6 +2041,33 @@ def create_app(
         await proxy.prepared_prompts.release(prompt_id)
         return Response(status_code=204)
 
+    @app.post(DIRECT_GROUPS)
+    async def register_direct_group(body: JsonObject, request: Request) -> Response:
+        proxy: AgentProxy = app.state.proxy
+        proxy.authorize_admin(request)
+        await proxy.wait_at_session_gate()
+        group_id = request.headers.get("x-posttrain-prompt-id", "")
+        siblings = body.get("siblings", 1)
+        engine_idx = await proxy.direct_groups.acquire(
+            group_id,
+            siblings=siblings,  # type: ignore[arg-type]
+        )
+
+        async def _abandon() -> None:
+            proxy.direct_groups.release(group_id)
+
+        return _RegistrationResponse(
+            {"group_id": group_id, "replica": engine_idx},
+            _abandon,
+        )
+
+    @app.delete(DIRECT_GROUPS + "/{group_id}")
+    async def release_direct_group(group_id: str, request: Request) -> Response:
+        proxy: AgentProxy = app.state.proxy
+        proxy.authorize_admin(request)
+        proxy.direct_groups.release(group_id)
+        return Response(status_code=204)
+
     @app.post("/admin/sessions")
     async def create_session(body: JsonObject, request: Request) -> Response:
         proxy = app.state.proxy
@@ -1651,6 +2077,15 @@ def create_app(
                 raise HTTPException(400, f"{key} must be a nonempty string")
         if body.get("purpose") not in SESSION_PURPOSES:
             raise HTTPException(400, f"purpose must be one of {list(SESSION_PURPOSES)}, got {body.get('purpose')!r}")
+        for derived in (
+            "rl_decoded_images",
+            "max_weight_version_span",
+            "multi_turn_session_routing",
+            "multi_turn_eval_session_routing",
+            "generation_engine_idx",
+        ):
+            if derived in body:
+                raise HTTPException(400, f"the training controller sets {derived}")
         if "weight_update_mode" in body:
             raise HTTPException(400, "the proxy sets a session's weight_update_mode from its purpose")
         await proxy.wait_at_session_gate()
@@ -1659,21 +2094,49 @@ def create_app(
             raise HTTPException(503, "session admission is closed while rollout weights are updated")
         # The admitted version is also the serving version throughout an exact-version session, and the oldest one a
         # retract session samples under.
+        update_mode = proxy.session_mode(body["purpose"])
         metadata = {
             **body,
             "resource_identity": proxy.identity,
             "weight_version": admission["weight_version"],
-            "weight_update_mode": proxy.session_mode(body["purpose"]),
+            "weight_update_mode": update_mode,
+            **({"rl_decoded_images": True} if config.rl_decoded_images and body["purpose"] == "training" else {}),
+            # The span limit a retract training session runs under, for its trace.
+            **(
+                {"max_weight_version_span": config.max_weight_version_span}
+                if config.max_weight_version_span >= 0 and update_mode == "retract"
+                else {}
+            ),
         }
         replica = body.get("rollout_replica")
         if replica is not None and (
-            body["agent"] != SINGLE_TURN_AGENT
+            body["agent"] not in {SINGLE_TURN_AGENT, DIRECT_AGENT}
             or body.get("prepared_prompt_id") is not None
             or type(replica) is not int
             or not 0 <= replica < len(proxy.pool.urls)
         ):
-            raise HTTPException(400, "rollout_replica must identify the assigned single-turn text worker")
-        session = Session(
+            raise HTTPException(400, "rollout_replica must identify the assigned single-turn or Direct worker")
+        direct_group_id = body.get("direct_group_id")
+        if direct_group_id is not None:
+            if body["agent"] != DIRECT_AGENT:
+                raise HTTPException(400, "direct_group_id is only supported for Direct sessions")
+            try:
+                validate_hex_group_id(direct_group_id, label="direct_group_id")
+            except ValueError as error:
+                raise HTTPException(400, str(error)) from error
+            group_replica = proxy.direct_groups.replica_for(direct_group_id)
+            if group_replica is None:
+                raise HTTPException(404, f"unknown Direct group {direct_group_id}")
+            if replica is not None and replica != group_replica:
+                raise HTTPException(
+                    400,
+                    f"rollout_replica={replica} does not match Direct group {direct_group_id} replica={group_replica}",
+                )
+            replica = group_replica
+            metadata["rollout_replica"] = group_replica
+        pending = request.headers.get("X-Posttrain-Registration") == "pending"
+        session_type = _LeasedSession if pending else Session
+        session = session_type(
             metadata,
             proxy.family,
             config.model,
@@ -1682,6 +2145,9 @@ def create_app(
             call_ids=config.tool_turns_by_call_id,
             vision=proxy.vision,
         )
+        if direct_group_id is not None:
+            assert isinstance(replica, int)
+            session.bind_direct_load(direct_group_id, replica)
         if (prompt_id := body.get("prepared_prompt_id")) is not None:
             if body["agent"] != SINGLE_TURN_AGENT or not isinstance(prompt_id, str):
                 raise HTTPException(400, "prepared prompts require a single-turn session")
@@ -1693,16 +2159,28 @@ def create_app(
             try:
                 async with asyncio.timeout(config.request_timeout):
                     assigned = await proxy.pool.assign(session.id, replica=replica)
+                    if not assigned and direct_group_id is not None and replica is not None:
+                        # The group's pinned engine is temporarily unavailable or suspended; fall back to a
+                        # healthy engine rather than failing remaining siblings with 503 while peers are healthy.
+                        assigned = await proxy.pool.assign(session.id, replica=None)
             except TimeoutError as error:
                 raise HTTPException(504, "session renderer assignment exceeded the service deadline") from error
             if not assigned:
                 raise HTTPException(503, "no engine passes its identity check to render a new session")
         # Requalification of a renderer can yield during exact-session admission while suspend drains.
-        if proxy.admission != admission:
+        if proxy.admission != admission or (pending and proxy._closing_registrations):
             proxy.pool.renderers.pop(session.id, None)
             raise HTTPException(503, "session admission changed during renderer assignment")
+        if direct_group_id is not None:
+            proxy._sync_direct_load_after_render(session)
         proxy.sessions[session.id] = session
-        proxy.credentials[_credential_digest(session.access_token)] = session
+        if isinstance(session, _LeasedSession):
+            # Start the lease only once admission and renderer assignment have completed.
+            session.lease = asyncio.get_running_loop().call_later(
+                REGISTRATION_LEASE_SECONDS, proxy.expire_registration, session
+            )
+        else:
+            proxy.credentials[_credential_digest(session.access_token)] = session
         return _RegistrationResponse(
             {
                 "session_id": session.id,
@@ -1710,8 +2188,18 @@ def create_app(
                 "model": config.model,
                 "supported_protocols": ["chat", "responses", "anthropic"],
                 "weight_version": admission["weight_version"],
+                # Harbor agents need the engine identity verified at service startup.
+                # Keep mutable admission and the session's credentials out of the snapshot.
+                **(
+                    {"backend_identity": proxy.identity}
+                    if body["agent"] not in (DIRECT_AGENT, SINGLE_TURN_AGENT)
+                    else {}
+                ),
+                **({"pending_registration": True} if pending else {}),
             },
-            lambda: proxy.discard_session(session),
+            lambda: proxy.abandon_registration(session)
+            if isinstance(session, _LeasedSession)
+            else proxy.discard_session(session),
         )
 
     @app.get("/admin/admission")
@@ -1743,6 +2231,8 @@ def create_app(
             parts = trajectory_parts(body.get("parts"), "parts")
         except ValueError as error:
             raise HTTPException(400, str(error)) from error
+        if not session.allows_archive(parts):
+            raise HTTPException(409, "These archive parts are unavailable for this TQ training session")
         # Checked before the response starts; the stream rechecks under the session lock.
         if session.state not in {"SEALED", "ABORTED"}:
             raise HTTPException(400, f"session {session_id} is {session.state}; seal or abort it first")
@@ -1752,12 +2242,35 @@ def create_app(
     async def manage(session_id: str, action: str, request: Request) -> JsonObject:
         proxy = app.state.proxy
         proxy.authorize_admin(request)
+        if action in {"confirm", "cancel-registration", "abort", "release", "seal"}:
+            # Read before lookup: expiry or a disconnect can revoke the ID during the read.
+            await request.body()
         session = proxy.sessions.get(session_id)
         if session is None:
-            if action == "discard":
+            if action in {"discard", "cancel-registration"}:
                 return {"state": "RELEASED", "session_id": session_id}
             raise HTTPException(404, "unknown session")
         try:
+            if action == "confirm":
+                return await proxy.confirm_registration(session)
+            if action == "cancel-registration":
+                # Only an interrupted startup may have lost its confirmation reply.
+                if not isinstance(session, _LeasedSession):
+                    raise HTTPException(409, "session did not use provisional registration")
+                if _registration_pending(session):
+                    await proxy.abandon_registration(session)
+                else:
+                    await proxy.discard_session(session)
+                return session.summary()
+            if _registration_pending(session):
+                if action not in {"release", "abort"}:
+                    raise HTTPException(409, "session registration is pending")
+                aborted = None
+                if action == "abort":
+                    await session.abort()
+                    aborted = session.summary()
+                await proxy.abandon_registration(session)
+                return aborted if aborted is not None else session.summary()
             if action == "discard" or (action == "release" and session.metadata.get("agent") == SINGLE_TURN_AGENT):
                 if session.metadata.get("agent") != SINGLE_TURN_AGENT:
                     raise HTTPException(400, "only a single-turn training or validation session can be discarded")
@@ -1765,18 +2278,30 @@ def create_app(
                 return {"state": "RELEASED", "session_id": session_id}
             if action in {"seal", "abort", "release"}:
                 await getattr(session, action)()
+                if action in {"abort", "release"} and session.direct_load_slot is not None:
+                    proxy._consume_direct_session_slot(session)
                 return session.summary()
+            if action == "tq-trajectory":
+                parts = trajectory_parts((await request.json()).get("parts"), "parts")
+                return await session.publish_tq(parts)
+            if action == "tq-sft":
+                await request.body()
+                return await session.publish_sft()
             if action != "events":
                 raise HTTPException(404, "unknown session operation")
             if session.state == "RELEASED":
                 raise ValueError("released sessions cannot accept new events")
-            events = (await request.json()).get("events")
+            payload = await request.json()
+            events = payload.get("events")
+            ids = payload.get("subagent_response_ids", [])
+            if not isinstance(ids, list) or not all(isinstance(v, str) and v for v in ids):
+                raise ValueError("Invalid subagent response ids")
             if not isinstance(events, list):
                 raise ValueError("events must be an array")
             from harbor.models.trajectories.step import Step
 
             checked = [Step.model_validate(event).model_dump(mode="json", exclude_none=True) for event in events]
-            await session.update_events(checked)
+            await session.update_events(checked, tuple(ids))
             return session.summary()
         except ValueError as error:
             raise HTTPException(400, str(error)) from error

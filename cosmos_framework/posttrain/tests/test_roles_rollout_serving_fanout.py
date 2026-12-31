@@ -29,6 +29,7 @@ def test_residency_fanout_is_independent_of_default_executor_and_drains_http_fai
                 control_timeout=ServingConfig.control_timeout,
                 update_timeout=ServingConfig.update_timeout,
                 speculative_draft=ServingConfig.speculative_draft,
+                speculative_draft_unloaded=ServingConfig.speculative_draft_unloaded,
             ),
             pool=SimpleNamespace(urls=state.urls),
         )
@@ -85,6 +86,7 @@ def test_thread_start_failure_drains_queued_http_commands(monkeypatch: pytest.Mo
                 control_timeout=ServingConfig.control_timeout,
                 update_timeout=ServingConfig.update_timeout,
                 speculative_draft=ServingConfig.speculative_draft,
+                speculative_draft_unloaded=ServingConfig.speculative_draft_unloaded,
             ),
             pool=SimpleNamespace(urls=state.urls),
         )

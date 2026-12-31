@@ -15,13 +15,21 @@ import json
 import math
 import os
 import random
+import re
 import secrets
 import struct
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import asdict
 from pathlib import Path
 from uuid import uuid4
+
+from cosmos_framework.posttrain.roles.rollout.serving.generation_load import (
+    EngineMetricsSample,
+    GenerationLoad,
+    report_generation_load,
+)
 
 
 def session_owner(session_id: str, processes: int) -> int:
@@ -168,6 +176,10 @@ class SharedEngineLoad:
 
     _header = struct.Struct("!IIq")  # (num_engines, max_num_seqs, kv_updated_monotonic_ms)
     _slot = struct.Struct("!iHH")  # (in_flight: int32, kv_milli: uint16, flags: uint16)
+    # Native calls are separate from Direct's up-front group reservations. Each row follows the legacy table.
+    _counts = struct.Struct("!iii")  # active calls, unsent calls, idle sessions
+    _gauges = struct.Struct("!qiid")  # monotonic ms, running, waiting, KV fraction (-1 for missing values)
+    _generation_size = _counts.size + _gauges.size
 
     def __init__(self, fd: int | None, num_engines: int, max_num_seqs: int = 128) -> None:
         if num_engines < 1:
@@ -177,10 +189,14 @@ class SharedEngineLoad:
         self.fd = fd
         self.num_engines = num_engines
         self.max_num_seqs = max_num_seqs
+        self.generation_capacity = max_num_seqs
         self._in_flight: list[int] = [0] * num_engines
         self._kv_milli: list[int] = [0] * num_engines
         self._kv_valid: list[bool] = [False] * num_engines
         self._kv_updated_ms: int = 0
+        self._generation_offset = self._header.size + self._slot.size * num_engines
+        self._generation = bytearray(self._generation_size * num_engines) if fd is None else bytearray()
+        self._previous_metrics: dict[int, tuple[int, EngineMetricsSample]] = {}
 
     @contextmanager
     def _locked(self, *, exclusive: bool = True) -> Iterator[None]:
@@ -198,6 +214,7 @@ class SharedEngineLoad:
         """Zero-initialize a fresh ``/dev/shm`` file descriptor before spawning worker processes."""
         table = cls(fd, num_engines, max_num_seqs)
         blob = cls._header.pack(num_engines, max_num_seqs, 0) + cls._slot.pack(0, 0, 0) * num_engines
+        blob += bytes(cls._generation_size * num_engines)
         with table._locked():
             os.pwrite(fd, blob, 0)
         return table
@@ -231,8 +248,8 @@ class SharedEngineLoad:
         offset = self._header.size + engine_idx * self._slot.size
         os.pwrite(self.fd, struct.pack("!i", value), offset)
 
-    def _score(self, active: int, kv_milli: int, *, kv_fresh: bool) -> float:
-        seq_ratio = active / self.max_num_seqs
+    def _score(self, active: int, kv_milli: float, *, kv_fresh: bool, capacity: int | None = None) -> float:
+        seq_ratio = active / (capacity or self.max_num_seqs)
         if not kv_fresh:
             return seq_ratio
         kv = kv_milli / 1000.0
@@ -327,3 +344,196 @@ class SharedEngineLoad:
             updated_ms, in_flight, kv_milli, kv_valid = self._read_all_unlocked()
             kv_fresh = updated_ms > 0 and (now_ms - updated_ms) <= self.KV_STALE_MS
             return in_flight, [v / 1000.0 if ok else 0.0 for v, ok in zip(kv_milli, kv_valid)], kv_fresh
+
+    def _generation_read(self, idx: int, size: int) -> bytes | bytearray:
+        offset = idx * self._generation_size
+        if self.fd is None:
+            return self._generation[offset : offset + size]
+        return os.pread(self.fd, size, self._generation_offset + offset)
+
+    def _generation_write(self, idx: int, data: bytes, offset: int = 0) -> None:
+        start = idx * self._generation_size + offset
+        if self.fd is None:
+            self._generation[start : start + len(data)] = data
+        else:
+            os.pwrite(self.fd, data, self._generation_offset + start)
+
+    def _check_generation_index(self, idx: int) -> None:
+        if not 0 <= idx < self.num_engines:
+            raise ValueError(f"replica {idx} out of range for {self.num_engines} engines")
+
+    def update_engine_metrics(self, idx: int, sample: EngineMetricsSample | None) -> None:
+        """Called by the polling worker when each scrape completes. Preserve the live request counters."""
+        self._check_generation_index(idx)
+        now = self._now_ms()
+        previous = self._previous_metrics.get(idx)
+        if sample is None:
+            self._previous_metrics.pop(idx, None)
+            gauges = self._gauges.pack(0, -1, -1, -1)
+        else:
+            self._previous_metrics[idx] = (now, sample)
+            gauges = self._gauges.pack(
+                now,
+                sample.running if sample.running is not None else -1,
+                sample.waiting if sample.waiting is not None else -1,
+                sample.kv if sample.kv is not None else -1,
+            )
+        with self._locked():
+            self._generation_write(idx, gauges, self._counts.size)
+        window = {}
+        if previous is not None and sample is not None and 0 < now - previous[0] <= self.KV_STALE_MS:
+            window = sample.window(previous[1], (now - previous[0]) / 1000)
+        report_generation_load(
+            "generation_metrics",
+            engine_idx=idx,
+            monotonic_ms=now,
+            window=window,
+            **asdict(self.generation_snapshot()[idx]),
+        )
+
+    def _generation_snapshot_unlocked(self) -> list[GenerationLoad]:
+        now = self._now_ms()
+        data = self._generation_read(0, self._generation_size * self.num_engines)
+        rows = []
+        for offset in range(0, len(data), self._generation_size):
+            active, pending, idle = self._counts.unpack_from(data, offset)
+            timestamp, running, waiting, kv = self._gauges.unpack_from(data, offset + self._counts.size)
+            age = now - timestamp if timestamp else None
+            fresh = age is not None and 0 <= age <= self.KV_STALE_MS
+            # An in-flight call can already be running or queued in vLLM. Unsent reservations cannot.
+            observed = max(active, running + waiting) if fresh and min(running, waiting) >= 0 else active
+            score = self._score(
+                observed + pending + 1, kv * 1000, kv_fresh=fresh and kv >= 0, capacity=self.generation_capacity
+            )
+            rows.append(
+                GenerationLoad(
+                    active,
+                    pending,
+                    idle,
+                    running if fresh and running >= 0 else None,
+                    waiting if fresh and waiting >= 0 else None,
+                    kv if fresh and kv >= 0 else None,
+                    age,
+                    score,
+                )
+            )
+        return rows
+
+    def generation_snapshot(self) -> list[GenerationLoad]:
+        """The per-engine load and placement score, in engine index order."""
+        with self._locked(exclusive=False):
+            return self._generation_snapshot_unlocked()
+
+    def _change_generation_unlocked(self, idx: int, active: int = 0, pending: int = 0, idle: int = 0) -> None:
+        self._check_generation_index(idx)
+        a, p, i = self._counts.unpack(self._generation_read(idx, self._counts.size))
+        counts = (a + active, p + pending, i + idle)
+        if min(counts) < 0:
+            raise RuntimeError(f"Native generation accounting underflow for engine {idx}: {counts}")
+        self._generation_write(idx, self._counts.pack(*counts))
+
+    def reserve_generation(
+        self,
+        *,
+        healthy: Sequence[int] | None = None,
+        replica: int | None = None,
+        was_idle: bool = False,
+        session_id: str | None = None,
+    ) -> int:
+        """Reserve one model call, choosing the session's first engine under the same lock."""
+        if replica is not None:
+            with self._locked():
+                self._change_generation_unlocked(replica, pending=1, idle=-int(was_idle))
+            return replica
+        if was_idle:
+            raise ValueError("an idle session must have a bound replica")
+        candidates = list(range(self.num_engines)) if healthy is None else list(healthy)
+        if not candidates:
+            raise RuntimeError("no healthy engines available for Native generation")
+        for idx in candidates:
+            self._check_generation_index(idx)
+        with self._locked():
+            rows = self._generation_snapshot_unlocked()
+            best = min(rows[i].score for i in candidates)
+            tied = [i for i in candidates if rows[i].score <= best + 1e-9]
+            fewest_idle = min(rows[i].idle for i in tied)
+            chosen = random.choice([i for i in tied if rows[i].idle == fewest_idle])
+            self._change_generation_unlocked(chosen, pending=1)
+        report_generation_load(
+            "generation_placement",
+            session_id=session_id,
+            engine_idx=chosen,
+            candidates=candidates,
+            load=[asdict(row) for row in rows],
+        )
+        return chosen
+
+    def start_generation(self, idx: int) -> None:
+        """Transfer a reservation to active before sending a request."""
+        with self._locked():
+            self._change_generation_unlocked(idx, active=1, pending=-1)
+
+    def finish_generation(self, idx: int, *, started: bool, now_idle: bool = False) -> None:
+        """Release one request. Only the last request can transition a still-bound session to idle."""
+        with self._locked():
+            self._change_generation_unlocked(idx, active=-int(started), pending=-int(not started), idle=int(now_idle))
+
+    def release_idle(self, idx: int) -> None:
+        """Forget one idle session at termination."""
+        with self._locked():
+            self._change_generation_unlocked(idx, idle=-1)
+
+
+HEX_GROUP_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def validate_hex_group_id(group_id: object, *, label: str) -> str:
+    if not isinstance(group_id, str) or not HEX_GROUP_ID_RE.fullmatch(group_id):
+        raise ValueError(f"{label} requires a 32-character lowercase hex ID")
+    return group_id
+
+
+def validate_positive_siblings(siblings: object, *, label: str) -> int:
+    if type(siblings) is not int or siblings < 1:
+        raise ValueError(f"{label} siblings must be a positive integer")
+    return siblings
+
+
+class EngineLoadReservation:
+    """Shared upfront ``SharedEngineLoad`` balance for a group of sibling draws (``PreparedPromptPool`` / ``DirectGroupPool``)."""
+
+    __slots__ = ("load_tracker", "engine_idx", "reserved_remaining")
+
+    def __init__(self, load_tracker: SharedEngineLoad | None, engine_idx: int, siblings: int) -> None:
+        self.load_tracker = load_tracker
+        self.engine_idx = engine_idx
+        self.reserved_remaining = siblings
+
+    def consume_one(self) -> bool:
+        """Release one reserved sibling slot back to ``SharedEngineLoad`` if any balance remains."""
+        if self.reserved_remaining <= 0:
+            return False
+        self.reserved_remaining -= 1
+        if self.load_tracker is not None:
+            self.load_tracker.release(self.engine_idx, 1)
+        return True
+
+    def transfer_one(self, new_engine_idx: int) -> bool:
+        """Move one reserved sibling slot from ``self.engine_idx`` to ``new_engine_idx`` on engine failover."""
+        if new_engine_idx == self.engine_idx or self.reserved_remaining <= 0:
+            return False
+        self.reserved_remaining -= 1
+        if self.load_tracker is not None:
+            self.load_tracker.release(self.engine_idx, 1)
+            self.load_tracker.acquire(weight=1, replica=new_engine_idx)
+        return True
+
+    def release_remaining(self) -> int:
+        """Idempotently release every remaining reserved slot back to ``SharedEngineLoad``."""
+        remaining = self.reserved_remaining
+        if remaining <= 0:
+            return 0
+        self.reserved_remaining = 0
+        if self.load_tracker is not None:
+            self.load_tracker.release(self.engine_idx, remaining)
+        return remaining

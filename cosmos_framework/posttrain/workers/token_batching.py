@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from cosmos_framework.posttrain.workers.packing_strategies import packing_strategy
 from cosmos_framework.posttrain.workers.train_order import row_token_count
 
 
@@ -25,67 +26,98 @@ def token_batch_plan(
     dp_world: int,
     token_budget: int,
     *,
+    strategy: str = "long_short",
+    alignment: int = 1,
     token_count: Callable[[Any], int] = row_token_count,
+    linear_weight: int | None = None,
 ) -> list[list[list[list[Any]]]]:
     """Return [optimizer mini][microstep][data lane][sample], preserving mini membership.
 
-    After sorting, every round assigns a sample or closes a pack at each visited lane:
-    planning is linear in samples plus emitted slots. Longest/shortest rounds reverse
-    their directions independently. A longest round always forces a shortest round.
-    A sample exceeding the budget occupies a singleton pack and is never truncated.
+    The canonical order fixes update membership and breaks length ties independently of
+    producer order. Each strategy sees only one window of lengths, never a payload.
     """
     if n_mini < 1 or dp_world < 1 or token_budget < 1 or not items or len(items) % n_mini:
         raise ValueError("Token batching needs a nonempty divisible mini-batch and positive lanes/budget")
+    if type(alignment) is not int or alignment < 1:
+        raise ValueError("Document alignment must be a positive token multiple")
+    planner = packing_strategy(strategy, linear_weight=linear_weight)
     ordered = sorted(items, key=lambda item: (str(item.group_id), str(item.id)))
     width = len(ordered) // n_mini
     plan: list[list[list[list[Any]]]] = []
     for offset in range(0, len(ordered), width):
         rows = sorted(ordered[offset : offset + width], key=token_count, reverse=True)
         lengths = [token_count(row) for row in rows]
-        left, right = 0, len(rows) - 1
-        steps: list[list[list[Any]]] = []
-        longest_forward, shortest_forward = True, False
-        while left <= right:
-            packs: list[list[Any]] = [[] for _ in range(dp_world)]
-            occupancy = [0] * dp_world
-            active = list(range(dp_world))
-            force_shortest = False
-            while active and left <= right:
-                fullest = max(occupancy[r] for r in active)
-                longest = not force_shortest and (fullest == 0 or lengths[left] <= token_budget - fullest)
-                forward = longest_forward if longest else shortest_forward
-                if longest:
-                    longest_forward = not longest_forward
-                else:
-                    shortest_forward = not shortest_forward
-                closed: set[int] = set()
-                for rank in active if forward else reversed(active):
-                    if left > right:
-                        break
-                    index = left if longest else right
-                    if packs[rank] and occupancy[rank] + lengths[index] > token_budget:
-                        closed.add(rank)  # The shortest cannot fit; this pack is finished.
-                        continue
-                    packs[rank].append(rows[index])
-                    occupancy[rank] += lengths[index]
-                    if lengths[index] > token_budget:
-                        closed.add(rank)  # Oversized samples run alone.
-                    if longest:
-                        left += 1
-                    else:
-                        right -= 1
-                active = [rank for rank in active if rank not in closed]
-                force_shortest = longest
-            steps.append(packs)
-        plan.append(steps)
+        if min(lengths) <= 0:
+            raise ValueError("Token packing needs positive row lengths")
+        raw_lengths = lengths
+        if alignment > 1:
+            # Charge for physical gaps, conservatively reserving the last gap as well.
+            # Keep ordering, admission, masks, teacher signatures and telemetry in real tokens.
+            lengths = [n + (-n) % alignment for n in lengths]
+        steps = planner(lengths, dp_world, token_budget, raw_lengths)
+        plan.append([[[rows[i] for i in pack] for pack in step] for step in steps])
     return plan
 
 
-def partition_token_rows(items: list[Any], *, dp_world: int, n_mini: int, train_token_budget: int) -> list[list[Any]]:
+# The Agent controller has the source metadata already. Distribute its immutable ID
+# layout once so a teacher's differently partitioned output cannot change the plan.
+_RecordingIdentity = tuple[Any, str | None, str | None, int | None]
+AgentSlots = tuple[tuple[tuple[str, int, _RecordingIdentity | None], ...], ...]
+
+
+def _source_identity(row: Any) -> _RecordingIdentity:
+    (transition,) = row.transitions
+    if transition.recorded is None:
+        raise ValueError(f"Missing agent recording for {row.id}")
+    return transition.recorded, row.session, row.group_id, transition.policy_info.get("weight_version")
+
+
+def agent_slots(steps: list[list[list[Any]]], *, signed: bool = False) -> AgentSlots:
+    # With a separate teacher batch, pin the original Recording (including its digest,
+    # exclusions and version). An ID and length alone cannot detect a stale score.
+    return tuple(
+        tuple((str(row.id), row_token_count(row), _source_identity(row) if signed else None) for row in pack)
+        for step in steps
+        for pack in step
+    )
+
+
+def _join_agent_rows(items: list[Any], slots: AgentSlots, world: int) -> list[list[Any]]:
+    """Join the selected plan to the actual (possibly teacher-scored) rows, exactly once."""
+    by_id = {str(item.id): item for item in items}
+    if len(by_id) != len(items) or not slots or len(slots) % world:
+        raise ValueError("Invalid agent packing slots or duplicate source row")
+    out: list[list[Any]] = []
+    for slot in slots:
+        pack = []
+        for key, length, identity in slot:
+            row = by_id.pop(key, None)
+            if row is None or row_token_count(row) != length:
+                raise ValueError(f"Missing, duplicate or changed agent row {key!r}")
+            if identity is not None and identity != _source_identity(row):
+                raise ValueError(f"Scored agent recording differs from the selected row {key!r}")
+            pack.append(row)
+        out.append(pack)
+    if by_id:
+        raise ValueError("Unexpected agent rows outside the packing plan")
+    return out
+
+
+def partition_token_rows(
+    items: list[Any],
+    *,
+    dp_world: int,
+    n_mini: int,
+    train_token_budget: int,
+    token_pack_strategy: str = "long_short",
+    recorded_slots: AgentSlots | None = None,
+) -> list[list[Any]]:
     """All (microstep, data-lane) slots; mini-window sizes come from the prepared plan."""
+    if recorded_slots is not None:
+        return _join_agent_rows(items, recorded_slots, dp_world)
     return [
         pack
-        for steps in token_batch_plan(items, n_mini, dp_world, train_token_budget)
+        for steps in token_batch_plan(items, n_mini, dp_world, train_token_budget, strategy=token_pack_strategy)
         for packs in steps
         for pack in packs
     ]
@@ -130,6 +162,8 @@ def select_token_chunk(
     dp_world: int,
     train_token_budget: int,
     packing_micro_counts: tuple[int, ...] = (),
+    token_pack_strategy: str = "long_short",
+    recorded_slots: AgentSlots | None = None,
     ahead_pass: bool = False,
     shuffle: bool = False,
     balance: bool = False,
@@ -143,7 +177,13 @@ def select_token_chunk(
     if shuffle or balance:
         raise ValueError("Token packing cannot combine with agent balancing or episode shuffling")
     world = max(dp_world, 1)
-    plan = token_batch_plan(items, n_mini, world, train_token_budget)
+    if recorded_slots is not None:
+        if n_mini != 1 or len(recorded_slots) != n_micro * world or packing_micro_counts != (n_micro,):
+            raise ValueError("Agent packing slots differ from the prepared window")
+        if mini != 0 or not 0 <= micro < n_micro or not 0 <= dp_rank < world:
+            return []
+        return _join_agent_rows(items, recorded_slots, world)[micro * world + dp_rank]
+    plan = token_batch_plan(items, n_mini, world, train_token_budget, strategy=token_pack_strategy)
     counts = tuple(len(steps) for steps in plan)
     if packing_micro_counts and packing_micro_counts != counts:
         raise ValueError("Token packing counts differ from the prepared plan")

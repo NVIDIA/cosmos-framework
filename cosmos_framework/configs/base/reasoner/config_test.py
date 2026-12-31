@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
-"""Canonical standalone reasoner composition, without constructing models or datasets."""
+"""Standalone Reasoner composition without materializing weights or reading datasets."""
 
 import attrs
 import pytest
@@ -35,6 +35,7 @@ def test_standalone_config_preserves_defaults_and_independent_executor() -> None
             "executor.config.policy.weighted_ce_exponent=0.75",
         ],
     )
+    assert isinstance(config, Config)
     assert config.trainer.type is Trainer
     assert config.model._target_ is ReasonerPipeline
     assert config.executor._target_ is ReasonerExecutor
@@ -46,4 +47,7 @@ def test_standalone_config_preserves_defaults_and_independent_executor() -> None
     store = ConfigStore.instance()
     assert "hf_export.yaml" in store.list("callbacks")
     assert "debug_image_data_qwen.yaml" in store.list("data_train")
-    assert "pre_exp013_000_parakeet_librispeech_smoke_4gpu_8b.yaml" in store.list("experiment")
+    # The published smoke recipe covers Phase 2 VLM instead of the internal audio data stack.
+    assert "pre_exp012_000_phase2_vlm_smoke_4gpu_8b.yaml" in store.list("experiment")
+
+

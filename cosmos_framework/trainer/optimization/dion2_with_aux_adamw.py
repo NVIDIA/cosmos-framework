@@ -109,19 +109,24 @@ from cosmos_framework.trainer.optimization.aux_optimizer_utils import (
     NS_COEFFICIENT_SETS,
     QUINTIC_NS_COEFFICIENTS,
     ExpertRowShardSpec,
+    _deterministic_reduction,
     compute_pre_ns_update,
     compute_pre_ns_updates_and_pack,
     create_moe_megabatches,
+    deterministic_compile_options,
     expert_row_shard_spec,
+    has_replicas,
     pair_moe_gate_up_down_params,
     split_orthogonalizable_params,
     step_stacked_expert_params,
+    sum_over_row_shards,
     validate_split_expert_ns_config,
     zeropower_via_newtonschulz5,
     zeropower_via_newtonschulz5_batched,
     zeropower_via_newtonschulz_quintic,
 )
 from cosmos_framework.trainer.optimization.optimizer_factory import require_fp32_param_group
+from cosmos_framework.trainer.optimization.packed_shapes import DenseLayout
 
 _Dion2PhaseArgs = ParamSpec("_Dion2PhaseArgs")
 _Dion2PhaseResult = TypeVar("_Dion2PhaseResult")
@@ -190,8 +195,7 @@ class LogicalRowSplit:
         return not self.split_columns and self.num_groups == 1 and len(set(self.group_rows)) == 1
 
 
-@torch.compile(fullgraph=True)
-def _apply_dion2_distributed_updates_compiled(
+def _apply_dion2_distributed_updates_impl(
     local_params: list[torch.Tensor],
     back_local: torch.Tensor,
     active_indices: list[int],
@@ -208,6 +212,9 @@ def _apply_dion2_distributed_updates_compiled(
         local_param.add_(
             update_local.to(local_param.dtype) * base_lr, alpha=-adjusted_lr_ratio
         )  # local parameter shard
+
+
+_apply_dion2_distributed_updates_compiled = torch.compile(_apply_dion2_distributed_updates_impl, fullgraph=True)
 
 
 class Dion2WithAuxAdamW(torch.optim.Optimizer):
@@ -263,7 +270,7 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
             Must evenly divide the FSDP shard group size (or be a multiple of it, in
             which case it clamps to the shard group size). ``1`` (default) uses a single
             flat ``all_gather_into_tensor`` + slice-before-copy across the shard group.
-        deterministic_reductions: Pin compiled Newton-Schulz and expert Hyperball reductions for MuonH.
+        deterministic_reductions: Pin compiled update graphs and gather replicated dense norms in shard order.
         split_expert_gate_up: When True, both routed gate_up_proj [E,2I,H]
             parameters and fused 2-D shared-expert gate_up_proj [2I,H] parameters
             are split into separate gate and up matrices before Newton-Schulz.
@@ -327,6 +334,8 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         hyperball_current_radius: bool = False,
         hyperball_fp32_return: bool = False,
         deterministic_reductions: bool = False,
+        dion2_triton_packed: bool = False,
+        dion2_fixed_ns: bool = False,
         **kwargs: object,
     ) -> None:
         if "dion2_megabatch_width" in kwargs:
@@ -426,7 +435,15 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
             )
         if deterministic_reductions and (ns_coefficients != "quintic" or split_expert_gate_up):
             raise ValueError("deterministic_reductions requires quintic Newton-Schulz and unsplit experts")
+        if deterministic_reductions:
+            deterministic_compile_options()
         self.deterministic_reductions: bool = deterministic_reductions
+        if type(dion2_triton_packed) is not bool:
+            raise TypeError("dion2_triton_packed must be a bool")
+        self.dion2_triton_packed: bool = dion2_triton_packed
+        if type(dion2_fixed_ns) is not bool:
+            raise TypeError("dion2_fixed_ns must be a bool")
+        self.dion2_fixed_ns: bool = dion2_fixed_ns
         self.ns_steps = ns_steps
         self.ns_coefficients = ns_coefficients
         self.nesterov = nesterov
@@ -493,6 +510,10 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         # keyed by parameter id and by dense batch id.
         self._dense_row_splits: dict[int, LogicalRowSplit] = {}
         self._dense_batch_row_splits: dict[int, LogicalRowSplit] = {}
+        self._dense_layouts: dict[int, DenseLayout] = {}
+        self._planned_ns: set[tuple[int, int, int]] = set()
+        self._dispatch_counts: dict[str, int] = {}
+        self._reported_layouts = False
         self._hyperball_param_ids: set[int] = set()
         self._hyperball_classification_frozen = False
         self._hyperball_dense_batch_ids: set[int] = set()
@@ -900,6 +921,29 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
             if uses_hyperball:
                 self._hyperball_dense_batch_ids.add(id(batch))
 
+        # Only cache metadata. Offload and resume can change every device pointer.
+        self._dense_layouts = {}
+        self._planned_ns = set()
+        self._dispatch_counts = {}
+        self._reported_layouts = False
+        if (
+            (getattr(self, "dion2_triton_packed", False) or getattr(self, "dion2_fixed_ns", False))
+            and self._world_size > 1
+            and self._shard_tensor_dim == 0
+        ):
+            for batch in self._dion2_batches:
+                p = batch[0]
+                if p.ndim != 2 or p.numel() == 0:
+                    continue
+                layout = DenseLayout.build(
+                    (p.shape[0], p.shape[1]), len(batch), self._world_size, self._device_rank, self._dense_row_split(p)
+                )
+                self._dense_layouts[id(batch)] = layout
+                self._planned_ns.update(layout.logical)
+            log.info(
+                f"DION2 dense plan: {len(self._dense_layouts)} batches, {len(self._planned_ns)} NS shapes, {self._world_size} shards"
+            )
+
         # Log batch info
         num_shape_groups = len(shape_groups)
         num_batches = len(self._dion2_batches)
@@ -1086,6 +1130,26 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         """Return local squared-norm contributions for each logical matrix of ``p``."""
         return torch.stack(self._dense_local_logical_sumsq_terms(p))
 
+    def _dense_global_norms(self, params: list[nn.Parameter]) -> torch.Tensor:  # returns [L] FP32
+        """Compute one norm per logical matrix in a nonempty, homogeneously sharded group."""
+        # One stack for all the scalar contributions, sharing a zero for empty logical slices.
+        first = params[0]
+        zero = self._local_dion2_weight(first).new_zeros((), dtype=torch.float32)  # []
+        sumsq = torch.stack([term for p in params for term in self._dense_local_logical_sumsq_terms(p, zero)])  # [L]
+        if not isinstance(first, DTensor) or self._world_size == 1:
+            return sumsq.sqrt()  # [L]
+        if self._process_group is None:
+            raise RuntimeError("DION2H global dense norms require the FSDP shard process group")
+        if getattr(self, "deterministic_reductions", False) and has_replicas(first):
+            # Independent shard groups can choose different reduction trees. Give each
+            # replica the same ordered FP32 partials for a single local reduction.
+            partials = sumsq.new_empty((self._world_size, sumsq.numel()))  # [S,L]
+            dist.all_gather_into_tensor(partials.view(-1), sumsq, group=self._process_group)
+            sumsq = partials.sum(dim=0)  # [L]
+        else:
+            dist.all_reduce(sumsq, op=dist.ReduceOp.SUM, group=self._process_group)
+        return sumsq.sqrt()  # [L]
+
     def _dense_logical_count(self, p: nn.Parameter) -> int:
         """Number of logical matrices a dense parameter is stepped as."""
         row_split = self._dense_row_split(p)
@@ -1109,9 +1173,10 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         """Compute FP32 Frobenius radii from pre-update weights.
 
         Dense DTensor radii are global logical-matrix norms, computed in one
-        vector all-reduce over the FSDP shard group. Hyperball stacked experts must
-        be sharded only on the expert axis (row-sharded experts are rejected), so
-        every local expert matrix is complete and its radius is communication-free.
+        vector collective over the FSDP shard group. Stacked expert radii are
+        communication-free when every local expert matrix is whole; row-sharded
+        experts (expert parallelism with expert FSDP) sum their squares over the
+        row-shard group in rank order, so replicas get identical radii.
         Fixed-radius recipes preserve checkpointed radii. The production v2 recipe
         refreshes radii from the current weights at each update.
         """
@@ -1125,12 +1190,7 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         ]
         if missing_dense:
             logical_counts = [self._dense_logical_count(p) for p in missing_dense]
-            local_sumsq = torch.cat([self._dense_local_logical_sumsq(p) for p in missing_dense])
-            if isinstance(missing_dense[0], DTensor) and self._world_size > 1:
-                if self._process_group is None:
-                    raise RuntimeError("DION2H global radius initialization requires the FSDP shard process group")
-                dist.all_reduce(local_sumsq, op=dist.ReduceOp.SUM, group=self._process_group)
-            radii = local_sumsq.sqrt()
+            radii = self._dense_global_norms(missing_dense)  # [L]
             if torch.any(radii == 0).item():
                 raise ValueError("DION2H requires non-zero initial dense logical-matrix norms; found zero radius")
             offset = 0
@@ -1144,7 +1204,6 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
             # Direct-mode owner radii depend on initialized/checkpointed state.
             self._dense_owner_radii.clear()
 
-        self._validate_stacked_expert_layouts()
         for p in self.stacked_dion2_params:
             if not self._uses_hyperball(p):
                 continue
@@ -1157,14 +1216,16 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
                 and id(p) in self._split_expert_param_ids
                 and "gate_up_proj" in self.param_to_name.get(p, "")
             )
-            if is_split_gate_up:
-                gate_weight, up_weight = local_weight.float().chunk(2, dim=-2)
-                radii = torch.stack(
-                    [gate_weight.norm(dim=(-2, -1)), up_weight.norm(dim=(-2, -1))],
-                    dim=-1,
-                )
+            row_shard = self._expert_row_shard_spec(p)
+            # Gate and up split dim -2, which expert FSDP never shards (it shards dim 2), so each half's
+            # slice still covers whole rows of that half.
+            matrices = local_weight.float().chunk(2, dim=-2) if is_split_gate_up else (local_weight.float(),)
+            if row_shard is None:
+                radii = torch.stack([matrix.norm(dim=(-2, -1)) for matrix in matrices], dim=-1)  # [E,parts]
             else:
-                radii = local_weight.float().norm(dim=(-2, -1))
+                sumsq = torch.stack([matrix.square().sum(dim=(-2, -1)) for matrix in matrices], dim=-1)  # [E,parts]
+                radii = sum_over_row_shards(sumsq, row_shard.process_group).sqrt()  # [E,parts]
+            radii = radii if is_split_gate_up else radii.squeeze(-1)  # [E,2] or [E]
             if "hyperball_radius" not in state and torch.any(radii == 0).item():
                 zero_experts = torch.nonzero(radii == 0, as_tuple=False).tolist()
                 name = self.param_to_name.get(p, "unknown")
@@ -1178,10 +1239,9 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
                 # the expert-axis sharding metadata so distributed checkpointing
                 # saves/reshards distinct rank-local radii instead of mistaking
                 # them for replicated [local_E] optimizer state.
-                # Only the expert-axis shard carries over: Hyperball runs only when every local
-                # expert matrix is whole, so a matrix-dim shard of the weight is over a one-rank
-                # mesh dim (EP == world size) and splits nothing, and the [E] / [E,2] radii have
-                # no such dim to name. Replicate those mesh dims instead.
+                # Only the expert-axis shard carries over: the [E] / [E,2] radii have no matrix dim,
+                # and a matrix-dim shard of the weight (expert FSDP) leaves every rank of its group
+                # the same, group-summed radius. Replicate those mesh dims instead.
                 radius_placements = tuple(
                     placement if isinstance(placement, Shard) and placement.dim == 0 else Replicate()
                     for placement in p.placements
@@ -1362,6 +1422,12 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         width = getattr(self, "dense_mlp_block_neurons", 0)
         if not width:
             return
+        # Megatron's --hyperp-dense-blocks takes the block width from --moe-ffn-hidden-size.
+        expert_widths = {p.shape[-1] for p in self.stacked_dion2_params if self.param_to_name[p].endswith("down_proj")}
+        if expert_widths and expert_widths != {width}:
+            raise ValueError(
+                f"dense_mlp_block_neurons={width} must equal the routed expert width {sorted(expert_widths)}"
+            )
         found = set()
         for p in self.dion2_params:
             name = self.param_to_name[p]
@@ -1446,6 +1512,9 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         # 3. Everything else (embeddings, lm_head, norms, biases, 1D): fused AdamW.
         self._step_adamw()
 
+        if getattr(self, "_dispatch_counts", None) and not self._reported_layouts:
+            log.info(f"DION2 first update dispatch: {self._dispatch_counts}")
+            self._reported_layouts = True
         return loss
 
     def _step_stacked_dion2(self) -> None:
@@ -1511,18 +1580,10 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         """Check every stacked expert layout at setup, before the first optimizer step.
 
         Raises:
-            NotImplementedError: For unsupported layouts, or for DION2 Hyperball on
-                row-sharded experts: its per-expert radii and retraction use local
-                matrix norms, which are wrong on row slices.
+            NotImplementedError: For unsupported layouts (see :func:`expert_row_shard_spec`).
         """
         for p in self.stacked_dion2_params:
-            if self._expert_row_shard_spec(p) is not None and self._uses_hyperball(p):
-                name = self.param_to_name.get(p, "unknown")
-                raise NotImplementedError(
-                    f"DION2 Hyperball does not support row-sharded stacked experts (expert parallelism "
-                    f"with expert FSDP); '{name}' is row-sharded. Disable dion2_hyperball or exclude the "
-                    "experts with dion2_hyperball_skip_patterns."
-                )
+            self._expert_row_shard_spec(p)
 
     def _create_moe_megabatches(self) -> None:
         """Group split expert pairs into K-layer NS batches (see
@@ -1566,20 +1627,11 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         active_params = [p for p in self.dion2_params if p.grad is not None and self._uses_hyperball(p)]
         if not active_params:
             return
-        if self._process_group is None:
-            raise RuntimeError("DION2H dense retraction requires the FSDP shard process group")
 
         local_weights = [self._local_dion2_weight(p) for p in active_params]
         logical_counts = [self._dense_logical_count(p) for p in active_params]
-        # One stack over every logical matrix's scalar, one division for every scale factor: the values are the
-        # ones the per-parameter form computes (the same elementwise FP32 operations), without a stack, a zero
-        # fill and a division for each of the dense parameters.
-        zero = local_weights[0].new_zeros((), dtype=torch.float32)  # []
-        local_sumsq = torch.stack(
-            [term for p in active_params for term in self._dense_local_logical_sumsq_terms(p, zero)]
-        )  # [L]
-        dist.all_reduce(local_sumsq, op=dist.ReduceOp.SUM, group=self._process_group)
-        global_norms = local_sumsq.sqrt().clamp_min(self.hyperball_eps)  # [L]
+        # One division for every scale factor, using the same elementwise FP32 operations.
+        global_norms = self._dense_global_norms(active_params).clamp_min(self.hyperball_eps)  # [L]
         radii = torch.cat(
             [self._dense_hyperball_radius(p).reshape(-1).to(global_norms.device) for p in active_params]
         )  # [L]
@@ -1603,9 +1655,30 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         with torch.profiler.record_function(name), torch.cuda.nvtx.range(name):
             return callback(*args, **kwargs)
 
+    def _record_dispatch(self, name: str) -> None:
+        counts = self._dispatch_counts
+        counts[name] = counts.get(name, 0) + 1
+
     def _dion2_orthogonalize(self, matrices: torch.Tensor) -> torch.Tensor:  # matrices/returns: [K,M,N]
         single = matrices.shape[0] == 1
         if self.ns_coefficients == "quintic":
+            if getattr(self, "dion2_fixed_ns", False):
+                from cosmos_framework.trainer.optimization.fixed_ns import QUALIFIED, orthogonalize
+
+                shape = tuple(matrices.shape)
+                if (
+                    not self.deterministic_reductions
+                    and self.ns_steps == 5
+                    and shape in self._planned_ns
+                    and matrices.dtype == torch.bfloat16
+                    and matrices.is_cuda
+                    and shape in QUALIFIED
+                    and torch.__version__ == "2.13.0+cu130"
+                    and torch.cuda.get_device_capability(matrices.device) == (10, 3)
+                ):
+                    self._record_dispatch("ns")
+                    return orthogonalize(matrices, self.ns_steps)
+                self._record_dispatch(f"ns.native.{shape}")
             ortho = zeropower_via_newtonschulz_quintic(
                 matrices[0] if single else matrices, steps=self.ns_steps, deterministic=self.deterministic_reductions
             )  # [M,N] or [K,M,N]
@@ -1661,6 +1734,7 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         local_param_shard: torch.Tensor,
         actual_batch_size: int,
         batch_capacity: int,
+        layout: DenseLayout | None = None,
     ) -> torch.Tensor:  # grads/momentum_buffers/local_param_shard: [M,N] each, returns [S,M,N]
         """Run and pack local batched pre-NS updates inside one compiled graph."""
         if any(isinstance(tensor, DTensor) for tensor in (*grads, *momentum_buffers, local_param_shard)):
@@ -1675,6 +1749,16 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
             momentum=self.muon_momentum,
             nesterov=self.nesterov,
             output_dtype=torch.bfloat16,
+            deterministic=getattr(self, "deterministic_reductions", False),
+            triton_packed=(
+                getattr(self, "dion2_triton_packed", False)
+                and layout is not None
+                and self._shard_tensor_dim == 0
+                and self.dion2_hyperball
+                and not self.dion2_hyperball_exact_lr_conversion
+            ),
+            layout=layout,
+            dispatch=getattr(self, "_dispatch_counts", None),
         )  # [S,M,N]
 
     def _dion2_forward_redistribute(
@@ -1906,7 +1990,35 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
 
         if not local_params:
             return
-        _apply_dion2_distributed_updates_compiled(
+        if getattr(self, "dion2_triton_packed", False):
+            from cosmos_framework.trainer.optimization.fast_apply import try_apply
+
+            layout = self._dense_layouts.get(id(batch))
+            if getattr(self, "deterministic_reductions", False):
+                reason = "deterministic"
+            elif not getattr(self, "dion2_hyperball", False) or self.dion2_hyperball_exact_lr_conversion:
+                reason = "non_direct_hyperball"
+            elif (
+                layout is None
+                or back_local.ndim != 3
+                or not layout.matches(tuple(back_local.shape[1:]), back_local.shape[0], actual_batch_size)
+            ):
+                reason = "layout"
+            else:
+                # try_apply never writes on a fallback. Do not catch errors after
+                # launching the kernel: retrying would risk applying the update twice.
+                reason = try_apply(
+                    local_params, back_local, active_indices, base_lrs, weight_decays, adjusted_lr_ratios
+                )
+            self._record_dispatch("apply" if reason is None else f"apply.{reason}.{tuple(back_local.shape)}")
+            if reason is None:
+                return
+        apply_updates = (
+            _deterministic_reduction(_apply_dion2_distributed_updates_impl)
+            if getattr(self, "deterministic_reductions", False)
+            else _apply_dion2_distributed_updates_compiled
+        )
+        apply_updates(
             local_params,
             back_local,
             active_indices,
@@ -2041,6 +2153,7 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
             local_param_shard,
             actual_batch_size,
             batch_capacity,
+            layout=getattr(self, "_dense_layouts", {}).get(id(batch)),
         )
         del active_grads, active_momentum_buffers, active_indices, local_param_shard
 
@@ -2178,6 +2291,7 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
                     mom,
                     momentum=self.muon_momentum,
                     nesterov=self.nesterov,
+                    deterministic=getattr(self, "deterministic_reductions", False),
                 )
                 submatrix, indices = self._select_submatrix(pre_ns, state, shard_dim=1)
             else:

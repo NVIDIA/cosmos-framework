@@ -64,6 +64,7 @@ class PackingStatsMonitor(Callback):
         source_metrics = data_batch.get("_source_packing_metrics")
         dataset_name = "mixed" if source_metrics is not None else _first_metadata_label(data_batch.get("dataset_name"))
         dataset_name = dataset_name or "default"
+        pending: list[tuple[str, str, Any]] = []
         for batch_key, _, _ in _PackingMetrics.STATS_SPEC:
             if batch_key not in data_batch:
                 continue
@@ -72,9 +73,17 @@ class PackingStatsMonitor(Callback):
             self._stats.setdefault(dataset_name, {})
             if source_metrics is not None and batch_key in {"_num_tokens", "_num_samples"}:
                 for source, stats in source_metrics.items():
-                    self._record(source, batch_key, int(stats[batch_key]))
+                    pending.append((source, batch_key, stats[batch_key]))
             else:
-                self._record(dataset_name, batch_key, int(data_batch[batch_key]))
+                pending.append((dataset_name, batch_key, data_batch[batch_key]))
+        # The values may be device scalars: read them back in one transfer, not one wait for the GPU each.
+        values = [value for _, _, value in pending]
+        if any(isinstance(value, torch.Tensor) for value in values):
+            device_values = [value for value in values if isinstance(value, torch.Tensor)]
+            host = iter(torch.stack([value.reshape(()) for value in device_values]).tolist())
+            values = [next(host) if isinstance(value, torch.Tensor) else value for value in values]
+        for (source, batch_key, _), value in zip(pending, values, strict=True):
+            self._record(source, batch_key, int(value))
 
         if iteration == 0 or iteration % self.every_n != 0:
             return

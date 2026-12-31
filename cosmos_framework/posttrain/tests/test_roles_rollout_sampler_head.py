@@ -109,3 +109,46 @@ def test_grpo_and_ppo_rollouts_share_the_parser_and_the_construction_check():
             behavior_top_k=8,
             engine_config={"max_logprobs": 8, "logprobs_mode": "raw_logprobs"},
         )
+
+
+def test_served_support_accumulates_stream_deltas_and_rejects_missing_tail() -> None:
+    from base64 import b64encode
+    from struct import pack
+
+    from cosmos_framework.posttrain.roles.rollout.serving.sampler_head import append_support
+
+    def delta(scores: list[float]) -> dict[str, object]:
+        return {
+            "k": 3,
+            "sampled_logprobs": [scores[0]],
+            "logprobs": b64encode(pack("<3f", *scores)).decode(),
+            "token_ids": b64encode(pack("<3i", 9, 1, 5)).decode(),
+        }
+
+    support = {"ids": [], "offsets": [0]}
+    append_support(support, delta([0.0, -math.inf, -math.inf]), 3, [9], [0.0])
+    score = math.log(0.5)
+    append_support(support, delta([score, score, -math.inf]), 3, [9], [score])
+    assert support == {"ids": [9, 9, 1], "offsets": [0, 1, 3]}
+    for scores in ([math.log(1 / 3)] * 3, [score, -math.inf, -math.inf]):
+        with pytest.raises(SamplerHeadProtocolError, match="incomplete"):
+            append_support(support, delta(scores), 3, [9], [scores[0]])
+    with pytest.raises(SamplerHeadProtocolError, match="misaligned"):
+        append_support(support, delta([score, score, -math.inf]), 3, [12], [score])
+    assert support == {"ids": [9, 9, 1], "offsets": [0, 1, 3]}
+
+
+def test_agent_support_contract_follows_training_top_k_and_is_separate_from_evaluation() -> None:
+    from cosmos_framework.posttrain.roles.rollout.serving.sampling import SamplingContract
+
+    training = {"top_k": 20, "top_p": 0.95, "temperature": 0.8}
+    proxy = {"sampling": training, "evaluation_sampling": {"temperature": 0.5, "top_k": -1, "top_p": 1.0}}
+    contract = SamplingContract.from_agent_proxy(proxy)
+    assert contract == SamplingContract.from_agent_proxy(dict(proxy, sampling_support_replay=True))
+    assert contract.violations(training) == []
+    assert contract.violations(proxy["evaluation_sampling"])
+    for bad in ({"top_k": -1}, {"top_k": True}, {"top_p": 1.1}, {"min_p": 0.1}):
+        with pytest.raises(ValueError):
+            SamplingContract.from_agent_proxy({**proxy, "sampling": {**training, **bad}})
+    with pytest.raises(ValueError):
+        SamplingContract.from_agent_proxy(dict(proxy, sampler_top_k=20))

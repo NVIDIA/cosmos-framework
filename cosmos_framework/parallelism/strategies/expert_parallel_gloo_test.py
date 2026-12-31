@@ -47,8 +47,8 @@ def _worker(rank: int, world_size: int, port: int) -> None:
             # pytest-randomly would shuffle each rank's order with its own seed.
             "-p",
             "no:randomly",
-            "--L1",
-            "--CPU",
+            "-m",
+            "L1 and CPU",
             "-k",
             "distributed",
         ]

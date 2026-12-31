@@ -25,6 +25,27 @@ if TYPE_CHECKING:
     from cosmos_framework.posttrain.comm.weight_shard_reload import ShardReload
 
 
+# Keep the producer independent of vLLM. Importing its loader changes the process-wide
+# CUDA SDPA backend, including the trainer's vision attention. Check parity in a separate process.
+ALLOWED_SHARD_OPS = frozenset(
+    {
+        "narrow",
+        "view",
+        "reshape",
+        "__getitem__",
+        "unsqueeze",
+        "squeeze",
+        "transpose",
+        "t",
+        "permute",
+        "flatten",
+        "contiguous",
+        "chunk",
+        "unbind",
+    }
+)
+
+
 def encode(value: Any) -> Any:
     """JSON representation of the native recorder's view-operation arguments."""
     if isinstance(value, slice):
@@ -93,8 +114,6 @@ class WeightShardPlan:
 
     def _program(self, name: str) -> tuple[list, list]:
         """Compile shared operation prefixes once; one unbind serves every expert slice."""
-        from vllm.distributed.weight_transfer.sharded_rdt_common import ALLOWED_OPS
-
         if name not in self._programs:
             nodes, pieces, seen = [], [], {}
             offset = 0
@@ -104,7 +123,7 @@ class WeightShardPlan:
                     key = (parent, json.dumps(encoded))
                     if key not in seen:
                         op, args, kwargs = decode(encoded)
-                        if op not in ALLOWED_OPS:
+                        if op not in ALLOWED_SHARD_OPS:
                             raise ValueError(f"unsupported weight slice operation {op!r}")
                         seen[key] = len(nodes)
                         nodes.append((parent, op, args, dict(kwargs)))

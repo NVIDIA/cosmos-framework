@@ -3,6 +3,8 @@
 
 """Corrected MADS sensor extrinsics in the physical FLU rig frame."""
 
+import io
+import pickle
 from collections.abc import Sequence
 from typing import Any
 
@@ -20,6 +22,43 @@ from cosmos_framework.datasets.generator.multiview.camera_geometry_contract impo
 )
 
 LIDAR_SENSORS = ("lidar:gt:top:p128", "lidar:gt:top:p128:v4p5")
+
+
+class _NumpyPoseUnpickler(pickle.Unpickler):
+    """Read the numeric arrays published by the Action AV exporter, without arbitrary globals."""
+
+    def find_class(self, module: str, name: str) -> Any:
+        if module == "numpy" and name in ("ndarray", "dtype"):
+            return getattr(np, name)
+        if module in ("numpy.core.multiarray", "numpy._core.multiarray") and name == "_reconstruct":
+            return np.core.multiarray._reconstruct
+        raise ValueError(f"Unsupported camera pose pickle global: {module}.{name}")
+
+
+def read_restricted_array_pickle(payload: bytes, *, label: str = "exported camera-to-rig pickle") -> Any:
+    """Decode one NumPy array pickle payload without allowing arbitrary globals."""
+    stream = io.BytesIO(payload)
+    try:
+        value = _NumpyPoseUnpickler(stream).load()
+    except (pickle.UnpicklingError, EOFError, OverflowError) as error:
+        raise ValueError(f"Invalid {label}") from error
+    if stream.read(1):
+        raise ValueError(f"Trailing bytes in {label}")
+    return value
+
+
+def read_camera_to_rig_pickle(payload: bytes) -> list[list[float]]:
+    """Decode the export's OpenCV camera-to-vehicle FLU matrix, without inversion.
+
+    ``run_action_data_pipeline.load_t_ego_cam`` writes corrected sensor-to-rig
+    composed with OpenCV-to-FLU, despite some older URL fields saying ego-to-camera.
+    """
+    value = read_restricted_array_pickle(payload, label="exported camera-to-rig pickle")
+    if not isinstance(value, np.ndarray) or value.shape != (4, 4) or value.dtype.kind != "f":
+        raise ValueError("Exported camera-to-rig pose must be one floating [4,4] array")
+    matrix = tuple(tuple(float(x) for x in row) for row in value)
+    validate_camera_to_world_matrix(matrix, label="camera-to-rig export")
+    return value.tolist()
 
 
 def sensor_to_rig(sensor: dict[str, Any]) -> list[list[float]]:

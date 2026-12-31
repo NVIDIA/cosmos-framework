@@ -114,6 +114,46 @@ class Executor(ABC):
         """Run a native mutation phase; applications may converge local failures across their workers."""
         action()
 
+    @property
+    def joint_attn_implementation(self) -> str | None:
+        """The pipeline's joint-attention pathway, which the trainer records with each step's allocator statistics.
+
+        ``None`` for a family without one. The trainer reads it once per run, not per step: probing a config key that
+        the family does not declare raises and catches an OmegaConf error, and that exception's traceback keeps the
+        calling frames, the step's batch included, alive until the next garbage collection.
+        """
+        return None
+
+    @property
+    def releases_cp_raw_batch_after_preprocessing(self) -> bool:
+        """CP raw-batch release: whether :meth:`training_step` drops raw inputs from the device batch after slot 0.
+
+        When ``True`` and context parallelism is on, the trainer keeps the fetch slot's host batch for the whole CP
+        data window and rebuilds each callback batch from it through :meth:`cp_host_batch_needs_private_copy` and
+        :meth:`restore_released_callback_inputs`. The executor that drops the inputs is the one that answers, so the
+        trainer and the training step cannot disagree. The default releases nothing.
+        """
+        return False
+
+    def host_resident_batch_keys(self, batch: dict[str, Any]) -> tuple[str, ...]:
+        """Keys of a training batch that the trainer leaves on the host when it moves the batch to the device.
+
+        For an executor that copies some inputs to the device itself, and only when it needs them: under CP pack
+        ownership the owner of a step sends each CP rank only its share of the pack's pixels, round by round, so
+        copying the whole pack's pixels to its device first would waste memory. The default moves everything.
+        """
+        del batch
+        return ()
+
+    def prepare_fetched_batch(self, batch: dict[str, Any], *, phase: str = "Training") -> None:
+        """Complete, in place, a batch the trainer has just fetched and moved to the device, before any callback.
+
+        For an executor whose ranks fetch different parts of a step's input: under CP pack ownership only the owner
+        of a step holds its pack, and it sends the group its pack here, so every callback sees the input that is
+        trained. The default does nothing.
+        """
+        del batch, phase
+
     def cp_host_batch_needs_private_copy(self, host_batch: dict[str, Any]) -> bool:
         """CP raw-batch release: whether the trainer must move the retained host batch out of shared memory.
 

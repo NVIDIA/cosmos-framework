@@ -38,6 +38,7 @@ from typing import Any
 import torch
 
 from cosmos_framework.data.reasoner.processors.qwen3_vl import _SYSTEM_PROMPT_TRANSFER
+from cosmos_framework.datasets.generator.multiview.camera_geometry import static_sensor_rig_poses
 from cosmos_framework.inference.config.caption_layout import PER_VIEW_CAPTIONS_KEY
 from cosmos_framework.inference.preprocessing import (
     camera_pose,
@@ -369,6 +370,9 @@ def caption_chunk_entries(
         # ``is_causal_multiview_config``, inference.py:2811-2817) formats each camera caption as ``per_view_prompt_data`` does
         # (inference_simulation.py:162-192: the segment's duration sentence, no control-emphasis directive, no negative caption);
         # the bidirectional students keep ``multiview_captions.per_view_captions`` (inference.py:1355-1407 + :2134-2141).
+        if joint and pose_available is None and chunk_sample.multiview.add_camera_pose_info_to_caption:
+            # Report only the geometry passed to the executor, including the LiDAR pose.
+            pose_available = static_sensor_rig_poses(camera_geometry, has_lidar=True) is not None
         per_view = causal_view_captions.per_view_captions if causal else multiview_captions.per_view_captions
         captions = per_view(
             chunk_sample,

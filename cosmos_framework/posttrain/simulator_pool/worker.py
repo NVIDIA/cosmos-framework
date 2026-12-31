@@ -5,6 +5,7 @@
 import json
 import os
 import random
+import re
 import shutil
 import signal
 import socket
@@ -16,10 +17,14 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from cosmos_framework.posttrain.simulator_pool.client import RESULT_TIMEOUT, say, unpack
-from cosmos_framework.posttrain.simulator_pool.pool import check_gpu_capacity
+from cosmos_framework.posttrain.simulator_pool.pool import (
+    check_cpu_memory_capacity,
+    check_cpu_memory_mib,
+    check_gpu_capacity,
+)
 
 # A simulator in one of these states still holds its GPU memory, or may; every other state is final.
 OPEN = ("starting", "ready", "exited", "releasing")
@@ -34,6 +39,7 @@ class PooledSimulator:
     gpu: int
     port: int
     gpu_memory_mib: int | None  # None: it has its GPU to itself
+    cpu_memory_mib: int | None = None  # CPU memory it declared; None: none declared
     state: str = "starting"
     address: str | None = None
     error: str | None = None
@@ -44,12 +50,13 @@ class PooledSimulator:
     ended: float | None = None  # when nothing of it was left on its GPU
     directory: Path | None = None
     start_s: float | None = None  # seconds it took to be up, once it is
+    takes_start_slot: bool = True  # it has, or waits for, one of the worker's starts at once, until its start is over
     process: subprocess.Popen | None = field(default=None, repr=False)
     result_process: subprocess.Popen[str] | None = field(default=None, repr=False)
     gone: threading.Event = field(default_factory=threading.Event, repr=False)  # set when it holds nothing any more
 
     def view(self, host: str | None = None) -> dict:
-        """Return status for the pool. `held` stays true until cleanup finishes."""
+        """Return status for the pool. `held` and `takes_start_slot` stay true until cleanup finishes."""
         return {
             "id": self.id,
             "state": self.state,
@@ -58,15 +65,17 @@ class PooledSimulator:
             "port": self.port,
             "gpu": self.gpu,
             "gpu_memory_mib": self.gpu_memory_mib,
+            "cpu_memory_mib": self.cpu_memory_mib,
             "error": self.error,
             "exit_code": self.exit_code,
             "start_s": self.start_s,
+            "takes_start_slot": self.takes_start_slot,
             "held": not self.gone.is_set(),
         }
 
 
 class Worker:
-    """Manage simulator processes and GPU reservations on this machine."""
+    """Manage simulator processes, GPU reservations and CPU memory reservations on this machine."""
 
     def __init__(
         self,
@@ -76,6 +85,7 @@ class Worker:
         host: str | None = None,
         gpus: list[int] | None = None,
         total_mib: dict[int, int] | None = None,
+        cpu_memory_mib: int | None = None,
         start_timeout: float = 1800,
         release_timeout: float = 7200,
         poll: float = 2,
@@ -89,6 +99,7 @@ class Worker:
         - `root`, `first_port`: Create a directory per launch and assign the lowest free port
           starting at `first_port`.
         - `gpus`, `total_mib`: Override detected GPU indices and per-GPU memory capacity.
+        - `cpu_memory_mib`: Override the detected CPU memory the simulators share (the container's limit).
         - `starts_at_once`: Limit concurrent launches, including any wait for `ready`.
         - `start_attempts`, `start_timeout`: Maximum attempts and readiness timeout per attempt.
         - `release_timeout`: How long a simulator can remain allocated after startup.
@@ -102,10 +113,12 @@ class Worker:
         self.gpus = sorted(set(local_gpus() if gpus is None else gpus))
         known = gpu_total_mib() if total_mib is None else total_mib
         self.total_mib: dict[int, int | None] = {gpu: known.get(gpu) for gpu in self.gpus}
+        self.cpu_memory_mib = cpu_memory_limit_mib() if cpu_memory_mib is None else cpu_memory_mib
         self.first_port = first_port
         self._lock = threading.Lock()
         self._simulators: dict[str, PooledSimulator] = {}
         self._closed = threading.Event()
+        self.starts_at_once = starts_at_once or None
         self._turn = threading.BoundedSemaphore(starts_at_once) if starts_at_once else None
         self.start_attempts = max(1, start_attempts)
         self._cpu = (cpu_seconds(), time.monotonic())
@@ -113,12 +126,16 @@ class Worker:
 
     # What the pool asks of a worker: start, view, release. Each answers with the simulator's view.
 
-    def start(self, simulator_id: str, gpu: int, gpu_memory_mib: int | None, launch: dict) -> dict:
-        """Reserve GPU memory and start the simulator asynchronously. Return its current status.
+    def start(
+        self, simulator_id: str, gpu: int, gpu_memory_mib: int | None, launch: dict, cpu_memory_mib: int | None = None
+    ) -> dict:
+        """Reserve GPU and CPU memory and start the simulator asynchronously. Return its current status.
 
-        `gpu_memory_mib=None` requires an unused GPU. Raise `ValueError` if the worker is
-        closing, the ID already exists, or the requested GPU, memory, or port is unavailable.
+        `gpu_memory_mib=None` requires an unused GPU; `cpu_memory_mib=None` reserves no CPU memory. Raise
+        `ValueError` if the worker is closing, the ID already exists, or the requested GPU, memory, or port
+        is unavailable.
         """
+        check_cpu_memory_mib(cpu_memory_mib)
         with self._lock:
             if self._closed.is_set():
                 raise ValueError("the worker is closing")
@@ -129,12 +146,13 @@ class Worker:
             held = [sim for sim in self._simulators.values() if not sim.gone.is_set()]
             reservations = [sim.gpu_memory_mib for sim in held if sim.gpu == gpu]
             check_gpu_capacity(gpu, self.total_mib[gpu], reservations, gpu_memory_mib)
+            check_cpu_memory_capacity(self.cpu_memory_mib, [sim.cpu_memory_mib for sim in held], cpu_memory_mib)
             taken = {sim.port for sim in held}
             candidates = range(self.first_port, self.first_port + 4096)
             port = next((port for port in candidates if port not in taken and free(port)), None)
             if port is None:
                 raise ValueError(f"no free port from {self.first_port} on")
-            simulator = PooledSimulator(simulator_id, dict(launch), gpu, port, gpu_memory_mib)
+            simulator = PooledSimulator(simulator_id, dict(launch), gpu, port, gpu_memory_mib, cpu_memory_mib)
             self._simulators[simulator_id] = simulator
         threading.Thread(
             target=self._start, args=(simulator,), name=f"worker-start-{simulator_id}", daemon=True
@@ -174,19 +192,40 @@ class Worker:
         with self._lock:
             return {one.id: (one.gpu, one.gpu_memory_mib) for one in self._simulators.values() if not one.gone.is_set()}
 
+    def held_cpu_memory_mib(self) -> dict[str, int]:
+        """Map the held simulators that declared CPU memory to that amount in MiB."""
+        with self._lock:
+            return {
+                one.id: one.cpu_memory_mib
+                for one in self._simulators.values()
+                if not one.gone.is_set() and one.cpu_memory_mib is not None
+            }
+
     def simulator(self, simulator_id: str) -> PooledSimulator:
         """Return the worker's simulator record or raise `KeyError` for an unknown or purged ID."""
         with self._lock:
             return self._simulators[simulator_id]
 
     def readings(self) -> dict:
-        """Report GPU usage and average CPU cores used since the last call."""
+        """Report GPU usage, CPU memory in use, and average CPU cores used since the last call.
+
+        Also how many simulators start at once here and which still take one of those starts: the pool gives no
+        more than that. A failed or released start counts until what it left is stopped, when the next one begins.
+        """
         now, moment = cpu_seconds(), time.monotonic()
         with self._lock:
             before, at = self._cpu
             self._cpu = (now, moment)
+            starting = [one.id for one in self._simulators.values() if one.takes_start_slot]
         used = None if before is None or now is None or moment <= at else round((now - before) / (moment - at), 1)
-        return {"gpus": gpu_readings(self.gpus), "cpus_used": used, "cpus": cpus()}
+        return {
+            "gpus": gpu_readings(self.gpus),
+            "cpus_used": used,
+            "cpus": cpus(),
+            "cpu_memory_used_mib": cpu_memory_used_mib(),
+            "start_slots": self.starts_at_once,
+            "starting": starting,
+        }
 
     def status(self) -> dict:
         """Return the simulators held on each GPU."""
@@ -196,7 +235,12 @@ class Worker:
             {"gpu": gpu, "total_mib": total, "simulators": [one.view(self.host) for one in held if one.gpu == gpu]}
             for gpu, total in self.total_mib.items()
         ]
-        return {"host": self.host, "worker_group": self.worker_group, "gpus": gpus}
+        return {
+            "host": self.host,
+            "worker_group": self.worker_group,
+            "gpus": gpus,
+            "cpu_memory_mib": self.cpu_memory_mib,
+        }
 
     def close(self) -> None:
         """Reject new starts and shut down simulators in parallel."""
@@ -227,7 +271,7 @@ class Worker:
 
     def _environment(self, simulator: PooledSimulator) -> dict[str, str]:
         return {
-            **os.environ,
+            **{name: value for name, value in os.environ.items() if name != "SIMULATOR_POOL_TOKEN"},
             "CUDA_DEVICE_ORDER": "PCI_BUS_ID",  # number GPUs as nvidia-smi does, whose indices the pool places by
             # A worker whose GPUs are hidden has one place, for simulators that need no GPU: they stay hidden.
             "CUDA_VISIBLE_DEVICES": "" if gpus_hidden() else str(simulator.gpu),
@@ -292,6 +336,7 @@ class Worker:
             with self._lock:
                 if simulator.state == "starting":
                     up = True
+                    simulator.takes_start_slot = False  # up: its turn is given back right below
                     simulator.state, simulator.address = "ready", f"http://{self.host}:{simulator.port}"
                     simulator.expires = time.monotonic() + self.release_timeout
                     simulator.start_s = round(time.monotonic() - began, 1)
@@ -303,6 +348,8 @@ class Worker:
                 self._cleanup(simulator)
             if self._turn is not None:
                 self._turn.release()
+            with self._lock:
+                simulator.takes_start_slot = False  # failed or released: only now can the next one start here
 
     def _result(self, simulator: PooledSimulator) -> object:
         """Parse the `on_release` command's stdout as JSON or keep its last 4,000 characters under `output`."""
@@ -581,3 +628,112 @@ def cpus(file: Path = Path("/sys/fs/cgroup/cpu.max")) -> float:
         return int(quota) / int(period)
     except (OSError, ValueError):  # no limit ("max") or no such file
         return float(os.cpu_count() or 0)
+
+
+def cgroup_directory(mounts: str, path: str, v2: bool) -> tuple[Path, Path] | None:
+    """Return where the mountinfo text `mounts` shows the cgroup `path`: (the mount's directory, the cgroup's).
+
+    A mount shows the part of the hierarchy below its root: with root `/job`, the cgroup `/job/worker` is the
+    mount's directory `worker`. Among several mounts, the one with the deepest root. `None`: no mount shows it.
+    """
+    found: tuple[int, Path, Path] | None = None
+    for line in mounts.splitlines():
+        before, separator, after = line.partition(" - ")
+        mount, filesystem = before.split(), after.split()
+        if not separator or len(mount) < 5 or len(filesystem) < 3:
+            continue
+        if filesystem[0] != ("cgroup2" if v2 else "cgroup") or not (v2 or "memory" in filesystem[2].split(",")):
+            continue
+        top, point = (re.sub(r"\\([0-7]{3})", lambda code: chr(int(code.group(1), 8)), name) for name in mount[3:5])
+        try:
+            below = PurePosixPath(path).relative_to(top)
+        except ValueError:  # the cgroup is outside what this mount shows
+            continue
+        depth = len(PurePosixPath(top).parts)
+        if found is None or depth > found[0]:
+            found = (depth, Path(point), Path(point) / below)
+    return None if found is None else found[1:]
+
+
+def memory_cgroup(
+    process: Path = Path("/proc/self/cgroup"), root: Path = Path("/sys/fs/cgroup"), mounts: Path | None = None
+) -> tuple[Path, int | None]:
+    """Return the cgroup that limits this process's CPU memory and its limit in bytes (`None`: no limit).
+
+    `mounts` (default: `mountinfo` next to `process`) says where the process's cgroup is in the file system;
+    unreadable, it is taken to be `root` plus the cgroup's path. In a container the process's cgroup is the top
+    directory itself, also when its path names a cgroup of the host that the container cannot see. Under a
+    systemd service or a Slurm job it is below the top, and the limit can sit on any cgroup on the way up: the
+    smallest one binds. Reads cgroup v2, then the v1 memory controller; without a limit, returns the process's
+    own cgroup.
+    """
+    v2 = v1 = None
+    try:
+        for line in process.read_text().splitlines():
+            hierarchy, controllers, path = line.split(":", 2)
+            if hierarchy == "0" and not controllers:
+                v2 = path
+            elif "memory" in controllers.split(","):
+                v1 = path
+    except (OSError, ValueError):
+        pass
+    if v2 is None and v1 is None:
+        v2 = "/"
+    try:
+        mountinfo = (process.parent / "mountinfo" if mounts is None else mounts).read_text()
+    except OSError:
+        mountinfo = ""
+    for path, unified, top, limit_file, usage_file in (
+        (v2, True, root, "memory.max", "memory.current"),
+        (v1, False, root / "memory", "memory.limit_in_bytes", "memory.usage_in_bytes"),
+    ):
+        if path is None:
+            continue
+        top, own = cgroup_directory(mountinfo, path, unified) or (top, top / path.lstrip("/"))
+        if not own.is_dir():  # a host path seen from inside a container: the container's cgroup is mounted at the top
+            own = top
+        found: tuple[Path, int | None] = (own, None)
+        for directory in (own, *own.parents):
+            try:
+                limit = int((directory / limit_file).read_text())
+            except (OSError, ValueError):  # no limit ("max") or no such file
+                limit = None
+            if limit is not None and limit < 2**60 and (found[1] is None or limit < found[1]):  # v1: huge = no limit
+                found = (directory, limit)
+            if directory == top:
+                break
+        if found[1] is not None or (own / usage_file).exists():
+            return found
+    return root, None
+
+
+def cpu_memory_limit_mib(
+    process: Path = Path("/proc/self/cgroup"),
+    root: Path = Path("/sys/fs/cgroup"),
+    machine: Path = Path("/proc/meminfo"),
+) -> int | None:
+    """Return the CPU memory this worker may use in MiB; `None` if unreadable.
+
+    The smaller of its cgroup's limit and the machine's memory: a limit can be set above what the machine has.
+    """
+    limit = memory_cgroup(process, root)[1]
+    try:
+        line = next(line for line in machine.read_text().splitlines() if line.startswith("MemTotal:"))
+        total = int(line.split()[1]) // 1024
+    except (OSError, StopIteration, ValueError, IndexError):
+        total = None
+    amounts = [amount for amount in (None if limit is None else limit // 2**20, total) if amount is not None]
+    return min(amounts) if amounts else None
+
+
+def cpu_memory_used_mib(process: Path = Path("/proc/self/cgroup"), root: Path = Path("/sys/fs/cgroup")) -> int | None:
+    """Return the CPU memory in use in MiB in the cgroup that limits this worker, without file cache the kernel can drop."""
+    directory = memory_cgroup(process, root)[0]
+    for usage_file, inactive in (("memory.current", "inactive_file"), ("memory.usage_in_bytes", "total_inactive_file")):
+        try:
+            used = int((directory / usage_file).read_text())
+            stat = dict(line.split() for line in (directory / "memory.stat").read_text().splitlines())
+            return max(0, used - int(stat.get(inactive, 0))) // 2**20
+        except (OSError, ValueError):
+            continue
+    return None

@@ -797,10 +797,13 @@ def upload_prefix(
     object_metadata: Mapping[str, Mapping[str, str]] | None = None,
     verify_sha256: bool = False,
     overwrite: bool = False,
+    retry_attempts: int = 1,
 ) -> int:
     """Thread a local directory-tree upload to ``s3://bucket/dst_prefix``.
 
     Ordinary uploads skip same-size objects and are safe to rerun; ``overwrite`` uploads every file.
+    For plain overwrites, ``retry_attempts`` counts the initial transfer and any retries per file.
+    On exhaustion, drain the remaining uploads before raising. Successful files are never replayed.
     Files remain seekable, avoiding the GCS streaming-signature limitation. ``relative_paths`` restricts the
     upload to an explicit manifest-backed inventory. ``write_once_commit`` names its commit file and instead
     requires that remote object to be absent, force-uploads every payload, then creates the commit last through
@@ -818,6 +821,10 @@ def upload_prefix(
     ETags are not content digests, so a store that echoes metadata while corrupting same-size bytes
     is only caught by a later content-level verification.
     """
+    if isinstance(retry_attempts, bool) or not isinstance(retry_attempts, int) or retry_attempts < 1:
+        raise ValueError("retry_attempts must be a positive integer")
+    if retry_attempts > 1 and (not overwrite or write_once_commit is not None or object_metadata or verify_sha256):
+        raise ValueError("retry_attempts > 1 requires a plain overwrite upload")
     files: list[tuple[str, str, int]] = []
     if relative_paths is None:
         for root, _dirs, names in os.walk(src_dir):
@@ -866,8 +873,29 @@ def upload_prefix(
             _verify_uploaded_object(cli, bucket, key, size, metadata)
         return "ok"
 
+    def retry_overwrite(item: tuple[str, str, int]) -> str:
+        attempt = 1
+        while True:
+            try:
+                return up(item, force=True)
+            except Exception as error:  # noqa: BLE001 -- SDK transfer and local read failures can both be transient
+                message = f"upload {item[1]} failed on attempt {attempt}/{retry_attempts}: {error}"
+                if attempt == retry_attempts:
+                    logger.warning(message)
+                    raise
+                delay = _throttle_delay(attempt)
+                logger.warning(f"{message}, retrying in {delay:.2f}s")
+                time.sleep(delay)
+                attempt += 1
+
     with concurrent.futures.ThreadPoolExecutor(workers) as ex:
-        res = list(ex.map(lambda item: up(item, force=overwrite or normalized_commit is not None), payload_files))
+        if retry_attempts > 1:
+            # map() cancels queued work on the first exception. Drain all shards before reading results.
+            futures = [ex.submit(retry_overwrite, item) for item in payload_files]
+            concurrent.futures.wait(futures)
+            res = [future.result() for future in futures]
+        else:
+            res = list(ex.map(lambda item: up(item, force=overwrite or normalized_commit is not None), payload_files))
     if commit_items:
         res.append(up(commit_items[0], commit=True))
     logger.info(f"upload done: {res.count('ok')} uploaded, {res.count('skip')} skipped / {len(files)}")

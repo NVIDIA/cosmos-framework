@@ -10,7 +10,8 @@ status. A separate hook reloads a frozen speculative draft from its own checkpoi
 level-2 wake. RPC replies are JSON strings.
 
 vLLM imports this module in every worker process before it builds the model runner, so an engine started
-with ``suffix_first.ENVIRONMENT=1`` installs the suffix-first speculator here (``suffix_first.hook``).
+with ``suffix_first.ENVIRONMENT=1`` installs the suffix-first speculator here (``suffix_first.hook``), and one
+started with ``tp_ranks.ENVIRONMENT`` has its tensor-parallel ranks take a step's results from rank 0.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ import torch
 from cosmos_framework.posttrain.comm.weight_digest import tensor_digest_metadata
 from cosmos_framework.posttrain.comm.weight_transfer import WeightWitnessSpec
 from cosmos_framework.posttrain.roles.rollout import vllm_quantization, vllm_weights
-from cosmos_framework.posttrain.roles.rollout.serving import suffix_first
+from cosmos_framework.posttrain.roles.rollout.serving import suffix_first, tp_ranks
 from cosmos_framework.posttrain.roles.rollout.serving.weights import weight_names_digest
 from cosmos_framework.posttrain.roles.rollout.vllm_native_weights import source_q_shard, source_q_witness
 from cosmos_framework.posttrain.roles.rollout.vllm_weights import _vllm_live_q_witness
@@ -34,6 +35,9 @@ if os.environ.get(suffix_first.ENVIRONMENT) == "1":
     from cosmos_framework.posttrain.roles.rollout.serving.suffix_first.hook import install
 
     install()
+
+# Install the configured exchange for both ordinary and speculative sampling.
+tp_ranks.install_when_built()
 
 
 class PosttrainWeightExtension:
@@ -217,6 +221,11 @@ class PosttrainWeightExtension:
         vllm_quantization.restore_replay_buffers(model, kept)
         return json.dumps(True)
 
+    def posttrain_rank_agreement(self) -> str:
+        """This worker's tensor-parallel exchange counts (``tp_ranks.report``): steps, steps in which its own
+        results differed from rank 0's (modes ``check`` and ``observe``), steps of another shape than rank 0's."""
+        return json.dumps(tp_ranks.report())
+
     def posttrain_alive(self) -> str:
         """Answer from this worker: generation resumes only when every tensor-parallel worker answers."""
         return json.dumps(True)
@@ -243,11 +252,13 @@ class PosttrainWeightExtension:
         return json.dumps(getattr(self, "_posttrain_completed_sleep", None) == operation)
 
     def posttrain_reload_draft(self) -> str:
-        """Reload this worker's speculative draft from its checkpoint after a level-2 wake; replies the tensor count.
+        """Reload this worker's speculative draft after a level-2 wake; replies the tensor count.
 
-        Replies 0 without a draft that carries weights. Refuses a draft that a direct load cannot restore
-        (`vllm_weights._vllm_reloadable_draft_checkpoint`): one inside the target checkpoint, or a quantized
-        or MLA draft.
+        The worker's first reload reads the draft's checkpoint and keeps its tensors in host memory; every later
+        one copies them from there (`vllm_weights._vllm_reload_draft_weights`). Each reload logs its source, size
+        and seconds. Replies 0 without a draft that carries weights. Refuses a draft that a direct load cannot
+        restore (`vllm_weights._vllm_reloadable_draft_checkpoint`): one inside the target checkpoint, or a
+        quantized or MLA draft.
         """
         speculative_config = self.vllm_config.speculative_config
         if vllm_weights._vllm_reloadable_draft_checkpoint(speculative_config) is None:
@@ -256,6 +267,18 @@ class PosttrainWeightExtension:
         if not loaded:
             raise RuntimeError(
                 f"speculative draft {speculative_config.draft_model_config.model!r} has no live draft module to reload"
+            )
+        records = getattr(self, vllm_weights._DRAFT_RELOADS, None)
+        if records:
+            from vllm.logger import init_logger
+
+            # A child of vLLM's logger: only that one has a handler in the engine's processes.
+            init_logger("vllm.posttrain.weight_extension").info(
+                "speculative draft reloaded from %s: %d tensors, %.1f MiB, %.3f s",
+                records[-1]["source"],
+                records[-1]["tensors"],
+                records[-1]["bytes"] / 2**20,
+                records[-1]["seconds"],
             )
         return json.dumps(loaded)
 

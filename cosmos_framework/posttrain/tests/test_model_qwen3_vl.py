@@ -457,6 +457,7 @@ def test_native_qwen_builder_passes_hsdp_mesh_and_degrees_to_fsdp(
     dims = _pure_fsdp_dims(world_size=replicate * shard, dp_replicate=replicate, dp_shard=shard)
     dims.dp_enabled = True
     dims.dp_replicate_enabled = replicate > 1
+    dims.ep_enabled = False  # read by the reasoner's apply_fsdp: no expert-parallel blocks in a pure FSDP layout
     dims.dp_mesh = object()
     dims.dp_shard_mesh = object()
     net = _TinyQwen3VL()

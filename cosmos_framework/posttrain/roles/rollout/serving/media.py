@@ -2,15 +2,15 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 """Official render endpoint bridge, request-local decoded-media recording and processed-media objects.
 
-The renderer owns preprocessing. Its connector records the actual decoded
-frames, while ``features`` carries the processed items as stored objects
-(``kwargs_refs``, one ``<sha>.mm`` per item in ``AGENT_MEDIA_ROOT``) and their positions.
-Any engine generating from those features reads the objects (``processed_item``).
+The renderer owns preprocessing. Live training collections publish processed image
+tensors to TQ. File mode records the decoded frames and stores processed media in
+AGENT_MEDIA_ROOT. Engines resolve either kind of kwargs_refs through processed_item.
 TITO owns subsequent token continuity and loss masks, independently of this API.
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import copy
 import hashlib
@@ -18,8 +18,9 @@ import io
 import json
 import os
 import re
+import threading
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -28,6 +29,7 @@ from typing import TYPE_CHECKING, Any, Never, Protocol, cast
 from uuid import uuid4
 
 if TYPE_CHECKING:
+    from starlette.types import ASGIApp, Receive, Scope, Send
     from vllm.inputs import EngineInput
     from vllm.multimodal.media.base import MediaWithBytes
     from vllm.renderers.base import BaseRenderer
@@ -130,6 +132,34 @@ def capture_media() -> Iterator[list[JsonObject]]:
         _capture.reset(token)
 
 
+class CollectionMiddleware:
+    """Scope media to the entire render request, including feature extraction after capture_media exits."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["path"] != "/v1/chat/completions/render":
+            await self.app(scope, receive, send)
+            return
+        from starlette.datastructures import Headers
+
+        from cosmos_framework.posttrain.roles.rollout.serving.tq_export import (
+            DECODED_HEADER,
+            HEADER,
+            SFT_HEADER,
+            render_collection,
+        )
+
+        headers = Headers(scope=scope)
+        with render_collection(
+            headers.get(HEADER),
+            capture_sft=headers.get(SFT_HEADER) == "1",
+            capture_decoded=headers.get(DECODED_HEADER) == "1",
+        ):
+            await self.app(scope, receive, send)
+
+
 def _save(payload: bytes, suffix: str) -> JsonObject:
     from cosmos_framework.posttrain.checkpoint.io import fsync_directory
 
@@ -146,6 +176,132 @@ def _save(payload: bytes, suffix: str) -> JsonObject:
         os.replace(temporary, target)
         fsync_directory(str(root))
     return {"path": str(target.resolve()), "sha256": digest, "size": len(payload)}
+
+
+async def render_features(
+    engine_input: Any, extract: Callable[[Any], Any], renderer: BaseRenderer, processor_kwargs: JsonObject
+) -> tuple[Any, JsonObject]:
+    """Build the features and processing summary from the same rendered items."""
+    from cosmos_framework.posttrain.roles.rollout.serving.tq_export import RENDER_COLLECTION
+
+    ns = RENDER_COLLECTION.get()
+    if ns is None:
+        features = store_processed_items(extract(engine_input))
+        return features, describe_processed_media(engine_input, renderer, processor_kwargs)
+    if engine_input.get("type") != "multimodal":
+        return None, {}
+    from vllm.entrypoints.scale_out.token_in_token_out.mm_features import placeholder_ranges_from_engine_input
+    from vllm.entrypoints.scale_out.token_in_token_out.protocol import MultiModalFeatures
+
+    placeholders = placeholder_ranges_from_engine_input(engine_input)
+    if placeholders is None:
+        raise ValueError("Missing multimodal placeholders for TQ image inputs")
+    refs, processing = await asyncio.to_thread(_store_images, ns, engine_input, renderer, processor_kwargs)
+    features = MultiModalFeatures(
+        mm_hashes=engine_input["mm_hashes"],
+        mm_placeholders=placeholders,
+        kwargs_refs={"image": refs},
+    )
+    return features, processing
+
+
+def _store_images(
+    ns: str, engine_input: Any, renderer: BaseRenderer, processor_kwargs: JsonObject
+) -> tuple[list[JsonObject], JsonObject]:
+    from vllm.multimodal.inputs import MultiModalBatchedField, MultiModalFlatField
+
+    from cosmos_framework.posttrain.roles.rollout.serving.tq_export import (
+        store_captured_decoded,
+        store_captured_originals,
+        store_image,
+    )
+
+    kwargs = engine_input["mm_kwargs"]
+    if set(kwargs) != {"image"}:
+        raise ValueError("Native Agent GRPO only supports image inputs")
+    processing = describe_processed_media(engine_input, renderer, processor_kwargs)
+    refs = []
+    summaries = cast(list[JsonObject], processing["image"])
+    for item, summary in zip(kwargs["image"], summaries, strict=True):
+        if set(item) != {"pixel_values", "image_grid_thw"}:
+            raise ValueError("Expected complete processed image tensors")
+        p, g = item["pixel_values"], item["image_grid_thw"]
+        if (
+            not isinstance(p.field, MultiModalFlatField)
+            or p.field.dim != 0
+            or not isinstance(g.field, MultiModalBatchedField)
+        ):
+            raise ValueError("Unsupported processed image field layout")
+        ref = store_image(ns, p.data, g.data, digest=cast(str, summary["semantic_sha256"]))
+        ref["keep_on_cpu"] = [p.field.keep_on_cpu, g.field.keep_on_cpu]
+        refs.append(ref)
+    store_captured_decoded(ns)
+    store_captured_originals(ns)
+    return refs, processing
+
+
+_native_cache: OrderedDict[tuple[str, str, str], tuple[Any, Any]] = OrderedDict()
+_native_bytes = 0
+_native_lock = threading.Lock()
+
+
+def _generation_tensors(ref: JsonObject) -> tuple[Any, Any]:
+    from cosmos_framework.posttrain.data.agent.rows import validate_ref
+    from cosmos_framework.posttrain.data.agent.tensors import fetch
+    from cosmos_framework.posttrain.storage import get_storage_client
+
+    client = get_storage_client()
+    global _native_bytes
+    digest, locator = ref["sha256"], ref["tq"]
+    if not isinstance(digest, str) or not isinstance(locator, dict):
+        raise ValueError("Invalid TQ image reference")
+    namespace = locator.get("namespace")
+    if not isinstance(namespace, str) or not namespace:
+        raise ValueError("Missing TQ image namespace")
+    launch = client.launch_id
+    key = (launch, namespace, digest)
+    with _native_lock:
+        hit = _native_cache.get(key)
+        if hit is not None:
+            validate_ref(locator, None, f"image/{digest}", launch)
+            _native_cache.move_to_end(key)
+            return hit
+    _, images = fetch(None, "", (), [ref])
+    hit = images[0]
+    limit = int(os.environ["AGENT_MEDIA_CACHE_BYTES"])
+    with _native_lock:
+        if key not in _native_cache:
+            _native_cache[key] = hit
+            _native_bytes += sum(t.nbytes for t in hit)
+        while _native_bytes > limit and _native_cache:
+            _, old = _native_cache.popitem(last=False)
+            _native_bytes -= sum(t.nbytes for t in old)
+    return hit
+
+
+def _native_item(ref: JsonObject) -> Any:
+    from vllm.multimodal.inputs import (
+        MultiModalBatchedField,
+        MultiModalFieldElem,
+        MultiModalFlatField,
+        MultiModalKwargsItem,
+    )
+
+    flags = ref["keep_on_cpu"]
+    if not isinstance(flags, list) or len(flags) != 2:
+        raise ValueError("Invalid TQ image field placement")
+    keep_p, keep_g = flags
+    if not isinstance(keep_p, bool) or not isinstance(keep_g, bool):
+        raise ValueError("Expected boolean keep_on_cpu flags for TQ image fields")
+    pixels, grid = _generation_tensors(ref)
+    return MultiModalKwargsItem(
+        {
+            "pixel_values": MultiModalFieldElem(
+                data=pixels, field=MultiModalFlatField(slices=[slice(0, len(pixels))], dim=0, keep_on_cpu=keep_p)
+            ),
+            "image_grid_thw": MultiModalFieldElem(data=grid, field=MultiModalBatchedField(keep_on_cpu=keep_g)),
+        }
+    )
 
 
 def store_processed_items(features: Any) -> Any:
@@ -173,14 +329,16 @@ _decoder = None
 
 
 def processed_item(reference: JsonObject) -> Any:
-    """Resolve a worker's prepared single-turn item or a persisted Harbor item from ``AGENT_MEDIA_ROOT``.
+    """Resolve a prepared single-turn item, a TQ image or a file-backed Harbor item.
 
-    Persisted objects must match their recorded size and SHA-256.
+    File-backed objects must match their recorded size and SHA-256.
     """
     if "prepared_prompt_id" in reference:
         from cosmos_framework.posttrain.roles.rollout.serving.prepared_prompt import worker_item
 
         return worker_item(reference)
+    if "tq" in reference:
+        return _native_item(reference)
     global _processed_bytes, _decoder
     from vllm.multimodal.inputs import MultiModalKwargsItem
     from vllm.v1.serial_utils import MsgpackDecoder
@@ -210,19 +368,36 @@ def record_decoded_media(modality: str, url: str, result: MediaWithBytes, io_con
         return
     import numpy as np
 
-    original = _save(result.original_bytes, ".source")
+    from cosmos_framework.posttrain.roles.rollout.serving.tq_export import RENDER_COLLECTION
+
     if modality == "video":
         frames, metadata = result.media
-        array = np.asarray(frames)
         indices = metadata.get("frames_indices")
-        if indices is None or len(indices) != len(array):
+        if indices is None or len(indices) != len(frames):
             raise ValueError("Decoded video must report an original frame index for every frame")
     else:
-        array = np.asarray(result.media)
+        frames = result.media
         metadata = {"width": result.media.width, "height": result.media.height, "mode": result.media.mode}
-    buffer = io.BytesIO()
-    np.save(buffer, array, allow_pickle=False)
-    decoded = _save(buffer.getvalue(), ".npy")
+    decoded = None
+    if (ns := RENDER_COLLECTION.get()) is not None:
+        from cosmos_framework.posttrain.roles.rollout.serving.tq_export import (
+            CAPTURE_SFT,
+            capture_decoded_image,
+            capture_original,
+        )
+
+        # TITO needs identities only. SFT can also retain the exact encoded source.
+        digest = hashlib.sha256(result.original_bytes).hexdigest()
+        original: JsonObject = {"sha256": digest}
+        if modality == "image":
+            decoded = capture_decoded_image(frames)
+            if CAPTURE_SFT.get():
+                original = capture_original(ns, url, result.original_bytes, digest)
+    else:
+        original = _save(result.original_bytes, ".source")
+        buffer = io.BytesIO()
+        np.save(buffer, np.asarray(frames), allow_pickle=False)
+        decoded = _save(buffer.getvalue(), ".npy")
     # Round-trip with strict JSON to reject unrecordable decoder metadata.
     metadata = json.loads(json.dumps(metadata, allow_nan=False))
     records.append(
@@ -230,7 +405,7 @@ def record_decoded_media(modality: str, url: str, result: MediaWithBytes, io_con
             "modality": modality,
             "url_sha256": hashlib.sha256(url.encode()).hexdigest(),
             "original": original,
-            "decoded": decoded,
+            **({"decoded": decoded} if decoded is not None else {}),
             "metadata": metadata,
             "media_io_kwargs": io_config,
         }
@@ -246,7 +421,6 @@ def describe_processed_media(
     from vllm.multimodal.hasher import MultiModalHasher
     from vllm.multimodal.inputs import MultiModalBatchedField, MultiModalFlatField, MultiModalSharedField
 
-    info = renderer.get_mm_processor().info
     result: JsonObject = {}
     for modality, items in engine_input["mm_kwargs"].items():
         summaries = []
@@ -279,7 +453,7 @@ def describe_processed_media(
                     data = item[key].data
                     summary[key] = data.tolist() if hasattr(data, "tolist") else data
             if modality == "video":
-                processor = info.get_hf_processor(**processor_kwargs).video_processor
+                processor = renderer.get_mm_processor().info.get_hf_processor(**processor_kwargs).video_processor
                 summary["temporal_patch_size"] = processor.temporal_patch_size
                 summary["processor"] = processor.to_dict()
             summaries.append(summary)
@@ -325,6 +499,10 @@ async def render(client: RenderTransport, chat: JsonObject) -> RenderedPrompt:
             if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
                 raise ValueError(f"Renderer media_processing.{modality}[{index}].semantic_sha256 is missing or invalid")
     records = payload.get("media_artifacts", [])
+    if not isinstance(records, list) or not all(isinstance(record, dict) for record in records):
+        raise ValueError("Renderer media_artifacts must be a list of objects")
+    artifacts = cast(list[dict[str, Any]], records)
+    processed_items = cast(dict[str, list[dict[str, Any]]], processing)
     occurrences = []
     modality_counts: dict[str, int] = {}
     for message_index, message in enumerate(cast(list[dict], request["messages"])):
@@ -339,10 +517,10 @@ async def render(client: RenderTransport, chat: JsonObject) -> RenderedPrompt:
             url = value["url"] if isinstance(value, dict) else value
             url_digest = hashlib.sha256(url.encode()).hexdigest()
             modality = kind.removesuffix("_url")
-            matches = [r for r in records if r["modality"] == modality and r["url_sha256"] == url_digest]
+            matches = [r for r in artifacts if r["modality"] == modality and r["url_sha256"] == url_digest]
             if not matches:
                 raise ValueError(f"Renderer omitted decoded media at messages[{message_index}].content[{part_index}]")
-            digests = {(r["original"]["sha256"], r["decoded"]["sha256"]) for r in matches}
+            digests = {(r["original"]["sha256"], r.get("decoded", {}).get("sha256")) for r in matches}
             if len(digests) != 1:
                 raise ValueError(
                     f"Media changed while rendering messages[{message_index}].content[{part_index}]; "
@@ -351,9 +529,9 @@ async def render(client: RenderTransport, chat: JsonObject) -> RenderedPrompt:
             match = matches[0]
             index = modality_counts.get(modality, 0)
             modality_counts[modality] = index + 1
-            if index >= len(processing.get(modality, [])):
+            if index >= len(processed_items.get(modality, [])):
                 raise ValueError(f"Renderer omitted processed media at messages[{message_index}].content[{part_index}]")
-            processed = processing[modality][index]
+            processed = processed_items[modality][index]
             artifact = copy.deepcopy({**match, "processed": processed})
             if modality == "video":
                 indices = match["metadata"]["frames_indices"]

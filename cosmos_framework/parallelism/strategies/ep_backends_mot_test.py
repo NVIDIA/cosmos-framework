@@ -58,7 +58,7 @@ LEARNING_RATE = 1e-2
 GRAD_TOLERANCE = 1e-1
 WEIGHT_TOLERANCE = 2e-2
 LOSS_TOLERANCE = 2e-2
-_REQUIRED_MODULE = {"hybrid_ep": "deep_ep"}
+_REQUIRED_MODULE = {"hybrid_ep": "deep_ep", "cudnn_mok": "cudnn.moe_ep.cutemok"}
 
 
 @dataclass
@@ -69,6 +69,8 @@ class TrainingRun:
 
 
 def _require(backend: str) -> None:
+    if backend == "cudnn_mok" and torch.cuda.get_device_capability() not in {(10, 0), (10, 3)}:
+        pytest.skip("CuTe MoK requires Blackwell SM100/SM103")
     module_name = _REQUIRED_MODULE.get(backend)
     if module_name is not None:
         pytest.importorskip(module_name)
@@ -222,8 +224,8 @@ def _reference(compile_enabled: bool) -> tuple[dict[str, torch.Tensor], Training
         )
         for compile_enabled in (False, True)
         # all_to_all against a fresh all_to_all run: the run-to-run noise floor of the comparison.
-        for backend in ("all_to_all", "hybrid_ep")
-        for sync_free in ((True, False) if not compile_enabled and backend != "all_to_all" else (True,))
+        for backend in ("all_to_all", "hybrid_ep", "cudnn_mok")
+        for sync_free in ((True, False) if not compile_enabled and backend == "hybrid_ep" else (True,))
     ],
 )
 def test_mot_training_matches_all_to_all(world: int, backend: str, sync_free: bool, compile_enabled: bool) -> None:

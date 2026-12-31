@@ -12,11 +12,16 @@ JsonObject: TypeAlias = dict[str, JsonValue]
 ClientProtocol: TypeAlias = Literal["chat", "responses", "anthropic"]
 
 SINGLE_TURN_AGENT = "single-turn-grpo"
+DIRECT_AGENT = "direct-generate"
 SINGLE_TURN_ENDPOINT = "/v1/posttrain/single_turn"
 SINGLE_TURN_PROMPTS = "/admin/single_turn/prompts"
+DIRECT_GROUPS = "/admin/direct/groups"
 SINGLE_TURN_STREAM_HEADER = "X-Posttrain-Single-Turn"
 SINGLE_TURN_SIBLINGS_HEADER = "X-Posttrain-Prompt-Siblings"
 
+# The abort reason of a training session whose output would span more than ``serving.max_weight_version_span``
+# weight versions: the proxy refuses its calls and the verifier does not grade it.
+STALENESS_ABORTED = "staleness_aborted"
 TRAJECTORY_PARTS = ("segments", "atif", "requests", "routing", "rl", "sft")
 
 

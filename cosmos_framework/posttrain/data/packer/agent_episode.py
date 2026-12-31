@@ -41,7 +41,8 @@ over the remaining ``main`` generations, never re-sorted:
   requests (``request_kind`` ``"memory"``/``"prewarm"``) stay context (``main=False``).
 - Partial or conflicting ``origin`` records within an episode (some requests attributed and others missing ``origin``,
   mixed/mismatched origin kinds, or missing/conflicting root session or thread ids) raise ``IneligibleEpisode``.
-- Sessions carrying no request-level ``origin`` on any generation -- the built-in ``pi``, ``stirrup`` and
+- Direct training has one completed root generation and no native event stream.
+- Agent sessions carrying no request-level ``origin`` on any generation -- the built-in ``pi``, ``stirrup`` and
   ``terminus-2`` paths (whose main loops and built-in compaction/summarization, including Terminus-2's three-step
   ``summary``/``questions``/``answers`` handoff, run without task delegation), unknown Harbor agents, or older CLI
   versions without ``origin`` -- emit one deduplicated warning per agent name and fall back to ``main=True`` across
@@ -51,10 +52,10 @@ over the remaining ``main`` generations, never re-sorted:
 (``trajectory_selection="longest"``): the recorded segment with the most root-agent sampled tokens, ties to the
 later one.
 
-Rows reference their recording (``schema.RecordedSegment``). ``load_segment`` runs on the training
-rank: it re-reads the segment file or the failed request's record, checks the bytes against the pinned
-digest and the request's prompt against the row prefix, and decodes the processed media the engine
-used (``features.kwargs_data``, vLLM's msgpack item encoding) into model inputs.
+Rows reference their recording (``schema.RecordedSegment``). On the training rank, ``load_segment`` reads
+the pinned segment or failed request. File replay checks the digest and prompt prefix before decoding
+the processed media. Full TQ checks the prompt prefix at publication and loads immutable tensor rows
+by key for training.
 
 Routing replay (``routing=True``, ``rl.routing_replay='rollout'``) trains on the experts the engine routed: the
 session must have recorded them (trace v8), each segment's routing pieces must tile its positions
@@ -78,6 +79,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from cosmos_framework.posttrain.data.agent.rows import EpisodeData
+from cosmos_framework.posttrain.data.packer import agent_tq as tq_episode
 from cosmos_framework.posttrain.roles.rollout.serving.rl_export import RL_TRACE_PROTOCOL, SPANLESS_RL_TRACE_PROTOCOL
 from cosmos_framework.posttrain.roles.rollout.serving.sampling import TRAINING_LOGPROBS_MODE, SamplingContract
 from cosmos_framework.posttrain.roles.rollout.serving.sessions import (
@@ -93,11 +96,18 @@ from cosmos_framework.posttrain.roles.rollout.serving.sessions import (
 from cosmos_framework.posttrain.roles.rollout.serving.sessions import (
     request_span_bounds as _request_span_bounds,
 )
-from cosmos_framework.posttrain.roles.rollout.serving.sft_export import SFT_TRACE_PROTOCOL, validate_sft_segment_payload
+from cosmos_framework.posttrain.roles.rollout.serving.sft_export import (
+    SFT_TRACE_PROTOCOL,
+    collection_sft_root,
+    validate_sft_segment_payload,
+)
 from cosmos_framework.posttrain.roles.rollout.serving.trace_refs import processed_items, trajectory_reader
 from cosmos_framework.posttrain.roles.rollout.serving.versions import (
+    TokenVersionBounds,
     check_single_weight_version,
     check_weight_version_window,
+    merge_version_bounds,
+    span_version_bounds,
     trainable_window_start,
 )
 from cosmos_framework.posttrain.roles.rollout.serving.vision import INVALID_VISION_TOKENS
@@ -110,12 +120,13 @@ from cosmos_framework.posttrain.schema import (
     Transition,
     is_length_verdict,
 )
+from cosmos_framework.posttrain.storage import is_storage_uri
 from cosmos_framework.posttrain.utils.log import logger
 
 if TYPE_CHECKING:
     import torch
 
-    from cosmos_framework.posttrain.data.packer.agent_vision import VisionAdmission
+    from cosmos_framework.posttrain.data.packer.agent_vision import RecordedVision, VisionAdmission
 
 # ``Transition.algo_extra`` key of a row: the trained tokens of every eligible segment of its prompt's group.
 PROMPT_TRAINED_TOKENS = "agent_prompt_trained_tokens"
@@ -123,6 +134,10 @@ PROMPT_TRAINED_TOKENS = "agent_prompt_trained_tokens"
 EPISODE_TRAINED_TOKENS = "agent_episode_trained_tokens"
 # ``Transition.algo_extra`` key of a row: ``(n_r / M_e) * (B / E)`` (``B / R`` when one row per episode).
 UPDATE_ROW_WEIGHT = "agent_update_row_weight"
+# ``Transition.algo_extra`` key of a row: tokens excluded post-advantage by ``exclude_recovered_tool_errors``.
+RECOVERED_TOOL_ERROR_MASKED_TOKENS = "agent_recovered_tool_error_masked_tokens"
+# ``Transition.algo_extra`` key of a row: rows dropped post-advantage by ``exclude_recovered_tool_errors``.
+RECOVERED_TOOL_ERROR_MASKED_ROWS = "agent_recovered_tool_error_masked_rows"
 # Seconds of clock difference tolerated between the proxy's request timestamps and the agent's event timestamps
 # when a model call is matched to the agent's compaction window (two hosts' clocks).
 _EVENT_CLOCK_TOLERANCE_SECONDS = 1.0
@@ -143,8 +158,20 @@ class IneligibleEpisode(ValueError):
     """An episode that cannot be trained on as recorded; the message is the reason."""
 
 
+class EmptyEpisode(IneligibleEpisode):
+    """No sampled root actions. A partial MOPD group can still use its other members."""
+
+
 class AbortedEpisode(IneligibleEpisode):
-    """An infrastructure abort cannot be admitted as a filtered training member."""
+    """Preserve the proxy's cause for distinguishing version expiry from a general abort."""
+
+    def __init__(self, message: str, *, abort_reason: str | None = None) -> None:
+        super().__init__(message)
+        self.abort_reason = abort_reason
+
+
+class TrainingContractError(IneligibleEpisode):
+    """Evaluation or off-policy sampling evidence is never a filterable task failure."""
 
 
 class OutOfWindowEpisode(IneligibleEpisode):
@@ -188,6 +215,11 @@ class ActionSpan:
     length: int
     main: bool  # a generation of the root agent's chain; False: a subagent's, recorded context only
     truncated: bool  # this generation ended at the engine's token budget
+    finish_reason: str | None = None  # the recorded engine verdict, before wire-protocol normalization
+    # The weight versions of its sampled tokens; None without versioned spans (fixed weights, a spanless trace
+    # protocol) or when it sampled nothing.
+    sampled_versions: TokenVersionBounds | None = None
+    recovered_tool_error: bool = False  # generation emitted a recovered undeclared tool or malformed JSON arguments
 
 
 @dataclass(frozen=True)
@@ -199,6 +231,9 @@ class RecordedTokenSequence:
     logprobs: torch.Tensor  # [N] float32, the sampled tokens' recorded logprobs in position order, N = loss_mask.sum()
     media: dict[str, torch.Tensor]  # model inputs: pixel_values [P,D], image_grid_thw [I,3]; empty for text
     routing: torch.Tensor | None = None  # [L-1,layers,top_k] integer expert ids under routing replay, else None
+    sampling_support_ids: torch.Tensor | None = None  # [N,K] long, -1 padded, in kept logprob order
+    # Reuse the selected TQ row's descriptor when a teacher requests its decoded pixels.
+    tq_image_input: dict | None = None
 
 
 def _segment_problem(
@@ -206,11 +241,12 @@ def _segment_problem(
     records: Mapping[str, Mapping[str, Any]],
     max_tokens: int,
     *,
-    require_logprobs: bool = True,
+    require_logprobs: bool,
+    file_record: bool,
 ) -> str | None:
     """The first violated invariant of one exported segment, else None (``tests/helpers/agent_trace.py``)."""
     ids, mask = segment["token_ids"], segment["loss_mask"]
-    probs = segment.get("token_logprobs")
+    probs = segment.get("token_logprobs") if require_logprobs else None
     if require_logprobs:
         if not ids or not isinstance(probs, list) or not (len(ids) == len(mask) == len(probs)):
             return "token, mask and logprob arrays differ in length or are empty"
@@ -218,14 +254,14 @@ def _segment_problem(
         return "token and mask arrays differ in length or are empty"
     if len(ids) > max_tokens:
         return f"{len(ids)} tokens exceed the trainable length {max_tokens}"
-    if any(type(value) is not int or value not in (0, 1) for value in mask):
+    # Only the JSON representation has integer flags and null context logprobs.
+    if file_record and any(type(value) is not int or value not in (0, 1) for value in mask):
         return "loss mask holds a value other than 0 or 1"
     if mask[0]:
         return "the first token is marked sampled; nothing conditions it"
-    if require_logprobs:
-        assert isinstance(probs, list)
+    if probs is not None:
         for prob, keep in zip(probs, mask, strict=True):
-            if not keep and prob is not None:
+            if file_record and not keep and prob is not None:
                 return "a context token owns a logprob"
             if keep and (type(prob) not in (int, float) or not math.isfinite(prob) or prob > 1e-6):
                 return "a sampled token has no finite logprob"
@@ -240,7 +276,7 @@ def _segment_problem(
         stop = offset + len(output)
         if ids[offset:stop] != output or not all(mask[offset:stop]):
             return f"request {request_id} sampled tokens or logprobs differ from the segment"
-        if require_logprobs and (not isinstance(probs, list) or probs[offset:stop] != record["output_logprobs"]):
+        if probs is not None and probs[offset:stop] != record["output_logprobs"]:
             return f"request {request_id} sampled tokens or logprobs differ from the segment"
         end = stop
     if end != len(ids):
@@ -249,7 +285,9 @@ def _segment_problem(
 
 
 def _routing_problem(
-    segment: Mapping[str, Any], records: Mapping[str, Mapping[str, Any]], directory: Path
+    segment: Mapping[str, Any],
+    records: Mapping[str, Mapping[str, Any]],
+    directory: Path | EpisodeData,
 ) -> str | None:
     """The first violated invariant of one segment's routing pieces (module docstring), else None."""
     end, shapes = 0, set()
@@ -257,17 +295,22 @@ def _routing_problem(
     for piece, request_id in itertools.zip_longest(pieces, segment["requests"]):
         if piece is None or request_id is None or piece["request_id"] != request_id:
             return "its routing pieces do not follow its requests"
-        recorded = records[request_id].get("routing") or {}
-        if any(recorded.get(key) != piece[key] for key in ("start", "rows", "sha256")):
-            return f"request {request_id} routing differs from its record"
         if piece["start"] != end:
             return (
                 f"request {request_id} routing starts at {piece['start']}, not where the segment's routing ends ({end})"
             )
-        if not (directory / "routing" / f"{request_id}.npy").is_file():
-            return f"request {request_id} routing was not handed over"
-        end += piece["rows"]
-        shapes.add((recorded["layers"], recorded["top_k"], recorded["dtype"]))
+        if isinstance(directory, EpisodeData):
+            rows, layers, top_k = piece["shape"]
+            shapes.add((layers, top_k, piece["dtype"]))
+            end += rows
+        else:
+            recorded = records[request_id].get("routing") or {}
+            if any(recorded.get(key) != piece[key] for key in ("start", "rows", "sha256")):
+                return f"request {request_id} routing differs from its record"
+            if not (directory / "routing" / f"{request_id}.npy").is_file():
+                return f"request {request_id} routing was not handed over"
+            shapes.add((recorded["layers"], recorded["top_k"], recorded["dtype"]))
+            end += piece["rows"]
     if end != len(segment["token_ids"]) - 1 or len(shapes) > 1:
         return f"its routing covers positions [0, {end}) in {len(shapes)} layouts, not [0, {len(segment['token_ids']) - 1}) in one"
     return None
@@ -278,7 +321,11 @@ def _record_digest(record: Mapping[str, Any]) -> str:
 
 
 def _failed_row(
-    directory: Path, record: Mapping[str, Any], trace: Mapping[str, Any], weight_version: int, max_tokens: int
+    directory: Path | EpisodeData,
+    record: Mapping[str, Any],
+    trace: Mapping[str, Any],
+    weight_version: int,
+    max_tokens: int,
 ) -> RecordedSegment:
     """A refused generation's row: its prompt (``input.json``) plus its sampled tokens and logprobs."""
     output, probs = record["output_token_ids"], record["output_logprobs"]
@@ -286,7 +333,12 @@ def _failed_row(
         type(prob) not in (int, float) or not math.isfinite(prob) or prob > 1e-6 for prob in probs
     ):
         raise IneligibleEpisode(f"failed request {record['request_id']}: a sampled token has no finite logprob")
-    if not (directory / "requests" / record["request_id"] / "input.json").is_file():
+    present = (
+        record["request_id"] in directory.failed_inputs
+        if isinstance(directory, EpisodeData)
+        else (directory / "requests" / record["request_id"] / "input.json").is_file()
+    )
+    if not present:
         raise IneligibleEpisode(f"failed request {record['request_id']}: its input was not handed over")
     tokens = record["prompt_tokens"] + len(output)
     if not record["prompt_tokens"] or tokens > max_tokens:
@@ -294,7 +346,8 @@ def _failed_row(
     return RecordedSegment(
         directory=str(directory),
         index=-1,
-        sha256=_record_digest(record),
+        # Failed TQ requests share the episode index and are selected by request ID.
+        sha256=directory.uri.rsplit("/", 1)[-1] if isinstance(directory, EpisodeData) else _record_digest(record),
         last_request_id=record["request_id"],
         session_id=trace["session_id"],
         segment_id=record["segment_id"],
@@ -344,7 +397,7 @@ class _Recording:
 
 
 def _read_episode(
-    directory: Path,
+    directory: Path | EpisodeData,
     *,
     max_tokens: int,
     weight_version: int | None,
@@ -357,27 +410,27 @@ def _read_episode(
     require_logprobs: bool = True,
     require_model_inputs: bool = True,
     include_failed: bool = True,
-    vision: VisionAdmission | None = None,
+    vision: RecordedVision | None = None,
 ) -> _Recording:
-    trace = json.loads((directory / "trace.json").read_text())
+    trace = (
+        directory.trace if isinstance(directory, EpisodeData) else json.loads((directory / "trace.json").read_text())
+    )
     # Older protocols recorded no session purpose and raw (temperature-1) logprobs: never training rows. The minimal RL
     # export (``serving/rl_export.py``) keeps everything this reads.
     admitted = (*SPAN_TRACE_PROTOCOLS, SPANLESS_TRACE_PROTOCOL, RL_TRACE_PROTOCOL, SPANLESS_RL_TRACE_PROTOCOL)
     if trace.get("protocol") not in admitted:
         raise IneligibleEpisode(f"trace protocol {trace.get('protocol')!r} is not one of {admitted}")
-    if routing and trace.get("routed_experts") is not True:
-        raise IneligibleEpisode("the session recorded no routed experts, which routing replay trains on")
     invalid = vision is not None and trace.get("abort_reason") == INVALID_VISION_TOKENS
     if not invalid and trace.get("abort_reason"):
-        raise AbortedEpisode(f"session ended {trace['state']}: {trace['abort_reason']}")
-    if trace["state"] != "SEALED" and not invalid:
-        raise IneligibleEpisode(f"session ended {trace['state']}")
+        raise AbortedEpisode(
+            f"session ended {trace['state']}: {trace['abort_reason']}", abort_reason=trace["abort_reason"]
+        )
     if require_training_purpose and trace["metadata"].get("purpose") != "training":
-        raise IneligibleEpisode(f"session purpose {trace['metadata'].get('purpose')!r} is not training")
+        raise TrainingContractError(f"session purpose {trace['metadata'].get('purpose')!r} is not training")
     if require_processed_logprobs:
         logprobs_mode = trace["metadata"].get("resource_identity", {}).get("logprobs_mode")
         if logprobs_mode != TRAINING_LOGPROBS_MODE:
-            raise IneligibleEpisode(f"engines recorded {logprobs_mode!r} logprobs, not {TRAINING_LOGPROBS_MODE!r}")
+            raise TrainingContractError(f"engines recorded {logprobs_mode!r} logprobs, not {TRAINING_LOGPROBS_MODE!r}")
     metadata = trace["metadata"]
     recorded_version = metadata.get("weight_version")
     recorded_mode = metadata.get("weight_update_mode")
@@ -415,7 +468,20 @@ def _read_episode(
                 raise OutOfWindowEpisode(f"request {record['request_id']}: {problem}")
         generations.append(record)
 
-    # Versions precede data filtering even for an aborted session. Inspect the original outputs
+    if sampling is not None:
+        for record in generations:
+            problems = sampling.violations(record.get("effective_sampling") or {})
+            if record.get("effective_sampling") is None or problems:
+                raise TrainingContractError(
+                    f"request {record['request_id']} sampled off contract: {problems or 'unrecorded'}"
+                )
+
+    # An ordinary abort may be a filterable failure, but not if its session or sampling evidence is off contract.
+    if trace["state"] != "SEALED" and not invalid:
+        raise IneligibleEpisode(f"session ended {trace['state']}")
+    if routing and trace.get("routed_experts") is not True:
+        raise IneligibleEpisode("the session recorded no routed experts, which routing replay trains on")
+    # Versions and sampling precede data filtering even for an aborted session. Inspect the original outputs
     # before routing can exclude refusals and before attribution can discard entire segments.
     if vision is not None:
         vision.validate_requests(directory, trace)
@@ -424,12 +490,6 @@ def _read_episode(
     untrained_refusal_ids: set[str] = set()
     for record in generations:
         truncated = truncated or is_length_verdict(record.get("finish_reason"))
-        if sampling is not None:
-            problems = sampling.violations(record.get("effective_sampling") or {})
-            if record.get("effective_sampling") is None or problems:
-                raise IneligibleEpisode(
-                    f"request {record['request_id']} sampled off contract: {problems or 'unrecorded'}"
-                )
         if record["status"] == "failed" and routing:
             if record.get("routing") is not None:
                 raise IneligibleEpisode(f"failed request {record['request_id']} unexpectedly carries routing")
@@ -437,23 +497,36 @@ def _read_episode(
         elif record["status"] == "failed" and include_failed:
             assert weight_version is not None
             failed.append(_failed_row(directory, record, trace, weight_version, max_tokens))
-    names = sorted(path.name for path in (directory / "segments").glob("*.json"))
-    if names != [f"{index:06d}.json" for index in range(len(trace["segments"]))]:
-        raise IneligibleEpisode("segment files differ from the trace inventory")
     segments = []
     requests: list[list[str]] = []
+    if isinstance(directory, Path):
+        names = sorted(path.name for path in (directory / "segments").glob("*.json"))
+        if names != [f"{index:06d}.json" for index in range(len(trace["segments"]))]:
+            raise IneligibleEpisode("segment files differ from the trace inventory")
     for index, segment_id in enumerate(trace["segments"]):
-        data = (directory / "segments" / f"{index:06d}.json").read_bytes()
-        segment = json.loads(data)
+        if isinstance(directory, EpisodeData):
+            item = directory.segments[index]
+            segment = item.admission_view()
+            digest = item.digest
+        else:
+            data = (directory / "segments" / f"{index:06d}.json").read_bytes()
+            segment = json.loads(data)
+            digest = hashlib.sha256(data).hexdigest()
         if segment["segment_id"] != segment_id or not segment["requests"]:
             raise IneligibleEpisode(f"segment {index} does not hold segment {segment_id}")
-        problem = _segment_problem(segment, records, max_tokens, require_logprobs=require_logprobs)
+        problem = _segment_problem(
+            segment, records, max_tokens, require_logprobs=require_logprobs, file_record=isinstance(directory, Path)
+        )
         if problem is None and routing:
             problem = _routing_problem(segment, records, directory)
         if problem is not None:
             raise IneligibleEpisode(f"segment {index}: {problem}")
         last = segment["requests"][-1]
-        if require_model_inputs and not (directory / "requests" / last / "input.json").is_file():
+        if (
+            require_model_inputs
+            and isinstance(directory, Path)
+            and not (directory / "requests" / last / "input.json").is_file()
+        ):
             raise IneligibleEpisode(f"segment {index}: its last request's input was not handed over")
         if vision is not None:
             vision.validate_segment(directory, trace, records, index, segment)
@@ -462,7 +535,7 @@ def _read_episode(
             RecordedSegment(
                 directory=str(directory),
                 index=index,
-                sha256=hashlib.sha256(data).hexdigest(),
+                sha256=digest,
                 last_request_id=last,
                 session_id=trace["session_id"],
                 segment_id=segment_id,
@@ -486,19 +559,20 @@ def _read_episode(
         newest_weight_version=newest_ver,
     )
     if not episode.trained_tokens:
-        raise IneligibleEpisode("the episode sampled no tokens")
+        raise EmptyEpisode("the episode sampled no tokens")
     return _Recording(episode, trace, requests)
 
 
 def read_attributed_episode(
-    directory: Path,
+    directory: Path | EpisodeData,
     *,
     weight_version: int,
     sampling: SamplingContract,
     max_tokens: int,
     routing: bool,
     min_weight_version: int | None,
-    vision: VisionAdmission | None,
+    vision: RecordedVision | None,
+    direct: bool = False,
 ) -> tuple[Episode, tuple[ActionSpan, ...]]:
     """Apply attribution to the very same records that passed admission, without a second file pass."""
     recording = _read_episode(
@@ -510,11 +584,23 @@ def read_attributed_episode(
         routing=routing,
         vision=vision,
     )
+    if direct:
+        # An agent can end with an outstanding tool call, or train a sampled refusal. A direct
+        # answer must be the sole completed generation, including in the minimal RL export.
+        trace = recording.trace
+        calls = [record for record in trace["requests"] if record["status"] not in RETRY_MARKERS]
+        if (
+            trace.get("complete") is not True
+            or len(calls) != 1
+            or calls[0]["status"] != "completed"
+            or recording.requests != [[calls[0]["request_id"]]]
+        ):
+            raise IneligibleEpisode("direct training requires one complete request and its segment")
     return recording.episode, _recorded_actions(recording)
 
 
 def read_episode(
-    directory: Path,
+    directory: Path | EpisodeData,
     *,
     weight_version: int,
     sampling: SamplingContract,
@@ -606,6 +692,8 @@ def _root_attribution(trace: Mapping[str, Any]) -> tuple[collections.Counter, li
 
 def _subagent_response_ids(trace: Mapping[str, Any]) -> frozenset[str]:
     """Response ids of the subagents' model calls, from the Harbor trial's ATIF trajectory, if it was kept."""
+    if "subagent_response_ids" in trace:
+        return frozenset(trace["subagent_response_ids"])
     attempt = (trace.get("metadata") or {}).get("attempt_id")
     path = Path(attempt) / "agent" / "trajectory.json" if attempt else None
     if path is None or not path.is_file():
@@ -714,7 +802,7 @@ def _origin_main_map(trace: Mapping[str, Any], generations: list[Mapping[str, An
     attributed = [record for record in generations if record.get("origin") is not None]
     if not attributed:
         agent_key = str(agent or "unrecorded")
-        if agent_key not in _WARNED_FALLBACK_AGENTS:
+        if agent_key != "direct-generate" and agent_key not in _WARNED_FALLBACK_AGENTS:
             _WARNED_FALLBACK_AGENTS.add(agent_key)
             logger.warning(
                 f"agent {agent_key!r} carries no request-level origin attribution; falling back to attributing all "
@@ -809,7 +897,7 @@ def _main_by_request(
     return main_by_request
 
 
-def episode_actions(episode: Episode) -> tuple[ActionSpan, ...]:
+def episode_actions(episode: Episode, *, stored: EpisodeData | None = None) -> tuple[ActionSpan, ...]:
     """The episode's sampled generations in lineage order, each attributed to the root agent's chain or not.
 
     A branch segment (a request that continues a reply its segment has since moved past) holds the history it
@@ -821,6 +909,13 @@ def episode_actions(episode: Episode) -> tuple[ActionSpan, ...]:
     the root chain unless skipped for routing replay. For ``dsh``, a compaction call is matched to its event window within
     ``_EVENT_CLOCK_TOLERANCE_SECONDS``.
     """
+    if stored is None and is_storage_uri(episode.directory):
+        stored = tq_episode.load_episodes([episode.directory])[episode.directory]
+    if stored is not None and stored.uri != episode.directory:
+        raise ValueError("Unexpected episode reference for attribution")
+    if stored is not None:
+        requests = [stored.segments[s.index].meta["requests"] for s in episode.segments if not s.failed]
+        return _recorded_actions(_Recording(episode, stored.trace, requests))
     directory = Path(episode.directory)
     trace = json.loads((directory / "trace.json").read_text())
     requests = [
@@ -853,12 +948,53 @@ def _recorded_actions(recording: _Recording) -> tuple[ActionSpan, ...]:
             len(record["output_token_ids"]),
             main_by_request[record["request_id"]],
             is_length_verdict(record.get("finish_reason")),
+            record.get("finish_reason"),
+            _request_sampled_versions(record),
+            bool(record.get("recovered_tool_error")),
         )
         for record, row, start in lineage
     ]
     if not any(span.main and span.length for span in spans):
-        raise IneligibleEpisode("the root agent's chain sampled no tokens")
+        raise EmptyEpisode("the root agent's chain sampled no tokens")
     return tuple(spans)
+
+
+def _request_sampled_versions(record: Mapping[str, Any]) -> TokenVersionBounds | None:
+    """The versions of every token a request sampled, from its request-local spans; ``None`` when they name none.
+
+    Admission has already refused malformed spans where the update checks versions; spans an unchecked read (fixed
+    weights) carries without committed versions simply give no evidence."""
+    spans = record.get("weight_version_spans")
+    if not isinstance(spans, list):
+        return None
+    try:
+        return span_version_bounds(spans, [(0, len(record["output_token_ids"]))])
+    except ValueError:
+        return None
+
+
+def episode_trained_versions(
+    episode: Episode, spans: tuple[ActionSpan, ...], trained: Episode
+) -> TokenVersionBounds | None:
+    """The versions of the tokens ``trained`` (``root_episode``, optionally ``longest_root_segment``, of ``episode``)
+    feeds the loss: the root agent's generations in the rows it keeps. Subagent generations, copied history and rows
+    selection left out do not count. ``None`` when one of those generations has no versioned spans, or when their
+    token count disagrees with the rows' trained tokens: evidence only, so it never changes what admission decides."""
+    kept = {(segment.index, segment.last_request_id) for segment in trained.segments}
+    parts = []
+    for span in spans:
+        segment = episode.segments[span.row]
+        if not span.main or not span.length or (segment.index, segment.last_request_id) not in kept:
+            continue
+        if span.sampled_versions is None:
+            return None
+        parts.append(span.sampled_versions)
+    bounds = merge_version_bounds(parts)
+    counted = 0 if bounds is None else bounds.tokens
+    if counted != trained.trained_tokens:
+        logger.warning(f"{episode.directory}: trained versions cover {counted} of {trained.trained_tokens} tokens")
+        return None
+    return bounds
 
 
 def root_episode(episode: Episode, spans: tuple[ActionSpan, ...]) -> Episode:
@@ -880,6 +1016,31 @@ def root_episode(episode: Episode, spans: tuple[ActionSpan, ...]) -> Episode:
                 )
             )
     return replace(episode, segments=tuple(segments), truncated=any(span.main and span.truncated for span in spans))
+
+
+def exclude_recovered_tool_errors(original: Episode, spans: tuple[ActionSpan, ...], trained: Episode) -> Episode:
+    """Exclude recovered malformed/undeclared tool-call turns across an episode's trained segments when the episode
+    wins (positive advantage), dropping any segment left with no clean root action and matching spans by original
+    segment identity ``(index, last_request_id)``."""
+    by_seg_key: dict[tuple[int, str], list[ActionSpan]] = collections.defaultdict(list)
+    for span in spans:
+        if span.main and span.length:
+            orig_seg = original.segments[span.row]
+            by_seg_key[orig_seg.index, orig_seg.last_request_id].append(span)
+    segments = []
+    changed = False
+    for segment in trained.segments:
+        row_spans = by_seg_key.get((segment.index, segment.last_request_id), ())
+        bad_spans = [s for s in row_spans if s.recovered_tool_error]
+        if not bad_spans:
+            segments.append(segment)
+            continue
+        changed = True
+        clean_tokens = sum(s.length for s in row_spans if not s.recovered_tool_error)
+        if clean_tokens > 0:
+            merged = tuple(sorted({*segment.excluded_spans, *((s.start, s.length) for s in bad_spans)}))
+            segments.append(replace(segment, trained_tokens=clean_tokens, excluded_spans=merged))
+    return replace(trained, segments=tuple(segments)) if changed else trained
 
 
 def longest_root_segment(episode: Episode) -> Episode:
@@ -1030,7 +1191,7 @@ class SegmentImage:
     sha256: str  # the recorded digest of those decoded bytes
 
 
-def segment_images(segment: RecordedSegment) -> list[SegmentImage]:
+def segment_images(segment: RecordedSegment, *, sequence: RecordedTokenSequence | None = None) -> list[SegmentImage]:
     """The images a row's last request rendered, in prompt order, for a scorer that re-processes them.
 
     Placeholder runs come from the request's ``features`` and pixels from its recorded ``media`` occurrences
@@ -1040,9 +1201,12 @@ def segment_images(segment: RecordedSegment) -> list[SegmentImage]:
 
     import numpy as np
 
-    directory = Path(segment.directory)
-    read = trajectory_reader(directory)
-    prepared = json.loads((directory / "requests" / segment.last_request_id / "input.json").read_text())
+    directory = segment.directory
+    if is_storage_uri(directory):
+        prepared = (sequence or load_segment(segment)).tq_image_input
+        assert prepared is not None
+    else:
+        prepared = json.loads((Path(directory) / "requests" / segment.last_request_id / "input.json").read_text())
     placeholders = (prepared.get("features") or {}).get("mm_placeholders") or {}
     if set(placeholders) - {"image"}:
         raise ValueError(
@@ -1057,27 +1221,53 @@ def segment_images(segment: RecordedSegment) -> list[SegmentImage]:
         raise ValueError(
             f"{directory} segment {segment.index}: {len(media)} recorded images for {len(spans)} placeholders"
         )
+    if not spans:
+        return []
+    refs = [item["artifacts"]["decoded"] for item in media]
+    if is_storage_uri(directory):
+        from cosmos_framework.posttrain.storage import StorageUri
+
+        payloads = tq_episode.decoded_images(StorageUri.parse(directory).namespace, refs)
+    else:
+        read = trajectory_reader(Path(directory))
+        payloads = (read(ref["path"]) for ref in refs)
     images = []
-    for span, item in zip(spans, media, strict=True):
-        decoded = item["artifacts"]["decoded"]
-        data = read(decoded["path"])
-        if hashlib.sha256(data).hexdigest() != decoded["sha256"]:
-            raise ValueError(f"{directory}: decoded image {decoded['path']} changed after it was recorded")
+    for span, decoded, data in zip(spans, refs, payloads, strict=True):
+        if len(data) != decoded.get("size", len(data)) or hashlib.sha256(data).hexdigest() != decoded["sha256"]:
+            raise ValueError(f"{directory}: decoded image {decoded['sha256']} changed after it was recorded")
         pixels = np.load(io.BytesIO(data), allow_pickle=False)
         images.append(SegmentImage(int(span["offset"]), int(span["length"]), pixels, decoded["sha256"]))
     return images
 
 
-def _failed_recording(directory: Path, segment: RecordedSegment, prompt: list[int]) -> tuple[list, list, list]:
-    """A failed generation's tokens, unshifted mask and logprobs, from its admitted request record."""
-    trace = json.loads((directory / "trace.json").read_text())
+def _failed_recording(
+    directory: Path | EpisodeData,
+    segment: RecordedSegment,
+    prompt: list[int],
+) -> tuple[list, list, list, dict]:
+    """Return tokens, the unshifted mask, logprobs and the admitted request for support replay."""
+    trace = (
+        directory.trace if isinstance(directory, EpisodeData) else json.loads((directory / "trace.json").read_text())
+    )
     record = next((r for r in trace["requests"] if r["request_id"] == segment.last_request_id), None)
-    if record is None or _record_digest(record) != segment.sha256:
+    if record is None or (isinstance(directory, Path) and _record_digest(record) != segment.sha256):
         raise ValueError(f"{directory} failed request {segment.last_request_id} changed after admission")
     if len(prompt) != record["prompt_tokens"]:
         raise ValueError(f"{directory} failed request {segment.last_request_id}: its input is not the prompt it ran on")
     output = record["output_token_ids"]
-    return prompt + output, [0] * len(prompt) + [1] * len(output), [None] * len(prompt) + record["output_logprobs"]
+    return (
+        prompt + output,
+        [0] * len(prompt) + [1] * len(output),
+        [None] * len(prompt) + record["output_logprobs"],
+        record,
+    )
+
+
+def _verified_routing_bytes(directory: Path, piece: Mapping[str, Any]) -> bytes:
+    data = (directory / "routing" / f"{piece['request_id']}.npy").read_bytes()
+    if hashlib.sha256(data).hexdigest() != piece["sha256"]:
+        raise ValueError(f"{directory} routing of request {piece['request_id']} changed after admission")
+    return data
 
 
 def _load_routing(directory: Path, recorded: Mapping[str, Any], length: int) -> torch.Tensor:
@@ -1085,11 +1275,14 @@ def _load_routing(directory: Path, recorded: Mapping[str, Any], length: int) -> 
     import numpy as np
     import torch
 
+    from cosmos_framework.posttrain.data.packer.first_routes import read_first
+
+    parallel = read_first(directory, recorded, length, _verified_routing_bytes)
+    if parallel is not None:
+        return parallel
     arrays = []
     for piece in recorded.get("routing") or []:
-        data = (directory / "routing" / f"{piece['request_id']}.npy").read_bytes()
-        if hashlib.sha256(data).hexdigest() != piece["sha256"]:
-            raise ValueError(f"{directory} routing of request {piece['request_id']} changed after admission")
+        data = _verified_routing_bytes(directory, piece)
         arrays.append(np.load(io.BytesIO(data), allow_pickle=False))
     if not arrays or sum(len(array) for array in arrays) != length - 1:
         raise ValueError(
@@ -1098,14 +1291,117 @@ def _load_routing(directory: Path, recorded: Mapping[str, Any], length: int) -> 
     return torch.from_numpy(np.concatenate(arrays))  # [L-1,layers,top_k]
 
 
+def _sampling_support(data: Any, ids: list[int] | torch.Tensor, mask: list[int] | torch.Tensor) -> torch.Tensor:
+    """Decode one nonempty set of unique candidate IDs per sampled token."""
+    import numpy as np
+    import torch
+
+    if not isinstance(data, dict):
+        raise TrainingContractError("sampling support must contain ids and offsets")
+    flat = np.asarray(data.get("ids"))
+    offsets = np.asarray(data.get("offsets"))
+    targets = np.asarray(ids)[np.asarray(mask, dtype=bool)]
+    if flat.ndim != 1 or flat.dtype.kind != "i" or offsets.dtype.kind != "i" or offsets.shape != (len(targets) + 1,):
+        raise TrainingContractError("invalid sampling support arrays")
+    lengths = np.diff(offsets)
+    if offsets[0] != 0 or offsets[-1] != flat.size or (lengths <= 0).any() or (flat < 0).any():
+        raise TrainingContractError("invalid sampling support boundaries or IDs")
+    rows = np.repeat(np.arange(len(lengths)), lengths)
+    padded = np.full((len(lengths), lengths.max()), -1, dtype=np.int64)
+    padded[rows, np.arange(flat.size) - offsets[rows]] = flat
+    if not (padded == targets[:, None]).any(axis=1).all():
+        raise TrainingContractError("sampled token missing from its support")
+    ordered = np.sort(padded, axis=1)
+    if ((ordered[:, 1:] == ordered[:, :-1]) & (ordered[:, 1:] >= 0)).any():
+        raise TrainingContractError("duplicate sampling support IDs")
+    return torch.from_numpy(padded)
+
+
+def _load_tq_segment(segment: RecordedSegment, *, routing: bool, require_model_inputs: bool) -> RecordedTokenSequence:
+    """Read only this row and its referenced fields. No path, ATIF or whole-episode lookup on the normal path."""
+    import torch
+
+    from cosmos_framework.posttrain.storage import StorageUri
+
+    address = StorageUri.parse(segment.directory)
+    if segment.failed:
+        if routing:
+            raise ValueError("Cannot replay a refused generation with no routing")
+        source = tq_episode.load_failed_inputs(address)
+        if source.trace["session_id"] != segment.session_id:
+            raise ValueError("Unexpected TQ session")
+        inp = source.failed_inputs[segment.last_request_id]
+        prompt_len = len(inp["token_ids"])
+        ids, mask, probs, recorded = _failed_recording(source, segment, inp["token_ids"])
+        tokens = torch.tensor(ids, dtype=torch.long)
+        selected = torch.tensor(mask, dtype=torch.bool)
+        logprobs = torch.tensor([p if p is not None else 0.0 for p in probs], dtype=torch.float64)
+        features, pieces = inp.get("features") or {}, []
+        occurrences = inp.get("media") or []
+    else:
+        row = tq_episode.load_row(address, segment.session_id, segment.index, segment.sha256)
+        if row.meta["segment_id"] != segment.segment_id or row.meta["requests"][-1] != segment.last_request_id:
+            raise ValueError("Mismatched TQ segment")
+        recorded = row.meta
+        tokens, selected, logprobs = row.ids, row.mask, row.logprobs
+        prompt_len = row.prompt_length
+        features, pieces = row.features, recorded.get("routing") or []
+        occurrences = row.media
+    if len(tokens) != segment.tokens:
+        raise ValueError("TQ segment length changed after admission")
+    routed, media = tq_episode.training_inputs(
+        address.namespace,
+        segment.session_id,
+        pieces if routing else [],
+        features if require_model_inputs else {},
+    )
+    if routing and (routed is None or routed.ndim != 3 or len(routed) != len(tokens) - 1):
+        raise ValueError("Incomplete TQ routing")
+    if require_model_inputs:
+        spans = (features.get("mm_placeholders") or {}).get("image", [])
+        if len(spans) != len(media.get("image_grid_thw", ())):
+            raise ValueError("TQ image placeholder count differs from the input")
+        for span in spans:
+            start, length = span["offset"], span["length"]
+            if start < 0 or length <= 0 or start + length > prompt_len or selected[start : start + length].any():
+                raise ValueError("Invalid TQ image placeholder")
+    support = None
+    if "sampling_support_ids" in recorded:
+        support = _sampling_support(recorded["sampling_support_ids"], tokens, selected)
+    if segment.excluded_spans:
+        sampled = selected
+        selected = sampled.clone()
+        for start, length in segment.excluded_spans:
+            if not 0 < start < start + length <= len(selected) or not selected[start : start + length].all():
+                raise ValueError("Invalid excluded TQ action")
+            selected[start : start + length] = False
+        if support is not None:
+            # Each support row belongs to one originally sampled position.
+            support = support[selected[sampled]]
+    if int(selected.sum()) != segment.trained_tokens:
+        raise ValueError("TQ masked token count changed after admission")
+    return RecordedTokenSequence(
+        sampling_support_ids=support,
+        token_ids=tokens,
+        loss_mask=selected,
+        logprobs=logprobs[selected].to(torch.float32),
+        media=media,
+        routing=routed,
+        tq_image_input={"features": features, "media": occurrences},
+    )
+
+
 def load_segment(
     segment: RecordedSegment, *, routing: bool = False, require_model_inputs: bool = True
 ) -> RecordedTokenSequence:
-    """Materialize a row on the training rank, refusing bytes other than the admitted ones; ``routing``: with the
-    recorded routing (``RecordedTokenSequence.routing``). With ``require_model_inputs=False``, only recorded
-    tokens/masks are loaded and checked against the pinned segment digest; callers must reject multimodal traces."""
+    """Materialize the admitted file or immutable TQ row, optionally with recorded routing.
+
+    Callers using ``require_model_inputs=False`` must reject multimodal traces.
+    """
     import torch
 
+    if is_storage_uri(segment.directory):
+        return _load_tq_segment(segment, routing=routing, require_model_inputs=require_model_inputs)
     directory = Path(segment.directory)
     prepared = None
     prompt: list[int] | None = None
@@ -1117,7 +1413,7 @@ def load_segment(
         if routing:
             raise ValueError(f"{directory} refused request {segment.last_request_id} has no routing to replay")
         assert prompt is not None
-        ids, mask, probs = _failed_recording(directory, segment, prompt)
+        ids, mask, probs, recorded = _failed_recording(directory, segment, prompt)
     else:
         data = (directory / "segments" / f"{segment.index:06d}.json").read_bytes()
         if hashlib.sha256(data).hexdigest() != segment.sha256:
@@ -1127,7 +1423,10 @@ def load_segment(
             raise ValueError(f"{directory} segment {segment.index} is not segment {segment.segment_id}")
         ids, mask, probs = recorded["token_ids"], recorded["loss_mask"], recorded.get("token_logprobs")
         if routing:
-            routed = _load_routing(directory, recorded, len(ids))
+            from cosmos_framework.posttrain.integrations.framework_trainer.performance import phase
+
+            with phase("r3_read"):
+                routed = _load_routing(directory, recorded, len(ids))
     if len(ids) != segment.tokens or any(type(token) is not int or token < 0 for token in ids):
         raise ValueError(f"{directory} segment {segment.index}: invalid token IDs or token count")
     if len(mask) != len(ids) or any(type(value) is not int or value not in (0, 1) for value in mask):
@@ -1152,6 +1451,11 @@ def load_segment(
             for span in spans
         ):
             raise ValueError(f"{directory} segment {segment.index}: an image placeholder leaves the prompt context")
+    # CSR rows refer to sampled positions before root-agent exclusions.
+    support = None
+    if "sampling_support_ids" in recorded:
+        support = _sampling_support(recorded["sampling_support_ids"], ids, mask)
+        sampled = torch.tensor(mask, dtype=torch.bool)
     for start, length in segment.excluded_spans:
         stop = start + length
         if not 0 < start < stop <= len(mask) or not all(mask[start:stop]):
@@ -1171,7 +1475,10 @@ def load_segment(
             kept_probs = []
         else:
             kept_probs = raw_kept
+    if support is not None and segment.excluded_spans:
+        support = support[torch.tensor(mask, dtype=torch.bool)[sampled]]
     return RecordedTokenSequence(
+        sampling_support_ids=support,
         token_ids=torch.tensor(ids, dtype=torch.long),
         loss_mask=torch.tensor(mask, dtype=torch.bool),
         logprobs=torch.tensor(kept_probs, dtype=torch.float32),
@@ -1222,8 +1529,15 @@ def read_sft_episode(
     directory: Path,
     *,
     sampling: SamplingContract | None = None,
+    sft_root: Path | None = None,
 ) -> SFTEpisode:
     """Read one ``posttrain.agent-trace.sft.v1`` trajectory for pure messages+tools SFT."""
+    if sft_root is None and directory.parent.name == "sft_trajectories":
+        sft_root = collection_sft_root(directory.parent.parent)
+    if any(
+        path.is_symlink() for path in (directory.parent, directory, directory / "trace.json", directory / "segments")
+    ):
+        raise IneligibleEpisode("SFT paths must not contain symbolic links")
     trace = json.loads((directory / "trace.json").read_text())
     if trace.get("protocol") != SFT_TRACE_PROTOCOL:
         raise IneligibleEpisode(f"unsupported SFT trace protocol {trace.get('protocol')!r}")
@@ -1254,12 +1568,22 @@ def read_sft_episode(
         raise IneligibleEpisode("segment files differ from the trace inventory")
 
     segments: list[SFTSegment] = []
+    last = {r["segment_id"]: r for r in records.values() if r["status"] == "completed"}
+    verified_images: dict[Path, int] = {}
     for index, segment_id in enumerate(trace["segments"]):
         seg_path = directory / "segments" / f"{index:06d}.json"
+        if seg_path.is_symlink():
+            raise IneligibleEpisode(f"SFT segment is a symbolic link: {seg_path}")
         raw_bytes = seg_path.read_bytes()
         seg = json.loads(raw_bytes)
         try:
-            validate_sft_segment_payload(seg, str(seg_path))
+            validate_sft_segment_payload(
+                seg,
+                str(seg_path),
+                last_request=last.get(segment_id, {}),
+                sft_root=sft_root,
+                verified_images=verified_images,
+            )
         except ValueError as err:
             raise IneligibleEpisode(str(err)) from err
         if seg["segment_id"] != segment_id:
@@ -1287,7 +1611,7 @@ def read_sft_episode(
             )
         )
     if sum(s.output_tokens for s in segments) <= 0:
-        raise IneligibleEpisode("the episode sampled no tokens")
+        raise EmptyEpisode("the episode sampled no tokens")
     return SFTEpisode(
         directory=str(directory), session_id=trace["session_id"], segments=tuple(segments), truncated=truncated
     )
@@ -1311,5 +1635,5 @@ def root_sft_segments(episode: SFTEpisode) -> tuple[SFTSegment, ...]:
             kept_segments.append(seg)
 
     if not kept_segments:
-        raise IneligibleEpisode("the root agent's chain sampled no tokens")
+        raise EmptyEpisode("the root agent's chain sampled no tokens")
     return tuple(kept_segments)

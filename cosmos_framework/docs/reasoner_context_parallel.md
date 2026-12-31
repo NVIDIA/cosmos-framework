@@ -151,7 +151,7 @@ With compilation enabled, decoder attention exchanges shards via
 the same traceable DTensor redistribution used by VFM CP; the eager path retains
 its existing custom-autograd all-to-all. Validate CP=2/4 GPU loss parity and
 collective ordering before relying on a new compiled training recipe.
-The shared decoder also supports CP8 and CP16 for text GRPO. Query heads must divide evenly across ranks.
+The shared decoder also supports CP8 and CP16 for text GRPO, and CP up to 64. Query heads must divide evenly across ranks.
 When a group has more ranks than KV heads, the exchange repeats each KV head across its contiguous group
 of query heads. Autograd sums those contributions in backward. A CP group that already divides the KV
 head count uses the original exchange directly.

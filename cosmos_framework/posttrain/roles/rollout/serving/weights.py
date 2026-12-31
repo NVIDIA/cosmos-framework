@@ -103,11 +103,15 @@ class PackedStaging:
         import torch
         from torch.multiprocessing.reductions import reduce_tensor
 
+        from cosmos_framework.posttrain.utils.residency import classic_cuda_segments
+
         if capacity <= 0:
             raise ValueError("packed staging needs a positive capacity")
         if self.buffer is None or self.buffer.numel() < capacity:
             self.release()
-            self.buffer = torch.empty(capacity, dtype=torch.uint8, device="cuda")  # [capacity]
+            # An exported expandable segment cannot be freed on GB200 (see classic_cuda_segments).
+            with classic_cuda_segments():
+                self.buffer = torch.empty(capacity, dtype=torch.uint8, device="cuda")  # [capacity]
         self.ipc_args = reduce_tensor(self.buffer)[1]
 
     def pack(self, state: dict[str, torch.Tensor]) -> PackedBucket:
@@ -238,6 +242,8 @@ class ProxyWeightClient:
         )
         self.replica = replica
         self.timeout, self.drain_timeout = self.request_timeouts(proxy)
+        self.negotiate_timeout = self.negotiate_request_timeout(proxy)
+        self._initial_publication = True
         self.fence: str | None = None
         self.plan: list | None = None
 
@@ -253,15 +259,44 @@ class ProxyWeightClient:
             return limit, limit
         return 2 * setting["update_timeout"] + 4 * control, setting["request_timeout"] + 2 * control
 
+    @staticmethod
+    def negotiate_request_timeout(proxy: Mapping[str, Any]) -> float:
+        """One-shot initial TP-shard planning runs before live sessions exist and uses ``update_timeout``."""
+        setting = {key: proxy.get(key, getattr(ServingConfig, key)) for key in _PUBLICATION_TIMEOUTS}
+        return max(
+            ProxyWeightClient.request_timeouts(proxy)[0],
+            setting["update_timeout"] + setting["control_timeout"],
+        )
+
+    @staticmethod
+    def routed_fanout_setup_timeout(proxy: Mapping[str, Any]) -> float:
+        """Ray-hop timeout for setup, negotiation, and finish fan-out calls on ``RoutedWeightPeerClient``.
+
+        Exceeds ``negotiate_request_timeout(proxy)`` by one ``control_timeout`` so the trainer->rollout
+        Ray hop never cuts off a valid rollout->proxy negotiation, initial ``set_bucket_plan``
+        (``start(initialize=True)``), or ``finish`` before the proxy answers.
+        """
+        setting = {key: proxy.get(key, getattr(ServingConfig, key)) for key in _PUBLICATION_TIMEOUTS}
+        return max(
+            ProxyWeightClient.request_timeouts(proxy)[0],
+            ProxyWeightClient.negotiate_request_timeout(proxy),
+        ) + float(setting["control_timeout"])
+
     def close(self) -> None:
         self.client.close()
 
     def call(self, path: str, **body: Any) -> Any:
-        response = self.client.post(
-            path, json={"fence": self.fence, **body}, timeout=self.drain_timeout if path == "suspend" else self.timeout
+        uses_initial_budget = path.endswith("/negotiate") or (
+            self._initial_publication and (path.endswith("/start") or path.endswith("/finish"))
         )
+        timeout = (
+            self.drain_timeout if path == "suspend" else self.negotiate_timeout if uses_initial_budget else self.timeout
+        )
+        response = self.client.post(path, json={"fence": self.fence, **body}, timeout=timeout)
         if response.is_error:
             raise RuntimeError(f"proxy weight {path} failed ({response.status_code}): {response.text[:2048]}")
+        if path.endswith("/ready"):
+            self._initial_publication = False
         return response.json()
 
     def command(self, action: str, **body: Any) -> Any:
@@ -302,6 +337,7 @@ class EngineControl:
         control_timeout: float = ServingConfig.control_timeout,
         update_timeout: float = ServingConfig.update_timeout,
         reloads_draft: bool = False,
+        draft_unloaded: bool = False,
     ) -> None:
         self.url = url.rstrip("/")
         self.tensor_parallel_size: int = tensor_parallel_size
@@ -314,6 +350,10 @@ class EngineControl:
         # Set by a level-2 sleep of such an engine, which discards the draft's weights with the target's; cleared
         # only by a successful draft reload, so a weight stream cannot start before the draft is restored.
         self._draft_reload_pending = False
+        # The engine was built with ``load_format=dummy`` (``ServingConfig.speculative_draft_unloaded``): its draft
+        # holds random weights until it is read from its checkpoint, by the first weights wake or, on an engine
+        # that never slept, before the first weight stream.
+        self._draft_unloaded = draft_unloaded and reloads_draft
         # Set by ``start``: whether every worker asked to re-bind routed-experts capture at ``finish``.
         self._rebind_routed_experts = False
         self._reload_start_s: float | None = None
@@ -363,6 +403,8 @@ class EngineControl:
     def start(self, initialize: bool, fence: str, witness: dict | None) -> None:
         if self._draft_reload_pending:
             raise RuntimeError(f"engine {self.url} must wake its weights and reload its draft before a weight stream")
+        if self._draft_unloaded:
+            self._reload_draft()
         if initialize:
             self.weights.init_weight_transfer_engine({"packed": True})
         captures = self.rpc("posttrain_capture_loads", args=(fence, witness))
@@ -496,15 +538,29 @@ class EngineControl:
         arms the reload.
         """
         self._call("POST", "/wake_up", params={"tags": list(tags)} if tags else None)
-        if not self._draft_reload_pending or (tags and "weights" not in tags):
+        if not (self._draft_reload_pending or self._draft_unloaded) or (tags and "weights" not in tags):
             return
+        self._reload_draft()
+
+    def _reload_draft(self) -> None:
+        """Restore the speculative draft on every tensor-parallel worker (weights resident): from the worker's
+        host copy, or from the draft's checkpoint where a worker has none yet (its first reload)."""
         # A weight load, so it shares the update timeout that bounds the publication's client calls.
+        started = time.perf_counter()
         loaded = self.rpc("posttrain_reload_draft", timeout=self.update_timeout)
         if len(loaded) != self.tensor_parallel_size or len(set(loaded)) != 1:
             raise RuntimeError(
                 f"engine {self.url} reloaded different speculative draft tensor counts per worker: {loaded}"
             )
+        logger.info(
+            "engine %s reloaded its speculative draft on %d workers (%d tensors each) in %.3f s",
+            self.url,
+            len(loaded),
+            loaded[0],
+            time.perf_counter() - started,
+        )
         self._draft_reload_pending = False
+        self._draft_unloaded = False
 
     def reset_prefix_cache(self) -> None:
         """Drop KV blocks computed under the previous weights; refused while requests still run."""

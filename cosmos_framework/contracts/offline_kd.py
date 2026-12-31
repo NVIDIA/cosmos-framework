@@ -15,7 +15,8 @@ from typing import Any
 #: dpl.teacher_cache/2.2: columns and tail draws per row (Megatron ``K22`` / ``M22``).
 CACHE_TOP_K, CACHE_DRAWS = 64, 4
 TAIL_MODES = ("bucket", "sampled", "data_draw", "drop")
-#: Megatron ``kd_recipe.RECIPE`` (the ``OfflineKDConfig`` defaults) and the settings a resume compares (``RESUME_FIELDS``).
+#: Megatron ``kd_recipe.RECIPE`` (the ``OfflineKDConfig`` defaults) and the settings a resume compares
+#: (``RESUME_FIELDS``; ``resume_changes`` also compares the teacher identifier, which Megatron does not).
 RECIPE = {"alpha": 0.8, "top_k": CACHE_TOP_K, "temperature": 1.0, "tail": "sampled", "tail_samples": CACHE_DRAWS}
 RECIPE_TEXT = ", ".join(f"{name} {value}" for name, value in RECIPE.items()) + ", y not in the exact set"
 RESUME_FIELDS = ("alpha", "top_k", "temperature", "tail", "tail_samples", "exact_y", "data_draw_calibration")
@@ -176,14 +177,17 @@ def calibration_table(path: str | None) -> dict[str, list[float]] | str:
 
 def resume_changes(saved: dict[str, Any] | None, now: dict[str, Any]) -> list[str]:
     """Megatron ``kd_recipe.resume_changes`` for a KD run: the settings that differ from the checkpoint's ``saved``
-    (None = trained without KD); a field the checkpoint lacks is not compared."""
+    (None = trained without KD); a field the checkpoint lacks is not compared. Beyond Megatron's check 5, the teacher's
+    content identifier (``teacher``, saved by ``callbacks.offline_kd_metrics``) is compared when both carry one."""
     if saved is None:
         return ["KD off in the checkpoint's run, on now"]
     out = []
-    for name in RESUME_FIELDS:
+    for name in (*RESUME_FIELDS, "teacher"):
         if name == "tail_samples" and not saved.get("tail") == "sampled" == now["tail"]:
             continue
-        old, new = saved.get(name), now[name]
-        if old is not None and not (abs(float(old) - new) <= 1e-12 if isinstance(new, float) else old == new):
+        old, new = saved.get(name), (now.get(name) if name == "teacher" else now[name])
+        if old is None or new is None:
+            continue
+        if not (abs(float(old) - new) <= 1e-12 if isinstance(new, float) else old == new):
             out.append(f"{name} {old} -> {new}")
     return out

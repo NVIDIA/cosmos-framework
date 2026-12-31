@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-"""Rank-zero checkpoint work coordination and its single async slot."""
+"""Checkpoint work coordination with one async slot per participating rank."""
 
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -12,6 +13,13 @@ from typing import Any
 # Python threads otherwise only print them and training could continue after losing a checkpoint.
 _write_thread: threading.Thread | None = None
 _write_error: BaseException | None = None
+_JOIN_POLL_SECONDS = 0.25
+_peers_done = threading.Event()
+
+
+def remote_writers_finished() -> bool:
+    """Whether the drain has confirmed that no nonzero rank can still send a receipt."""
+    return _peers_done.is_set()
 
 
 def _rank() -> int:
@@ -34,7 +42,7 @@ def run_rank0_converged(action: Callable[[], None], context: str) -> None:
 
 
 def join_pending_rank0() -> None:
-    """Join the rank-zero worker and re-raise its recorded failure."""
+    """Join only this process's slot. Distributed callers must use `wait_for_pending`."""
     global _write_error, _write_thread
 
     if _write_thread is not None:
@@ -60,25 +68,71 @@ def start_background_write(
     args: tuple[Any, ...],
     *,
     context: str,
+    active: bool | None = None,
 ) -> None:
-    """Start the rank-zero worker and converge fallible ``Thread.start`` calls."""
+    """Start workers on selected ranks (default rank zero) only after every launch succeeds."""
     global _write_thread
 
-    launch_error: BaseException | None = None
-    if _rank() == 0:
-        try:
-            thread = threading.Thread(target=_background_write, args=(target, args), daemon=False)
-            thread.start()
-            # Publish the slot only after a successful start; finalize must never join an unstarted thread.
-            _write_thread = thread
-        except BaseException as error:  # noqa: BLE001 -- every rank must exit together
-            _write_thread = None
-            launch_error = error
     from cosmos_framework.posttrain.utils.dist import raise_if_any_rank_failed
 
-    raise_if_any_rank_failed(launch_error, context)
+    # A leader must not upload or wait for receipts until all its peers have a live thread.
+    ready = threading.Event()
+    proceed = False
+
+    def run_when_ready() -> None:
+        ready.wait()
+        if proceed:
+            _background_write(target, args)
+
+    launch_error: BaseException | None = None
+    started: threading.Thread | None = None
+    if active is None:
+        active = _rank() == 0
+    if _write_thread is not None:
+        launch_error = RuntimeError("previous checkpoint worker has not been joined")
+    elif active:
+        try:
+            thread = threading.Thread(target=run_when_ready, daemon=False)
+            thread.start()
+            # Publish the slot only after a successful start; finalize must never join an unstarted thread.
+            started = thread
+        except BaseException as error:  # noqa: BLE001 -- every rank must exit together
+            launch_error = error
+
+    try:
+        raise_if_any_rank_failed(launch_error, context)
+        _write_thread = started
+        _peers_done.clear()
+        proceed = True
+    finally:
+        ready.set()
+        if started is not None and not proceed:
+            started.join()
 
 
-def wait_for_pending() -> None:
-    """Collectively join the rank-zero worker and propagate its failure."""
-    run_rank0_converged(join_pending_rank0, "checkpoint finalization")
+def wait_for_pending(context: str = "checkpoint finalization") -> None:
+    """Drain every async slot without leaving peers inside one collective for the entire upload."""
+    from cosmos_framework.posttrain.utils.dist import (
+        collective_device,
+        rank_max_count,
+        run_rank_converged,
+        world_size_or_1,
+    )
+
+    # Only main threads vote. Sleep on all ranks so an idle peer never spins inside NCCL
+    # while another rank waits on an upload that can outlast the process-group timeout.
+    if world_size_or_1() > 1:
+        # Remote workers report before exiting. Once only the coordinator remains, it can
+        # distinguish a lost store acknowledgement from a slow upload without a fixed deadline.
+        coordinator, remote = 1, 2
+        active = coordinator if _rank() == 0 else remote
+        device = collective_device()
+        while True:
+            running = _write_thread is not None and _write_thread.is_alive()
+            state = rank_max_count(active if running else 0, device)
+            if not state:
+                break
+            if state == coordinator:
+                _peers_done.set()
+            time.sleep(_JOIN_POLL_SECONDS)
+    run_rank_converged(join_pending_rank0, context)

@@ -14,6 +14,7 @@ from loguru import logger as log
 
 from cosmos_framework.data.sequence_packing import PackedSequence
 from cosmos_framework.runtime.manifests.interactive.mot import ARMemoryState
+from cosmos_framework.runtime.profiling.flops.omni_mot_inference import active_generation_flop_stats
 
 NUM_CUDA_GRAPH_WARMUP_FORWARDS: int = 2
 
@@ -173,6 +174,9 @@ class _CoarseCUDAGraphRunner:
 
     def replay(self, packed_seq: PackedSequence, frame_idx: int) -> dict[str, Any]:
         """Update static inputs and replay the captured forward."""
+        stats = active_generation_flop_stats()
+        if stats is not None:
+            stats.mark_unsupported("cuda_graph", "a replayed CUDA graph forward does not pass through denoise")
         _copy_static_inputs_(self.static_pack, packed_seq)
         self.memory.prepare_for_coarse_cuda_graph_replay(frame_idx)
         self.graph.replay()

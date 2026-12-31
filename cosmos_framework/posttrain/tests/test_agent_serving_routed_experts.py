@@ -49,6 +49,9 @@ def _start(monkeypatch: pytest.MonkeyPatch, root: Path, **runtime: object) -> tu
 
     monkeypatch.setattr(patch_vllm, "apply_patch", lambda **_: None)
     monkeypatch.setattr(processes.subprocess, "Popen", launch)
+    # The simulated two-engine node has its own network and CPU allocation.
+    monkeypatch.setattr(processes, "interface_ipv4", lambda _: "127.0.0.1")
+    monkeypatch.setattr(processes.os, "sched_getaffinity", lambda _: {0, 1, 2, 3}, raising=False)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
     monkeypatch.setenv("TMPDIR", str(root / "tmp"))
     with pytest.raises(RuntimeError, match="exited during startup"):

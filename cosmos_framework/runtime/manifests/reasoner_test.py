@@ -12,6 +12,7 @@ import torch.nn as nn
 import yaml
 from omegaconf import OmegaConf
 
+from cosmos_framework.configs.base.defaults.parallelism import ParallelismConfig
 from cosmos_framework.configs.base.defaults.reasoner_policy import PolicyConfig, VLMModelConfig
 from cosmos_framework.configs.base.defaults.sound_understanding import SoundUnderstandingConfig
 from cosmos_framework.configs.core.config import CheckpointConfig
@@ -145,6 +146,54 @@ def test_constructor_attaches_audio_to_raw_reasoner_and_derives_hidden_size(
     assert patch_calls == [(raw_model, 24, "nemotron_siglip2", None)]
 
 
+class _MeshBuilt(Exception):
+    """Stops ``_init_vlm`` once it has chosen the mesh degrees."""
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize(
+    ("saved_degrees", "expected"),
+    [({}, (-1, 1)), ({"expert_data_parallel_shard_degree": 2, "expert_data_parallel_replicate_degree": 2}, (2, 2))],
+    ids=["saved_before_the_fields", "explicit"],
+)
+def test_saved_parallelism_without_expert_degrees_builds_the_mesh(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, saved_degrees: dict[str, int], expected: tuple[int, int]
+) -> None:
+    """A struct config saved before the expert data-parallel degrees existed falls back to their defaults."""
+    saved = to_dict(ParallelismConfig())
+    for key in ("expert_data_parallel_shard_degree", "expert_data_parallel_replicate_degree"):
+        del saved[key]
+    parallelism = OmegaConf.create({**saved, **saved_degrees})
+    OmegaConf.set_struct(parallelism, True)
+    config = VLMModelConfig(policy=PolicyConfig())
+    config.policy.backbone.model_name = str(tmp_path)
+    monkeypatch.setattr(config, "parallelism", parallelism)
+    monkeypatch.setattr(reasoner_manifest, "build_hf_model", lambda **kwargs: MagicMock(sound_und=False))
+
+    with patch.object(reasoner_manifest, "ParallelDims", side_effect=_MeshBuilt) as parallel_dims:
+        with pytest.raises(_MeshBuilt):
+            reasoner_manifest._init_vlm(SimpleNamespace(), config, CheckpointConfig())
+
+    kwargs = parallel_dims.call_args.kwargs
+    assert (kwargs["dp_shard_with_ep"], kwargs["dp_replicate_with_ep"]) == expected
+
+
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_local_microbatch_loss_accepts_cp2() -> None:
+    config = VLMModelConfig(
+        parallelism=ParallelismConfig(context_parallel_shard_degree=2),
+        policy=PolicyConfig(
+            use_weighted_ce=True,
+            enable_fused_weighted_ce=True,
+            weighted_ce_exponent=0,
+            normalize_loss_per_local_microbatch=True,
+        ),
+    )
+    reasoner_manifest.validate_reasoner_fused_loss(config)
 
 
 @pytest.mark.L0

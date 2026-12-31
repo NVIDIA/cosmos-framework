@@ -23,7 +23,7 @@ _SELECTORS = (
     "POSTTRAIN_CUDA_FLAVOR",
     "POSTTRAIN_RUNTIME_GROUP",
 )
-_SUPPORTED = "cu12-1.3.2, cu13-1.3.2, cu13-1.4.1"
+_SUPPORTED = "cu12-1.3.2, cu13-1.3.2, cu13-1.4.1, cu13-1.6.0"
 
 Install = Callable[[dict[str, str], str], None]
 
@@ -57,7 +57,12 @@ def install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Install:
 
 @pytest.mark.parametrize(
     "group,contract,torch_cuda",
-    [("legacy-cu128", "cu12-1.3.2", "12.8"), ("legacy-gr00t", "cu13-1.3.2", "13.0"), ("core", "cu13-1.4.1", "13.0")],
+    [
+        ("legacy-cu128", "cu12-1.3.2", "12.8"),
+        ("legacy-gr00t", "cu13-1.3.2", "13.0"),
+        ("core", "cu13-1.4.1", "13.0"),
+        ("core", "cu13-1.6.0", "13.0"),
+    ],
 )
 def test_installed_nixl_selects_its_contract(
     install: Install, monkeypatch: pytest.MonkeyPatch, group: str, contract: str, torch_cuda: str
@@ -86,3 +91,11 @@ def test_nixl_141_on_a_legacy_cu128_image_is_rejected(install: Install, monkeypa
         f"the installed nixl version); supported contracts: {_SUPPORTED}"
     ]
     assert "cuda-bindings=12.9.4" in report
+
+
+def test_nixl_160_requires_the_matching_cu13_backend(install: Install, monkeypatch: pytest.MonkeyPatch) -> None:
+    pins, _ = nixl_preflight._runtime_contract("cu13-1.4.1")
+    install({**pins, "nixl": "1.6.0"}, "13.0")
+    monkeypatch.setenv("POSTTRAIN_RUNTIME_GROUP", "core")
+    _, failures = nixl_preflight.validate_nixl_runtime()
+    assert failures == ["nixl-cu13==1.4.1, expected the locked version 1.6.0"]

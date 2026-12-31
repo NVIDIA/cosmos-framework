@@ -9,6 +9,7 @@ import transformers
 from torch import nn
 from transformers import ParakeetEncoderConfig
 
+from cosmos_framework.model.reasoner.audio import adapters
 from cosmos_framework.model.reasoner.audio.adapters import _encoder_dummy_zero
 from cosmos_framework.model.reasoner.parakeet.configuration_parakeet import (
     ParakeetAudioConfig,
@@ -20,6 +21,7 @@ from cosmos_framework.model.reasoner.parakeet.parakeet import (
     ParakeetAudioProjector,
     get_subsampled_lengths,
 )
+from cosmos_framework.runtime.manifests.reasoner import patch_reasoner_audio_forward
 
 
 def _get_tiny_encoder_config(
@@ -374,3 +376,54 @@ def test_composed_audio_model_rejects_incorrect_processor_token_lengths() -> Non
             audio_feature_lengths=torch.tensor([17], dtype=torch.long),
             audio_token_lengths=torch.tensor([4], dtype=torch.long),
         )
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_parakeet_cp_preserves_training_batch_norm(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A rank owning one clip still needs both clips for training-mode BatchNorm."""
+
+    class Reasoner(nn.Module):
+        def get_input_embeddings(self) -> nn.Embedding:
+            return embedding
+
+        def forward(
+            self, input_ids: torch.Tensor, position_ids: torch.Tensor, inputs_embeds: torch.Tensor
+        ) -> torch.Tensor:
+            return inputs_embeds
+
+    torch.manual_seed(42)
+    config = _get_tiny_audio_config()
+    embedding = nn.Embedding(2, config.out_hidden_size)
+    tower = ParakeetAudioModel(config).train()
+    model = Reasoner()
+    model.sound_und_model = tower
+    patch_reasoner_audio_forward(model, audio_token_id=1, model_type="qwen3_vl")
+    features = torch.randn(2, 17, 16, requires_grad=True)
+    lengths = torch.tensor([17, 17])
+    tokens = torch.tensor([3, 3])
+    expected, _ = tower(features, lengths, tokens)
+    monkeypatch.setattr(model, "_cosmos_cp_local_audio_group", object(), raising=False)
+    monkeypatch.setattr(adapters, "local_token_span", lambda length, group: (0, 3))
+
+    def encode() -> torch.Tensor:
+        return model(
+            input_ids=torch.ones(1, 6, dtype=torch.long),
+            position_ids=torch.arange(6)[None],
+            audio_features=features,
+            audio_feature_lengths=lengths,
+            audio_token_lengths=tokens,
+            audio_sample_token_lengths=torch.tensor([6]),
+        )[0]
+
+    actual = encode()
+    torch.testing.assert_close(actual[:3], expected[0])
+    torch.testing.assert_close(
+        torch.autograd.grad(actual[:3].sum(), features)[0],
+        torch.autograd.grad(expected[0].sum(), features)[0],
+    )
+    # A frozen encoder stays in eval even when the projector is training.
+    tower.encoder.eval()
+    local = encode()
+    torch.testing.assert_close(local[:3], tower(features, lengths, tokens)[0][0])
+    assert torch.count_nonzero(local[3:]) == 0

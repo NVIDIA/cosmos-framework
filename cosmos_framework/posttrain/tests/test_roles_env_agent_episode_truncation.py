@@ -84,7 +84,21 @@ def test_on_a_cut_episode_without_a_positive_reward_leaves_the_loss(tmp_path: Pa
     off = _advantages(
         _rows(AgentEpisodeRole(SamplingContract(temperature=1.0), 64, 4), _group(tmp_path / "off", rewards, set()))[1]
     )
-    masking, rows = _rows(AgentEpisodeRole(SamplingContract(temperature=1.0), 64, 4, mask_truncated=True), attempts)
+    role = AgentEpisodeRole(SamplingContract(temperature=1.0), 64, 4, mask_truncated=True)
+    verdicts = role.admit(attempts, 3)
+    assert all(v.admitted for v in verdicts)
+    masking, rows = role.masking(attempts), role.rows(attempts)
+    assert [v.truncated for v in verdicts] == [True, True, False, False]
+    assert [v.masked_tokens for v in verdicts] == [0, 7, 0, 0]
+    for verdict in verdicts:
+        episode_rows = [row for row in rows if row.id.startswith(verdict.episode_id + "/")]
+        assert verdict.trained_rows == len(episode_rows)
+        tokens = 0
+        for row in episode_rows:
+            segment = row.transitions[0].recorded
+            assert segment is not None
+            tokens += segment.trained_tokens
+        assert verdict.trained_tokens - verdict.masked_tokens == tokens
     assert masking == {"truncated_episodes": 2, "masked_episodes": 1, "masked_tokens": 7, "trained_episodes": 3}
     kept = _advantages(rows)
     assert sorted(kept) == ["e0", "e2", "e3"]

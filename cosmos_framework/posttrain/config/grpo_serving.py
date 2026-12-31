@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import logging
 import os
 import shutil
 import sys
@@ -15,6 +16,7 @@ from typing import Any
 from uuid import uuid4
 
 from cosmos_framework.posttrain.config.build import sampling_params, vllm_engine_kwargs
+
 from cosmos_framework.posttrain.config.rl import (
     GRPO_ALGORITHMS,
     GRPOConfig,
@@ -22,12 +24,19 @@ from cosmos_framework.posttrain.config.rl import (
     require_static_tp_rollout,
     require_weight_update_mode,
 )
-from cosmos_framework.posttrain.config.speculative import effective_speculative_method
+from cosmos_framework.posttrain.config.speculative import (
+    effective_speculative_method,
+    normalize_speculative_config,
+    uses_block_verification,
+)
 from cosmos_framework.posttrain.control.loop.offload import configured_offload_cycle
 from cosmos_framework.posttrain.roles.rollout import vllm_quantization
 from cosmos_framework.posttrain.roles.rollout.serving.config import (
+    R3_OPTIMIZATIONS,
     RuntimeConfig,
+    require_servable_draft,
     require_static_tp,
+    restore_r3_settings,
     runtime_arguments,
     runtime_topology,
     validate_runtime_image,
@@ -39,6 +48,8 @@ from cosmos_framework.posttrain.roles.rollout.vllm_weights import (
     _WEIGHTLESS_SPECULATIVE_METHODS,
     _draft_checkpoint_files,
 )
+
+_logger = logging.getLogger(__name__)
 
 
 def _runtime_image(template: dict[str, Any]) -> str:
@@ -53,12 +64,20 @@ def _runtime_image(template: dict[str, Any]) -> str:
 
 
 def _service_template(
-    rollout: RolloutConfig, *, offload_cycle: bool, async_collection: bool, tp_shards: bool
+    rollout: RolloutConfig,
+    *,
+    offload_cycle: bool,
+    async_collection: bool,
+    tp_shards: bool,
+    disaggregated: bool | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Preflight and launch must validate the same mesh, using the recipe's total TP degree."""
     path = getattr(rollout, "service_config", None)
     template = json.loads(Path(path).read_text()) if path else {}
     proxy = template.get("proxy", {})
+    for key in ("multi_turn_session_routing", "multi_turn_eval_session_routing"):
+        if key in proxy:
+            raise ValueError(f"service_config proxy.{key} is controller-owned and unavailable to SingleTurn")
     mode = require_weight_update_mode(
         proxy.get("weight_update_mode"),
         async_enabled=async_collection,
@@ -76,10 +95,16 @@ def _service_template(
     )
     _, tp, nodes = runtime_topology(runtime)
     if nodes > 1:
-        if async_collection or mode != "session_drain" or not offload_cycle:
+        sync_colocated = not async_collection and mode == "session_drain" and offload_cycle
+        async_disaggregated = (
+            async_collection and mode == "retract" and not offload_cycle and disaggregated is not False
+        )
+        if not (sync_colocated or async_disaggregated):
             raise ValueError(
-                "single-turn multi-node TP requires synchronous colocated training with "
-                "rl.colocated_offload=true and proxy.weight_update_mode='session_drain'"
+                "single-turn multi-node TP requires either synchronous colocated training with "
+                "rl.colocated_offload=true and proxy.weight_update_mode='session_drain', or "
+                "disaggregated async training (rl.max_weight_staleness != 0) with "
+                "proxy.weight_update_mode='retract' and without sleep_level"
             )
         if "model_path" in runtime and Path(runtime["model_path"]).resolve() != Path(rollout.name_or_path).resolve():
             raise ValueError("rollout.name_or_path and runtime.model_path must name the same checkpoint")
@@ -112,6 +137,9 @@ def _refuse_template_speculative_flags(runtime: dict[str, Any]) -> None:
         if flag in _SPECULATIVE_ENGINE_FLAGS
         or (flag.startswith("--spec") and any(name.startswith(flag) for name in _SPECULATIVE_ENGINE_FLAGS))
     )
+    # Only the exact --config token expands a file that could inject speculative options.
+    if "--config" in arguments:
+        reserved.append("--config")
     if reserved:
         raise ValueError(
             f"runtime.engine_arguments in rollout.service_config sets {reserved}; configure speculative decoding "
@@ -163,23 +191,30 @@ def _require_restorable_draft(rollout: RolloutConfig, *, offload_cycle: bool) ->
 
 
 def _require_rl_compatible_speculation(rollout: RolloutConfig, rl: GRPOConfig) -> None:
-    """Refuse speculative-decoding settings that fail or corrupt GRPO's rollout record (vLLM 0.30.0)."""
+    """Refuse speculative-decoding settings that fail or corrupt GRPO's rollout record (vLLM 0.30.0), before any
+    service starts: the same draft checks the served runtime makes (`require_servable_draft`)."""
     speculative = rollout.speculative_config
     if not speculative:
         return
-    if str(speculative.get("enable_adaptive_verification", False)).lower() in {"true", "1"} and (
-        str(rl.routing_replay) == "rollout"
-    ):
+    routed_experts = str(rl.routing_replay) == "rollout"
+    speculative = normalize_speculative_config(speculative)
+    if speculative.get("enable_adaptive_verification") and routed_experts:
         raise ValueError(
             "rollout.speculative_config.enable_adaptive_verification=true cannot run with rl.routing_replay=rollout: "
             "vLLM 0.30.0 records the routed experts per accepted token, and that record fails under adaptive "
-            "verification. Disable adaptive verification (draft_sample_method=probabilistic with "
-            "rejection_sample_method=block is the recommended RL setting) or set rl.routing_replay=off"
+            "verification. Disable adaptive verification or set rl.routing_replay=off"
         )
+    require_servable_draft(
+        speculative,
+        model_path=rollout.name_or_path,
+        load_format=rollout.load_format,
+        return_routed_experts=routed_experts,
+        tensor_parallel_size=rollout.tensor_parallel_size,
+    )
 
 
-def validate_served_grpo(config: Any, rollout: RolloutConfig, rl: GRPOConfig, *, out_dir: str | None = None) -> None:
-    """Check the recipe and installed service contract before allocating serving or trainer workers."""
+def validate_served_grpo(config: Any, rollout: RolloutConfig, rl: GRPOConfig, *, out_dir: str | None = None) -> bool:
+    """Check the recipe and shared runtime. Return the installed R3 snapshot capability."""
     if config.grid.backend != "ray" or getattr(config, "algorithm", "grpo") not in (*GRPO_ALGORITHMS, "mopd"):
         raise ValueError("single-turn serving requires grid.backend=ray and a GRPO-family or MOPD recipe")
     if rl.weight_sync_r2r_broadcast:
@@ -193,12 +228,43 @@ def validate_served_grpo(config: Any, rollout: RolloutConfig, rl: GRPOConfig, *,
     _require_rl_compatible_speculation(rollout, rl)
     if out_dir is not None:
         validate_serving_output_directory(Path(out_dir).resolve())
+    async_collection = rl.max_weight_staleness != 0
     _, runtime = _service_template(
         rollout,
         offload_cycle=configured_offload_cycle(config, rl),
-        async_collection=rl.max_weight_staleness != 0,
+        async_collection=async_collection,
         tp_shards=rl.weight_sync_tp_shards,
+        disaggregated=getattr(getattr(config, "grid", None), "gpu_placement", "colocated") == "disaggregated",
     )
+    if rl.weight_sync_tp_shards:
+        policy_shape_fn = getattr(getattr(config, "grid", None), "policy_shape", None)
+        if callable(policy_shape_fn):
+            policy_replicas, policy_ranks_per_replica = policy_shape_fn()
+            total_policy_ranks = int(policy_replicas) * int(policy_ranks_per_replica)
+            rollout_shape_fn = getattr(getattr(config, "grid", None), "rollout_shape", None)
+            rollout_replicas = (
+                int(rollout_shape_fn()[0]) if callable(rollout_shape_fn) else int(runtime.get("replicas", 1))
+            )
+            rollout_cells = rollout_replicas * rollout.tensor_parallel_size
+            if total_policy_ranks < rollout_cells and total_policy_ranks % rollout.tensor_parallel_size != 0:
+                if async_collection:
+                    raise ValueError(
+                        f"rl.weight_sync_tp_shards requires policy_ranks ({total_policy_ranks}) to be a multiple of "
+                        f"rollout.tensor_parallel_size ({rollout.tensor_parallel_size}) or at least the total rollout "
+                        f"cell count ({rollout_replicas} x {rollout.tensor_parallel_size} = {rollout_cells}) so each "
+                        "policy rank feeds at most one TP shard"
+                    )
+                _logger.warning(
+                    "rl.weight_sync_tp_shards=True with policy_ranks=%d is neither a multiple of "
+                    "rollout.tensor_parallel_size=%d nor >= total rollout cells (%d x %d = %d): a policy rank "
+                    "feeds mixed TP ranks, so synchronous session_drain negotiation will fall back to full "
+                    "tensors (layout=full)",
+                    total_policy_ranks,
+                    rollout.tensor_parallel_size,
+                    rollout_replicas,
+                    rollout.tensor_parallel_size,
+                    rollout_cells,
+                )
     _runtime_image(runtime)
     # The service supervisor prepends the active interpreter's bin directory for its children.
     child_path = str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", "")
@@ -213,7 +279,11 @@ def validate_served_grpo(config: Any, rollout: RolloutConfig, rl: GRPOConfig, *,
     from cosmos_framework.posttrain.data.packer.base import DataPacker
     from cosmos_framework.posttrain.roles.rollout.serving.runtime.patch_vllm import apply_patch
 
-    apply_patch(check=True)
+    snapshot_supported = apply_patch(
+        check=True,
+        require_r3_snapshot=any(runtime.get(key) is True for key in R3_OPTIMIZATIONS),
+        require_block_verification=uses_block_verification(rollout.speculative_config),
+    )
     factory = getattr(getattr(config, "data_packer", None), "factory", "")
     if factory:
         packer_class = type(_load_data_packer_factory(factory)())
@@ -227,6 +297,7 @@ def validate_served_grpo(config: Any, rollout: RolloutConfig, rl: GRPOConfig, *,
         packer_class = _select_packer_cls(artifact, model_backend=selection.backend)
     if not issubclass(packer_class, DataPacker):
         raise TypeError(f"single-turn serving requires a DataPacker, got {packer_class.__name__}")
+    return snapshot_supported
 
 
 def require_pending_single_turn_mode(resume_data: dict[str, Any], *, staleness: int, cursor_resume: str) -> None:
@@ -247,6 +318,14 @@ class SingleTurnService:
     runtime: RuntimeConfig
     model: str
 
+    def r3_checkpoint_settings(self, *, snapshot_supported: bool) -> dict[str, bool] | None:
+        """Freeze the resolved choices for this shared-image launch, including legacy fallback."""
+        if not self.runtime.return_routed_experts:
+            return None
+        if self.runtime.requires_r3_patch and not snapshot_supported:
+            raise ValueError("SingleTurn R3 settings require the vLLM R3 snapshot patch")
+        return self.runtime.r3_settings(snapshot_supported=snapshot_supported)
+
     @classmethod
     def resolve(
         cls,
@@ -258,6 +337,7 @@ class SingleTurnService:
         async_collection: bool = False,
         tp_shards: bool = False,
         record_routed_experts: bool = False,
+        resume_trainer: dict[str, Any] | None = None,
         sampler_top_k: int = 0,
         trust_remote_code: bool = False,
     ) -> SingleTurnService:
@@ -342,6 +422,11 @@ class SingleTurnService:
         )
         runtime["max_num_seqs"] = rollout.max_num_seqs
         runtime["suffix_first_speculation"] = getattr(rollout, "suffix_first_speculation", False)
+        if record_routed_experts and resume_trainer is not None:
+            saved = resume_trainer.get("single_turn_r3")
+            if saved is None and "single_turn_r3" in resume_trainer:
+                raise ValueError("Invalid saved R3 scheduler settings")
+            restore_r3_settings(runtime, saved)
         resolved = RuntimeConfig(**runtime)
         directory.mkdir(parents=True)
         path = directory / "service.json"

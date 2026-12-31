@@ -555,6 +555,7 @@ class GridBackend:
         dp_reduce_op: str = "mean",
         wg_shapes: dict | None = None,
         weight_routes: dict | None = None,
+        weight_route_setup_timeout: float | None = None,
         weight_broadcast_enabled: bool = False,
         peers: dict | None = None,
         process_isolated: bool = False,
@@ -615,6 +616,7 @@ class GridBackend:
         # weight edge in ``_align_one``; None (every other group / symmetric bind) ⇒ the peer edge
         # takes the byte-identical dp_aligned per-lane PeerClient.
         self.weight_routes = weight_routes
+        self.weight_route_setup_timeout = weight_route_setup_timeout
         if not isinstance(weight_broadcast_enabled, bool):
             raise TypeError(f"weight_broadcast_enabled must be bool, got {weight_broadcast_enabled!r}")
         self.weight_broadcast_enabled = weight_broadcast_enabled
@@ -821,6 +823,9 @@ class GridBackend:
                 if slots is not None:
                     rank = consumer_k // consumer_context_parallel
                     static_kw = _declared_kwargs(partition.fn, kw)
+                    if "packing_micro_counts" in kw:
+                        # Match the plan cache key even for callers omitting the legacy default.
+                        static_kw.setdefault("token_pack_strategy", "long_short")
                     # The reducer builds the batch the leader partitions, so edges over the same producer
                     # refs that differ only in their reducer must not share slots.
                     key = (tuple(refs), partition.fn, tuple(sorted(static_kw.items())), world, spec.reduce)
@@ -854,7 +859,14 @@ class GridBackend:
         )
 
     def plan_token_batches(
-        self, wg_name: str, handle: CollectiveHandle, n_mini: int, token_budget: int, *, dispatch_profile: str | None
+        self,
+        wg_name: str,
+        handle: CollectiveHandle,
+        n_mini: int,
+        token_budget: int,
+        *,
+        dispatch_profile: str | None,
+        token_pack_strategy: str = "long_short",
     ) -> tuple[int, ...]:
         """Plan on the policy leader and retain per-lane refs for both training passes."""
         import ray
@@ -867,7 +879,10 @@ class GridBackend:
         spec = registry.lookup("trainer", "train", "batch", dispatch_profile=dispatch_profile)
         if not isinstance(spec, Sharded) or spec.partition is None:
             raise ValueError("Token batching requires a partitioned training dispatch profile")
-        static_kw = _declared_kwargs(spec.partition.fn, {"n_mini": n_mini, "train_token_budget": token_budget})
+        static_kw = _declared_kwargs(
+            spec.partition.fn,
+            {"n_mini": n_mini, "train_token_budget": token_budget, "token_pack_strategy": token_pack_strategy},
+        )
         key = (refs, spec.partition.fn, tuple(sorted(static_kw.items())), world, spec.reduce)
         if key not in handle.train_micro_counts:
             leader = self.actors[(0, 0)]
@@ -883,7 +898,7 @@ class GridBackend:
                 else refs
             )
             count_ref, plan_ref = leader.plan_token_metadata.options(num_returns=2).remote(
-                n_mini, world, token_budget, *descriptors
+                n_mini, world, token_budget, *descriptors, token_pack_strategy=token_pack_strategy
             )
             counts = tuple(ray.get(count_ref))
             count = sum(counts) * world
@@ -1079,6 +1094,7 @@ class GridBackend:
                         peer = RoutedWeightPeerClient(
                             tuple((target, producer_backend.actors[target]) for target in targets),
                             arg.name,
+                            setup_timeout=self.weight_route_setup_timeout,
                         )
                         return WeightTargetSet((peer,))
                     return WeightTargetSet(

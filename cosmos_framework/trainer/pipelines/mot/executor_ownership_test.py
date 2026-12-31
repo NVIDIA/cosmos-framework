@@ -22,7 +22,7 @@ import numpy as np
 import pytest
 import torch
 
-from cosmos_framework.configs.core.ownership import copy_owned_config
+from cosmos_framework.configs.core.ownership import copy_owned_config, optional_config_value
 from cosmos_framework.generation.diffusion.process import RectifiedFlow
 from cosmos_framework.trainer.executor import Executor
 from cosmos_framework.trainer.pipelines.mot.moe_callback_statistics import (
@@ -48,6 +48,7 @@ def _load_methods(path: Path, class_name: str, names: set[str]) -> type:
         "RectifiedFlow": RectifiedFlow,
         "DEVICE": "cpu",
         "copy_owned_config": copy_owned_config,
+        "optional_config_value": optional_config_value,
         "contextmanager": contextmanager,
         "EDMSampler": object,
         "nullcontext": nullcontext,

@@ -15,8 +15,8 @@ model's tensor dtype (omni_mot_model.py ``get_data_and_condition``). The route's
 plans the camera arm already built (``ar_inputs``), with ``lidar`` = the admission's ``LidarARInputs`` (duck-typed here: the trainer
 layer imports no inference type).
 
-Declared: this route supports baseline geometry only; it does not prepare calibrated sensor poses.
-The Sim-Auto student uses ``geometry_position_encoding = "baseline"``. The LiDAR
+This helper encodes sensor data. After both sensors are present, ``ar_inputs`` resolves the
+complete rig using ``multiview_attention.geometry_position_encoding``. The LiDAR
 control weight is the camera control weight (legacy passes one ``control_weight`` for both sensors): a disagreement is refused.
 """
 

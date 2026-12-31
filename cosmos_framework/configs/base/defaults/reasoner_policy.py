@@ -54,6 +54,8 @@ class VLMFreezeConfig:
             raise ValueError("VLMFreezeConfig: set at most one of trainable_params or frozen_params, not both.")
 
 
+
+
 @attrs.define(slots=False)
 class PolicyConfig:
     # VLM backbone identity, shared with OmniMoTModelConfig.vlm_config.
@@ -73,7 +75,7 @@ class PolicyConfig:
     # Opt-in objective change: normalize CE once over the full gradient-accumulation window
     # instead of averaging independently normalized microbatch ratios.
     normalize_weighted_ce_over_accumulation_window: bool = False
-    # Divide each worker's training loss by its supervised token count before averaging gradients across workers and microbatches.
+    # Divide each worker's training loss by its supervised token count across all context shards before averaging gradients.
     normalize_loss_per_local_microbatch: bool = False
     # Deprecated override for saved configs and launch commands, including explicit False.
     production_microbatch_mean: bool | None = None

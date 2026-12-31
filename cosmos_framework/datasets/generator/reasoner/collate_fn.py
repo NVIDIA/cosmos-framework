@@ -37,9 +37,21 @@ def _conversation_modality_counts(batch: list[dict[str, Any]]) -> dict[str, int]
     return counts
 
 
-def custom_collate(batch: list[dict[str, Any]], pad_to_multiple_of: int = FP8_PAD_MULTIPLE) -> dict[str, Any]:
+def custom_collate(
+    batch: list[dict[str, Any]],
+    pad_to_multiple_of: int = FP8_PAD_MULTIPLE,
+    *,
+    true_packing_pad_multiple: int = FP8_PAD_MULTIPLE,
+) -> dict[str, Any]:
+    """Collate one batch; ``true_packing_pad_multiple`` sets the tail alignment of a true-packed row.
+
+    Context parallelism slices a true-packed row into equal spans, so a CP>1 caller passes a multiple
+    of both ``FP8_PAD_MULTIPLE`` and the CP size.
+    """
     if pad_to_multiple_of < FP8_PAD_MULTIPLE or pad_to_multiple_of % FP8_PAD_MULTIPLE:
         raise ValueError("pad_to_multiple_of must be a positive multiple of FP8_PAD_MULTIPLE")
+    if true_packing_pad_multiple < FP8_PAD_MULTIPLE or true_packing_pad_multiple % FP8_PAD_MULTIPLE:
+        raise ValueError("true_packing_pad_multiple must be a positive multiple of FP8_PAD_MULTIPLE")
     # batch is a list of dicts
     # Packing-time telemetry: wall-time spent ASSEMBLING the batch here in the dataloader worker
     # (padding+stacking on the padded path, concat+cu_seqlens on the true-packing path). Both layouts
@@ -102,7 +114,7 @@ def custom_collate(batch: list[dict[str, Any]], pad_to_multiple_of: int = FP8_PA
     if bool(batch[0].get("true_packing", False)):
         if pad_to_multiple_of != FP8_PAD_MULTIPLE:
             raise ValueError("Sequence bucketing applies only to padded batches")
-        result = _collate_true_packing(batch)
+        result = _collate_true_packing(batch, pad_multiple=true_packing_pad_multiple)
         result.update(modality_counts)
         if data_stats is not None:
             result["data_stats"] = data_stats
@@ -304,11 +316,12 @@ def custom_collate(batch: list[dict[str, Any]], pad_to_multiple_of: int = FP8_PA
     return result
 
 
-def _collate_true_packing(batch: list[dict[str, Any]]) -> dict[str, Any]:
+def _collate_true_packing(batch: list[dict[str, Any]], pad_multiple: int = FP8_PAD_MULTIPLE) -> dict[str, Any]:
     """True-packing assembler.
 
     Concatenates the ``k`` packed samples into ONE ``B=1`` row of ``S = sum(L_i)`` tokens (padded only
-    once to ``FP8_PAD_MULTIPLE`` at the tail) and emits the varlen metadata that drives block-diagonal
+    once to ``pad_multiple`` at the tail; ``FP8_PAD_MULTIPLE`` unless context parallelism needs a
+    coarser multiple) and emits the varlen metadata that drives block-diagonal
     causal attention in the cosmos adapter:
 
       * ``packed_cu_seq_lens`` ``[0, L_1, L_1+L_2, ..., S(, S_pad)]`` (int32) -- one segment per
@@ -382,9 +395,9 @@ def _collate_true_packing(batch: list[dict[str, Any]]) -> dict[str, Any]:
     for start in cu[1 : len(seq_lens)]:
         labels[start] = ignore_index
 
-    # One FP8 pad tail for the whole row (not per sample). Its own varlen segment so it never mixes
-    # with a real sample; labels=ignore_index and token_mask False keep it inert.
-    seq_padded = (seq_total + FP8_PAD_MULTIPLE - 1) // FP8_PAD_MULTIPLE * FP8_PAD_MULTIPLE
+    # One FP8 (or FP8-and-CP) pad tail for the whole row (not per sample). Its own varlen segment so it
+    # never mixes with a real sample; labels=ignore_index and token_mask False keep it inert.
+    seq_padded = (seq_total + pad_multiple - 1) // pad_multiple * pad_multiple
     pad = seq_padded - seq_total
     if seq_padded > seq_total:
         input_ids = torch.cat([input_ids, torch.full((pad,), pad_token_id, dtype=torch.long)])

@@ -16,6 +16,11 @@ import pytest
 import torch
 from torch.nn.modules.module import _IncompatibleKeys
 
+from cosmos_framework.runtime.profiling.flops.omni_mot_inference import (
+    record_uncounted_work,
+    vae_component_guard,
+)
+
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 PIPELINE_PATH = Path(__file__).with_name("pipeline.py")
 
@@ -126,6 +131,9 @@ def source_owner() -> type[torch.nn.Module]:
         "collections": collections,
         "_IncompatibleKeys": _IncompatibleKeys,
         "log": logging.getLogger(__name__),
+        # Helpers the codec wrappers call for FLOP accounting; both are no-ops without an installed recorder.
+        "vae_component_guard": vae_component_guard,
+        "record_uncounted_work": record_uncounted_work,
     }
     exec(compile(ast.fix_missing_locations(module), str(PIPELINE_PATH), "exec"), scope)
     return scope["MoTPipeline"]

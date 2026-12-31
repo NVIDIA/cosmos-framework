@@ -12,6 +12,7 @@ torch = pytest.importorskip("torch")
 
 from cosmos_framework.posttrain.algorithm.mopd.objectives import (  # noqa: E402
     CHUNK_ROWS,
+    chunked_support_logprobs,
     make_mopd_objective,
     make_sampled_pg_per_token,
 )
@@ -81,3 +82,20 @@ def test_rollout_source_replaces_only_the_score_inside_the_advantage() -> None:
     torch.testing.assert_close(torch.autograd.grad(values.sum(), logits), torch.autograd.grad(expected.sum(), logits))
     with pytest.raises(ValueError, match="rollout_logprobs"):
         objective(replace(scored, rollout_logprobs=None))
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_fp32_support_gradient_crosses_chunks_and_accumulates_repeated_ids() -> None:
+    rng = torch.Generator().manual_seed(73)
+    logits = (82 + torch.randn(CHUNK_ROWS + 1, 41, generator=rng)).requires_grad_()
+    ids = torch.randint(logits.size(1), (len(logits), 6), generator=rng)
+    ids[:, -1] = ids[:, 0]
+    for support in (ids[:, :1], ids):
+        selected = chunked_support_logprobs(logits, support)
+        expected = logits.gather(1, support) - logits.logsumexp(1, keepdim=True)
+        grad = torch.randn(selected.shape, generator=rng)
+        torch.testing.assert_close(selected, expected)
+        torch.testing.assert_close(
+            torch.autograd.grad(selected, logits, grad), torch.autograd.grad(expected, logits, grad)
+        )

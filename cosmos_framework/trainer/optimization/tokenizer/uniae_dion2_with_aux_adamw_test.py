@@ -96,6 +96,7 @@ def test_direct_load_rebinds_group_cache_and_uses_restored_hyperparameters(
     optimizer.muon_momentum = 0.0
     optimizer.muon_lr_scale = 1.0
     optimizer.ns_steps = 1
+    optimizer.ns_coefficients = "keller_jordan"
     optimizer.nesterov = False
     optimizer.fraction = 1.0
     optimizer.ef_decay = 0.95

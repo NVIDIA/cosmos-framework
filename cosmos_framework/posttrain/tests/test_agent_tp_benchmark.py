@@ -241,6 +241,9 @@ def _run(
                         collections=[{"seconds": 1, "trained_tokens": 123456}],
                     )
                 )
+                if i == 4:
+                    history[-1]["collection_wall_seconds"] = 1.5
+                    history[-1]["collections"].append({"seconds": 1, "trained_tokens": 456})
                 started = 1000 * version + 99
                 step_seconds = (0, 400, 20, 50, 30)[i] * (1.5 if sharded else 1)
                 _write(
@@ -268,6 +271,7 @@ def test_cli_full_shard_and_scaling(tmp_path: Path, capsys: pytest.CaptureFixtur
     a, b = result["baseline"], result["sharded_scaled"]
     assert a["sample_counts"] == {"startup_v0": 1, "restored_first": 0, "warmup": 1, "steady": 3}
     assert [row["controller_wall_s"] for row in a["publications"][:2]] == [250, 90]
+    assert [row["collection_s"] for row in a["publications"][-2:]] == [1, 1.5]
     assert a["uncounted"] == [{"attempt": 1, "reason": "every group tied"}]
     assert a["summary"]["controller_wall_s_p50"] == 6 and a["summary"]["controller_wall_s_p95"] == 10
     assert a["summary"]["pause_to_resume_s_p50"] == 7.123456
@@ -369,6 +373,14 @@ def test_staged_reference_onloads_policy_only_for_initial_or_restored_publish(tm
     assert run["summary"]["handoff_s_p50"] == first["handoff_s"] - first["onload_trainer_s"]
     with pytest.raises(ValueError, match="measured"):
         report(a, _run(tmp_path / "inline", True, colocated=True, start=start))
+
+    a = _run(tmp_path / "split-baseline", False, start=start, staged=True)
+    b = _run(tmp_path / "split-sharded", True, start=start, staged=True)
+    split = report(a, b)["sharded"]
+    assert split["measured"]["precompute_reference"] and not split["pause_includes_train"]
+    for step in split["publications"][1:]:
+        finished = step["phase_finished_at"]
+        assert finished["train"] < finished["suspend"] < finished["weight_sync"]
 
 
 def test_scaling_keeps_the_trainer_and_global_workload_fixed(tmp_path: Path) -> None:

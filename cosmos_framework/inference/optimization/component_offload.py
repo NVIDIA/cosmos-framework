@@ -23,6 +23,23 @@ class NoOpComponentOffloader:
 NO_OP_COMPONENT_OFFLOADER = NoOpComponentOffloader()
 
 
+def reject_unsupported_offload_network(net: torch.nn.Module | None) -> None:
+    """Raise for a network that CPU component offload, layerwise offload and text K/V prefill cannot serve.
+
+    The offloaders collect each MoT layer's own und-tower modules (``input_layernorm``, ``self_attn.q_proj``,
+    ...) and both prefill text K/V. A language model whose layers keep the und tower elsewhere (a nested
+    layer with a fused QKV projection, say) and opt out of text K/V reuse declares
+    ``supports_component_offload = False`` on its ``model``.
+    """
+    language_model = getattr(net, "language_model", None)
+    if not getattr(getattr(language_model, "model", None), "supports_component_offload", True):
+        raise ValueError(
+            "CPU component offload, layerwise offload and text K/V prefill are not supported with "
+            f"{type(language_model).__name__}; run it resident, without enable_cpu_offload, "
+            "enable_layerwise_offload or prefill_text_kv."
+        )
+
+
 def materialize_inference_net_on_cpu(
     net: torch.nn.Module, *, buffer_device: torch.device = torch.device("cpu")
 ) -> None:
@@ -40,6 +57,8 @@ def materialize_inference_net_on_cpu(
 
 def install_text_prefill(pipeline, setup, device) -> None:
     """Bind the requested staging policy after its checkpoint weights have been loaded."""
+    # Every caller reaches this with one of the three options set, also for a network it did not build.
+    reject_unsupported_offload_network(getattr(pipeline, "net", None))
     pipeline._prefill_text_kv = True
     if setup.enable_layerwise_offload:
         from cosmos_framework.inference.optimization.layerwise_offloading import (

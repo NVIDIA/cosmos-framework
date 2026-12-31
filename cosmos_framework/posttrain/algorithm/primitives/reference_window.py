@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-"""Rank-local frozen KL scores for a window of single-segment training rows."""
+"""Rank-local frozen KL scores for a window of ordered segment packs."""
 
 from __future__ import annotations
 
@@ -13,17 +13,17 @@ import torch
 from cosmos_framework.posttrain.schema.trajectory import RecordedSegment, Trajectory
 from cosmos_framework.posttrain.utils.dist import run_rank_converged
 
-_RowKey = tuple[str, RecordedSegment] | None
+_PackKey = tuple[tuple[str, RecordedSegment], ...]
 
 
-def _key(batch: list[Trajectory]) -> _RowKey:
-    if not batch:
-        return None  # An empty rank still participates in both forwards.
-    (row,) = batch
-    (transition,) = row.transitions
-    if transition.recorded is None:
-        raise ValueError(f"row {row.id}: missing recorded segment for reference scoring")
-    return row.id, transition.recorded
+def _key(batch: list[Trajectory]) -> _PackKey:
+    parts: list[tuple[str, RecordedSegment]] = []
+    for row in batch:
+        (transition,) = row.transitions
+        if transition.recorded is None:
+            raise ValueError(f"row {row.id}: missing recorded segment for reference scoring")
+        parts.append((row.id, transition.recorded))
+    return tuple(parts)  # An empty rank still participates in both forwards.
 
 
 class ReferenceLogprobWindow:
@@ -35,7 +35,7 @@ class ReferenceLogprobWindow:
 
     def __init__(self, score: Callable[[list[Trajectory]], torch.Tensor]) -> None:
         self._score = score
-        self._slots: deque[tuple[_RowKey, torch.Tensor | None]] = deque()
+        self._slots: deque[tuple[_PackKey, torch.Tensor | None]] = deque()
         self._phase: Literal["idle", "score", "replay"] = "idle"
 
     @property
@@ -49,19 +49,18 @@ class ReferenceLogprobWindow:
 
     @torch.no_grad()
     def record(self, batch: list[Trajectory]) -> None:
-        def prepare() -> _RowKey:
+        def prepare() -> _PackKey:
             if self._phase != "score":
                 raise RuntimeError("reference scoring requires an open score pass")
             return _key(batch)
 
         key = run_rank_converged(prepare, "reference score slot")
         scores = self._score(batch)  # [K]
-        if key is not None and scores.shape != (key[1].trained_tokens,):
-            raise RuntimeError(
-                f"row {key[0]}: reference returned {tuple(scores.shape)} for {key[1].trained_tokens} tokens"
-            )
+        count = sum(recorded.trained_tokens for _, recorded in key)
+        if key and scores.shape != (count,):
+            raise RuntimeError(f"reference returned {tuple(scores.shape)} for {count} tokens in {len(key)} rows")
         # A selected column can still own the entire projection's storage through its base.
-        self._slots.append((key, scores.detach().clone() if key is not None else None))
+        self._slots.append((key, scores.detach().clone() if key else None))
 
     def begin_replay(self, expected: int) -> None:
         if self._phase != "score" or len(self._slots) != expected:

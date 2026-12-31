@@ -9,17 +9,106 @@ import gc
 import json
 import threading
 import weakref
+from collections.abc import AsyncIterator
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
+import httpx
 import pytest
 from harbor.models.trajectories.trajectory import Trajectory
 
+from cosmos_framework.posttrain.roles.rollout.serving import tq_export
+from cosmos_framework.posttrain.roles.rollout.serving.auth import authorize
+from cosmos_framework.posttrain.roles.rollout.serving.config import ServingConfig
+from cosmos_framework.posttrain.roles.rollout.serving.proxy import create_app
 from cosmos_framework.posttrain.roles.rollout.serving.sessions import Session
 from cosmos_framework.posttrain.tests.helpers.agent_session import REPLY, record_generation
 from cosmos_framework.posttrain.tests.helpers.agent_trace import ALL_PARTS, store_trajectory, validate_trace
 from cosmos_framework.posttrain.tests.helpers.byte_family import QwenBytes
+from cosmos_framework.posttrain.tests.helpers.trajectory_handover import handover_session
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
+
+
+def _admin_client(session: Session, tmp_path: Path) -> httpx.AsyncClient:
+    config = ServingConfig(
+        model="wire-input",
+        revision="r",
+        router_url="http://router.invalid",
+        worker_urls=("http://engine.invalid",),
+        output_dir=str(tmp_path),
+        admin_token_file=str(tmp_path / "admin"),
+    )
+    app = create_app(config)
+    app.state.proxy = SimpleNamespace(sessions={session.id: session}, authorize_admin=partial(authorize, token="admin"))
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://proxy", headers={"Authorization": "Bearer admin"}
+    )
+
+
+@pytest.mark.parametrize(("action", "state"), [("seal", "SEALED"), ("abort", "ABORTED"), ("release", "RELEASED")])
+def test_session_action_drains_the_post_before_responding(tmp_path: Path, action: str, state: str) -> None:
+    session = handover_session({"task_id": "handover"})
+    record_generation(session)
+
+    async def run() -> None:
+        drained = False
+
+        async def body() -> AsyncIterator[bytes]:
+            nonlocal drained
+            yield b"{"
+            yield b"}"
+            drained = True
+
+        async with _admin_client(session, tmp_path) as client:
+            response = await client.post(
+                f"/admin/sessions/{session.id}/{action}",
+                content=body(),
+                headers={"Connection": "close"},
+            )
+            assert response.raise_for_status().json()["state"] == state
+            assert drained, "closing the socket with unread POST bytes can reset the response"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", ["single", "multiple", "aborted"])
+def test_tq_receipt_preserves_version_counts_over_http(tmp_path: Path, case: str) -> None:
+    """Exercise FastAPI's response validation on both the first handover and the cached retry."""
+    session = handover_session({"purpose": "training", "tq_collection": "u1-c0", "weight_version": 0})
+
+    async def run() -> None:
+        if case == "aborted":
+            await session.abort()
+            expected = []
+        else:
+            if case == "multiple":
+                chunk = record_generation(
+                    session,
+                    spans=lambda _, n: [
+                        {"weight_version": 0, "start": 0, "end": 1},
+                        {"weight_version": 1, "start": 1, "end": n},
+                    ],
+                )
+            else:
+                chunk = record_generation(session)
+            count = len(chunk["choices"][0]["token_ids"])
+            expected = [[0, 1], [1, count - 1]] if case == "multiple" else [[0, count]]
+            await session.seal()
+
+        async with _admin_client(session, tmp_path) as client:
+            url = f"/admin/sessions/{session.id}/tq-trajectory"
+            with patch.object(tq_export, "publish", return_value="sp://test/u1-c0/row/0:episode") as publish:
+                first = await client.post(url, json={"parts": ["rl"]})
+                receipt = first.raise_for_status().json()
+                assert receipt["trace_summary"]["version_token_counts"] == expected
+                retry = await client.post(url, json={"parts": ["rl"]})
+                assert retry.raise_for_status().json() == receipt
+                publish.assert_called_once()
+
+    asyncio.run(run())
 
 
 def test_session_hands_over_selected_parts_and_releases(tmp_path: Path) -> None:

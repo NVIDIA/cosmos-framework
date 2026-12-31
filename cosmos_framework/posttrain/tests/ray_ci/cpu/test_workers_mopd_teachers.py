@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import threading
 import time
+import weakref
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -107,9 +108,11 @@ class _Teacher(RoutedTeacher[VLLMTeacher], _Inventory):
         super().__init__(body, name, router, payload="topk", top_k=2)
         self.inputs: list[str] = []
         self.fault = ""
+        self.receipts: Any = None
 
-    def configure(self, fault: str = "", gate: Any = None) -> None:
+    def configure(self, fault: str = "", gate: Any = None, *, receipts: Any = None) -> None:
         self.fault = fault
+        self.receipts = receipts
         self.inputs.clear()
         self.body.model = _Engine(self.teacher_id)
         self.body.model.gate = gate
@@ -134,6 +137,15 @@ class _Teacher(RoutedTeacher[VLLMTeacher], _Inventory):
             return [*result, result[0]]
         elif self.fault == "missing":
             return result[:-1]
+        elif self.receipts is not None:
+            # A receipt proves that the leader returned a target, even before the FIFO head can join.
+            self.receipts.put(
+                [
+                    (self.teacher_id, row.group_id, row.id, row.transitions[0].policy_info["weight_version"])
+                    for row in result
+                    if row.transitions[0].targets is not None
+                ]
+            )
         return result
 
     def batch_stats(self) -> dict[str, float | int]:
@@ -234,6 +246,8 @@ class _Source(_Inventory):
         return values
 
 
+
+
 def _setup(name: str, router: TeacherRouter) -> dict[str, _Teacher]:
     return {name: _Teacher(name.removeprefix("teacher_"), router)}
 
@@ -287,7 +301,7 @@ def bound() -> Iterator[_Mesh]:
 
     with module_ray_runtime(num_cpus=4):
         with patch.object(grid, "spawn_grid", cpu_grid):
-            bind_device_groups(devices, backend="ray", threshold=0)
+            bind_device_groups(devices, backend="ray", threshold=0, parallel_setup=True)
         yield pool, wgs
 
 
@@ -625,3 +639,85 @@ def test_external_teacher_scores_ready_rows_through_http(mesh: _Mesh, mixed: boo
         assert pool.batch_stats()["train/mopd_teacher/b/mopd_teacher_rows"] == len(expected)
         release_result_handles(batch, accepted)
     _assert_released(wgs)
+
+
+def test_dispatcher_failure_releases_queued_batches(mesh: _Mesh, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keeping the routing exception alive must not pin the failed or the still queued submission."""
+    from cosmos_framework.posttrain.workers.teacher_dispatcher import TeacherDispatcher
+    from cosmos_framework.posttrain.workers.teacher_pipeline import TeacherStep
+    from cosmos_framework.posttrain.workers.teacher_scoring import TeacherPlan
+
+    class Parts(list[ray.ObjectRef]):
+        """Weak-referenceable container for the actual Ray references."""
+
+    batches: list[weakref.ReferenceType[Parts]] = []
+    submit = TeacherDispatcher.submit
+
+    def watch(dispatcher: TeacherDispatcher, step: TeacherStep, parts: list[ray.ObjectRef] | None) -> None:
+        if parts is not None:
+            parts = Parts(parts)
+            batches.append(weakref.ref(parts))
+        submit(dispatcher, step, parts)
+
+    routing, queued = threading.Event(), threading.Event()
+
+    def fail_route(_plan: TeacherPlan) -> None:
+        routing.set()
+        if not queued.wait(20):
+            raise TimeoutError("second batch was never queued")
+        raise ValueError("failed to route the first batch")
+
+    pool, wgs = mesh
+    monkeypatch.setattr(TeacherDispatcher, "submit", watch)
+    with pytest.raises(ValueError, match="failed to route the first batch") as retained:
+        with pool.dispatching(), pool.step(0, capacity=1) as first, pool.step(1, capacity=1) as later:
+            monkeypatch.setattr(first, "record_plan", fail_route)
+            first.submit(wgs["episodes"].ready([(1, "a")], version=0))
+            try:
+                assert routing.wait(20)
+                later.submit(wgs["episodes"].ready([(2, "b")], version=1))
+            finally:
+                queued.set()
+    assert retained.value is not None
+    assert len(batches) == 2 and all(ref() is None for ref in batches)
+    _assert_released(wgs)
+
+
+def test_dispatcher_progress_during_join_and_batch_isolation(mesh: _Mesh) -> None:
+    pool, wgs = mesh
+    slow = _Hold.options(num_cpus=0, max_concurrency=4).remote()
+    resolve_all(wgs["teacher_a"].configure(gate=slow))
+    episodes = wgs["episodes"]
+    with pool.dispatching(), pool.step(0, capacity=1) as first, pool.step(1, capacity=1) as other:
+        selected = episodes.ready([(1, "a")], version=0, rewarded=True)
+        first.submit(episodes.ready([(1, "a")], version=0))
+        ticked = threading.Event()
+
+        def tick() -> None:
+            if not ticked.is_set():
+                other.submit(episodes.ready([(2, "b")], version=1))
+                ticked.set()
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            pending = executor.submit(first.finish, selected, on_tick=tick)
+            try:
+                assert ray.get(slow.arrived.remote()) and ticked.wait(5)
+                with pool.step(2, capacity=1) as cancelled:
+                    cancelled.submit(episodes.ready([(3, "b")], version=2))
+                    cancelled.abort()
+                # Step 1 may commit independently, while step 0 is still waiting on another TP group.
+                rows = episodes.ready([(2, "b")], version=1, rewarded=True)
+                batch = other.finish(rows)
+                assert not pending.done()
+                assert pool.step_stats(other)["train/mopd_teacher/b/mopd_teacher_rows"] == 1
+                assert [r[0] for r in wgs["policy"].read(batch).result()] == ["2"]
+                release_result_handles(rows, batch)
+            finally:
+                ray.get(slow.resume.remote())
+        batch = pending.result()
+        assert pool.step_stats(first)["train/mopd_teacher/a/mopd_teacher_rows"] == 1
+        assert [r[0] for r in wgs["policy"].read(batch).result()] == ["1"]
+        release_result_handles(selected, batch)
+    _assert_released(wgs)
+
+

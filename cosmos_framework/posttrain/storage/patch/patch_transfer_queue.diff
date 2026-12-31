@@ -1,0 +1,12 @@
+--- a/transfer_queue/utils/common.py
++++ b/transfer_queue/utils/common.py
+@@ -28,0 +29,2 @@
++# All client threads share the host topology. Avoid a sysfs scan on every GET and PUT.
++_PHYSICAL_CORES = psutil.cpu_count(logical=False)
+@@ -91,5 +93,5 @@
+     """Prevent PyTorch from overdoing the automatic parallelism during tensor aggregation operations."""
+     pytorch_current_num_threads = torch.get_num_threads()
+-    physical_cores = psutil.cpu_count(logical=False)
++    physical_cores = _PHYSICAL_CORES
+     pid = os.getpid()
+     if target_num_threads is None:

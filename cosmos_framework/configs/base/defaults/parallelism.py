@@ -47,23 +47,27 @@ class ParallelismConfig:
     # Number of ranks for expert parallelism (MoE models only). Shards each
     # MoE layer's expert weights across this many ranks; tokens are routed to
     # the owning rank with all-to-all dispatch/combine. The remaining
-    # world_size // expert_parallel_shard_degree ranks FSDP-shard the expert
-    # weights on their input-feature dim. Must divide world_size and num_experts. 1 disables EP.
-
+    # expert_data_parallel_shard_degree ranks (by default world_size //
+    # (expert_parallel_shard_degree * expert_data_parallel_replicate_degree))
+    # FSDP-shard the expert weights on their input-feature dim. Must divide
+    # world_size and num_experts. 1 disables EP. Supported by the MoT pipeline
+    # and by the reasoner's MoE decoders.
     expert_parallel_shard_degree: int = 1
 
-    # EP communication backend (used only when expert_parallel_shard_degree > 1). Both are dropless
+    # EP communication backend (used only when expert_parallel_shard_degree > 1). All are dropless
     # unless expert_parallel_capacity_factor caps the receive capacity:
     #   "all_to_all" (default): torch all_to_all_single with a host sync for split sizes.
     #   "hybrid_ep": NVIDIA HybridEP from DeepEP's hybrid-ep branch (deep_ep.HybridEPBuffer).
     #     Its kernels take bfloat16 activations only; other compute dtypes raise before dispatch.
     # See parallelism/strategies/ep_backends.py for what HybridEP needs installed.
+    # "cudnn_mok" fuses communication and BF16 expert compute (cuDNN frontend >=1.34.0).
     expert_parallel_backend: str = "all_to_all"
+    expert_parallel_num_sms: int | None = None
 
     # Largest token count one rank passes to one MoE call: the longest per-rank shard of the und
     # or gen token stream after sequence packing, CP sharding and padding. Required (> 0) for
-    # "hybrid_ep", which sizes its buffer from it; a call with more tokens raises. Unused by
-    # "all_to_all".
+    # "hybrid_ep", which sizes its buffer from it, and for "cudnn_mok" (>=512, multiple of 256).
+    # A call with more tokens raises. Unused by "all_to_all".
     expert_parallel_max_tokens_per_rank: int = 0
 
     # Dispatch without reading token counts back to the host ("hybrid_ep"). Dropless static
@@ -79,6 +83,20 @@ class ParallelismConfig:
     # EP16+), keeps the dropless worst case. Dropping dispatches are counted on the device
     # (ep_backends.hybrid_ep_token_drop_counts; logged by the hybrid_ep_token_drops callback).
     expert_parallel_capacity_factor: float | None = None
+
+    # Number of ranks that FSDP-shard each expert weight slice (the expert mesh's
+    # dp_shard axis), when expert_parallel_shard_degree > 1. The default -1
+    # auto-infers to world_size // (expert_parallel_shard_degree *
+    # expert_data_parallel_replicate_degree).
+    expert_data_parallel_shard_degree: int = -1
+
+    # Number of expert-mesh replicas (HSDP outer axis for the experts): each
+    # replica of expert_parallel_shard_degree * expert_data_parallel_shard_degree
+    # ranks holds a full copy of the experts, and expert gradients are
+    # all-reduced across replicas. Bounds the expert all-gathers to one replica
+    # on large jobs. The default 1 keeps the experts FSDP-only. The three expert
+    # degrees must multiply to world_size.
+    expert_data_parallel_replicate_degree: int = 1
 
     # Number of ranks for CFG parallelism.
     cfg_parallel_shard_degree: int = 1

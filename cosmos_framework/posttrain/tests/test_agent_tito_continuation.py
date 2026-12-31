@@ -429,6 +429,37 @@ def test_a_continuation_renders_only_the_dummy_and_the_new_messages() -> None:
         asyncio.run(run())
 
 
+def test_failed_continuation_drains_the_other_render_before_returning() -> None:
+    async def run() -> None:
+        tito = Tito(cast(ContinuationFamily, QwenBytes(END)))
+        transport = Mock(spec=RenderTransport)
+        messages: list[JsonValue] = [dict(message) for message in TASK]
+        first = await tito.prepare(transport, {"messages": messages})
+        reply = _reply("Done.")
+        tito.complete(first, reply, _generated(reply), "r", finish_reason="stop")
+        waiting, drained = asyncio.Event(), asyncio.Event()
+
+        async def fail_one(client: object, body: dict) -> RenderedPrompt:
+            if body.get("add_generation_prompt") is False:
+                await waiting.wait()
+                raise ValueError("render rejected")
+            waiting.set()
+            try:
+                await asyncio.Future()
+            finally:
+                drained.set()
+            raise AssertionError("orphaned render")
+
+        follow: dict[str, JsonValue] = {"messages": [*messages, reply, {"role": "tool", "content": "x"}]}
+        with patch(RENDER, fail_one), pytest.raises(ValueError, match="render rejected"):
+            await asyncio.wait_for(tito.prepare(transport, follow), 2)
+        assert drained.is_set() and not tito.busy
+        assert (await tito.prepare(transport, follow)).segment_id == first.segment_id
+
+    with patch(RENDER, Template()):
+        asyncio.run(run())
+
+
 def test_add_vision_id_keeps_the_session_value_and_numbers_new_images_from_one() -> None:
     """Miles' consistent kwargs: a continued turn renders with its parent's add_vision_id. The dummy holds no
     history image, so a new image is "Picture 1" where the full render numbered it after the history."""

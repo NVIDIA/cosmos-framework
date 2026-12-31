@@ -78,7 +78,7 @@ class TeacherForcingFlexMetadata:
     camera_id: torch.Tensor | None = None  # [KV]
     radar_camera_visibility: torch.Tensor | None = None  # [R+1,V+2]
     clean_target_indexes: torch.Tensor | None = None  # [M_real] in unpadded GEN order
-    full_teacher_forcing: bool = False  # Two-pass TF without an AR, rolling or persistent cache.
+    full_teacher_forcing: bool = False  # Use TF's physical window, including control-to-history edges.
 
     def __post_init__(self) -> None:
         if not isinstance(self.teacher_forcing_replay_policy, TeacherForcingReplayPolicyConfig):
@@ -392,6 +392,13 @@ def _teacher_forcing_materialized_stream_mask(
     return torch.cat((materialized_und, materialized_gen))  # [UND+GEN]
 
 
+def sensor_time_steps(timestamp: torch.Tensor, chunk_seconds: float) -> torch.Tensor:
+    """Place measured sensor times on the singleton-zero chunk clock."""
+    # Float32 timestamps can straddle an exact shared sensor boundary by a
+    # few ULPs. The tolerance is in chunk units, well below a sensor tick.
+    return torch.ceil(timestamp / chunk_seconds - 1e-5).to(torch.long)
+
+
 def _sensor_causal_steps(
     *,
     frame_id: torch.Tensor,
@@ -416,9 +423,7 @@ def _sensor_causal_steps(
         if reference_interval <= 0:
             raise ValueError("Joint teacher forcing requires a positive RGB latent frame interval")
         chunk_seconds = frames_per_chunk * reference_interval
-        # Float32 timestamps can straddle an exact shared sensor boundary by a
-        # few ULPs. The tolerance is in chunk units, well below a sensor tick.
-        timed_steps = torch.ceil(timestamp / chunk_seconds - 1e-5).to(torch.long)  # [S]
+        timed_steps = sensor_time_steps(timestamp, chunk_seconds)  # [S]
         selected = (sample_id == sample_index) & (frame_id >= 0)  # [S]
         steps = torch.where(selected, timed_steps, steps)  # [S]
     return steps

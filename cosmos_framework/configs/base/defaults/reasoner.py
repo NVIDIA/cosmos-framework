@@ -37,6 +37,12 @@ SUPER_REASONER_CONFIG_PATH = (
 )
 
 
+ULTRA_REASONER_CONFIG_PATH = (
+    Path(__file__).resolve().parents[3] / "model/reasoner/qwen3_vl_moe/configs/Qwen3-VL-235B-A22B-Instruct.json"
+)
+
+
+
 def create_vlm_config(base_config: LazyDict, **overrides):
     vlm_config = lazy_instantiate(base_config)
     for key, value in overrides.items():
@@ -244,6 +250,13 @@ Qwen3VLMoT_VLM_235b_a22b_Instruct_GCP_Config: VLMConfig = VLMConfig(
         enable_gcs_patch_in_boto3=True,
     ),
 )
+
+
+
+
+
+
+
 
 
 

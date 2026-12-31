@@ -315,7 +315,12 @@ class HFModel(nn.Module):
 
         def cached_visual_forward(visual_self, pixel_values, grid_thw=None):
             del visual_self
-            if not self._cosmos_validation_video_cache_active:
+            # Video ID and grid cannot distinguish equal-sized frame subsets. Check the CP
+            # binding on every rank, including dummy calls, before any cache collectives.
+            if (
+                not self._cosmos_validation_video_cache_active
+                or getattr(target, "_cosmos_cp_local_vision_group", None) is not None
+            ):
                 return original(pixel_values, grid_thw)
             return cache.get_or_encode(
                 self._cosmos_validation_video_cache_keys,
@@ -416,6 +421,8 @@ class HFModel(nn.Module):
             "max_length_k",
             # CPU-planned groups of complete packed conversations for bounded workspaces.
             "decoder_attention_chunks",
+            # Context-parallel vision frames the offline-pack loader kept pixels for (single_vision_forward).
+            "cp_vision_frame_plan",
         }
     )
 

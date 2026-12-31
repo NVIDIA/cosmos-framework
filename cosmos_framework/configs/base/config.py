@@ -14,6 +14,7 @@ import pkgutil
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import fields as dataclass_fields
 from dataclasses import is_dataclass
 from typing import Any, Dict, List, Literal, Optional, Type, overload
@@ -277,6 +278,24 @@ def load_config(
     return config
 
 
+def _call_config_factory(
+    config_factory: Callable[..., Config], config_module: str, experiment_module: str | None
+) -> Config:
+    if experiment_module is None:
+        return config_factory()
+    else:
+        parameters = inspect.signature(config_factory).parameters
+        accepts_experiment_module = "experiment_module" in parameters or any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+        )
+        if not accepts_experiment_module:
+            raise ValueError(
+                f"{config_module}.make_config() does not accept experiment_module; "
+                "remove --experiment-module or update make_config()"
+            )
+        return config_factory(experiment_module=experiment_module)
+
+
 def _load_py_config(
     config_path: str,
     opts: list[str],
@@ -293,19 +312,7 @@ def _load_py_config(
 
     t1 = time.monotonic_ns()
     config_factory = importlib.import_module(config_module).make_config
-    if experiment_module is None:
-        config = config_factory()
-    else:
-        parameters = inspect.signature(config_factory).parameters
-        accepts_experiment_module = "experiment_module" in parameters or any(
-            parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
-        )
-        if not accepts_experiment_module:
-            raise ValueError(
-                f"{config_module}.make_config() does not accept experiment_module; "
-                "remove --experiment-module or update make_config()"
-            )
-        config = config_factory(experiment_module=experiment_module)
+    config = _call_config_factory(config_factory, config_module, experiment_module)
     t2 = time.monotonic_ns()
     logging.debug(f"importlib.import_module: took {(t2 - t1) / 1e6:.2f}ms")
 

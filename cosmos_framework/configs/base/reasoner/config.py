@@ -10,6 +10,7 @@ from cosmos_framework.runtime.logging import log
 from cosmos_framework.trainer.trainer import Trainer
 
 # isort: split
+from cosmos_framework.configs.base.reasoner.defaults.dataloader import register_data_debug
 # isort: split
 from cosmos_framework.configs.base.defaults.reasoner_optimizer import (
     register_optimizer,
@@ -51,6 +52,7 @@ def make_config() -> Config:
     register_sound_understanding()
     register_vlm_policy()
     # Register dataloader configs
+    register_data_debug()
     log.info("Registering optimizer, scheduler, checkpoint, ckpt type, and callbacks")
     register_optimizer()
     register_scheduler()

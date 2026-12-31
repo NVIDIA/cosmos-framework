@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-"""Carry vLLM's rank-ordered sampler head through the single-turn token endpoint."""
+"""Carry vLLM's rank-ordered sampler head through the token endpoint for single-turn scoring and Harbor replay."""
 
 from __future__ import annotations
 
@@ -64,12 +64,10 @@ class SamplerHeadMiddleware:
         await self.app(scope, receive, send)
 
 
-def served_sampler_head(
+def _verified_arrays(
     head: Any, width: int, sampled_tokens: list[int], sampled_logprobs: list[float]
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[np.ndarray, np.ndarray]:
     """Bind the ranked IDs/FP32 scores to the delivered sample, including masked-out head entries."""
-    import torch
-
     if not isinstance(head, dict) or type(head.get("k")) is not int or head["k"] != width:
         raise SamplerHeadProtocolError(f"served completion requires a sampler head of width {width}")
     if head.get("sampled_logprobs") != sampled_logprobs or len(sampled_tokens) != len(sampled_logprobs):
@@ -95,4 +93,28 @@ def served_sampler_head(
     in_head = ids == np.asarray(sampled_tokens)[:, None]  # [T,k]
     if (in_head & (scores != np.asarray(sampled_logprobs, dtype=np.float32)[:, None])).any():
         raise SamplerHeadProtocolError("served ranked and selected scores disagree on the same token")
-    return torch.from_numpy(ids), torch.from_numpy(scores)  # [T,k], [T,k]
+    return ids, scores
+
+
+def served_sampler_head(
+    head: Any, width: int, sampled_tokens: list[int], sampled_logprobs: list[float]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    import torch
+
+    ids, scores = _verified_arrays(head, width, sampled_tokens, sampled_logprobs)
+    return torch.from_numpy(ids), torch.from_numpy(scores)
+
+
+def append_support(dst: dict, head: Any, width: int, tokens: list[int], logprobs: list[float]) -> None:
+    """Require a masked sentinel beyond K finite entries; append every SSE delta in token order."""
+    ids, scores = _verified_arrays(head, width, tokens, logprobs)
+    finite = np.isfinite(scores)
+    if (
+        not np.isneginf(scores[:, -1]).all()
+        or (scores[:, 1:] > scores[:, :-1]).any()
+        or not ((ids == np.asarray(tokens)[:, None]) & finite).any(axis=1).all()
+        or not np.allclose(np.exp(scores.astype(np.float64)).sum(axis=1), 1.0, rtol=0, atol=1e-5)
+    ):
+        raise SamplerHeadProtocolError("incomplete, unnormalized or misaligned sampler support")
+    dst["ids"].extend(ids[finite].tolist())
+    dst["offsets"].extend((dst["offsets"][-1] + finite.sum(axis=1).cumsum()).tolist())  # [T] row ends

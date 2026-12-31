@@ -51,12 +51,12 @@ case "${1:-}" in
         # The remote shell expands its positional arguments, without depending on a mounted helper.
         # Under --export=NIL a host step has no PATH, so slurmstepd cannot resolve a bare `bash`.
         # shellcheck disable=SC2016
-        timeout "$SIGNAL_PATH_TIMEOUT_SECONDS" srun --overlap --nodes=1 --ntasks=1 -w "$node" \
+        timeout "$SIGNAL_PATH_TIMEOUT_SECONDS" srun ${POSTTRAIN_STEP_WCKEY:+"--wckey=$POSTTRAIN_STEP_WCKEY"} --overlap --nodes=1 --ntasks=1 -w "$node" \
           "$BASH" -c 'test "$(cat "$1/batch_$2")" = "$3" && printf "%s\n" "$3" >"$1/host_$2"' \
           _ "$probe_dir" "$node" "$token" || fail host-step "$node"
         [ "$(cat "$probe_dir/host_$node" 2>/dev/null)" = "$token" ] || fail host-to-batch "$node"
         if [ "$3" = 0 ]; then
-          timeout "$SIGNAL_PATH_TIMEOUT_SECONDS" srun --overlap --nodes=1 --ntasks=1 -w "$node" \
+          timeout "$SIGNAL_PATH_TIMEOUT_SECONDS" srun ${POSTTRAIN_STEP_WCKEY:+"--wckey=$POSTTRAIN_STEP_WCKEY"} --overlap --nodes=1 --ntasks=1 -w "$node" \
             --container-name "$2" bash -c "$probe_source" _ container "$node" 0 \
             "$probe_dir" "$token" "$SIGNAL_PATH_TIMEOUT_SECONDS" || fail container-step "$node"
           [ "$(cat "$probe_dir/container_$node" 2>/dev/null)" = "$token" ] || fail container-to-batch "$node"

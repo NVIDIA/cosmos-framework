@@ -208,6 +208,39 @@ def descriptor_from_hf_text_config(
     )
 
 
+def _gen_moe_settings(model: Any) -> dict[str, Any]:
+    """Read the generation-tower MoE settings off a live model.
+
+    A model built from a training experiment carries them in
+    ``config.vlm_config.model_instance.config``. A model loaded from a published
+    snapshot has no such config node, so the settings are read from the built
+    generation MoE blocks (``mlp_moe_gen``), which hold the values the network runs with.
+    A dense model has no such block and keeps the defaults.
+    """
+    try:
+        mot_cfg = model.config.vlm_config.model_instance.config
+    except AttributeError:  # includes the OmegaConf missing-key error
+        mot_cfg = None
+    if mot_cfg is not None:
+        return {
+            "shared_expert": getattr(mot_cfg, "gen_moe_shared_expert", False),
+            "shared_expert_intermediate_scale": getattr(mot_cfg, "gen_moe_shared_expert_intermediate_scale", 1),
+            "top_k": getattr(mot_cfg, "gen_moe_top_k", None),
+        }
+    for name, module in model.net.language_model.named_modules():
+        if name.endswith("mlp_moe_gen") and hasattr(module, "top_k") and hasattr(module, "shared_expert"):
+            shared = getattr(module, "shared_expert", None)
+            moe_intermediate_size = int(module.config.moe_intermediate_size)
+            return {
+                "shared_expert": shared is not None,
+                "shared_expert_intermediate_scale": (
+                    int(shared.intermediate_size) // moe_intermediate_size if shared is not None else 1
+                ),
+                "top_k": int(module.top_k),
+            }
+    return {"shared_expert": False, "shared_expert_intermediate_scale": 1, "top_k": None}
+
+
 def descriptor_from_model(model: Any) -> tuple[OmniMoTModelDescriptor, FlopFlags]:
     """Read the FLOP descriptor and matching flags off a live ``OmniMoTModel``.
 
@@ -226,11 +259,11 @@ def descriptor_from_model(model: Any) -> tuple[OmniMoTModelDescriptor, FlopFlags
         defaults because they are accounting choices, not model properties.
     """
     hf_vlm_cfg = model.net.language_model.config
-    mot_cfg = model.config.vlm_config.model_instance.config
     net_cfg = model.net.config
     text_config = hf_vlm_cfg.text_config if hasattr(hf_vlm_cfg, "text_config") else hf_vlm_cfg
 
     num_experts = int(getattr(text_config, "num_experts", 0))
+    gen_moe = _gen_moe_settings(model)
     descriptor = get_omni_mot_model_descriptor(
         hidden_size=text_config.hidden_size,
         num_hidden_layers=text_config.num_hidden_layers,
@@ -245,9 +278,10 @@ def descriptor_from_model(model: Any) -> tuple[OmniMoTModelDescriptor, FlopFlags
         moe_intermediate_size=int(getattr(text_config, "moe_intermediate_size", 0)),
         decoder_sparse_step=int(getattr(text_config, "decoder_sparse_step", 1)),
         mlp_only_layers=list(getattr(text_config, "mlp_only_layers", [])),
-        gen_moe_shared_expert=getattr(mot_cfg, "gen_moe_shared_expert", False),
-        gen_moe_shared_expert_intermediate_scale=getattr(mot_cfg, "gen_moe_shared_expert_intermediate_scale", 1),
-        gen_moe_top_k=getattr(mot_cfg, "gen_moe_top_k", None),
+        gen_moe_shared_expert=gen_moe["shared_expert"],
+        gen_moe_shared_expert_intermediate_scale=gen_moe["shared_expert_intermediate_scale"],
+        gen_moe_top_k=gen_moe["top_k"],
+        gen_num_key_value_heads=getattr(model.net, "num_gen_kv_heads", None),
         latent_patch_size=getattr(net_cfg, "latent_patch_size", 2),
         latent_channel_size=getattr(net_cfg, "latent_channel_size", 48),
         action_dim=getattr(net_cfg, "action_dim", 32),

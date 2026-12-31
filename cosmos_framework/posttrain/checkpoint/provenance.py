@@ -168,16 +168,16 @@ def replace_component_atomic(iter_dir: str, name: str, state: dict[str, Any]) ->
     """Atomically replace one small component, extending external-copy provenance first."""
     import torch
 
+    from cosmos_framework.posttrain.checkpoint.worker import wait_for_pending
+
     if not name or os.path.basename(name) != name:
         raise ValueError(f"checkpoint component name must be one path segment, got {name!r}")
+    wait_for_pending(f"atomic checkpoint component replacement ({name})")
     replacement_error: BaseException | None = None
     if _rank() == 0:
         temporary = os.path.join(iter_dir, f".{name}.pt.tmp")
         marker_temporary = os.path.join(iter_dir, EXTERNAL_COPY_PROVENANCE_FILE + ".tmp")
         try:
-            from cosmos_framework.posttrain.checkpoint.worker import join_pending_rank0
-
-            join_pending_rank0()
             if not os.path.isdir(iter_dir):
                 raise FileNotFoundError(f"cannot replace component in missing checkpoint {iter_dir!r}")
             destination = os.path.join(iter_dir, f"{name}.pt")

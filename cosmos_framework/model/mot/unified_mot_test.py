@@ -33,11 +33,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from cosmos_framework.model.mot.attention import mot_attention
 from cosmos_framework.model.mot.causal.memory_modules import ARTextLayerCache, MemoryValue
 from cosmos_framework.model.mot.sequence_pack import (
     SequencePack,
+    from_all_seq,
     from_und_gen_splits,
     get_gen_seq,
+    get_num_real_tokens,
     get_und_seq,
 )
 from cosmos_framework.model.mot.unified_mot import (
@@ -62,11 +65,13 @@ from cosmos_framework.model.reasoner.qwen3_vl.configuration_qwen3_vl import Qwen
 from cosmos_framework.model.reasoner.qwen3_vl.qwen3_vl import (
     Qwen3VLTextMLP,
     Qwen3VLTextRMSNorm,
+    Qwen3VLTextRotaryEmbedding,
 )
 from cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe import (
     Qwen3VLMoeTextMLP,
     Qwen3VLMoeTextRMSNorm,
 )
+from cosmos_framework.runtime.manifests.mot import build_packed_sequence
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -666,3 +671,229 @@ def test_edge_policy_legacy_nemotron_config_path(tmp_path, monkeypatch) -> None:
     assert Nemotron3DenseVLMoTConfig.from_json_file(str(legacy)).config_dict == {"hidden_size": 64}
     with pytest.raises(FileNotFoundError):
         Nemotron3DenseVLMoTConfig.from_json_file(str(legacy.with_name("unknown.json")))
+
+
+# ---------------------------------------------------------------------------
+# Generation tower over externally supplied text K/V
+# ---------------------------------------------------------------------------
+
+
+def _reference_packed_attention(
+    query: torch.Tensor,  # [1,N_q,H,D]
+    key: torch.Tensor,  # [1,N_kv,H_kv,D]
+    value: torch.Tensor,  # [1,N_kv,H_kv,D]
+    is_causal: bool = False,
+    causal_type: object | None = None,
+    cumulative_seqlen_Q: torch.Tensor | None = None,  # [S+1]
+    cumulative_seqlen_KV: torch.Tensor | None = None,  # [S+1]
+    max_seqlen_Q: int | None = None,
+    max_seqlen_KV: int | None = None,
+) -> torch.Tensor:  # [1,N_q,H,D]
+    """CPU stand-in for the varlen ``attention`` frontend: per-segment SDPA, rows outside every segment zero."""
+    del causal_type, max_seqlen_Q, max_seqlen_KV  # every causal segment here is square, so top-left is exact
+    q, k, v = query[0], key[0], value[0]
+    k = k.repeat_interleave(q.shape[1] // k.shape[1], dim=1)  # [N_kv,H,D]
+    v = v.repeat_interleave(q.shape[1] // v.shape[1], dim=1)  # [N_kv,H,D]
+    q_offsets = [0, q.shape[0]] if cumulative_seqlen_Q is None else cumulative_seqlen_Q.tolist()
+    kv_offsets = [0, k.shape[0]] if cumulative_seqlen_KV is None else cumulative_seqlen_KV.tolist()
+    output = torch.zeros_like(q)  # [N_q,H,D]
+    for q_start, q_end, kv_start, kv_end in zip(q_offsets[:-1], q_offsets[1:], kv_offsets[:-1], kv_offsets[1:]):
+        if q_end > q_start:
+            output[q_start:q_end] = torch.nn.functional.scaled_dot_product_attention(
+                q[q_start:q_end].transpose(0, 1),
+                k[kv_start:kv_end].transpose(0, 1),
+                v[kv_start:kv_end].transpose(0, 1),
+                is_causal=is_causal,
+            ).transpose(0, 1)
+    return output.unsqueeze(0)
+
+
+def _tiny_generator_test_config() -> Qwen3VLTextConfig:
+    return Qwen3VLTextConfig(
+        hidden_size=64,
+        intermediate_size=96,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        num_hidden_layers=1,
+    )
+
+
+def _assert_generator_half_reproduces_the_layer(
+    device: torch.device, dtype: torch.dtype, gen_num_key_value_heads: int | None, **tolerances: float
+) -> None:
+    """Recompute a MoT layer's generation rows from its own text K/V through the generator-only entry points.
+
+    A separate reasoner hands ``forward_generator_with_text_kv`` its normalized, rotated text keys and
+    values; fed this layer's own und K/V instead, the generation rows must equal the joint ``forward``.
+    """
+    torch.manual_seed(3)
+    config = _tiny_generator_test_config()
+    layer = (
+        MoTDecoderLayer(
+            config,
+            layer_idx=0,
+            layer_types=LayerTypes("qwen3_vl_dense"),
+            qk_norm_for_text=True,
+            qk_norm_for_diffusion=True,
+            gen_num_key_value_heads=gen_num_key_value_heads,
+        )
+        .to(device=device, dtype=dtype)
+        .eval()
+    )
+    with torch.no_grad():
+        for parameter in layer.parameters():  # non-trivial norm weights and projections
+            if parameter.ndim == 1:
+                parameter.normal_(1.0, 0.1)
+            else:
+                parameter.normal_(0.0, 0.2)
+
+    # Two samples, each [text | media]; non-contiguous positions so a wrong RoPE table would show.
+    pack, attention_mask, _ = build_packed_sequence(
+        "two_way",
+        packed_sequence=torch.randn(10, config.hidden_size, device=device, dtype=dtype),
+        attn_modes=["causal", "full", "causal", "full"],
+        split_lens=[4, 2, 2, 2],
+        sample_lens=[6, 4],
+        packed_und_token_indexes=torch.tensor([0, 1, 2, 3, 6, 7], device=device),
+        packed_gen_token_indexes=torch.tensor([4, 5, 8, 9], device=device),
+        num_heads=config.num_attention_heads,
+        head_dim=config.head_dim,
+        num_layers=1,
+        is_image_batch=True,
+    )
+    positions = torch.tensor([3, 4, 5, 6, 7, 8, 11, 12, 13, 14], device=device)
+    rotary = Qwen3VLTextRotaryEmbedding(config).to(device)
+    cos, sin = rotary(get_gen_seq(pack), positions[None])  # [1,N,hd] each
+    position_embeddings = (from_all_seq(cos[0], pack), from_all_seq(sin[0], pack))
+    kv_heads, head_dim = config.num_key_value_heads, config.head_dim
+
+    with torch.no_grad():
+        native, _, _ = layer(pack, attention_mask, position_embeddings)
+
+        attention = layer.self_attn
+        normed_text = layer.input_layernorm(get_und_seq(pack))  # [N_und,D]
+        text_key = attention.k_norm(attention.k_proj(normed_text).view(-1, kv_heads, head_dim))  # [N_und,H_kv,hd]
+        text_value = attention.v_proj(normed_text).view(-1, kv_heads, head_dim)  # [N_und,H_kv,hd]
+        _, text_key = attention._apply_rotary_pos_emb(
+            text_key,
+            text_key,
+            get_und_seq(position_embeddings[0]),
+            get_und_seq(position_embeddings[1]),
+            unsqueeze_dim=1,
+        )  # [N_und,H_kv,hd]
+        generator_attention = attention.forward_generator_with_text_kv(
+            layer._normalize_generator_input(pack), text_key, text_value, pack, position_embeddings
+        )  # [N_gen,D]
+        _, gen_len = get_num_real_tokens(pack)
+        generator, _ = layer._forward_generator_mlp(get_gen_seq(pack) + generator_attention, pack, gen_len)
+
+    torch.testing.assert_close(generator, get_gen_seq(native), **tolerances)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("gen_num_key_value_heads", [None, 4], ids=["shared-gqa", "gen-mha"])
+def test_generator_with_text_kv_reproduces_the_joint_layer(
+    gen_num_key_value_heads: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The real two-way plumbing (``two_way_attention`` and its generator half) over a CPU kernel.
+    monkeypatch.setattr(mot_attention, "attention", _reference_packed_attention)
+    _assert_generator_half_reproduces_the_layer(torch.device("cpu"), torch.float32, gen_num_key_value_heads)
+
+
+@pytest.mark.L0
+@pytest.mark.GPU
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA for the varlen attention kernels")
+@pytest.mark.parametrize("gen_num_key_value_heads", [None, 4], ids=["shared-gqa", "gen-mha"])
+def test_generator_with_text_kv_reproduces_the_joint_layer_on_varlen_kernels(
+    gen_num_key_value_heads: int | None,
+) -> None:
+    _assert_generator_half_reproduces_the_layer(
+        torch.device("cuda"), torch.bfloat16, gen_num_key_value_heads, rtol=2e-2, atol=2e-2
+    )
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize(
+    "case", ["unpadded-key-and-value", "unpadded-value", "extra-rows", "wrong-kv-heads", "wrong-head-dim"]
+)
+def test_generator_with_text_kv_rejects_text_kv_that_does_not_match_the_padded_pack(case: str) -> None:
+    """Text K/V must have one row per und row of the pack, padding included.
+
+    Six real text tokens pad to seven here. Handing over the six real rows used to build an 11-row
+    ``[text ; generation]`` buffer under offsets ending at 12, which a varlen kernel reads out of bounds.
+    """
+    torch.manual_seed(5)
+    config = _tiny_generator_test_config()
+    attention = PackedAttentionMoT(
+        config,
+        layer_idx=0,
+        layer_types=LayerTypes("qwen3_vl_dense"),
+        qk_norm_for_text=True,
+        qk_norm_for_diffusion=True,
+        include_und_pathway=False,
+    ).eval()
+    pack, _, _ = build_packed_sequence(
+        "two_way",
+        packed_sequence=torch.randn(10, config.hidden_size),
+        attn_modes=["causal", "full", "causal", "full"],
+        split_lens=[4, 2, 2, 2],
+        sample_lens=[6, 4],
+        packed_und_token_indexes=torch.tensor([0, 1, 2, 3, 6, 7]),
+        packed_gen_token_indexes=torch.tensor([4, 5, 8, 9]),
+        num_heads=config.num_attention_heads,
+        head_dim=config.head_dim,
+        num_layers=1,
+        is_image_batch=True,
+    )
+    num_real_text, _ = get_num_real_tokens(pack)
+    num_text_rows = get_und_seq(pack).shape[0]
+    assert (num_real_text, num_text_rows) == (6, 7)  # the pad segment adds one und row
+    rotary = Qwen3VLTextRotaryEmbedding(config)
+    cos, sin = rotary(get_gen_seq(pack), torch.arange(10)[None])  # [1,N,hd] each
+    position_embeddings = (from_all_seq(cos[0], pack), from_all_seq(sin[0], pack))
+
+    kv_heads, head_dim = config.num_key_value_heads, config.head_dim
+    text_key = torch.randn(num_text_rows, kv_heads, head_dim)  # [N_und,H_kv,hd]
+    text_value = torch.randn(num_text_rows, kv_heads, head_dim)  # [N_und,H_kv,hd]
+    if case == "unpadded-key-and-value":
+        text_key, text_value = text_key[:num_real_text], text_value[:num_real_text]
+    elif case == "unpadded-value":
+        text_value = text_value[:num_real_text]
+    elif case == "extra-rows":
+        text_key = torch.cat((text_key, text_key[:1]))
+        text_value = torch.cat((text_value, text_value[:1]))
+    elif case == "wrong-kv-heads":
+        text_key = text_key.repeat_interleave(2, dim=1)
+        text_value = text_value.repeat_interleave(2, dim=1)
+    else:
+        text_key, text_value = text_key[..., : head_dim // 2], text_value[..., : head_dim // 2]
+
+    with torch.no_grad(), pytest.raises(ValueError, match="External text K/V must cover every und row"):
+        attention.forward_generator_with_text_kv(
+            get_gen_seq(pack).new_zeros(get_gen_seq(pack).shape), text_key, text_value, pack, position_embeddings
+        )
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_generator_only_layer_builds_the_same_generation_tower() -> None:
+    """``include_und_pathway=False`` drops exactly the und tower; the generation tower's state is unchanged."""
+    config = _tiny_generator_test_config()
+    layer_types = LayerTypes("qwen3_vl_dense")
+    joint = MoTDecoderLayer(
+        config, layer_idx=0, layer_types=layer_types, qk_norm_for_text=True, qk_norm_for_diffusion=True
+    )
+    generator_only = MoTDecoderLayer(
+        config,
+        layer_idx=0,
+        layer_types=layer_types,
+        qk_norm_for_text=True,
+        qk_norm_for_diffusion=True,
+        include_und_pathway=False,
+    )
+    joint_shapes = {name: tensor.shape for name, tensor in joint.state_dict().items()}
+    generator_shapes = {name: tensor.shape for name, tensor in generator_only.state_dict().items()}
+    assert generator_shapes == {name: shape for name, shape in joint_shapes.items() if "_moe_gen" in name}

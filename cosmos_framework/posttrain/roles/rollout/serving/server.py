@@ -13,6 +13,8 @@ import socket
 import sys
 from pathlib import Path
 
+from cosmos_framework.posttrain.config.speculative import uses_block_verification
+from cosmos_framework.posttrain.roles.rollout.serving.config import R3_OPTIMIZATIONS, speculative_config_argument
 from cosmos_framework.posttrain.roles.rollout.serving.runtime.patch_vllm import apply_patch
 
 
@@ -25,9 +27,15 @@ def main() -> None:
         raise ValueError("AGENT_MEDIA_ROOT must use the authorized run directory")
     media_root.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault("AGENT_WORKER_ID", f"{socket.gethostname()}:{os.getpid()}")
-    apply_patch(check=True)
+    apply_patch(
+        check=True,
+        require_r3_snapshot=any(os.getenv(key) == "1" for key in R3_OPTIMIZATIONS.values()),
+        require_block_verification=uses_block_verification(speculative_config_argument(args) or {}),
+    )
     if "--enable-scale-out" not in args:
         args.append("--enable-scale-out")
+    if os.environ.get("POSTTRAIN_TQ_TRAJECTORY") == "1":
+        args.extend(["--middleware", "cosmos_framework.posttrain.roles.rollout.serving.media.CollectionMiddleware"])
     if os.environ.get("VLLM_SERVER_DEV_MODE") == "1":
         args.extend(["--middleware", "cosmos_framework.posttrain.roles.rollout.serving.auth.EngineControlAuth"])
     if os.environ.get("POSTTRAIN_SINGLE_TURN_PROMPTS") == "1":

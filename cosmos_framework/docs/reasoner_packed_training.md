@@ -223,14 +223,15 @@ including when no template override is selected. For reasoning inference, prefil
 stock Qwen3-VL Instruct template alone does not supply that prefix. We recommend
 a frozen code snapshot for resumed jobs.
 
-For a supported public Reasoner fine-tuning run, set `RUN_DIR` to the
-completed run directory. Use the saved configuration and the latest DCP
-checkpoint. Choose a fresh destination before running the export.
+For a Reasoner-only fine-tune (`job.task = "vlm"`), run the following from
+the public Framework checkout. Set `RUN_DIR` to the completed training run.
+Use its saved configuration, the latest DCP checkpoint and a fresh destination.
 
 ```bash
 CKPT="$RUN_DIR/checkpoints/$(cat "$RUN_DIR/checkpoints/latest_checkpoint.txt")"
-python -m cosmos_framework.scripts.export_model \
-  --checkpoint-path "$CKPT" --config-file "$RUN_DIR/config.yaml" -o "$RUN_DIR/model"
+python -m cosmos_framework.scripts.export_vlm_dcp \
+  --checkpoint-path "$CKPT" --config-file "$RUN_DIR/config.yaml" \
+  --output-dir "$RUN_DIR/model"
 ```
 
 Check the processor and chat template against the training inputs before

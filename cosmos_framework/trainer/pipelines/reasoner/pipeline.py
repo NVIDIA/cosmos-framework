@@ -24,6 +24,7 @@ from cosmos_framework.data.sequence_packing.reasoner.true_packing import (
     assert_packing_temporal_inputs_supported,
 )
 from cosmos_framework.model.attention.attention_chunks import plan_varlen_attention_chunks
+from cosmos_framework.runtime.profiling.method_timer import GradMark
 from cosmos_framework.trainer.pipelines.base import PipelineBase
 from cosmos_framework.trainer.pipelines.reasoner.config import (
     ReasonerExecutorConfig,
@@ -211,6 +212,57 @@ class ReasonerPipeline(PipelineBase):
             data.pop("decoder_attention_chunks", None)
 
         data.pop("true_packing", None)
+
+    def phase_timing_targets(
+        self,
+    ) -> tuple[dict[str, tuple[Any, str]], dict[str, tuple[list[GradMark], list[GradMark]]]]:
+        """What ``IterSpeed`` times per step, by phase: ``(forward, backward)``.
+
+        ``forward`` maps a phase to the ``(owner, method name)`` a ``MethodTimer`` brackets; ``backward`` maps a
+        phase to the start and end ``GradMark`` lists of a ``BackwardSpanTimer``. Phases are left out for parts
+        the model does not have:
+
+        - ``decoder``: the language model's forward; its backward runs from the gradient reaching its output to
+          the gradient reaching its ``inputs_embeds``, activation-checkpoint recomputation included.
+        - ``vision``: the vision tower's forward; its backward runs from the tower's output to its patch
+          embedding's output (the first layer, which the backward reaches last).
+        - ``vision_exchange``: balanced CP vision's all-to-all (``exchange_visual_tokens``); 0 with span-local
+          encoding, which does not call it.
+        - ``sound``: the audio encoder's forward; its backward runs to the output of its first convolution.
+        """
+        from cosmos_framework.model.reasoner.qwen3_vl import single_vision_forward
+
+        forward: dict[str, tuple[Any, str]] = {}
+        backward: dict[str, tuple[list[GradMark], list[GradMark]]] = {}
+        sound_owner = next((module for module in self.model.modules() if hasattr(module, "sound_und_model")), None)
+        sound = getattr(getattr(sound_owner, "sound_und_model", None), "encoder", None)
+        if isinstance(sound, torch.nn.Module):
+            forward["sound_fwd"] = (sound, "forward")
+            stem = getattr(getattr(sound, "encoder", None), "conv2d1", None)
+            ends = [GradMark(stem, "forward")] if isinstance(stem, torch.nn.Module) else []
+            backward["sound_bwd"] = ([GradMark(sound, "forward")], ends)
+        owner = next(
+            (
+                module
+                for module in self.model.modules()
+                if hasattr(module, "language_model") and hasattr(module, "visual")
+            ),
+            None,
+        )
+        if owner is not None:
+            vision, decoder = owner.visual, owner.language_model
+            forward["vision_fwd"] = (vision, "forward")
+            forward["vision_exchange_fwd"] = (single_vision_forward, "exchange_visual_tokens")
+            forward["decoder_fwd"] = (decoder, "forward")
+            backward["decoder_bwd"] = ([GradMark(decoder, "forward")], [GradMark(decoder, "forward", "inputs_embeds")])
+            backward["vision_exchange_bwd"] = (
+                [GradMark(single_vision_forward, "exchange_visual_tokens")],
+                [GradMark(single_vision_forward, "exchange_visual_tokens", 0)],
+            )
+            patch_embed = getattr(vision, "patch_embed", None)
+            ends = [GradMark(patch_embed, "forward")] if isinstance(patch_embed, torch.nn.Module) else []
+            backward["vision_bwd"] = ([GradMark(vision, "forward")], ends)
+        return forward, backward
 
     def training_forward(self, data: dict[str, Any], labels: torch.Tensor, iteration: int) -> Any:
         """Run the HF model for one training microbatch; logits or the fused Qwen3.5 caption loss."""

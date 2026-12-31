@@ -80,6 +80,39 @@ def untracked_allocation() -> Iterator[None]:
         yield
 
 
+@contextmanager
+def classic_cuda_segments() -> Iterator[None]:
+    """Allocate in classic ``cudaMalloc`` segments while ``expandable_segments:True`` is configured.
+
+    Needed for buffers this process exports over CUDA IPC and later frees. On a fabric-capable GPU
+    (GB200) torch exports an expandable segment as a ``CUmemFabricHandle``, and torch 2.13 then
+    fails to unmap it: ``empty_cache`` reads the handle as a file descriptor and raises
+    ``std::get: wrong index for variant``. A classic segment is shared and freed through
+    ``cudaIpcGetMemHandle`` / ``cudaFree`` instead. The allocator settings are process-wide, so an
+    allocation on another thread inside this block also lands in a classic segment. A block cached
+    earlier in an expandable segment is not reused while the setting is off (the allocator skips such
+    blocks; checked on torch 2.13 by the GPU test), so the cache is not emptied here: emptying it would
+    unmap cached expandable segments, the step that fails for exported ones. No-op when expandable
+    segments are off, and on a torch build without the private allocator-settings API.
+    """
+    if not hasattr(torch._C, "_accelerator_getAllocatorSettings"):
+        yield
+        return
+    settings = torch._C._accelerator_getAllocatorSettings()
+    items = [item for item in settings.split(",") if item.strip()]
+    expandable = [item for item in items if item.partition(":")[0].strip() == "expandable_segments"]
+    if not expandable or expandable[-1].partition(":")[2].strip() != "True":
+        yield
+        return
+    # A settings string may reset the options it omits: keep every other option, then restore verbatim.
+    others = [item for item in items if item not in expandable]
+    torch._C._accelerator_setAllocatorSettings(",".join([*others, "expandable_segments:False"]))
+    try:
+        yield
+    finally:
+        torch._C._accelerator_setAllocatorSettings(settings)
+
+
 class MemorySaverOffload:
     """Pause/resume this whole process's CUDA memory through torch_memory_saver.
 

@@ -15,6 +15,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+from typing import cast
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -22,10 +23,11 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from cosmos_framework.posttrain.roles.rollout.serving import tq_export
 from cosmos_framework.posttrain.roles.rollout.serving.media import MediaOccurrence, RenderedPrompt
 from cosmos_framework.posttrain.roles.rollout.serving.protocols import NormalizedRequest
 from cosmos_framework.posttrain.roles.rollout.serving.sessions import Session
-from cosmos_framework.posttrain.roles.rollout.serving.tito import PreparedPrompt
+from cosmos_framework.posttrain.roles.rollout.serving.tito import ContinuationFamily, PreparedPrompt
 from cosmos_framework.posttrain.tests.helpers.agent_session import admitted_spans
 from cosmos_framework.posttrain.tests.helpers.agent_trace import (
     ALL_PARTS,
@@ -442,3 +444,72 @@ def test_exported_messages_use_chat_key_order_with_unchanged_values(tmp_path: Pa
 
     with patch(RENDER, _renderer(registry)):
         asyncio.run(run())
+
+
+def test_compact_history_preserves_each_branch_and_full_request_archives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("POSTTRAIN_ASYNC_PUBLICATION", "1")
+    first = {
+        "role": "assistant",
+        "content": "",
+        "reasoning": "consider",
+        "tool_calls": [_call("call-1", "exec_command", cmd="ls")],
+    }
+    second = {"role": "assistant", "content": "done"}
+    prefix = [SYSTEM, TASK, first]
+    a = [*prefix, _result("call-1", "A")]
+    b = [*prefix, _result("call-1", "B")]
+    c = [*a, second, {"role": "user", "content": "continue"}]
+
+    async def run(mode: str) -> None:
+        metadata = {"task_id": "test", "agent": "dsh", "purpose": "training", "weight_version": 0}
+        if mode == "evaluation":
+            metadata["purpose"] = mode
+        if mode == "tq":
+            metadata.update(tq_collection="test", tq_sft=True)
+        # The fixture provides the read-only continuation settings as class attributes.
+        session = Session(metadata, cast(ContinuationFamily, QwenBytes(END)), "served")
+        turns = []
+        for messages, reply in [([SYSTEM, TASK], first), (a, second), (c, second), (b, second)]:
+            turns.append(await _turn(session, copy.deepcopy({"messages": messages, "tools": TOOLS}), reply))
+        assert [t.reason for t in turns] == ["initial", "append", "append", "branch"]
+        for index, (prompt, snap) in enumerate(zip(turns, session.tito.snapshots, strict=True)):
+            rid = prompt.request_id
+            output = session.requests[rid]["output_token_ids"]
+            assert isinstance(output, list) and snap.tokens() == prompt.token_ids + tuple(output)
+            assert "prompt_token_ids" not in session.requests[rid]
+            assert (session.inputs[rid]["token_ids"] is not None) == (index >= 2)
+        assert session.tito.snapshots[0].history[0] is session.tito.snapshots[1].history[0]
+        await session.seal()
+        if mode == "tq":
+            assert not session.chunks
+            with (
+                patch.object(tq_export, "publish", return_value="sp://test") as rl,
+                patch.object(tq_export, "publish_sft_snapshot", return_value={"ok": True}) as sft,
+            ):
+                await session.publish_sft()
+                await session.publish_tq(("rl",))
+                inputs = rl.call_args.args[2]
+                assert set(inputs) == {t.request_id for t in turns[2:]}
+                for t in turns[2:]:
+                    assert inputs[t.request_id]["token_ids"] == list(t.token_ids)
+                left, right = sft.call_args.args[2]
+                assert left["messages"][-2:] == [c[-1], second]
+                assert right["messages"][-2:] == [b[-1], second]
+                assert left["tools"] == right["tools"] == TOOLS
+        else:
+            directory = tmp_path / mode
+            await _stored(session, directory)
+            for t in turns:
+                saved = json.loads((directory / "requests" / t.request_id / "input.json").read_bytes())
+                assert saved["token_ids"] == list(t.token_ids)
+                assert saved["client_request"] == saved["chat"] == t.chat
+            # Export must not rematerialize all prompts in the retained session.
+            assert session.inputs[turns[0].request_id]["token_ids"] is None
+        await session.release()
+        assert not session.chunks and not session.inputs and not session.tito.snapshots
+
+    with patch(RENDER, _renderer({})):
+        for mode in ("training", "evaluation", "tq"):
+            asyncio.run(run(mode))

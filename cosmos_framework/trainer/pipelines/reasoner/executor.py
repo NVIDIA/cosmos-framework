@@ -16,14 +16,26 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import torch
+import torch.distributed as dist
 from torch.distributed.tensor import DTensor
 
 from cosmos_framework.configs.core import instantiate
 from cosmos_framework.configs.core.ownership import copy_owned_config
 from cosmos_framework.contracts.training import IGNORE_INDEX, Qwen35CaptionLoss
+from cosmos_framework.data.reasoner.cp_pack_ownership import (
+    CP_PACK_PLACEHOLDER_KEY,
+    CP_PACK_STEP_KEY,
+    cp_pack_owner,
+)
+from cosmos_framework.data.reasoner.processors.uint8_pixels import (
+    PIXEL_NORMALIZATION_SUFFIX,
+    decode_pixel_normalization,
+    normalize_pixel_rows,
+)
 from cosmos_framework.model.reasoner.fused_ce import FusedWeightedCEOutput
 from cosmos_framework.model.reasoner.offline_kd import OfflineKDStatistics
 from cosmos_framework.model.reasoner.parallel_spec import ContextParallelBatchPolicy
+from cosmos_framework.model.reasoner.qwen3_vl.single_vision_forward import CP_WINDOW_ROWS_SUFFIX
 from cosmos_framework.parallelism.vlm_context_parallel import (
     context_parallel_router_mean,
     prepare_context_parallel_batch,
@@ -38,6 +50,10 @@ from cosmos_framework.runtime.profiling.input_probe import (
 from cosmos_framework.trainer.executor import Executor
 
 from cosmos_framework.trainer.optimization.optimizer_factory import OptimizersContainer
+from cosmos_framework.trainer.pipelines.mot.batch_transport import (
+    broadcast_prepared_batch,
+    prepare_batch_transport,
+)
 from cosmos_framework.trainer.pipelines.reasoner.config import ReasonerExecutorConfig
 from cosmos_framework.trainer.pipelines.reasoner.load_balancing import compute_load_balancing_loss
 from cosmos_framework.trainer.pipelines.reasoner.losses import (
@@ -52,6 +68,67 @@ if TYPE_CHECKING:
     from cosmos_framework.configs.base.defaults.reasoner_policy import VLMModelConfig
 
 
+
+
+_CP_PACK_PIXEL_KEYS: tuple[str, ...] = ("pixel_values", "pixel_values_videos")
+_CP_PACK_TEMPLATE_SUFFIX = "_cp_pack_template"
+# Largest pixel transfer of one owned-pack round: bounds the owner's device copy of its pack's pixels.
+_CP_PACK_TRANSFER_BYTES = 4 * 2**30
+
+
+def _scatter_owner_rows(
+    rows: torch.Tensor | None,  # [sum(counts),D] on the owner's host, rank-major; None on other ranks
+    counts: list[int],
+    template: torch.Tensor,  # [0,D]
+    group: dist.ProcessGroup,
+    owner: int,
+    cp_rank: int,
+    device: torch.device,
+) -> torch.Tensor:  # [counts[cp_rank],D]
+    """Send each CP rank its block of the owner's rank-major rows, in rounds of bounded size.
+
+    Every rank runs the same rounds: a round covers consecutive ranks whose blocks fit in
+    ``_CP_PACK_TRANSFER_BYTES`` (at least one rank). The owner copies only that round's rows to the device.
+    """
+    cp_size = len(counts)
+    width = template.shape[1]
+    row_bytes = width * template.element_size()
+    offsets = [0]
+    for count in counts:
+        offsets.append(offsets[-1] + count)
+    if rows is not None and rows.shape[0] != offsets[-1]:
+        raise ValueError(f"Owner holds {rows.shape[0]} pixel rows, its layout counts {offsets[-1]}")
+    received = torch.empty((counts[cp_rank], width), dtype=template.dtype, device=device)  # [N_mine,D]
+    empty = torch.empty((0, width), dtype=template.dtype, device=device)  # [0,D]
+    start = 0
+    while start < cp_size:
+        end = start + 1
+        while end < cp_size and (offsets[end + 1] - offsets[start]) * row_bytes <= _CP_PACK_TRANSFER_BYTES:
+            end += 1
+        input_splits = [0] * cp_size
+        if rows is not None:
+            chunk = rows[offsets[start] : offsets[end]].to(device, non_blocking=True)  # [N_round,D]
+            input_splits[start:end] = counts[start:end]
+        else:
+            chunk = empty
+        output_splits = [0] * cp_size
+        if start <= cp_rank < end:
+            output_splits[owner] = counts[cp_rank]
+            output = received
+        else:
+            output = empty
+        dist.all_to_all_single(
+            output, chunk, output_split_sizes=output_splits, input_split_sizes=input_splits, group=group
+        )
+        # Free this round's device copy before the next round allocates its own.
+        del chunk
+        start = end
+    return received
+
+
+def _cp_enabled(executor: "ReasonerExecutor") -> bool:
+    parallel_dims = executor.pipeline.parallel_dims
+    return parallel_dims is not None and bool(parallel_dims.cp_enabled)
 
 
 class ReasonerExecutor(Executor):
@@ -79,6 +156,87 @@ class ReasonerExecutor(Executor):
 
         initialize_reasoner_loss(self, config, token_loss_fn)
         ReasonerExecutor.initialize_reasoner_window_state(self, config)
+
+    def host_resident_batch_keys(self, batch: dict[str, Any]) -> tuple[str, ...]:
+        """Keep an owned pack's pixels on the host: the executor sends each CP rank its rows at the pack's step."""
+        if CP_PACK_STEP_KEY not in batch:
+            return ()
+        return tuple(key for key in batch if key in _CP_PACK_PIXEL_KEYS or key.endswith(CP_WINDOW_ROWS_SUFFIX))
+
+    def prepare_fetched_batch(self, batch: dict[str, Any], *, phase: str = "Training") -> None:
+        """Exchange an owned pack as soon as it is fetched, so every callback of the step sees the pack trained."""
+        if _cp_enabled(self) and CP_PACK_STEP_KEY in batch:
+            self._exchange_owned_pack(batch, phase=phase)
+
+    def _exchange_owned_pack(self, data: dict[str, Any], *, phase: str = "Training") -> None:
+        """Replace, in place, this rank's batch for a stream step with the pack of the step's owner.
+
+        Under CP pack ownership (:mod:`cp_pack_ownership`) the loader gives the owner of stream step ``t``, CP rank
+        ``t % C``, the pack, its pixel rows laid out rank by rank (``split_pack_media_for_cp_window``), and every
+        other CP rank a placeholder. The owner broadcasts the text inputs, grids and frame plan, then sends each
+        CP rank the pixel rows of the frames that rank encodes, in rounds of at most ``_CP_PACK_TRANSFER_BYTES``,
+        so it never holds the whole pack's pixels on the device. Every rank then holds what span-local loading of
+        the pack would have given it, so the model's input is unchanged. The batch is replaced in place so the
+        step's callbacks see the pack that was trained.
+        """
+        parallel_dims = self.pipeline.parallel_dims
+        cp_size = parallel_dims.cp_mesh.size()
+        group = parallel_dims.cp_mesh.get_group()
+        cp_rank = dist.get_rank(group)
+        if cp_rank != dist.get_rank() % cp_size:
+            # The loader names this rank's CP rank global rank % C.
+            raise RuntimeError("CP pack ownership needs CP groups of consecutive global ranks")
+        device = (
+            torch.device("cuda", torch.cuda.current_device())
+            if dist.get_backend(group) == dist.Backend.NCCL
+            else torch.device("cpu")
+        )
+        step = int(data[CP_PACK_STEP_KEY])
+        owner = cp_pack_owner(step, cp_size)
+        misplaced = bool(data.get(CP_PACK_PLACEHOLDER_KEY, False)) == (cp_rank == owner)
+        # Every rank of the group must be at the same step, with the pack at its owner, or they would wait on
+        # different owners: check both together, so that every rank raises rather than one.
+        checks = torch.tensor([step, -step, int(misplaced)], dtype=torch.int64, device=device)  # [3]
+        dist.all_reduce(checks, op=dist.ReduceOp.MAX, group=group)
+        latest, earliest, any_misplaced = int(checks[0]), -int(checks[1]), int(checks[2])
+        if latest != earliest:
+            raise RuntimeError(f"{phase}: the CP group is at stream steps {earliest}..{latest}, not one step")
+        if any_misplaced:
+            raise ValueError(
+                f"{phase} step {step}: a CP rank holds a placeholder for a step it owns or a pack for a step it does "
+                f"not own (the owner is CP rank {owner}); this rank holds "
+                f"{'the pack' if not data.get(CP_PACK_PLACEHOLDER_KEY) else 'a placeholder'}"
+            )
+        prepared = None
+        if cp_rank == owner:
+            text = {key: value for key, value in data.items() if key not in _CP_PACK_PIXEL_KEYS}
+            for key in _CP_PACK_PIXEL_KEYS:
+                if key in data:
+                    # An empty row of the right width and dtype; it travels in the transport header.
+                    text[key + _CP_PACK_TEMPLATE_SUFFIX] = torch.empty(
+                        (0, data[key].shape[1]), dtype=data[key].dtype
+                    )  # [0,D]
+            prepared = prepare_batch_transport(text)
+        payload = broadcast_prepared_batch(prepared, group=group, group_src=owner)
+        if not isinstance(payload, dict):
+            raise TypeError(f"Expected a dictionary owned-pack payload, got {type(payload).__name__}")
+        for key in _CP_PACK_PIXEL_KEYS:
+            template = payload.pop(key + _CP_PACK_TEMPLATE_SUFFIX, None)
+            rows_tensor = payload.pop(key + CP_WINDOW_ROWS_SUFFIX, None)
+            if template is None:
+                continue
+            if rows_tensor is None:
+                raise ValueError(f"Owned pack has {key} without its per-rank row counts")
+            counts = [int(count) for count in rows_tensor.tolist()]
+            if len(counts) != cp_size:
+                raise ValueError(f"Owned pack lays {key} out for {len(counts)} ranks, the CP group has {cp_size}")
+            payload[key] = _scatter_owner_rows(
+                data[key] if cp_rank == owner else None, counts, template, group, owner, cp_rank, device
+            )
+        # The step's pack is now complete on every rank: a later step function does not exchange it again.
+        payload.pop(CP_PACK_STEP_KEY)
+        data.clear()
+        data.update(payload)
 
     def initialize_reasoner_probe(self: "ReasonerExecutor") -> None:
         self._parity_probe_step: int = 0
@@ -120,8 +278,17 @@ class ReasonerExecutor(Executor):
             raise ValueError("MoE accumulation lookahead requires an enabled objective and GAS > 1")
         if self._weighted_ce_window_plan is not None or self._weighted_ce_window_denominator is not None:
             raise RuntimeError("The preceding weighted-CE accumulation window has not finished")
+        # Under CP pack ownership only a step's owner holds its labels before the step's exchange, so the owner
+        # counts the step's denominator once and the other CP ranks count zero; a replicated loader gives every CP
+        # rank the labels, and each counts 1/CP of them.
+        owned = [CP_PACK_STEP_KEY in batch for batch in batches]
+        if any(owned) and not all(owned):
+            raise ValueError("An accumulation window mixes CP pack ownership batches with replicated ones")
         denominators: list[torch.Tensor] = []
         for batch in batches:
+            if batch.get(CP_PACK_PLACEHOLDER_KEY):
+                denominators.append(torch.zeros(()))  # another CP rank owns this step and counts it
+                continue
             labels = batch.get("labels")
             if not isinstance(labels, torch.Tensor):
                 raise TypeError("MoE accumulation lookahead requires pretokenized CPU labels")
@@ -134,7 +301,7 @@ class ReasonerExecutor(Executor):
                 )
             )
         plan = torch.stack(denominators).to(next(self.pipeline.parameters()).device)
-        if self.pipeline.parallel_dims is not None and self.pipeline.parallel_dims.cp_enabled:
+        if self.pipeline.parallel_dims is not None and self.pipeline.parallel_dims.cp_enabled and not any(owned):
             # The CP-aware loader replicates full labels, unlike fused CE's local targets.
             plan.div_(self.pipeline.parallel_dims.cp_mesh.size())
         if torch.distributed.is_initialized():
@@ -324,6 +491,8 @@ class ReasonerExecutor(Executor):
         and the loss — are the same either way. Left-padding would break that silently;
         ``unit_tests/test_monkey_patch.py`` pins it.
         """
+        if _cp_enabled(self) and CP_PACK_STEP_KEY in data:
+            self._exchange_owned_pack(data)
         data, labels = _prepare_batch_and_labels(self, data)  # labels: [B,T]
         token_mask = data.get("context_parallel_token_mask", data.get("attention_mask"))
         self.pipeline._set_moe_token_mask(token_mask)
@@ -476,7 +645,11 @@ class ReasonerExecutor(Executor):
 
         Like ``training_step``, position_ids are computed internally by the model and
         ``attention_mask`` is forwarded (see that method's notes).
+
+        A batch from a loader under CP pack ownership is exchanged as in training.
         """
+        if _cp_enabled(self) and CP_PACK_STEP_KEY in data:
+            self._exchange_owned_pack(data, phase="Validation")
         return validation_step_core(self, data, iteration)
 
 
@@ -508,8 +681,30 @@ def initialize_reasoner_loss(
         )
 
 
+def _normalize_uint8_pixels(self: ReasonerExecutor, data: dict) -> None:
+    """Normalize, in place, the uint8 pixel rows a loader kept on the host (``host_pixel_dtype="uint8"``).
+
+    Each such key comes with its processor normalization (int32-encoded, so the low-precision callback leaves it
+    exact); the rows become the processor's float32 values, rounded to the model's precision as the model would
+    round them itself.
+    """
+    for key in [key for key in data if key.endswith(PIXEL_NORMALIZATION_SUFFIX)]:
+        normalization = decode_pixel_normalization(data.pop(key))  # [2,C]
+        pixel_key = key[: -len(PIXEL_NORMALIZATION_SUFFIX)]
+        rows = data.get(pixel_key)
+        if isinstance(rows, torch.Tensor) and rows.dtype == torch.uint8:
+            data[pixel_key] = normalize_pixel_rows(rows, normalization, self.pipeline.precision)  # [N,D]
+    for key in _CP_PACK_PIXEL_KEYS:
+        rows = data.get(key)
+        if isinstance(rows, torch.Tensor) and rows.dtype == torch.uint8:
+            raise ValueError(
+                f"{key} holds uint8 pixels without their normalization ({key}{PIXEL_NORMALIZATION_SUFFIX})"
+            )
+
+
 def _prepare_batch_and_labels(self: ReasonerExecutor, data: dict) -> tuple[dict, torch.Tensor]:
     """Return the model inputs and labels in the data producer's declared alignment."""
+    _normalize_uint8_pixels(self, data)
     self.pipeline._prepare_true_packing(data)
     if "next_token_labels" in data:
         if "labels" in data:

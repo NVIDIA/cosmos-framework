@@ -300,7 +300,7 @@ async def _relay_streaming(
         # on_publication_failure already aborts this request on every engine.
         raise proxy.publication_error(failed.reason, committed=False) from failed
     except BaseException as error:
-        if isinstance(error, httpx.HTTPError):
+        if isinstance(error, httpx.HTTPError) and not isinstance(error, httpx.PoolTimeout):
             proxy.pool.suspend(target_url, reason=type(error).__name__)
         with anyio.CancelScope(shield=True):
             try:
@@ -391,7 +391,8 @@ def _relay_non_streaming(
                     yield raw_chunk
             completed = True
         except httpx.HTTPError as error:
-            proxy.pool.suspend(target_url, reason=type(error).__name__)
+            if not isinstance(error, httpx.PoolTimeout):
+                proxy.pool.suspend(target_url, reason=type(error).__name__)
             if not isinstance(error, _PRE_SEND_ERRORS):
                 with anyio.CancelScope(shield=True):
                     await proxy.abort_engine_request(target_url, request_id)

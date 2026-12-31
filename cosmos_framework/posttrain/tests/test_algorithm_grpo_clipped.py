@@ -570,3 +570,40 @@ def test_logprobs_are_computed_in_fp32_even_on_a_bf16_model():
     assert lp16.dtype == torch.bfloat16
     # and the fp32 result genuinely carries information bf16 rounds away
     assert (lp32 - lp32.to(torch.bfloat16).float()).abs().max() > 0
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_cispo_clips_only_the_detached_weight() -> None:
+    """Both advantage signs retain score gradients outside the band. KL and centering stay separate."""
+    from cosmos_framework.posttrain.algorithm.primitives.policy_gradient import clipped_policy_gradient_loss
+
+    ratios = torch.tensor([0.1, 1.5, 10.0, 0.1, 1.5, 10.0, 10.0], dtype=torch.float64)
+    adv = torch.tensor([1, 1, 1, -1, -1, -1, 0], dtype=ratios.dtype)
+    current = torch.full_like(ratios, -4.0, requires_grad=True)
+    anchor = (current.detach() - ratios.log()).requires_grad_()
+    external = torch.linspace(0.2, 0.8, len(adv), dtype=ratios.dtype, requires_grad=True)
+    reference = current.detach() + 0.25
+    stats = {}
+    loss = clipped_policy_gradient_loss(
+        current,
+        anchor,
+        adv,
+        0.5,
+        5.0,
+        surrogate="cispo",
+        lower_bound_ratio=None,
+        token_counts=torch.tensor([2, 3, 2]),
+        stats=stats,
+        token_weight=external,
+        centering=0.1 * current,
+        reference=reference,
+        kl_beta=0.3,
+        kl_estimator="k2",
+    )
+    loss.sum().backward()
+    score = -adv * ratios.clamp(0.5, 6.0) * external.detach() + 0.1 * adv
+    torch.testing.assert_close(loss, score * current + 0.15 * (current - reference).square())
+    torch.testing.assert_close(current.grad, score + 0.3 * (current.detach() - reference))
+    assert anchor.grad is None and external.grad is None
+    assert stats["clip_count"] == 5 and stats["seq_clip_count"] == 3

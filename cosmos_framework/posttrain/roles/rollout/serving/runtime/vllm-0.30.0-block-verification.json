@@ -1,0 +1,14 @@
+{
+  "vllm/v1/worker/gpu/sample/gumbel.py": {
+    "original_sha256": "3ec1df510bdad13e8b0a457b5b67c98affdf6e57369e56cb471246cc8f40dd34",
+    "patched_sha256": "c599a284633efcdd861e73356c4a28c8ec5ac73e868ced0c80f7c9bc88de70d7"
+  },
+  "vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py": {
+    "original_sha256": "b70043550938a1df9aecc85d8c8224c38c929ca34f68834572f6e723854d2027",
+    "patched_sha256": "1755de526347c06c2fc34c44687726866f5a24ae36634fbadf207573d0daa120"
+  },
+  "vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py": {
+    "original_sha256": "214b61fa0abe88573beb779872c035b3954e5651a85bd438d99ee5905d3a62ec",
+    "patched_sha256": "078aebfcbbc3adb06d73e986a4b0d5e09fbb64f4fc97c6a7e2f5f4eb98f920f2"
+  }
+}

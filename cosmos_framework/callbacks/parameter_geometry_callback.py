@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 
@@ -169,8 +169,23 @@ def compute_qk_geometry_metrics(vfm: torch.nn.Module) -> dict[str, torch.Tensor 
     return results
 
 
+@torch.no_grad()
+def compute_text_value_metrics(vfm: torch.nn.Module) -> dict[str, torch.Tensor]:
+    """Collect the effective generator text gains and any learned corrections in layer order."""
+    scale = getattr(vfm, "text_value_scale_moe_gen", None)
+    if scale is None:
+        return {}
+
+    # After FSDP resharding, even ranks with an empty delta shard must join the gather.
+    delta = _materialize_tensor(scale.delta.detach()).float() if scale.delta is not None else None
+    metrics = {"text_value_scale": scale.effective_scale(delta)}
+    if delta is not None:
+        metrics["text_value_delta"] = delta
+    return metrics
+
+
 class ParameterGeometryCallback(EveryN):
-    """Log QK scale proxies and multimodal boundary norms."""
+    """Log QK scale proxies, multimodal boundary norms and generator text value scales."""
 
     def __init__(self, every_n: int = 250) -> None:
         super().__init__(every_n=every_n)
@@ -186,6 +201,7 @@ class ParameterGeometryCallback(EveryN):
     ) -> None:
         qk_metrics = compute_qk_geometry_metrics(model.net)
         boundary_norms = compute_boundary_norms(model.net)
+        text_value_metrics = compute_text_value_metrics(cast(torch.nn.Module, model.net))
 
         if not (distributed.is_rank0() and wandb.run):
             return
@@ -193,6 +209,15 @@ class ParameterGeometryCallback(EveryN):
         log_dict: dict[str, float] = {
             f"parameter_geometry/boundary_norm/{path}": value.item() for path, value in boundary_norms.items()
         }
+
+        for metric_name, values in text_value_metrics.items():
+            prefix = f"parameter_geometry/{metric_name}/gen"
+            values = values.float().cpu()
+            for layer_idx, value in enumerate(values.tolist()):
+                log_dict[f"{prefix}/layer_{layer_idx:03d}"] = value
+            log_dict[f"{prefix}/mean"] = values.mean().item()
+            log_dict[f"{prefix}/min"] = values.min().item()
+            log_dict[f"{prefix}/max"] = values.max().item()
 
         if qk_metrics:
             layer_indices = qk_metrics["layer_indices"]

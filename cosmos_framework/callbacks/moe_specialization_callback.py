@@ -44,11 +44,11 @@ except ImportError:
 from torch.distributed.tensor import DTensor, Partial
 
 from cosmos_framework.callbacks.every_n import EveryN
+from cosmos_framework.callbacks.moe_callback_utils import first_dtensor_device_mesh, tower_moe_block
 from cosmos_framework.trainer.pipelines.base import PipelineBase
 
 if TYPE_CHECKING:
     from cosmos_framework.trainer.trainer import Trainer
-from cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe import Qwen3VLMoeTextSparseMoeBlock
 from cosmos_framework.parallelism import context as distributed
 
 _RANK_EPSILON = 1e-12
@@ -107,7 +107,10 @@ def _materialize_parameter(parameter: torch.Tensor) -> torch.Tensor:
 
 
 def compute_moe_router_geometry_metrics(vfm: torch.nn.Module) -> dict[str, dict]:
-    """Compute checkpoint-compatible router geometry metrics per layer and tower."""
+    """Compute checkpoint-compatible router geometry metrics per layer and tower.
+
+    A tower the model was built without is omitted from the result.
+    """
     results: dict[str, dict] = {}
     with torch.no_grad():
         for tower in ("und", "gen"):
@@ -119,8 +122,8 @@ def compute_moe_router_geometry_metrics(vfm: torch.nn.Module) -> dict[str, dict]
             spectral_ranks_normalized: list[torch.Tensor] = []
 
             for layer_idx, layer in enumerate(vfm.language_model.model.layers):
-                mlp = layer.mlp if tower == "und" else getattr(layer, "mlp_moe_gen", None)
-                if not isinstance(mlp, Qwen3VLMoeTextSparseMoeBlock):
+                mlp = tower_moe_block(layer, tower)
+                if mlp is None:
                     continue
 
                 gate_weight = _materialize_parameter(mlp.gate.weight)
@@ -147,11 +150,6 @@ def compute_moe_router_geometry_metrics(vfm: torch.nn.Module) -> dict[str, dict]
                     "spectral_rank_normalized": torch.stack(spectral_ranks_normalized),
                 }
     return results
-
-
-def _get_device_mesh(vfm: torch.nn.Module) -> Any:
-    weight = vfm.language_model.model.layers[0].self_attn.q_proj.weight
-    return weight.device_mesh if isinstance(weight, DTensor) else None
 
 
 def _allreduce_dtensor(t: torch.Tensor, device_mesh: Any) -> torch.Tensor:
@@ -183,6 +181,8 @@ def compute_moe_coactivation_metrics(vfm: torch.nn.Module) -> dict[str, dict]:
     certain expert pairs are systematically selected together — a sign of
     redundancy rather than specialization.
 
+    A tower the model was built without is omitted from the result.
+
     Returns a dict: tower -> {
         "layer_indices":  list[int]          — actual model layer positions
         "max_coact":      Tensor[num_moe_layers]  — worst pair per layer
@@ -191,7 +191,7 @@ def compute_moe_coactivation_metrics(vfm: torch.nn.Module) -> dict[str, dict]:
     }
     """
     with torch.no_grad():
-        device_mesh = _get_device_mesh(vfm)
+        device_mesh = first_dtensor_device_mesh(vfm.language_model.model.layers)
         if device_mesh is None:
             return {}
 
@@ -202,8 +202,8 @@ def compute_moe_coactivation_metrics(vfm: torch.nn.Module) -> dict[str, dict]:
             num_layers = len(vfm.language_model.model.layers)
             for layer_idx in range(num_layers):
                 layer = vfm.language_model.model.layers[layer_idx]
-                mlp = layer.mlp if tower == "und" else getattr(layer, "mlp_moe_gen", None)
-                if not isinstance(mlp, Qwen3VLMoeTextSparseMoeBlock):
+                mlp = tower_moe_block(layer, tower)
+                if mlp is None:
                     continue
 
                 coact_counts = _allreduce_dtensor(mlp.get_coactivation_counts(reset=True), device_mesh)  # [N, N]

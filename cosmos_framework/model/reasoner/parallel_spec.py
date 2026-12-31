@@ -52,4 +52,7 @@ class ContextParallelModelSpec:
     require_default_rope: bool = False
     decoder_packing_key: str | None = None
     fusion_module: nn.Module | None = None
+    # The module whose forward encodes media into the complete row (the single-vision forward). When set,
+    # each CP rank encodes only the frames whose visual tokens fall in its own token span.
+    vision_module: nn.Module | None = None
     external_objective: bool = False

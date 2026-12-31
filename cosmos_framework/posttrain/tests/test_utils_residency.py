@@ -14,6 +14,7 @@ from torch.distributed.device_mesh import init_device_mesh
 from cosmos_framework.posttrain.utils.residency import (
     MEMORY_SAVER_ENABLE_ENV,
     HostOffload,
+    classic_cuda_segments,
     make_offload,
     memory_saver_active,
     untracked_allocation,
@@ -143,6 +144,60 @@ def test_without_the_memory_saver_hook_the_host_mover_is_selected(monkeypatch: p
     assert isinstance(make_offload(), HostOffload)
     with untracked_allocation():  # plain pass-through when nothing is tracked
         pass
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_classic_cuda_segments_turns_expandable_off_and_restores_the_exact_settings():
+    """IPC-exported buffers bypass expandable segments; every other allocator option survives."""
+    prior = torch._C._accelerator_getAllocatorSettings()
+    try:
+        for configured, inside in (
+            ("max_split_size_mb:256,expandable_segments:True", "max_split_size_mb:256,expandable_segments:False"),
+            ("expandable_segments:False", "expandable_segments:False"),
+        ):
+            torch._C._accelerator_setAllocatorSettings(configured)
+            with classic_cuda_segments():
+                assert torch._C._accelerator_getAllocatorSettings() == inside
+            assert torch._C._accelerator_getAllocatorSettings() == configured
+    finally:
+        # A settings string keeps the options it omits: turn expandable segments off, then replay the original.
+        torch._C._accelerator_setAllocatorSettings("expandable_segments:False")
+        if prior:
+            torch._C._accelerator_setAllocatorSettings(prior)
+
+
+@cuda
+@pytest.mark.L1
+@pytest.mark.GPU
+def test_classic_cuda_segments_does_not_reuse_a_cached_expandable_block():
+    """A block freed under expandable segments stays cached; the buffer must still get a classic segment.
+
+    The allocator checks the setting when it picks a cached block, so ``classic_cuda_segments`` needs no
+    ``empty_cache``; this test fails if a torch upgrade reuses the cached expandable block."""
+    prior = torch._C._accelerator_getAllocatorSettings()
+    torch._C._accelerator_setAllocatorSettings("expandable_segments:True")
+    try:
+        size = 256 << 20
+
+        def segment_of(tensor: torch.Tensor) -> dict:
+            address = tensor.data_ptr()
+            return next(
+                s for s in torch.cuda.memory_snapshot() if s["address"] <= address < s["address"] + s["total_size"]
+            )
+
+        cached = torch.empty(size, dtype=torch.uint8, device="cuda")
+        assert segment_of(cached)["is_expandable"]
+        del cached
+        with classic_cuda_segments():
+            buffer = torch.empty(size, dtype=torch.uint8, device="cuda")
+        assert not segment_of(buffer)["is_expandable"]
+        del buffer
+    finally:
+        torch.cuda.empty_cache()
+        torch._C._accelerator_setAllocatorSettings("expandable_segments:False")
+        if prior:
+            torch._C._accelerator_setAllocatorSettings(prior)
 
 
 @pytest.mark.L0

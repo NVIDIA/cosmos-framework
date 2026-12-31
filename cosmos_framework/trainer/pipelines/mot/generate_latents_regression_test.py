@@ -800,7 +800,7 @@ def test_batched_cfg_runs_one_doubled_forward_per_guided_step(tmp_path: Path, mo
 
 # One more spawned two-rank gloo session: a ``dp_shard`` 2 mesh (the FSDP shard group of a replica) whose two
 # ranks hold DIFFERENT requests, as two replicas of the original throughput preset do. Every scenario records
-# the shard-group reductions (op, group, dtype, value sent and after, forwards so far), every ``_velocity`` call's
+# the shard group's collectives (op, group, dtype, value sent and after, forwards so far), every ``_velocity`` call's
 # stream count and the forwards, and compares each rank's latents with its own single-process run.
 
 _SHARD_GROUP_SCENARIOS: dict[str, dict[str, dict[str, Any]]] = {
@@ -821,6 +821,7 @@ def _two_rank_shard_group_worker(rank: int, directory: str) -> None:
     )
     report: dict[str, Any] = {"rank": rank, "scenarios": {}}
     real_all_reduce = torch.distributed.all_reduce
+    real_all_gather = torch.distributed.all_gather
     try:
         # Single process: the network has no mesh. The per-sample fake equals the module fake for every one-sample
         # pack, and the doubled pack of the batched_cfg scenario then equals its sequential run (REFERENCE_T2I_LATENT).
@@ -869,7 +870,7 @@ def _two_rank_shard_group_worker(rank: int, directory: str) -> None:
                     tensor: torch.Tensor, op: Any = dist.ReduceOp.SUM, group: Any = None, async_op: bool = False
                 ) -> Any:
                     record = {
-                        "op": "MAX" if op == dist.ReduceOp.MAX else str(op),
+                        "op": {dist.ReduceOp.MAX: "MAX", dist.ReduceOp.MIN: "MIN"}.get(op, str(op)),
                         "group": group_label(group),
                         "group_size": dist.get_world_size(group),
                         "dtype": str(tensor.dtype),
@@ -881,6 +882,22 @@ def _two_rank_shard_group_worker(rank: int, directory: str) -> None:
                     reductions.append(record)
                     return result
 
+                def spy_all_gather(
+                    tensors: list[torch.Tensor], tensor: torch.Tensor, group: Any = None, async_op: bool = False
+                ) -> Any:
+                    record = {
+                        "op": "GATHER",
+                        "group": group_label(group),
+                        "group_size": dist.get_world_size(group),
+                        "dtype": str(tensor.dtype),
+                        "sent": tensor.tolist(),
+                        "forwards_before": len(net.calls),
+                    }
+                    result = real_all_gather(tensors, tensor, group=group, async_op=async_op)
+                    record["value"] = [value.tolist() for value in tensors]
+                    reductions.append(record)
+                    return result
+
                 real_velocity = executor.pipeline._velocity
 
                 def spy_velocity(noise: list[torch.Tensor], *arguments: Any) -> Any:
@@ -889,10 +906,12 @@ def _two_rank_shard_group_worker(rank: int, directory: str) -> None:
 
                 executor.pipeline._velocity = spy_velocity
                 torch.distributed.all_reduce = spy_all_reduce
+                torch.distributed.all_gather = spy_all_gather
                 try:
                     latents = executor.generate_latents(prompts, **options)
                 finally:
                     torch.distributed.all_reduce = real_all_reduce
+                    torch.distributed.all_gather = real_all_gather
                 item.update(
                     forwards=len(net.calls),
                     reference_forwards=len(reference_calls),
@@ -939,10 +958,30 @@ def shard_group_reports(tmp_path_factory: pytest.TempPathFactory) -> tuple[dict[
     return reports[0], reports[1]
 
 
+def _gathers(item: dict[str, Any]) -> list[dict[str, Any]]:
+    """The per-call ``SamplingAlignment.step`` gathers, the final all-done one included."""
+    return [record for record in item["reductions"] if record["op"] == "GATHER"]
+
+
 def _step_pattern(item: dict[str, Any]) -> list[int]:
-    """Forwards per ``velocity_fn`` call (real steps, then padding calls) from the per-call uint8 reductions."""
-    starts = [record["forwards_before"] for record in item["reductions"] if record["dtype"] == "torch.uint8"]
-    return [after - before for before, after in zip(starts, [*starts[1:], item["forwards"]], strict=True)]
+    """Forwards per ``velocity_fn`` call (real steps, then padding calls) from the per-call gathers.
+
+    The last gather is the one in which every rank reports its solver done: that call runs no forward.
+    """
+    starts = [record["forwards_before"] for record in _gathers(item)]
+    pattern = [after - before for before, after in zip(starts, [*starts[1:], item["forwards"]], strict=True)]
+    assert pattern[-1] == 0
+    return pattern[:-1]
+
+
+def _sent_guided(item: dict[str, Any]) -> list[int]:
+    """This rank's own guidance need per velocity call (the final all-done gather excluded)."""
+    return [record["sent"][0] for record in _gathers(item)[:-1]]
+
+
+def _agreed_guided(item: dict[str, Any]) -> list[int]:
+    """Whether any shard rank needed guidance per velocity call (the final all-done gather excluded)."""
+    return [int(any(row[0] for row in record["value"])) for record in _gathers(item)[:-1]]
 
 
 def _local_pattern(timesteps: list[float]) -> list[int]:
@@ -970,24 +1009,28 @@ def test_shard_group_pads_the_shorter_solver_run_with_discarded_calls(
         assert item["equal"] is True
         assert item["forwards"] == 2 * steps and _step_pattern(item) == [2] * steps
         assert item["labels"] == ["cond", "uncond"] * steps
-        # One int32 MAX of the local step count on the dp_shard group before any forward, then one uint8 MAX per
-        # velocity_fn call (padding calls included), every reduction yielding the shard group's maximum.
+        # One int32 request MIN (schedule, batched CFG, CFG parallelism, sampling calls) on the dp_shard group before
+        # any forward, then one int32 gather per
+        # velocity_fn call (padding calls included) and the final gather in which both ranks report done.
         assert [
             (r["op"], r["group"], r["group_size"], r["dtype"], r["forwards_before"]) for r in item["reductions"]
         ] == [
-            ("MAX", "dp_shard", 2, "torch.int32", 0),
-            *[("MAX", "dp_shard", 2, "torch.uint8", 2 * step) for step in range(steps)],
+            ("MIN", "dp_shard", 2, "torch.int32", 0),
+            *[("GATHER", "dp_shard", 2, "torch.int32", 2 * step) for step in range(steps + 1)],
         ]
-        assert [r["value"] for r in item["reductions"]] == [[steps], *[[1]] * steps]
-    assert rank0["reductions"][0]["sent"] == [steps] and rank1["reductions"][0]["sent"] == [2]
+        assert _agreed_guided(item) == [1] * steps
+    # [guided, postprocess forwards, padding, refused]: rank 1 pads from its third call on, reporting the guidance of
+    # the guided call it repeats.
+    assert [r["sent"] for r in _gathers(rank0)] == [[1, 0, 0, 0]] * steps + [[1, 0, 1, 0]]
+    assert [r["sent"] for r in _gathers(rank1)] == [[1, 0, 0, 0]] * 2 + [[1, 0, 1, 0]] * 3
     assert rank0["reference_forwards"] == 2 * steps and rank1["reference_forwards"] == 4
     torch.testing.assert_close(
         torch.tensor(rank0["latents"][0]), torch.tensor(REFERENCE_T2I_LATENT), rtol=0.0, atol=REFERENCE_ATOL
     )
-    # Rank 1: its two real steps at the descending 2-step schedule, then the padding calls at its first timestep.
+    # Rank 1: its two real steps at the descending 2-step schedule, then the padding calls repeating its last call.
     real, padding = rank1["timesteps"][:4], rank1["timesteps"][4:]
     assert real == rank1["reference_timesteps"] and real[0] > real[2]
-    assert real == [real[0], real[0], real[2], real[2]] and padding == [real[0]] * 4
+    assert real == [real[0], real[0], real[2], real[2]] and padding == [real[2]] * 4
     assert not torch.allclose(
         torch.tensor(rank1["latents"][0]), torch.tensor(REFERENCE_T2I_LATENT), rtol=0.0, atol=REFERENCE_ATOL
     )
@@ -1003,9 +1046,9 @@ def test_shard_group_forces_the_guided_pair_on_an_unguided_rank(
         assert item["equal"] is True
         assert item["forwards"] == 2 * steps and _step_pattern(item) == [2] * steps
         assert item["labels"] == ["cond", "uncond"] * steps
-        assert [r["value"] for r in item["reductions"][1:]] == [[1]] * steps
-    assert [r["sent"] for r in rank0["reductions"][1:]] == [[1]] * steps
-    assert [r["sent"] for r in rank1["reductions"][1:]] == [[0]] * steps
+        assert _agreed_guided(item) == [1] * steps
+    assert _sent_guided(rank0) == [1] * steps
+    assert _sent_guided(rank1) == [0] * steps
     # Rank 1 (guidance 1.0) ran the unconditional forward for its peer but returned its conditional velocities:
     # its latents are its own unguided single-process result, not the guided one.
     assert rank1["reference_forwards"] == steps
@@ -1032,8 +1075,8 @@ def test_shard_group_step_pattern_is_the_max_of_both_ranks(
     for item, local in ((rank0, [1, 2, 2, 1]), (rank1, local1)):
         assert item["equal"] is True
         assert _step_pattern(item) == expected
-        assert [r["sent"] for r in item["reductions"][1:]] == [[int(n == 2)] for n in local]
-        assert [r["value"] for r in item["reductions"][1:]] == [[int(n == 2)] for n in expected]
+        assert _sent_guided(item) == [int(n == 2) for n in local]
+        assert _agreed_guided(item) == [int(n == 2) for n in expected]
     assert rank1["labels"] == [label for n in expected for label in (["cond", "uncond"] if n == 2 else ["cond"])]
 
 
@@ -1049,7 +1092,9 @@ def test_shard_group_batched_cfg_issues_one_doubled_forward_per_guided_step(
         assert item["equal"] is True
         assert item["forwards"] == item["reference_forwards"] == steps
         assert item["velocity_items"] == [2] * steps and _step_pattern(item) == [1] * steps
-        assert [r["value"] for r in item["reductions"][1:]] == [[1]] * steps
+        # Schedule allowed, batched, no split, one sampling call ([calls, -calls]).
+        assert item["reductions"][0]["op"] == "MIN" and item["reductions"][0]["value"] == [1, 1, 0, 1, -1]
+        assert _agreed_guided(item) == [1] * steps
     assert rank0["forwards"] == rank1["forwards"] and rank0["velocity_items"] == rank1["velocity_items"]
     assert torch.equal(torch.tensor(rank0["latents"][0]), torch.tensor(rank1["latents"][0]))
     # The batched latent is the sequential CFG latent: rank 0 runs the recorded T2I request.

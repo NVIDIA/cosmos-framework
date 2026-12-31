@@ -82,7 +82,6 @@ FIXED_FIELDS: dict[str, Any] = {
     "min_filter_prefix_tokens": None,
     "logprob_dtype": "float32",
     "loss_type": "seq-mean-token-mean",
-    "sequence_packing": False,
     "min_informative_groups": 0,
     "min_informative_groups_frac": None,
     "dynamic_sampling_on_budget_exhausted": "raise",
@@ -341,6 +340,8 @@ class MOPDConfig(GRPOConfig):
                     f"MOPD requires rl.{name}={expected!r}, got {getattr(self, name)!r}; "
                     "the inherited GRPO setting has no MOPD meaning"
                 )
+        if self.sequence_packing and self.train_order != "token_pack":
+            raise ValueError("MOPD sequence_packing requires rl.train_order='token_pack'")
         # A pending FIFO batch would reach replay without the synchronous teacher turn.
         if self.resolved_max_weight_version_span:
             raise ValueError("MOPD requires rl.max_weight_version_span unset or 0")
@@ -370,6 +371,7 @@ def validate_runtime(
     model_config: Any,
     policy_model_id: str | None = None,
     metadata_columns: tuple[str, ...] | None = None,
+    experience_kind: str = SINGLE_TURN,
 ) -> None:
     """CPU-only MOPD preflight across the rl, rollout and policy trees, before any placement.
 
@@ -386,6 +388,8 @@ def validate_runtime(
 
     if not isinstance(rl, MOPDConfig):
         raise TypeError(f"the MOPD entry requires rl: MOPDConfig, got {type(rl).__name__}")
+    if rl.sequence_packing and experience_kind != HARBOR:
+        raise ValueError("MOPD sequence_packing requires Harbor recorded episodes")
     columns = tuple(rl.data.metadata_columns) if metadata_columns is None else metadata_columns
     rl.distillation.validate(metadata_columns=columns)
     _validate_online_policy_identity(rl, rollout, model_backend, model_config, policy_model_id=policy_model_id)

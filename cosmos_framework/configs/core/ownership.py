@@ -4,7 +4,7 @@
 """Independent configuration snapshots at component construction boundaries."""
 
 from copy import deepcopy
-from typing import TypeVar, cast
+from typing import Any, TypeVar, cast
 
 from omegaconf import DictConfig, ListConfig, OmegaConf, read_write
 from omegaconf.base import Node
@@ -59,3 +59,16 @@ def copy_owned_config(config: ConfigT, *, writable: bool = False) -> ConfigT:
             OmegaConf.resolve(owned)
         owned = cast(ConfigT, OmegaConf.create(owned))
     return owned
+
+
+def optional_config_value(config: Any, key: str, default: Any) -> Any:
+    """Read a key that ``config``'s type may not declare, without raising inside OmegaConf.
+
+    ``getattr(config, key, default)`` on an OmegaConf config whose type lacks ``key`` raises and catches an OmegaConf
+    error, and that error's traceback keeps the calling frames (a training step's batch and encoded payload included)
+    alive until the next cyclic garbage collection. ``OmegaConf.select`` returns the default without raising. Plain
+    objects (attrs, dataclasses, test doubles) keep ``getattr``, which raises no OmegaConf error.
+    """
+    if OmegaConf.is_config(config):
+        return OmegaConf.select(config, key, default=default)
+    return getattr(config, key, default)

@@ -150,7 +150,11 @@ def _restore_process_wide_compiler_settings() -> Iterator[None]:
         if getattr(_dynamo_config, "accumulated_recompile_limit", None) is not None
         else "accumulated_cache_size_limit"
     )
-    names = ("recompile_limit", accumulated)
+    # ``skip_fwd_side_effects_in_bwd_under_checkpoint`` (set by the reasoner's ``apply_compile`` for a loop layer with
+    # per-pass gradients) is restored where the installed torch has it.
+    names = ("recompile_limit", accumulated) + tuple(
+        name for name in ("skip_fwd_side_effects_in_bwd_under_checkpoint",) if hasattr(_dynamo_config, name)
+    )
     before = {name: getattr(_dynamo_config, name) for name in names}
     duck_shape = _fx_config.use_duck_shape
     try:

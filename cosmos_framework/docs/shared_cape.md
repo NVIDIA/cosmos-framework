@@ -25,6 +25,25 @@ Radar tokens share the sensor mounting pose; no polar-grid-to-XYZ projection is 
 Inference carries `multiview.sensor_rig` through the native request, packing and
 control-CFG paths. Both WSM transfer and hintless I2V preserve that calibration.
 
+For full-history causal RGB + LiDAR sampling, set `joint_ar_use_persistent_kv=true`
+on a joint multiview request. Baseline and rotary CaPE geometry both use the
+training mask. For CaPE, supply `multiview.sensor_rig` with the selected camera
+and LiDAR extrinsics. Use one per-view caption set for the full clip.
+Set `multiview.add_camera_pose_info_to_caption=true` for models trained with the pose prefix.
+
+This path needs eager `multiview_flex_kv` replay, causal controls, no rolling
+window (`rolling_kv_cache_chunks=None`, `kv_cache_inference_size=None`) and
+`attention_sink_size=0`. Each guidance branch caches clean keys after mRoPE
+and, when enabled, CaPE at the original sensor positions. Each new chunk
+attends to all eligible earlier chunks under the training mask. Cache memory
+grows with clip length. Radar and segmented prompts do not use this path.
+
+Every joint chunk must contain both RGB frames and LiDAR sweeps, including
+the final chunk. A shorter final chunk is valid if it still contains both.
+If a chunk contains only one sensor, set `joint_ar_use_persistent_kv=false`
+for full-prefix replay. The cache rejects a single-sensor tail without
+falling back automatically.
+
 For mixed camera counts, the attention mask assigns LiDAR a view ID after the
 batch's widest camera rig. The AV adapter maps that ID to the LiDAR calibration
 after each sample's own cameras. Control and target tokens use the same sensor

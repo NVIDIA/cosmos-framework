@@ -202,6 +202,12 @@ def load_mot_network(
     if dtype not in (torch.float32, torch.float16, torch.bfloat16):
         raise ValueError(f"Unsupported inference compute dtype: {dtype!r}")
     model = build_mot_network(snapshot, dtype=dtype, include_visual=include_visual, pipeline_config=config)
+    if config.parallelism.inference_cpu_initialization:
+        from cosmos_framework.inference.optimization.component_offload import (
+            reject_unsupported_offload_network,
+        )
+
+        reject_unsupported_offload_network(model)
     # The native experts' grouped GEMM (``model.config.moe.grouped_gemm``), before compile so the compiled forward sees
     # it. A config trained with quack on SM100 keeps torch._grouped_mm (with a warning) where quack cannot run.
     from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.interface import (

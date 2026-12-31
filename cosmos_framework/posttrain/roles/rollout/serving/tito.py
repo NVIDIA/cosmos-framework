@@ -21,6 +21,7 @@ import asyncio
 import copy
 import json
 from dataclasses import dataclass, field
+from itertools import chain
 from typing import TYPE_CHECKING, Literal, Protocol
 from uuid import uuid4
 
@@ -171,6 +172,24 @@ class ContinuationError(RuntimeError):
     """The engine's render of a continuation contradicts the dummy it was asked for: a server-side fault."""
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class _TokenPrefix:
+    """One immutable block per turn. Branches can still select any older snapshot."""
+
+    previous: _TokenPrefix | None
+    delta: tuple[int, ...]
+
+    def materialize(self) -> tuple[int, ...]:
+        if self.previous is None:
+            return self.delta
+        blocks: list[tuple[int, ...]] = []
+        current: _TokenPrefix | None = self
+        while current is not None:
+            blocks.append(current.delta)
+            current = current.previous
+        return tuple(chain.from_iterable(reversed(blocks)))
+
+
 @dataclass(frozen=True)
 class Snapshot:
     request_id: str
@@ -180,7 +199,7 @@ class Snapshot:
     condition: str
     # The template kwargs the turn was rendered with: a continuation keeps the family's consistent ones.
     template_kwargs: JsonObject
-    token_ids: tuple[int, ...]
+    token_ids: tuple[int, ...] | _TokenPrefix
     features: JsonObject | None
     media: tuple[MediaOccurrence, ...]
     finish_reason: str | None
@@ -196,6 +215,9 @@ class Snapshot:
         chain = history_chain(self.history, self.family, self.call_ids)
         object.__setattr__(self, "key", chain[-1])
         object.__setattr__(self, "prompt_key", chain[-2])
+
+    def tokens(self) -> tuple[int, ...]:
+        return self.token_ids.materialize() if isinstance(self.token_ids, _TokenPrefix) else self.token_ids
 
     def require_extendable(self) -> None:
         if self.finish_reason == "length":
@@ -444,21 +466,30 @@ class Tito:
         )
         effective = chat if kwargs == requested else {**chat, "chat_template_kwargs": kwargs}
         dummy = self.family.continuation_prefix(messages[len(parent.history) - 1])
-        base, rendered = await asyncio.gather(
-            render(client, {**effective, "messages": dummy, "add_generation_prompt": False}),
-            render(client, {**effective, "messages": [*dummy, *new]}),
+        calls = (
+            asyncio.create_task(render(client, {**effective, "messages": dummy, "add_generation_prompt": False})),
+            asyncio.create_task(render(client, {**effective, "messages": [*dummy, *new]})),
         )
+        try:
+            base, rendered = await asyncio.gather(*calls)
+        except BaseException:
+            # Do not let a sibling keep retrying after the session releases this request.
+            for task in calls:
+                task.cancel()
+            await asyncio.gather(*calls, return_exceptions=True)
+            raise
         if rendered.token_ids[: len(base.token_ids)] != base.token_ids:
             raise ValueError(
                 "the chat template renders the conversation before the new messages differently once they follow "
                 f"(template kwargs {kwargs}): this continuation cannot be prepared from the generated tokens"
             )
         suffix = rendered.token_ids[len(base.token_ids) :]
+        parent_ids = parent.tokens()
         try:
-            appended = self.family.continuation(parent.token_ids, base.token_ids, suffix)
+            appended = self.family.continuation(parent_ids, base.token_ids, suffix)
         except ValueError as error:
             raise ContinuationError(f"dummy render: {error}") from error
-        ids = parent.token_ids + appended
+        ids = parent_ids + appended
         # The render placed the suffix at len(base); in the prepared input it starts here.
         shift = len(ids) - len(suffix) - len(base.token_ids)
         for spans in ((rendered.features or {}).get("mm_placeholders") or {}).values():
@@ -539,9 +570,30 @@ class Tito:
         response_id: str,
         *,
         finish_reason: str | None,
+        owned_messages: list[JsonValue] | None = None,
     ) -> None:
         self.require_validated(prepared, len(output_ids))
-        history = copy.deepcopy(prepared.chat["messages"])
+        # Sessions already own detached, read-only messages. Only the list we
+        # append to must be private. Standalone callers still own their inputs.
+        tokens: tuple[int, ...] | _TokenPrefix
+        if owned_messages is None:
+            messages = prepared.chat["messages"]
+            assert isinstance(messages, list)
+            history = copy.deepcopy(messages)
+            tokens = prepared.token_ids + output_ids
+        else:
+            history = list(owned_messages)
+            parent = self.leaves.get(prepared.segment_id)
+            if (
+                prepared.continued
+                and parent is not None
+                and parent.request_id == prepared.parent_request_id
+                and isinstance(parent.token_ids, _TokenPrefix)
+            ):
+                tokens = _TokenPrefix(parent.token_ids, prepared.context_delta + output_ids)
+            else:
+                # New segments (including branches) own their full initial context.
+                tokens = _TokenPrefix(None, prepared.token_ids + output_ids)
         history.append(copy.deepcopy(reply))
         snapshot = Snapshot(
             prepared.request_id,
@@ -550,7 +602,7 @@ class Tito:
             history,
             prepared.condition,
             copy.deepcopy(prepared.chat.get("chat_template_kwargs") or {}),
-            prepared.token_ids + output_ids,
+            tokens,
             copy.deepcopy(prepared.features),
             prepared.rendered.media,
             finish_reason,

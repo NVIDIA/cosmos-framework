@@ -1,27 +1,34 @@
-# Expert parallelism for MoT
+# Expert parallelism
 
-Set `model.config.parallelism.expert_parallel_shard_degree` to enable expert parallelism (EP) in the MoT training pipeline. The default is 1. Both the understanding and generation MoE towers use the native routed-expert backend; the reasoner-only pipeline rejects EP.
+Set `model.config.parallelism.expert_parallel_shard_degree` to enable expert parallelism (EP). The default is 1. EP is supported in the MoT training pipeline, where both the understanding and generation MoE towers use the native routed-expert backend, and in the reasoner pipeline for its MoE decoders; the reasoner rejects EP for other model families.
 
-EP divides the expert axis across contiguous rank groups. The independent expert FSDP mesh shards each expert's rows over `world_size / ep` ranks; that group size must divide dim 2 of every stacked expert weight (the hidden size for `gate_up_proj [E,2I,H]` and the expert intermediate size for `down_proj [E,H,I]`), which is checked before FSDP wraps the experts. For example, 24 ranks at EP4 leave a six-rank group, which divides I=1536 but not H=4096, so `gate_up_proj` cannot be sharded. Non-expert parameters retain the configured FSDP/HSDP layout, and context parallelism retains its existing layout. The EP degree must divide the world size and the number of experts. EP with FSDP requires PyTorch 2.12's per-parameter mesh support.
+EP divides the expert axis across contiguous rank groups. The independent expert FSDP mesh shards each expert's rows over `expert_data_parallel_shard_degree` ranks, by default `world_size / (ep × expert_data_parallel_replicate_degree)`, which is `world_size / ep` without expert replicas; that group size must divide dim 2 of every stacked expert weight (the hidden size for `gate_up_proj [E,2I,H]` and the expert intermediate size for `down_proj [E,H,I]`), which is checked before FSDP wraps the experts. For example, 24 ranks at EP4 leave a six-rank group, which divides I=1536 but not H=4096, so `gate_up_proj` cannot be sharded. Non-expert parameters retain the configured FSDP/HSDP layout, and context parallelism retains its existing layout. The EP degree must divide the world size and the number of experts. EP with FSDP requires PyTorch 2.12's per-parameter mesh support.
 
 ## Training
 
 Use the framework entry `cosmos_framework.scripts.training.train` with `--config=cosmos_framework/configs/base/config.py`, the chosen `experiment` override and `model.config.parallelism.expert_parallel_shard_degree=<ep>`.
 
+For the reasoner, use `--config=cosmos_framework/configs/base/reasoner/config.py` and the same parallelism override.
+
+Expert parallelism requires each token to be routed to fewer experts than the model has (`num_experts_per_tok < num_experts`), whether or not the model is compiled; setup rejects every-expert routing.
+
+`model.config.parallelism.expert_data_parallel_replicate_degree` adds expert replicas (HSDP for the experts), which bounds each expert all-gather to one replica on large jobs.
+
 Selective activation checkpointing saves only the attention ops by default (`activation_checkpointing.save_ops_regex`), so the backward recompute repeats each MoE block's count and token all-to-alls. Adding `^all_to_all_single\.default$` to `save_ops_regex` keeps their outputs instead (the policy matches the op overload's `__name__`, `all_to_all_single.default`, not its qualified `_c10d_functional` name), as torchtitan does, at the memory cost of every MoE layer's dispatched and combined token rows; it is not the default because production EP64 runs have little memory headroom.
 
-DION2 reconstructs complete expert matrices over the expert FSDP group for Newton–Schulz, including paired gate/up/down megabatches. Learning-rate scaling uses the logical matrix dimensions. Hyperball is unsupported for row-sharded experts unless those parameters are excluded by its skip patterns.
+DION2 reconstructs complete expert matrices over the expert FSDP group for Newton–Schulz, including paired gate/up/down megabatches. Learning-rate scaling uses the logical matrix dimensions. Hyperball takes each expert's update and weight norms, and its radius, over the expert FSDP group, so it applies to row-sharded experts as to whole ones.
 
 ## Communication backends
 
 `parallelism/strategies/ep_backends.py` provides HybridEP as an alternative to the default `all_to_all` transport. Select it in the parallelism config (`model.config.parallelism.*`):
 
-| Setting                               | Meaning                                                                                                                                                                                  |
-| ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `expert_parallel_backend`             | `all_to_all` (default) or `hybrid_ep` (DeepEP's hybrid-ep branch, `deep_ep.HybridEPBuffer`)                                                                                              |
-| `expert_parallel_max_tokens_per_rank` | Longest per-rank und or gen token stream one MoE call sees (after packing, CP sharding and padding). Required for `hybrid_ep`, which sizes its buffer from it once; a longer call raises |
-| `expert_parallel_sync_free`           | `True` (default): static buffers, no host sync per MoE call. `False`: buffers sized from each step's counts                                                                              |
-| `expert_parallel_capacity_factor`     | Sync-free `hybrid_ep` only: cap the receive capacity at this multiple of the balanced load; rows routed past it are dropped                                                              |
+| Setting                               | Meaning                                                                                                                                                                                           |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `expert_parallel_backend`             | `all_to_all` (default), `hybrid_ep` (DeepEP), or `cudnn_mok` (fused CuTe MoK)                                                                                                                     |
+| `expert_parallel_max_tokens_per_rank` | Longest per-rank und or gen token stream one MoE call sees (after packing, CP sharding and padding). Required for `hybrid_ep` (>0) and `cudnn_mok` (>=512, multiple of 256); a longer call raises |
+| `expert_parallel_num_sms`             | Communication SM budget: `null` keeps the HybridEP library default or uses 24 for MoK's forward, backward and recomputation kernels                                                               |
+| `expert_parallel_sync_free`           | `True` (default): static buffers, no host sync per MoE call. `False`: buffers sized from each step's counts                                                                                       |
+| `expert_parallel_capacity_factor`     | Sync-free `hybrid_ep` only: cap the receive capacity at this multiple of the balanced load; rows routed past it are dropped                                                                       |
 
 Without a capacity factor HybridEP is dropless, so sync-free buffers are sized for the worst-case routing, `min(EP, num_experts / top_k)` times the balanced load (see `worst_case_imbalance`): 4x at EP4, 16x at EP16 and above for 128 experts with top-8. That suits small EP groups; for large ones set `expert_parallel_sync_free=False` or a capacity factor. Dispatches that dropped rows are counted on the device and logged by the `hybrid_ep_token_drops` callback (`moe_capacity/*` in W&B), a no-op without a capacity factor.
 
@@ -29,9 +36,77 @@ HybridEP hands the router scores to the local experts, which fuse them into the 
 
 `deep_ep` is imported lazily; the default `all_to_all` needs nothing installed. `cosmos-framework_v12.0.3` ships it. `parallelism/strategies/ep_backends_test.py` (unit parity, worst-case and empty routing, recompute, capacity) and `parallelism/strategies/ep_backends_mot_test.py` (MoT training parity) validate it, and `tools/moe/benchmark_ep_backends.py` times one MoE layer per backend, on one node or across nodes with `srun`. The HybridEP buffers hold the EP group's communicators, so they are released through `parallelism.context.register_pre_destroy_hook` before the trainer destroys the process group.
 
+## CuTe MoK training
+
+Use `model.config.parallelism.expert_parallel_backend=cudnn_mok` with
+`expert_parallel_sync_free=True`, `expert_parallel_capacity_factor=null` and an
+`expert_parallel_max_tokens_per_rank` of at least 512, divisible by 256. Choose
+the longest per-rank understanding or generation stream after packing, CP
+sharding and padding, round up to a multiple of 256, and enforce the 512 minimum.
+The tested environment was the
+existing `cosmos-framework_v12.0.3.sqsh` image with cuDNN frontend 1.34.0 and CUTLASS
+DSL 4.8.1 cu13. The adapter expects these dependencies to be supplied by the
+runtime environment; it does not provide a framework installation extra.
+
+The adapter defaults to 24 communication SMs for forward, backward and backward
+recomputation (cuDNN defaults are 40 forward and 28 backward). Set
+`model.config.parallelism.expert_parallel_num_sms=32`, for example, to change
+all three together. The library validates the SM count against the device and
+kernel requirements. Different SM counts use separate cached plans.
+
+`parallelism/strategies/cudnn_mok.py` adapts the public
+`cudnn.moe_ep.cutemok` prepare/forward/backward operators. This experimental
+backend fuses dispatch, BF16 SiLU expert computation and combine, including
+backward. It leaves routing and shared experts on the existing framework path.
+It does not use `moe.grouped_gemm` or the inference-only `moe.backend` setting.
+The separate Cake MoK API is not used.
+
+Every rank pads its local tokens to the configured budget (including empty ranks),
+with masked inputs zeroed, scores zeroed and expert IDs set to -1. MoK therefore
+sees the same token count on every rank without a host count exchange. A call
+exceeding the budget raises; the budget must cover both towers after CP sharding.
+The schedule capacity covers worst-case routing plus per-expert alignment; this
+adapter does not intentionally drop tokens.
+
+Supported devices are SM100/SM103, with EP groups of 4, 8, 16, 32 or 64 GPUs
+sharing PyTorch symmetric memory and NVLink multicast access. The cuDNN prepare
+step validates the hardware and symmetric-memory capabilities. This is not an
+InfiniBand transport. Preparation JIT-compiles the kernels on first use. All
+ranks must execute the same MoE calls in the same order and grad mode, as for
+HybridEP. The adapter does not add a per-call collective agreement check.
+
+Canonical expert parameters remain `gate_up_proj [E_local,2I,H]` and
+`down_proj [E_local,H,I]`; no persistent packed weight copy or checkpoint format
+change is introduced. Combined FC1 is passed to cuDNN directly. Autograd returns
+input, score and weight gradients, while saved schedule/context tensors use
+PyTorch saved-tensor hooks so activation checkpointing can recompute them. MoK
+calls are opaque to `torch.compile` and selective-AC dispatch caching; surrounding
+routing, attention and shared experts retain their existing compilation.
+
+Plans share workspace across sequential layers of the same geometry and EP group.
+Calls must use one stream order; concurrent use of one plan is unsupported. Plans
+are released collectively, after CUDA synchronization, before process-group
+teardown. With frozen experts and no differentiable inputs the call is forward
+only, although the cached plan is prepared with backward capability.
+
+CPU adapter checks are in `cudnn_mok_test.py`. The existing `ep_backends_test.py`
+adds CuTe MoK output/gradient parity under uniform, masked/uneven, hot and cold
+routing. `ep_backends_mot_test.py` adds the eager and compiled MoT training paths
+with FSDP and full activation checkpointing. Run those GPU tests in v12.0.3:
+
+```bash
+torchrun --standalone --nproc_per_node=4 -m pytest -p no:randomly --L1 --GPU -q \
+  cosmos_framework/parallelism/strategies/ep_backends_test.py \
+  -k 'test_ep_backend_matches_full_expert_block and cudnn_mok and sync_free'
+torchrun --standalone --nproc_per_node=4 -m pytest -p no:randomly --L1 --GPU -q \
+  cosmos_framework/parallelism/strategies/ep_backends_mot_test.py -k cudnn_mok
+```
+
+These are qualification tests, not a claim of performance or full-run loss parity.
+
 ## Compilation and parameter names
 
-Under EP a MoE block cannot be compiled whole, because the all-to-all dispatch and combine are not traceable. Each MoE call compiles as functions around them: the routing (`route_tokens`), the local experts (`ep_backends.local_experts`, shared by both transports) and the shared expert (`run_shared_expert`). The attention and RMSNorm modules compile their forwards in place. No `OptimizedModule` wrapper enters the decoder block, so every parameter keeps its name, and the name-based optimizer policy (orthogonalization and weight-decay skip patterns, Hyperball, shared-expert splitting) selects the same parameters with and without EP.
+Under EP a MoE block cannot be compiled whole, because the all-to-all dispatch and combine are not traceable. Each MoE call compiles as functions around them: the routing (`route_tokens`), the local experts (`ep_backends.local_experts`, shared by both transports) and the shared expert (`run_shared_expert`). The reasoner's MoE blocks name the same kind of functions in `_ep_compiled_regions`, for example Qwen3-VL-MoE its routing. The attention and RMSNorm modules, including attentions held in a `ModuleDict` or `ModuleList`, compile their forwards in place. No `OptimizedModule` wrapper enters the decoder block, so every parameter keeps its name, and the name-based optimizer policy (orthogonalization and weight-decay skip patterns, Hyperball, shared-expert splitting) selects the same parameters with and without EP.
 
 ## Collective invariant
 
@@ -52,6 +127,7 @@ Published and native checkpoint loading use the target expert placements. Existi
 - `parallelism/strategies/expert_parallel.py` owns expert placement and differentiable all-to-all dispatch/combine. Dispatch context belongs to each forward, including activation-checkpoint recomputation.
 - `parallelism/strategies/ep_backends.py` owns the backend selection (`ExpertParallelBackendConfig`), the HybridEP transport, the local-experts compute both transports share, and the token-drop counters; `ep_backends_kernels.py` holds its Triton row kernels.
 - `parallelism/strategies/mot.py` installs EP before context parallelism, activation checkpointing, compilation and FSDP. Expert and dense FSDP parameter groups share the decoder block's checkpoint boundary and average gradients over the full training world.
+- `model/reasoner/parallelize.py` installs reasoner EP (`apply_ep`) before activation checkpointing, compilation and FSDP, with the same expert FSDP groups and full-world gradient averaging as MoT.
 - `model/reasoner/qwen3_vl_moe/routed_experts` owns local routing and grouped expert GEMMs. EP weights routed outputs after the down projection, preserving the original EP numerical behavior.
 - `trainer/optimization` owns DION2 row-shard updates. `checkpoint/formats` owns checkpoint placement; inference request and loading modules thread the public EP degree.
 

@@ -106,6 +106,7 @@ def test_a_node_without_a_core_per_worker_refuses_to_start(tmp_path: Path, monke
     )
     started: list[object] = []
     monkeypatch.setattr(patch_vllm, "apply_patch", lambda **_: started.append("patch"))
+    monkeypatch.setattr(processes, "interface_ipv4", lambda _: "127.0.0.1")
     monkeypatch.setattr(processes.subprocess, "Popen", lambda *a, **k: started.append(a))
     monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0, 1, 2, 3})
     monkeypatch.setenv("TMPDIR", str(tmp_path / "tmp"))

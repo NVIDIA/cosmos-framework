@@ -7,15 +7,25 @@ import inspect
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import torch
 from torch import nn
 from transformers.utils import ModelOutput
 
+from cosmos_framework.model.reasoner.audio import adapters
 from cosmos_framework.model.reasoner.audio.adapters import (
     merge_audio_embeddings,
     merge_projected_audio_embeddings,
+    select_clips,
+)
+from cosmos_framework.model.reasoner.qwen3_omni_audio.qwen3_omni_audio import (
+    Qwen3OmniAudioModel,
+    get_qwen3_omni_audio_output_lengths,
+)
+from cosmos_framework.model.reasoner.qwen3_omni_audio.qwen3_omni_audio_test import (
+    _get_tiny_audio_config,
 )
 from cosmos_framework.runtime.manifests.reasoner import patch_reasoner_audio_forward
 
@@ -237,7 +247,8 @@ def test_merge_rejects_placeholder_feature_count_mismatch() -> None:
     inputs_embeds = torch.zeros(3, 2)
     audio_embeddings = torch.ones(1, 2)
 
-    with pytest.raises(ValueError, match="do not match"):
+    # Checked on the device (an assert, not a host-side ValueError): on CPU it raises a RuntimeError.
+    with pytest.raises(RuntimeError, match="do not match"):
         merge_audio_embeddings(input_ids, inputs_embeds, audio_embeddings, audio_token_id=9)
 
 
@@ -570,3 +581,157 @@ def test_fused_no_audio_connects_frozen_encoder_projector_to_loss() -> None:
     assert model.sound_und_model.encoder.forward_calls == 1
     assert model.sound_und_model.projector.forward_calls == 1
     assert not model.embedding._forward_hooks
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_select_clips_keeps_whole_clips_holding_a_needed_token() -> None:
+    audio_token_lengths = torch.tensor([2, 3, 1])  # [N_clip]
+    token_needed = torch.tensor([False, True, False, False, False, False])  # [N_audio]
+
+    clip_selected, token_selected = select_clips(audio_token_lengths, token_needed)
+
+    assert clip_selected.tolist() == [True, False, False]
+    assert token_selected.tolist() == [True, True, False, False, False, False]
+    with pytest.raises(ValueError, match="audio tokens"):
+        select_clips(audio_token_lengths, token_needed[:-1])
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_span_local_audio_matches_the_full_encode_inside_each_span(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each context-parallel rank encodes only its span's clips; the decoder slice sees the same inputs."""
+    audio = _AUDIO_TOKEN_ID
+    # Clip 0 (2 tokens) lies in the second span, clip 1 (3 tokens) crosses spans three and four.
+    input_ids = torch.tensor([[1, 2, audio, audio, 3, audio, audio, audio]])  # [1,8]
+    torch.manual_seed(0)
+    audio_features = torch.randn(2, 3, _HIDDEN_SIZE)  # [N_clip,T,M]
+    audio_kwargs = {
+        "audio_features": audio_features,
+        "audio_feature_lengths": torch.tensor([2, 3]),
+        "audio_token_lengths": torch.tensor([2, 3]),
+        "audio_sample_token_lengths": torch.tensor([5]),
+    }
+    span_weight = torch.randn(2, _HIDDEN_SIZE)  # [N_span,D]
+    projector_weight = torch.randn(_HIDDEN_SIZE, _HIDDEN_SIZE)  # [D,D]
+
+    def run(span: slice | None) -> tuple[torch.Tensor, torch.Tensor, int]:
+        model = _FakeRawReasoner()
+        with torch.no_grad():
+            model.sound_und_model.projector.linear.weight.copy_(projector_weight)
+        patch_reasoner_audio_forward(model, audio_token_id=audio, model_type="qwen3_vl")
+        if span is not None:
+            monkeypatch.setattr(model.sound_und_model, "supports_span_local_audio", True, raising=False)
+            monkeypatch.setattr(model, "_cosmos_cp_local_audio_group", object(), raising=False)
+            monkeypatch.setattr(adapters, "local_token_span", lambda length, group: (span.start, 2))
+        model(input_ids=input_ids, **audio_kwargs)
+        return (
+            model.last_forward["inputs_embeds"],
+            model.sound_und_model.projector.linear.weight,
+            (model.sound_und_model.encoder.forward_calls),
+        )
+
+    for rank, expected_clips in enumerate([0, 1, 1, 1]):
+        span = slice(2 * rank, 2 * rank + 2)
+        full_embeddings, full_weight, _ = run(None)  # [1,8,D], [D,D]
+        local_embeddings, local_weight, encoder_calls = run(span)  # [1,8,D], [D,D]
+        # Every rank runs the audio tower once, a dummy call on the rank without audio in its span.
+        assert encoder_calls == 1, rank
+        torch.testing.assert_close(local_embeddings[:, span], full_embeddings[:, span])
+        is_audio = input_ids[0] == audio  # [8]
+        outside = torch.ones(8, dtype=torch.bool)  # [8]
+        outside[span] = False
+        zero_rows = local_embeddings[0, is_audio & outside]  # [N_outside_audio,D]
+        if expected_clips == 1 and rank >= 2:
+            # Clip 1 is encoded whole by both ranks it crosses; only clip 0's rows are zero.
+            assert torch.count_nonzero(local_embeddings[0, 2:4]) == 0
+        else:
+            assert torch.count_nonzero(zero_rows) == 0
+        (full_grad,) = torch.autograd.grad((full_embeddings[0, span] * span_weight).sum(), full_weight)
+        (local_grad,) = torch.autograd.grad((local_embeddings[0, span] * span_weight).sum(), local_weight)
+        torch.testing.assert_close(local_grad, full_grad)
+
+    model = _FakeRawReasoner()
+    patch_reasoner_audio_forward(model, audio_token_id=audio, model_type="qwen3_vl")
+    monkeypatch.setattr(model, "_cosmos_cp_local_audio_group", object(), raising=False)
+    monkeypatch.setattr(adapters, "local_token_span", lambda length, group: (0, 2))
+    # No capability declaration: use every clip even with a CP group.
+    with torch.no_grad():
+        model.sound_und_model.projector.linear.weight.copy_(projector_weight)
+    model(input_ids=input_ids, **audio_kwargs)
+    torch.testing.assert_close(model.last_forward["inputs_embeds"][0, is_audio], full_embeddings[0, is_audio])
+    monkeypatch.setattr(model.sound_und_model, "supports_span_local_audio", True, raising=False)
+    with pytest.raises(ValueError, match="one complete row"):
+        model(
+            input_ids=torch.cat([input_ids, input_ids]),
+            audio_features=torch.cat([audio_features, audio_features]),
+            audio_feature_lengths=torch.tensor([2, 3, 2, 3]),
+            audio_token_lengths=torch.tensor([2, 3, 2, 3]),
+            audio_sample_token_lengths=torch.tensor([5, 5]),
+        )
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("other_length", [54, 672])
+def test_span_local_short_clip_preserves_conv_padding(other_length: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Selecting the first clip must preserve its full-pack convolution boundary and gradients."""
+    torch.manual_seed(42)
+    model = Qwen3OmniAudioModel(_get_tiny_audio_config()).train()
+    # Isolate the real stem from eager attention, which ignores packed window boundaries on CPU.
+    model.encoder.encoder.layers = nn.ModuleList()
+    features = torch.randn(2, other_length + 3, 128)  # Deliberately padded beyond both valid lengths.
+    lengths = torch.tensor([22, other_length])
+    tokens = get_qwen3_omni_audio_output_lengths(lengths)
+    ids = torch.zeros(1, 256, dtype=torch.long)
+    ids[0, : tokens[0]] = 1
+    ids[0, 128 : 128 + tokens[1]] = 1
+    monkeypatch.setattr(adapters, "local_token_span", lambda length, group: (0, 128))
+
+    full, _ = model(features, lengths, tokens)
+    expected = full[0, : tokens[0]]
+    conv = model.encoder.encoder.conv2d1
+    with patch.object(conv, "forward", wraps=conv.forward) as stem:
+        local = adapters._span_local_audio_embeddings(
+            SimpleNamespace(sound_und_model=model), ids, features, lengths, tokens, 1, None, features.dtype
+        )[: tokens[0]]
+    # Only one clip is encoded, at the same chunk width the full pack used.
+    assert stem.call_args.args[0].shape == (1, 1, 128, min(other_length, 100))
+    weight = conv.weight
+    expected_grad = torch.autograd.grad(expected.sum(), weight)[0]
+    local_grad = torch.autograd.grad(local.sum(), weight)[0]
+    torch.testing.assert_close(local, expected, atol=1e-7, rtol=1e-5)
+    torch.testing.assert_close(local_grad, expected_grad, atol=1e-8, rtol=1e-4)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_eager_qwen_keeps_all_clips_under_cp(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Eager attention needs the other clip even when only the first clip belongs to this rank."""
+    torch.manual_seed(42)
+    config = _get_tiny_audio_config()
+    config.out_hidden_size = _HIDDEN_SIZE
+    model = _FakeRawReasoner()
+    tower = Qwen3OmniAudioModel(config).train()
+    monkeypatch.setattr(model, "sound_und_model", tower)
+    patch_reasoner_audio_forward(model, audio_token_id=_AUDIO_TOKEN_ID, model_type="qwen3_vl")
+    lengths = torch.tensor([16, 16])
+    ids = torch.tensor([[_AUDIO_TOKEN_ID, _AUDIO_TOKEN_ID, 1, 2] * 2])
+    kwargs = {
+        "audio_features": torch.randn(2, 16, 128),
+        "audio_feature_lengths": lengths,
+        "audio_token_lengths": get_qwen3_omni_audio_output_lengths(lengths),
+        "audio_sample_token_lengths": torch.tensor([4]),
+    }
+    model(input_ids=ids, **kwargs)
+    full = model.last_forward["inputs_embeds"][:, :2]
+    monkeypatch.setattr(model, "_cosmos_cp_local_audio_group", object(), raising=False)
+    monkeypatch.setattr(adapters, "local_token_span", lambda length, group: (0, 4))
+    model(input_ids=ids, **kwargs)
+    local = model.last_forward["inputs_embeds"][:, :2]
+    torch.testing.assert_close(local, full, atol=0, rtol=0)
+    weight = tower.encoder.encoder.conv2d1.weight
+    torch.testing.assert_close(torch.autograd.grad(local.sum(), weight)[0], torch.autograd.grad(full.sum(), weight)[0])
+    assert not tower.supports_span_local_audio
+    monkeypatch.setattr(tower.encoder.encoder.config, "_attn_implementation", "flash_attention_2")
+    assert tower.supports_span_local_audio

@@ -76,15 +76,22 @@ _watchdog: _Watchdog | None = None
 _watchdog_lock = threading.Lock()
 
 
-@contextmanager
-def watch_operation(stage: str, *, source: str, sample_id: str = "", url: str = "") -> Iterator[None]:
-    """Report a blocked call before it returns; keep strings only, never sample tensors."""
+def ensure_watchdog_started() -> _Watchdog:
+    """Start this process's ``lance-progress`` thread if needed (raises once if no thread can be started)."""
     global _watchdog
     with _watchdog_lock:
         if _watchdog is None or _watchdog.pid != os.getpid():
+            # Assigned before the thread starts, as before this change: a failed start raises once and later
+            # operations run without progress reports instead of every one of them raising.
             _watchdog = _Watchdog()
             threading.Thread(target=_watchdog.run, name="lance-progress", daemon=True).start()
-        watchdog = _watchdog
+        return _watchdog
+
+
+@contextmanager
+def watch_operation(stage: str, *, source: str, sample_id: str = "", url: str = "") -> Iterator[None]:
+    """Report a blocked call before it returns; keep strings only, never sample tensors."""
+    watchdog = ensure_watchdog_started()
     op = _Operation(
         stage=stage,
         label=f"{_identity()} source={source} stage={stage} sample={sample_id} url={_safe_url(url)}",

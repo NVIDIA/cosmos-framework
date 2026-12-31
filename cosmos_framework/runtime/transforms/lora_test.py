@@ -25,11 +25,55 @@ import pytest
 import torch
 import torch.nn as nn
 
+from cosmos_framework.model.mot.complementary_kv import ComplementaryKVLinear
+from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.interface import MoEExperts
 from cosmos_framework.runtime.transforms.lora import (
+    LoraInjectedComplementaryKVLinear,
     LoraInjectedLinear,
+    apply_lora_trainable_scope,
+    count_lora_modules,
+    extract_lora_metadata,
     init_lora_weights_post_materialization,
     inject_lora_pre_fsdp,
+    lora_b_l2_norm,
+    merge_and_strip_lora_adapters_,
+    merge_lora_adapters_,
 )
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_complementary_kv_lora_preserves_base_gradients_and_export() -> None:
+    """Complementary K/V factors survive LoRA injection, training and adapter merging."""
+    torch.manual_seed(7)
+    base = ComplementaryKVLinear(4, 8, head_dim=2, rank=1, delta_lambda=0.5)
+    nn.init.normal_(base.delta_a.weight)
+    nn.init.normal_(base.delta_b.weight)
+    original_parameters = dict(base.named_parameters())  # weight [8,4], delta_a [8,4], delta_b [4,4]
+    sample = torch.randn(3, 4)  # [3,4]
+    expected_base = base(sample).detach()  # [3,8]
+    network = nn.ModuleDict({"k_proj_moe_gen": base})
+    inject_lora_pre_fsdp(network, lora_rank=2, lora_alpha=4, lora_target_modules="k_proj_moe_gen")
+    init_lora_weights_post_materialization(network)
+    adapter = network["k_proj_moe_gen"]
+    assert isinstance(adapter, LoraInjectedComplementaryKVLinear)
+    for name, parameter in original_parameters.items():
+        assert dict(adapter.named_parameters())[name] is parameter
+        assert not parameter.requires_grad
+    torch.testing.assert_close(adapter(sample), expected_base)
+    nn.init.normal_(adapter.lora_B.weight)
+    expected = expected_base + 2 * adapter.lora_B(adapter.lora_A(sample)).detach()  # [3,8]
+    torch.testing.assert_close(adapter(sample), expected)
+    adapter(sample).sum().backward()
+    assert adapter.lora_A.weight.grad is not None
+    assert adapter.lora_B.weight.grad is not None
+    assert all(parameter.grad is None for parameter in original_parameters.values())
+    assert merge_and_strip_lora_adapters_(network) == 1
+    dense = network["k_proj_moe_gen"]
+    assert isinstance(dense, ComplementaryKVLinear)
+    assert dense.delta_a is base.delta_a and dense.delta_b is base.delta_b
+    assert set(dense.state_dict()) == set(original_parameters)
+    torch.testing.assert_close(dense(sample), expected)
 
 
 def _make_toy_mot_module(in_dim: int = 64, hidden: int = 256, n_layers: int = 2) -> nn.Module:
@@ -382,3 +426,266 @@ class TestLoRAEndToEndPipelineWithFSDP:
                 assert p.grad is not None, f"LoRA param {name} did not receive a grad"
             else:
                 assert p.grad is None, f"non-LoRA param {name} unexpectedly received a grad"
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+class TestExtractLoraMetadata:
+    """Unit tests for ``extract_lora_metadata``."""
+
+    def test_returns_none_when_no_lora_injected(self) -> None:
+        net = _make_toy_mot_module(in_dim=32, hidden=64, n_layers=1)
+        assert extract_lora_metadata(net) is None
+
+    def test_extracts_rank_alpha_rslora_and_modules(self) -> None:
+        net = _make_toy_mot_module(in_dim=32, hidden=64, n_layers=2)
+        inject_lora_pre_fsdp(
+            net,
+            lora_rank=8,
+            lora_alpha=16.5,
+            lora_target_modules="q_proj_moe_gen,k_proj_moe_gen",
+            lora_use_rslora=True,
+        )
+        meta = extract_lora_metadata(net)
+        assert meta is not None
+        assert meta["rank"] == 8
+        assert meta["alpha"] == 16.5
+        assert meta["use_rslora"] is True
+        assert meta["target_leaf_modules"] == ["k_proj_moe_gen", "q_proj_moe_gen"]
+        assert meta["adapter_module_count"] == 4
+        assert meta["adapter_modules"] == [
+            "layers.0.k_proj_moe_gen",
+            "layers.0.q_proj_moe_gen",
+            "layers.1.k_proj_moe_gen",
+            "layers.1.q_proj_moe_gen",
+        ]
+
+    def test_rejects_heterogeneous_adapter_configs(self) -> None:
+        net = _make_toy_mot_module(in_dim=32, hidden=64, n_layers=2)
+        inject_lora_pre_fsdp(net, lora_rank=8, lora_alpha=16, lora_target_modules="q_proj_moe_gen")
+        net.layers[1].q_proj_moe_gen._lora_alpha = 32.0
+        with pytest.raises(ValueError, match="Heterogeneous LoRA"):
+            extract_lora_metadata(net)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+class TestCountAndNormHelpers:
+    """Unit tests for ``count_lora_modules`` and ``lora_b_l2_norm``."""
+
+    def test_count_and_norm_plain_and_full_tensor_dtensor_like(self) -> None:
+        net = _make_toy_mot_module(in_dim=16, hidden=32, n_layers=2)
+        assert count_lora_modules(net) == 0
+        assert lora_b_l2_norm(net) == 0.0
+
+        inject_lora_pre_fsdp(net, lora_rank=4, lora_alpha=8, lora_target_modules="q_proj_moe_gen")
+        init_lora_weights_post_materialization(net)
+        assert count_lora_modules(net) == 2
+        assert lora_b_l2_norm(net) == 0.0
+
+        with torch.no_grad():
+            for layer in net.layers:
+                layer.q_proj_moe_gen.lora_B.weight.fill_(0.5)
+        # 2 layers * (32 * 4) elements * 0.25 = 64.0 -> sqrt = 8.0
+        assert lora_b_l2_norm(net) == pytest.approx(8.0, rel=1e-6)
+
+        # Verify DTensor-style full_tensor() path is used without double-counting replicas.
+        class _FakeDTensorParam:
+            def __init__(self, full: torch.Tensor) -> None:
+                self._full = full
+
+            def detach(self) -> "_FakeDTensorParam":
+                return self
+
+            def full_tensor(self) -> torch.Tensor:
+                return self._full
+
+        class _FakeNet:
+            def named_parameters(self):
+                return [("layers.0.q.lora_B.weight", _FakeDTensorParam(torch.full((4, 2), 3.0)))]
+
+        assert lora_b_l2_norm(_FakeNet()) == pytest.approx((8 * 9.0) ** 0.5, rel=1e-6)
+
+
+def _make_routed_experts_module(
+    hidden: int = 16, intermediate: int = 8, experts: int = 4, n_layers: int = 2
+) -> nn.Module:
+    """Toy two-tower module with routed experts under both towers and a dense shared expert in the generation tower.
+
+    Mirrors the production layout: the understanding tower's ``mlp.experts`` and the generation tower's
+    ``mlp_moe_gen.experts`` share the leaf name ``experts``, and the generation tower's shared expert has the
+    Linear leaf names ``gate_up_proj`` / ``down_proj`` that the routed experts use for their stacked parameters.
+    """
+
+    class _SharedExpert(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate_up_proj = nn.Linear(hidden, 2 * intermediate, bias=False)
+            self.down_proj = nn.Linear(intermediate, hidden, bias=False)
+
+    class _SparseBlock(nn.Module):
+        def __init__(self, shared: bool) -> None:
+            super().__init__()
+            self.gate = nn.Linear(hidden, experts, bias=False)
+            self.experts = MoEExperts(hidden, intermediate, experts, 2)
+            if shared:
+                self.shared_expert = _SharedExpert()
+
+    class _TwoTowerBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.q_proj_moe_gen = nn.Linear(hidden, hidden, bias=False)
+            self.mlp = _SparseBlock(shared=False)  # understanding tower
+            self.mlp_moe_gen = _SparseBlock(shared=True)  # generation tower
+
+    class _ToyNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = nn.ModuleList([_TwoTowerBlock() for _ in range(n_layers)])
+
+    net = _ToyNet()
+    for module in net.modules():
+        if isinstance(module, MoEExperts):
+            module.init_weights(torch.device("cpu"))
+    return net
+
+
+def _expert_inputs(hidden: int = 16) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    x = torch.randn(5, hidden)  # [T,D]
+    scores = torch.rand(5, 2)  # [T,K]
+    ids = torch.tensor([[0, 1], [1, 2], [2, 3], [0, 2], [1, 3]])  # [T,K]
+    counts = torch.bincount(ids.flatten(), minlength=4).int()  # [E]
+    return x, scores, ids, counts
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+class TestRoutedExpertTargets:
+    """A path-qualified target that names a routed-experts module attaches per-expert adapters to it."""
+
+    TARGETS: str = "q_proj_moe_gen,mlp_moe_gen.experts"
+
+    def _inject(self, net: nn.Module, targets: str | None = None) -> nn.Module:
+        return inject_lora_pre_fsdp(
+            net,
+            lora_rank=4,
+            lora_alpha=8,
+            lora_target_modules=targets or self.TARGETS,
+            lora_expert_rank=8,
+            lora_expert_alpha=16.0,
+        )
+
+    def test_only_the_generation_tower_experts_get_adapters(self) -> None:
+        net = self._inject(_make_routed_experts_module())
+        for layer in net.layers:
+            assert isinstance(layer.q_proj_moe_gen, LoraInjectedLinear)
+            assert isinstance(layer.mlp_moe_gen.experts, MoEExperts)
+            assert (layer.mlp_moe_gen.experts.lora_rank, layer.mlp_moe_gen.experts.lora_scale) == (8, 2.0)
+            assert layer.mlp.experts.lora_rank == 0
+            # The router and the shared expert are not targets: plain modules, frozen below.
+            assert type(layer.mlp_moe_gen.gate) is nn.Linear
+            assert type(layer.mlp_moe_gen.shared_expert.gate_up_proj) is nn.Linear
+        trainable = sorted(name for name, parameter in net.named_parameters() if parameter.requires_grad)
+        assert trainable == sorted(
+            f"layers.{layer}.{name}"
+            for layer in range(2)
+            for name in (
+                "q_proj_moe_gen.lora_A.weight",
+                "q_proj_moe_gen.lora_B.weight",
+                "mlp_moe_gen.experts.lora_A_gate_up",
+                "mlp_moe_gen.experts.lora_B_gate_up",
+                "mlp_moe_gen.experts.lora_A_down",
+                "mlp_moe_gen.experts.lora_B_down",
+            )
+        )
+        summary = net._cosmos_peft_parameter_summary
+        # Per layer: Linear rank 4 on 16 -> 16 (2 * 4 * 16) and per-expert rank 8 on 4 experts (4 * 8 * (2*16 + 3*8)).
+        assert summary["trainable_parameters"] == 2 * (2 * 4 * 16 + 4 * 8 * (2 * 16 + 3 * 8))
+        assert summary["adapter_module_count"] == 4
+        assert summary["adapter_modules"] == [
+            "layers.0.mlp_moe_gen.experts",
+            "layers.0.q_proj_moe_gen",
+            "layers.1.mlp_moe_gen.experts",
+            "layers.1.q_proj_moe_gen",
+        ]
+
+    def test_plain_leaf_name_does_not_select_routed_experts(self) -> None:
+        net = self._inject(_make_routed_experts_module(), targets="q_proj_moe_gen,experts")
+        assert all(module.lora_rank == 0 for module in net.modules() if isinstance(module, MoEExperts))
+        assert count_lora_modules(net) == 2
+
+    def test_shared_expert_linears_stay_selectable_next_to_routed_experts(self) -> None:
+        net = self._inject(
+            _make_routed_experts_module(),
+            targets="mlp_moe_gen.shared_expert.gate_up_proj,mlp_moe_gen.shared_expert.down_proj,mlp_moe_gen.experts",
+        )
+        for layer in net.layers:
+            assert isinstance(layer.mlp_moe_gen.shared_expert.gate_up_proj, LoraInjectedLinear)
+            assert isinstance(layer.mlp_moe_gen.shared_expert.down_proj, LoraInjectedLinear)
+            assert layer.mlp_moe_gen.experts.lora_rank == 8 and layer.mlp.experts.lora_rank == 0
+
+    def test_routed_experts_target_requires_expert_rank_and_alpha(self) -> None:
+        with pytest.raises(RuntimeError, match="set lora_expert_rank and lora_expert_alpha"):
+            inject_lora_pre_fsdp(
+                _make_routed_experts_module(), lora_rank=4, lora_alpha=8, lora_target_modules=self.TARGETS
+            )
+
+    def test_routed_experts_alone_are_refused(self) -> None:
+        with pytest.raises(ValueError, match="at least one Linear target"):
+            self._inject(_make_routed_experts_module(), targets="mlp_moe_gen.experts")
+
+    def test_init_merge_and_strip_follow_the_per_expert_adapters(self) -> None:
+        torch.manual_seed(21)
+        net = self._inject(_make_routed_experts_module())
+        init_lora_weights_post_materialization(net)
+        experts = net.layers[0].mlp_moe_gen.experts
+        assert float(experts.lora_B_gate_up.abs().max()) == 0.0 and float(experts.lora_A_gate_up.abs().max()) > 0.0
+        assert lora_b_l2_norm(net) == 0.0
+        with torch.no_grad():
+            for layer in net.layers:
+                layer.mlp_moe_gen.experts.lora_B_gate_up.fill_(0.5)  # [4,8,16]
+        # 2 layers * (4 * 8 * 16) elements * 0.25 = 256.0 -> sqrt = 16.0
+        assert lora_b_l2_norm(net) == pytest.approx(16.0, rel=1e-6)
+        inputs = _expert_inputs()
+        with torch.no_grad():
+            adapted_output = experts(*inputs)  # [T,D]
+        base_before = experts.gate_up_proj.detach().clone()  # [E,2I,D]
+        assert merge_and_strip_lora_adapters_(net) == 4
+        assert count_lora_modules(net) == 0 and extract_lora_metadata(net) is None
+        assert not any("lora_" in name for name, _ in net.named_parameters())
+        assert not torch.equal(experts.gate_up_proj, base_before)
+        with torch.no_grad():
+            torch.testing.assert_close(experts(*inputs), adapted_output, rtol=1e-5, atol=1e-6)
+
+    def test_merge_without_strip_counts_the_routed_experts(self) -> None:
+        net = self._inject(_make_routed_experts_module())
+        init_lora_weights_post_materialization(net)
+        assert merge_lora_adapters_(net) == 4
+        assert count_lora_modules(net) == 4
+
+    def test_trainable_scope_is_restored_for_the_per_expert_factors(self) -> None:
+        net = self._inject(_make_routed_experts_module())
+        for parameter in net.parameters():
+            parameter.requires_grad_(True)
+        summary = apply_lora_trainable_scope(net, lora_target_modules=self.TARGETS)
+        assert summary["trainable_parameter_tensors"] == 2 * (2 + 4)
+        assert not net.layers[0].mlp_moe_gen.experts.gate_up_proj.requires_grad
+        assert not net.layers[0].mlp_moe_gen.gate.weight.requires_grad
+        assert net.layers[0].mlp_moe_gen.experts.lora_A_down.requires_grad
+
+    def test_metadata_records_the_per_expert_adapters_separately(self) -> None:
+        net = self._inject(_make_routed_experts_module())
+        meta = extract_lora_metadata(net)
+        assert meta is not None
+        assert (meta["rank"], meta["alpha"], meta["adapter_module_count"]) == (4, 8.0, 2)
+        assert meta["adapter_modules"] == ["layers.0.q_proj_moe_gen", "layers.1.q_proj_moe_gen"]
+        assert (meta["expert_rank"], meta["expert_alpha"], meta["expert_adapter_module_count"]) == (8, 16.0, 2)
+        assert meta["expert_adapter_modules"] == ["layers.0.mlp_moe_gen.experts", "layers.1.mlp_moe_gen.experts"]
+        net.layers[1].mlp_moe_gen.experts.lora_alpha = 32.0
+        with pytest.raises(ValueError, match="Heterogeneous per-expert LoRA"):
+            extract_lora_metadata(net)
+
+    def test_metadata_has_no_expert_fields_without_per_expert_adapters(self) -> None:
+        net = self._inject(_make_routed_experts_module(), targets="q_proj_moe_gen")
+        meta = extract_lora_metadata(net)
+        assert meta is not None and "expert_rank" not in meta and "expert_adapter_modules" not in meta

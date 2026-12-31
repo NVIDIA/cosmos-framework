@@ -80,6 +80,7 @@ def load_config(
     experiment: str,
     *,
     overrides: list[str] = [],
+    experiment_module: str | None = None,
 ) -> "Config":
     """Load config from config store.
 
@@ -96,8 +97,9 @@ def load_config(
     # it only in override would let a concurrent factory register into the
     # temporary inference store and lose those registrations on restoration.
     with config_helper._HYDRA_LOCK:
-        config_module = importlib.import_module(config_helper.get_config_module(config_file))
-        config = config_module.make_config()
+        module_name = config_helper.get_config_module(config_file)
+        make_config = importlib.import_module(module_name).make_config
+        config = config_helper._call_config_factory(make_config, module_name, experiment_module)
         config = config_helper.override(config, ["--", f"experiment={experiment}", *overrides])
         return config
 

@@ -81,14 +81,19 @@ class Stub:
     def __init__(self) -> None:
         self.views: dict[str, dict] = {}
         self.started: list[tuple[str, int, int | None, dict]] = []
+        self.memory: dict[str, int | None] = {}  # the CPU memory each start came with
         self.release_waits: list[float | None] = []
         self.refuse: Exception | None = None
+        self.state = "ready"  # the state a simulator is in when its start returns
 
-    def start(self, simulator_id: str, gpu: int, gpu_memory_mib: int | None, launch: dict) -> dict:
+    def start(
+        self, simulator_id: str, gpu: int, gpu_memory_mib: int | None, launch: dict, cpu_memory_mib: int | None = None
+    ) -> dict:
         if self.refuse is not None:
             raise self.refuse
         self.started.append((simulator_id, gpu, gpu_memory_mib, launch))
-        self.views[simulator_id] = {"id": simulator_id, "state": "ready", "address": "http://stub", "gpu": gpu, "held": True}  # fmt: skip
+        self.memory[simulator_id] = cpu_memory_mib
+        self.views[simulator_id] = {"id": simulator_id, "state": self.state, "address": "http://stub", "gpu": gpu, "held": True}  # fmt: skip
         return self.views[simulator_id]
 
     def view(self, simulator_id: str) -> dict:
@@ -102,14 +107,16 @@ class Stub:
         return {simulator_id: (gpu, mib) for simulator_id, gpu, mib, _ in self.started if simulator_id in self.views}
 
 
-def machine(pool: Pool, name: str, gpus: int = 1, *, total: int | None = GPU, group: str = "") -> Stub:
+def machine(
+    pool: Pool, name: str, gpus: int = 1, *, total: int | None = GPU, group: str = "", memory: int | None = None
+) -> Stub:
     stub = Stub()
-    pool.register(name, stub, dict.fromkeys(range(gpus), total), worker_group=group)
+    pool.register(name, stub, dict.fromkeys(range(gpus), total), worker_group=group, cpu_memory_mib=memory)
     return stub
 
 
-def ask(pool: Pool, mib: int | None = None, group: str = "") -> str:
-    request = {"command": ["simulator"], "gpu_memory_mib": mib, "worker_group": group}
+def ask(pool: Pool, mib: int | None = None, group: str = "", memory: int | None = None) -> str:
+    request = {"command": ["simulator"], "gpu_memory_mib": mib, "worker_group": group, "cpu_memory_mib": memory}
     return pool.acquire({key: value for key, value in request.items() if value})["id"]
 
 
@@ -253,6 +260,10 @@ def test_a_worker_gets_only_the_requests_of_its_group() -> None:
         {"command": ["sim"], "gpu_memory_mib": "9210"},
         {"command": ["sim"], "gpu_memory_mib": True},
         {"command": ["sim"], "gpu_memory_gb": 9},
+        {"command": ["sim"], "cpu_memory_mib": 0},
+        {"command": ["sim"], "cpu_memory_mib": 12.5},
+        {"command": ["sim"], "cpu_memory_mib": "12000"},
+        {"command": ["sim"], "cpu_memory_mib": True},
         {"command": ["sim"], "on_release": "grade"},
         {"command": ["sim"], "on_release_timeout": 0},
         {"command": ["sim"], "on_release_timeout": "600"},
@@ -310,7 +321,7 @@ def test_release_during_dispatch_clears_the_reservation_without_retrying(
     dispatching = threading.Event()
     resume = threading.Event()
 
-    def delayed_start(simulator_id: str, gpu: int, gpu_memory_mib: int | None, launch: dict) -> dict:
+    def delayed_start(simulator_id: str, gpu: int, gpu_memory_mib: int | None, launch: dict, cpu_memory_mib: int | None = None) -> dict:  # fmt: skip
         dispatching.set()
         assert resume.wait(timeout=5)
         view = start(simulator_id, gpu, gpu_memory_mib, launch)
@@ -376,7 +387,7 @@ def test_lost_start_reply_keeps_the_request_on_its_original_worker(monkeypatch: 
     second = machine(pool, "b")
     start = first.start
 
-    def lose_reply(simulator_id: str, gpu: int, gpu_memory_mib: int | None, launch: dict) -> dict:
+    def lose_reply(simulator_id: str, gpu: int, gpu_memory_mib: int | None, launch: dict, cpu_memory_mib: int | None = None) -> dict:  # fmt: skip
         start(simulator_id, gpu, gpu_memory_mib, launch)
         raise TimeoutError("lost start reply")
 
@@ -460,6 +471,188 @@ def test_stale_worker_status_fails_without_freeing_or_reassigning(monkeypatch: p
     assert not second.started
 
 
+def test_a_request_waits_while_no_worker_has_the_cpu_memory_it_declared() -> None:
+    pool = Pool()
+    stub = machine(pool, "a", memory=30000)  # GPU memory for 24 such simulators, CPU memory for two
+    first, second, third = (ask(pool, 4000, memory=12000) for _ in range(3))
+    assert place(pool, first) == ("w1", 0) and place(pool, second) == ("w1", 0)
+    assert waits(pool, third)
+    assert [stub.memory[simulator_id] for simulator_id in (first, second)] == [12000, 12000]  # the worker is told
+    worker = pool.status()["workers"][0]
+    assert (worker["declared_cpu_memory_mib"], worker["cpu_memory_mib"]) == (24000, 30000)
+    assert pool.status()["waiting"] == 1
+    pool.release(first)
+    assert place(pool, third) == ("w1", 0)
+    assert pool.simulator(third)["state"] == "ready"
+
+
+def test_a_request_goes_to_the_worker_whose_cpu_memory_has_room() -> None:
+    pool = Pool()
+    machine(pool, "a", memory=20000)
+    machine(pool, "b", memory=64000)
+    assert place(pool, ask(pool, 40000, memory=16000)) == ("w1", 0)  # the first of two empty GPUs
+    # w2's GPU is the emptier one; a request that also fits w1's GPU goes there only if w1's CPU memory has room
+    assert place(pool, ask(pool, 4000, memory=16000)) == ("w2", 0)
+    assert place(pool, ask(pool, 4000, memory=4000)) == ("w2", 0)
+    assert place(pool, ask(pool, 60000, memory=44000)) == ("w2", 0)  # w2: GPU and CPU memory now full
+    assert place(pool, ask(pool, 4000, memory=4000)) == ("w1", 0)
+    waiting = ask(pool, 4000, memory=4000)  # w1 has the GPU memory, not the CPU memory; w2 has neither
+    assert waits(pool, waiting)
+
+
+def test_cpu_memory_is_counted_only_where_it_is_declared_and_known() -> None:
+    pool = Pool()
+    machine(pool, "a", memory=10000)
+    undeclared = [ask(pool, 4000) for _ in range(5)]  # none declares CPU memory: none is counted
+    assert all(place(pool, simulator_id) == ("w1", 0) for simulator_id in undeclared)
+    assert place(pool, ask(pool, 4000, memory=10000)) == ("w1", 0)
+    unknown = Pool()
+    machine(unknown, "b")  # a worker that could not read its CPU memory is not checked
+    assert place(unknown, ask(unknown, 4000, memory=500000)) == ("w1", 0)
+
+
+def test_a_request_for_more_cpu_memory_than_any_worker_of_its_group_has_fails() -> None:
+    pool = Pool()
+    machine(pool, "a", memory=30000)
+    machine(pool, "b", memory=60000)
+    too_large = ask(pool, 4000, memory=60001)
+    until(lambda: pool.simulator(too_large)["state"] == "failed")
+    assert "60001 MiB of CPU memory is more than any worker of its worker group has (60000 MiB)" in pool.simulator(too_large)["error"]  # fmt: skip
+    assert place(pool, ask(pool, 4000, memory=60000)) == ("w2", 0)  # it held nothing back
+
+
+def test_a_request_no_single_worker_of_its_group_could_hold_fails() -> None:
+    pool = Pool()
+    machine(pool, "a", total=80000, memory=16000)  # the GPU it needs, not the CPU memory
+    machine(pool, "b", total=24000, memory=64000)  # the CPU memory it needs, not the GPU
+    impossible = ask(pool, 40000, memory=32000)
+    until(lambda: pool.simulator(impossible)["state"] == "failed")
+    assert "no worker of its worker group has both a GPU of 40000 MiB and 32000 MiB of CPU memory" in pool.simulator(impossible)["error"]  # fmt: skip
+    assert place(pool, ask(pool, 40000, memory=16000)) == ("w1", 0)  # it did not block the requests behind it
+    assert place(pool, ask(pool, 24000, memory=32000)) == ("w2", 0)
+
+
+def test_a_workers_report_tells_a_pool_the_cpu_memory_its_simulators_hold() -> None:
+    pool = Pool()  # a pool that did not place these simulators, as after a restart
+    stub = Stub()
+    held = {"old": (0, 4000), "older": (0, 4000)}  # the second declared no CPU memory
+    pool.register("a", stub, {0: GPU}, held=held, held_cpu_memory_mib={"old": 20000}, cpu_memory_mib=30000)
+    assert pool.status()["workers"][0]["declared_cpu_memory_mib"] == 20000
+    waiting = ask(pool, 4000, memory=12000)
+    assert waits(pool, waiting)
+    # "old" ended at its worker
+    pool.register("a", stub, {0: GPU}, held={"older": (0, 4000)}, held_cpu_memory_mib={}, cpu_memory_mib=30000)
+    assert place(pool, waiting) == ("w1", 0)
+    with pytest.raises(ValueError, match="a worker's cpu_memory_mib is a whole number of MiB of CPU memory"):
+        pool.register("b", Stub(), {0: GPU}, cpu_memory_mib="160000")
+
+
+def test_a_worker_and_a_pool_of_which_one_is_from_before_cpu_memory_understand_each_other(tmp_path: Path) -> None:
+    # a worker of now, a pool from before: that pool reads two values for each held simulator
+    worker = Worker(root=tmp_path / "run", first_port=free_ports(8), host="127.0.0.1", gpus=[0], total_mib={0: GPU}, cpu_memory_mib=30000, poll=0.05)  # fmt: skip
+    try:
+        worker.start("a", 0, 4000, {"command": SLEEP}, 20000)
+        report = json.loads(json.dumps(transport.registration(worker, "http://worker:8100")))
+        assert report["held"] == {"a": [0, 4000]} and report["held_cpu_memory_mib"] == {"a": 20000}
+    finally:
+        worker.close()
+    # a pool of now, a worker from before: its report says nothing of CPU memory, so the pool keeps its own count
+    pool = Pool()
+    stub = machine(pool, "a", memory=30000)
+    first, second = ask(pool, 4000, memory=12000), ask(pool, 4000, memory=12000)
+    assert place(pool, first) == ("w1", 0) and place(pool, second) == ("w1", 0)
+    pool.register("a", stub, {0: GPU}, held=stub.held(), cpu_memory_mib=30000)
+    assert pool.status()["workers"][0]["declared_cpu_memory_mib"] == 24000
+    assert waits(pool, ask(pool, 4000, memory=12000))
+
+
+def slow_machine(pool: Pool, name: str, slots: int | None, *, total: int | None = GPU) -> Stub:
+    """A worker whose simulators stay `starting` until the test says they are up, with `slots` starts at once."""
+    stub = Stub()
+    stub.state = "starting"
+    pool.register(name, stub, {0: total}, readings={"start_slots": slots, "starting": []})
+    return stub
+
+
+def test_a_worker_gets_no_more_simulators_than_it_starts_at_once() -> None:
+    pool = Pool()
+    stub = slow_machine(pool, "a", 2)
+    first, second, third = ask(pool, 1000), ask(pool, 1000), ask(pool, 1000)
+    place(pool, first), place(pool, second)
+    assert waits(pool, third)  # its GPU has room, but both of its start slots are taken
+    assert pool.status()["workers"][0] | {"starting": 2, "start_slots": 2} == pool.status()["workers"][0]
+    stub.views[first]["state"] = "ready"
+    pool.simulator(first)  # the caller asks for it and the pool sees it is up: a slot is free
+    assert place(pool, third) == ("w1", 0)
+
+
+def test_a_worker_that_registers_later_takes_what_waits_for_a_start_slot() -> None:
+    pool = Pool()
+    slow_machine(pool, "a", 1)
+    ids = [ask(pool, 1000) for _ in range(3)]
+    assert place(pool, ids[0]) == ("w1", 0)
+    assert waits(pool, ids[1]) and waits(pool, ids[2])  # not queued at the first worker: they wait in the pool
+    slow_machine(pool, "b", 2)
+    assert {place(pool, ids[1])[0], place(pool, ids[2])[0]} == {"w2"}
+
+
+def test_a_workers_report_frees_the_start_slot_of_a_simulator_nobody_asks_about() -> None:
+    pool = Pool(settle=0)
+    stub = slow_machine(pool, "a", 1)
+    first, second = ask(pool, 1000), ask(pool, 1000)
+    place(pool, first)
+    assert waits(pool, second)
+    pool.register("a", stub, {0: GPU}, held=stub.held(), readings={"start_slots": 1, "starting": [first]})
+    assert waits(pool, second)  # the worker says it is still starting
+    pool.register("a", stub, {0: GPU}, held=stub.held(), readings={"start_slots": 1, "starting": []})
+    assert place(pool, second) == ("w1", 0)  # up, as the worker reports it: nobody had to ask
+
+
+def test_a_report_made_before_a_simulator_reached_its_worker_keeps_its_start_slot() -> None:
+    pool = Pool(settle=60)
+    stub = slow_machine(pool, "a", 1)
+    place(pool, ask(pool, 1000))
+    pool.register("a", stub, {0: GPU}, held={}, readings={"start_slots": 1, "starting": []})  # reported a moment before
+    assert waits(pool, ask(pool, 1000))
+
+
+def test_a_simulator_released_or_failed_while_it_starts_frees_its_start_slot() -> None:
+    pool = Pool()
+    stub = slow_machine(pool, "a", 1)
+    first, second, third = ask(pool, 1000), ask(pool, 1000), ask(pool, 1000)
+    place(pool, first)
+    assert waits(pool, second)
+    pool.release(first)
+    assert place(pool, second) == ("w1", 0)
+    assert waits(pool, third)
+    stub.views[second] = {**stub.views[second], "state": "failed", "held": False}
+    pool.simulator(second)
+    assert place(pool, third) == ("w1", 0)
+
+
+def test_a_failed_start_keeps_its_start_slot_while_its_worker_still_stops_it() -> None:
+    pool = Pool()
+    stub = slow_machine(pool, "a", 1)
+    first, second = ask(pool, 1000), ask(pool, 1000)
+    place(pool, first)
+    stub.views[first] = {**stub.views[first], "state": "failed", "takes_start_slot": True}
+    pool.simulator(first)
+    assert waits(pool, second)  # the worker has not stopped what the failed start left: it could not start another
+    stub.views[first] = {**stub.views[first], "takes_start_slot": False, "held": False}
+    pool.simulator(first)
+    assert place(pool, second) == ("w1", 0)
+
+
+def test_a_worker_that_does_not_say_how_many_it_starts_at_once_is_given_all_that_fits() -> None:
+    pool = Pool()
+    slow_machine(pool, "a", None)
+    assert [place(pool, ask(pool, 1000)) for _ in range(5)] == [("w1", 0)] * 5
+    pool, stub = Pool(), Stub()  # and one that reports nothing at all, as before this limit existed
+    stub.state = "starting"
+    pool.register("b", stub, {0: GPU})
+    assert [place(pool, ask(pool, 1000)) for _ in range(5)] == [("w1", 0)] * 5
+
+
 def test_status_is_one_line_per_gpu_with_what_the_worker_measured() -> None:
     pool = Pool()
     stub = machine(pool, "http://a:8099", gpus=2, group="x")
@@ -477,6 +670,11 @@ def test_status_is_one_line_per_gpu_with_what_the_worker_measured() -> None:
     ]
     assert lines[3].startswith("w1: 3.2 of 28 CPUs busy, heard from 0 s ago, http://a:8099")
     assert lines[4] == "waiting: 1"
+    # a worker that knows its CPU memory: what was declared of it, and what is in use
+    readings["cpu_memory_used_mib"] = 41000
+    pool.register("http://a:8099", stub, {0: GPU, 1: GPU}, worker_group="x", held={"s": (0, 9210)}, held_cpu_memory_mib={"s": 12000}, readings=readings, cpu_memory_mib=160000)  # fmt: skip
+    note = client.table(pool.status()).splitlines()[3]
+    assert note.startswith("w1: 3.2 of 28 CPUs busy, CPU memory 12000 declared / 160000 MiB (41000 in use), heard from")
 
 
 # ---- a worker: it runs the request's command and stops it. Real processes, no GPU. ----
@@ -510,8 +708,8 @@ def test_a_worker_runs_the_command_with_its_gpu_port_and_directory_and_returns_w
     directory = str(worker.root / "one")
     assert view | {"start_s": 0} == {
         "id": "one", "state": "ready", "address": f"http://127.0.0.1:{worker.first_port}", "host": "127.0.0.1",
-        "port": worker.first_port, "gpu": 1, "gpu_memory_mib": 9210, "error": None, "exit_code": None, "start_s": 0,
-        "held": True,
+        "port": worker.first_port, "gpu": 1, "gpu_memory_mib": 9210, "cpu_memory_mib": None, "error": None, "exit_code": None, "start_s": 0,
+        "takes_start_slot": False, "held": True,
     }  # fmt: skip
     assert get(view["address"]) == {
         "gpu": "1", "port": str(worker.first_port), "id": "one", "directory": directory, "cwd": directory,
@@ -595,6 +793,15 @@ def test_what_a_result_command_leaves_running_is_stopped(worker: Worker) -> None
     up(worker, "one")
     assert worker.release("one")["result"] == 7
     until(lambda: not alive(int((worker.root / "one" / "result.pid").read_text())), seconds=2)
+
+
+def test_worker_keeps_pool_token_out_of_simulator(worker: Worker, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SIMULATOR_POOL_TOKEN", "worker-only")
+    command = [sys.executable, "-c", "import os, time; assert 'SIMULATOR_POOL_TOKEN' not in os.environ; time.sleep(60)"]
+    result = ["sh", "-c", "echo token=${SIMULATOR_POOL_TOKEN-unset}"]
+    worker.start("one", 0, 1000, {"command": command, "on_release": result})
+    up(worker, "one")
+    assert worker.release("one")["result"] == {"output": "token=unset\n"}
 
 
 def test_a_simulator_numbers_gpus_as_nvidia_smi_does(worker: Worker) -> None:
@@ -696,6 +903,106 @@ def test_a_worker_refuses_what_its_gpu_has_no_memory_for(worker: Worker) -> None
         worker.view("b")
 
 
+def test_a_worker_refuses_what_its_cpu_memory_has_no_room_for(tmp_path: Path) -> None:
+    worker = Worker(root=tmp_path / "run", first_port=free_ports(8), host="127.0.0.1", gpus=[0], total_mib={0: GPU}, cpu_memory_mib=30000, poll=0.05)  # fmt: skip
+    try:
+        assert worker.start("a", 0, 4000, {"command": SLEEP}, 20000)["cpu_memory_mib"] == 20000
+        with pytest.raises(ValueError, match="the worker has 10000 MiB of CPU memory undeclared, not 12000"):
+            worker.start("b", 0, 4000, {"command": SLEEP}, 12000)
+        worker.start("undeclared", 0, 4000, {"command": SLEEP})  # reserves none, so it is not counted
+        worker.start("fits", 0, 4000, {"command": SLEEP}, 10000)
+        assert worker.held() == {"a": (0, 4000), "undeclared": (0, 4000), "fits": (0, 4000)}
+        assert worker.held_cpu_memory_mib() == {"a": 20000, "fits": 10000}
+        with pytest.raises(ValueError, match="cpu_memory_mib is a whole number of MiB of CPU memory; got -1"):
+            worker.start("wrong", 0, 4000, {"command": SLEEP}, -1)
+        assert worker.status()["cpu_memory_mib"] == 30000
+        worker.release("a")
+        until(lambda: "a" not in worker.held())
+        worker.start("after", 0, 4000, {"command": SLEEP}, 20000)  # the released simulator's CPU memory is free
+    finally:
+        worker.close()
+
+
+def test_a_worker_reads_its_cpu_memory_from_its_container_or_the_machine(tmp_path: Path) -> None:
+    process, root, machine_file = tmp_path / "cgroup", tmp_path / "sys", tmp_path / "meminfo"
+    root.mkdir()
+    limit = root / "memory.max"
+    assert worker_module.cpu_memory_limit_mib(process, root, machine_file) is None  # nothing can be read
+    machine_file.write_text("MemTotal:       1056458752 kB\nMemFree:        900000000 kB\n")
+    assert (
+        worker_module.cpu_memory_limit_mib(process, root, machine_file) == 1031698
+    )  # no container limit: the machine's
+    process.write_text("0::/\n")  # a container: its cgroup is the root it sees
+    limit.write_text("max\n")
+    assert worker_module.cpu_memory_limit_mib(process, root, machine_file) == 1031698
+    limit.write_text(f"{160 * 2**30}\n")
+    assert worker_module.cpu_memory_limit_mib(process, root, machine_file) == 163840  # the container's limit
+    assert worker_module.cpu_memory_used_mib(process, root) is None
+    (root / "memory.current").write_text(f"{100 * 2**30}\n")
+    (root / "memory.stat").write_text(f"anon {60 * 2**30}\nfile {40 * 2**30}\ninactive_file {30 * 2**30}\n")
+    assert worker_module.cpu_memory_used_mib(process, root) == 70 * 1024  # without the file cache the kernel can drop
+    process.write_text("0::/kubepods/burstable/pod1/c1\n")  # a container that is shown its cgroup's path on the host
+    assert worker_module.cpu_memory_limit_mib(process, root, machine_file) == 163840
+    assert worker_module.cpu_memory_used_mib(process, root) == 70 * 1024
+
+
+def test_a_worker_outside_a_container_reads_the_limit_of_its_own_cgroup(tmp_path: Path) -> None:
+    process, root, machine_file = tmp_path / "cgroup", tmp_path / "sys", tmp_path / "meminfo"
+    machine_file.write_text("MemTotal:       1056458752 kB\n")
+    # cgroup v2, a Slurm job: the root has no limit file, the job has the limit, the step the worker runs in has none
+    job = root / "system.slice/slurmstepd.scope/job_7"
+    (job / "step_0").mkdir(parents=True)
+    process.write_text("0::/system.slice/slurmstepd.scope/job_7/step_0\n")
+    (job / "memory.max").write_text(f"{64 * 2**30}\n")
+    (job / "step_0/memory.max").write_text("max\n")
+    (job / "memory.current").write_text(f"{20 * 2**30}\n")
+    (job / "memory.stat").write_text(f"inactive_file {4 * 2**30}\n")
+    (job / "step_0/memory.current").write_text(f"{1 * 2**30}\n")
+    (job / "step_0/memory.stat").write_text("inactive_file 0\n")
+    assert worker_module.cpu_memory_limit_mib(process, root, machine_file) == 64 * 1024
+    assert worker_module.cpu_memory_used_mib(process, root) == 16 * 1024  # of the cgroup that has the limit
+    (job / "step_0/memory.max").write_text(f"{8 * 2**30}\n")  # the smallest limit on the way up binds
+    assert worker_module.cpu_memory_limit_mib(process, root, machine_file) == 8 * 1024
+    assert worker_module.cpu_memory_used_mib(process, root) == 1024
+    # cgroup v1, a systemd service: other file names, and "no limit" is a huge number
+    v1, service = tmp_path / "v1", tmp_path / "v1/memory/system.slice/pool-worker.service"
+    service.mkdir(parents=True)
+    process.write_text("12:cpu,cpuacct:/system.slice\n9:memory:/system.slice/pool-worker.service\n0::/system.slice\n")
+    (service / "memory.limit_in_bytes").write_text(f"{2**63 - 4096}\n")
+    (service / "memory.usage_in_bytes").write_text(f"{10 * 2**30}\n")
+    (service / "memory.stat").write_text(f"inactive_file 0\ntotal_inactive_file {2 * 2**30}\n")
+    assert worker_module.cpu_memory_limit_mib(process, v1, machine_file) == 1031698  # no limit: the machine's
+    assert worker_module.cpu_memory_used_mib(process, v1) == 8 * 1024
+    (service / "memory.limit_in_bytes").write_text(f"{32 * 2**30}\n")
+    assert worker_module.cpu_memory_limit_mib(process, v1, machine_file) == 32 * 1024
+    # a limit above what the machine has: the machine's memory binds
+    machine_file.write_text(f"MemTotal:       {16 * 2**20} kB\n")
+    assert worker_module.cpu_memory_limit_mib(process, v1, machine_file) == 16 * 1024
+
+
+@pytest.mark.parametrize("unified", [True, False])
+def test_a_worker_finds_its_cgroup_where_the_mount_shows_it(tmp_path: Path, unified: bool) -> None:
+    # The mount shows the hierarchy below /job, so the worker's cgroup /job/worker is the mount's directory "worker".
+    process, mounted, machine_file = tmp_path / "proc/cgroup", tmp_path / "mounted", tmp_path / "meminfo"
+    (mounted / "worker").mkdir(parents=True)
+    process.parent.mkdir()
+    machine_file.write_text("MemTotal:       1056458752 kB\n")
+    limit, usage = ("memory.max", "memory.current") if unified else ("memory.limit_in_bytes", "memory.usage_in_bytes")
+    process.write_text("0::/job/worker\n" if unified else "9:memory:/job/worker\n")
+    kind = "cgroup2 cgroup2 rw" if unified else "cgroup cgroup rw,memory"
+    name = str(mounted).replace(" ", "\\040")
+    (process.parent / "mountinfo").write_text(f"36 25 0:31 /job {name} rw,nosuid - {kind}\n")
+    (mounted / limit).write_text(f"{64 * 2**30}\n")  # the job's limit
+    (mounted / "worker" / limit).write_text(f"{16 * 2**30}\n")  # the worker's own, tighter
+    (mounted / "worker" / usage).write_text(f"{3 * 2**30}\n")
+    (mounted / "worker/memory.stat").write_text("inactive_file 0\ntotal_inactive_file 0\n")
+    elsewhere = tmp_path / "sys"  # where the cgroup is looked for without the mount: not there
+    assert worker_module.cpu_memory_limit_mib(process, elsewhere, machine_file) == 16 * 1024
+    assert worker_module.cpu_memory_used_mib(process, elsewhere) == 3 * 1024
+    (process.parent / "mountinfo").unlink()  # unreadable: as before, the cgroup's path below the given root
+    assert worker_module.cpu_memory_limit_mib(process, elsewhere, machine_file) == 1031698
+
+
 def test_each_simulator_gets_the_lowest_free_port(worker: Worker) -> None:
     first = worker.first_port
     with socket.socket() as busy:
@@ -747,6 +1054,29 @@ def test_only_so_many_simulators_start_at_once(tmp_path: Path) -> None:
         worker.release("slow")
         up(worker, "next")
     finally:
+        worker.close()
+
+
+def test_a_failed_start_takes_its_start_slot_until_what_it_left_is_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stopped, stop = threading.Event(), worker_module.stop
+
+    def slow_stop(process: subprocess.Popen, grace: float = 10) -> None:
+        stopped.wait(20)
+        stop(process, grace)
+
+    monkeypatch.setattr(worker_module, "stop", slow_stop)
+    worker = Worker(root=tmp_path, first_port=free_ports(2), gpus=[0], total_mib={0: GPU}, poll=0.05, starts_at_once=1, start_attempts=1)  # fmt: skip
+    try:
+        worker.start("one", 0, 1000, {"command": ["false"], "ready": READY})  # exits before it answers
+        until(lambda: worker.view("one")["state"] == "failed")
+        assert worker.view("one")["takes_start_slot"] and worker.readings()["starting"] == ["one"]
+        stopped.set()
+        until(lambda: not worker.view("one")["takes_start_slot"])
+        assert worker.readings()["starting"] == []
+    finally:
+        stopped.set()
         worker.close()
 
 
@@ -847,7 +1177,7 @@ def served(tmp_path: Path) -> Iterator[tuple[str, Pool, Worker]]:
     """A pool and a worker that joined it, each behind its own HTTP server, with a token."""
     pool_port, worker_port = free_ports(1), free_ports(8)
     pool, token = Pool(), "secret"
-    worker = Worker(root=tmp_path / "run", first_port=worker_port + 1, host="127.0.0.1", gpus=[0], total_mib={0: GPU}, poll=0.05)  # fmt: skip
+    worker = Worker(root=tmp_path / "run", first_port=worker_port + 1, host="127.0.0.1", gpus=[0], total_mib={0: GPU}, cpu_memory_mib=64000, poll=0.05)  # fmt: skip
     servers = [
         transport.serve(transport.pool_api(pool, token), pool_port, token),
         transport.serve(transport.worker_api(worker), worker_port, token),
@@ -914,7 +1244,7 @@ def test_waiting_for_a_command_releases_on_timeout_and_tells_its_exit_code_and_a
 def test_a_caller_gets_a_simulator_from_a_worker_on_another_machine_and_releases_it(served: tuple) -> None:
     url, _, worker = served
     with client.acquire(
-        url, command=SERVE, health_path="/spec", on_release=RESULT, gpu_memory_mib=9210, token="secret", poll=0.05
+        url, command=SERVE, health_path="/spec", on_release=RESULT, gpu_memory_mib=9210, cpu_memory_mib=12000, token="secret", poll=0.05
     ) as simulator:  # fmt: skip
         response = get(simulator["address"])
         assert response["gpu"] == "0"
@@ -922,6 +1252,9 @@ def test_a_caller_gets_a_simulator_from_a_worker_on_another_machine_and_releases
         assert (simulator["state"], simulator["worker"], simulator["gpu"], simulator["gpu_memory_mib"]) == ("ready", "w1", 0, 9210)  # fmt: skip
         gpu = client.status(url, token="secret")["workers"][0]["gpus"][0]
         assert (gpu["simulators"], gpu["declared_mib"], gpu["total_mib"]) == (1, 9210, GPU)
+        assert simulator["cpu_memory_mib"] == 12000 and worker.held() == {simulator["id"]: (0, 9210)}
+        assert worker.held_cpu_memory_mib() == {simulator["id"]: 12000}
+        assert client.status(url, token="secret")["workers"][0]["declared_cpu_memory_mib"] == 12000
         assert "9210 / 96000" in client.table(client.status(url, token="secret"))
     assert (simulator["state"], simulator["result"]) == ("released", {"gpu": 0})
     assert worker.held() == {}

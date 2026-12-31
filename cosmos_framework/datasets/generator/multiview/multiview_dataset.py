@@ -47,6 +47,7 @@ import webdataset as wds
 from einops import rearrange
 
 from cosmos_framework.data.generator.conditioning.data_and_condition import SPATIAL_PRESENCE_KEY
+from cosmos_framework.data.generator.conditioning.pose_availability import CAMERA_POSE_METADATA_KEY
 from cosmos_framework.datasets.generator.multiview.wsm_spatial_config import WSMMaskConfig
 from cosmos_framework.datasets.generator.multiview.wsm_spatial import (
     WSM_FRAME_IDS_KEY,
@@ -2922,6 +2923,13 @@ class JointCamLidarToTrainingFormat(Augmentor):
             return kept
         return self.fixed_camera_frames if kept >= self.fixed_camera_frames else 0
 
+    def _fixed_window_sweeps(self, frames: int, fps: float, source_stride: int) -> int:
+        # On an integral clock only count sweeps through the final camera frame. A 93-frame 30 fps
+        # window ends at index 92, so the last 10 Hz sweep is at index 90. Keep the nonintegral estimate.
+        if source_stride > 0 and ExtractFramesAndCaptions._fps_matches(fps, source_stride * self.lidar_fps):
+            return 1 + (frames - 1) // source_stride
+        return 1 + round((frames - 1) * self.lidar_fps / fps)
+
     def _covered_start_period(self, data_dict: dict[str, Any]) -> tuple[int, int, int] | None:
         """``(window_frames, source frames per sweep, sweeps in the window)`` when covered starts apply, else None.
 
@@ -2940,7 +2948,7 @@ class JointCamLidarToTrainingFormat(Augmentor):
         source_stride = round(fps / self.lidar_fps) if fps > 0 else 0
         if source_stride < 1:
             return None
-        return window_frames, source_stride, round((window_frames - 1) * self.lidar_fps / fps) + 1
+        return window_frames, source_stride, self._fixed_window_sweeps(window_frames, fps, source_stride)
 
     def _window_start_is_covered(self, data_dict: dict[str, Any], camera_offset: int, sweep_offset: int) -> bool:
         """Whether a fixed or exact window opened here finds every sweep it needs.
@@ -3307,9 +3315,9 @@ class JointCamLidarToTrainingFormat(Augmentor):
             data_dict["ai_caption"] = caption_data["ai_caption"]
 
         if self.fixed_camera_frames is not None:
-            expected_sweeps = round((camera_frames - 1) * self.lidar_fps / camera_fps) + 1
             sweep_ids = data_dict["lidar_frame_indices"][:lidar_frames]  # [T_lidar]
             source_stride = round(camera_fps / self.lidar_fps)
+            expected_sweeps = self._fixed_window_sweeps(camera_frames, camera_fps, source_stride)
             if lidar_frames != expected_sweeps or not torch.all(sweep_ids[1:] - sweep_ids[:-1] == source_stride):
                 _drop_sample(self, "incomplete LiDAR coverage for the fixed synchronized window", data_dict)
                 return None
@@ -3674,6 +3682,10 @@ class ExtractRadarTransferWindow(Augmentor):
     sample of the other sensors. Either way the log keeps a running count of such clips per
     worker.
 
+    ``preserve_unposed_radar`` keeps an unflipped native radar raster when mount detection
+    cannot read the rig, recording ``radar_mount_unavailable`` so unified CaPE can fall back
+    at the whole-sample pose gate instead of dropping the radar media.
+
     ``grid_dtype`` is the grids' dtype. The radar tokenizer casts its input to its own dtype
     before anything else, so a recipe that encodes radar in bf16 can decode in bf16: the
     encoder sees the same values, and each grid takes half the host memory.
@@ -3687,6 +3699,7 @@ class ExtractRadarTransferWindow(Augmentor):
         defer_decode: bool = False,
         scan_video_frames: bool = False,
         grid_dtype: torch.dtype = torch.float32,
+        preserve_unposed_radar: bool = False,
     ) -> None:
         super().__init__(input_keys=[], output_keys=[])
         self.radar_key = radar_key
@@ -3696,6 +3709,7 @@ class ExtractRadarTransferWindow(Augmentor):
         self.grid_dtype = grid_dtype
         self._num_unusable = 0
         self.scan_video_frames = scan_video_frames
+        self.preserve_unposed_radar: bool = preserve_unposed_radar
 
     def _unusable(self, reason: str, data: dict[str, Any]) -> dict[str, Any] | None:
         """Drop the sample, or under ``optional`` keep it without radar; either way count the clip."""
@@ -3720,7 +3734,7 @@ class ExtractRadarTransferWindow(Augmentor):
             return None, f"missing {SOURCE_RIG_JSON_KEY!r} for the radar mount check"
         try:
             return is_radar_upside_down(rig_json), None
-        except (MissingRadarSensor, KeyError, ValueError) as error:
+        except (MissingRadarSensor, KeyError, ValueError, TypeError, AttributeError) as error:
             return None, f"radar mount undetermined ({error})"
 
     def __call__(self, data: dict[str, Any]) -> dict[str, Any] | None:
@@ -3745,8 +3759,11 @@ class ExtractRadarTransferWindow(Augmentor):
         if self.mount_correction:
             detected, reason = self._upside_down(data)
             if detected is None:
-                return self._unusable(str(reason), data)
-            upside_down = detected
+                if not self.preserve_unposed_radar:
+                    return self._unusable(str(reason), data)
+                data.setdefault(CAMERA_POSE_METADATA_KEY, {})["radar_mount_unavailable"] = True
+            else:
+                upside_down = detected
         scan_video_frames = None
         if self.scan_video_frames:
             # Read off the scan records the plan decodes, so each time belongs to its grid.

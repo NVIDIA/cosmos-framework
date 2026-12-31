@@ -14,6 +14,7 @@ inferencer writes as ``sample_outputs.json``.
 from __future__ import annotations
 
 import contextlib
+import functools
 from collections.abc import Callable
 from typing import Any
 
@@ -57,19 +58,50 @@ def run_joint_sensor_sample(
     saving: bool,
     per_view_captions: bool,
     timer: Callable[[str], Any] | None = None,
+    text_guardrail: Callable[[str, str], None] | None = None,
+    sync_errors: Callable[..., Any] | None = None,
     video_guardrail: Callable[[str, torch.Tensor], torch.Tensor] | None = None,
     device: Any = "cuda",
 ) -> SampleOutputs | None:
     """Run legacy's joint arm for one sample: the sampler on this rank (collectives inside), the saver when this rank
     writes. Returns the receipt on the writing rank, ``None`` elsewhere."""
     scope = timer("OmniMoTModel.generate_samples_from_batch") if timer is not None else contextlib.nullcontext()
+    pipeline = getattr(executor, "pipeline", executor)
+    check_prompt: Callable[[str | list[str]], None] | None = None
+    sync_replica: Callable[[], Any] = contextlib.nullcontext
+    causal_radar = (
+        getattr(getattr(pipeline, "config", None), "video_temporal_causal", False) and sample.radar is not None
+    )
+    if causal_radar:
+        dims = getattr(pipeline, "parallel_dims", None)
+        cp_mesh = getattr(dims, "cp_mesh", None)
+        if text_guardrail is not None and getattr(dims, "dp_shard", 1) > getattr(dims, "cp_size", 1):
+            raise ValueError("Causal radar text guardrails require FSDP shards within each replica.")
+        if cp_mesh is not None and sync_errors is not None:
+            # Causal radar has one CFG rank. Other replicas can run different requests.
+            group = cp_mesh.get_group()
+            sync_replica = functools.partial(sync_errors, group=group)
+        if text_guardrail is not None:
+            guard = text_guardrail
+
+            def guard_prompt(prompt: str | list[str]) -> None:
+                with sync_replica():
+                    for caption in [prompt] if isinstance(prompt, str) else prompt:
+                        guard(str(sample.output_dir), caption)
+
+            check_prompt = guard_prompt
+
     with torch.no_grad(), scope:
         joint_output = joint_sensor_transfer.generate_joint_sensor_sample(
-            sample, executor, per_view_captions=per_view_captions, seed=seed, device=device
+            sample,
+            executor,
+            per_view_captions=per_view_captions,
+            seed=seed,
+            device=device,
+            **({"check_prompt": check_prompt, "sync_preparation": sync_replica} if causal_radar else {}),
         )
     if not saving:
         return None
-    pipeline = getattr(executor, "pipeline", executor)
     return joint_sensor_outputs.save_joint_sensor_outputs(
         sample, joint_output, pipeline=pipeline, run_video_guardrail=video_guardrail
     )

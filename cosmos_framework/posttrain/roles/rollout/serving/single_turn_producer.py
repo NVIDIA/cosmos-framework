@@ -15,6 +15,7 @@ import asyncio
 import json
 import queue
 import threading
+import time
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -39,11 +40,16 @@ from cosmos_framework.posttrain.roles.rollout.serving.single_turn import (
     _plan_draw,
     _stream_single_turn,
     encode_single_turn_prompt,
+    row_versions,
     sample_version_bounds,
 )
 from cosmos_framework.posttrain.roles.rollout.serving.types import SINGLE_TURN_ENDPOINT, JsonObject
+from cosmos_framework.posttrain.roles.rollout.serving.versions import (
+    TokenVersionBounds,
+    merge_version_bounds,
+)
 from cosmos_framework.posttrain.roles.rollout.validation import rollout_packer_semantics_identity
-from cosmos_framework.posttrain.schema import ObsBundle, Trajectory
+from cosmos_framework.posttrain.schema import FINAL_REWARD_KEY, ObsBundle, Trajectory
 from cosmos_framework.posttrain.utils.batch_stats import IdleRewardReport, RewardBatchStats
 from cosmos_framework.posttrain.utils.identity import canonical_json_sha256
 
@@ -74,12 +80,74 @@ def _detach_draw_error(error: BaseException) -> BaseException:
     return error
 
 
+def member_summaries(
+    rows: list[Trajectory], *, mask_truncated_completions: bool, fallback: tuple[int, int]
+) -> list[dict[str, Any]]:
+    """One version summary per answer of a scored prompt group, in answer order: its sampled bounds and the bounds of
+    the tokens it trains (``TokenVersionBounds`` as JSON, ``None`` when it trains none).
+
+    Both are read from the rows alone, so the summaries rebuilt from a checkpoint shard equal the live ones. An answer
+    without versioned spans (nothing sampled) takes the group's ``fallback`` bounds, which leaves them unchanged."""
+    summaries = []
+    for index, row in enumerate(rows):
+        sampled, trained_versions = row_versions(row, mask_truncated_completions=mask_truncated_completions)
+        oldest, newest = sampled or fallback
+        summaries.append(
+            {
+                "index": index,
+                "oldest_version": oldest,
+                "newest_version": newest,
+                "trained_versions": None if trained_versions is None else trained_versions.to_json(),
+            }
+        )
+    return summaries
+
+
+def group_trained_versions(members: list[dict[str, Any]]) -> TokenVersionBounds | None:
+    """The bounds of the tokens a prompt group trains on: over its answers that train any; ``None`` when none does."""
+    return merge_version_bounds(TokenVersionBounds.from_json(member["trained_versions"]) for member in members)
+
+
 @dataclass
 class _ReadyPromptGroup:
     rows: list[Trajectory]
     report: RewardBatchStats
     oldest_version: int
     newest_version: int
+    obs: ObsBundle | None = None
+    trained_versions: TokenVersionBounds | None = None
+
+
+def _scalar_reward(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    if isinstance(raw, dict):
+        val = raw.get(FINAL_REWARD_KEY)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val)
+    return None
+
+
+def _extract_group_rewards(rows: list[Trajectory]) -> list[float]:
+    return [
+        val for traj in rows if traj.transitions and (val := _scalar_reward(traj.transitions[0].reward)) is not None
+    ]
+
+
+def _sample_version_token_counts(sample: JsonObject) -> dict[int, int]:
+    counts: dict[int, int] = {}
+    spans = sample.get("weight_version_spans")
+    if isinstance(spans, list):
+        for span in spans:
+            if not isinstance(span, dict):
+                continue
+            ver = span.get("weight_version")
+            start, end = span.get("start"), span.get("end")
+            if type(ver) is int and type(start) is int and type(end) is int and end > start:
+                counts[ver] = counts.get(ver, 0) + (end - start)
+    return counts
 
 
 class SingleTurnProducer:
@@ -109,6 +177,7 @@ class SingleTurnProducer:
         self._pool_running = False
         self._stopping = False
         self._group_size = 1
+        self._mask_truncated_completions = False
         self._watch: TerminationWatch | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
@@ -203,8 +272,12 @@ class SingleTurnProducer:
         group: int,
         max_concurrent: int | None = None,
         cancel_on_preemption: bool = False,
+        mask_truncated_completions: bool = False,
     ) -> None:
-        """Start the persistent background event loop and HTTP/scoring pools for per-prompt streaming."""
+        """Start the persistent background event loop and HTTP/scoring pools for per-prompt streaming.
+
+        ``mask_truncated_completions`` (``rl.mask_truncated_completions``) only shapes the training-version evidence:
+        a truncated answer the loss masks trains no token."""
         if self._pool_running:
             return
         if self.batch_active:
@@ -221,6 +294,7 @@ class SingleTurnProducer:
         upload_workers = max(1, min(32, concurrency))
 
         self._group_size = group
+        self._mask_truncated_completions = bool(mask_truncated_completions)
         self._stopping = False
         self._watch = TerminationWatch() if cancel_on_preemption else None
         self._contract = SingleTurnSamplingContract.from_recipe(self.proxy["sampling"])
@@ -389,7 +463,7 @@ class SingleTurnProducer:
         launch_version: int,
         min_weight_version: int,
         check_running: Callable[[], None],
-    ) -> tuple[Trajectory, int | None, int | None]:
+    ) -> tuple[Trajectory, int | None, int | None, dict[int, int]]:
         assert self._http is not None
         assert self._client is not None
         assert self._identity is not None
@@ -426,6 +500,7 @@ class SingleTurnProducer:
                     await asyncio.sleep(_TRANSIENT_RETRY_DELAYS_S[attempt_idx])
             check_running()
             oldest, newest = sample_version_bounds(sample)
+            token_counts = _sample_version_token_counts(sample)
             upper = newest if newest is not None else launch_version
             traj = await asyncio.to_thread(
                 served_single_turn_trajectory,
@@ -443,7 +518,7 @@ class SingleTurnProducer:
                 sampler_top_k=self._sampler_top_k,
                 frozen_video_uuids=videos,
             )
-            return traj, oldest, newest
+            return traj, oldest, newest, token_counts
 
     def _score_group_sync(self, trajs: list[Trajectory]) -> tuple[list[Trajectory], RewardBatchStats]:
         if self.reward_worker is None:
@@ -512,15 +587,30 @@ class SingleTurnProducer:
             newest_vals = [item[2] for item in sibling_results if item[2] is not None]
             oldest = min(oldest_vals) if oldest_vals else launch_version
             newest = max(newest_vals) if newest_vals else launch_version
+            version_token_counts: dict[int, int] = {}
+            for item in sibling_results:
+                for ver, cnt in item[3].items():
+                    version_token_counts[ver] = version_token_counts.get(ver, 0) + cnt
 
             self._check_running()
             scored, report = await self._loop.run_in_executor(self._score_exec, self._score_group_sync, trajs)
+            if [row.id for row in scored] != [traj.id for traj in trajs]:
+                raise RuntimeError(f"prompt group {group_id}: scoring returned rows out of answer order")
+            # The reward stage's prefix filter changes what trains, so the evidence follows scoring.
+            members = member_summaries(
+                scored, mask_truncated_completions=self._mask_truncated_completions, fallback=(oldest, newest)
+            )
+            trained_versions = group_trained_versions(members)
+            rewards = _extract_group_rewards(scored)
+            completed_at = time.time()
             with self._state_lock:
                 self._ready[group_id] = _ReadyPromptGroup(
                     rows=scored,
                     report=report,
                     oldest_version=oldest,
                     newest_version=newest,
+                    obs=obs,
+                    trained_versions=trained_versions,
                 )
                 self._inflight_obs.pop(group_id, None)
             self._events.put(
@@ -530,6 +620,11 @@ class SingleTurnProducer:
                     "oldest_version": oldest,
                     "newest_version": newest,
                     "launch_version": launch_version,
+                    "rewards": rewards,
+                    "version_token_counts": version_token_counts,
+                    "trained_versions": None if trained_versions is None else trained_versions.to_json(),
+                    "members": members,
+                    "completed_at": completed_at,
                 }
             )
         except CollectionPreempted as error:
@@ -628,6 +723,8 @@ class SingleTurnProducer:
         rows: list[Trajectory] = []
         reports: list[RewardBatchStats] = []
         for gid, entry in entries:
+            # Aged by its oldest sampled answer, masked ones included (``rollout_buffer.version_drop_reason``), and
+            # every sampled token must predate the consuming version.
             if not min_weight_version <= entry.oldest_version <= entry.newest_version <= consume_version:
                 raise RuntimeError(
                     f"single-turn prompt group {gid!r} versions [{entry.oldest_version}, {entry.newest_version}] "
@@ -647,6 +744,27 @@ class SingleTurnProducer:
             raise RuntimeError("no completed single-turn group report; take_groups must run first")
         report, self._last_report = self._last_report, None
         return report
+
+    def requeue_groups(
+        self,
+        pairs: list[tuple[str, str]],
+        *,
+        launch_version: int,
+        min_weight_version: int = 0,
+    ) -> list[str]:
+        """Re-submit stale ready prompt groups under fresh ``new_gid`` values; returns IDs actually requeued."""
+        requeued: list[str] = []
+        to_schedule: list[tuple[str, ObsBundle]] = []
+        with self._state_lock:
+            for old_gid, new_gid in pairs:
+                entry = self._ready.pop(old_gid, None)
+                obs = entry.obs if entry is not None else self._inflight_obs.pop(old_gid, None)
+                if obs is not None:
+                    to_schedule.append((new_gid, obs))
+                    requeued.append(new_gid)
+        for new_gid, obs in to_schedule:
+            self._schedule_group(new_gid, obs, launch_version=launch_version, min_weight_version=min_weight_version)
+        return requeued
 
     def discard_groups(self, group_ids: list[str]) -> None:
         """Drop evicted or stale prompt groups from worker memory and cancel any running tasks for them."""
@@ -676,16 +794,35 @@ class SingleTurnProducer:
                     inflight_snapshot[gid] = self._inflight_obs[gid]
         return pack_stream_shard(ready_snapshot, inflight_snapshot, replica=replica_coords()[0], group=group)
 
-    def restore_stream_state(self, shard: tuple[str, bytes]) -> tuple[dict[str, tuple[int, int]], list[str]]:
-        """Restore ready scored prompt groups and in-flight observations; return lightweight metadata to the driver."""
+    def restore_stream_state(
+        self, shard: tuple[str, bytes], *, mask_truncated_completions: bool = False
+    ) -> tuple[dict[str, tuple[int, int, list[float], dict[str, int] | None]], list[str]]:
+        """Restore ready scored prompt groups and in-flight observations; return lightweight metadata to the driver:
+        each ready group's sampled bounds, its per-row rewards and its trained versions, rebuilt from the saved rows
+        (the shard keeps no more)."""
         ready_map, inflight_map = unpack_stream_shard(shard, replica=replica_coords()[0])
-        ready_meta: dict[str, tuple[int, int]] = {}
+        ready_meta: dict[str, tuple[int, int, list[float], dict[str, int] | None]] = {}
         with self._state_lock:
             for gid, (rows, report, oldest, newest) in ready_map.items():
-                self._ready[gid] = _ReadyPromptGroup(
-                    rows=rows, report=report, oldest_version=oldest, newest_version=newest
+                members = member_summaries(
+                    rows, mask_truncated_completions=mask_truncated_completions, fallback=(oldest, newest)
                 )
-                ready_meta[gid] = (oldest, newest)
+                trained_versions = group_trained_versions(members)
+                obs = rows[0].transitions[0].obs if rows and rows[0].transitions else None
+                self._ready[gid] = _ReadyPromptGroup(
+                    rows=rows,
+                    report=report,
+                    oldest_version=oldest,
+                    newest_version=newest,
+                    obs=obs,
+                    trained_versions=trained_versions,
+                )
+                ready_meta[gid] = (
+                    oldest,
+                    newest,
+                    _extract_group_rewards(rows),
+                    None if trained_versions is None else trained_versions.to_json(),
+                )
             self._inflight_obs.update(inflight_map)
         return ready_meta, sorted(inflight_map)
 

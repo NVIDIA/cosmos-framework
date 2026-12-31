@@ -16,11 +16,11 @@ except ImportError:
 from torch.distributed.tensor import DTensor, Partial
 
 from cosmos_framework.callbacks.every_n import EveryN
+from cosmos_framework.callbacks.moe_callback_utils import first_dtensor_device_mesh, tower_moe_block
 from cosmos_framework.trainer.pipelines.base import PipelineBase
 
 if TYPE_CHECKING:
     from cosmos_framework.trainer.trainer import Trainer
-from cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe import Qwen3VLMoeTextSparseMoeBlock
 from cosmos_framework.parallelism import context as distributed
 
 
@@ -36,17 +36,19 @@ def compute_expert_heatmap(vfm: torch.nn.Module) -> dict[str, torch.Tensor]:
     experts-per-token (``mlp_module.top_k``), which is ``config.num_experts_per_tok`` unless
     the gen tower overrides it via ``gen_moe_top_k``.
 
-    For dense models, the heatmap is an empty dictionary.
+    For dense models, the heatmap is an empty dictionary. A tower the model was built without
+    (e.g. no und pathway when the generator is paired with an external reasoner) is omitted.
+
+    Without a device mesh (no DTensor parameters, e.g. single-process debugging) the result is an
+    empty dictionary as well, like the stability and co-activation metrics, and the routing
+    counters are left untouched: reading them resets them.
     """
     with torch.no_grad():
         num_layers = len(vfm.language_model.model.layers)
 
-        example_dtensor = vfm.language_model.model.layers[0].self_attn.q_proj.weight
-        if isinstance(example_dtensor, DTensor):
-            assert hasattr(example_dtensor, "device_mesh")
-            device_mesh = example_dtensor.device_mesh
-        else:
-            device_mesh = None
+        device_mesh = first_dtensor_device_mesh(vfm.language_model.model.layers)
+        if device_mesh is None:
+            return {}
 
         expert_heatmaps = {}
         for tower in ["und", "gen"]:
@@ -54,14 +56,13 @@ def compute_expert_heatmap(vfm: torch.nn.Module) -> dict[str, torch.Tensor]:
 
             for layer_idx in range(num_layers):
                 layer_module = vfm.language_model.model.layers[layer_idx]
-                mlp_module = layer_module.mlp if tower == "und" else layer_module.mlp_moe_gen
-                if isinstance(mlp_module, Qwen3VLMoeTextSparseMoeBlock):
+                mlp_module = tower_moe_block(layer_module, tower)
+                if mlp_module is not None:
                     # This is accumulated across all iterations.
                     total_tokens_per_expert = mlp_module.get_total_tokens_per_expert()
                     total_tokens = mlp_module.get_total_tokens()
 
                     # Compute the average across all ranks.
-                    assert device_mesh is not None, "MoE models require multiple GPUs."
                     total_tokens_per_expert = DTensor.from_local(
                         total_tokens_per_expert,
                         device_mesh=device_mesh,

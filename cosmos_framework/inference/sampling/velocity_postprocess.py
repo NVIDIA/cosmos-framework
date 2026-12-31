@@ -17,6 +17,9 @@ class VelocityPostprocess:
     apply: Callable[[list[torch.Tensor], list[torch.Tensor], torch.Tensor, float], list[torch.Tensor]]
     cfg_branches: Callable[[torch.Tensor], tuple[str, ...]]
     """Return the CFG branch names this postprocessor will execute, in order, at timestep [B,1]."""
+    check: Callable[[torch.Tensor, float], None] | None = None
+    """Raise ``ValueError`` if the step at timestep [B,1] and this text guidance scale cannot run. Called before the
+    step's first forward, so every rank that shares its forward collectives refuses the step together."""
 
     def __call__(
         self,

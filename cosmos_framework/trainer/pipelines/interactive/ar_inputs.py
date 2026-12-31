@@ -30,6 +30,7 @@ from cosmos_framework.data.generator.conditioning.data_and_condition import (
     GenerationDataClean,
 )
 from cosmos_framework.data.sequence_packing import SequencePlan, build_sequence_plans_from_data_batch
+from cosmos_framework.runtime.profiling.flops.omni_mot_inference import vae_component_guard
 from cosmos_framework.trainer.pipelines.interactive import (
     ar_lidar_inputs,
     ar_rolling_prompts,
@@ -110,7 +111,8 @@ def _encode_item(
     ):
         raise ValueError(f"{plural} must be normalized floating tensors shaped [3,T,H,W] at the generation size.")
     item_latent_frames = tokenizer.get_latent_num_frames(pixels.shape[1])
-    encoded = tokenizer.encode(pixels.to(device=pipeline.device, dtype=torch.float32)[None])
+    with vae_component_guard("vae_encoder"):
+        encoded = tokenizer.encode(pixels.to(device=pipeline.device, dtype=torch.float32)[None])
     if encoded.shape != (1, tokenizer.latent_ch, item_latent_frames, sample_height // spatial, sample_width // spatial):
         raise ValueError(f"The {singular} encode must produce its latent frames at the generation size.")
     return encoded.contiguous().float()
@@ -257,7 +259,8 @@ def prepare_ar_generation_inputs(
                     # The original builds the batch by repeating the last conditioning frame.
                     pad = pixels[:, -1:].expand(-1, needed_pixels - pixels.shape[1], -1, -1)
                     pixels = torch.cat([pixels, pad], dim=1)
-                encoded = tokenizer.encode(pixels.to(device=pipeline.device, dtype=torch.float32)[None])
+                with vae_component_guard("vae_encoder"):
+                    encoded = tokenizer.encode(pixels.to(device=pipeline.device, dtype=torch.float32)[None])
                 if encoded.shape != (
                     1,
                     tokenizer.latent_ch,
@@ -282,12 +285,6 @@ def prepare_ar_generation_inputs(
     )
     data = control_generation.with_control_data(data, controls)
     data = action_generation.with_action_data(data, actions, device=pipeline.device)
-    # Unconditional like generate_latents (mot/executor.py:602): without a multiview request the helper applies the plain
-    # sample's non-rig view id on a network with rig view embeddings (legacy inference.py:2314-2315 sets the marker in the
-    # generic batch before either dispatch), so the causal path refuses nothing the original accepts.
-    data = multiview_generation.with_multiview_data(
-        data, views, num_view_embeddings=pipeline.config.diffusion_expert_config.num_view_embeddings
-    )
     if lidar is not None:
         # T4d J4: the joint camera + LiDAR sample -- the LiDAR pair and the joint plan flags on top of the camera arm
         # (legacy build_joint_cam_lidar_batch; the admission's LidarARInputs is the control side)
@@ -296,6 +293,21 @@ def prepare_ar_generation_inputs(
         data, plans = ar_lidar_inputs.with_joint_lidar(
             pipeline, data, plans, lidar, control_weight=float(controls[0].weights[0])
         )
+
+    # Resolve the complete rig only after the LiDAR item counts are known.
+    geometry_mode = "baseline"
+    if lidar is not None:
+        attention = getattr(pipeline.config, "multiview_attention", None)
+        geometry_mode = getattr(attention, "geometry_position_encoding", "baseline")
+    # Unconditional like generate_latents (mot/executor.py:602): without a multiview request the helper applies the plain
+    # sample's non-rig view id on a network with rig view embeddings (legacy inference.py:2314-2315 sets the marker in the
+    # generic batch before either dispatch), so the causal path refuses nothing the original accepts.
+    data = multiview_generation.with_multiview_data(
+        data,
+        views,
+        num_view_embeddings=pipeline.config.diffusion_expert_config.num_view_embeddings,
+        geometry_mode=geometry_mode,
+    )
 
     # The original tokenized both captions with the batch's system prompt (omni_mot_model.py:2912-2940, is_video=False);
     # ``tokenize_caption`` is the route's single tokenization entry with exactly that behaviour.

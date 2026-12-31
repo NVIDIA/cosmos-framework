@@ -9,16 +9,24 @@ at ``<path>.weight`` so checkpoints saved from a LoRA-trained model load
 cleanly into either a LoRA or non-LoRA model — no key rename and no loader
 alias needed. ``lora_A`` and ``lora_B`` are sibling submodules, producing
 the state-dict keys ``<path>.lora_A.weight`` and ``<path>.lora_B.weight``.
+
+Routed MoE experts are stacked parameters rather than ``nn.Linear`` modules. A
+path-qualified target that names an experts module (e.g. ``mlp_moe_gen.experts``)
+attaches per-expert adapters through the module's own ``add_expert_lora``,
+producing the keys ``<path>.lora_{A,B}_gate_up`` and ``<path>.lora_{A,B}_down``.
 """
 
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from cosmos_framework.model.mot.complementary_kv import ComplementaryKVLinear
+from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts import native
 from cosmos_framework.runtime.logging import log
 
 
@@ -33,6 +41,8 @@ class LoraInjectedLinear(nn.Linear):
 
     Forward computes ``y = base(x) + (alpha / r) * lora_B(lora_A(x))``.
     """
+
+    allow_inplace_merge: bool = True
 
     def __init__(
         self,
@@ -87,10 +97,13 @@ class LoraInjectedLinear(nn.Linear):
         return self._lora_alpha / denominator
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        base_out = F.linear(x, self.weight, self.bias)
-        adapter_input = self.lora_dropout(x).to(dtype=self.lora_A.weight.dtype)
-        lora_out = self.lora_B(self.lora_A(adapter_input)).to(dtype=base_out.dtype)
-        return base_out + self._lora_scale * lora_out
+        base_out = self._base_forward(x)  # [..., out_features]
+        adapter_input = self.lora_dropout(x).to(dtype=self.lora_A.weight.dtype)  # [..., in_features]
+        lora_out = self.lora_B(self.lora_A(adapter_input)).to(dtype=base_out.dtype)  # [..., out_features]
+        return base_out + self._lora_scale * lora_out  # [..., out_features]
+
+    def _base_forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.linear(x, self.weight, self.bias)  # [..., out_features]
 
     @torch.no_grad()
     def merged_weight(
@@ -125,8 +138,44 @@ class LoraInjectedLinear(nn.Linear):
     @torch.no_grad()
     def merge_adapter_(self) -> None:
         """Merge the adapter update into the base weight in place."""
+        if not self.allow_inplace_merge:
+            raise ValueError("Cannot merge into a frozen BF16 base in place; use merged_weight for dense export")
         delta = self.lora_B.weight.float() @ self.lora_A.weight.float()
         self.weight.add_(delta.to(dtype=self.weight.dtype), alpha=self._lora_scale)
+
+
+class LoraInjectedComplementaryKVLinear(LoraInjectedLinear):
+    """Keep a pretrained complementary K/V projection and its state keys while adding LoRA."""
+
+    delta_a: nn.Linear
+    delta_b: nn.Linear
+    delta_lambda: float
+    delta_rank: int
+    head_dim: int
+
+    def __init__(
+        self,
+        base: nn.Linear,
+        rank: int,
+        alpha: float,
+        *,
+        dropout: float = 0.0,
+        use_rslora: bool = False,
+        adapter_dtype: torch.dtype | None = None,
+    ) -> None:
+        if not isinstance(base, ComplementaryKVLinear):
+            raise TypeError("Complementary K/V LoRA requires a ComplementaryKVLinear base")
+        super().__init__(base, rank, alpha, dropout=dropout, use_rslora=use_rslora, adapter_dtype=adapter_dtype)
+        self.delta_a = base.delta_a
+        self.delta_b = base.delta_b
+        self.delta_lambda = base.delta_lambda
+        self.delta_rank = base.delta_rank
+        self.head_dim = base.head_dim
+
+    def _base_forward(self, x: torch.Tensor) -> torch.Tensor:
+        delta = self.delta_a.weight @ self.delta_b.weight  # [out_features, in_features]
+        effective_weight = self.weight + self.delta_lambda * delta  # [out_features, in_features]
+        return F.linear(x, effective_weight, self.bias)  # [..., out_features]
 
 
 def _target_matches(full_child_path: str, child_name: str, target: str) -> bool:
@@ -157,6 +206,8 @@ def _inject_lora_inplace(
     dropout: float = 0.0,
     use_rslora: bool = False,
     adapter_dtype: torch.dtype | None = None,
+    expert_rank: int = 0,
+    expert_alpha: float = 0.0,
 ) -> int:
     """Replace each targeted ``nn.Linear`` child in-place with ``LoraInjectedLinear``.
 
@@ -165,20 +216,40 @@ def _inject_lora_inplace(
     tower-shared leaf names (e.g. ``mlp_moe_gen.up_proj``) can be selected
     without also wrapping the understanding tower's ``mlp.up_proj``.
 
+    A routed-experts child (``native.NativeMoEExperts``) is adapted only by a
+    path-qualified target, because both towers name theirs ``experts``. It
+    keeps its module and gets per-expert adapters of ``expert_rank`` and
+    ``expert_alpha``, which are separate from the Linear rank and alpha.
+
     Snapshots ``named_modules()`` before mutating the tree so newly-inserted
     LoRA submodules are not re-visited.
     """
     replaced = 0
     for parent_name, parent in list(network.named_modules()):
         for child_name, child in list(parent.named_children()):
+            full_child_path = f"{parent_name}.{child_name}" if parent_name else child_name
+            if isinstance(child, native.NativeMoEExperts):
+                if any("." in t and _target_matches(full_child_path, child_name, t) for t in target_modules):
+                    if expert_rank <= 0 or expert_alpha <= 0:
+                        raise ValueError(
+                            f"LoRA target {full_child_path!r} is a routed-experts module: "
+                            "set lora_expert_rank and lora_expert_alpha"
+                        )
+                    child.add_expert_lora(expert_rank, expert_alpha)
+                    replaced += 1
+                continue
             if not isinstance(child, nn.Linear):
                 continue
-            full_child_path = f"{parent_name}.{child_name}" if parent_name else child_name
             if any(_target_matches(full_child_path, child_name, t) for t in target_modules):
+                linear_type = (
+                    LoraInjectedComplementaryKVLinear
+                    if isinstance(child, ComplementaryKVLinear)
+                    else LoraInjectedLinear
+                )
                 setattr(
                     parent,
                     child_name,
-                    LoraInjectedLinear(
+                    linear_type(
                         child,
                         rank,
                         alpha,
@@ -189,6 +260,11 @@ def _inject_lora_inplace(
                 )
                 replaced += 1
     return replaced
+
+
+def _has_expert_lora(module: nn.Module) -> bool:
+    """Whether ``module`` is a routed-experts module with per-expert LoRA adapters attached."""
+    return isinstance(module, native.NativeMoEExperts) and module.lora_rank > 0
 
 
 def apply_lora_trainable_scope(
@@ -230,7 +306,11 @@ def apply_lora_trainable_scope(
         else:
             frozen_parameters += parameter.numel()
 
-    adapter_modules = sorted(name for name, module in network.named_modules() if isinstance(module, LoraInjectedLinear))
+    adapter_modules = sorted(
+        name
+        for name, module in network.named_modules()
+        if isinstance(module, LoraInjectedLinear) or _has_expert_lora(module)
+    )
     summary: dict[str, object] = {
         "training_mode": "peft",
         "trainable_parameters": trainable_parameters,
@@ -255,6 +335,8 @@ def inject_lora_pre_fsdp(
     lora_use_rslora: bool = False,
     lora_modules_to_save: str = "",
     lora_precision: str | None = None,
+    lora_expert_rank: int = 0,
+    lora_expert_alpha: float = 0.0,
 ) -> torch.nn.Module:
     """Inject LoRA adapters into ``network`` BEFORE FSDP wrap on meta device.
 
@@ -270,6 +352,10 @@ def inject_lora_pre_fsdp(
 
     Also freezes every non-LoRA parameter so the optimizer's
     ``keys_to_select=["lora_"]`` filter trains adapters only.
+
+    ``lora_expert_rank`` and ``lora_expert_alpha`` apply to routed-experts
+    modules named by a path-qualified target (e.g. ``mlp_moe_gen.experts``);
+    their adapters keep the experts' own dtype, whatever ``lora_precision`` is.
     """
     assert network is not None, "Network is not initialized"
 
@@ -308,7 +394,8 @@ def inject_lora_pre_fsdp(
         "Injecting LoRA before FSDP: "
         f"rank={lora_rank}, alpha={lora_alpha}, dropout={lora_dropout}, "
         f"rslora={lora_use_rslora}, bias={lora_bias}, targets={target_modules_list}, "
-        f"modules_to_save={sorted(modules_to_save)}"
+        f"modules_to_save={sorted(modules_to_save)}, "
+        f"expert_rank={lora_expert_rank}, expert_alpha={lora_expert_alpha}"
     )
 
     try:
@@ -320,12 +407,21 @@ def inject_lora_pre_fsdp(
             dropout=lora_dropout,
             use_rslora=lora_use_rslora,
             adapter_dtype=adapter_dtype,
+            expert_rank=lora_expert_rank,
+            expert_alpha=lora_expert_alpha,
         )
     except Exception as e:
         raise RuntimeError(f"Failed to inject LoRA adapters into model: {e}") from e
 
     if replaced == 0:
         raise ValueError(f"LoRA injection replaced 0 modules; check lora_target_modules={lora_target_modules!r}")
+    if not any(isinstance(module, LoraInjectedLinear) for module in network.modules()):
+        # extract_lora_metadata describes a network by its Linear adapters and records the per-expert ones beside
+        # them: a save of per-expert adapters alone would carry no rank or alpha to check a later load against.
+        raise ValueError(
+            "LoRA targets select routed-experts modules only; per-expert adapters need at least one Linear "
+            f"target beside them, got lora_target_modules={lora_target_modules!r}"
+        )
 
     summary = apply_lora_trainable_scope(
         network,
@@ -355,8 +451,14 @@ def init_lora_weights_post_materialization(network: torch.nn.Module) -> None:
     ``lora_B = zeros``) and cast each pair to its wrapped base weight's dtype
     so ``F.linear(x, lora_A.weight)`` sees matching dtypes whether the base
     runs in fp32, bf16, or fp16.
+
+    Per-expert adapters of routed experts initialize themselves the same way
+    (``lora_A_*`` as ``nn.Linear`` does, ``lora_B_*`` zero).
     """
     for module in network.modules():
+        if _has_expert_lora(module):
+            module.init_expert_lora_weights()
+            continue
         if not isinstance(module, LoraInjectedLinear):
             continue
         adapter_dtype = module.lora_A.weight.dtype
@@ -379,28 +481,136 @@ def merge_lora_adapters_(network: torch.nn.Module) -> int:
         if isinstance(module, LoraInjectedLinear):
             module.merge_adapter_()
             merged += 1
+        elif _has_expert_lora(module):
+            module.merge_expert_lora_()
+            merged += 1
     return merged
 
 
 @torch.no_grad()
 def merge_and_strip_lora_adapters_(network: torch.nn.Module) -> int:
-    """Merge adapters and restore plain ``nn.Linear`` modules for HF export."""
+    """Merge adapters and restore plain ``nn.Linear`` modules for HF export.
+
+    Routed experts keep their module and lose their per-expert adapters.
+    """
     merged = 0
     for parent in list(network.modules()):
         for child_name, child in list(parent.named_children()):
+            if _has_expert_lora(child):
+                child.merge_expert_lora_(strip=True)
+                merged += 1
+                continue
             if not isinstance(child, LoraInjectedLinear):
                 continue
             child.merge_adapter_()
-            dense = nn.Linear(
-                child.in_features,
-                child.out_features,
-                bias=child.bias is not None,
-                device=child.weight.device,
-                dtype=child.weight.dtype,
-            )
+            if isinstance(child, LoraInjectedComplementaryKVLinear):
+                with torch.device("meta"):
+                    dense: nn.Linear = ComplementaryKVLinear(
+                        child.in_features,
+                        child.out_features,
+                        head_dim=child.head_dim,
+                        rank=child.delta_rank,
+                        delta_lambda=child.delta_lambda,
+                        bias=child.bias is not None,
+                    )
+                dense.delta_a = child.delta_a
+                dense.delta_b = child.delta_b
+            else:
+                dense = nn.Linear(
+                    child.in_features,
+                    child.out_features,
+                    bias=child.bias is not None,
+                    device=child.weight.device,
+                    dtype=child.weight.dtype,
+                )
             dense.weight = child.weight
             if child.bias is not None:
                 dense.bias = child.bias
             setattr(parent, child_name, dense)
             merged += 1
     return merged
+
+
+def extract_lora_metadata(network: torch.nn.Module) -> dict[str, Any] | None:
+    """Summarize injected ``LoraInjectedLinear`` adapter configuration for checkpoint metadata.
+
+    Returns ``None`` when ``network`` contains no ``LoraInjectedLinear`` modules. Raises
+    ``ValueError`` if injected modules disagree on ``rank``, ``alpha``, or ``use_rslora`` so
+    heterogeneous adapter geometry cannot be misrepresented by one scalar summary.
+
+    Per-expert adapters of routed experts have their own rank and alpha. They are recorded
+    beside the Linear adapters under ``expert_rank``, ``expert_alpha`` and
+    ``expert_adapter_modules`` (absent when the network has none), with the same uniformity rule.
+    """
+    adapter_modules: list[str] = []
+    leaf_names: set[str] = set()
+    configs: set[tuple[int, float, bool]] = set()
+    expert_modules: list[str] = []
+    expert_configs: set[tuple[int, float]] = set()
+    for name, module in network.named_modules():
+        if _has_expert_lora(module):
+            expert_modules.append(name.replace("_orig_mod.", "").replace("_checkpoint_wrapped_module.", ""))
+            expert_configs.add((int(module.lora_rank), float(module.lora_alpha)))
+            continue
+        if not isinstance(module, LoraInjectedLinear):
+            continue
+        clean_name = name.replace("_orig_mod.", "").replace("_checkpoint_wrapped_module.", "")
+        adapter_modules.append(clean_name)
+        leaf_names.add(clean_name.rsplit(".", 1)[-1])
+        configs.add((int(module._lora_rank), float(module._lora_alpha), bool(module._lora_use_rslora)))
+
+    if not adapter_modules:
+        return None
+    if len(configs) != 1:
+        raise ValueError(
+            f"Heterogeneous LoRA adapter configs in network cannot be summarized uniformly: {sorted(configs)}"
+        )
+    rank, alpha, use_rslora = next(iter(configs))
+    adapter_modules.sort()
+    metadata: dict[str, Any] = {
+        "rank": rank,
+        "alpha": alpha,
+        "use_rslora": use_rslora,
+        "target_leaf_modules": sorted(leaf_names),
+        "adapter_modules": adapter_modules,
+        "adapter_module_count": len(adapter_modules),
+    }
+    if expert_modules:
+        if len(expert_configs) != 1:
+            raise ValueError(
+                f"Heterogeneous per-expert LoRA configs in network cannot be summarized uniformly: {sorted(expert_configs)}"
+            )
+        expert_rank, expert_alpha = next(iter(expert_configs))
+        expert_modules.sort()
+        metadata.update(
+            expert_rank=expert_rank,
+            expert_alpha=expert_alpha,
+            expert_adapter_modules=expert_modules,
+            expert_adapter_module_count=len(expert_modules),
+        )
+    return metadata
+
+
+def count_lora_modules(network: torch.nn.Module) -> int:
+    """Return the number of adapted modules in ``network``: ``LoraInjectedLinear`` and routed experts with adapters."""
+    return sum(1 for module in network.modules() if isinstance(module, LoraInjectedLinear) or _has_expert_lora(module))
+
+
+@torch.no_grad()
+def lora_b_l2_norm(network: torch.nn.Module) -> float:
+    """Compute the topology-independent global L2 norm of all ``lora_B`` parameters.
+
+    For sharded ``DTensor`` parameters, gathers each small adapter tensor with ``full_tensor()`` so
+    the returned norm does not depend on ``dp_replicate`` or ``dp_shard`` degrees. The per-expert
+    factors of routed experts (``lora_B_gate_up``, ``lora_B_down``) are included.
+    """
+    total_sq = 0.0
+    for name, parameter in network.named_parameters():
+        if ".lora_B." not in f".{name}." and ".lora_B_" not in f".{name}":
+            continue
+        tensor: Any = parameter.detach()
+        full_tensor = getattr(tensor, "full_tensor", None)
+        if callable(full_tensor):
+            tensor = full_tensor()
+        total_sq += float(tensor.to(dtype=torch.float64).pow(2).sum().item())
+    return math.sqrt(max(total_sq, 0.0))

@@ -24,6 +24,7 @@ from cosmos_framework.configs.base.defaults.interactive_replay_attention import 
     TeacherForcingReplayPolicyConfig,
 )
 from cosmos_framework.data.sequence_packing.common.sequence_pack_metadata import to_device_nonblocking
+from cosmos_framework.model.attention.rotary_cape import _rotary_cape_transform
 from cosmos_framework.model.mot.causal.kv_storage_backend import (
     BF16StorageBackend,
     FP8StorageBackend,
@@ -2078,6 +2079,7 @@ class JointChunkMemory(MemoryState):
     memory_seq_len: int
     cache: list[tuple[torch.Tensor, torch.Tensor] | None]
     spans: list[tuple[int, int, int]] | None
+    cape_payload: torch.Tensor | None = None  # [Q_padded,57] for the current sensor chunk
 
     def __init__(self, num_layers: int, capacity: int) -> None:
         if capacity < 1 or num_layers < 1:
@@ -2111,6 +2113,10 @@ class JointChunkMemory(MemoryState):
         if self.spans is None:
             return
         k, v, _, _ = kv_to_store  # K/V: [1,N_current,H_kv/CP,D]
+        if self.cape_payload is not None:
+            # Both local and CP dispatch return unpadded, post-mRoPE keys. Rotate the clean
+            # chunk once before scattering it, avoiding a full-history rotation at every step.
+            k = _rotary_cape_transform(k[0], self.cape_payload[: k.shape[1]], 31, 55).unsqueeze(0)
         if self.cache[layer_idx] is None:
             self.cache[layer_idx] = (
                 k.new_zeros((1, self.memory_seq_len, k.shape[2], k.shape[3])),  # [1,S,H_kv/CP,D]

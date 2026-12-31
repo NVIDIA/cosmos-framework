@@ -10,16 +10,23 @@ every such decision reads `effective_speculative_method` instead of the configur
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 # Speculators-format drafts (``speculators_model_type``) whose vLLM method differs from the type name
 # (vLLM 0.30.0 ``SpeculatorsConfig.build_vllm_speculative_config``).
 _SPECULATORS_METHODS = {"peagle": "eagle3", "dflash2": "dflash"}
 # The architectures vLLM 0.30.0 runs as DSpark (``SpeculativeConfig.__post_init__``); a speculators-format
 # DSpark draft is rebuilt as ``Qwen3DSparkModel`` (``speculators/algos.update_dspark``).
-_DSPARK_ARCHITECTURES = frozenset({"Qwen3DSparkModel", "Qwen3OmniDSparkModel", "Gemma4DSparkModel"})
+# ``Qwen3DSparkConvModel`` (a cosmos-specdec-train draft) is not vLLM's own: the engines' plugin has vLLM read it as
+# ``Qwen3DSparkModel`` (``roles.rollout.serving.dspark_conv.hook``).
+_DSPARK_ARCHITECTURES = frozenset(
+    {"Qwen3DSparkModel", "Qwen3OmniDSparkModel", "Gemma4DSparkModel", "Qwen3DSparkConvModel"}
+)
 # vLLM 0.30.0 speculative methods whose proposer holds no draft weights (``SpeculativeConfig.__post_init__``).
 # Any other method, including one a later vLLM adds, is treated as carrying draft weights.
 WEIGHTLESS_SPECULATIVE_METHODS = frozenset({"ngram", "ngram_gpu", "suffix", "custom_class", "extract_hidden_states"})
@@ -35,6 +42,28 @@ def _draft_config(draft: str) -> dict[str, Any]:
         return {}
     config = json.loads(path.read_text())
     return config if isinstance(config, dict) else {}
+
+
+def normalize_speculative_config(speculative_config: Mapping[str, Any]) -> dict[str, Any]:
+    """Match vLLM 0.30.0 EngineArgs.create_speculative_config: the last spelling of a key wins."""
+    normalized = {key.replace("-", "_"): value for key, value in speculative_config.items()}
+    value = normalized.get("enable_adaptive_verification", False)
+    if not isinstance(value, bool):
+        # Match SpeculativeConfig's bool parsing without importing Pydantic on the sim-side import path.
+        from pydantic import TypeAdapter, ValidationError
+
+        try:
+            normalized["enable_adaptive_verification"] = TypeAdapter(bool).validate_python(value)
+        except ValidationError:
+            raise ValueError(
+                f"speculative config enable_adaptive_verification must be a boolean, got {value!r}"
+            ) from None
+    return normalized
+
+
+def uses_block_verification(speculative_config: Mapping[str, Any]) -> bool:
+    """Whether a normalized recipe or service config requires the block verification patch."""
+    return speculative_config.get("rejection_sample_method") == "block"
 
 
 def effective_speculative_method(speculative_config: Mapping[str, Any]) -> str | None:
@@ -102,3 +131,13 @@ def carries_draft_weights(speculative_config: Mapping[str, Any]) -> bool:
     """Whether the engine runs a speculative draft with its own weights, which a level-2 sleep discards."""
     method = effective_speculative_method(speculative_config)
     return method is not None and method not in WEIGHTLESS_SPECULATIVE_METHODS
+
+
+def warn_block_verification(speculative_config: Mapping[str, Any], *, setting: str) -> None:
+    """Explain the image requirement when an RL recipe opts into block verification."""
+    if uses_block_verification(speculative_config):
+        logger.warning(
+            "%s: rejection_sample_method=block requires the patched vLLM 0.30.0 runtime. "
+            "Check the image with patch_vllm --check --require-block-verification before launch.",
+            setting,
+        )

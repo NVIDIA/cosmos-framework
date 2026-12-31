@@ -26,7 +26,10 @@ from cosmos_framework.inference.preprocessing.multiview_entries import PER_VIEW_
 from cosmos_framework.runtime.logging import log
 
 if TYPE_CHECKING:  # the request schema imports this module function-locally (T args.py:2362); no runtime cycle
-    from cosmos_framework.inference.preprocessing.omni_requests import OmniSampleOverrides
+    from cosmos_framework.inference.preprocessing.omni_requests import (
+        OmniSampleArgs,
+        OmniSampleOverrides,
+    )
 
 MULTIVIEW_KV_IMPLEMENTATIONS: tuple[str, ...] = ("multiview_flex_kv", "multiview_maskless_kv")
 """The two-way multiview replay selector (``_uses_multiview_replay_kv``) and its former name, which published configs carry."""
@@ -146,7 +149,9 @@ class MultiviewARInputs:
     """T4d: the LiDAR side of a joint camera + LiDAR sample (``lidar_ar_requests.LidarARInputs``), None for camera-only requests."""
 
 
-def refuse_multiview_ar_request(sample: Any, *, student: Any, settings: Any, entries: Any) -> None:
+def refuse_multiview_ar_request(
+    sample: OmniSampleArgs | OmniSampleOverrides, *, student: Any, settings: Any, entries: Any
+) -> None:
     """What legacy raises inside its iterator (MV:1887-2060) or never supports on the route, refused before the model."""
     facet = getattr(student, "multiview", None)
     if facet is None:
@@ -156,7 +161,7 @@ def refuse_multiview_ar_request(sample: Any, *, student: Any, settings: Any, ent
     if bool(_read(settings, "action_gen", False)) or bool(_read(settings, "sound_gen", False)):
         raise ValueError(AR_MULTIVIEW_VISION_ONLY)
     plan = getattr(entries, "plan", None)
-    joint = bool(getattr(sample, "is_joint_cam_lidar_transfer", False))
+    joint = sample.is_joint_cam_lidar_transfer
     if getattr(entries, "rolling_segments", None) is not None:
         # a segmented rolling student's prompt segments (one rolling sample over every kept chunk, inference_simulation.py:448-565)
         if _read(settings, "rolling_kv_cache_chunks") is None:
@@ -215,6 +220,30 @@ def refuse_multiview_setup(
         raise ValueError(AR_MULTIVIEW_SEPARATE_DECODE_REFUSED)
 
 
+def is_causal_radar_config(config: Any) -> bool:
+    return (
+        _read(config, "video_temporal_causal", False)
+        and _read(config, "teacher_forcing_kv_implementation") == "multiview_flex_kv"
+        and _read(config, "causal_training_strategy") == "teacher_forcing"
+        and _read(config, "radar_tokenizer") is not None
+    )
+
+
+def causal_radar_cfgp_size(config: Any, cfgp_size: int, *, use_torch_compile: bool) -> int:
+    """Resolve automatic CFG parallelism before constructing a radar-capable causal mesh."""
+    if is_causal_radar_config(config):
+        refuse_causal_radar_cfgp(cfgp_size)
+        if use_torch_compile:
+            raise ValueError("Causal radar requires eager execution. Pass --no-use-torch-compile.")
+        return 1
+    return cfgp_size
+
+
+def refuse_causal_radar_cfgp(cfgp_size: int) -> None:
+    if cfgp_size > 1:
+        raise ValueError("Causal radar inference requires one CFG rank. Set cfgp_size=1.")
+
+
 # --- T scripts/inference_simulation.py:88-160, verbatim (the route's log and selector bound above) ---------------------
 
 
@@ -233,7 +262,7 @@ def check_causal_multiview_options(sample: OmniSampleOverrides, config: Any) -> 
         return
     if not sample.autoregressive or sample.multiview.is_view_completion:
         raise ValueError("Causal multiview inference requires autoregressive=True without view completion.")
-    if sample.ar_use_text_cache:
+    if sample.ar_use_text_cache and sample.radar is None:
         if (
             canonical_teacher_forcing_kv_implementation(config.teacher_forcing_kv_implementation) != "multiview_flex_kv"
             or getattr(config, "rolling_prompt_policy", None) != "segmented"
@@ -249,7 +278,7 @@ def check_causal_multiview_options(sample: OmniSampleOverrides, config: Any) -> 
                 "--ar-use-text-cache supports eager or post-saturation static-compile execution; "
                 "disable global torch compilation and CUDA graphs."
             )
-    if not (sample.is_multiview_transfer or sample.is_joint_cam_lidar_transfer):
+    if not (sample.is_multiview_transfer or sample.is_joint_sensor_transfer):
         raise ValueError("Causal multiview inference requires per-camera transfer controls.")
     if sample.control_guidance != 1.0:
         raise ValueError("Causal multiview inference requires control_guidance=1.0.")
@@ -259,7 +288,37 @@ def check_causal_multiview_options(sample: OmniSampleOverrides, config: Any) -> 
             "for distilled causal multiview inference; guidance is already distilled into the student."
         )
         sample.guidance = 1.0
-    if sample.is_joint_cam_lidar_transfer:
+    if sample.radar is not None:
+        if (
+            getattr(config, "causal_training_strategy", None) != "teacher_forcing"
+            or config.teacher_forcing_kv_implementation != "multiview_flex_kv"
+            or getattr(config, "fixed_step_sampler_config", None) is not None
+            or getattr(config, "rolling_kv_cache_chunks", None) is not None
+            or getattr(config, "rolling_prompt_policy", None) == "segmented"
+            or getattr(config, "kv_cache_inference_size", None) not in (None, 0)
+            or getattr(config, "attention_sink_size", 0)
+        ):
+            raise ValueError("Radar causal inference requires non-rolling stage-1 multiview_flex_kv replay.")
+        if sample.joint_ar_use_persistent_kv:
+            raise ValueError("Causal radar does not support joint_ar_use_persistent_kv.")
+        if sample.ar_use_text_cache:
+            raise ValueError("Causal radar does not support ar_use_text_cache.")
+        if sample.guidance_interval is not None:
+            raise ValueError(
+                "Causal radar currently applies text guidance on every denoising step; omit guidance_interval."
+            )
+        if sample.normalize_cfg:
+            raise ValueError("Causal radar requires normalize_cfg=False.")
+        if sample.save_latents:
+            raise ValueError("Causal radar latent output uses radar.write_kpi_dump; omit save_latents.")
+        if _read(config, "radar_tokenizer") is None:
+            raise ValueError("Radar causal inference requires a radar tokenizer.")
+        if _read(_read(config, "compile"), "enabled", False):
+            raise ValueError("Causal radar requires eager execution. Disable compile.enabled.")
+        if _read(_read(config, "teacher_forcing_replay_policy"), "control_visibility") != "causal":
+            raise ValueError("Radar causal inference requires causal control visibility.")
+    joint_lidar = sample.is_joint_cam_lidar_transfer or sample.is_joint_cam_lidar_radar_transfer
+    if joint_lidar and sample.lidar is not None:
         if getattr(config, "lidar_tokenizer", None) is None:
             raise ValueError("Joint generation requires an experiment with a LiDAR tokenizer.")
         if sample.fps != 30:
@@ -279,7 +338,7 @@ def check_causal_multiview_options(sample: OmniSampleOverrides, config: Any) -> 
             if sample.lidar.condition_path is None:
                 raise ValueError("lidar.num_conditional_sweeps requires lidar.condition_path.")
     if sample.num_lidar_condition_frames:
-        if not sample.is_joint_cam_lidar_transfer or sample.lidar_condition_path is None:
+        if not joint_lidar or sample.lidar_condition_path is None:
             raise ValueError("LiDAR prefix conditioning requires joint inference and lidar_condition_path.")
         if sample.lidar_condition_path.suffix != ".pt" or not sample.lidar_condition_path.is_file():
             raise ValueError("lidar_condition_path must be a local prepared .pt tensor.")
@@ -290,3 +349,23 @@ def check_causal_multiview_options(sample: OmniSampleOverrides, config: Any) -> 
             raise ValueError("--joint-ar-use-persistent-kv requires joint RGB/LiDAR autoregressive inference.")
         if getattr(config, "rolling_kv_cache_chunks", None) is not None:
             raise ValueError("Rolling inference uses a separate cache path; disable --joint-ar-use-persistent-kv.")
+
+
+def check_causal_radar_shift(sample: OmniSampleOverrides, config: Any) -> None:
+    """Check the radar schedule once the request's shared shift is resolved."""
+    if sample.radar is None or not is_causal_multiview_config(config):
+        return
+    sampling = _read(config, "rectified_flow_inference_config")
+    if sample.shift_radar is not None:
+        if _read(sampling, "scheduler_type", "unipc") != "unipc":
+            raise ValueError("shift_radar requires the UniPC sampler.")
+        if sample.shift_radar != sample.shift and _read(sampling, "plateau_schedule") is not None:
+            raise ValueError(
+                "plateau_schedule requires shift_radar to equal shift. Omit shift_radar to use the shared schedule."
+            )
+    elif (configured_shift := _read(sampling, "shift_radar")) is not None:
+        log.warning(
+            f"Sample '{sample.name}': causal radar uses the shared shift and ignores "
+            f"rectified_flow_inference_config.shift_radar={configured_shift}. "
+            f"Set shift_radar={configured_shift} on the inference request to use it."
+        )

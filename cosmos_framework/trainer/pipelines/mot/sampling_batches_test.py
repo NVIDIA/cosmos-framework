@@ -21,9 +21,7 @@ import torch
 
 from cosmos_framework.data.generator.conditioning.data_and_condition import GenerationDataClean
 from cosmos_framework.data.sequence_packing import SequencePlan
-from cosmos_framework.generation.diffusion.solvers.fixed_step import FixedStepSampler
 from cosmos_framework.runtime.manifests.mot_inference import build_mot_inference_executor
-from cosmos_framework.trainer.pipelines.mot.config import FixedStepSamplerConfig
 from cosmos_framework.trainer.pipelines.mot.executor import MoTPipelineExecutor
 from cosmos_framework.trainer.pipelines.mot.generate_latents_regression_test import (
     COMMON,
@@ -40,19 +38,15 @@ from cosmos_framework.trainer.pipelines.mot.generate_latents_regression_test imp
 )
 from cosmos_framework.trainer.pipelines.mot.sampling_batches import (
     BatchGeometry,
-    ShardGroup,
-    aligned_steps_for,
+    SamplingAlignment,
     batch_geometry,
     doubled_context,
-    pad_solver_calls,
     per_sample,
     split_doubled,
 )
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
-# Published Super 4Step distilled schedule (excluding the terminal 0.0 the solver appends).
-SUPER_4STEP_T_LIST = [1.0, 0.9375, 0.8333333333333334, 0.625]
 SCALAR_GEOMETRY: dict[str, Any] = dict(height=32, width=32, num_frames=5, fps=24.0)
 
 
@@ -82,34 +76,148 @@ def test_batch_geometry_rejects_wrong_lengths_and_mixed_batches() -> None:
     assert batch_geometry(1, height=[32], width=[32], num_frames=[1], fps=[24.0]).frame_counts == [1]
 
 
-# ---- shard-group reductions ----
+# ---- sampling alignment ----
 
 
-def test_shard_group_without_a_group_returns_the_local_values() -> None:
-    local = ShardGroup.of(False, None, torch.device("cpu"))
-    assert local.group is None
-    assert local.any(True) is True and local.any(False) is False and local.max(4) == 4
-    # A mesh without a shard dimension yields no group even inside an initialised process group.
-    dims = SimpleNamespace(dp_shard_enabled=False, dp_shard_mesh=None)
-    assert ShardGroup.of(True, dims, torch.device("cpu")).group is None  # type: ignore[arg-type]
+def _dims(*, ep: bool = False, shard: object | None = None, cfgp: object | None = None) -> Any:
+    return SimpleNamespace(
+        ep_enabled=ep,
+        dp_enabled=shard is not None,
+        dp_shard_enabled=shard is not None,
+        dp_shard_mesh=SimpleNamespace(get_group=lambda: shard) if shard is not None else None,
+        cfgp_enabled=cfgp is not None,
+        cfgp_mesh=SimpleNamespace(get_group=lambda: cfgp) if cfgp is not None else None,
+    )
 
 
-def test_shard_group_reductions_are_the_original_collectives(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``any`` is one uint8 MAX and ``max`` one int32 MAX on the shard group, looked up once at construction."""
-    sentinel = object()
-    dims = SimpleNamespace(dp_shard_enabled=True, dp_shard_mesh=SimpleNamespace(get_group=lambda: sentinel))
-    calls: list[tuple[str, str, Any, list[int]]] = []
+def test_alignment_group_is_every_rank_that_shares_forward_collectives(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Expert FSDP aligns every rank; else the shard group, which nests with the (cfgp, cp) blocks; else none."""
+    world, shard, cfgp = object(), object(), object()
+    cpu = torch.device("cpu")
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    assert SamplingAlignment.of(_dims(ep=True, shard=shard), cpu).group is None
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "group", SimpleNamespace(WORLD=world))
+    assert SamplingAlignment.of(None, cpu).group is None
+    assert SamplingAlignment.of(_dims(), cpu).group is None
+    assert SamplingAlignment.of(_dims(ep=True, shard=shard), cpu).group is world
+    # Inference EP without expert FSDP stays inside one sample's CP group: independent replicas stay apart.
+    assert SamplingAlignment.of(_dims(ep=True), cpu).group is None
+    assert SamplingAlignment.of(_dims(ep=True, cfgp=cfgp), cpu).group is None
+    assert SamplingAlignment.of(_dims(shard=shard, cfgp=cfgp), cpu).group is shard
+    assert SamplingAlignment.of(_dims(shard=shard), cpu).group is shard
+    # A (cfgp, cp) block holds one request: its ranks make the same choices without agreeing.
+    assert SamplingAlignment.of(_dims(cfgp=cfgp), cpu).group is None
+
+
+def test_alignment_without_a_group_is_local_and_issues_no_collective(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_collective(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("no collective expected without a group")
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", no_collective)
+    monkeypatch.setattr(torch.distributed, "all_gather", no_collective)
+    alignment = SamplingAlignment(None, torch.device("cpu"))
+    assert alignment.all_allow(True, False) == (True, False)
+    assert alignment.request(True, False, calls=3) == (True, False)
+    assert alignment.step(True, 1) is True and alignment.step(False) is False
+    alignment.pad(lambda: pytest.fail("no padding call expected without a group"))
+    assert not alignment.finished
+
+
+def test_all_allow_is_one_uint8_min_over_every_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    group = object()
+    calls: list[tuple[str, Any, Any, list[int]]] = []
 
     def fake_all_reduce(tensor: torch.Tensor, op: Any = None, group: Any = None, async_op: bool = False) -> None:
-        label = "MAX" if op == torch.distributed.ReduceOp.MAX else str(op)
-        calls.append((str(tensor.dtype), label, group, tensor.tolist()))
-        tensor.fill_(7)  # a peer's larger value
+        calls.append((str(tensor.dtype), op, group, tensor.tolist()))
+        tensor[0] = 0  # a peer vetoes the first flag
 
     monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
-    shard_group = ShardGroup.of(True, dims, torch.device("cpu"))  # type: ignore[arg-type]
-    assert shard_group.group is sentinel
-    assert shard_group.any(False) is True and shard_group.max(2) == 7
-    assert calls == [("torch.uint8", "MAX", sentinel, [0]), ("torch.int32", "MAX", sentinel, [2])]
+    assert SamplingAlignment(group, torch.device("cpu")).all_allow(True, True) == (False, True)
+    assert calls == [("torch.uint8", torch.distributed.ReduceOp.MIN, group, [1, 1])]
+
+
+class _Peers:
+    """A fake ``all_gather``: this rank's row plus one scripted ``[guided, forwards, padding, refused]`` row per call."""
+
+    def __init__(self, peer_rows: list[list[int]]) -> None:
+        self.peer_rows = peer_rows
+        self.sent: list[list[int]] = []
+
+    def __call__(self, gathered: list[torch.Tensor], local: torch.Tensor, group: Any = None) -> None:
+        self.sent.append(local.tolist())
+        gathered[0].copy_(local)
+        gathered[1].copy_(torch.tensor(self.peer_rows.pop(0), dtype=local.dtype))
+
+
+def _two_rank_alignment(
+    monkeypatch: pytest.MonkeyPatch, peer_rows: list[list[int]]
+) -> tuple[SamplingAlignment, _Peers]:
+    peers = _Peers(peer_rows)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(torch.distributed, "all_gather", peers)
+    return SamplingAlignment(object(), torch.device("cpu")), peers
+
+
+def test_step_runs_guidance_when_any_rank_needs_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    alignment, peers = _two_rank_alignment(monkeypatch, [[1, 0, 0, 0], [0, 0, 0, 0], [0, 0, 1, 0]])
+    assert alignment.step(False) is True  # the peer is guided
+    assert alignment.step(True) is True  # this rank is guided
+    assert alignment.step(False) is False  # neither: the padding peer repeats an unguided call
+    assert peers.sent == [[0, 0, 0, 0], [1, 0, 0, 0], [0, 0, 0, 0]]
+    assert not alignment.finished
+
+
+def test_step_rejects_mismatched_postprocess_forward_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    alignment, _ = _two_rank_alignment(monkeypatch, [[0, 1, 0, 0]])
+    with pytest.raises(ValueError, match=r"postprocess forward counts by rank are \[0, 1\]"):
+        alignment.step(False, 0)
+
+
+def test_step_refused_on_one_rank_stops_every_rank_before_the_forward(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A refusing rank reports it and raises its own error after the call; its peer raises in the same call."""
+    alignment, peers = _two_rank_alignment(monkeypatch, [[1, 1, 0, 1]])
+    with pytest.raises(ValueError, match=r"Group ranks \[1\] .* refused this sampling step"):
+        alignment.step(True, 1)
+    refusing, peers = _two_rank_alignment(monkeypatch, [[1, 1, 0, 0]])
+    assert refusing.step(True, 1, refused=True) is True  # no peer error: the caller raises its own
+    assert peers.sent == [[1, 1, 0, 1]]
+
+
+def test_request_agrees_the_flags_and_rejects_different_call_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    group = object()
+    peer = {"flags": [1, 0], "calls": 2}
+    sent: list[tuple[Any, Any, list[int]]] = []
+
+    def fake_all_reduce(tensor: torch.Tensor, op: Any = None, group: Any = None, async_op: bool = False) -> None:
+        sent.append((op, group, tensor.tolist()))
+        calls = peer["calls"]
+        tensor.copy_(torch.minimum(tensor, torch.tensor([*peer["flags"], calls, -calls], dtype=tensor.dtype)))
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
+    alignment = SamplingAlignment(group, torch.device("cpu"))
+    assert alignment.request(True, True, calls=2) == (True, False)
+    assert sent == [(torch.distributed.ReduceOp.MIN, group, [1, 1, 2, -2])]
+    with pytest.raises(ValueError, match="between 1 and 2 remain"):
+        alignment.request(True, True, calls=1)  # e.g. a one-chunk clip beside a two-chunk clip
+
+
+def test_pad_repeats_the_call_until_every_rank_has_finished(monkeypatch: pytest.MonkeyPatch) -> None:
+    """This guided rank finished first: it pads while the peer takes unguided steps, then stops at the call both
+    report done. The pad calls stay guided, so CFG ranks keep their branch (and its text K/V stack) throughout."""
+    alignment, peers = _two_rank_alignment(monkeypatch, [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 1, 0]])
+    forwards: list[bool] = []
+
+    def velocity_call() -> None:
+        guided = alignment.step(True)  # the repeated call was guided
+        if alignment.finished:
+            return
+        forwards.append(guided)
+
+    alignment.pad(velocity_call)
+    assert forwards == [True, True]  # two padding forwards, still guided
+    assert peers.sent == [[1, 0, 1, 0]] * 3
+    assert alignment.finished
 
 
 # ---- batched CFG context ----
@@ -145,52 +253,6 @@ def test_split_doubled_returns_the_conditional_then_the_unconditional_items() ->
     conditional, unconditional = split_doubled(items, 3)
     assert [item is source for item, source in zip(conditional, items[:3], strict=True)] == [True] * 3
     assert [item is source for item, source in zip(unconditional, items[3:], strict=True)] == [True] * 3
-
-
-# ---- solver-call alignment ----
-
-
-def test_aligned_steps_for_is_num_steps_without_a_fixed_step_schedule() -> None:
-    assert aligned_steps_for(35, None) == 35 and aligned_steps_for(4, None) == 4
-
-
-@pytest.mark.parametrize(
-    "t_list",
-    [SUPER_4STEP_T_LIST, [*SUPER_4STEP_T_LIST, 0.0], [0.8, 0.4], [0.8, 0.4, 0.0], [1.0]],
-    ids=["super4_without_terminal", "super4_with_terminal", "two_without_terminal", "two_with_terminal", "one_step"],
-)
-def test_aligned_steps_for_counts_the_fixed_step_solver_calls(t_list: list[float]) -> None:
-    """The count follows the solver's own normalised list, so a config without the terminal 0.0 counts len(t_list)."""
-    config = FixedStepSamplerConfig(t_list=list(t_list), sample_type="sde")
-    solver = FixedStepSampler(t_list=list(t_list))
-    aligned = aligned_steps_for(35, config)
-    assert aligned == len(solver.t_list) - 1 == len([value for value in t_list if value != 0.0])
-    assert config.t_list == t_list  # the configured list is not modified
-    calls: list[float] = []
-
-    def velocity_fn(latent: list[torch.Tensor], timestep: torch.Tensor) -> list[torch.Tensor]:
-        calls.append(float(timestep))
-        return [torch.zeros_like(value) for value in latent]
-
-    solver(velocity_fn, [torch.zeros(4)], seed=[0])
-    assert len(calls) == aligned
-
-
-def test_pad_solver_calls_issues_the_extra_calls_at_the_first_timestep() -> None:
-    calls: list[tuple[bool, bool]] = []
-    results = [torch.zeros(3)]
-    first = torch.tensor([[999.0]])
-
-    def velocity_fn(noise: list[torch.Tensor], timestep: torch.Tensor) -> list[torch.Tensor]:
-        calls.append((noise is results, timestep is first))
-        return noise
-
-    pad_solver_calls(velocity_fn, results, first, 2)
-    assert calls == [(True, True)] * 2
-    pad_solver_calls(velocity_fn, results, None, 0)  # nothing to pad: no call, no assertion
-    assert len(calls) == 2
-    with pytest.raises(AssertionError):
-        pad_solver_calls(velocity_fn, results, None, 1)
 
 
 # ---- batched CFG equals sequential CFG through the executor (F6) ----

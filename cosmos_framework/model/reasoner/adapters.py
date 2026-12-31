@@ -106,7 +106,7 @@ def _make_qwen3_vl_vision_batched_forward() -> Callable:
     return batched_forward
 
 
-def _make_qwen3_vl_moe_block_forward() -> tuple[type[torch.nn.Module], Callable]:
+def _make_qwen3_vl_moe_block_forward() -> tuple[type[torch.nn.Module], Callable, Callable]:
     # Local imports: native_kernels imports triton at module scope, and the dense (non-MoE)
     # backbones must not pay that import.
     from cosmos_framework.model.reasoner.qwen3_vl_moe.moe import Qwen3VLMoeTextExpertsGroupedMm  # noqa: I001 - source import order (RF-027 N12 extraction)
@@ -116,26 +116,16 @@ def _make_qwen3_vl_moe_block_forward() -> tuple[type[torch.nn.Module], Callable]
     )
     from cosmos_framework.model.common.load_balancing_stats import LBLMetadata
 
-    # Replaces Qwen3VLMoeTextSparseMoeBlock.forward from:
-    #   transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe  (transformers v4.57.1)
-    def forward_with_lbl_metadata(
+    def route(
         self: Qwen3VLMoeTextSparseMoeBlock,
-        hidden_states: torch.Tensor,  # [B,T,D]
-    ) -> tuple[torch.Tensor, LBLMetadata]:  # [B,T,D], per-layer statistics
-        batch_size = hidden_states.shape[0]
-        hidden_states = hidden_states.reshape(-1, self.hidden_size)  # [num_tokens,hidden_size]
-
-        # Which rows are real tokens, published for this step by moe_utils.set_hf_moe_token_mask.
-        # Absent (None) means an unpadded stream, where every row counts. A stale mask from an
-        # earlier step would silently mask the wrong rows, so its length is checked rather than
-        # trusted: the collate pads each step to its own multiple of 16, so lengths differ.
-        token_mask = getattr(self, "token_mask", None)  # [num_tokens] or None
-        if token_mask is not None and token_mask.shape[0] != hidden_states.shape[0]:
-            raise ValueError(
-                f"token_mask has {token_mask.shape[0]} rows but this forward has "
-                f"{hidden_states.shape[0]}: moe_utils.set_hf_moe_token_mask must be called with "
-                "this step's attention_mask before every forward."
-            )
+        hidden_states: torch.Tensor,  # [num_tokens,hidden_size]
+        token_mask: torch.Tensor | None,  # [num_tokens]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, LBLMetadata]:  # [N,K], [N,K], [E], statistics
+        """Everything the block does before its experts, as one function of tensors ``torch.compile`` captures
+        whole: under expert parallelism the block cannot compile whole (see ``ExpertParallelRegionCompiler``),
+        so this region compiles on its own. It takes the block as an argument rather than being a bound
+        method, so a compiled copy held by a deep-copied block still routes with that block's own weights.
+        """
         token_weight = None if token_mask is None else token_mask.to(torch.float32)  # [num_tokens] or None
 
         router_logits = self.gate(hidden_states)  # [num_tokens,num_experts]
@@ -203,6 +193,31 @@ def _make_qwen3_vl_moe_block_forward() -> tuple[type[torch.nn.Module], Callable]
             top_k=torch.full((1,), self.top_k, dtype=torch.int64, device=hidden_states.device),  # [1]
         )
 
+        return topk_scores, expert_indices, num_tokens_per_expert, lbl_metadata
+
+    # Replaces Qwen3VLMoeTextSparseMoeBlock.forward from:
+    #   transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe  (transformers v4.57.1)
+    def forward_with_lbl_metadata(
+        self: Qwen3VLMoeTextSparseMoeBlock,
+        hidden_states: torch.Tensor,  # [B,T,D]
+    ) -> tuple[torch.Tensor, LBLMetadata]:  # [B,T,D], per-layer statistics
+        batch_size = hidden_states.shape[0]
+        hidden_states = hidden_states.reshape(-1, self.hidden_size)  # [num_tokens,hidden_size]
+
+        # Which rows are real tokens, published for this step by moe_utils.set_hf_moe_token_mask.
+        # Absent (None) means an unpadded stream, where every row counts. A stale mask from an
+        # earlier step would silently mask the wrong rows, so its length is checked rather than
+        # trusted: the collate pads each step to its own multiple of 16, so lengths differ.
+        token_mask = getattr(self, "token_mask", None)  # [num_tokens] or None
+        if token_mask is not None and token_mask.shape[0] != hidden_states.shape[0]:
+            raise ValueError(
+                f"token_mask has {token_mask.shape[0]} rows but this forward has "
+                f"{hidden_states.shape[0]}: moe_utils.set_hf_moe_token_mask must be called with "
+                "this step's attention_mask before every forward."
+            )
+        topk_scores, expert_indices, num_tokens_per_expert, lbl_metadata = self._route_fn(
+            self, hidden_states, token_mask
+        )  # [num_tokens,top_k], [num_tokens,top_k], [num_experts], statistics
         routed_out = self.experts(
             hidden_states=hidden_states,
             topk_scores=topk_scores,
@@ -219,7 +234,7 @@ def _make_qwen3_vl_moe_block_forward() -> tuple[type[torch.nn.Module], Callable]
         # for the checkpointed decoder, which never enables HF's router-logit recording.
         return routed_out.view(batch_size, -1, self.hidden_size), lbl_metadata  # [B,T,D], statistics
 
-    return Qwen3VLMoeTextExpertsGroupedMm, forward_with_lbl_metadata
+    return Qwen3VLMoeTextExpertsGroupedMm, route, forward_with_lbl_metadata
 
 
 def _vision_attention_chunks(

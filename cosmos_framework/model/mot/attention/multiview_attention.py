@@ -521,6 +521,20 @@ def _masked_gen_attention(
     return full_res.squeeze(0).flatten(-2, -1)  # [N_full,heads*head_dim]
 
 
+def values_for_generation(values: SequencePack) -> SequencePack:
+    """Scale only the text V read by GEN. UND self-attention retains the original pack.
+
+    For fixed queries and keys, the gain changes the text contribution to the
+    weighted sum while preserving this layer's attention probabilities. Build a
+    separate pack because the reasoner also reads the original text values.
+    """
+    scale = values.get("gen_text_value_scale")
+    if scale is None:
+        return values
+    text = values["causal_seq"]
+    return from_mode_splits((text.float() * scale).to(text.dtype), values["full_only_seq"], values)
+
+
 def multiview_attention(
     packed_query_states: SequencePack,
     packed_key_states: SequencePack,
@@ -553,6 +567,7 @@ def multiview_attention(
         packed_key_states_normalized if packed_key_states_normalized is not None else packed_key_states
     )
 
+    gen_values = values_for_generation(packed_value_states)
     # The GEN half first. The two are independent -- the UND output feeds nothing here -- and
     # this order lets a plan that does not describe this pack be refused by the folds, which own
     # that invariant, rather than surfacing as whatever the UND pass makes of the same mismatch.
@@ -560,7 +575,7 @@ def multiview_attention(
         full_out = multiview_maskless_gen_attention(
             packed_query_states,
             packed_key_states,
-            packed_value_states,
+            gen_values,
             plan=maskless_plan,
             packed_key_states_normalized=packed_key_states_normalized,
         )
@@ -572,11 +587,11 @@ def multiview_attention(
                 "together."
             )
         assert flex_block_mask is not None or flex_cudnn_plan is not None  # narrowed by exclusivity above
-        causal_v, _ = get_causal_seq(packed_value_states)
+        causal_v, _ = get_causal_seq(gen_values)
         full_out = _masked_gen_attention(
             packed_query_states,
             packed_key_normalized,
-            packed_value_states,
+            gen_values,
             causal_v=causal_v,
             flex_block_mask=flex_block_mask,
             flex_backend=flex_backend,
