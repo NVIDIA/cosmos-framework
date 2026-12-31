@@ -167,10 +167,12 @@ Reserve host ports 8000 and 18300–18301 on a trusted network.
 
    Wait for `frontend lists 2 generate instance(s)` and `READY:`. Record the
    tag, image ID and worker startup times. On failure, save the logs with
-   `bash scripts/teardown_local.sh` before retrying. Teardown only removes
-   containers and the discovery volume created and labeled by the recorded
-   launch, and is a no-op if launch failed before creating any. If another
-   deployment uses a name, leave it running and choose a different host.
+   the printed `STATE_FILE=... bash scripts/teardown_local.sh` command (or
+   `bash scripts/teardown_local.sh` for the latest active launch) before
+   retrying. Launch preserves the previous `latest` record until it creates a
+   resource, and teardown only removes containers and the discovery volume
+   created and labeled by the recorded launch. If another deployment uses a
+   name, leave it running and choose a different host.
 
 3. **Run the check.** Four questions with a stable session ID, then the same
    four without the header:

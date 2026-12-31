@@ -34,11 +34,17 @@ LATEST_STATE="${STATE_DIR}/latest"
 OWNER_LABEL="org.nvidia.cosmos.session-affinity=${RUN_ID}"
 READY_DEADLINE_S=2400
 
-mkdir -p "$(dirname "$STATE_FILE")" "$STATE_DIR"
-printf 'RUN_ID=%s\n' "$RUN_ID" > "$STATE_FILE"
-printf '%s\n' "$STATE_FILE" > "$LATEST_STATE"
 record_resource() {
   printf '%s=%s\n' "$1" "$2" >> "$STATE_FILE"
+}
+
+publish_state() {
+  printf 'RUN_ID=%s\nVOLUME=%s\n' "$RUN_ID" "$DISCOVERY_VOLUME" > "$STATE_FILE"
+  printf 'Cleanup command for this run: STATE_FILE=%q bash scripts/teardown_local.sh\n' "$STATE_FILE"
+  local tmp_latest
+  tmp_latest=$(mktemp "${STATE_DIR}/.latest.XXXXXX")
+  printf '%s\n' "$STATE_FILE" > "$tmp_latest"
+  mv "$tmp_latest" "$LATEST_STATE"
 }
 
 for name in ${PREFIX}-frontend ${PREFIX}-worker-0 ${PREFIX}-worker-1; do
@@ -88,9 +94,21 @@ docker run --rm --entrypoint /bin/sh -v "$MODEL_ROOT:/models" "$image" \
   -ec 'probe=$(mktemp /models/.probe.XXXXXX) && rm "$probe"' \
   || { echo "$MODEL_ROOT must be writable by container uid 1000." >&2; exit 1; }
 
+# Prepare writable state directories before creating any Docker resource.
+mkdir -p "$(dirname "$STATE_FILE")" "$STATE_DIR"
+if [[ ! -w "$(dirname "$STATE_FILE")" || ! -w "$STATE_DIR" ]]; then
+  echo "State directory is not writable: $STATE_DIR" >&2
+  exit 1
+fi
+
 # Only use a fresh, labelled volume. Never clear a pre-existing discovery directory.
-record_resource VOLUME "$DISCOVERY_VOLUME"
 docker volume create --label "$OWNER_LABEL" "$DISCOVERY_VOLUME" >/dev/null
+volume_owner=$(docker volume inspect -f '{{index .Labels "org.nvidia.cosmos.session-affinity"}}' "$DISCOVERY_VOLUME")
+if [[ "$volume_owner" != "$RUN_ID" ]]; then
+  echo "Volume $DISCOVERY_VOLUME is owned by another run." >&2
+  exit 1
+fi
+publish_state
 docker run --rm --user 0 --entrypoint /bin/sh -v "$DISCOVERY_VOLUME:/dynamo-discovery" "$image" \
   -c 'chown 1000:1000 /dynamo-discovery'
 
