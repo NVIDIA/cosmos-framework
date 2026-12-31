@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 _SPECULATORS_METHODS = {"peagle": "eagle3", "dflash2": "dflash"}
 # The architectures vLLM 0.30.0 runs as DSpark (``SpeculativeConfig.__post_init__``); a speculators-format
 # DSpark draft is rebuilt as ``Qwen3DSparkModel`` (``speculators/algos.update_dspark``).
-# ``Qwen3DSparkConvModel`` (a cosmos-specdec-train draft) is not vLLM's own: the engines' plugin has vLLM read it as
+# ``Qwen3DSparkConvModel`` is not vLLM's own: the engines' plugin has vLLM read it as
 # ``Qwen3DSparkModel`` (``roles.rollout.serving.dspark_conv.hook``).
 _DSPARK_ARCHITECTURES = frozenset(
     {"Qwen3DSparkModel", "Qwen3OmniDSparkModel", "Gemma4DSparkModel", "Qwen3DSparkConvModel"}

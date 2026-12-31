@@ -10,6 +10,7 @@ the native reload lifecycle.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from collections.abc import Iterator
@@ -71,6 +72,32 @@ def decode(value: Any) -> Any:
     return value
 
 
+SHARD_PLAN_DIGEST_KEY = "__posttrain_shard_plan_digest__"
+
+
+def shard_plan_canonical_bytes(entries: dict[str, dict[str, Any]]) -> bytes:
+    """Canonical JSON bytes of one worker's TP shard plan, invariant to key order and whitespace."""
+    return json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()
+
+
+def shard_plan_digest(entries: dict[str, dict[str, Any]]) -> str:
+    """Canonical digest of one worker's TP shard plan, invariant to JSON key order and whitespace."""
+    return hashlib.sha256(shard_plan_canonical_bytes(entries)).hexdigest()
+
+
+def shard_plan_receipt_digest(reply: Any) -> str | None:
+    """Extract a follower's SHA-256 digest from a compact receipt, not a full plan."""
+    if (
+        isinstance(reply, dict)
+        and len(reply) == 1
+        and isinstance(digest := reply.get(SHARD_PLAN_DIGEST_KEY), str)
+        and len(digest) == 64
+        and all(c in "0123456789abcdef" for c in digest)
+    ):
+        return digest
+    return None
+
+
 @dataclass(frozen=True)
 class WeightShardPlan:
     entries: dict[str, dict[str, Any]]
@@ -79,7 +106,9 @@ class WeightShardPlan:
         """Validate the complete worker reply against the original sources before any load."""
         if self.entries.keys() != {name for bucket in full_plan for name, _, _ in bucket}:
             raise ValueError("TP shard sources differ from the checkpoint plan")
+        buckets: list[list[tuple[str, tuple[int, ...], str]]] = []
         for bucket in full_plan:
+            wire_bucket: list[tuple[str, tuple[int, ...], str]] = []
             for name, shape, dtype in bucket:
                 entry = self.entries[name]
                 if entry["shape"] != list(shape) or entry["dtype"] != dtype or not isinstance(entry["parts"], list):
@@ -89,9 +118,12 @@ class WeightShardPlan:
                     if not isinstance(part["ops"], list) or any(type(n) is not int or n <= 0 for n in part["shape"]):
                         raise ValueError(f"invalid TP shard part for {name!r}")
                     count += math.prod(part["shape"])
-                if count > math.prod(shape):
+                source_numel = math.prod(shape)
+                if count > source_numel:
                     raise ValueError(f"TP shard payload exceeds source size for {name!r}")
-        return [self.wire_bucket(bucket) for bucket in full_plan]
+                wire_bucket.append((name, (count or source_numel,), dtype))
+            buckets.append(wire_bucket)
+        return buckets
 
     def wire_bucket(self, bucket: list) -> list:
         return [

@@ -5,15 +5,18 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
+import hashlib
 import json
 import os
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 
 from cosmos_framework.posttrain.comm.weight_transfer import WEIGHT_SYNC_TIMING_ENV
 from cosmos_framework.posttrain.roles.rollout.serving.auth import authorize
@@ -28,6 +31,155 @@ from cosmos_framework.posttrain.utils.log import logger
 
 if TYPE_CHECKING:
     from cosmos_framework.posttrain.roles.rollout.serving.proxy import AgentProxy
+
+_T = TypeVar("_T")
+
+
+def _accepts_gzip(header: str) -> bool:
+    """Return True when an HTTP Accept-Encoding header permits gzip (RFC 9110)."""
+    for item in header.split(","):
+        parts = [part.strip().lower() for part in item.split(";")]
+        if parts[0] != "gzip":
+            continue
+        q = 1.0
+        for param in parts[1:]:
+            if param.startswith("q="):
+                try:
+                    q = float(param[2:])
+                except ValueError:
+                    q = 0.0
+        return q > 0.0
+    return False
+
+
+@dataclass
+class _NegotiatedShardCache:
+    """Canonical TP shard plan validated once on proxy-0 and reused across homogeneous replicas."""
+
+    digests: tuple[str, ...]
+    wire_plans: list[list[Any]]
+    coverage: list[dict[str, Any]] | None
+    plans: list[dict[str, Any]] | None
+    response_bytes: bytes | None = None
+    gzip_bytes: bytes | None = None
+    encode_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+
+    def release_payload(self) -> None:
+        self.plans = None
+        self.response_bytes = None
+        self.gzip_bytes = None
+
+
+def _encode_shard_response(plans: list[dict[str, Any]], *, compress: bool) -> tuple[bytes, bytes | None]:
+    raw = json.dumps(plans, separators=(",", ":")).encode()
+    compressed = gzip.compress(raw, compresslevel=1) if compress else None
+    return raw, compressed
+
+
+def _build_negotiated_shard_cache(
+    plans: list[Any],
+    full_plan: list[Any],
+    tp_size: int,
+    layout: Any,
+    *,
+    encode_response: bool,
+    compress: bool,
+) -> _NegotiatedShardCache | None:
+    """Validate one replica's TP shard replies off the event loop and pre-build reusable metadata."""
+    from cosmos_framework.posttrain.comm.weight_shards import WeightShardPlan, shard_plan_canonical_bytes
+
+    if len(plans) != tp_size:
+        raise ValueError("missing TP shard planning receipt")
+    # None is an explicit capability decline. An incomplete/malformed RPC is not.
+    wire_plans = [WeightShardPlan(plan).wire_plan(full_plan) for plan in plans if plan is not None]
+    if len(wire_plans) != len(plans):
+        return None
+    # Serialize each rank canonically once: feeds both the per-rank SHA-256 digest and the cached HTTP JSON payload.
+    canonical_ranks = [shard_plan_canonical_bytes(plan) for plan in plans]
+    digests = tuple(hashlib.sha256(raw).hexdigest() for raw in canonical_ranks)
+    coverage = (
+        [
+            tp_coverage(
+                full_plan,
+                layout,
+                wire,
+                reasons_by_source={
+                    name: entry["fallback_reason"] for name, entry in plan.items() if "fallback_reason" in entry
+                },
+            )
+            for plan, wire in zip(plans, wire_plans, strict=True)
+        ]
+        if layout is not None
+        else None
+    )
+    response_bytes: bytes | None = None
+    gzip_bytes: bytes | None = None
+    if encode_response:
+        response_bytes = b"[" + b",".join(canonical_ranks) + b"]"
+        if compress:
+            gzip_bytes = gzip.compress(response_bytes, compresslevel=1)
+    return _NegotiatedShardCache(
+        digests=digests,
+        wire_plans=wire_plans,
+        coverage=coverage,
+        plans=plans,
+        response_bytes=response_bytes,
+        gzip_bytes=gzip_bytes,
+    )
+
+
+def _verify_follower_shard_plans(
+    replies: list[Any],
+    full_plan: list[Any],
+    tp_size: int,
+    expected_digests: tuple[str, ...] | None,
+) -> bool:
+    """Verify a follower replica's planning reply against the canonical plan off the event loop.
+
+    Returns True when the replica agreed with the canonical sharded plan, or False on an explicit
+    capability decline (``None`` from at least one worker, with all other replies valid).
+    Raises ValueError on malformed replies or any divergence from ``expected_digests``.
+    """
+    from cosmos_framework.posttrain.comm.weight_shards import (
+        WeightShardPlan,
+        shard_plan_digest,
+        shard_plan_receipt_digest,
+    )
+
+    if len(replies) != tp_size:
+        raise ValueError("missing TP shard planning receipt")
+    # Even if the leader or a worker declined, validate the remaining receipts before falling back.
+    agreed = expected_digests is not None
+    for rank, reply in enumerate(replies):
+        if reply is None:
+            agreed = False
+            continue
+        digest = shard_plan_receipt_digest(reply)
+        if digest is not None:
+            if expected_digests is not None and digest != expected_digests[rank]:
+                raise ValueError(f"TP shard plan digest mismatch on rank {rank}")
+            continue
+        if not isinstance(reply, dict):
+            raise ValueError(f"invalid TP shard reply for rank {rank}")
+        if expected_digests is None or shard_plan_digest(reply) != expected_digests[rank]:
+            # Validate before rejecting so corrupt replies report their exact schema error too.
+            WeightShardPlan(reply).wire_plan(full_plan)
+            if expected_digests is not None:
+                raise ValueError(f"TP shard plan differs across rollout replicas on rank {rank}")
+    return agreed
+
+
+def _shard_http_response(
+    cache: _NegotiatedShardCache, *, accepts_gzip: bool, fallback_plans: list[dict[str, Any]] | None
+) -> Response:
+    if accepts_gzip and cache.gzip_bytes is not None:
+        return Response(content=cache.gzip_bytes, media_type="application/json", headers={"Content-Encoding": "gzip"})
+    if cache.response_bytes is not None:
+        return Response(content=cache.response_bytes, media_type="application/json")
+    raw, compressed = _encode_shard_response(fallback_plans or [], compress=accepts_gzip)
+    if accepts_gzip and compressed is not None:
+        return Response(content=compressed, media_type="application/json", headers={"Content-Encoding": "gzip"})
+    return Response(content=raw, media_type="application/json")
 
 
 @dataclass
@@ -85,6 +237,15 @@ class WeightPublication:
         self.target: int | None = None
         self.needs_reload = False
         self._sharded: bool | None = None
+        self._shard_leader_done: asyncio.Event | None = None
+        self._shard_cache: _NegotiatedShardCache | None = None
+        self._shard_declined: bool = False
+        self._shard_negotiated_count: int = 0
+
+    def _run_control(self, fn: Callable[..., _T], *args: Any, **kwargs: Any) -> asyncio.Future[_T]:
+        """Run one engine control call on the replica-sized pool instead of the 32-worker default pool."""
+        loop = asyncio.get_running_loop()
+        return loop.run_in_executor(self._control_executor, copy_context().run, lambda: fn(*args, **kwargs))
 
     def close(self) -> None:
         self._control_executor.shutdown(wait=True)
@@ -253,7 +414,7 @@ class WeightPublication:
         """Called under the publication lock before negotiation or opening a version."""
         if self.plan != plan:
             try:
-                await asyncio.to_thread(
+                await self._run_control(
                     validate_source_plan,
                     self.model_path,
                     plan,
@@ -291,7 +452,40 @@ class WeightPublication:
             return self.proxy.family.tp_weight_layout
         return None
 
-    async def apply(self, index: int, action: str, body: dict[str, Any]) -> Any:
+    def _negotiate_leader_sync(
+        self,
+        r: Replica,
+        full_plan: list[Any],
+        gpu_uuids: list[str],
+        full_sources: tuple[str, ...],
+        layout: Any,
+        *,
+        encode_response: bool,
+        compress: bool,
+    ) -> _NegotiatedShardCache | None:
+        plans = r.engine.rpc(
+            "posttrain_plan_weight_shards",
+            timeout=r.engine.update_timeout,
+            args=(full_plan, gpu_uuids, full_sources),
+        )
+        return _build_negotiated_shard_cache(
+            plans,
+            full_plan,
+            r.engine.tensor_parallel_size,
+            layout,
+            encode_response=encode_response,
+            compress=compress,
+        )
+
+    async def apply(
+        self,
+        index: int,
+        action: str,
+        body: dict[str, Any],
+        *,
+        raw_response: bool = False,
+        accepts_gzip: bool = False,
+    ) -> Any:
         self.require_suspended(body.get("fence"))
         self._raise_if_failed()
         if not 0 <= index < len(self.replicas):
@@ -307,46 +501,106 @@ class WeightPublication:
                     return None
                 # The sender negotiates once, before the first version's transaction. No engine
                 # can be hot-replaced while a producer retains its plan: failures require relaunch.
+                full_sources = tuple(body.get("full_sources", ()))
+                gpu_uuids = body["gpu_uuids"]
                 async with self.lock:
                     if r.phase != "idle" or r.plan is not None:
                         raise HTTPException(409, "TP shards must be negotiated before the first weight plan")
                     if self.plan is not None and self.plan != body["plan"]:
                         raise HTTPException(409, "TP shard replicas need an identical source plan")
                     await self.validate_plan(body["plan"])
-                    r.plan = body["plan"]
+                    assert self.plan is not None
+                    r.plan = self.plan
                     r.negotiated = True
+                    is_leader = self._shard_leader_done is None
+                    if is_leader:
+                        self._shard_leader_done = asyncio.Event()
+                    leader_done = self._shard_leader_done
                 try:
-                    from cosmos_framework.posttrain.comm.weight_shards import WeightShardPlan
+                    if is_leader:
+                        try:
+                            cache = await self._run_control(
+                                self._negotiate_leader_sync,
+                                r,
+                                r.plan,
+                                gpu_uuids,
+                                full_sources,
+                                self._profile_layout(),
+                                encode_response=raw_response,
+                                compress=accepts_gzip,
+                            )
+                            self._raise_if_failed()
+                            self.require_suspended(body.get("fence"))
+                            if cache is None:
+                                self._shard_declined = True
+                                self._shard_negotiated_count += 1
+                                return (
+                                    Response(content=b"null", media_type="application/json") if raw_response else None
+                                )
+                            self._shard_cache = cache
+                            r.shard_buckets = cache.wire_plans
+                            r.coverage = cache.coverage
+                            plans = cache.plans
+                            response = (
+                                _shard_http_response(cache, accepts_gzip=accepts_gzip, fallback_plans=plans)
+                                if raw_response
+                                else plans
+                            )
+                            self._shard_negotiated_count += 1
+                            if self._shard_negotiated_count >= len(self.replicas):
+                                cache.release_payload()
+                            return response
+                        finally:
+                            leader_done.set()
 
-                    plans = await asyncio.to_thread(
+                    # Retract budgets one trace round. Run follower RPCs alongside the leader on the
+                    # replica-sized executor; only comparing digests needs the canonical plan.
+                    replies = await self._run_control(
                         r.engine.rpc,
                         "posttrain_plan_weight_shards",
                         timeout=r.engine.update_timeout,
-                        args=(r.plan, body["gpu_uuids"], tuple(body.get("full_sources", ()))),
+                        args=(r.plan, gpu_uuids, full_sources, True),
                     )
-                    if len(plans) != r.engine.tensor_parallel_size:
-                        raise ValueError("missing TP shard planning receipt")
-                    # None is an explicit capability decline. An incomplete/malformed RPC is not.
-                    wire_plans = [WeightShardPlan(plan).wire_plan(body["plan"]) for plan in plans if plan is not None]
-                    if len(wire_plans) != len(plans):
-                        return None
-                    r.shard_buckets = wire_plans
-                    layout = self._profile_layout()
-                    if layout is not None:
-                        r.coverage = [
-                            tp_coverage(
-                                body["plan"],
-                                layout,
-                                wire,
-                                reasons_by_source={
-                                    name: entry["fallback_reason"]
-                                    for name, entry in plan.items()
-                                    if "fallback_reason" in entry
-                                },
-                            )
-                            for plan, wire in zip(plans, r.shard_buckets, strict=True)
-                        ]
-                    return plans
+                    await leader_done.wait()
+                    self._raise_if_failed()
+                    self.require_suspended(body.get("fence"))
+                    cache = self._shard_cache
+                    agreed = await self._run_control(
+                        _verify_follower_shard_plans,
+                        replies,
+                        r.plan,
+                        r.engine.tensor_parallel_size,
+                        cache.digests if cache is not None else None,
+                    )
+                    if not agreed or self._shard_declined or cache is None:
+                        self._shard_declined = True
+                        self._shard_negotiated_count += 1
+                        if cache is not None and self._shard_negotiated_count >= len(self.replicas):
+                            cache.release_payload()
+                        return Response(content=b"null", media_type="application/json") if raw_response else None
+                    r.shard_buckets = cache.wire_plans
+                    r.coverage = cache.coverage
+                    plans = cache.plans
+                    if raw_response and (cache.response_bytes is None or (accepts_gzip and cache.gzip_bytes is None)):
+                        async with cache.encode_lock:
+                            if cache.response_bytes is None:
+                                assert plans is not None
+                                cache.response_bytes, cache.gzip_bytes = await self._run_control(
+                                    _encode_shard_response, plans, compress=accepts_gzip
+                                )
+                            elif accepts_gzip and cache.gzip_bytes is None:
+                                cache.gzip_bytes = await self._run_control(
+                                    gzip.compress, cache.response_bytes, compresslevel=1
+                                )
+                    response = (
+                        _shard_http_response(cache, accepts_gzip=accepts_gzip, fallback_plans=plans)
+                        if raw_response
+                        else plans
+                    )
+                    self._shard_negotiated_count += 1
+                    if self._shard_negotiated_count >= len(self.replicas):
+                        cache.release_payload()
+                    return response
                 except BaseException:
                     r.phase = "failed"
                     self.fail()
@@ -384,7 +638,7 @@ class WeightPublication:
         try:
             if action == "start":
                 r.witness = body.get("witness")
-                await asyncio.to_thread(r.engine.start, not r.initialized, body["fence"], r.witness)
+                await self._run_control(r.engine.start, not r.initialized, body["fence"], r.witness)
                 r.initialized, r.phase = True, "loading"
             elif action == "bucket":
                 update = body["update_info"]
@@ -394,14 +648,14 @@ class WeightPublication:
                     raise ValueError("all replicas and buckets must use the same TP shard mode")
                 self._sharded = sharded
                 if sharded:
-                    if r.shard_buckets is None:
+                    if self._shard_declined or r.shard_buckets is None:
                         raise ValueError("no TP shard plan was negotiated for this replica")
                     if not isinstance(update, list) or len(update) != len(r.shard_buckets):
                         raise ValueError("TP shard update needs one descriptor per worker")
                     for part, buckets in zip(update, r.shard_buckets, strict=True):
                         bucket = PackedBucket(part["names"], part["dtype_names"], part["shapes"], part["tensor_sizes"])
                         bucket.require_plan(buckets[r.applied])
-                    await asyncio.to_thread(r.engine.load_bucket, update, sharded=True)
+                    await self._run_control(r.engine.load_bucket, update, sharded=True)
                 else:
                     bucket = PackedBucket(
                         update["names"], update["dtype_names"], update["shapes"], update["tensor_sizes"]
@@ -413,15 +667,15 @@ class WeightPublication:
                             reason = "global_plan_fallback" if r.shard_buckets is not None else "planner_declined"
                         summary = tp_coverage(r.plan, layout, None, full_reason=reason)
                         r.coverage = [summary] * r.engine.tensor_parallel_size
-                    await asyncio.to_thread(r.engine.load_bucket, update)
+                    await self._run_control(r.engine.load_bucket, update)
                 r.applied += 1
             elif action == "finish":
                 assert self.target is not None
-                await asyncio.to_thread(r.engine.finish, self.target, body["fence"], self.source_buckets, r.witness)
+                await self._run_control(r.engine.finish, self.target, body["fence"], self.source_buckets, r.witness)
                 r.phase = "finished"
             else:  # install the mapper witness before the first bucket of a staged stream
                 r.witness = body["spec"]
-                await asyncio.to_thread(r.engine.rpc, "posttrain_set_weight_witness", args=(r.witness,))
+                await self._run_control(r.engine.rpc, "posttrain_set_weight_witness", args=(r.witness,))
         except BaseException:
             r.phase = "failed"
             self.fail()
@@ -473,4 +727,10 @@ def install_weight_routes(app: FastAPI) -> None:
 
     @app.post("/admin/weights/replicas/{index}/{action}")
     async def replica_control(index: int, action: str, body: dict[str, Any], request: Request) -> Any:
-        return await publication(request).apply(index, action, body)
+        return await publication(request).apply(
+            index,
+            action,
+            body,
+            raw_response=action == "negotiate",
+            accepts_gzip=_accepts_gzip(request.headers.get("accept-encoding", "")),
+        )

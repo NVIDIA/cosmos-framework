@@ -21,8 +21,6 @@ from typing import Callable, Literal, Optional
 import torch
 from PIL import Image
 from qwen_vl_utils.vision_process import smart_resize
-from torchcodec import FrameBatch
-from torchcodec.decoders import VideoDecoder
 from torchvision import transforms
 from torchvision.transforms import InterpolationMode
 
@@ -42,7 +40,14 @@ from cosmos_framework.data.reasoner.processors.video_source_metadata import (
     validate_source_video_metadata,
 )
 from cosmos_framework.datasets.generator.reasoner.media_presentation import MediaPresentationPolicy
+from cosmos_framework.runtime.io.torchcodec_dependencies import load_torchcodec
 from cosmos_framework.runtime.logging import log
+
+# CUDA wheels need NPP loaded before TorchCodec imports its native extension.
+load_torchcodec()
+
+from torchcodec import FrameBatch
+from torchcodec.decoders import VideoDecoder
 
 Image.MAX_IMAGE_PIXELS = 933120000
 _VIDEO_EXTENSIONS = "mp4 avi webm mov".split()

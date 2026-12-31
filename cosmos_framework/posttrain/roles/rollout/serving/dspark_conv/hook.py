@@ -43,7 +43,7 @@ def install() -> None:
     """Register the draft class and the config override once; does nothing on a vLLM other than 0.30.0.
 
     A later vLLM declares a draft's speculator on its model class and is served by the drafter package's own
-    plugin (`cosmos_specdec_vllm`), so this package stays out of its way.
+    plugin, so this package stays out of its way.
     """
     if importlib.metadata.version("vllm") != VLLM_VERSION:
         return

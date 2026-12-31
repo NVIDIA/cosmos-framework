@@ -5,7 +5,7 @@
 A block is drafted in one pass, so a position's hidden state cannot depend on the token drafted before it. The
 Markov head restores that dependence on the logits: position i adds a bias computed from the token drafted at i - 1.
 This draft's head differs from vLLM 0.30.0's DSpark chain in two ways, both fixed by how the draft was trained
-(`cosmos_specdec_train.heads`, served on vLLM 0.34 by `cosmos_specdec_vllm.dspark_conv`, which this follows):
+and shared with the vLLM 0.34 implementation:
 
 * the bias reads the position as well as the previous token: a hidden MLP of the position's hidden state and the
   token's Markov embedding is added to that embedding before it is projected to the bias;
@@ -34,7 +34,7 @@ from torch import nn
 class MarkovHiddenMLP(nn.Module):
     """What a position adds to the Markov embedding of the token before it.
 
-    The layers and their names are those training builds (`cosmos_specdec_train.heads.MarkovHiddenMLP`), so an
+    The layers and their names match the training checkpoint, so an
     exported draft's ``markov_hidden_mlp.*`` weights load into it. No biases.
     """
 
@@ -54,7 +54,7 @@ def shape_draft_logits(logits: torch.Tensor, temperature: torch.Tensor, top_k: i
 
     The order is a sampler's: top-k first, the nucleus within it; the token that crosses the top-p threshold is
     kept. Masked entries become -inf, so they are excluded from the draw and from the cached draft distribution
-    alike. The rule of `cosmos_specdec_vllm.shape_draft_logits`.
+    alike. This matches the vLLM 0.34 plugin.
 
     Args:
         logits: ``[rows, V]`` pre-temperature draft logits.

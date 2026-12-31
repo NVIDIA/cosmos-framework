@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 """``Qwen3DSparkConvModel`` for vLLM 0.30.0: a DSpark draft on DFlash2's convolution layers.
 
-Ported from `cosmos_specdec_train/vllm_plugin/cosmos_specdec_vllm/dspark_conv.py` (written for vLLM 0.34), of
+Ported from the draft plugin for vLLM 0.34, of
 which this keeps the model and the chain over the vocabulary. The layers are DFlash2's, a grouped dynamic
 convolution around the attention and the MLP of every layer; the heads are DSpark's Markov and confidence heads,
 the Markov head with a hidden MLP (``dflash_config.markov_hidden_mlp``). Of the draft's config it reads, beside
@@ -172,7 +172,7 @@ class Qwen3DSparkConvForCausalLM(Qwen3DSparkForCausalLM):
         if version != VLLM_VERSION:
             raise RuntimeError(
                 f"posttrain's {ARCHITECTURE} draft is written for vllm=={VLLM_VERSION}, found {version}; a later "
-                "vLLM serves this draft with the drafter package's own plugin (cosmos_specdec_vllm)"
+                "vLLM serves this draft with the drafter package's own plugin"
             )
         target = str(vllm_config.model_config.model)
         draft = str(vllm_config.speculative_config.draft_model_config.model)

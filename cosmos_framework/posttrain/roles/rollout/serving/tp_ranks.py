@@ -5,7 +5,7 @@
 Under tensor parallelism vLLM's V2 model runner runs the sampler, the rejection sampler and a drafter on every
 rank, each from that rank's own copy of the hidden states, and relies on the ranks arriving at the same tokens.
 The copies can differ in their last digits (measured on a 461B mixture-of-experts target at TP 4 by the drafter
-package's serving release, whose `cosmos_specdec_vllm/ranks.py` this follows): a compiled reduction can keep
+package's serving release): a compiled reduction can keep
 the form each rank timed fastest, and two forms can add in different orders. With a replicated head this
 can affect local logits. With an all-gathered vocabulary the target logits are shared, so hidden-state
 differences alone do not imply different samples. Draft proposals are a separate decision. A rank that drafts

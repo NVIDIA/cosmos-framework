@@ -1,7 +1,7 @@
 {
  "_destination_dir": "cosmos_framework",
- "_file_count": 4046,
- "_generated_at": "2026-12-30T21:24:10-08:00",
+ "_file_count": 4048,
+ "_generated_at": "2026-12-30T23:25:46-08:00",
  "_source_dir": "projects/cosmos3/cosmos_framework",
  "files": {
   "projects/cosmos3/cosmos_framework/__init__.py": {
@@ -5022,7 +5022,7 @@
   "projects/cosmos3/cosmos_framework/datasets/generator/reasoner/debug_data_qwen.py": {
    "destination": "cosmos_framework/datasets/generator/reasoner/debug_data_qwen.py",
    "executable": false,
-   "sha256": "3ebe4a18a117df3f035ea1c370e52fe5e6abec25e22f2e5a3c2b279c937a3ae4"
+   "sha256": "593d584e3ede464ccf437bcba1840948662e94041af4d6da262accf96b049af3"
   },
   "projects/cosmos3/cosmos_framework/datasets/generator/reasoner/dummy_data_qwen.py": {
    "destination": "cosmos_framework/datasets/generator/reasoner/dummy_data_qwen.py",
@@ -5042,7 +5042,7 @@
   "projects/cosmos3/cosmos_framework/datasets/generator/reasoner/video_decoder_qwen.py": {
    "destination": "cosmos_framework/datasets/generator/reasoner/video_decoder_qwen.py",
    "executable": false,
-   "sha256": "00d75b38b7884a75a4576d6c6be98bfd67c2d12b445fa17f391085d2b44eef44"
+   "sha256": "b276ab998532df27679b45b59c248d85726684c28e374a777419a29233148d2f"
   },
   "projects/cosmos3/cosmos_framework/datasets/generator/recipe_database_api.py": {
    "destination": "cosmos_framework/datasets/generator/recipe_database_api.py",
@@ -5282,7 +5282,7 @@
   "projects/cosmos3/cosmos_framework/datasets/reasoner/video_decoder_qwen.py": {
    "destination": "cosmos_framework/datasets/reasoner/video_decoder_qwen.py",
    "executable": false,
-   "sha256": "4b7c26a6a8e92917d053e6c4a95bc90b8b15fe56fcd21f517098aca37264a873"
+   "sha256": "19f59730fc75560827a6847c97eeaa1bed88e3b3630da54c7d9842f09d6d6668"
   },
   "projects/cosmos3/cosmos_framework/defaults/audio_image2video/sample_args.json": {
    "destination": "cosmos_framework/defaults/audio_image2video/sample_args.json",
@@ -14372,7 +14372,7 @@
   "projects/cosmos3/posttrain/comm/weight_shards.py": {
    "destination": "cosmos_framework/posttrain/comm/weight_shards.py",
    "executable": false,
-   "sha256": "e9d96b3c06ffcd133a0eac19899a31f83bef3eb9859b2482005a3eb0bff146b8"
+   "sha256": "a69ca15266658d29a0abf613e695cacd34d4ac278b5e700f62779c6bce5812fb"
   },
   "projects/cosmos3/posttrain/comm/weight_transfer.py": {
    "destination": "cosmos_framework/posttrain/comm/weight_transfer.py",
@@ -14557,7 +14557,7 @@
   "projects/cosmos3/posttrain/config/speculative.py": {
    "destination": "cosmos_framework/posttrain/config/speculative.py",
    "executable": false,
-   "sha256": "417996973837b5f0a63dbb551f1de82b4ef6d13d06466556d7474b5496551ad0"
+   "sha256": "1de9cbfbe3c0d83c8a496bc249a264dc5cd6bebfbd5c95d40b897be48a994591"
   },
   "projects/cosmos3/posttrain/configs/__init__.py": {
    "destination": "cosmos_framework/posttrain/configs/__init__.py",
@@ -16117,22 +16117,22 @@
   "projects/cosmos3/posttrain/roles/rollout/serving/dspark_conv/__init__.py": {
    "destination": "cosmos_framework/posttrain/roles/rollout/serving/dspark_conv/__init__.py",
    "executable": false,
-   "sha256": "6e41eb8ee5326817242498e4534a63a9db8af1d7f5cc10904a513eda38cab880"
+   "sha256": "1c8e31d22f9bc7afed79cfa6eac9aa75472645aea373fda757f81c7f970a85e0"
   },
   "projects/cosmos3/posttrain/roles/rollout/serving/dspark_conv/chain.py": {
    "destination": "cosmos_framework/posttrain/roles/rollout/serving/dspark_conv/chain.py",
    "executable": false,
-   "sha256": "3ebca08ddc9656005d238bb38e5aef495b817093aa37b0f8b04d9fdd7b948d9d"
+   "sha256": "7f27d2d31a7abf59f409a71890456da10043b8011a1e936aa2043f604b4337d0"
   },
   "projects/cosmos3/posttrain/roles/rollout/serving/dspark_conv/hook.py": {
    "destination": "cosmos_framework/posttrain/roles/rollout/serving/dspark_conv/hook.py",
    "executable": false,
-   "sha256": "6a23d53407e5333ed1543d8e0c8d63c3e3792155c1dd6f17173e5572084f3223"
+   "sha256": "5dd85ad27cdcaed6975ed2edcc9bf03673a3c9f4c3780fcb63cd6d2ef582d130"
   },
   "projects/cosmos3/posttrain/roles/rollout/serving/dspark_conv/model.py": {
    "destination": "cosmos_framework/posttrain/roles/rollout/serving/dspark_conv/model.py",
    "executable": false,
-   "sha256": "e373ce354582c0923699c42692ad990eb0e436223930514dd37aaa684cd061a1"
+   "sha256": "d1f055f55ce93bddeb7353021f2b3ea906dd66974a6711a9349c0cb84a3aedae"
   },
   "projects/cosmos3/posttrain/roles/rollout/serving/dspark_conv/preflight.py": {
    "destination": "cosmos_framework/posttrain/roles/rollout/serving/dspark_conv/preflight.py",
@@ -16252,7 +16252,7 @@
   "projects/cosmos3/posttrain/roles/rollout/serving/publication.py": {
    "destination": "cosmos_framework/posttrain/roles/rollout/serving/publication.py",
    "executable": false,
-   "sha256": "e06e3358f86e7d067f62b8b1c9a8ab872b62a0234c4c79dcd97fbb4efa8f24e8"
+   "sha256": "1aa062d2157fdd8d62f2812460eeffa8bfc60bd23b8e014fa7bc81ce973e6aaa"
   },
   "projects/cosmos3/posttrain/roles/rollout/serving/rl_export.py": {
    "destination": "cosmos_framework/posttrain/roles/rollout/serving/rl_export.py",
@@ -16407,7 +16407,7 @@
   "projects/cosmos3/posttrain/roles/rollout/serving/tp_ranks.py": {
    "destination": "cosmos_framework/posttrain/roles/rollout/serving/tp_ranks.py",
    "executable": false,
-   "sha256": "e915a4616ac31506b51c75faae8996ea02e0e1ab3a940bdf8388df2cfd9fc4d9"
+   "sha256": "5ddcbad7be509394d099de5d8bb97cda5a7d4b5028b96019adf816961226de30"
   },
   "projects/cosmos3/posttrain/roles/rollout/serving/tq_export.py": {
    "destination": "cosmos_framework/posttrain/roles/rollout/serving/tq_export.py",
@@ -16442,7 +16442,7 @@
   "projects/cosmos3/posttrain/roles/rollout/serving/weight_extension.py": {
    "destination": "cosmos_framework/posttrain/roles/rollout/serving/weight_extension.py",
    "executable": false,
-   "sha256": "42dcb2d03f4338db0160e4d645c4b605f5a764b9c86700e3f4f248a884eae126"
+   "sha256": "de147b0877e84dca688df0d33b4f81eb0c2b518d270e2a4fc52c1296ad687470"
   },
   "projects/cosmos3/posttrain/roles/rollout/serving/weights.py": {
    "destination": "cosmos_framework/posttrain/roles/rollout/serving/weights.py",
@@ -19384,6 +19384,11 @@
    "executable": false,
    "sha256": "16250b02d92c55abd89e21378adae1045bbfb280c35ac1164fd46ba9e821ff59"
   },
+  "projects/cosmos3/posttrain/tests/test_roles_rollout_serving_dspark_conv.py": {
+   "destination": "cosmos_framework/posttrain/tests/test_roles_rollout_serving_dspark_conv.py",
+   "executable": false,
+   "sha256": "edcdb7195d4f21b3458d33f17442642ecb062a5d182e371b568a09bfad63b649"
+  },
   "projects/cosmos3/posttrain/tests/test_roles_rollout_serving_fanout.py": {
    "destination": "cosmos_framework/posttrain/tests/test_roles_rollout_serving_fanout.py",
    "executable": false,
@@ -19393,6 +19398,11 @@
    "destination": "cosmos_framework/posttrain/tests/test_roles_rollout_serving_kept_tuning.py",
    "executable": false,
    "sha256": "db08db1256845f05b5a90157590d355693e0261400451ca726d7834e45580169"
+  },
+  "projects/cosmos3/posttrain/tests/test_roles_rollout_serving_negotiate_scale.py": {
+   "destination": "cosmos_framework/posttrain/tests/test_roles_rollout_serving_negotiate_scale.py",
+   "executable": false,
+   "sha256": "233bdeb62492eb26744089f686af2218e716f554206f793584b1d49e3cac4d4f"
   },
   "projects/cosmos3/posttrain/tests/test_roles_rollout_serving_passthrough.py": {
    "destination": "cosmos_framework/posttrain/tests/test_roles_rollout_serving_passthrough.py",

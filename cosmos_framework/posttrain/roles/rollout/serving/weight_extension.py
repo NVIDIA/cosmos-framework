@@ -67,23 +67,30 @@ class PosttrainWeightExtension:
         uuid = str(torch.cuda.get_device_properties(torch.cuda.current_device()).uuid)
         return json.dumps([get_tensor_model_parallel_rank(), os.environ["VLLM_HOST_IP"], uuid])
 
-    def posttrain_plan_weight_shards(self, plan: list, gpu_uuids: list[str], full_sources: tuple[str, ...] = ()) -> str:
+    def posttrain_plan_weight_shards(
+        self,
+        plan: list,
+        gpu_uuids: list[str],
+        full_sources: tuple[str, ...] = (),
+        digest_only: bool = False,
+    ) -> str:
         """Negotiate once for this engine lifetime, only with actor/engine rank-to-GPU agreement."""
         self._posttrain_require_static_experts()
         from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
         from vllm.logger import init_logger
 
         from cosmos_framework.posttrain.comm.weight_shard_reload import ShardReload
-        from cosmos_framework.posttrain.comm.weight_shards import trace_weight_shards
+        from cosmos_framework.posttrain.comm.weight_shards import (
+            SHARD_PLAN_DIGEST_KEY,
+            shard_plan_digest,
+            trace_weight_shards,
+        )
 
         parallel = getattr(getattr(self, "vllm_config", None), "parallel_config", None)
         rank = get_tensor_model_parallel_rank()
+        tp_size = get_tensor_model_parallel_world_size()
         uuid = str(torch.cuda.get_device_properties(torch.cuda.current_device()).uuid)
-        if (
-            len(gpu_uuids) != get_tensor_model_parallel_world_size()
-            or len(set(gpu_uuids)) != len(gpu_uuids)
-            or gpu_uuids[rank] != uuid
-        ):
+        if len(gpu_uuids) != tp_size or len(set(gpu_uuids)) != len(gpu_uuids) or gpu_uuids[rank] != uuid:
             if getattr(parallel, "nnodes", 1) > 1:
                 raise ValueError(f"multi-node TP rank {rank} GPU UUID differs from its rollout actor")
             init_logger(__name__).info(
@@ -115,7 +122,14 @@ class PosttrainWeightExtension:
             init_logger(__name__).info("Native TP slicing unavailable; retaining full weights: %s", error)
             self._posttrain_shard_plan = None
             self._posttrain_shard_reload = None
-        return json.dumps(self._posttrain_shard_plan.entries if self._posttrain_shard_plan is not None else None)
+        if self._posttrain_shard_plan is None:
+            return json.dumps(None)
+        entries = self._posttrain_shard_plan.entries
+        # Followers trace in parallel with the leader. Return a compact receipt instead of resending
+        # tens of MB of JSON; the proxy compares it with the leader's plan once both are available.
+        if digest_only:
+            return json.dumps({SHARD_PLAN_DIGEST_KEY: shard_plan_digest(entries)})
+        return json.dumps(entries)
 
     def posttrain_load_shard_bucket(self, update_info: dict | list[dict]) -> str:
         """Use native IPC/ACK fencing, substituting only the loader's copy-source slices."""
