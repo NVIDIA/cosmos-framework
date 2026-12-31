@@ -27,16 +27,17 @@ Usage
 """
 
 import json
-import subprocess
 import sys
 from pathlib import Path
 from typing import Annotated
 
 import tyro
 
+from cosmos_framework.tools.data.sft.curator_to_sft_jsonl import _relativize_vision_path
+from cosmos_framework.tools.data.sft.video_metadata import _VIDEO_EXTENSIONS, probe_video_metadata
+
 _MAX_DURATION = 61.0  # seconds; matches hard-coded limit in sft_dataset.py
 _MIN_FRAMES = 61  # matches min_frames=61 in get_sft_dataset()
-_VIDEO_EXTENSIONS = (".mp4", ".mov", ".avi", ".mkv", ".webm")
 
 
 def _find_video(videos_dir: Path, name: str) -> Path | None:
@@ -45,50 +46,6 @@ def _find_video(videos_dir: Path, name: str) -> Path | None:
         if candidate.exists():
             return candidate
     return None
-
-
-def _get_video_metadata(video_path: Path) -> dict:
-    """Return fps, duration, width, height, total_frames via ffprobe."""
-    cmd = [
-        "ffprobe",
-        "-v",
-        "quiet",
-        "-print_format",
-        "json",
-        "-show_streams",
-        "-show_format",
-        str(video_path),
-    ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        raise RuntimeError(f"ffprobe failed for {video_path}: {result.stderr}")
-    data = json.loads(result.stdout)
-
-    video_stream = next(
-        (s for s in data["streams"] if s["codec_type"] == "video"),
-        None,
-    )
-    if video_stream is None:
-        raise RuntimeError(f"No video stream found in {video_path}")
-
-    fps_str = video_stream.get("avg_frame_rate", "30/1")
-    fps_num, fps_den = map(int, fps_str.split("/"))
-    fps = fps_num / max(fps_den, 1)
-
-    duration = float(data["format"]["duration"])
-    width = video_stream["width"]
-    height = video_stream["height"]
-
-    # nb_frames may be absent; fall back to duration * fps
-    total_frames = int(video_stream.get("nb_frames") or round(duration * fps))
-
-    return {
-        "fps": fps,
-        "duration": duration,
-        "width": width,
-        "height": height,
-        "total_frames": total_frames,
-    }
 
 
 def main(
@@ -124,7 +81,7 @@ def main(
             continue
 
         try:
-            meta = _get_video_metadata(video_path)
+            meta = probe_video_metadata(video_path)
         except Exception as e:
             print(f"  SKIP {name}: ffprobe error — {e}")
             skipped += 1
@@ -146,17 +103,13 @@ def main(
             skipped += 1
             continue
 
-        try:
-            vision_path = str(video_path.resolve().relative_to(videos_dir.resolve().parent))
-        except ValueError:
-            vision_path = str(video_path)
-
         record = {
             "uuid": name,
             "duration": meta["duration"],
             "width": meta["width"],
             "height": meta["height"],
-            "vision_path": vision_path,
+            # The SFT loader joins a relative vision_path onto the JSONL's directory.
+            "vision_path": _relativize_vision_path(str(video_path.resolve()), output.resolve()),
             "t2w_windows": [
                 {
                     "start_frame": 0,
