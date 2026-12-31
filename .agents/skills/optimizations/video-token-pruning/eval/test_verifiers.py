@@ -79,6 +79,93 @@ class PortChecks(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, pattern):
                 port.verify_step_ids("evs", *(row(i) for i in ids))
 
+    def build_served_outputs(self, root, per_frame=16, mutate=None):
+        (root / "adapter.patch").write_text("--- a/llava_onevision.py\n+++ b/llava_onevision.py\n@@ -1 +1 @@\n")
+        fixture = json.loads((SKILL / "eval/selector-probe.json").read_text())
+        packed = {
+            method: [fixture["pooled_rows"][i] for i in indices] + [fixture["newline"]]
+            for method, indices in fixture["reference_indices"].items()
+        }
+        (root / "selector-probe.json").write_text(json.dumps(packed))
+        responses, observations = [], []
+        for arm in ("original", "zero", "evs", "vidcom2"):
+            rate = 0.5 if arm in ("evs", "vidcom2") else 0
+            for clip, frames in (("short", 4), ("long", 8)):
+                before = frames * per_frame
+                target = int(before * (1 - rate))
+                kept = max(per_frame, target) if arm == "evs" else max(frames, target) if arm == "vidcom2" else before
+                slots = kept + 1
+                prompt_ids = [1, 2] + [99] * slots + [3]
+                for mode in ("alone", "batch"):
+                    rid = f"{arm}-{clip}-{mode}"
+                    digest = "a" * 64
+                    resp = {
+                        "status": 200,
+                        "body": {
+                            "id": rid,
+                            "prompt_token_ids": list(prompt_ids),
+                            "usage": {"prompt_tokens": len(prompt_ids)},
+                            "choices": [{"finish_reason": "stop", "token_ids": [10, 11], "message": {"content": "ok"}}],
+                        },
+                    }
+                    obs = {
+                        "response_id": rid,
+                        "arm": arm,
+                        "clip": clip,
+                        "mode": mode,
+                        "batch_id": f"{arm}-batch" if mode == "batch" else rid,
+                        "rate": rate,
+                        "sampled_frames": frames,
+                        "input_visual": before,
+                        "kept_visual": kept,
+                        "placeholder_slots": slots,
+                        "packed_rows": slots,
+                        "packed_sha256": digest,
+                        "prompt_ids_sha256": digest,
+                        "position_ids_sha256": digest,
+                        "retained_indices_sha256": digest,
+                    }
+                    if mutate:
+                        mutate(arm, clip, mode, resp, obs)
+                    responses.append(resp)
+                    observations.append(obs)
+        (root / "responses.jsonl").write_text("\n".join(map(json.dumps, responses)) + "\n")
+        (root / "observations.jsonl").write_text("\n".join(map(json.dumps, observations)) + "\n")
+
+    def test_verify_enforces_raw_prompt_parity_length_and_removal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.build_served_outputs(root)
+            with redirect_stdout(io.StringIO()):
+                port.verify(root)
+
+            def drift_zero(arm, clip, _mode, resp, _obs):
+                if arm == "zero" and clip == "short":
+                    resp["body"]["prompt_token_ids"][0] = 999
+
+            def unchanged_pruned_len(arm, clip, _mode, resp, _obs):
+                if arm == "evs" and clip == "short":
+                    resp["body"]["prompt_token_ids"].extend([99] * 32)
+                    resp["body"]["usage"]["prompt_tokens"] = len(resp["body"]["prompt_token_ids"])
+
+            def bad_usage(arm, clip, mode, resp, _obs):
+                if arm == "original" and clip == "short" and mode == "alone":
+                    resp["body"]["usage"]["prompt_tokens"] += 1
+
+            for mutate, pattern in (
+                (drift_zero, "zero-rate prompt_token_ids"),
+                (unchanged_pruned_len, "expected .* prompt tokens"),
+                (bad_usage, "usage.prompt_tokens"),
+            ):
+                self.build_served_outputs(root, mutate=mutate)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    port.verify(root)
+
+            # per_frame=1 makes VidCom2 retain every row (max(frames, before // 2) == before).
+            self.build_served_outputs(root, per_frame=1)
+            with self.assertRaisesRegex(ValueError, "actual visual token removal"):
+                port.verify(root)
+
 
 class ProfileChecks(unittest.TestCase):
     def test_all_six_launches_must_match(self):

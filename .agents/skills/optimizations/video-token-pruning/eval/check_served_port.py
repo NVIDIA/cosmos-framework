@@ -76,6 +76,10 @@ def verify_step_ids(arm, short_alone, long_alone, short_batch, long_batch):
     )
 
 
+def is_token_id_list(value):
+    return isinstance(value, list) and bool(value) and all(type(token) is int for token in value)
+
+
 def verify(root):
     patch = (root / "adapter.patch").read_text()
     require("llava_onevision.py" in patch and "\n@@" in patch, "missing adapter diff")
@@ -86,9 +90,20 @@ def verify(root):
         (choice,) = response["choices"]
         rid = response["id"]
         require(item["status"] == 200 and rid and rid not in replies, "missing or duplicate HTTP result")
-        require(choice["finish_reason"] in ("stop", "length") and choice["token_ids"], rid)
+        token_ids = choice.get("token_ids")
+        prompt_ids = response.get("prompt_token_ids")
+        require(choice["finish_reason"] in ("stop", "length") and is_token_id_list(token_ids), rid)
+        require(is_token_id_list(prompt_ids), f"{rid}: missing or invalid prompt_token_ids")
+        usage = response.get("usage")
+        if usage is not None:
+            require(
+                isinstance(usage, dict)
+                and type(usage.get("prompt_tokens")) is int
+                and usage["prompt_tokens"] == len(prompt_ids),
+                f"{rid}: usage.prompt_tokens mismatch",
+            )
         require(bool(choice["message"]["content"]), f"{rid}: no answer")
-        replies[rid] = choice["token_ids"]
+        replies[rid] = (prompt_ids, token_ids)
     cases = {}
     used = set()
     for line in (root / "observations.jsonl").read_text().splitlines():
@@ -98,10 +113,15 @@ def verify(root):
         require(rid in replies and rid not in used and key not in cases, f"unmatched record {key}")
         used.add(rid)
         verify_budget(row, arm, key)
+        if arm in ("evs", "vidcom2"):
+            require(row["kept_visual"] < row["input_visual"], f"{key}: expected actual visual token removal")
         require(row["placeholder_slots"] == row["packed_rows"] == row["kept_visual"] + 1, f"{key}: packing or newline")
         for field in ("packed_sha256", "prompt_ids_sha256", "position_ids_sha256", "retained_indices_sha256"):
             require(re.fullmatch("[0-9a-f]{64}", row[field]), f"{key}: {field}")
-        row["generated_ids"] = replies[rid]
+        row["prompt_token_ids"], row["generated_ids"] = replies[rid]
+        require(
+            len(row["prompt_token_ids"]) > row["placeholder_slots"], f"{key}: prompt shorter than placeholder slots"
+        )
         cases[key] = row
     arms = ("original", "zero", "evs", "vidcom2")
     clips = ("short", "long")
@@ -116,6 +136,7 @@ def verify(root):
         "retained_indices_sha256",
         "prompt_ids_sha256",
         "position_ids_sha256",
+        "prompt_token_ids",
         "generated_ids",
     )
     for arm in arms:
@@ -129,6 +150,11 @@ def verify(root):
                 alone["sampled_frames"] == reference["sampled_frames"]
                 and alone["input_visual"] == reference["input_visual"],
                 f"{arm}/{clip}: input drift",
+            )
+            expected_prompt_len = len(reference["prompt_token_ids"]) - (alone["input_visual"] - alone["kept_visual"])
+            require(
+                len(alone["prompt_token_ids"]) == expected_prompt_len,
+                f"{arm}/{clip}: expected {expected_prompt_len} prompt tokens, got {len(alone['prompt_token_ids'])}",
             )
             compare_features(root, alone, cases[arm, clip, "batch"])
             if arm == "zero":
