@@ -29,11 +29,11 @@ The sampler supplies explicit step indices and branch identities via ``begin_ste
 The SEA indicator uses noisy vision only (``_batch_supports_diffusion_cache``).
 Joint video+sound/action still caches; packs without noisy vision disable it.
 
-Under FSDP ``dp_shard > 1`` each rank denoises a different sample, so the skip
-decision is reduced across the ``dp_shard`` group (run a full eval if *any* rank
-needs one) to keep the collective ``language_model`` all-gather deadlock-free.
+Ranks that share forward collectives (the sampling alignment group: FSDP shard, EP) can denoise
+different samples, so the skip decision is agreed over that group (run a full eval if *any* rank
+needs one) to keep the ``language_model`` collectives deadlock-free.
 Cache eligibility participates in the same reduction before any local bypass;
-one unsupported rank disables caching for the entire shard group on that denoise call.
+one unsupported rank disables caching for the entire group on that denoise call.
 
 """
 
@@ -49,6 +49,7 @@ import torch
 
 from cosmos_framework.runtime.assembly import InferenceTextKVMemoryState
 from cosmos_framework.runtime.logging import log
+from cosmos_framework.trainer.pipelines.mot.sampling_batches import SamplingAlignment
 
 CalculationType: TypeAlias = Literal["full", "cache"]
 """Per-step decision: either run the network in full (and refresh the
@@ -68,23 +69,6 @@ def _is_rank0() -> bool:
     if not torch.distributed.is_available() or not torch.distributed.is_initialized():
         return True
     return torch.distributed.get_rank() == 0
-
-
-def _resolve_dp_shard_group(parallel_dims: Any) -> Any:
-    """Resolve the FSDP ``dp_shard`` process group, or ``None`` when disabled.
-
-    Returns the 1-D ``dp_shard`` sub-mesh's process group when
-    ``parallel_dims.dp_shard_enabled`` (``dp_shard > 1``); otherwise ``None``,
-    in which case the skip decision stays purely local.  The group is used to
-    reduce the skip-vs-full decision across dp_shard ranks so the collective
-    ``language_model`` parameter all-gather can never deadlock.
-    """
-    if parallel_dims is None or not getattr(parallel_dims, "dp_shard_enabled", False):
-        return None
-    mesh = getattr(parallel_dims, "dp_shard_mesh", None)
-    if mesh is None:
-        return None
-    return mesh.get_group()
 
 
 def _velocity_pathways(
@@ -442,10 +426,10 @@ class DiffusionCache:
         self.state = self.State(num_steps=num_steps)
         # Per-pathway diffusion-time inference cache state.
         self._pathways: dict[str, DiffusionCache._PathwayState] = {}
-        # FSDP ``dp_shard`` process group. When set (dp_shard > 1), the skip
+        # Sampling alignment group (see SamplingAlignment). When set, the skip
         # decision is reduced across the group so every rank runs / skips the
         # language_model in lockstep (see :meth:`_synchronize_decision`).
-        self._dp_shard_group: Any = None
+        self._alignment_group: Any = None
         # True only when this denoise call may skip / refresh residual history.
         # Set by the LM hook after synchronizing eligibility and the compute decision.
         self._cache_active = False
@@ -494,7 +478,11 @@ class DiffusionCache:
         if not hasattr(model, "generate_samples_from_batch"):
             raise ValueError("Model has no generate_samples_from_batch; cannot apply diffusion cache")
 
-        self._dp_shard_group = _resolve_dp_shard_group(getattr(model, "parallel_dims", None))
+        # The skip decision is agreed over the sampling alignment group: the ranks whose language_model forwards share
+        # FSDP collectives across samples. Without one, each rank keeps its own decision. A CFG pair's branches then
+        # share no collective, and the ranks of one CP group (which holds any EP group without FSDP) build the same
+        # packed batch (CP splits it inside the forward), so they compute the same indicator and decision.
+        self._alignment_group = SamplingAlignment.of(getattr(model, "parallel_dims", None), None).group
 
         original_generate = model.generate_samples_from_batch
         original_denoise = model.denoise
@@ -563,7 +551,7 @@ class DiffusionCache:
                 elif pathway is None:
                     self._log_disabled_once("the sampler did not register a diffusion step and branch")
                 else:
-                    self._log_disabled_once("a peer in the FSDP shard group cannot use diffusion caching")
+                    self._log_disabled_once("a peer in the sampling alignment group cannot use diffusion caching")
                 return original_lm_forward(pack, *args, **kwargs)
 
             assert ps is not None
@@ -684,22 +672,15 @@ class DiffusionCache:
     def _synchronize_decision(self, eligible: bool, compute: bool, device: torch.device | str) -> tuple[bool, bool]:
         """Return group-wide (caching_enabled, compute) with one reduction.
 
-        Under FSDP ``dp_shard > 1`` each rank denoises a different sample, so
-        their per-rank skip decisions can diverge.  The ``language_model``
-        parameter all-gather is collective, so a rank that skips (no all-gather)
-        while a peer computes (all-gather) would deadlock.  We make the decision
-        global with an OR reduction of both bypass and compute flags: bypass
-        caching if any rank is ineligible; otherwise run full if any rank needs
-        it, and skip only when all ranks agree. The LM hook resets the error
+        Ranks of the alignment group can denoise different samples, so their
+        per-rank skip decisions can diverge.  The ``language_model`` forward is
+        collective, so a rank that skips while a peer computes would deadlock.
+        Caching stays on only if every rank is eligible, and the forward is
+        skipped only if every rank agrees. The LM hook resets the error
         budget whenever this decision requires a full evaluation.
         """
-        group = self._dp_shard_group
-        if group is None:
-            return eligible, not eligible or compute
-        flags = torch.tensor([not eligible, compute], device=device, dtype=torch.int32)  # [2]
-        torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.MAX, group=group)  # [2]
-        bypass, compute = flags.tolist()
-        return not bool(bypass), bool(bypass or compute)
+        caching, skip = SamplingAlignment(self._alignment_group, device).all_allow(eligible, not compute)
+        return caching, not (caching and skip)
 
     def _indicator_distance(self, cur: list[torch.Tensor] | None, prev: list[torch.Tensor] | None) -> float:
         """Mean per-sample relative-L1 distance between two SEA indicators.
@@ -828,9 +809,9 @@ def install_diffusion_cache(
     ``config_overrides``), installed, and returned.  The cache is also
     accessible after installation via ``pipe.model._diffusion_cache``.
 
-    FSDP ``dp_shard > 1`` is supported: different ``dp_shard`` ranks denoise
+    FSDP and EP are supported: ranks of the sampling alignment group denoise
     different samples, so :meth:`DiffusionCache._synchronize_decision` reduces
-    eligibility and the skip decision together across the ``dp_shard`` group
+    eligibility and the skip decision together across that group
     (run a full eval if *any* rank needs one), keeping the collective
     ``language_model`` all-gather deadlock-free.
     Context / tensor parallelism use replicated noisy-vision inputs for SEA.

@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 import secrets
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -17,6 +16,12 @@ from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from cosmos_framework.posttrain.roles.rollout.serving.auth import is_engine_authorized
+from cosmos_framework.posttrain.roles.rollout.serving.sharding import (
+    HEX_GROUP_ID_RE,
+    EngineLoadReservation,
+    validate_hex_group_id,
+    validate_positive_siblings,
+)
 from cosmos_framework.posttrain.roles.rollout.serving.types import JsonObject
 
 if TYPE_CHECKING:
@@ -24,7 +29,6 @@ if TYPE_CHECKING:
     from cosmos_framework.posttrain.roles.rollout.serving.sharding import SharedEngineLoad
 
 _WORKER_ROUTE = "/v1/posttrain/prepared_prompts/"
-_PROMPT_ID = re.compile(r"[0-9a-f]{32}")
 _OWNER = "X-Posttrain-Prompt-Owner"
 _LOST_REPLY = (httpx.ReadError, httpx.ReadTimeout, httpx.WriteError, httpx.WriteTimeout, httpx.RemoteProtocolError)
 
@@ -68,7 +72,7 @@ class PreparedPromptMiddleware:
         owner = request.headers.get(_OWNER, "")
         if not is_engine_authorized(request.headers):
             response: Response = JSONResponse({"detail": "invalid backend credential"}, status_code=401)
-        elif not _PROMPT_ID.fullmatch(prompt_id) or not _PROMPT_ID.fullmatch(owner):
+        elif not HEX_GROUP_ID_RE.fullmatch(prompt_id) or not HEX_GROUP_ID_RE.fullmatch(owner):
             response = JSONResponse({"detail": "invalid prepared prompt ID or owner"}, status_code=400)
         else:
             response = await self._owned_request(request, prompt_id, owner)
@@ -175,8 +179,7 @@ class _Registration:
     release_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     worker: str | None = None
     prompt: PreparedRolloutPrompt | None = None
-    engine_idx: int | None = None
-    reserved_remaining: int = 0
+    reservation: EngineLoadReservation | None = None
 
 
 class PreparedPromptPool:
@@ -196,24 +199,19 @@ class PreparedPromptPool:
     def consume_one(self, prompt_id: str) -> None:
         """Decrement one completed sibling from this prepared prompt's upfront load reservation."""
         registration = self._registrations.get(prompt_id)
-        if (
-            registration is not None
-            and self.load_tracker is not None
-            and registration.engine_idx is not None
-            and registration.reserved_remaining > 0
-        ):
-            registration.reserved_remaining -= 1
-            self.load_tracker.release(registration.engine_idx, 1)
+        if registration is not None and registration.reservation is not None:
+            registration.reservation.consume_one()
 
     async def register(
         self, prompt_id: str, payload: bytes, *, replica: int | None = None, siblings: int = 1
     ) -> PreparedRolloutPrompt:
-        if not _PROMPT_ID.fullmatch(prompt_id):
-            raise HTTPException(400, "a prepared prompt requires a 32-character lowercase hex ID")
+        try:
+            validate_hex_group_id(prompt_id, label="a prepared prompt")
+            validate_positive_siblings(siblings, label="prepared prompt")
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
         if replica is not None and not 0 <= replica < len(self.engines.urls):
             raise HTTPException(400, "rollout replica index is outside the serving pool")
-        if type(siblings) is not int or siblings < 1:
-            raise HTTPException(400, "prepared prompt siblings must be a positive integer")
         if prompt_id in self._registrations:
             raise HTTPException(409, "prepared prompt ID already registered")
         registration = self._registrations[prompt_id] = _Registration()
@@ -230,8 +228,7 @@ class PreparedPromptPool:
                         raise HTTPException(503, "no qualified engine for single-turn VL preparation")
                     engine_idx = self.load_tracker.acquire(weight=siblings, healthy=healthy)
                     worker = self.engines.urls[engine_idx]
-                registration.engine_idx = engine_idx
-                registration.reserved_remaining = siblings
+                registration.reservation = EngineLoadReservation(self.load_tracker, engine_idx, siblings)
             else:
                 worker = await self.engines.next_renderer(replica=replica)
                 if worker is None:
@@ -292,14 +289,8 @@ class PreparedPromptPool:
                         reply.raise_for_status()
                 del self._registrations[prompt_id]
             finally:
-                if (
-                    self.load_tracker is not None
-                    and registration.engine_idx is not None
-                    and registration.reserved_remaining > 0
-                ):
-                    remaining = registration.reserved_remaining
-                    registration.reserved_remaining = 0
-                    self.load_tracker.release(registration.engine_idx, remaining)
+                if registration.reservation is not None:
+                    registration.reservation.release_remaining()
 
     async def close(self) -> None:
         failures = await asyncio.gather(

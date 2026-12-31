@@ -34,6 +34,7 @@ from cosmos_framework.model.mot.sequence_pack import (
     from_und_gen_splits,
     get_gen_seq,
 )
+from cosmos_framework.runtime.profiling.flops.omni_mot_inference import active_generation_flop_stats
 
 if TYPE_CHECKING:
     from cosmos_framework.data.sequence_packing import PackedSequence
@@ -237,6 +238,14 @@ def prefill_inference_text_kv(net: torch.nn.Module, packed_seq: PackedSequence, 
             empty = model.embed_tokens.weight.new_empty((1, 0, heads, attn.head_dim))
             cache.store(empty, empty)
         return
+    flop_stats = active_generation_flop_stats()
+    if flop_stats is not None:
+        # The prefill is reasoner work done before the first denoiser forward; later forwards see the text as cached.
+        flop_stats.record_text_prefill(
+            reasoner_tokens=int(packed_seq.text_indexes.numel()),
+            split_lens=packed_seq.split_lens,
+            attn_modes=packed_seq.attn_modes,
+        )
     hidden = model.embed_tokens(packed_seq.text_ids)
     packed = hidden.new_zeros((packed_seq.sequence_length, hidden.shape[-1]))
     packed[packed_seq.text_indexes] = hidden
@@ -310,13 +319,19 @@ def _attention_gen_with_cached_text(
         and memory_value.und_k_cached is not None
     )
 
+    # Read native cached values every step so the gain is applied exactly once.
+    und_v = memory_value.und_v_cached
+    scale = packed_value_states.get("gen_text_value_scale")
+    if und_v is not None and scale is not None:
+        und_v = (und_v.float() * scale).to(und_v.dtype)
+
     if not multi_sample:
         kv_parts_k = [k_curr]
         kv_parts_v = [v_curr]
         if memory_value.und_k_cached is not None:
-            assert memory_value.und_v_cached is not None
+            assert und_v is not None
             kv_parts_k.insert(0, memory_value.und_k_cached)
-            kv_parts_v.insert(0, memory_value.und_v_cached)
+            kv_parts_v.insert(0, und_v)
 
         k_full = torch.cat(kv_parts_k, dim=1)  # [1, S_total, H_kv, D]
         v_full = torch.cat(kv_parts_v, dim=1)  # [1, S_total, H_kv, D]
@@ -329,11 +344,10 @@ def _attention_gen_with_cached_text(
             return_lse=False,
         )
     else:
-        assert memory_value.und_v_cached is not None
+        assert und_v is not None
         assert kv_reorder_indices is not None
         assert cumulative_seqlen_q is not None and cumulative_seqlen_kv is not None
         und_k = memory_value.und_k_cached  # [1, N_und, H_kv, D]
-        und_v = memory_value.und_v_cached
         k_full = torch.cat((und_k, k_curr), dim=1).index_select(1, kv_reorder_indices)
         v_full = torch.cat((und_v, v_curr), dim=1).index_select(1, kv_reorder_indices)
 

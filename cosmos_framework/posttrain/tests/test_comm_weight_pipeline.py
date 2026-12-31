@@ -385,7 +385,6 @@ def test_slotted_receiver_failure_drains_every_queued_delivery() -> None:
 
 
 def test_sharded_ring_preserves_delayed_reads() -> None:
-    pytest.importorskip("vllm")
     from cosmos_framework.posttrain.comm.weight_shards import WeightShardPlan, encode
 
     source = torch.nn.Sequential(*(torch.nn.Linear(8, 8, bias=False) for _ in range(5)))

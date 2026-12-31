@@ -42,7 +42,12 @@ from typing import Any, ClassVar, Literal
 from cosmos_framework.posttrain.algorithm.reward import RULE_REWARDS
 from cosmos_framework.posttrain.config.nft_batch import NFTBatchConfig
 from cosmos_framework.posttrain.config.placement import normalize_gpu_placement
-from cosmos_framework.posttrain.config.speculative import effective_speculative_method
+from cosmos_framework.posttrain.config.speculative import (
+    effective_speculative_method,
+    normalize_speculative_config,
+    warn_block_verification,
+)
+from cosmos_framework.posttrain.control.loop.queue_policies import AsyncQueueConfig
 from cosmos_framework.posttrain.roles.rollout.serving.suffix_first.preflight import require_suffix_first_speculation
 from cosmos_framework.posttrain.schema.checkpoint import (
     EMERGENCY_CHECKPOINT_PLANS,
@@ -123,7 +128,8 @@ OPTIMIZER_NAMES: tuple[str, ...] = ("adamw", "fusedadam", "muon", "i4_fusedadam"
 FIXED_NORMALISER_OPTIMIZER_EPS_CEILING: float = 1e-7
 """Largest `OptimizerConfig.eps` that `GRPOConfig` accepts silently under
 `loss_type="seq-mean-token-sum-fixed"`. That reduction divides every sequence's token-summed loss by
-the fixed `rollout.max_tokens` instead of the tokens produced, so per-parameter gradients land tens
+the fixed token limit (`rollout.max_tokens` for single-turn, agent `max_tokens` for recorded replay).
+When completions are short relative to that limit, per-parameter gradients can land tens
 of times below their token-mean scale (measured RMS ~1e-7 down to ~2e-8 across the policies
 reviewed) — BELOW the cosmos-rl TOML's eps=1e-6 — and Adam's `sqrt(v) + eps` denominator is
 eps-dominated for most parameters. The GRPOConfig validator warns above this ceiling (and refuses the
@@ -153,7 +159,8 @@ def _fixed_normaliser_eps_message(eps: float) -> str:
     """
     return (
         f"loss_type='seq-mean-token-sum-fixed' with rl.optimizer.eps={eps:g}: this "
-        "reduction divides each sequence's token-summed loss by the fixed rollout.max_tokens rather "
+        "reduction divides each sequence's token-summed loss by a fixed limit (rollout.max_tokens "
+        "for single-turn, agent max_tokens for recorded replay) rather "
         "than by the tokens produced, so per-parameter gradients are tens of times smaller than under "
         "token-mean (~40x at a 2048-token bound; measured RMS ~1e-7 down to ~2e-8, smaller on larger "
         "policies) and mostly sit BELOW this eps. Adam's denominator sqrt(v)+eps is then eps-dominated "
@@ -445,13 +452,10 @@ class OptimizerConfig:
         elif self.impl and self.impl not in OPTIMIZER_IMPLS:
             raise ValueError(f"OptimizerConfig.impl={self.impl!r} must be one of {OPTIMIZER_IMPLS} (or '')")
         if self.impl and self.name not in ("adamw", "fusedadam"):
-            # A kernel request the chosen class cannot honor is worse than no knob: the fused Adam
-            # implementations have neither a `fused` nor a `foreach` argument, so silently dropping
-            # `impl` would leave the run reporting a kernel it never used.
+            # Silently dropping an unsupported request would report a kernel the run never used.
             raise ValueError(
-                f"OptimizerConfig.impl={self.impl!r} applies only to name='adamw' (torch kernel "
-                f"selection) or name='fusedadam' (apex/te), but name={self.name!r}. Muon and i4_fusedadam have "
-                "no such knob."
+                f"OptimizerConfig.impl={self.impl!r} applies only to name='adamw' (torch kernel selection), "
+                f"or name='fusedadam' (te/apex), but name={self.name!r}"
             )
 
 
@@ -861,6 +865,8 @@ class RolloutConfig:
             raise TypeError(
                 f"rollout.speculative_config keys must be non-empty strings, got {list(speculative_config)!r}"
             )
+        speculative_config = normalize_speculative_config(speculative_config)
+        warn_block_verification(speculative_config, setting="rollout.speculative_config")
         if speculative_config.get("model") is not None and (
             not isinstance(speculative_config["model"], str) or not speculative_config["model"]
         ):
@@ -895,6 +901,18 @@ class RolloutConfig:
                 "CUDA graphs in vLLM 0.30.0: use a fixed num_speculative_tokens, rollout.enforce_eager=True, or "
                 "rollout.compilation_config.cudagraph_mode=NONE"
             )
+        if (
+            speculative_config.get("enable_adaptive_verification")
+            and self.tensor_parallel_size > 1
+            and effective_speculative_method(speculative_config) == "dspark"
+        ):
+            # As the served runtime refuses it (`require_servable_draft`): the in-process engine's ranks run the same
+            # V2 model runner.
+            raise ValueError(
+                "rollout.speculative_config enables adaptive verification for a DSpark draft at "
+                f"rollout.tensor_parallel_size={self.tensor_parallel_size}: each rank picks the positions it verifies "
+                "from its own draft confidences, which the ranks do not share. Disable adaptive verification"
+            )
         self.speculative_config = speculative_config
         if self.async_scheduling is not None and not isinstance(self.async_scheduling, bool):
             raise TypeError(f"rollout.async_scheduling must be None or a bool, got {self.async_scheduling!r}")
@@ -925,7 +943,7 @@ class GRPORolloutConfig(RolloutConfig):
     # in a 4- to 8-gram seen earlier in its own history or in another rollout of the same prompt drafts that
     # n-gram's continuation with a point-mass draft distribution instead of DSpark's draft; other requests keep
     # DSpark. Exact like any probabilistic verification. Requires method=dspark,
-    # draft_sample_method=probabilistic, rejection_sample_method=block, fixed num_speculative_tokens and no
+    # draft_sample_method=probabilistic, rejection_sample_method standard or block, fixed num_speculative_tokens and no
     # adaptive verification (``roles/rollout/serving/suffix_first``).
     suffix_first_speculation: bool = field(default=False, kw_only=True)
 
@@ -1002,6 +1020,8 @@ class GridConfig:
     # Explicit topology inventory: exact Ray node address/hostname -> NVLink/fabric domain.
     # Empty preserves unconstrained placement. Nonempty pins complete nodes in domain order.
     gpu_node_domains: dict[str, str] = field(default_factory=dict, kw_only=True)
+    # Agent training can require only each rollout TP group to stay on one fabric.
+    gpu_domain_scope: str = field(default="policy", kw_only=True)
 
     _SHAPE_ROLES = ("policy", "rollout")
 
@@ -1014,6 +1034,8 @@ class GridConfig:
         from cosmos_framework.posttrain.control.placement.topology import validate_gpu_node_domains
 
         validate_gpu_node_domains(self.gpu_node_domains)
+        if self.gpu_domain_scope not in ("policy", "rollout"):
+            raise ValueError("grid.gpu_domain_scope must be policy or rollout")
         if self.gpu_node_domains and (self.backend != "ray" or self.gpu_placement != "colocated"):
             raise ValueError("grid.gpu_node_domains requires Ray colocated GPU placement")
         if not self.shapes:
@@ -2270,7 +2292,27 @@ class DataPoolConfig:
 ROUTING_REPLAY_MODES: frozenset[str] = frozenset({"off", "rollout"})
 # Accepted `GRPOConfig.trajectory_selection` and `trajectory_filter` values (agent GRPO; see the fields).
 TRAJECTORY_SELECTIONS: tuple[str, ...] = ("all", "longest")
-TRAJECTORY_FILTER_REASONS: tuple[str, ...] = ("timeout", "env_setup_failed", "invalid_tokens")
+TRAJECTORY_FILTER_REASONS: tuple[str, ...] = ("timeout", "env_setup_failed", "trial_timeout", "invalid_tokens")
+
+
+# Importance-weight functions ``f(r)`` shared by ``score_centering.compose`` and ``behavior_correction.mode``:
+# ``none`` f = 1, ``tis`` min(r, tis_clip), ``mis`` r inside [mis_low, mis_high] and 0 outside.
+IMPORTANCE_WEIGHT_MODES: tuple[str, ...] = ("none", "tis", "mis")
+
+
+def _check_importance_weight_bounds(prefix: str, tis_clip: Any, mis_low: Any, mis_high: Any) -> None:
+    """Refuse a TIS ceiling or MIS band that would reweight the on-policy ratio 1 (``f(1)`` must be 1)."""
+    for name, value in (("tis_clip", tis_clip), ("mis_low", mis_low), ("mis_high", mis_high)):
+        if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(float(value)):
+            raise TypeError(f"{prefix}.{name} must be a finite non-bool real, got {value!r}")
+    if float(tis_clip) < 1.0:
+        raise ValueError(f"{prefix}.tis_clip must be >= 1 so that f(1) == 1, got {tis_clip!r}")
+    low, high = float(mis_low), float(mis_high)
+    if not (0.0 <= low <= 1.0 <= high) or low >= high:
+        raise ValueError(
+            f"{prefix}.mis_low/mis_high must satisfy 0 <= low <= 1 <= high and low < high (the band "
+            f"must contain the on-policy ratio 1), got {mis_low!r}/{mis_high!r}"
+        )
 
 
 @dataclass
@@ -2309,7 +2351,7 @@ class ScoreCenteringConfig:
     `tis_clip`   — TIS ceiling (2.0). Must be >= 1 so `f(1) = 1`.
     `mis_low` / `mis_high` — MIS band (0.5 / 5.0). Must contain 1.
 
-    Consumed by `grpo_surrogate="clipped"` at `n_mini == 1` with token-level importance sampling and
+    Consumed by the GRPO ratio surrogates at `n_mini == 1` with token-level importance sampling and
     `use_rollout_logprobs_for_loss=false` only; every other combination is refused in
     `GRPOConfig.__post_init__` (two off-policy corrections on the same tokens are not composed here).
     """
@@ -2326,29 +2368,89 @@ class ScoreCenteringConfig:
             raise TypeError(f"score_centering.enabled must be a bool, got {self.enabled!r}")
         if isinstance(self.top_k, bool) or not isinstance(self.top_k, int) or self.top_k < 1:
             raise ValueError(f"score_centering.top_k must be a positive integer, got {self.top_k!r}")
-        if self.compose not in ("none", "tis", "mis"):
+        if self.compose not in IMPORTANCE_WEIGHT_MODES:
             raise ValueError(f"score_centering.compose must be none|tis|mis, got {self.compose!r}")
-        for name in ("tis_clip", "mis_low", "mis_high"):
-            value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(float(value)):
-                raise TypeError(f"score_centering.{name} must be a finite non-bool real, got {value!r}")
-        if float(self.tis_clip) < 1.0:
-            raise ValueError(f"score_centering.tis_clip must be >= 1 so that f(1) == 1, got {self.tis_clip!r}")
-        low, high = float(self.mis_low), float(self.mis_high)
-        if not (0.0 <= low <= 1.0 <= high) or low >= high:
-            raise ValueError(
-                "score_centering.mis_low/mis_high must satisfy 0 <= low <= 1 <= high and low < high (the band "
-                f"must contain the on-policy ratio 1), got {self.mis_low!r}/{self.mis_high!r}"
-            )
+        _check_importance_weight_bounds("score_centering", self.tis_clip, self.mis_low, self.mis_high)
 
 
-GRPO_ALGORITHMS: tuple[str, ...] = ("grpo", "dr_grpo", "gspo")
+@dataclass
+class BehaviorCorrectionConfig:
+    """`rl.behavior_correction`: decoupled-PPO correction for stale agent samples (miles ``--use-tis``).
+
+    Agent GRPO/GSPO only. The clip stays against pi_old (the current policy's detached logprob) and each trained
+    token's loss is multiplied by a detached weight ``f(r)`` of ``r = pi_old / mu``, mu being the logprob the serving
+    engine recorded when it sampled the token. ``f`` and its knobs are ``score_centering``'s (``IMPORTANCE_WEIGHT_MODES``):
+
+    `mode`       — `none` (DEFAULT): loss unchanged. `tis`: ``min(r, tis_clip)``. `mis`: masked IS, ``r`` inside
+                   ``[mis_low, mis_high]``, else 0.
+    `tis_clip`   — TIS ceiling (2.0). Must be >= 1 so `f(1) = 1`.
+    `mis_low` / `mis_high` — MIS band (0.5 / 2.0). Must contain 1.
+
+    The denominators stay fixed (a masked token still counts) and the KL term is not weighted. Refused with
+    ``use_rollout_logprobs_for_loss=true`` (the clip already anchors on mu), by text GRPO (its served mu is the raw
+    temperature-1 logprob) and by OPD.
+    """
+
+    mode: str = "none"  # none|tis|mis; OmegaConf structured configs reject Literal
+    tis_clip: float = 2.0
+    mis_low: float = 0.5
+    mis_high: float = 2.0
+
+    def __post_init__(self) -> None:
+        if self.mode not in IMPORTANCE_WEIGHT_MODES:
+            raise ValueError(f"behavior_correction.mode must be none|tis|mis, got {self.mode!r}")
+        _check_importance_weight_bounds("behavior_correction", self.tis_clip, self.mis_low, self.mis_high)
+
+
+GRPO_ALGORITHMS: tuple[str, ...] = ("grpo", "dr_grpo", "gspo", "cispo")
+GRPO_RATIO_SURROGATES = ("clipped", "cispo")
+
+
+def validate_agent_grpo_surrogate(rl: GRPOConfig) -> str:
+    """Check the recorded objective at recipe preflight and when a trainer builds it directly."""
+    surrogate = str(getattr(rl, "grpo_surrogate", "clipped"))
+    if surrogate not in GRPO_RATIO_SURROGATES:
+        raise ValueError(f"agent replay requires rl.grpo_surrogate in {GRPO_RATIO_SURROGATES}, got {surrogate!r}")
+    if surrogate == "cispo":
+        validate_cispo(rl, recorded=True)
+    return surrogate
+
+
+def validate_cispo(rl: GRPOConfig, *, recorded: bool) -> None:
+    """Validate the source of the token weight, including the single-step agent replay path."""
+    if rl.importance_sampling_level != "token" or rl.lower_bound_ratio != 0:
+        raise ValueError("CISPO requires importance_sampling_level='token' and lower_bound_ratio=0")
+    if not (0 <= rl.epsilon_low <= 1 and 0 <= rl.epsilon_high < math.inf):
+        raise ValueError("CISPO needs epsilon_low in [0, 1] and finite epsilon_high >= 0")
+    if recorded and rl.score_centering.enabled:
+        raise ValueError("agent CISPO does not record sampler heads for score centering")
+    if rl.use_rollout_logprobs_for_loss or (not recorded and rl.n_mini > 1):
+        return
+
+    # Agent replay always takes one step. With a detached current anchor the inner ratio is
+    # one, so only the external correction can carry the requested clipping band.
+    if rl.score_centering.enabled:
+        mode, cap = rl.score_centering.compose, rl.score_centering.tis_clip
+    else:
+        mode, cap = rl.behavior_correction.mode, rl.behavior_correction.tis_clip
+    # A literal TIS cap can differ from the computed bound by roundoff (e.g. 1.14 vs 1 + 0.14).
+    if mode != "tis" or rl.epsilon_low != 1 or not math.isclose(cap, 1 + rl.epsilon_high, rel_tol=1e-15):
+        raise ValueError(
+            "single-update CISPO needs use_rollout_logprobs_for_loss=true or matching TIS "
+            "with epsilon_low=1 and tis_clip=1+epsilon_high"
+        )
+
 
 # The orderings GRPO's single global train batch accepts; "episode_shuffle" and "lpt" belong to the
 # AlpaGym and agent loops, which size their own windows. Both budgeted orders require a
 # TOKEN_SUM objective (entrypoints/grpo.py::require_composition_invariant_reduction); LanguageNFTConfig
 # refuses them, since its objective needs a fixed global row count per microstep.
 _GRPO_TRAIN_ORDERS: tuple[str, ...] = ("canonical", "length_snake", "lpt_token_budget", "token_pack")
+
+
+def resolve_agent_token_pack_strategy(strategy: str | None) -> str:
+    """Use FFD for opted-in recorded windows. Online GRPO keeps Long-Short."""
+    return "ffd" if strategy is None else strategy
 
 
 def resolve_grpo_train_order(train_order: str | None, balance_train_samples: bool) -> str:
@@ -2358,22 +2460,24 @@ def resolve_grpo_train_order(train_order: str | None, balance_train_samples: boo
     return "length_snake" if balance_train_samples else "canonical"
 
 
-MAX_WEIGHT_STALENESS = 4
+# Deprecated: retained as None for import compatibility; validate_max_weight_staleness no longer enforces a fixed upper cap.
+MAX_WEIGHT_STALENESS: int | None = None
 
 
 def validate_max_weight_staleness(value: object, name: str = "max_weight_staleness") -> int:
-    """Validate dequeue staleness bound: ``-1`` (unbounded fully async), ``0`` (sync), or ``1..MAX_WEIGHT_STALENESS``."""
+    """Validate dequeue staleness bound: ``-1`` (unbounded fully async), ``0`` (sync), or any positive integer."""
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"{name} must be an integer, got {value!r}")
-    if value != -1 and not 0 <= value <= MAX_WEIGHT_STALENESS:
-        raise ValueError(f"{name} must be -1 (unbounded), 0 (synchronous), or 1..{MAX_WEIGHT_STALENESS}, got {value}")
+    if value < -1:
+        raise ValueError(f"{name} must be -1 (unbounded), 0 (synchronous), or a positive integer, got {value}")
     return value
 
 
 def validate_max_weight_version_span(value: object, name: str = "max_weight_version_span") -> int:
     """Validate Proxy in-flight weight version span limit: ``-1`` (never abort), ``0`` (sync), or positive integer.
 
-    Bounds one trajectory's version span (``newest - oldest`` generation version), not its lag behind the trainer.
+    Limits a trajectory's version span (``newest - oldest`` generation version) when each call starts, not its lag
+    behind the trainer. A call already running is not cut, so the hard span bound is ``max_weight_staleness``.
     """
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"{name} must be an integer, got {value!r}")
@@ -2389,7 +2493,8 @@ def resolve_max_weight_version_span(
 ) -> int:
     """Resolve optional ``max_weight_version_span``: ``None`` -> ``0`` (sync) or ``-1`` (async, never abort).
 
-    Bounds one trajectory's version span (``newest - oldest`` generation version), not its dequeue lag behind the trainer.
+    Limits a trajectory's version span (``newest - oldest`` generation version) when each call starts, not its dequeue
+    lag behind the trainer. A call already running is not cut, so the hard span bound is ``max_weight_staleness``.
     """
     if max_weight_version_span is None:
         return 0 if max_weight_staleness == 0 else -1
@@ -2404,11 +2509,12 @@ def require_supported_max_weight_version_span(
     max_weight_version_span: int | None,
     name: str = "max_weight_version_span",
 ) -> int:
-    """Validate and resolve ``max_weight_version_span``, refusing explicit non-negative limits in async mode until enforced."""
+    """Validate and resolve ``max_weight_version_span``, refusing explicit non-negative limits in async mode: only
+    Harbor agent training enforces them (the proxy checks each model call); single-turn does not."""
     resolved = resolve_max_weight_version_span(max_weight_staleness, max_weight_version_span, name)
     if max_weight_staleness != 0 and resolved >= 0:
         raise ValueError(
-            f"{name}={max_weight_version_span} is not yet enforced by the rollout proxy; "
+            f"{name}={max_weight_version_span} is enforced for Harbor agent training only, not single-turn; "
             f"leave {name} unset or -1 when max_weight_staleness != 0"
         )
     return resolved
@@ -2461,6 +2567,8 @@ class GRPOConfig(HFRunConfig):
     MIN_GROUP_SIZE: ClassVar[int] = 2
     group_size: int = 8
     train_phase_timing: bool = field(default=False, kw_only=True)  # Framework trainer host-wall phases.
+    fsdp_local_foreach_clip: bool = field(default=False, kw_only=True)
+    policy_rpc_gc: bool = field(default=False, kw_only=True)
     # Only the policy's optimizer reductions and attention backward, not process-wide determinism.
     selective_determinism: bool = field(default=False, kw_only=True)
     max_operand: int = 50  # ArithmeticEnv operand bound (the legacy policy-gradient prompt source)
@@ -2548,6 +2656,10 @@ class GRPOConfig(HFRunConfig):
     # `max_weight_staleness!=0` the rollout logprobs belong to the sampling policy's weights, so TRUE clips
     # against the behavior policy while the default clips against the current one.
     use_rollout_logprobs_for_loss: bool = False
+    # Decoupled-PPO correction for stale agent samples (``BehaviorCorrectionConfig``; agent GRPO/GSPO only). Under
+    # ``max_weight_staleness != 0`` agent GRPO's pi_old is the current policy, so without it stale tokens train
+    # uncorrected.
+    behavior_correction: BehaviorCorrectionConfig = field(default_factory=BehaviorCorrectionConfig, kw_only=True)
     # Group-advantage variant. FALSE (default) = (r - mean)/(std + eps), standard GRPO. TRUE =
     # mean-centre only (r - mean), skipping the std normalization — cosmos-rl's `GRPO(unbiased=...)`
     # (`dispatcher/algo/grpo.py`), same default. Named `unbiased_advantage` rather than cosmos-rl's
@@ -2612,11 +2724,13 @@ class GRPOConfig(HFRunConfig):
     # The GRPO policy-gradient surrogate, deliberately distinct from OPD's ``distillation_mode``:
     #   "legacy_pg" — the v0 group-baseline policy gradient, with no ratio, clip or KL.
     #   "clipped"   — the production surrogate: frozen π_old ratio, epsilon/dual clip and optional KL.
+    #   "cispo"     — clipped detached token weights multiplying the live log-probability.
     # Production defaults to clipped. The arithmetic quick-start pins legacy_pg in config_grpo.py
     # because that recipe intentionally demonstrates the minimal policy-gradient path.
     grpo_surrogate: str = "clipped"
     # Concatenate each existing microbatch; sample selection and optimizer boundaries stay fixed.
     # Native Qwen selects cosmos attention to consume cumulative sequence boundaries.
+    # Recorded agent batches include processed images automatically when present.
     sequence_packing: bool = False
     # Loss reduction for the CLIPPED objective, mirroring cosmos-rl's `loss_type`
     # (grpo_trainer.py:310-345), same default:
@@ -2626,7 +2740,7 @@ class GRPOConfig(HFRunConfig):
     #   "seq-mean-token-mean"  — mean over sequences of each sequence's token MEAN (every SEQUENCE
     #                            weighted equally regardless of length).
     #   "seq-mean-token-sum-fixed" — Dr-GRPO: mean over sequences of each sequence's token SUM,
-    #                            divided by the fixed rollout.max_tokens response bound.
+    #                            divided by rollout.max_tokens (single-turn) or the agent run's max_tokens.
     #   "prompt-mean-token-mean" — mean over prompts of each prompt's token MEAN across all its
     #                            episodes' segments (multi-turn agent replay only,
     #                            algorithm/agent_grpo.py; the text objectives refuse it).
@@ -2673,16 +2787,23 @@ class GRPOConfig(HFRunConfig):
     # Disaggregated served async staleness controls (``grid.gpu_placement=disaggregated`` + ``rollout.service_config``).
     # ``max_weight_staleness`` bounds dequeue staleness (``training_version - oldest_loss_token_version``):
     #   0  (default) -> synchronous loop;
-    #   1..4         -> bounded async FIFO keeping up to ``max_weight_staleness`` lookahead batches in flight;
+    #   >0           -> bounded async keeping up to ``max_weight_staleness`` lookahead batches in flight;
     #   -1           -> unbounded fully async (requires explicit ``max_inflight_groups``).
     # ``max_weight_version_span`` bounds Proxy in-flight generation span (``next_version - oldest_generation_version``):
     #   None (default) -> auto-resolves to 0 when ``max_weight_staleness == 0`` (sync), and -1 when async;
-    #   0              -> synchronous / no cross-version partial rollout;
-    #   >0             -> reserved for RL-06 Proxy version-span abort enforcement (rejected until wired);
+    #   0              -> synchronous / no cross-version partial rollout (Harbor async: no call after a publication
+    #                     that follows a session's first recorded output);
+    #   >0             -> Harbor agent training: the proxy refuses a session's next model call, and ends it
+    #                     ``staleness_aborted``, once the serving version is more than K past its oldest recorded
+    #                     output (single-turn GRPO refuses K >= 0 under async);
     #   -1             -> never abort in-flight sessions on version span (continue via partial rollout).
+    # ``async_queue`` configures the pluggable ``QueuePolicy`` (``submission_order_fifo``, ``completion_order_fifo``,
+    # ``sliding_window``, or custom ``module:symbol``), submission granularity, ready-buffer selection, and
+    # reward filtering and retry handling. An unset ``async_queue.policy`` resolves to ``completion_order_fifo`` under async.
     max_weight_staleness: int = field(default=0, kw_only=True)
     max_weight_version_span: int | None = field(default=None, kw_only=True)
     max_inflight_groups: int | None = field(default=None, kw_only=True)
+    async_queue: AsyncQueueConfig = field(default_factory=AsyncQueueConfig, kw_only=True)
 
     @property
     def resolved_max_weight_version_span(self) -> int:
@@ -2730,6 +2851,8 @@ class GRPOConfig(HFRunConfig):
     # Under token_pack, this is required and sizes a variable number of microsteps per mini-batch.
     # It counts real tokens before CP slicing; an oversized sample runs alone.
     train_token_budget: int | None = field(default=None, kw_only=True)
+    # Unset keeps the original long-short planner. Agent entries resolve their own default.
+    token_pack_strategy: str | None = field(default=None, kw_only=True)
     # Data-plane backend. ``bulk_store`` retains the existing behavior. ``ray_nixl_pool`` stages
     # CUDA tensors and large CPU tensors into producer-owned RDT/NIXL pages and releases their
     # leases after the complete synchronous training step.
@@ -2824,7 +2947,7 @@ class GRPOConfig(HFRunConfig):
     #                     surrogate, the KL term and their token/sequence divisors alike
     #                     (`algorithm/grpo.py::make_clipped_objective`).
     # `train/rollout_truncated_frac`, `train/response_len_mean` and `train/response_len_max` report
-    # the rate either way. Consumed by `grpo_surrogate=clipped` only; legacy_pg and OPD refuse it.
+    # the rate either way. Consumed by the GRPO ratio surrogates only; legacy_pg and OPD refuse it.
     # Agent GRPO reads it per episode instead: True leaves out an episode a root-agent generation of which was cut
     # at the budget and that earned no positive reward (Miles' rule); a cut episode the grader passed
     # still trains, and a left-out one's reward still counts in its group's baseline
@@ -2838,7 +2961,8 @@ class GRPOConfig(HFRunConfig):
     #     episode, the root agent's segment with the most sampled tokens (ties: the later segment).
     #   trajectory_filter: failure reasons (`TRAJECTORY_FILTER_REASONS`) whose episodes stay in the update with
     #     advantage 0, outside their group's baseline: "timeout" (the agent or the verifier timed out; its rows still
-    #     carry the KL term), "env_setup_failed" (no score or no readable trajectory; no rows), and
+    #     carry the KL term), "trial_timeout" (whole-trial or pre-verifier deadline, no rows),
+    #     "env_setup_failed" (other missing score or unreadable trajectory, no rows), and
     #     "invalid_tokens" (model-invalid sequence; no rows regardless of timeout or score). Non-empty, admission
     #     follows verl's taxonomy: every other scored episode trains with its reward, one that ran out of turns or
     #     exited non-zero included. Empty (DEFAULT), only completed episodes are admitted.
@@ -2961,6 +3085,9 @@ class GRPOConfig(HFRunConfig):
     # and the run would die at its first forward instead of here.
     # Keyword-only for the same positional-contract reason as `weight_sync_r2r_broadcast`.
     routing_replay: str = field(default="off", kw_only=True)
+    # Read one verified policy pack ahead while the current policy microstep runs.
+    recorded_policy_prefetch: bool = field(default=False, kw_only=True)
+    parallel_first_routes: bool = field(default=False, kw_only=True)
 
     @property
     def needs_cached_old_logprobs(self) -> bool:
@@ -3001,8 +3128,8 @@ class GRPOConfig(HFRunConfig):
         """Does this config's objective form an importance ratio against a frozen π_old?
 
         Only such an objective runs the ahead pass, and only the ahead pass needs a deterministic
-        forward — so only it justifies demanding the attestation. For GRPO that is the CLIPPED
-        surrogate alone: `grpo_surrogate="legacy_pg"` is a plain policy gradient with no ratio and
+        forward — so only it justifies demanding the attestation. For GRPO this covers both ratio
+        surrogates: `grpo_surrogate="legacy_pg"` is a plain policy gradient with no ratio and
         no cache (`config/build.py` hands it `make_objective`), and the driver already skips the
         ahead pass for it via `policy.needs_old_logprobs()`.
 
@@ -3011,7 +3138,7 @@ class GRPOConfig(HFRunConfig):
         Returns:
             True when the objective scores against a cached π_old.
         """
-        return self.grpo_surrogate == "clipped"
+        return self.grpo_surrogate in GRPO_RATIO_SURROGATES
 
     @property
     def resolved_train_order(self) -> str:
@@ -3032,6 +3159,14 @@ class GRPOConfig(HFRunConfig):
         if self.selective_determinism:
             if self.deterministic:
                 raise ValueError("rl.selective_determinism and rl.deterministic are mutually exclusive")
+        if type(self.policy_rpc_gc) is not bool:
+            raise TypeError("rl.policy_rpc_gc must be a bool")
+        if self.policy_rpc_gc and self.trainer_backend != "framework":
+            raise ValueError("rl.policy_rpc_gc requires rl.trainer_backend=framework")
+        if type(self.fsdp_local_foreach_clip) is not bool:
+            raise TypeError("rl.fsdp_local_foreach_clip must be a bool")
+        if self.fsdp_local_foreach_clip and self.trainer_backend != "framework":
+            raise ValueError("rl.fsdp_local_foreach_clip requires rl.trainer_backend=framework")
         if self.train_phase_timing and self.trainer_backend != "framework":
             raise ValueError("rl.train_phase_timing requires rl.trainer_backend=framework")
         if type(self.balance_train_samples) is not bool:
@@ -3043,6 +3178,12 @@ class GRPOConfig(HFRunConfig):
                 raise ValueError("rl.train_token_budget requires rl.train_order='lpt_token_budget' or 'token_pack'")
             if type(self.train_token_budget) is not int or self.train_token_budget < 1:
                 raise ValueError(f"rl.train_token_budget must be a positive int, got {self.train_token_budget!r}")
+        if self.token_pack_strategy is not None:
+            from cosmos_framework.posttrain.workers.packing_strategies import packing_strategy
+
+            if self.train_order != "token_pack":
+                raise ValueError("rl.token_pack_strategy requires rl.train_order='token_pack'")
+            packing_strategy(self.token_pack_strategy)
         if self.train_order == "token_pack":
             if self.train_token_budget is None:
                 raise ValueError("train_order='token_pack' requires a positive train_token_budget")
@@ -3050,10 +3191,18 @@ class GRPOConfig(HFRunConfig):
                 raise ValueError(
                     "train_order='token_pack' requires sequence_packing=true and micro_batch_per_replica=0"
                 )
+        if type(self.parallel_first_routes) is not bool:
+            raise TypeError("rl.parallel_first_routes must be a bool")
+        if self.parallel_first_routes and not self.recorded_policy_prefetch:
+            raise ValueError("rl.parallel_first_routes requires rl.recorded_policy_prefetch")
+        if type(self.recorded_policy_prefetch) is not bool:
+            raise TypeError("recorded_policy_prefetch must be a bool")
+        if self.recorded_policy_prefetch and not self.sequence_packing:
+            raise ValueError("recorded_policy_prefetch requires sequence_packing")
         if type(self.sequence_packing) is not bool:
             raise TypeError("sequence_packing must be a bool")
-        if self.sequence_packing and self.grpo_surrogate != "clipped":
-            raise ValueError("sequence_packing requires grpo_surrogate='clipped'")
+        if self.sequence_packing and self.grpo_surrogate not in GRPO_RATIO_SURROGATES:
+            raise ValueError("sequence_packing requires grpo_surrogate='clipped' or 'cispo'")
         for name in ("manual_gc_every", "manual_gc_warm_up"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
@@ -3167,6 +3316,16 @@ class GRPOConfig(HFRunConfig):
                 )
         if self.max_weight_staleness == -1 and self.max_inflight_groups is None:
             raise ValueError("max_weight_staleness=-1 requires an explicit max_inflight_groups concurrency cap")
+        if not isinstance(self.async_queue, AsyncQueueConfig):
+            raise TypeError(f"async_queue must be an AsyncQueueConfig, got {type(self.async_queue).__name__}")
+        if self.max_weight_staleness == 0 and not self.async_queue.is_sync_default():
+            raise ValueError("rl.async_queue requires rl.max_weight_staleness != 0")
+        minimum = self.async_queue.resolved_min_group_size
+        if minimum is not None and minimum != self.group_size:
+            raise ValueError(
+                f"single-turn GRPO requires async_queue.group_filter.min_group_size to be unset "
+                f"or equal to group_size ({self.group_size}), got {minimum}"
+            )
         if self.max_weight_staleness != 0 and self.validation.enabled:
             raise ValueError(
                 "max_weight_staleness != 0 does not support inline rl.validation.enabled=True; "
@@ -3193,6 +3352,15 @@ class GRPOConfig(HFRunConfig):
         if not isinstance(self.score_centering, ScoreCenteringConfig):
             raise TypeError(
                 f"score_centering must be a ScoreCenteringConfig, got {type(self.score_centering).__name__}"
+            )
+        if not isinstance(self.behavior_correction, BehaviorCorrectionConfig):
+            raise TypeError(
+                f"behavior_correction must be a BehaviorCorrectionConfig, got {type(self.behavior_correction).__name__}"
+            )
+        if self.behavior_correction.mode != "none" and self.use_rollout_logprobs_for_loss:
+            raise ValueError(
+                "behavior_correction weights pi_old / mu; use_rollout_logprobs_for_loss=true already clips against "
+                "mu. Pick one."
             )
         if self.score_centering.enabled:
             # Score centering corrects the sampler/trainer mismatch on the SAME tokens the clipped
@@ -3261,7 +3429,7 @@ class GRPOConfig(HFRunConfig):
             raise ValueError(
                 f"trajectory_filter takes distinct reasons from {TRAJECTORY_FILTER_REASONS}, got {self.trajectory_filter!r}"
             )
-        timeout_filters = set(self.trajectory_filter) - {"invalid_tokens"}
+        timeout_filters = set(self.trajectory_filter) - {"invalid_tokens", "trial_timeout"}
         if self.score_timeouts and timeout_filters != {"env_setup_failed"}:
             raise ValueError(
                 "score_timeouts trains a timed-out episode with its verifier score, so trajectory_filter must hold "
@@ -3277,7 +3445,7 @@ class GRPOConfig(HFRunConfig):
             if self.score_timeouts is not scoring or timeout_filters != expected:
                 raise ValueError(
                     f"agent_timeout_policy={self.agent_timeout_policy!r} requires score_timeouts={scoring} "
-                    f"and trajectory_filter={sorted(expected)} (optionally also invalid_tokens)"
+                    f"and trajectory_filter={sorted(expected)} (optionally also invalid_tokens and/or trial_timeout)"
                 )
         if self.routing_replay not in ROUTING_REPLAY_MODES:
             raise ValueError(
@@ -3298,12 +3466,12 @@ class GRPOConfig(HFRunConfig):
                 f"GRPO keeps the KL reference frozen at the initial policy; rl.ref.update_every must be 0, "
                 f"got {self.ref.update_every}"
             )
-        if self.grpo_surrogate == "clipped":
+        if self.grpo_surrogate in GRPO_RATIO_SURROGATES:
             # kl_beta and the reference are one feature with two knobs; refuse either half alone, before
             # the workers and the vLLM engine come up. Mirrors the NFT validators above.
             if self.kl_beta > 0 and not self.ref.build_ref:
                 raise ValueError(
-                    f"kl_beta={self.kl_beta} with grpo_surrogate='clipped' needs a frozen reference policy: "
+                    f"kl_beta={self.kl_beta} with grpo_surrogate={self.grpo_surrogate!r} needs a frozen reference policy: "
                     "set rl.ref.build_ref=true (one extra sharded copy of the network per policy rank) "
                     "or kl_beta=0"
                 )
@@ -3312,8 +3480,10 @@ class GRPOConfig(HFRunConfig):
                     "rl.ref.build_ref=true requires kl_beta>0; the reference is only consulted by the KL term, "
                     "so set build_ref=false when kl_beta=0"
                 )
-        if self.grpo_surrogate not in ("legacy_pg", "clipped"):
-            raise ValueError(f"grpo_surrogate must be 'legacy_pg' or 'clipped', got {self.grpo_surrogate!r}")
+        if self.grpo_surrogate not in ("legacy_pg", *GRPO_RATIO_SURROGATES):
+            raise ValueError(f"grpo_surrogate must be 'legacy_pg', 'clipped' or 'cispo', got {self.grpo_surrogate!r}")
+        if self.grpo_surrogate == "cispo":
+            validate_cispo(self, recorded=False)
         if self.grpo_surrogate == "legacy_pg":
             # `routing_replay` sits here because only the clipped objective prepares the policy batch
             # through the model capability that pins; legacy_pg would run natural under a replay identity.
@@ -3343,6 +3513,8 @@ class GRPOConfig(HFRunConfig):
                 ignored.append(f"trajectory_filter={self.trajectory_filter!r}")
             if self.score_centering.enabled:  # factory-default block: compare the knob, not a class attribute
                 ignored.append("score_centering.enabled=True")
+            if self.behavior_correction.mode != "none":  # factory-default block, as above
+                ignored.append(f"behavior_correction.mode={self.behavior_correction.mode!r}")
             if ignored:
                 raise ValueError(
                     "grpo_surrogate='legacy_pg' does not consume clipped-surrogate settings: "
@@ -3566,7 +3738,7 @@ class GRPOConfig(HFRunConfig):
                     stacklevel=3,
                 )
         if (
-            self.grpo_surrogate == "clipped"
+            self.grpo_surrogate in GRPO_RATIO_SURROGATES
             and self.kl_beta > 0
             and self.kl_estimator == "k3"
             and self.kl_coeff_clamp is None
@@ -3598,7 +3770,7 @@ class GRPOConfig(HFRunConfig):
         if eps_hazard is not None:
             # WARNING, not a rejection: eps is honored and the objective stays unbiased; what breaks
             # is the meaning of lr. The fixed reduction divides each sequence's token-summed loss by
-            # rollout.max_tokens (2048 in the Qwen3-VL recipes) instead of by the tokens actually
+            # a fixed limit (2048 in the Qwen3-VL recipes) instead of by the tokens actually
             # produced, which leaves per-parameter gradients ~40x smaller than under token-mean
             # (measured RMS ~1e-7 down to ~2e-8, smaller on larger policies). With the cosmos-rl
             # TOML's eps=1e-6, sqrt(v) sits BELOW eps for >= 88% of the parameters, so Adam's update

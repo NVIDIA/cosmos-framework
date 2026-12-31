@@ -18,21 +18,20 @@ import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
 
 from cosmos_framework.callbacks.sigma_loss_analysis import SigmaLossAnalysis
-from cosmos_framework.data.sequence_packing.common.sequence import SequencePlan
-from cosmos_framework.data.sequence_packing.common.sequence import ModalityData, PackedSequence
+from cosmos_framework.data.generator.conditioning.data_and_condition import GenerationDataClean, GenerationDataNoised
+from cosmos_framework.data.sequence_packing.common.sequence import ModalityData, PackedSequence, SequencePlan
+from cosmos_framework.model.mot.causal.network import build_interactive_multiview_mask_items
+from cosmos_framework.trainer.interactive import DistillationTrainer
 from cosmos_framework.trainer.pipelines.interactive import self_forcing_dmd_joint as joint
+from cosmos_framework.trainer.pipelines.interactive.pipeline import InteractiveMoTPipeline as OmniMoTCausalModel
 from cosmos_framework.trainer.pipelines.interactive.self_forcing_dmd_joint import (
     JointRollout,
     JointSelfForcingDMDExecutor,
     JointSelfForcingDMDPipeline,
     active_mean_square,
 )
-from cosmos_framework.model.mot.causal.network import build_interactive_multiview_mask_items
-from cosmos_framework.trainer.pipelines.interactive.pipeline import InteractiveMoTPipeline as OmniMoTCausalModel
 from cosmos_framework.trainer.pipelines.mot.executor import MoTPipelineExecutor
 from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline as OmniMoTModel
-from cosmos_framework.data.generator.conditioning.data_and_condition import GenerationDataClean, GenerationDataNoised
-from cosmos_framework.trainer.interactive import DistillationTrainer
 
 pytestmark = [pytest.mark.gpus(0)]
 
@@ -285,8 +284,16 @@ class AnalyticJointModel(JointSelfForcingDMDExecutor, JointSelfForcingDMDPipelin
         return torch.tensor([[400.0]]), torch.tensor([[0.4]])  # [1,1], [1,1]
 
     def _add_noise_to_input(
-        self, data: GenerationDataClean, packed: Any, sigmas: torch.Tensor, *, sigmas_lidar: torch.Tensor | None
+        self,
+        data: GenerationDataClean,
+        packed: Any,
+        sigmas: torch.Tensor,
+        *,
+        sigmas_lidar: torch.Tensor | None,
+        sigmas_radar: torch.Tensor | None = None,
     ) -> GenerationDataNoised:  # sigmas, sigmas_lidar: [2,1]
+        # This oracle only models vision and lidar. Never silently ignore a radar clock.
+        assert sigmas_radar is None
         if data.x0_tokens_lidar is not None:
             torch.testing.assert_close(sigmas, sigmas_lidar, rtol=0, atol=0)
         else:
@@ -712,9 +719,17 @@ class DistributedNoiseJointModel(AnalyticJointModel):
     """Exercise real sensor noising with deliberately rank-divergent RNG/time."""
 
     def _add_noise_to_input(
-        self, data: GenerationDataClean, packed: Any, sigmas: torch.Tensor, *, sigmas_lidar: torch.Tensor | None
+        self,
+        data: GenerationDataClean,
+        packed: Any,
+        sigmas: torch.Tensor,
+        *,
+        sigmas_lidar: torch.Tensor | None,
+        sigmas_radar: torch.Tensor | None = None,
     ) -> GenerationDataNoised:  # sigmas, sigmas_lidar: [2,1]
-        return MoTPipelineExecutor._add_noise_to_input(self, data, packed, sigmas, sigmas_lidar=sigmas_lidar)
+        return MoTPipelineExecutor._add_noise_to_input(
+            self, data, packed, sigmas, sigmas_lidar=sigmas_lidar, sigmas_radar=sigmas_radar
+        )
 
     def _get_train_noise_level_vision(self, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
         sigma = torch.tensor([[0.2 * (dist.get_rank() + 1)]])  # [1,1]

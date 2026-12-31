@@ -15,6 +15,7 @@ from cosmos_framework.datasets.reasoner.pack_plan_teacher import (
     RANK_OUTSIDE,
     ROW_FILES,
     build_pack_plan_kd_dataloader,
+    teacher_identity,
 )
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
@@ -285,3 +286,24 @@ def test_each_content_rule_names_the_row_that_breaks_it(rule: str, key: str, at:
     row[key] = row[key].copy()
     row[key][at] = value
     assert [r for r, bad in pack_plan_teacher.failing_rows(row, vocab_limit=200).items() if bad.any()] == [rule]
+
+
+def test_the_teacher_identity_follows_the_recorded_digests_not_the_path(plan: Path) -> None:
+    """Review of tracked change (Rohit): two declared teachers of one plan must be told apart at a resume; a moved copy not."""
+    assert teacher_identity(str(plan)) is None  # the unit records no digests: nothing to compare
+    meta_path = plan / "teacher" / "u0" / "meta.json"
+    meta = json.loads(meta_path.read_text())
+    meta["files"] = {name: {"sha256": f"{index:064x}"} for index, name in enumerate(ROW_FILES)}
+    meta_path.write_text(json.dumps(meta))
+    identity = teacher_identity(str(plan))
+    roots = {name: plan / name for name in ("moved", "other")}
+    for name, root in roots.items():
+        (root / "u0").mkdir(parents=True)
+        files = meta["files"] | ({"top64_logp.bin": {"sha256": "f" * 64}} if name == "other" else {})
+        (root / "u0" / "meta.json").write_text(json.dumps(meta | {"files": files}))
+    listed = {"roots": [str(plan / "teacher"), *map(str, roots.values())], "units": ["u0"]}
+    (plan / "teacher_units.json").write_text(json.dumps(listed))
+    assert identity is not None and teacher_identity(str(plan), str(roots["moved"])) == identity
+    assert teacher_identity(str(plan), str(roots["other"])) not in (None, identity)
+    with pytest.raises(ValueError, match="not a root the plan was built on"):
+        teacher_identity(str(plan), str(plan / "elsewhere"))

@@ -35,6 +35,7 @@ from cosmos_framework.data.generator.cost_model.budget import (
     IterationTimeBudget,
     IterationTimeBudgetConfig,
 )
+from cosmos_framework.datasets.generator import stall_diagnostics
 from cosmos_framework.datasets.generator.drop_sample_contract import (
     DROP_SAMPLE_KEY,
     DROP_SAMPLE_REASON_KEY,
@@ -620,9 +621,10 @@ class _AsyncBatchBuilder:
     is consumed, so at most one future batch is built at a time.
     """
 
-    def __init__(self, batch_iterator: Iterator[dict[str, Any]], timeout_s: float) -> None:
+    def __init__(self, batch_iterator: Iterator[dict[str, Any]], timeout_s: float | None) -> None:
         self._batch_iterator: Iterator[dict[str, Any]] = batch_iterator
-        self._timeout_s: float = timeout_s
+        self._timeout_s: float | None = timeout_s
+        self._stall_dump_every_s: float = stall_diagnostics.async_stall_dump_after_s()  # read once, not per batch
         self._requests: queue.Queue[int | None] = queue.Queue()
         self._results: queue.Queue[_AsyncBatchBuildResult | None] = queue.Queue()
         self._outstanding_sequence_id: int | None = None
@@ -666,17 +668,7 @@ class _AsyncBatchBuilder:
         if self._closed:
             raise RuntimeError("Async batch builder was closed while waiting for a batch.")
 
-        try:
-            result = self._results.get(timeout=self._timeout_s)
-        except queue.Empty as error:
-            producer_alive = self.is_alive
-            # A timed-out request may still be running in the daemon thread, so it cannot be
-            # safely abandoned or retried. Close the builder and make the timeout terminal.
-            self.close()
-            raise TimeoutError(
-                f"Timed out waiting for async batch building sequence_id={sequence_id}; "
-                f"producer_alive={producer_alive}."
-            ) from error
+        result = self._wait_for_result(sequence_id)
 
         if self._closed or result is None:
             raise RuntimeError("Async batch builder was closed while waiting for a batch.")
@@ -695,6 +687,74 @@ class _AsyncBatchBuilder:
         if result.batch is None:
             raise RuntimeError(f"Async batch builder returned no batch for sequence_id={sequence_id}.")
         return result.batch
+
+    def _wait_for_result(self, sequence_id: int) -> _AsyncBatchBuildResult | None:
+        """Wait up to ``timeout_s`` (``None`` = no deadline) for the outstanding result, dumping stacks while it stalls.
+
+        The wait is cut into ``stall_diagnostics.async_stall_dump_after_s()`` slices: each slice that ends without a
+        result dumps all stacks of this process (the producer thread shows where it waits: a DataLoader worker, the
+        packer, a pin-memory copy), and a last dump precedes the terminal ``TimeoutError``. The queue is checked once
+        more after every dump (a dump can run past the deadline, and a batch that arrived meanwhile is not discarded),
+        and a failing dump never prevents the builder from closing.
+        """
+        start = time.monotonic()
+        dump_every = self._stall_dump_every_s
+        dumps = 0
+
+        def _dump(reason: str, force: bool = False) -> None:
+            try:
+                stall_diagnostics.dump_all_stacks(reason, force=force)
+            except Exception:  # noqa: BLE001 - diagnostics only
+                pass
+
+        while True:
+            remaining = None if self._timeout_s is None else self._timeout_s - (time.monotonic() - start)
+            if remaining is not None and remaining <= 0:
+                try:
+                    return self._results.get_nowait()
+                except queue.Empty:
+                    pass
+                producer_alive = self.is_alive
+                try:
+                    if dump_every > 0:  # 0 disables the hook, the terminal dump included
+                        _dump(
+                            f"async batch building timed out after {self._timeout_s:.0f}s, sequence_id={sequence_id}, "
+                            f"producer_alive={producer_alive}",
+                            force=True,  # the terminal dump is never skipped by the repeat cap
+                        )
+                    try:
+                        return self._results.get_nowait()  # arrived while the dump ran
+                    except queue.Empty:
+                        pass
+                    # A timed-out request may still be running in the daemon thread, so it cannot be
+                    # safely abandoned or retried. Close the builder and make the timeout terminal.
+                    raise TimeoutError(
+                        f"Timed out waiting for async batch building sequence_id={sequence_id}; "
+                        f"producer_alive={producer_alive}."
+                    )
+                except TimeoutError:
+                    self.close()
+                    raise
+            if dump_every <= 0:
+                wait = remaining
+            elif remaining is None:
+                wait = dump_every
+            else:
+                wait = min(remaining, dump_every)
+            try:
+                return self._results.get(timeout=wait)
+            except queue.Empty:
+                elapsed = time.monotonic() - start
+                if dump_every > 0 and (self._timeout_s is None or elapsed < self._timeout_s):
+                    dumps += 1
+                    deadline = (
+                        "no deadline" if self._timeout_s is None else f"terminal timeout at {self._timeout_s:.0f}s"
+                    )
+                    _dump(
+                        f"async batch building stalled {elapsed:.0f}s on sequence_id={sequence_id} "
+                        f"(dump {dumps}; {deadline}), producer_alive={self.is_alive}",
+                        force=dumps == 1,  # the first dump of this wait is never skipped by the repeat cap
+                    )
 
     def _run(self) -> None:
         """Build one batch for each request and publish its result by reference."""
@@ -726,7 +786,7 @@ class _AsyncBatchBuilder:
             self._requests.put(None)
             self._results.put(None)
         if self._thread is not threading.current_thread():
-            self._thread.join(timeout=min(1.0, self._timeout_s))
+            self._thread.join(timeout=1.0 if self._timeout_s is None else min(1.0, self._timeout_s))
         if not self.is_alive:
             self._discard_results()
         elif on_stopped is not None and self._cleanup_thread is None:

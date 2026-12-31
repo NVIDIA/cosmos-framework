@@ -8,7 +8,7 @@ to the root agent's chain must be provable, else the episode is refused with the
 public PPO rows (``algorithm/ppo/rows.py``): one per recorded segment or refused generation that holds a
 chain action, its chain positions grouped into responses that carry their step in the chain, a
 subagent's sampled tokens listed as excluded. ``M_p`` counts the chain actions of every episode of the
-prompt in the batch. Each episode's verifier reward is its terminal reward; a scored episode is a true
+prompt in the batch. Each episode's task reward is its terminal reward; a scored episode is a true
 termination.
 """
 
@@ -53,7 +53,7 @@ def episode_rows(
     prompt_tokens: int,
 ) -> list[PPOSequenceRow]:
     """One episode's rows: those holding a chain action, numbered among themselves in lineage order."""
-    kept = [row for row in range(len(episode.segments)) if any(span.main and span.row == row for span in spans)]
+    kept = sorted({span.row for span in spans if span.main and span.length})
     rows: list[PPOSequenceRow] = []
     step = 0
     for number, row in enumerate(kept):
@@ -103,27 +103,26 @@ class AgentPPOEpisodeRole(AgentEpisodeRole):
 
     def rows(self, attempts: list[AttemptRecord]) -> list[Trajectory]:
         """The PPO rows of the admitted attempts; every attempt must have been admitted."""
-        missing = [attempt.episode_id for attempt in attempts if attempt.episode_id not in self._admitted]
-        if missing:
-            raise ValueError(f"{len(missing)} attempt(s) were not admitted, first {missing[0]}")
-        chain_actions: dict[str, int] = {}
-        for attempt in attempts:
-            actions = sum(span.length for span in self._spans[attempt.episode_id] if span.main)
-            chain_actions[attempt.group_id] = chain_actions.get(attempt.group_id, 0) + actions
-        trajectories = [
-            row_to_trajectory(row)
-            for attempt in attempts
-            for row in episode_rows(
-                self._admitted[attempt.episode_id],
-                self._spans[attempt.episode_id],
-                episode_id=attempt.episode_id,
-                group_id=attempt.group_id,
-                reward=float(attempt.reward),
-                prompt_tokens=chain_actions[attempt.group_id],
-            )
-        ]
-        self.discard()
-        return trajectories
+        try:
+            selected = self._row_attempts(attempts)
+            chain_actions: dict[str, int] = {}
+            for attempt in selected:
+                actions = self._trained[attempt.episode_id].trained_tokens
+                chain_actions[attempt.group_id] = chain_actions.get(attempt.group_id, 0) + actions
+            return [
+                row_to_trajectory(row)
+                for attempt in selected
+                for row in episode_rows(
+                    self._admitted[attempt.episode_id],
+                    self._spans[attempt.episode_id],
+                    episode_id=attempt.episode_id,
+                    group_id=attempt.group_id,
+                    reward=self._training_reward(attempt),
+                    prompt_tokens=chain_actions[attempt.group_id],
+                )
+            ]
+        finally:
+            self.discard()
 
 
 __all__ = ["AgentPPOEpisodeRole", "episode_rows"]

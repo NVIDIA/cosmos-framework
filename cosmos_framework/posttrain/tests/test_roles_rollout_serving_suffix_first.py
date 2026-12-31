@@ -37,7 +37,7 @@ _VALIDATED = {
 _REFUSALS = [
     pytest.param({"method": "eagle3"}, "requires rollout.speculative_config", id="not-dspark"),
     pytest.param({"draft_sample_method": "greedy"}, "requires rollout.speculative_config", id="greedy-draft"),
-    pytest.param({"rejection_sample_method": "standard"}, "requires rollout.speculative_config", id="token-wise"),
+    pytest.param({"rejection_sample_method": "synthetic"}, "requires rollout.speculative_config", id="synthetic"),
     pytest.param({"enable_adaptive_verification": True}, "adaptive_verification", id="adaptive"),
     pytest.param(
         {"num_speculative_tokens_per_batch_size": {"1": 7}}, "fixed num_speculative_tokens", id="batch-size-k"
@@ -47,9 +47,21 @@ _HOOK_MODULE = "cosmos_framework.posttrain.roles.rollout.serving.suffix_first.ho
 _SPECULATOR_MODULE = "cosmos_framework.posttrain.roles.rollout.serving.suffix_first.speculator"
 
 
-def test_rollout_config_accepts_the_validated_dspark_settings() -> None:
+@pytest.mark.parametrize(
+    "verification",
+    [
+        pytest.param({"rejection_sample_method": "block"}, id="block"),
+        pytest.param({"rejection_sample_method": "standard"}, id="standard"),
+        pytest.param({}, id="omitted"),
+    ],
+)
+def test_rollout_config_accepts_the_validated_dspark_settings(verification: dict[str, str]) -> None:
+    """Block or token-wise (standard, vLLM's default when omitted) verification checks the point-mass suffix draft."""
     assert not GRPORolloutConfig().suffix_first_speculation
-    assert GRPORolloutConfig(speculative_config=_VALIDATED, suffix_first_speculation=True).suffix_first_speculation
+    speculative = {key: value for key, value in _VALIDATED.items() if key != "rejection_sample_method"} | verification
+    assert GRPORolloutConfig(speculative_config=speculative, suffix_first_speculation=True).suffix_first_speculation
+    spec = {**speculative, "enable-adaptive-verification": True, "enable_adaptive_verification": "off"}
+    assert GRPORolloutConfig(speculative_config=spec, suffix_first_speculation=True).suffix_first_speculation
 
 
 @pytest.mark.parametrize(("change", "refusal"), _REFUSALS)
@@ -141,6 +153,21 @@ def test_runtime_refuses_adaptive_verification_with_probabilistic_dspark(tmp_pat
         _runtime(tmp_path, weight_updates=True, engine_arguments=arguments, suffix_first_speculation=True)
     # The same engine without suffix-first drafting is the service's ordinary DSpark configuration.
     assert _runtime(tmp_path, weight_updates=True, engine_arguments=arguments)
+    for override, error in (
+        ({"enable-adaptive-verification": "yes"}, "enable_adaptive_verification"),
+        ({"num-speculative-tokens-per-batch-size": [[1, 8, 3]]}, "fixed num_speculative_tokens"),
+        ({"rejection-sample-method": "synthetic"}, "rejection_sample_method"),
+    ):
+        spec = {**_VALIDATED, **override}
+        with pytest.raises(ValueError, match=error):
+            GRPORolloutConfig(speculative_config=spec, suffix_first_speculation=True, enforce_eager=True)
+        with pytest.raises(ValueError, match=error):
+            _runtime(
+                tmp_path,
+                weight_updates=True,
+                engine_arguments=_speculative_argument(spec),
+                suffix_first_speculation=True,
+            )
     with pytest.raises(ValueError, match="runtime.max_num_seqs below 4096"):
         _runtime(
             tmp_path,
@@ -158,8 +185,13 @@ def test_only_the_runtime_setting_enables_the_engine_variable() -> None:
     assert set_suffix_first({}, True) == {suffix_first.ENVIRONMENT: "1"}
 
 
-def _engine_hash_factors(monkeypatch: pytest.MonkeyPatch, value: str | None) -> tuple[str, dict[str, Any]]:
-    """``_single_turn_engine_hash`` of one engine configuration with ``value`` in the environment, and the factors
+def _engine_hash_factors(
+    monkeypatch: pytest.MonkeyPatch,
+    value: str | None,
+    variable: str = suffix_first.ENVIRONMENT,
+    speculative: dict[str, Any] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """``_single_turn_engine_hash`` of one engine configuration with ``value`` in ``variable``, and the factors
     it hashed. vLLM's hash helpers are stand-ins that record their input; the configuration has the attributes
     the hash reads."""
     recorded: dict[str, Any] = {}
@@ -176,9 +208,9 @@ def _engine_hash_factors(monkeypatch: pytest.MonkeyPatch, value: str | None) -> 
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     monkeypatch.setitem(sys.modules, "vllm.config.utils", utils)
     if value is None:
-        monkeypatch.delenv(suffix_first.ENVIRONMENT, raising=False)
+        monkeypatch.delenv(variable, raising=False)
     else:
-        monkeypatch.setenv(suffix_first.ENVIRONMENT, value)
+        monkeypatch.setenv(variable, value)
     model = types.SimpleNamespace(
         hf_config=types.SimpleNamespace(to_json_string=lambda use_diff: '{"model_type": "qwen3_vl_moe"}'),
         multimodal_config=None,
@@ -192,7 +224,9 @@ def _engine_hash_factors(monkeypatch: pytest.MonkeyPatch, value: str | None) -> 
     )
     config = types.SimpleNamespace(
         model_config=model,
-        speculative_config=types.SimpleNamespace(compute_hash=lambda: "dspark-k7"),
+        speculative_config=None
+        if speculative is None
+        else types.SimpleNamespace(compute_hash=lambda: "dspark-k7", **speculative),
         parallel_config=types.SimpleNamespace(compute_hash=lambda: "tp4", disable_custom_all_reduce=False),
         cache_config=types.SimpleNamespace(
             compute_hash=lambda: "bf16-kv",
@@ -210,12 +244,37 @@ def _engine_hash_factors(monkeypatch: pytest.MonkeyPatch, value: str | None) -> 
 def test_engine_identity_binds_suffix_first_only_when_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
     """The flag changes proposed tokens outside vLLM's config hash: enabling it changes the single-turn engine
     hash, and an engine without it hashes exactly the factors it hashed before the option existed."""
-    off, off_factors = _engine_hash_factors(monkeypatch, None)
-    assert _engine_hash_factors(monkeypatch, "0") == (off, off_factors)
-    on, on_factors = _engine_hash_factors(monkeypatch, "1")
+    off, off_factors = _engine_hash_factors(monkeypatch, None, speculative={})
+    assert _engine_hash_factors(monkeypatch, "0", speculative={}) == (off, off_factors)
+    on, on_factors = _engine_hash_factors(monkeypatch, "1", speculative={})
     assert "suffix_first" not in off_factors
     assert on_factors == {**off_factors, "suffix_first": suffix_first.RULE}
     assert on != off
+
+
+def test_engine_identity_binds_the_rank_exchange_only_when_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The exchange replaces what ranks other than 0 sampled: an engine running it hashes its mode, and an engine
+    with it off hashes exactly the factors it hashed before the exchange existed."""
+    from cosmos_framework.posttrain.roles.rollout.serving import tp_ranks
+
+    unset, unset_factors = _engine_hash_factors(monkeypatch, None, tp_ranks.ENVIRONMENT, speculative={})
+    assert _engine_hash_factors(monkeypatch, "off", tp_ranks.ENVIRONMENT, speculative={}) == (unset, unset_factors)
+    on, on_factors = _engine_hash_factors(monkeypatch, "on", tp_ranks.ENVIRONMENT, speculative={})
+    assert on_factors == {**unset_factors, "tp_rank_exchange": "on"} and on != unset
+
+
+def test_engine_identity_binds_the_speculative_sampling_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """vLLM 0.30.0's speculative hash covers the draft's graph only: the verification method and the posttrain draft's
+    truncation change the identity, and an engine without a draft hashes no speculative factor."""
+    from cosmos_framework.posttrain.roles.rollout.serving.dspark_conv import DRAFT_TOP_K_ENVIRONMENT
+
+    monkeypatch.delenv(DRAFT_TOP_K_ENVIRONMENT, raising=False)
+    block, _ = _engine_hash_factors(monkeypatch, None, speculative={"rejection_sample_method": "block"})
+    standard, factors = _engine_hash_factors(monkeypatch, None, speculative={"rejection_sample_method": "standard"})
+    assert block != standard and factors["speculative_sampling"]["rejection_sample_method"] == "standard"
+    monkeypatch.setenv(DRAFT_TOP_K_ENVIRONMENT, "32")
+    assert _engine_hash_factors(monkeypatch, None, speculative={"rejection_sample_method": "standard"})[0] != standard
+    assert "speculative_sampling" not in _engine_hash_factors(monkeypatch, None)[1]
 
 
 def _reload_extension(monkeypatch: pytest.MonkeyPatch, value: str | None) -> list[str]:

@@ -3,33 +3,49 @@
 
 """Expert sharding and optional EP execution for native experts."""
 
-from collections.abc import Callable
+import types
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 import torch.nn as nn
 from torch.distributed._functional_collectives import all_to_all_single, all_to_all_single_autograd
 from torch.distributed.tensor import DeviceMesh, Shard, distribute_module, distribute_tensor
-from torch.distributed.tensor.parallel import ParallelStyle
+from torch.distributed.tensor.parallel import ParallelStyle, parallelize_module
 
 from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.native import (
     NativeMoEExperts,
     _is_silu,
+    _run_experts_grouped_mm,
 )
 from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.native_kernels import (
     EP_TOKEN_GROUP_ALIGN_SIZE_M,
     _permute,
     _unpermute,
 )
+from cosmos_framework.parallelism.strategies.cudnn_mok import CuDNNMoKTransport
 from cosmos_framework.parallelism.strategies.ep_backends import (
     ExpertParallelBackendConfig,
     HybridEpTransport,
     create_transport,
     local_experts,
+    mark_routed_rows_unbacked,
+    static_capacity_experts,
 )
 
-__all__ = ["ExpertParallel", "ExpertParallelTransport", "local_experts"]
+if TYPE_CHECKING:
+    from torch.distributed.fsdp._fully_shard._fsdp_common import ShardPlacementResult
+
+__all__ = [
+    "ExpertParallel",
+    "ExpertParallelRegionCompiler",
+    "ExpertParallelTransport",
+    "average_expert_gradients_over_world",
+    "expert_shard_placement_fn",
+    "local_experts",
+    "parallelize_experts",
+]
 
 
 @dataclass(frozen=True)
@@ -337,14 +353,15 @@ class ExpertParallelExperts(NativeMoEExperts):
     """The expert-parallel form of a native experts module, which :func:`install_transport` switches it to.
 
     It runs the selected routes through its transport (dispatch, local experts, combine): an
-    :class:`ExpertParallelTransport` or HybridEP's ``ep_backends.HybridEpTransport``, in place of the
+    :class:`ExpertParallelTransport`, HybridEP's ``ep_backends.HybridEpTransport``, or CuTe MoK's
+    ``cudnn_mok.CuDNNMoKTransport``, in place of the
     local computation; everything else, including the experts class's own
     ``forward`` and its input checks, is unchanged. The switch is a change of class on the same module,
     as ``fully_shard`` makes, so its parameters, their names and the module tree stay as they are.
     """
 
     is_expert_parallel: ClassVar[bool] = True
-    transport: "ExpertParallelTransport | HybridEpTransport"
+    transport: "ExpertParallelTransport | HybridEpTransport | CuDNNMoKTransport"
 
     def _compute_routes(
         self,
@@ -364,7 +381,7 @@ _EXPERT_PARALLEL_CLASSES: dict[type[NativeMoEExperts], type[ExpertParallelExpert
 
 
 def install_transport(
-    module: NativeMoEExperts, transport: "ExpertParallelTransport | HybridEpTransport"
+    module: NativeMoEExperts, transport: "ExpertParallelTransport | HybridEpTransport | CuDNNMoKTransport"
 ) -> ExpertParallelExperts:
     """Switch ``module`` to the expert-parallel form of its class, in place, running its routes through ``transport``.
 
@@ -426,11 +443,12 @@ class ExpertParallel(ParallelStyle):
         if not isinstance(module, NativeMoEExperts):
             raise TypeError(f"Expert parallelism requires native experts, got {type(module).__name__}")
         if self.ep_backend_config.fixed_capacity and not _is_silu(module.act_fn):
+            # CuTe MoK also implements only SiLU.
             # Only the SiLU kernel (ep_backends.static_capacity_experts) bounds the expert step to a static
             # buffer's routed rows; any other activation would run, and score, the whole worst-case buffer.
             raise ValueError(
                 f"Sync-free {self.ep_backend_config.backend} dispatch requires SiLU experts, got "
-                f"{module.act_fn!r}; use host-synced dispatch (sync_free=False)"
+                f"{module.act_fn!r}; choose a compatible backend/activation"
             )
         # Drop any prepared local inference weights before installing EP shards.
         close = getattr(module, "close", None)
@@ -446,3 +464,179 @@ class ExpertParallel(ParallelStyle):
         else:
             install_transport(module, create_transport(device_mesh, self.ep_backend_config))
         return module
+
+
+def parallelize_experts(
+    moe_blocks: Iterable[nn.Module],
+    ep_mesh: DeviceMesh,
+    ep_backend_config: ExpertParallelBackendConfig | None = None,
+) -> None:
+    """Shard each MoE block's ``experts`` over ``ep_mesh`` and route them through an EP transport.
+
+    Experts that are not native modules yet (the Reasoner's grouped-MM HF experts) are adapted with
+    the same parameter objects, routing interface and checkpoint names. Each experts module gets its
+    own index, which every dispatch checks across the EP group (see ``ExpertParallelTransport``): all
+    ranks of a group must run the same MoE calls, so every rank must pass the blocks in the same order.
+    """
+    for module_index, block in enumerate(moe_blocks):
+        block.experts = NativeMoEExperts.from_experts(block.experts, top_k=block.experts.top_k)
+        parallelize_module(
+            module=block.experts,
+            device_mesh=ep_mesh,
+            parallelize_plan=ExpertParallel(module_index, ep_backend_config),
+        )
+
+
+def expert_shard_placement_fn(
+    experts_modules: Iterable[nn.Module], moe_mesh: DeviceMesh
+) -> "Callable[[nn.Parameter], ShardPlacementResult | None]":
+    """Per-parameter FSDP placement that puts the given experts on the expert-FSDP mesh.
+
+    Expert parallelism already shards each stacked expert weight on dim 0 (experts) over
+    the EP mesh; FSDP shards its dim 2 (input features: experts are stored output-first,
+    ``gate_up_proj [E,2I,D]`` / ``down_proj [E,D,I]``) over ``moe_mesh["dp_shard"]``. Dim 2,
+    not dim 1, keeps each ``gate_up_proj`` slice's gate and up rows together, which the
+    split gate/up optimizer path needs. With an expert replicate axis (``moe_mesh["dp_replicate"]``)
+    the experts are HSDP: sharded within each replica and gradient all-reduced across replicas. Every
+    other parameter returns ``None``, i.e. ``fully_shard``'s default mesh and ``Shard(0)``.
+    """
+    # Imported here, not at module level: per-param FSDP meshes are torch >= 2.12 and not
+    # re-exported publicly, while this module must stay importable on older torch builds
+    # (e.g. the posttrain adapter environment) that never enable expert parallelism.
+    from torch.distributed.fsdp._fully_shard._fsdp_common import FSDPMeshInfo, HSDPMeshInfo, ShardPlacementResult
+
+    expert_params = {param for experts in experts_modules for param in experts.parameters()}
+    # FSDP rejects a ``Shard(2)`` whose dimension the expert-FSDP group does not divide, deep inside
+    # ``fully_shard``; name the constraint here instead (e.g. 24 ranks at EP4 leave a 6-rank group, which
+    # divides neither H=4096 nor I=1536).
+    expert_fsdp_size = moe_mesh["dp_shard"].size()
+    for param in expert_params:
+        if param.ndim == 3 and param.shape[2] % expert_fsdp_size != 0:
+            raise ValueError(
+                f"Expert FSDP shards dim 2 of each stacked expert weight over the {expert_fsdp_size}-rank expert-FSDP "
+                f"group (expert_data_parallel_shard_degree), which must divide it: a weight of shape "
+                f"{tuple(param.shape)} has {param.shape[2]} there. Choose expert parallel and expert data parallel "
+                f"degrees that leave a group size dividing the hidden size and the expert intermediate size."
+            )
+    if "dp_replicate" in (moe_mesh.mesh_dim_names or ()):
+        expert_mesh_info: FSDPMeshInfo = HSDPMeshInfo(
+            mesh=moe_mesh["dp_replicate", "dp_shard"], shard_mesh_dim=1, replicate_mesh_dim=0
+        )
+    else:
+        expert_mesh_info = FSDPMeshInfo(mesh=moe_mesh["dp_shard"], shard_mesh_dim=0)
+
+    def shard_placement_fn(param: nn.Parameter) -> ShardPlacementResult | None:
+        if param in expert_params:
+            return ShardPlacementResult(placement=Shard(2), mesh_info=expert_mesh_info)
+        return None
+
+    return shard_placement_fn
+
+
+def average_expert_gradients_over_world(unit: nn.Module, world_size: int) -> None:
+    """Make the FSDP ``unit`` holding expert-parallel experts average their gradients over the whole world.
+
+    Dispatch already sums expert gradients over EP ranks. Average them over the full world rather
+    than only over the smaller expert-FSDP group (which would scale them by ep). The factor applies to
+    every param group of the unit; a dense group that averages over the whole world by default keeps
+    its average.
+    """
+    unit.set_gradient_divide_factor(world_size)  # pyright: ignore[reportAttributeAccessIssue]
+    # A factor that differs from a group's reduce-scatter size makes FSDP reduce with PREMUL_SUM,
+    # which returns zeros for bf16 on torch 2.13 (nv26.06): those gradients are lost under a
+    # bf16 reduce dtype. Groups that reduce-scatter therefore sum and divide afterwards. A
+    # one-rank shard group (e.g. the experts with ep == world_size) only copies its gradient and
+    # divides it by the factor there, so forcing SUM on it would divide a second time.
+    for param_group in unit._get_fsdp_state()._fsdp_param_groups:  # pyright: ignore[reportAttributeAccessIssue]
+        one_rank = param_group.mesh_info.shard_mesh_size == 1
+        # FSDP reduces in reduce_dtype, else in the gradients' dtype: the compute dtype, else the
+        # parameters' own. A group without trainable parameters reduces nothing.
+        trainable = [p.sharded_param for p in param_group.fsdp_params if p.sharded_param.requires_grad]
+        policy = param_group.mp_policy
+        reduce_dtype = policy.reduce_dtype or policy.param_dtype or trainable[0].dtype if trainable else None
+        # Other dtypes (fp16) always get FSDP's overflow pre/post scaling, whose product is the
+        # factor; a one-rank group also divides its copy by the factor, so it would divide twice.
+        if one_rank and reduce_dtype not in (None, torch.float32, torch.bfloat16):
+            raise ValueError(
+                f"Expert parallelism does not support FSDP gradient reduction in {reduce_dtype} on "
+                "one-rank shard groups (e.g. ep == world_size, or dp_shard == 1): FSDP would divide "
+                "their gradients by the world size twice. Reduce in float32 or bfloat16."
+            )
+        param_group.force_sum_reduction_for_comms = not one_rank
+
+
+class ExpertParallelRegionCompiler:
+    """Compiles decoder layers whose MoE experts run expert-parallel, one region at a time.
+
+    Under EP a MoE layer cannot be compiled whole: the EP transport's dispatch and combine are not
+    traceable (https://github.com/pytorch/torchtitan/issues/1940). Around them, a MoE block names the
+    functions it calls before and after its experts in ``_ep_compiled_regions`` (attributes holding
+    plain functions that take the block first, e.g. its routing), and each compiles as its own
+    region. The local experts between dispatch and combine (``ep_backends.local_experts``: local
+    weight slices, grouped GEMMs, SwiGLU and, where the transport hands them over, the row scores)
+    compile as one more region inside the transport. Every other child of the layer (attention,
+    RMSNorm, also when held in a ``ModuleDict`` or ``ModuleList``) compiles its forward in place;
+    the rest of the layer runs eagerly.
+
+    All regions compile with ``fullgraph=True``, so a graph break fails instead of running eagerly.
+    The forwards compile in place rather than behind ``OptimizedModule`` wrappers, so every parameter
+    keeps its name and the optimizers' name patterns select the same parameters with and without EP.
+    Each region compiles from the original function, so applying this again does not nest compiles,
+    and every layer shares one compiled callable per function.
+    """
+
+    def __init__(self, *, dynamic: bool, options: dict[str, Any] | None = None) -> None:
+        # PyTorch 2.12 fullgraph tracing captures scalar outputs without changing global Dynamo config.
+        # The token count of every EP region changes from call to call, also where the rest of the model
+        # compiles static (``dynamic=False``, e.g. AR inference, whose CUDA graphs EP disables): there
+        # automatic dynamic shapes (``None``) recompile once on a new count and then keep the count
+        # symbolic, instead of recompiling for every count until the Dynamo limit.
+        self._compile_kwargs: dict[str, Any] = dict(fullgraph=True, dynamic=True if dynamic else None, options=options)
+        self._compiled: dict[Callable[..., Any], Callable[..., Any]] = {}
+        self._local_experts = mark_routed_rows_unbacked(self.compile(local_experts))
+        # Sync-free HybridEP's SiLU experts on the static-capacity buffer: the same region, stopping SwiGLU
+        # at the routed rows.
+        self._static_capacity_experts = self.compile(static_capacity_experts)
+
+    def compile(self, fn: Callable[..., Any]) -> Callable[..., Any]:
+        """The compiled form of ``fn``, compiled once from the original function (also when ``fn`` is compiled)."""
+        fn = getattr(fn, "_ep_region_original", fn)
+        if fn not in self._compiled:
+            compiled = torch.compile(fn, **self._compile_kwargs)
+            compiled._ep_region_original = fn  # pyright: ignore[reportFunctionMemberAccess]
+            self._compiled[fn] = compiled
+        return self._compiled[fn]
+
+    def compile_layer(self, layer: nn.Module) -> None:
+        """Compile ``layer``'s MoE regions and its other children's forwards in place."""
+        for child in layer.children():
+            if isinstance(child, nn.ModuleDict | nn.ModuleList):
+                # A container is never called; the layer calls the modules it holds (e.g. a
+                # per-pass attention ``ModuleDict``), so those compile.
+                self.compile_layer(child)
+                continue
+            regions: tuple[str, ...] | None = getattr(child, "_ep_compiled_regions", None)
+            if regions is None:
+                # The forward is compiled unbound and bound as a method: ``copy.deepcopy`` rebinds a
+                # method to the copied module, whereas a compiled bound method would keep calling the
+                # original module, and so its parameters, from every copy. ``nn.Module.compile`` would
+                # compile ``_call_impl``, a frame Dynamo skips under selective activation checkpointing's
+                # dispatch mode; a bound forward compiles like the regions. A forward patched onto the
+                # instance is the one compiled.
+                forward = child.__dict__.get("forward")
+                function = forward.__func__ if isinstance(forward, types.MethodType) else type(child).forward
+                child.forward = types.MethodType(self.compile(function), child)
+                continue
+            for name in regions:
+                setattr(child, name, self.compile(getattr(child, name)))
+            experts = child.experts
+            # The expert GEMMs are traced inside the local-experts region, not compiled on their own.
+            experts._run_experts = _run_experts_grouped_mm
+            if isinstance(experts, ExpertParallelExperts):
+                transport = experts.transport
+                # Split EP transports: all_to_all and HybridEP. MoK fuses the whole expert call.
+                if hasattr(transport, "local_experts_fn"):
+                    transport.local_experts_fn = self._local_experts
+                if hasattr(transport, "static_capacity_experts_fn"):
+                    # HybridEP, whose sync-free dispatch hands the experts a static-capacity buffer.
+                    transport.static_capacity_experts_fn = self._static_capacity_experts

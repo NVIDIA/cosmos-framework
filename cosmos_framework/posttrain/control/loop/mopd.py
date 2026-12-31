@@ -17,7 +17,8 @@ failed; the round then checks that every teacher is off the cards before the pol
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 from cosmos_framework.posttrain.algorithm.mopd.routing import TeacherRouter
@@ -25,6 +26,7 @@ from cosmos_framework.posttrain.utils.entry import resolve_all, resolve_identica
 from cosmos_framework.posttrain.workers.worker_group import CollectiveHandle, release_result_handles
 
 if TYPE_CHECKING:
+    from cosmos_framework.posttrain.workers.teacher_dispatcher import TeacherDispatcher
     from cosmos_framework.posttrain.workers.teacher_pipeline import TeacherStep
 
 
@@ -59,6 +61,7 @@ class TeacherPool:
         self._stream_report = False
         self._last_batch_stats: dict[str, float | int] | None = None
         self._teachers = tuple(teachers)
+        self._dispatcher: TeacherDispatcher | None = None
         self.partitioned = partitioned
         # Read by `grpo.loop`: the engine must release the cards before the first teacher's turn.
         self.shares_rollout_devices = shared_devices
@@ -67,12 +70,26 @@ class TeacherPool:
     def supports_overlap(self) -> bool:
         return self._router is not None
 
+    @contextmanager
+    def dispatching(self) -> Iterator[None]:
+        """Share physical scoring lanes during a bounded-async run only."""
+        from cosmos_framework.posttrain.workers.teacher_dispatcher import TeacherDispatcher
+
+        if not self.supports_overlap or self._active or self._dispatcher is not None:
+            raise RuntimeError("async scoring requires an idle independent teacher pool")
+        dispatcher = self._dispatcher = TeacherDispatcher(self._teachers)
+        try:
+            yield
+        finally:
+            self._dispatcher = None
+            dispatcher.close()
+
     def step(self, version: int, *, capacity: int, allow_discard: bool = False) -> TeacherStep:
-        """One synchronous draw. Capacity is the launcher's upper bound on ready submissions."""
+        """One logical batch. In async mode version names its intended training update."""
         if self._router is None or self._active:
             raise RuntimeError("an idle independent teacher pool is required for streaming scores")
         if type(capacity) is not int or capacity < 1 or type(version) is not int or version < 0:
-            raise ValueError("teacher step requires a positive collection budget and a committed version")
+            raise ValueError("teacher step requires a positive collection budget and a nonnegative version")
         from cosmos_framework.posttrain.workers.teacher_pipeline import TeacherStep
 
         self._last_batch_stats = None
@@ -83,9 +100,10 @@ class TeacherPool:
             version,
             capacity=capacity,
             allow_discard=allow_discard,
-            publish=self._complete,
+            publish=self._complete if self._dispatcher is None else None,
+            dispatcher=self._dispatcher,
         )
-        self._active = True
+        self._active = self._dispatcher is None
         return step
 
     def _complete(self, reports: dict[str, dict[str, float | int]] | None) -> None:
@@ -94,7 +112,7 @@ class TeacherPool:
 
     def score(self, scored: Any) -> Any:
         """Return one scored batch; a failed parallel turn never exposes a partial result."""
-        if self._active:
+        if self._active or self._dispatcher is not None:
             raise RuntimeError("cannot start whole-batch scoring during a streaming teacher step")
         self._stream_report = False
         if self._router is not None and len(self._teachers) > 1:
@@ -132,6 +150,10 @@ class TeacherPool:
             resident = [tid for tid, group in self._teachers if not all(resolve_all(group.offloaded()))]
             if resident:
                 raise RuntimeError(f"teachers {resident} still hold the shared cards before serving starts")
+
+    def step_stats(self, step: TeacherStep) -> dict[str, float | int]:
+        """Consume just this async batch's reports, even when later batches finished first."""
+        return self._metrics(step.take_reports())
 
     def batch_stats(self) -> dict[str, float | int]:
         """Consume every teacher's report, keyed ``train/mopd_teacher/<id>/<metric>``."""

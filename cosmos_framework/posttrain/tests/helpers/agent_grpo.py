@@ -50,6 +50,14 @@ class ToyPolicy(torch.nn.Module):
         )  # [L,H]
         return self.head(hidden)  # [L,V]
 
+    def batch_logits(self, batch: dict) -> torch.Tensor:
+        """Evaluate each logical document independently, retaining global predictor offsets."""
+        ids = batch["input_ids"][0]  # [T]
+        lengths = batch.get("sequence_lengths")
+        if lengths is None:
+            return self.full_logits(ids)
+        return torch.cat([self.full_logits(part) for part in ids.split(lengths)])  # [T,V]
+
     def prepare_policy_batch(self, batch: dict) -> dict:
         device = next(self.parameters()).device
         return {
@@ -60,7 +68,7 @@ class ToyPolicy(torch.nn.Module):
 
     def forward_policy_batch(self, batch: dict) -> SimpleNamespace:
         self.calls.append(tuple(batch["input_ids"].shape))
-        logits = self.full_logits(batch["input_ids"][0])[batch["logits_to_keep"]]  # [K,V]
+        logits = self.batch_logits(batch)[batch["logits_to_keep"]]  # [K,V]
         return SimpleNamespace(logits=logits[None])
 
 
@@ -92,7 +100,7 @@ class ContextParallelToyPolicy(ToyPolicy):
 
         ids, kept = batch["input_ids"][0], batch["logits_to_keep"]  # [L], [K]
         self.calls.append(tuple(batch["input_ids"].shape))
-        logits = self.full_logits(ids)[kept] / temperature  # [K,V]
+        logits = self.batch_logits(batch)[kept] / temperature  # [K,V]
         values = logits.log_softmax(-1).gather(1, targets[0][:, None]).squeeze(1)  # [K]
         if self.group is None:
             return values[None]

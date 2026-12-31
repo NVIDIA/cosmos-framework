@@ -267,19 +267,191 @@ def test_routed_weight_peer_negotiates_only_identical_tp_slices(
     monkeypatch: pytest.MonkeyPatch, same_tp_rank: bool
 ) -> None:
     from cosmos_framework.posttrain.comm.weight_shards import WeightShardPlan
-    from cosmos_framework.posttrain.workers.ray import RoutedWeightPeerClient
+    from cosmos_framework.posttrain.workers.ray import WEIGHT_NEGOTIATE_FANOUT_TIMEOUT_S, RoutedWeightPeerClient
 
     calls: list = []
     refs: list = []
+    seen_timeouts: list[float] = []
     targets = (((0, 0), _FakeWeightHost(calls, refs)), ((1, 0), _FakeWeightHost(calls, refs)))
     plans = [
         WeightShardPlan({"weight": {"parts": [{"ops": [["narrow", [0, start, 2], []]]}]}})
         for start in (0, 0 if same_tp_rank else 2)
     ]
-    monkeypatch.setattr(ray, "wait", lambda values, **kwargs: (list(values), []))
-    monkeypatch.setattr(ray, "get", lambda ref: plans[refs.index(ref)])
+
+    def wait(values: list, **kwargs: object) -> tuple[list, list]:
+        seen_timeouts.append(kwargs["timeout"])  # type: ignore[arg-type]
+        return list(values), []
+
+    monkeypatch.setattr(ray, "wait", wait)
+    monkeypatch.setattr(ray, "get", lambda ref: plans[refs.index(ref) % len(plans)])
     result = RoutedWeightPeerClient(targets, "rollout").negotiate_weight_shards([])
     assert result == (plans[0] if same_tp_rank else None)
+    assert seen_timeouts == [WEIGHT_NEGOTIATE_FANOUT_TIMEOUT_S]
+
+    # Explicit serving-derived setup_timeout > 900s reaches negotiate_weight_shards, set_bucket_plan,
+    # the final bucket's apply_bucket (which runs _coverage_check -> _finish_weight_update -> command("finish")),
+    # native_finish_weight_update, and mark_weight_version_ready, while non-final apply_bucket keeps
+    # WEIGHT_FANOUT_TIMEOUT_S even when overlapped via call_async.
+    from cosmos_framework.posttrain.workers.ray import WEIGHT_FANOUT_TIMEOUT_S, WEIGHT_SETUP_FANOUT_METHODS
+
+    assert "finish" not in WEIGHT_SETUP_FANOUT_METHODS
+    seen_timeouts.clear()
+    refs.clear()
+    calls.clear()
+    custom = RoutedWeightPeerClient(targets, "rollout", setup_timeout=1440.0)
+    custom.negotiate_weight_shards([])
+    custom.set_bucket_plan([{"w0": (2, 2)}, {"w1": (2, 2)}], version=0)
+    f0 = custom.call_async("apply_bucket", None, 0)
+    f1 = custom.call_async("apply_bucket", None, 1)
+    f0.result()
+    f1.result()
+    custom.native_finish_weight_update()
+    custom.mark_weight_version_ready(0)
+    assert seen_timeouts == [1440.0, 1440.0, WEIGHT_FANOUT_TIMEOUT_S, 1440.0, 1440.0, 1440.0]
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize(
+    ("policy_shape", "rollout_shape", "expect_sharded"),
+    [
+        ((1, 8), (2, 8), True),  # P % K == 0: every policy actor fans out to one TP rank across replicas.
+        ((1, 12), (1, 8), True),  # P >= R * K (P % K != 0): 8 single-target actors + 4 idle actors.
+        ((1, 4), (1, 8), False),  # P < R * K and P % K != 0: mixed TP ranks fall back to full tensors.
+    ],
+    ids=["p_mod_k_fanout", "p_ge_cells_single_and_idle", "mixed_tp_full_fallback"],
+)
+def test_routed_weight_peer_real_shard_negotiation_layout(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    policy_shape: tuple[int, int],
+    rollout_shape: tuple[int, int],
+    expect_sharded: bool,
+) -> None:
+    """Real push_stream_to_peer shard negotiation over full_tensor_actor_targets routes."""
+    import logging
+
+    from cosmos_framework.posttrain.comm.transfer.movers import CopyMover
+    from cosmos_framework.posttrain.comm.weight_pairing import full_tensor_actor_targets
+    from cosmos_framework.posttrain.comm.weight_shards import WeightShardPlan
+    from cosmos_framework.posttrain.comm.weight_transfer import WeightSync, WeightTargetSet, push_stream_to_peer
+    from cosmos_framework.posttrain.workers.ray import WEIGHT_FANOUT_TIMEOUT_S, RoutedWeightPeerClient
+
+    _, tp_size = rollout_shape
+    model = torch.nn.Module()
+    model.register_parameter("w0", torch.nn.Parameter(torch.arange(tp_size * 2 * 4, dtype=torch.float32).view(-1, 4)))
+    model.register_parameter(
+        "w1", torch.nn.Parameter(torch.arange(100, 100 + tp_size * 2 * 4, dtype=torch.float32).view(-1, 4))
+    )
+    bucket_bytes = model.w0.numel() * model.w0.element_size()
+
+    def _plan_for_tp(tp_rank: int) -> WeightShardPlan:
+        return WeightShardPlan(
+            {
+                name: {
+                    "shape": [tp_size * 2, 4],
+                    "dtype": "torch.float32",
+                    "parts": [{"ops": [["narrow", [0, tp_rank * 2, 2], []]], "shape": [2, 4]}],
+                }
+                for name in ("w0", "w1")
+            }
+        )
+
+    class _RolloutActor:
+        def __init__(self, tp_rank: int) -> None:
+            self.tp_rank = tp_rank
+            self.applied: list[tuple[int, Any]] = []
+            self.stamped: list[int] = []
+
+        def negotiate_weight_shards(self, _plan: object, _full_sources: tuple[str, ...] = ()) -> WeightShardPlan:
+            return _plan_for_tp(self.tp_rank)
+
+        def set_bucket_plan(self, _plan: object, version: int = 0) -> None:
+            self.version = version
+
+        def check_plan_coverage(self) -> None:
+            return None
+
+        def apply_bucket(self, payload: Any, i: int) -> None:
+            self.applied.append((i, payload))
+
+        def mark_weight_version_ready(self, version: int) -> None:
+            self.stamped.append(version)
+
+    class _DispatchHost:
+        def __init__(self, actor: _RolloutActor) -> None:
+            self._actor = actor
+            self.invoke = SimpleNamespace(remote=self._remote)
+
+        def _remote(self, _wg: str, method: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> object:
+            ref = object()
+            ref_results[ref] = getattr(self._actor, method)(*args, **kwargs)
+            return ref
+
+    ref_results: dict[object, Any] = {}
+    seen_timeouts: list[float] = []
+
+    def fake_wait(values: list[object], **kwargs: Any) -> tuple[list[object], list[object]]:
+        seen_timeouts.append(float(kwargs["timeout"]))
+        return list(values), []
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.distributed.weight_transfer.sharded_rdt_common",
+        SimpleNamespace(ALLOWED_OPS={"narrow"}),
+    )
+    monkeypatch.setattr(ray, "wait", fake_wait)
+    monkeypatch.setattr(ray, "get", lambda ref: ref_results[ref])
+
+    routes = full_tensor_actor_targets(policy_shape, rollout_shape)
+    actors = {
+        (rep, tp_rank): _RolloutActor(tp_rank) for rep in range(rollout_shape[0]) for tp_rank in range(rollout_shape[1])
+    }
+    producer = SimpleNamespace(model=model, publication_version=lambda: 3)
+    expected_layout = "tp_shards" if expect_sharded else "full"
+
+    with caplog.at_level(logging.INFO, logger="cosmos_framework.posttrain.comm.weight_transfer"):
+        for dests in routes.values():
+            caplog.clear()
+            seen_timeouts.clear()
+            backend = WeightSync(CopyMover(), bucket_bytes=bucket_bytes, tp_shards=True)
+            if not dests:
+                peer: Any = WeightTargetSet(())
+            elif len(dests) == 1:
+                peer = actors[dests[0]]
+            else:
+                peer = RoutedWeightPeerClient(
+                    tuple((cell, _DispatchHost(actors[cell])) for cell in dests),
+                    "rollout",
+                    setup_timeout=1440.0,
+                )
+            push_stream_to_peer(producer, peer, backend)
+            if not dests:
+                assert backend._negotiated_shard_plan is None
+                continue
+            assert backend.last_push_timing.sharded is expect_sharded
+            assert any(f"Weight publication layout={expected_layout}" in rec.message for rec in caplog.records)
+            for cell in dests:
+                actor = actors[cell]
+                assert actor.stamped == [3] and [idx for idx, _ in actor.applied] == [0, 1]
+                for idx, (param_name, full_tensor) in enumerate((("w0", model.w0), ("w1", model.w1))):
+                    payload = actor.applied[idx][1]
+                    assert payload.sharded is expect_sharded
+                    received = backend.mover.fetch(payload.handle)[param_name]
+                    expected_tensor = (
+                        full_tensor[cell[1] * 2 : (cell[1] + 1) * 2].flatten() if expect_sharded else full_tensor
+                    )
+                    assert torch.equal(received, expected_tensor)
+            if len(dests) >= 2:
+                # negotiate, set_bucket_plan, check_plan_coverage, apply_bucket(0), apply_bucket(1 - final), ready
+                assert seen_timeouts == [
+                    1440.0,
+                    1440.0,
+                    WEIGHT_FANOUT_TIMEOUT_S,
+                    WEIGHT_FANOUT_TIMEOUT_S,
+                    1440.0,
+                    1440.0,
+                ]
 
 
 @pytest.mark.L0

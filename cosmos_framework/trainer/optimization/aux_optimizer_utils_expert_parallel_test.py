@@ -17,6 +17,7 @@ import math
 import os
 from collections.abc import Callable
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -27,8 +28,9 @@ from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor, Shard, distribute_tensor
 
 from cosmos_framework.parallelism.mesh import ParallelDims, fsdp_mesh
-from cosmos_framework.parallelism.strategies.mot import _expert_shard_placement_fn
+from cosmos_framework.parallelism.strategies.expert_parallel import expert_shard_placement_fn
 from cosmos_framework.runtime.launch.process import set_torch_compile_options
+from cosmos_framework.trainer.optimization import aux_optimizer_utils
 from cosmos_framework.trainer.optimization.aux_optimizer_utils import (
     ExpertRowShardSpec,
     create_moe_megabatches,
@@ -84,16 +86,13 @@ def _expert_parallel_params(values: list[torch.Tensor], parallel_dims: ParallelD
     for idx, value in enumerate(values):
         param = nn.Parameter(distribute_tensor(value.clone(), parallel_dims.moe_mesh["ep"], [Shard(0)]))
         module.register_parameter(f"p{idx}", param)
-    # The attributes ``_expert_shard_placement_fn`` reads off a decoder block.
     block = nn.Module()
-    block.mlp = nn.Module()
-    block.mlp.experts = nn.Module()
     block.mlp_moe_gen = nn.Module()
     block.mlp_moe_gen.experts = module
     fully_shard(
         block,
         mesh=fsdp_mesh(parallel_dims),
-        shard_placement_fn=_expert_shard_placement_fn(block, parallel_dims.moe_mesh["dp_shard"]),
+        shard_placement_fn=expert_shard_placement_fn([module], parallel_dims.moe_mesh["dp_shard"]),
         reshard_after_forward=True,
     )
     params = [getattr(module, f"p{idx}") for idx in range(len(values))]
@@ -292,6 +291,38 @@ def _run_dim1_pairs_rejected_case() -> None:
         )
 
 
+def _run_hyperball_norms_batched_case() -> None:
+    """A batch of row-sharded matrices takes its Hyperball norms in one reduction per phase, not one per matrix."""
+    rank, world_size = dist.get_rank(), dist.get_world_size()
+    generator = torch.Generator().manual_seed(8)
+    shape = (2, 4, 2 * world_size)  # [E,M,N]; each rank holds two input features of every matrix
+    full_targets = [torch.randn(shape, generator=generator) for _ in range(2)]  # [E,M,N] each
+    full_orthos = [torch.randn(shape, generator=generator) for _ in range(2)]  # [E,M,N] each
+    actives = [torch.tensor([True, False]), torch.tensor([True, True])]  # [E] each
+    common = dict(
+        wd_factors=torch.tensor([1e-3, 2e-3]),  # [N_mat]
+        neg_adjusted_lrs=torch.tensor([-1e-2, -2e-2]),  # [N_mat]
+        hyperball_radii=torch.stack([target.norm(dim=(-2, -1)) for target in full_targets]),  # [N_mat,E]
+        hyperball_enabled=torch.tensor([True, False]).view(-1, 1, 1, 1),  # [N_mat,1,1,1]: a mixed batch
+        normalize_hyperball_updates=True,
+    )
+    expected = [target.clone() for target in full_targets]  # [E,M,N] each
+    aux_optimizer_utils._apply_stacked_expert_updates(expected, full_orthos, actives, **common)
+
+    def local(x: torch.Tensor) -> torch.Tensor:  # [E,M,N] -> [E,M,2]
+        return x.chunk(world_size, dim=2)[rank].clone()
+
+    targets = [local(target) for target in full_targets]  # [E,M,2] each
+    all_gather = aux_optimizer_utils.funcol.all_gather_tensor
+    with patch.object(aux_optimizer_utils.funcol, "all_gather_tensor", wraps=all_gather) as reductions:
+        aux_optimizer_utils._apply_stacked_expert_updates(
+            targets, [local(ortho) for ortho in full_orthos], actives, **common, norm_group=dist.group.WORLD
+        )
+    assert reductions.call_count == 2  # the update norms, then the retraction norms
+    for target, full in zip(targets, expected, strict=True):
+        torch.testing.assert_close(target, local(full))
+
+
 def _worker(rank: int, world_size: int, init_file: str, cache_root: str) -> None:
     # Ranks hold differently shaped row slices; keep compiled artifacts per rank.
     os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(Path(cache_root) / f"rank{rank}")
@@ -311,6 +342,7 @@ def _worker(rank: int, world_size: int, init_file: str, cache_root: str) -> None
         _run_megabatch_plan_case()
         _run_opt_out_rejects_row_sharding_case()
         _run_dim1_pairs_rejected_case()
+        _run_hyperball_norms_batched_case()
     finally:
         dist.destroy_process_group()
 

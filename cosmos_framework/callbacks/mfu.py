@@ -167,6 +167,9 @@ class MFUCallback(EveryN):
             num_hidden_layers=text_config.num_hidden_layers,
             num_attention_heads=text_config.num_attention_heads,
             num_key_value_heads=text_config.num_key_value_heads,
+            # Same source as ``descriptor_from_model`` in the cost-model estimator: the generator K/V head count read
+            # from the attention layers, ``None`` (the text count) for a model without a separate generator count.
+            gen_num_key_value_heads=getattr(model.net, "num_gen_kv_heads", None),
             head_dim=getattr(text_config, "head_dim", None),
             intermediate_size=text_config.intermediate_size,
             vocab_size=text_config.vocab_size,

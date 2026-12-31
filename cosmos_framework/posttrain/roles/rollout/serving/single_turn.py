@@ -10,8 +10,9 @@ from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Literal, TypeVar
 from uuid import uuid4
 
 import httpx
@@ -42,11 +43,16 @@ from cosmos_framework.posttrain.roles.rollout.serving.sampling import (
 )
 from cosmos_framework.posttrain.roles.rollout.serving.sessions import EvidenceError
 from cosmos_framework.posttrain.roles.rollout.serving.types import (
+    DIRECT_AGENT,
     SINGLE_TURN_ENDPOINT,
     SINGLE_TURN_STREAM_HEADER,
     JsonObject,
 )
-from cosmos_framework.posttrain.roles.rollout.serving.versions import check_weight_version_spans
+from cosmos_framework.posttrain.roles.rollout.serving.versions import (
+    TokenVersionBounds,
+    check_weight_version_spans,
+    span_version_bounds,
+)
 from cosmos_framework.posttrain.roles.rollout.validation import (
     isolated_validation_rng,
     seed_validation_rng,
@@ -55,6 +61,7 @@ from cosmos_framework.posttrain.roles.rollout.validation import (
 )
 from cosmos_framework.posttrain.roles.vllm_request import pretokenize_validation_request, vllm_request_media_identity
 from cosmos_framework.posttrain.schema import ObsBundle, Trajectory
+from cosmos_framework.posttrain.schema.trajectory import is_length_truncated
 
 if TYPE_CHECKING:
     from cosmos_framework.posttrain.data.packer.base import DataPacker
@@ -396,27 +403,96 @@ async def _stream_single_turn(
     return await _await_while_running(execute(), check_running)
 
 
-async def _post_single_turn(
-    http: httpx.AsyncClient,
-    url: str,
-    request: JsonObject,
-    *,
-    token: str,
-    obs_id: str,
-    index: int,
-    check_running: Callable[[], None],
-) -> httpx.Response:
-    """Submit one generation call while polling the shared failure/preemption watch."""
-    response = await _await_while_running(
-        http.post(url, json=request, headers={"Authorization": "Bearer " + token}),
-        check_running,
-    )
-    try:
-        response.raise_for_status()
-    except httpx.HTTPStatusError as error:
-        error.add_note(f"Rollout {obs_id} sibling {index}: {response.text[:1024]}")
-        raise
-    return response
+@dataclass(frozen=True)
+class RecordedDraw:
+    """One non-inline chat request. The caller owns delivery while its session is still open."""
+
+    obs_id: str
+    index: int
+    request: JsonObject
+    purpose: Literal["training", "evaluation"]
+    attempt_id: str
+
+    @classmethod
+    def training(
+        cls,
+        model: str,
+        obs: ObsBundle,
+        *,
+        index: int,
+        attempt_id: str,
+        weight_version: int,
+        sampling: SamplingContract,
+        max_tokens: int,
+        chat_template_kwargs: JsonObject,
+    ) -> RecordedDraw:
+        """Plan just this sibling. The service owns sampling defaults and engine RNG, never a request seed."""
+        if type(weight_version) is not int or weight_version < 0:
+            raise ValueError("recorded training requires a committed weight_version")
+        [(_, _, request)], _, _ = _plan_draw(
+            model,
+            [obs],
+            group=index + 1,
+            sampling={
+                "temperature": sampling.temperature,
+                "max_tokens": max_tokens,
+                "chat_template_kwargs": chat_template_kwargs,
+                "tool_choice": "none",
+            },
+            weight_version=weight_version,
+            chunks=[SampleChunk(obs.id, index, 1, weight_version)],
+            rollout_packer=None,
+            validation=None,
+        )
+        return cls(obs.id, index, request, "training", attempt_id)
+
+    @classmethod
+    def evaluation(
+        cls,
+        model: str,
+        obs: ObsBundle,
+        *,
+        index: int,
+        attempt_id: str,
+        max_tokens: int,
+        chat_template_kwargs: JsonObject,
+    ) -> RecordedDraw:
+        """The proxy applies evaluation sampling, including for held-out draws at a committed version."""
+        request = agent_request(
+            obs, model, {"max_tokens": max_tokens, "chat_template_kwargs": chat_template_kwargs, "tool_choice": "none"}
+        )
+        return cls(obs.id, index, request, "evaluation", attempt_id)
+
+    @property
+    def metadata(self) -> JsonObject:
+        return {
+            "agent": DIRECT_AGENT,
+            "purpose": self.purpose,
+            "task_id": self.obs_id,
+            "sample_index": self.index,
+            "attempt_id": self.attempt_id,
+        }
+
+    async def post(
+        self,
+        http: httpx.AsyncClient,
+        url: str,
+        *,
+        token: str,
+        check_running: Callable[[], None],
+    ) -> httpx.Response:
+        """Submit one generation call while polling the shared failure/preemption watch."""
+        response = await _await_while_running(
+            http.post(url, json=self.request, headers={"Authorization": "Bearer " + token}),
+            check_running,
+        )
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as error:
+            error.add_note(f"Rollout {self.obs_id} sibling {self.index}: {response.text[:1024]}")
+            raise
+        check_running()
+        return response
 
 
 async def _materialize_single_turn(
@@ -465,6 +541,23 @@ def encode_single_turn_prompt(
     )
     videos = tuple(identity["multi_modal_uuids"].get("video", ()))
     return encode_packed_prompt(shaped), videos
+
+
+def row_versions(
+    row: Trajectory, *, mask_truncated_completions: bool
+) -> tuple[tuple[int, int] | None, TokenVersionBounds | None]:
+    """A scored single-turn row's sampled bounds (``None`` without versioned spans) and the bounds of the tokens its
+    loss trains: the completion after the reward stage's ignored prefix (the packer's mask), none at all for an empty
+    completion or, under ``rl.mask_truncated_completions``, one the engine cut at its token budget."""
+    transition = row.transitions[0]
+    spans = transition.policy_info.get("weight_version_spans") or []
+    versions = [span["weight_version"] for span in spans if type(span.get("weight_version")) is int]
+    sampled = (min(versions), max(versions)) if versions else None
+    if mask_truncated_completions and is_length_truncated(transition.policy_info):
+        return sampled, None
+    completion = spans[-1]["end"] if spans else 0
+    ignored = int(transition.algo_extra.get("n_ignore_prefix_tokens", 0))
+    return sampled, span_version_bounds(spans, [(ignored, completion)])
 
 
 def sample_version_bounds(sample: JsonObject) -> tuple[int | None, int | None]:
@@ -657,24 +750,11 @@ def generate_single_turn(
                                 check_running()
                                 on_response(row)
                             return row
-                        metadata = {
-                            "agent": "direct-generate",
-                            "purpose": "training" if training else "evaluation",
-                            "task_id": obs.id,
-                            "sample_index": index,
-                            "attempt_id": uuid4().hex,
-                        }
-                        async with client.single_turn_session(metadata, inline=False) as (session_id, token):
-                            await _post_single_turn(
-                                http,
-                                generate_url,
-                                request,
-                                token=token,
-                                obs_id=obs.id,
-                                index=index,
-                                check_running=check_running,
-                            )
-                            check_running()
+                        draw = RecordedDraw(
+                            obs.id, index, request, "training" if training else "evaluation", uuid4().hex
+                        )
+                        async with client.single_turn_session(draw.metadata, inline=False) as (session_id, token):
+                            await draw.post(http, generate_url, token=token, check_running=check_running)
                             return await _materialize_single_turn(
                                 client,
                                 obs,

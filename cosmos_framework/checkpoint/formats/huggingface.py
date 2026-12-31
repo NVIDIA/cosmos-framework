@@ -60,6 +60,7 @@ from safetensors.torch import load as load_safetensors
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, distribute_tensor
 
+from cosmos_framework.checkpoint.dcp import TEXT_VALUE_SCALE_PREFIX, validate_text_value_scale_keys
 from cosmos_framework.checkpoint.formats.hf_vlm_rules import is_moe_vlm, tensor_names_to_skip_for
 from cosmos_framework.checkpoint.replicated import load_on_rank_zero
 from cosmos_framework.configs.core.flags import INTERNAL
@@ -252,25 +253,31 @@ def _looks_like_hf_repo_id(checkpoint_path: str) -> bool:
     return re.fullmatch(r"[\w.-]+/[\w.-]+", checkpoint_path) is not None
 
 
-def download_hf_safetensors_snapshot(checkpoint_path: str) -> str:
-    """Download safetensors from Hugging Face Hub and return the local snapshot path."""
+def download_hf_safetensors_snapshot(
+    checkpoint_path: str, *, with_root_config: bool = False, revision: str | None = None
+) -> str:
+    """Download safetensors and optionally their root config from the same Hub snapshot."""
     from huggingface_hub import snapshot_download
 
     from cosmos_framework.utils.checkpoint_db import CheckpointConfig
 
     repo_id = checkpoint_path.removeprefix(_HF_URI_PREFIX).rstrip("/")
-    registered = CheckpointConfig.maybe_from_uri(f"s3://bucket/cosmos3/pretrained/huggingface/{repo_id}")
-    revision = registered.hf.revision if registered is not None and registered.hf.repository == repo_id else None
+    if revision is None:
+        registered = CheckpointConfig.maybe_from_uri(f"s3://bucket/cosmos3/pretrained/huggingface/{repo_id}")
+        revision = registered.hf.revision if registered is not None and registered.hf.repository == repo_id else None
     hf_home = os.environ.get("HF_HOME")
     cache_dir = os.path.join(hf_home, "hub") if hf_home else None
     token = os.environ.get("HF_TOKEN")
     log.info(f"Resolving Hugging Face checkpoint: {repo_id}", rank0_only=False)
+    patterns = ["*.safetensors", "*.safetensors.index.json"]
+    if with_root_config:
+        patterns.append("config.json")
     local_path = snapshot_download(
         repo_id=repo_id,
         **({"revision": revision} if revision is not None else {}),
         token=token,
         cache_dir=cache_dir,
-        allow_patterns=["*.safetensors", "*.safetensors.index.json"],
+        allow_patterns=patterns,
     )
     log.info(f"Resolved Hugging Face checkpoint {repo_id} to {local_path}", rank0_only=False)
     return local_path
@@ -284,6 +291,31 @@ def is_hf_checkpoint_candidate(checkpoint_path: str) -> bool:
 # Former private names, still used by the loaders below.
 _download_hf_checkpoint = download_hf_safetensors_snapshot
 _is_hf_checkpoint_candidate = is_hf_checkpoint_candidate
+
+
+def _download_pinned_hf_snapshot(checkpoint_path: str, *, with_root_config: bool) -> str:
+    """Resolve the ref on global rank zero, then use that commit in every rank's local Hub cache."""
+    # snapshot_download returns .../snapshots/<commit> even on an offline cache hit.
+    snapshot = load_on_rank_zero(lambda: _download_hf_checkpoint(checkpoint_path, with_root_config=with_root_config))
+    commit = Path(snapshot).name
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError(f"Expected a Hub snapshot pinned to a commit, got {snapshot!r}")
+
+    # Report a failed cache lookup to all peers before any shard group starts reading metadata.
+    error = None
+    if dist.get_rank() != 0:
+        try:
+            snapshot = _download_hf_checkpoint(checkpoint_path, with_root_config=with_root_config, revision=commit)
+            if Path(snapshot).name != commit:
+                raise ValueError(f"Resolved unexpected snapshot {snapshot!r}")
+        except Exception as exc:
+            error = f"Rank {dist.get_rank()} failed to load {checkpoint_path!r} at {commit}: {exc}"
+    errors: list[str | None] = [None] * dist.get_world_size()
+    dist.all_gather_object(errors, error)
+    for failure in errors:
+        if failure is not None:
+            raise RuntimeError(failure)
+    return snapshot
 
 
 def _make_backend_args(checkpoint_path: str, credential_path: str | None) -> dict[str, str | None] | None:
@@ -311,6 +343,26 @@ def _list_safetensors_files(
     )
 
 
+_ROOT_INDEX_FILENAME = "model.safetensors.index.json"
+
+
+def _flat_weight_map(text: str, root: str) -> dict[str, str]:
+    """A present index must map tensor names to files inside the checkpoint root."""
+    try:
+        index = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Invalid {_ROOT_INDEX_FILENAME} in {root!r}: {error}") from error
+    weights = index.get("weight_map") if isinstance(index, dict) else None
+    if not isinstance(weights, dict) or not weights:
+        raise ValueError(f"Missing or empty weight_map in {_ROOT_INDEX_FILENAME} of {root!r}")
+    for name, file in weights.items():
+        path = Path(file) if isinstance(file, str) else None
+        if path is None or not path.parts or path.is_absolute() or ".." in path.parts or "\\" in file or "://" in file:
+            raise ValueError(f"Invalid shard {file!r} for {name!r} in {_ROOT_INDEX_FILENAME} of {root!r}")
+        weights[name] = str(path)
+    return weights
+
+
 # ── Indexed-snapshot support (nvidia/Cosmos3-Edge layout) ────────────────────
 #
 # The nvidia/Cosmos3-Edge repo ships no top-level *.safetensors; a root
@@ -318,8 +370,6 @@ def _list_safetensors_files(
 # shard files that also carry DiT-generation tensors absent from the index.
 # Only the indexed keys are read (remapped to canonical model keys); everything
 # else in those shard files is left untouched.
-
-_ROOT_INDEX_FILENAME = "model.safetensors.index.json"
 
 # Known-good sha256 of ``vision_encoder/model.safetensors`` (be935d6) — see
 # :func:`_verify_edge_vision_shard_hash` for why loading must be pinned to it.
@@ -646,6 +696,8 @@ class MultiRankCheckpointLoader:
         self.replica_group: dist.ProcessGroup | None = (
             dp_replicate_mesh.get_group() if dp_replicate_mesh is not None else None
         )
+        self.tensor_shards: dict[str, list[str]] | None = None
+        self.weight_map: dict[str, str] | None = None
         if dp_shard_mesh is None:
             self.group = None
             self.rank = 0
@@ -661,6 +713,8 @@ class MultiRankCheckpointLoader:
         credential_path: str | None,
         loading_device: torch.device,
         index: _IndexedSnapshot | None = None,
+        validate_config: Callable[[Any], None] | None = None,
+        strict_flat_export: bool = False,
     ) -> tuple[
         dict[str, torch.Tensor],
         dict[str, tuple[list, int]],
@@ -685,6 +739,8 @@ class MultiRankCheckpointLoader:
                 read time, BEFORE the cross-rank name gather, so all ranks
                 collectivize on canonical names.  ``None`` (the default)
                 preserves the existing behavior exactly.
+            validate_config: Check the resolved checkpoint's root config, if present, before reading shards.
+            strict_flat_export: Retain all source shards per tensor and read the optional root index.
 
         Returns:
             Tuple of (rank_tensors, rank_tensor_metadata, weights_of_ckpt_names):
@@ -722,6 +778,7 @@ class MultiRankCheckpointLoader:
         if not safetensors_files:
             if _is_hf_checkpoint_candidate(checkpoint_path):
                 original_checkpoint_path = checkpoint_path
+                with_root_config = validate_config is not None
                 # Multi-rank: serialize the actual download through global rank 0
                 # so we don't race on the shared HF cache. snapshot_download's
                 # per-blob locks are unreliable on NFS/lustre under concurrent
@@ -735,20 +792,24 @@ class MultiRankCheckpointLoader:
                 # _download_hf_checkpoint() on non-zero ranks therefore hits the
                 # populated cache and just resolves the local snapshot path
                 # (snapshot_download is idempotent on cache hits — no re-download,
-                # no network). Two barriers total:
+                # no network). Strict exports synchronize by broadcasting the resolved
+                # snapshot and gathering peer lookup errors. Other loads use two barriers:
                 #   1. After rank 0's actual download — others wait so they see
                 #      a complete cache before resolving.
                 #   2. After non-zero ranks' cache-hit path resolution — keeps
                 #      ranks aligned before subsequent collective ops below.
-                if dist.is_initialized() and dist.get_world_size() > 1:
+                distributed = dist.is_initialized() and dist.get_world_size() > 1
+                if distributed and strict_flat_export:
+                    checkpoint_path = _download_pinned_hf_snapshot(checkpoint_path, with_root_config=with_root_config)
+                elif distributed:
                     if dist.get_rank() == 0:
-                        checkpoint_path = _download_hf_checkpoint(checkpoint_path)
+                        checkpoint_path = _download_hf_checkpoint(checkpoint_path, with_root_config=with_root_config)
                     dist.barrier()
                     if dist.get_rank() != 0:
-                        checkpoint_path = _download_hf_checkpoint(checkpoint_path)
+                        checkpoint_path = _download_hf_checkpoint(checkpoint_path, with_root_config=with_root_config)
                     dist.barrier()
                 else:
-                    checkpoint_path = _download_hf_checkpoint(checkpoint_path)
+                    checkpoint_path = _download_hf_checkpoint(checkpoint_path, with_root_config=with_root_config)
                 backend_args = None
                 log.info(
                     "No local/S3 safetensors found; falling back to Hugging Face checkpoint "
@@ -765,6 +826,29 @@ class MultiRankCheckpointLoader:
 
         if not safetensors_files:
             raise FileNotFoundError(f"No .safetensors files found in checkpoint path: {checkpoint_path}")
+
+        # Read from the same resolved root as the shards. All shard ranks check the same metadata.
+        def root_text(filename: str) -> str | None:
+            def read() -> str | None:
+                path = easy_io.join_path(checkpoint_path, filename, backend_args=backend_args)
+                if not easy_io.exists(path, backend_args=backend_args):
+                    return None
+                return easy_io.get_text(path, backend_args=backend_args)
+
+            return load_on_rank_zero(read, group=self.group) if self.world_size > 1 else read()
+
+        if validate_config is not None:
+            config = root_text("config.json")
+            if config is not None:
+                validate_config(json.loads(config))
+
+        self.tensor_shards = {} if strict_flat_export else None
+        index_text = root_text(_ROOT_INDEX_FILENAME) if strict_flat_export else None
+        self.weight_map = _flat_weight_map(index_text, checkpoint_path) if index_text is not None else None
+
+        # Each cache can list the same shards in a different order. Rank assignment uses the list index.
+        if strict_flat_export and self.world_size > 1:
+            safetensors_files.sort()
 
         load_errors: list[str] = []
         for file_idx, file_path in enumerate(safetensors_files):
@@ -804,6 +888,8 @@ class MultiRankCheckpointLoader:
                     # convert_weight_from_*_hf functions) is applied later
                     # by the caller after broadcast.
                     weights_of_ckpt_names.add(name)
+                    if self.tensor_shards is not None:
+                        self.tensor_shards.setdefault(name, []).append(file_path)
                     rank_tensors[name] = tensor.to(device=loading_device)
                     rank_tensor_metadata[name] = (
                         list(tensor.shape),
@@ -840,13 +926,20 @@ class MultiRankCheckpointLoader:
         """
         if self.world_size > 1:
             # all_gather_object requires output list to be pre-initialized with world_size
-            all_tensor_names_lists: list[list[str] | None] = [None] * self.world_size
-            dist.all_gather_object(all_tensor_names_lists, list(weights_of_ckpt_names), group=self.group)
+            # Gather source files with the names so duplicates remain visible across ranks.
+            local_names = self.tensor_shards if self.tensor_shards is not None else list(weights_of_ckpt_names)
+            all_tensor_names_lists: list[list[str] | dict[str, list[str]] | None] = [None] * self.world_size
+            dist.all_gather_object(all_tensor_names_lists, local_names, group=self.group)
             # Flatten the list and create a set
             all_tensor_names = set()
+            if self.tensor_shards is not None:
+                self.tensor_shards = {}
             for names_list in all_tensor_names_lists:
                 if names_list is not None:
                     all_tensor_names.update(names_list)
+                    if isinstance(names_list, dict) and self.tensor_shards is not None:
+                        for name, files in names_list.items():
+                            self.tensor_shards.setdefault(name, []).extend(files)
 
             # Build tensor-to-rank mapping: gather which rank has which tensors
             # Create a dict mapping tensor_name -> rank for this rank
@@ -1289,6 +1382,7 @@ def load_language_model(
 
         checkpoint_path = download_checkpoint(sanitize_uri(checkpoint_path))
 
+
     start_time = time.time()
     log.info(f"load_language_model: loading weights from {checkpoint_path}")
 
@@ -1468,6 +1562,8 @@ def load_vlm_model(
     parallel_dims: ParallelDims | None,
     skip_patterns: list[str] | None = None,
     optional_missing_patterns: list[str] | None = None,
+    validate_config: Callable[[Any], None] | None = None,
+    strict_flat_export: bool = False,
 ) -> set[str]:
     """Load safetensors into an HF VLM or a compatible state-dict module.
 
@@ -1525,12 +1621,14 @@ def load_vlm_model(
             even when present and may be absent.
         optional_missing_patterns: Optional regexes for model keys that are
             loaded normally when present but may be absent.
+        validate_config: Optional check for the resolved export's parsed ``config.json``.
+        strict_flat_export: Verify unique sources, index membership and full shapes for flat exports.
 
     MoE VLMs (Qwen3-VL-30B-A3B, Qwen3-VL-235B-A22B) are supported: their fused
     ``mlp.experts.{gate_up_proj,down_proj}`` tensors carry the expert count on
     dim 0, which is the axis FSDP shards, so they flow through the same dim-0
-    slicing as dense weights.  Expert parallelism is not modelled by
-    ``ParallelDims``; a dedicated expert mesh would need its own shard rule.
+    slicing as dense weights. Under expert parallelism they live on the expert
+    mesh instead and are sliced by their own placements.
 
     Raises:
         ValueError: when the checkpoint is missing a required model parameter.
@@ -1579,6 +1677,8 @@ def load_vlm_model(
         credential_path=credential_path if credential_path else "",
         loading_device="cpu",
         index=indexed,
+        validate_config=validate_config,
+        strict_flat_export=strict_flat_export and indexed is None,
     )
     all_tensor_names, tensor_to_rank = loader.gather_tensor_names_and_build_mapping(
         ckpt_names,
@@ -1591,6 +1691,23 @@ def load_vlm_model(
     # compiled list drives Phase-5 skip and Phase-6 tolerance.
     compiled_skip_patterns = [re.compile(p) for p in (skip_patterns or [])]
     compiled_optional_missing_patterns = [re.compile(p) for p in (optional_missing_patterns or [])]
+    if strict_flat_export and indexed is None:
+        assert loader.tensor_shards is not None
+        sources: dict[str, str] = {}
+        for name in sorted(all_tensor_names.union(loader.weight_map or {})):
+            dest = name_converter(name)
+            if dest not in vlm_state_dict or any(p.fullmatch(dest) for p in compiled_skip_patterns):
+                continue
+            files = loader.tensor_shards.get(name, [])
+            if len(files) > 1:
+                raise ValueError(f"Duplicate tensor {name!r} in shards {files}")
+            if dest in sources:
+                raise ValueError(f"Both {sources[dest]!r} and {name!r} map to {dest!r}")
+            sources[dest] = name
+            if loader.weight_map is not None and files != [loader.weight_map.get(name)]:
+                raise ValueError(
+                    f"Found {name!r} in {files}, but {_ROOT_INDEX_FILENAME} specifies {loader.weight_map.get(name)!r}"
+                )
     keys_loaded: set[str] = set()
     skipped_model_keys: set[str] = set()
     unexpected_index_keys: set[str] = set()
@@ -1633,20 +1750,34 @@ def load_vlm_model(
             validate_source(dest_name, tensor)
         target = vlm_state_dict[dest_name]
         is_dtensor = isinstance(target, DTensor)
-        if is_dtensor and "ep" in (target.device_mesh.mesh_dim_names or ()):
-            # Expert-parallel experts are sharded on their own mesh, which this dense dim-0 rule ignores.
-            # EP runs only in the MoT pipeline, whose loader (load_vfm_model) uses the target placements.
-            raise ValueError(f"{dest_name}: load_vlm_model does not load expert-parallel expert weights")
         local_view = target.to_local() if is_dtensor else target
         tensor = match_expert_layout(dest_name, tensor, target)  # HF experts are [E,D,2I] / [E,I,D]
+        if strict_flat_export and tensor.shape != target.shape:
+            raise ValueError(
+                f"Shape mismatch for {dest_name}: checkpoint={tuple(tensor.shape)}, model={tuple(target.shape)}"
+            )
 
         # Slice with the FSDP (shard_rank, shard_size), not loader.rank/world_size.
         # FSDP-managed parameters expose DTensor local views and therefore need
         # the checkpoint tensor sliced to this rank. Modules deliberately kept
         # outside FSDP (for example a frozen modality encoder) remain regular,
         # replicated tensors and must receive the complete checkpoint tensor on
-        # every rank.
-        shard = _shard_first_dim(tensor, shard_size, shard_rank) if is_dtensor else tensor
+        # every rank. Expert-parallel experts are sharded on their own meshes
+        # (EP on dim 0, expert FSDP on dim 2), so their slice follows the target's
+        # placements; every rank already holds the full tensor, so this takes no
+        # collective.
+        if not is_dtensor:
+            shard = tensor
+        elif "ep" in (target.device_mesh.mesh_dim_names or ()):
+            # Compare the full shapes first: slices of a wrongly shaped tensor can match on some ranks only,
+            # and those ranks would go on to wait for peers that already failed.
+            if tensor.shape != target.shape:
+                raise ValueError(
+                    f"Shape mismatch for {dest_name}: checkpoint={tuple(tensor.shape)}, model={tuple(target.shape)}"
+                )
+            shard = distribute_tensor(tensor, target.device_mesh, target.placements, src_data_rank=None).to_local()
+        else:
+            shard = _shard_first_dim(tensor, shard_size, shard_rank)
         if shard.device != local_view.device:
             shard = shard.to(local_view.device)
 
@@ -1794,6 +1925,10 @@ def load_vfm_model(
       downstream by
       :meth:`Qwen3VLTextForCausalLM.init_moe` after weights are loaded
       from the und pathway (mirrors :func:`load_language_model`).
+      Exception: ``text_value_scale_moe_gen.*`` keys are validated up
+      front by :func:`validate_text_value_scale_keys` and require an
+      explicit ``skip_patterns`` entry when warm-starting from an
+      unscaled donor.
     - Tied-``lm_head`` fix-up is also identical: when
       ``model.language_model.config.tie_word_embeddings=True`` and
       ``language_model.lm_head.weight`` is absent from the checkpoint,
@@ -1845,17 +1980,16 @@ def load_vfm_model(
     Raises:
         ValueError: when one or more required model parameters
             (i.e. not skipped, not ``_moe_gen``, not tied ``lm_head``)
-            are missing from the checkpoint.  The error message lists
-            up to the first 10 missing keys.
+            are missing from the checkpoint (lists up to the first 10
+            missing keys), or when ``validate_text_value_scale_keys``
+            detects a text-value scale mismatch or legacy generator text
+            RMSNorm keys.
     """
     start_time = time.time()
     log.info(f"Loading VFM weights in safetensors format from: {checkpoint_path}")
 
     # Phase 1: canonical model state dict with compile/FSDP wrapper prefixes stripped.
-    vfm_state_dict = {
-        name.replace("_orig_mod.", "").replace("_checkpoint_wrapped_module.", ""): tensor
-        for name, tensor in model.state_dict().items()
-    }
+    vfm_state_dict = {_hf_parameter_name(name): tensor for name, tensor in model.state_dict().items()}
 
     # FUTURE: to re-enable FSDP-2 CPU offload, detect CPU local_views via
     # ``sample.device.type == "cpu"``, force the loader to single-rank (None
@@ -1875,6 +2009,48 @@ def load_vfm_model(
     # wrapper-prefix stripping).  The same compiled list drives Phase-5
     # skip and Phase-6 tolerance.
     compiled_skip_patterns = [re.compile(p) for p in (skip_patterns or [])]
+
+    # Validate text value scaling compatibility before copying any weights,
+    # matching the DCP load planner so a mode mismatch (e.g. exp vs linear) or
+    # missing scale tensors cannot silently slip through the _moe_gen tolerance.
+    ignored_branch_prefixes = (
+        "model.net_ema.",
+        "model.net_teacher.",
+        "model.net_fake_score.",
+        "net_ema.",
+        "net_teacher.",
+        "net_fake_score.",
+    )
+    # Native VFM-format: ckpt key == resolved model key.  Strip the
+    # same wrapper prefixes from the ckpt side so a checkpoint
+    # exported pre-unwrap still resolves cleanly.
+    #
+    # In addition, strip a leading ``model.net.`` from the ckpt side
+    # when present.  That prefix is produced by exporting through
+    # ``Cosmos3OmniModel.from_pretrained_dcp`` 's HF-non-diffusers
+    # branch, which calls ``get_model_state_dict(model)`` where
+    # ``model`` is the OUTER ``Cosmos3OmniModel`` (``model.model`` →
+    # ``OmniMoTModel``; ``.net`` → ``Cosmos3VFMNetwork``).  Our caller
+    # passes a ``Cosmos3VFMNetwork`` directly, so its state-dict keys
+    # start at ``language_model.* / time_embedder.* / vae2llm.* / …``
+    # — i.e. the checkpoint carries an extra ``model.net.`` that has
+    # to come off for ``dest_name`` lookup to hit ``vfm_state_dict``.
+    # Done as a ``removeprefix`` (not ``replace``) so the strip only
+    # fires at position 0; a nested ``.../model.net/...`` substring
+    # somewhere deep in a key (e.g. inside an LM submodule name) is
+    # left alone.
+    resolved_keys = {
+        name: unwrapped.removeprefix("model.net.")
+        for name in all_tensor_names
+        if not (unwrapped := _hf_parameter_name(name)).startswith(ignored_branch_prefixes)
+    }
+    skipped_scale_keys = {
+        key
+        for key in vfm_state_dict
+        if TEXT_VALUE_SCALE_PREFIX in key and any(p.fullmatch(key) for p in compiled_skip_patterns)
+    }
+    legacy_mode_keys = validate_text_value_scale_keys(resolved_keys.values(), vfm_state_dict.keys(), skipped_scale_keys)
+
     keys_loaded: set[str] = set()
     skipped_model_keys: set[str] = set()
 
@@ -1887,27 +2063,9 @@ def load_vfm_model(
         rank_tensor_meta,
         device=target_device,
     ):
-        # Native VFM-format: ckpt key == resolved model key.  Strip the
-        # same wrapper prefixes from the ckpt side so a checkpoint
-        # exported pre-unwrap still resolves cleanly.
-        #
-        # In addition, strip a leading ``model.net.`` from the ckpt side
-        # when present.  That prefix is produced by exporting through
-        # ``Cosmos3OmniModel.from_pretrained_dcp`` 's HF-non-diffusers
-        # branch, which calls ``get_model_state_dict(model)`` where
-        # ``model`` is the OUTER ``Cosmos3OmniModel`` (``model.model`` →
-        # ``OmniMoTModel``; ``.net`` → ``Cosmos3VFMNetwork``).  Our caller
-        # passes a ``Cosmos3VFMNetwork`` directly, so its state-dict keys
-        # start at ``language_model.* / time_embedder.* / vae2llm.* / …``
-        # — i.e. the checkpoint carries an extra ``model.net.`` that has
-        # to come off for ``dest_name`` lookup to hit ``vfm_state_dict``.
-        # Done as a ``removeprefix`` (not ``replace``) so the strip only
-        # fires at position 0; a nested ``.../model.net/...`` substring
-        # somewhere deep in a key (e.g. inside an LM submodule name) is
-        # left alone.
-        dest_name = (
-            ckpt_name.removeprefix("model.net.").replace("_orig_mod.", "").replace("_checkpoint_wrapped_module.", "")
-        )
+        dest_name = resolved_keys.get(ckpt_name)
+        if dest_name is None:
+            continue  # Unselected sibling branch.
 
         if any(p.fullmatch(dest_name) for p in compiled_skip_patterns):
             skipped_model_keys.add(dest_name)
@@ -1949,9 +2107,10 @@ def load_vfm_model(
     #   4. Drop language_model.lm_head.weight when tied-embeddings is
     #      set on the language_model config and embed_tokens was loaded;
     #      then perform the data-copy fix-up so AR generation works.
-    missing = set(vfm_state_dict) - keys_loaded - skipped_model_keys
+    # init_moe cannot reconstruct saved text gains. Only legacy checkpoints can omit the mode marker.
+    missing = set(vfm_state_dict) - keys_loaded - skipped_model_keys - legacy_mode_keys
     missing = {k for k in missing if not any(p.fullmatch(k) for p in compiled_skip_patterns)}
-    missing = {k for k in missing if "_moe_gen" not in k}
+    missing = {k for k in missing if "_moe_gen" not in k or TEXT_VALUE_SCALE_PREFIX in k}
 
     language_model = getattr(model, "language_model", None)
     tie = bool(getattr(getattr(language_model, "config", None), "tie_word_embeddings", False))

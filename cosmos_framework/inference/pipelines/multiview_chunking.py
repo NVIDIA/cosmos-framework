@@ -164,7 +164,7 @@ def generate_caption_chunks(
             raise ValueError("The caption-chunk loop's entries do not belong to the chunk being generated.")
         captions, current_options = chunk_options(current, options, caption_key=caption_key)
         # :3864-3881: one generation on the chunk's batch, decoded per camera on every rank, assembled on the CPU in [0, 1]
-        latents = generate_latents(captions, **current_options)
+        latents = generate_latents(captions, **current_options, sampling_calls_remaining=num_chunks - chunk_position)
         decoded = list(decode_batch(list(latents), [current]))
         if len(decoded) != 1:
             raise ValueError(

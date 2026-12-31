@@ -111,6 +111,7 @@ def acquire(
     *,
     command: list[str],
     gpu_memory_mib: int | None = None,
+    cpu_memory_mib: int | None = None,
     health_path: str | None = None,
     on_release: list[str] | None = None,
     on_release_timeout: float | None = None,
@@ -125,6 +126,8 @@ def acquire(
     - `command`: Program and arguments to run on the worker with `CUDA_VISIBLE_DEVICES` set.
     - `gpu_memory_mib`: Peak memory to reserve for scheduling, not a runtime limit.
       Omit to reserve the entire GPU.
+    - `cpu_memory_mib`: Peak CPU memory (RAM) to reserve for scheduling, not a runtime limit. A simulator starts only on a worker whose CPU memory has that much undeclared, and
+      waits until one has. Omit to reserve none.
     - `health_path`: HTTP path (e.g. `/health`) the worker polls on the simulator's port until it
       returns 2xx. Omit to return as soon as the process starts.
     - `on_release`: Command the worker runs once in the simulator's directory on release, before it
@@ -142,6 +145,7 @@ def acquire(
     request = {
         "command": command,
         "gpu_memory_mib": gpu_memory_mib,
+        "cpu_memory_mib": cpu_memory_mib,
         # Keep the existing wire format. The worker fills in its assigned port and polls locally.
         "ready": "http://127.0.0.1:{port}" + health_path if health_path is not None else None,
         "on_release": on_release,
@@ -198,7 +202,7 @@ def status(pool_url: str, *, token: str | None = None) -> dict:
 
 
 def table(pool_status: dict) -> str:
-    """Show requested memory, measured memory usage, and utilization for each GPU."""
+    """Show requested memory, measured memory usage, and utilization for each GPU, and each worker's CPU memory."""
 
     def cell(value: object, unit: str = "") -> str:
         return "-" if value is None else f"{value}{unit}"
@@ -220,7 +224,13 @@ def table(pool_status: dict) -> str:
                 )
             )
         cpu = "" if worker["cpus_used"] is None else f"{worker['cpus_used']:.1f} of {worker['cpus']:.0f} CPUs busy, "
-        notes.append(f"{worker['name']}: {cpu}heard from {worker['seen_s_ago']:.0f} s ago, {worker['url']}")
+        memory = ""
+        if worker.get("cpu_memory_mib") is not None:  # a pool of an earlier version reports none
+            memory = (
+                f"CPU memory {worker['declared_cpu_memory_mib']} declared / {worker['cpu_memory_mib']} MiB"
+                f" ({cell(worker['cpu_memory_used_mib'])} in use), "
+            )
+        notes.append(f"{worker['name']}: {cpu}{memory}heard from {worker['seen_s_ago']:.0f} s ago, {worker['url']}")
     widths = [max(len(row[column]) for row in rows) for column in range(len(rows[0]))]
     lines = ["  ".join(text.ljust(width) for text, width in zip(row, widths)).rstrip() for row in rows]
     return "\n".join([*lines, *notes, f"waiting: {pool_status['waiting']}"])

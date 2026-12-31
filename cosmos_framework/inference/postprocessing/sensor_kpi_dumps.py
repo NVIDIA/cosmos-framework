@@ -318,8 +318,8 @@ def save_lidar_kpi_dump(
         clean=clean,
         generated=generated,
         guidance=float(sample.guidance),
-        # A measured LiDAR prefix (lidar.condition_path) is clean, as the sampler records it; none under camera_given.
-        condition_frames=list(range(sample.lidar.num_conditional_sweeps)) if sample.lidar.condition_path else [],
+        # The sampler records the clean sweeps prepared from either LiDAR prefix form.
+        condition_frames=joint_output.lidar_condition_frames,
         key=control_key or clip_key_of(str(sample.lidar.control_path), sample.name),
         url=str(sample.lidar.reference_path),
     )

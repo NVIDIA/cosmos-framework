@@ -31,6 +31,9 @@ from cosmos_framework.trainer.pipelines.interactive.ar_inputs import (
     prepare_single_view_ar_batch,
 )
 from cosmos_framework.trainer.pipelines.interactive.ar_layout import InteractiveARScheduleOps
+
+# isort: split
+# isort: split
 from cosmos_framework.trainer.pipelines.mot.executor import MoTPipelineExecutor
 
 
@@ -84,6 +87,7 @@ class InteractiveMoTExecutor(_CausalExecutorHookNames, InteractiveARGenerationOp
     shared generation prep (``prepare_generation_inputs``) -- the ``contracts.inference.ARVideoExecutorPort`` every causal
     student's executor implements (RF-032-4 T4 block 1 S2, Liang G11 2026-10-29); ``SelfForcingDMDExecutor`` inherits.
     """
+
 
     def _set_up_training_schedules(self) -> None:
         # The shared executor constructor calls this hook; the Interactive override keeps its source name.

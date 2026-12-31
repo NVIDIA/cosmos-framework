@@ -22,6 +22,7 @@ import torch
 from torch import nn
 
 from cosmos_framework.runtime.logging import log
+from cosmos_framework.runtime.transforms.applied_quantization import mark_applied_quantization
 
 # Decoder sublayers kept in high precision (router gates, norms, heads, adaLN /
 # timestep modulation, embeddings, latent<->hidden projections). The conversion
@@ -181,4 +182,5 @@ def convert_decoder_linears_to_nvfp4(model: nn.Module, mode: str) -> nn.Module:
         _apply_w4a16_torchao(model)
     else:
         raise ValueError(f"unknown nvfp4 linear mode: {mode!r} (expected 'w4a4' or 'w4a16')")
+    mark_applied_quantization(model, f"nvfp4_{mode}")
     return model

@@ -9,11 +9,9 @@ module transcribes its policy for ``MoTPipelineExecutor.generate_latents``:
 
 * ``can_reuse_pack_templates`` = ``_can_reuse_inference_pack_templates`` (:3360-3372) and ``can_reuse_text_kv`` =
   ``_can_reuse_inference_text_kv`` (:3374-3406), the rank-local predicates;
-* ``all_group_ranks_allow`` = ``_all_group_ranks_allow`` (:149-159), the uint8 MIN agreement the caller takes over
-  the FSDP shard group and then the CFG-parallel pair (:4296-4305), issued whenever the group exists; a third MIN over
-  the EP group, which the original at T lacks, follows them;
-* ``request_reuse`` = the setup sequence (:4218, :4290-4333): templates predicate, text-KV predicate, the MIN
-  reductions, then one cache stack per guidance branch (conditional always; the shared batched stack under batched
+* ``request_reuse`` = the setup sequence (:4218, :4290-4333): templates predicate, text-KV predicate, one uint8 MIN
+  agreement over the sampling alignment group (``sampling_batches.SamplingAlignment``: every rank that shares the
+  forwards' collectives, where the original at T agreed over the FSDP shard group and then the CFG-parallel pair), then one cache stack per guidance branch (conditional always; the shared batched stack under batched
   CFG, else the unconditional stack when ``guidance != 1.0``);
 * ``TextKVReuse.memory_for`` = the per-call selection of ``_single_velocity_fn`` (:4346-4361): keyed by the identity
   of the token list, the unconditional stack created lazily (:4356-4357, a shard peer may force the unconditional
@@ -56,11 +54,12 @@ if TYPE_CHECKING:
     from cosmos_framework.data.sequence_packing import SequencePlan
     from cosmos_framework.parallelism.mesh import ParallelDims
     from cosmos_framework.trainer.pipelines.mot.pipeline import MoTPipeline
+    from cosmos_framework.trainer.pipelines.mot.sampling_batches import SamplingAlignment
 
 _UNBOUND_WARNED = False
 
 
-def decoder_layers(net: torch.nn.Module) -> Sequence[torch.nn.Module] | None:
+def decoder_layers(net: torch.nn.Module | None) -> Sequence[torch.nn.Module] | None:
     """The decoder stack the installer rewires (the original's ``net.language_model.model.layers``), else ``None``."""
     language_model = getattr(net, "language_model", None)
     model = getattr(language_model, "model", None)
@@ -76,6 +75,11 @@ def can_reuse_pack_templates(config: Any, plans: Sequence[SequencePlan], data: G
     if config.sound_gen and any(plan.has_sound for plan in plans):
         return False
     return True
+
+
+def layers_support_text_kv_reuse(layers: Sequence[Any] | None) -> bool:
+    """False when any decoder layer opts out of request-local text K/V reuse (``supports_text_kv_reuse = False``)."""
+    return layers is not None and all(getattr(layer, "supports_text_kv_reuse", True) for layer in layers)
 
 
 def can_reuse_text_kv(
@@ -98,6 +102,12 @@ def can_reuse_text_kv(
     # the attention layout and remains excluded pending separate validation.
     if parallel_dims is not None and parallel_dims.cp_enabled:
         return False
+    # CFG parallelism with a dense shard group (expert FSDP in inference implies one) is excluded: the CFG ranks run
+    # different branches, so a guidance change sends one branch to a cold text cache while its shard peers reuse a
+    # warm one, and only the cold ranks run the text-only modules (a separately sharded reasoner MLP, the
+    # understanding experts) and their weight gathers. Without a shard group no collective spans the two branches.
+    if parallel_dims is not None and parallel_dims.cfgp_enabled and parallel_dims.dp_shard_enabled:
+        return False
     # The ordinary pathway only: "multiview" runs different attention per layer, which this cache has not been
     # validated against, and "three_way" a different pack shape.
     # Cached text attention bypasses the per-token pose transform.
@@ -114,19 +124,6 @@ def can_reuse_text_kv(
     if data.num_vision_items_per_sample is not None:
         return False
     return True
-
-
-def all_group_ranks_allow(
-    local_eligible: bool,
-    process_group: torch.distributed.ProcessGroup | None,
-    device: torch.device | str | None,
-) -> bool:
-    """Return whether every rank in ``process_group`` is locally eligible (``_all_group_ranks_allow``)."""
-    if process_group is None:
-        return local_eligible
-    eligible = torch.tensor([local_eligible], device=device, dtype=torch.uint8)
-    torch.distributed.all_reduce(eligible, op=torch.distributed.ReduceOp.MIN, group=process_group)
-    return bool(eligible.item())
 
 
 @dataclasses.dataclass
@@ -191,15 +188,14 @@ def request_reuse(
     uncond_tokens: list[list[int]],
     guidance: float,
     batched_cfg: bool,
-    shard_group: torch.distributed.ProcessGroup | None,
-    cfgp_group: torch.distributed.ProcessGroup | None,
-    ep_group: torch.distributed.ProcessGroup | None,
+    alignment: SamplingAlignment,
 ) -> TextKVReuse:
     """Decide one request's text K/V reuse as the original did and allocate its cache stacks.
 
     Order on every rank: the decoder-stack guard (D-B1, no collective when it fails), the templates and text-KV
-    predicates, the uint8 MIN over ``shard_group``, then over ``cfgp_group`` and then over ``ep_group`` (each issued
-    whenever the group exists), then the stacks: conditional always; the shared batched stack under ``batched_cfg``; else the
+    predicates, their agreement over ``alignment`` (one uint8 MIN whenever it has a group: the CFG-parallel pair must
+    agree before either installs the request-local dispatch, and a cached rank skips the understanding tower's MoE
+    layers, so their EP dispatch and combine too), then the stacks: conditional always; the shared batched stack under ``batched_cfg``; else the
     unconditional stack when ``guidance != 1.0`` (a later unconditional forward creates it lazily otherwise).
     """
     global _UNBOUND_WARNED
@@ -213,6 +209,8 @@ def request_reuse(
                 f"({type(net).__name__}); the original route never samples with such a network."
             )
         return TextKVReuse(net, None, 0, cond_tokens, uncond_tokens)
+    if not layers_support_text_kv_reuse(layers):
+        return TextKVReuse(net, None, len(layers), cond_tokens, uncond_tokens)
     reuse_pack_templates = can_reuse_pack_templates(pipeline.config, plans, data)
     eligible = can_reuse_text_kv(
         pipeline.config,
@@ -222,12 +220,7 @@ def request_reuse(
         reuse_pack_templates=reuse_pack_templates,
         has_velocity_postprocess=False,
     )
-    eligible = all_group_ranks_allow(eligible, shard_group, pipeline.device)
-    eligible = all_group_ranks_allow(eligible, cfgp_group, pipeline.device)
-    # A cached rank skips the understanding tower's MoE layers, so their EP dispatch and combine too. An EP group can
-    # span several dense shard groups (e.g. dp_shard 2, ep 4), so its peers must agree as well. Expert FSDP is
-    # unaffected: it gathers the whole block whether or not that tower runs.
-    eligible = all_group_ranks_allow(eligible, ep_group, pipeline.device)
+    (eligible,) = alignment.all_allow(eligible)
     if not eligible:
         return TextKVReuse(net, None, len(layers), cond_tokens, uncond_tokens)
     bindings = text_kv_memory_bindings()

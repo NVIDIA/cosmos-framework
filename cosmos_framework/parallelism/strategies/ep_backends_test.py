@@ -62,6 +62,7 @@ pytestmark = [pytest.mark.L1, pytest.mark.GPU]
 _REQUIRED_MODULE = {
     "all_to_all": None,
     "hybrid_ep": "deep_ep",
+    "cudnn_mok": "cudnn.moe_ep.cutemok",
 }
 MAX_TOKENS_PER_RANK = 1024
 # Rows a test adds to a rank's uneven token count (a second, longer forward); kept inside the budget.
@@ -91,6 +92,8 @@ def _poison_allocator() -> None:
 
 
 def _require(backend: str) -> None:
+    if backend == "cudnn_mok" and torch.cuda.get_device_capability() not in {(10, 0), (10, 3)}:
+        pytest.skip("CuTe MoK requires Blackwell SM100/SM103")
     module_name = _REQUIRED_MODULE[backend]
     if module_name is not None:
         pytest.importorskip(module_name)
@@ -122,9 +125,16 @@ def ep_mesh() -> Iterator[object]:
     dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("backend", ["all_to_all", "hybrid_ep"])
-@pytest.mark.parametrize("case", ["uniform", "uneven_masked", "hot_rank", "cold_rank"])
-@pytest.mark.parametrize("sync_free", [True, False], ids=["sync_free", "host_synced"])
+@pytest.mark.parametrize(
+    ("sync_free", "case", "backend"),
+    [
+        pytest.param(sync_free, case, backend, id=f"{'sync_free' if sync_free else 'host_synced'}-{case}-{backend}")
+        for sync_free in (True, False)
+        for case in ("uniform", "uneven_masked", "hot_rank", "cold_rank")
+        for backend in ("all_to_all", "hybrid_ep", "cudnn_mok")
+    ]
+    + [pytest.param(True, "odd_topk", "cudnn_mok", id="sync_free-odd_topk-cudnn_mok")],
+)
 def test_ep_backend_matches_full_expert_block(ep_mesh: object, backend: str, case: str, sync_free: bool) -> None:
     """EP over ``backend`` reproduces the single-GPU block's output and every gradient.
 
@@ -141,19 +151,24 @@ def test_ep_backend_matches_full_expert_block(ep_mesh: object, backend: str, cas
     out defined (exactly zero), as every other rank's do. The block runs compiled, as in training:
     the compiled backward hands ``torch._grouped_mm`` an empty operand with strides it rejects,
     which eager autograd does not.
+
+    ``odd_topk`` exercises MoK with a 768-token budget and top-k 7: the route buffer is not
+    divisible by the library's default 2048-byte gather chunk.
     """
     _require(backend)
-    if backend == "all_to_all" and not sync_free:
-        pytest.skip("all_to_all is always host-synced")
+    if backend in {"all_to_all", "cudnn_mok"} and not sync_free:
+        pytest.skip("No alternate sync mode for this backend")
     rank, world_size = dist.get_rank(), dist.get_world_size()
     experts_per_rank = NUM_EXPERTS // world_size
     _poison_allocator()
+    top_k = 7 if case == "odd_topk" else TOP_K
+    token_budget = 768 if case == "odd_topk" else MAX_TOKENS_PER_RANK
 
     config = Qwen3VLMoeTextConfig(
         hidden_size=HIDDEN,
         moe_intermediate_size=INTERMEDIATE,
         num_experts=NUM_EXPERTS,
-        num_experts_per_tok=TOP_K,
+        num_experts_per_tok=top_k,
         hidden_act="silu",
     )
     torch.manual_seed(0)
@@ -173,7 +188,10 @@ def test_ep_backend_matches_full_expert_block(ep_mesh: object, backend: str, cas
         elif case == "cold_rank":
             block.gate.weight[cold_experts] = (-16.0 * direction).to(block.gate.weight.dtype)
     backend_config = ExpertParallelBackendConfig(
-        backend=backend, max_tokens_per_rank=MAX_TOKENS_PER_RANK, sync_free=sync_free
+        backend=backend,
+        max_tokens_per_rank=token_budget,
+        sync_free=sync_free,
+        num_sms=32 if backend == "cudnn_mok" and case == "uniform" else None,
     )
     reference = copy.deepcopy(block)
     parallelize_module(
@@ -191,6 +209,7 @@ def test_ep_backend_matches_full_expert_block(ep_mesh: object, backend: str, cas
         "uneven_masked": _uneven_tokens(256),
         "hot_rank": MAX_TOKENS_PER_RANK,
         "cold_rank": 512,
+        "odd_topk": 512,
     }[case]
     base_input = torch.randn(num_tokens, HIDDEN, dtype=torch.bfloat16, device="cuda")  # [T,D]
     if case in ("hot_rank", "cold_rank"):

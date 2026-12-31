@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any
 
@@ -14,6 +14,12 @@ import torch.nn as nn
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
 from cosmos_framework.parallelism.mesh import ParallelDims, fsdp_mesh
+
+# Set (True) on an FSDP2 parameter group whose unit runs several times per backward with different parameters in
+# use. ``parallelism.context.ddp_sync_grad`` turns FSDP2's zero-fill of unused parameters on for such a group
+# when a micro-batch defers the all-reduce: only then does FSDP2 add a call's reduced gradients to the result it
+# kept from earlier calls, which needs the same parameters from every call.
+ZERO_FILL_UNUSED_WHEN_ALL_REDUCE_IS_DEFERRED = "_zero_fill_unused_when_all_reduce_is_deferred"
 
 
 def shard_blocks_then_root(
@@ -25,6 +31,7 @@ def shard_blocks_then_root(
     reduce_dtype: torch.dtype | None,
     cast_block_forward_inputs: bool = True,
     ignored_params: Iterable[nn.Parameter] | None = None,
+    shard_placement_fns: Mapping[nn.Module, Callable[[nn.Parameter], Any]] | None = None,
 ) -> int:
     """Wrap ``blocks`` in order, then ``root`` once, as FSDP2 units on the configured data-parallel layout.
 
@@ -57,6 +64,10 @@ def shard_blocks_then_root(
     the wrap dtype-transparent. ``ignored_params`` are left out of the root unit (FSDP2's
     ``ignored_params``), for parameters a consumer manages outside data parallelism.
 
+    ``shard_placement_fns`` gives a block its own per-parameter placement (FSDP2's
+    ``shard_placement_fn``), e.g. :func:`~cosmos_framework.parallelism.strategies.expert_parallel.expert_shard_placement_fn`
+    for the experts of an expert-parallel block.
+
     Returns the number of ``fully_shard`` calls made (``len(blocks) + 1``).
     """
     mesh = fsdp_mesh(parallel_dims)
@@ -81,7 +92,11 @@ def shard_blocks_then_root(
             ),
         )
     for block in blocks:
-        fully_shard(block, **block_kwargs)
+        placement_fn = shard_placement_fns.get(block) if shard_placement_fns is not None else None
+        if placement_fn is None:
+            fully_shard(block, **block_kwargs)
+        else:
+            fully_shard(block, shard_placement_fn=placement_fn, **block_kwargs)
     ignored = set(ignored_params) if ignored_params is not None else set()
     if ignored:
         fully_shard(root, ignored_params=ignored, **fsdp_kwargs)
@@ -89,6 +104,17 @@ def shard_blocks_then_root(
         # Preserve the pre-``ignored_params`` call surface exactly when nothing is ignored.
         fully_shard(root, **fsdp_kwargs)
     return len(blocks) + 1
+
+
+def prefetch_neighbor_blocks(blocks: Sequence[nn.Module]) -> None:
+    """Prefetch each FSDP block's neighbor explicitly: the next block in forward, the previous one in backward.
+
+    Used with expert parallelism, whose dispatch reads token counts back to the host: the CPU stall
+    would otherwise delay the implicit prefetch FSDP2 issues from the next block's own hooks.
+    """
+    for block, next_block in zip(blocks, blocks[1:]):
+        block.set_modules_to_forward_prefetch([next_block])  # pyright: ignore[reportAttributeAccessIssue]
+        next_block.set_modules_to_backward_prefetch([block])  # pyright: ignore[reportAttributeAccessIssue]
 
 
 @contextmanager

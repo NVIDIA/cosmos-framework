@@ -29,6 +29,7 @@ from cosmos_framework.posttrain.roles.rollout.serving.sharding import (
     issue,
     session_owner,
 )
+from cosmos_framework.posttrain.roles.rollout.serving.types import DIRECT_GROUPS
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
@@ -69,10 +70,18 @@ class Worker:
             return {"prompt_id": prompt, "prompt_token_ids": [self.index]}
 
         @app.delete("/admin/single_turn/prompts/{prompt}")
+        @app.delete(DIRECT_GROUPS + "/{prompt}")
         async def release_prompt(prompt: str, request: Request) -> dict:
             admin(request)
             self.prompts.remove(prompt)
             return {}
+
+        @app.post(DIRECT_GROUPS)
+        async def register_group(request: Request) -> dict:
+            admin(request)
+            gid = request.headers["x-posttrain-prompt-id"]
+            self.prompts.add(gid)
+            return {"group_id": gid, "replica": self.index}
 
         @app.post("/admin/sessions")
         async def create(request: Request) -> dict:
@@ -177,6 +186,35 @@ def test_requests_reach_the_worker_that_owns_their_session_over_one_connection(t
     run(body())
 
 
+def test_direct_reservations_follow_generation_and_cleanup(tmp_path: Path) -> None:
+    async def body() -> None:
+        async with service(2) as (workers, url), httpx.AsyncClient(base_url=url) as http:
+            token_file = tmp_path / "admin.token"
+            token_file.write_text("admin")
+            client = SessionClient(url, str(token_file))
+            # Both IDs hash to worker 1. The first registration rotates to 0 and reserves four slots.
+            a, b = f"{1:032x}", f"{3:032x}"
+            assert await asyncio.to_thread(client.acquire_direct_group, a, siblings=4) == 0
+            assert await asyncio.to_thread(client.acquire_direct_group, b, siblings=2) == 1
+            assert (await http.delete(f"{DIRECT_GROUPS}/{a}")).status_code == 401
+            assert (await asyncio.to_thread(client.request, "", {"direct_group_id": a}))["worker"] == 0
+            assert (await http.post("/admin/sessions", headers=ADMIN)).json()["worker"] == 1
+
+            for _ in range(3):
+                _, token = issue(0, 2)
+                response = await http.post("/v1/messages", headers={"x-api-key": token, "X-Posttrain-Prompt-Id": a})
+                assert response.text.startswith("data: 0 first")
+            # Load is now [1, 2]. Deleting b returns both unstarted slots and changes the next pick.
+            assert (await http.post("/admin/sessions", headers=ADMIN)).json()["worker"] == 0
+            await asyncio.to_thread(client.release_direct_group, b)
+            assert (await http.post("/admin/sessions", headers=ADMIN)).json()["worker"] == 1
+            await asyncio.to_thread(client.release_direct_group, a)
+            assert all(not worker.prompts for worker in workers)
+            assert [(await http.post("/admin/sessions", headers=ADMIN)).json()["worker"] for _ in range(2)] == [0, 1]
+
+    run(body())
+
+
 def test_a_streamed_reply_reaches_the_client_before_it_ends() -> None:
     async def body() -> None:
         async with service(2) as (workers, url), httpx.AsyncClient(base_url=url) as client:
@@ -202,8 +240,11 @@ def test_a_client_that_disconnects_mid_stream_disconnects_its_worker() -> None:
                 async with client.stream(
                     "POST", "/v1/messages", headers={"Authorization": "Bearer " + token}, json={}
                 ) as reply:
-                    await asyncio.wait_for(anext(reply.aiter_lines()), 5)
-            await asyncio.wait_for(workers[0].disconnected.wait(), 10)
+                    lines = reply.aiter_lines()
+                    await asyncio.wait_for(anext(lines), 5)
+                    assert (await client.post("/admin/sessions", headers=ADMIN)).json()["worker"] == 1
+                await asyncio.wait_for(workers[0].disconnected.wait(), 10)
+                assert (await client.post("/admin/sessions", headers=ADMIN)).json()["worker"] == 0
 
     run(body())
 
@@ -338,8 +379,8 @@ def test_a_request_read_as_the_response_completes_stays_for_the_next_head() -> N
         reader.feed_data(follow_up)
         reader.feed_eof()
         client, delivered = _Stream(reader), bytearray()
-        kept = await Forwarder([1])._stream(_Stream(worker), _Collect(delivered), "GET", client)
-        assert (kept, await client.head(), bytes(delivered)) == (True, follow_up, reply)
+        kept, status = await Forwarder([1])._stream(_Stream(worker), _Collect(delivered), "GET", client)
+        assert (kept, status, await client.head(), bytes(delivered)) == (True, 200, follow_up, reply)
 
     run(body())
 

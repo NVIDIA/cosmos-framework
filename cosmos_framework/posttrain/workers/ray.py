@@ -31,10 +31,15 @@ import atexit
 import dataclasses
 import gc
 import os
+import shutil
 import sys
+import tempfile
 import time
 import uuid
 import weakref
+from collections.abc import Sized
+from contextlib import ExitStack
+from pathlib import Path
 from typing import Any, Callable
 
 import ray
@@ -71,6 +76,13 @@ from cosmos_framework.posttrain.workers.worker_group import (
 # there is no cross-actor bleed). None outside an actor's setup window ⇒ single-device.
 _ACTOR_PDIMS = None
 WEIGHT_FANOUT_TIMEOUT_S = 60.0
+# Setup/negotiation/finish fan-out methods (plus the final bucket's apply_bucket, which runs
+# _coverage_check -> _finish_weight_update -> command("finish")) default to 1140s (ServingConfig
+# update_timeout 900s + 2 * control_timeout 120s) when no serving-derived setup_timeout is supplied.
+WEIGHT_NEGOTIATE_FANOUT_TIMEOUT_S = 1140.0
+WEIGHT_SETUP_FANOUT_METHODS: frozenset[str] = frozenset(
+    {"negotiate_weight_shards", "set_bucket_plan", "native_finish_weight_update", "mark_weight_version_ready"}
+)
 _CUDA_UUID_V2_REQUIREMENT = "CUDA 11.4+ Driver API (Linux R470.42.01+)"
 #: Set in an actor whose peer GPUs are exposed, so `gpu_identity` accepts more than one visible device.
 PEER_GPUS_ENV = "POSTTRAIN_PEER_VISIBLE_GPUS"
@@ -111,6 +123,57 @@ def _prepend_actor_pythonpath(paths: tuple[str, ...]) -> None:
     """Apply the driver-frozen import path before setup imports external packages."""
     normalized = tuple(dict.fromkeys(os.path.abspath(path or os.curdir) for path in paths))
     sys.path[:] = [*normalized, *(entry for entry in sys.path if os.path.abspath(entry or os.curdir) not in normalized)]
+
+
+def _isolate_compiler_caches() -> tuple[str, str] | None:
+    """Give each Ray host private writable caches before setup or GPU discovery."""
+    if not ray.is_initialized() or ray.get_runtime_context().get_actor_id() is None:
+        return None
+
+    started = time.perf_counter()
+    with ExitStack() as cleanup:
+
+        def allocate(key: str, prefix: str) -> str:
+            root = os.path.abspath(os.environ.get(key) or tempfile.gettempdir())
+            os.makedirs(root, exist_ok=True)
+            directory = tempfile.mkdtemp(prefix=prefix, dir=root)
+            cleanup.callback(shutil.rmtree, directory, ignore_errors=True)
+            return directory
+
+        if node_root := os.environ.get("POSTTRAIN_NODE_CACHE_ROOT"):
+            from cosmos_framework.posttrain.utils.compiler_cache import cache_paths
+
+            actor = Path(tempfile.mkdtemp(prefix="actor-", dir=node_root))
+            cleanup.callback(shutil.rmtree, actor, ignore_errors=True)
+            paths = cache_paths(actor)
+            for path in paths.values():
+                Path(path).mkdir(mode=0o700)
+            os.environ.update(paths)
+            inductor, triton = paths["TORCHINDUCTOR_CACHE_DIR"], paths["TRITON_CACHE_DIR"]
+        else:
+            inductor = allocate("TORCHINDUCTOR_CACHE_DIR", "inductor-")
+            triton = allocate("TRITON_CACHE_DIR", "triton-")
+            os.environ.update(TORCHINDUCTOR_CACHE_DIR=inductor, TRITON_CACHE_DIR=triton)
+        owned = cleanup.pop_all()
+
+    # Register before the model imports async compilation so its shutdown runs first.
+    # Forked children share these paths. Forced Ray kills leave cleanup to the job.
+    owner = os.getpid()
+
+    def release() -> None:
+        if os.getpid() == owner:
+            owned.close()
+
+    atexit.register(release)
+    os.environ["POSTTRAIN_CACHE_INIT_S"] = str(time.perf_counter() - started)
+    os.environ["POSTTRAIN_CACHE_RESTORE_S"] = "0"
+    if node_root:
+        print(
+            f"[worker] compiler cache root={Path(inductor).parent} fs={os.environ['POSTTRAIN_CACHE_FS']} "
+            f"init_s={os.environ['POSTTRAIN_CACHE_INIT_S']}",
+            flush=True,
+        )
+    return inductor, triton
 
 
 def _expose_peer_gpus() -> None:
@@ -259,6 +322,12 @@ class _BoundPeerClient(PeerClient):
         return _PeerFuture(ref, getter=get_result)
 
 
+def _apply_bucket_index(args: tuple[Any, ...], kwargs: dict[str, Any]) -> int | None:
+    """Return the bucket index passed to ``apply_bucket(payload, i)`` when present."""
+    index = args[1] if len(args) >= 2 else kwargs.get("i", kwargs.get("index"))
+    return index if isinstance(index, int) and not isinstance(index, bool) else None
+
+
 class RoutedWeightPeerClient:
     """Bounded concurrent calls to all rollout actors routed from one policy actor.
 
@@ -271,19 +340,26 @@ class RoutedWeightPeerClient:
     any failure poisons the sync and prevents version publication.
     """
 
-    __slots__ = ("_targets", "_wg_name", "_timeout")
+    __slots__ = ("_targets", "_wg_name", "_timeout", "_setup_timeout", "_bucket_count")
 
     def __init__(
         self,
         targets: tuple[tuple[tuple[int, int], Any], ...],
         wg_name: str,
-        timeout: float = WEIGHT_FANOUT_TIMEOUT_S,
+        timeout: float | None = None,
+        setup_timeout: float | None = None,
     ) -> None:
         if len(targets) < 2:
             raise ValueError(f"RoutedWeightPeerClient requires at least two targets, got {len(targets)}")
         self._targets = targets
         self._wg_name = wg_name
-        self._timeout = float(timeout)
+        self._timeout = WEIGHT_FANOUT_TIMEOUT_S if timeout is None else float(timeout)
+        self._setup_timeout = (
+            max(self._timeout, float(setup_timeout))
+            if setup_timeout is not None
+            else (max(self._timeout, WEIGHT_NEGOTIATE_FANOUT_TIMEOUT_S) if timeout is None else self._timeout)
+        )
+        self._bucket_count: int | None = None
 
     def call_async(self, method: str, *args: Any, **kwargs: Any) -> "_PeerFuture":
         """Submit ``method`` to every target now; ``.result()`` waits for all of them to settle.
@@ -291,14 +367,30 @@ class RoutedWeightPeerClient:
         The overlapped weight pipeline needs this to keep a fan-out delivery in flight while it
         gathers the next bucket. The bound counts from ``.result()``, not from submission.
         """
+        if method == "set_bucket_plan":
+            plan = args[0] if args else kwargs.get("plan")
+            self._bucket_count = len(plan) if isinstance(plan, Sized) and not isinstance(plan, (str, bytes)) else None
+        is_final_bucket = (
+            method == "apply_bucket"
+            and self._bucket_count is not None
+            and self._bucket_count > 0
+            and _apply_bucket_index(args, kwargs) == self._bucket_count - 1
+        )
+        use_setup_timeout = method in WEIGHT_SETUP_FANOUT_METHODS or is_final_bucket
         refs = {host.invoke.remote(self._wg_name, method, args, kwargs): cell for cell, host in self._targets}
-        return _PeerFuture(refs, getter=lambda pending_refs: self._settle(method, pending_refs))
+        return _PeerFuture(
+            refs,
+            getter=lambda pending_refs, use_setup=use_setup_timeout: self._settle(
+                method, pending_refs, use_setup_timeout=use_setup
+            ),
+        )
 
     def _call_all(self, method: str, *args: Any, **kwargs: Any) -> Any:
         return self.call_async(method, *args, **kwargs).result()
 
-    def _settle(self, method: str, refs: dict[Any, tuple[int, int]]) -> Any:
-        done, pending = ray.wait(list(refs), num_returns=len(refs), timeout=self._timeout)
+    def _settle(self, method: str, refs: dict[Any, tuple[int, int]], *, use_setup_timeout: bool = False) -> Any:
+        limit = self._setup_timeout if (use_setup_timeout or method in WEIGHT_SETUP_FANOUT_METHODS) else self._timeout
+        done, pending = ray.wait(list(refs), num_returns=len(refs), timeout=limit)
         failures: list[tuple[tuple[int, int], BaseException]] = []
         replies = []
         for ref in done:
@@ -310,7 +402,7 @@ class RoutedWeightPeerClient:
             failures.append(
                 (
                     refs[ref],
-                    TimeoutError(f"{method} did not finish within {self._timeout:g}s"),
+                    TimeoutError(f"{method} did not finish within {limit:g}s"),
                 )
             )
         if failures:
@@ -680,6 +772,7 @@ class _HostImpl:
     def __init__(self, pythonpath: tuple[str, ...] = ()):
         _redirect_worker_output()
         _prepend_actor_pythonpath(pythonpath)
+        self._compiler_cache_dirs: tuple[str, str] | None = _isolate_compiler_caches()
         self._bodies: dict[str, Any] = {}
         self._data_plane: str = "bulk_store"
         self._codec = False  # metadata/bulk seam off unless run_setup enables it
@@ -710,7 +803,12 @@ class _HostImpl:
         return [TokenBatchDescriptor(row.id, row.group_id, row_token_count(row), ray.put(row)) for row in rows]
 
     def plan_token_metadata(
-        self, n_mini: int, dp_world: int, token_budget: int, *batches: list[Any]
+        self,
+        n_mini: int,
+        dp_world: int,
+        token_budget: int,
+        *batches: list[Any],
+        token_pack_strategy: str = "long_short",
     ) -> tuple[tuple[int, ...], list[list[Any]]]:
         """Keep the compact descriptor plan on the worker; expose a small count receipt."""
         from cosmos_framework.posttrain.workers.dispatch import concat_batches
@@ -720,6 +818,7 @@ class _HostImpl:
             n_mini,
             dp_world,
             token_budget,
+            strategy=token_pack_strategy,
             token_count=lambda row: row.tokens if isinstance(row, TokenBatchDescriptor) else row_token_count(row),
         )
         return tuple(len(steps) for steps in plan), [pack for steps in plan for packs in steps for pack in packs]
@@ -809,6 +908,12 @@ class _HostImpl:
                         "trainer model_parallelism requires one policy execution replica and a "
                         f"per-replica world, got replicas={replicas}, dist_scope={dist_scope!r}"
                     )
+                if os.environ.get("POSTTRAIN_PERF_DIR"):
+                    from cosmos_framework.posttrain.integrations.framework_trainer.performance import (
+                        install_triton_meter,
+                    )
+
+                    install_triton_meter()
                 dp_replicate, dp_shard = model_parallelism
                 if dp_replicate * dp_shard != world:
                     raise ValueError(
@@ -836,6 +941,19 @@ class _HostImpl:
 
                 _warm = _torch.zeros(1, device="cuda" if _torch.cuda.is_available() else "cpu")  # [1]
                 dist.all_reduce(_warm)  # [1]
+                if self._compiler_cache_dirs and os.environ.get("POSTTRAIN_TRAINER_CACHE_SEED") and _warm.is_cuda:
+                    from cosmos_framework.posttrain.workers.inductor_seed import restore_trainer_cache
+
+                    restore_started = time.perf_counter()
+                    copied = restore_trainer_cache(
+                        Path(self._compiler_cache_dirs[0]),
+                        model_parallelism,
+                        context_parallel,
+                        _torch.__version__,
+                        _torch.cuda.get_device_capability(),
+                    )
+                    os.environ["POSTTRAIN_CACHE_RESTORE_S"] = str(time.perf_counter() - restore_started)
+                    print(f"[worker] trainer cache seed entries restored={copied}")
         # Construct ALL role bodies inside the actor (so trainer & rollout share one
         # in-actor model). setup_fn() -> {wg_name: body}. the contract tier-3 / §9.
         # Publish the injected model dims to the module-global accessor for the

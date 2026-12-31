@@ -33,6 +33,7 @@ from typing_extensions import Self, override
 from tyro.conf import Suppress
 
 from cosmos_framework.checkpoint.loading import CheckpointDirHf
+from cosmos_framework.checkpoint.lora_overlay import LoRAOverlayConfig, LoRAWeightsSource
 from cosmos_framework.configs.core.flags import TRAINING, StrEnum
 from cosmos_framework.contracts.inference import InferenceConfigView
 from cosmos_framework.inference.batched_cfg_policy import BatchedCfgModeField
@@ -500,6 +501,41 @@ class CheckpointConfig(pydantic.BaseModel):
         )
 
 
+def _build_lora_overlay_from_fields(
+    *,
+    lora_checkpoint_path: str | None,
+    lora_credential_path: str | None,
+    lora_weights_source: LoRAWeightsSource,
+    lora_rank: int | None,
+    lora_alpha: float | None,
+    lora_target_modules: str | None,
+    lora_zero_init: bool,
+) -> LoRAOverlayConfig | None:
+    if not lora_checkpoint_path and not lora_zero_init:
+        auxiliary_set = (
+            lora_credential_path is not None
+            or lora_weights_source != "auto"
+            or lora_rank is not None
+            or lora_alpha is not None
+            or lora_target_modules is not None
+        )
+        if auxiliary_set:
+            raise ValueError(
+                "Auxiliary LoRA options (lora_credential_path / lora_weights_source / lora_rank / "
+                "lora_alpha / lora_target_modules) require lora_checkpoint_path or lora_zero_init=True."
+            )
+        return None
+    return LoRAOverlayConfig(
+        checkpoint_path=lora_checkpoint_path,
+        credential_path=lora_credential_path,
+        weights_source=lora_weights_source,
+        rank=lora_rank,
+        alpha=lora_alpha,
+        target_modules=lora_target_modules,
+        zero_init=lora_zero_init,
+    )
+
+
 class CheckpointArgs(ConfigArgs):
     checkpoint_path: str
 
@@ -511,6 +547,27 @@ class CheckpointArgs(ConfigArgs):
     credential_path: str
     use_ema_weights: bool
     checkpoint_cache_dir: Path | None
+    # The LoRA overlay options are left out of a dump (for example setup_args.json) while they hold their defaults,
+    # so the resolved setup of a run without an overlay serializes exactly as it did before these fields existed.
+    lora_checkpoint_path: str | None = pydantic.Field(default=None, exclude_if=lambda value: value is None)
+    lora_credential_path: str | None = pydantic.Field(default=None, exclude_if=lambda value: value is None)
+    lora_weights_source: LoRAWeightsSource = pydantic.Field(default="auto", exclude_if=lambda value: value == "auto")
+    lora_rank: int | None = pydantic.Field(default=None, exclude_if=lambda value: value is None)
+    lora_alpha: float | None = pydantic.Field(default=None, exclude_if=lambda value: value is None)
+    lora_target_modules: str | None = pydantic.Field(default=None, exclude_if=lambda value: value is None)
+    lora_zero_init: bool = pydantic.Field(default=False, exclude_if=lambda value: value is False)
+
+    def build_lora_overlay_config(self) -> LoRAOverlayConfig | None:
+        """Build a validated ``LoRAOverlayConfig`` when LoRA overlay or zero-init is requested."""
+        return _build_lora_overlay_from_fields(
+            lora_checkpoint_path=self.lora_checkpoint_path,
+            lora_credential_path=self.lora_credential_path,
+            lora_weights_source=self.lora_weights_source,
+            lora_rank=self.lora_rank,
+            lora_alpha=self.lora_alpha,
+            lora_target_modules=self.lora_target_modules,
+            lora_zero_init=self.lora_zero_init,
+        )
 
     def download_checkpoint(self) -> Path:
         if self.checkpoint_hf is not None:
@@ -526,6 +583,18 @@ class CheckpointArgs(ConfigArgs):
                 raise ValueError("'config_file' is required")
             if self.config_file_type == ConfigFileType.MODULE and not self.experiment:
                 raise ValueError("'experiment' is required")
+        lora_overlay = self.build_lora_overlay_config()
+        if lora_overlay is not None:
+            if self.checkpoint_type != CheckpointType.DCP or self.config_file_type != ConfigFileType.MODULE:
+                raise ValueError(
+                    "LoRA DCP overlay (lora_checkpoint_path / lora_zero_init) requires a DCP training "
+                    "checkpoint with a MODULE recipe config_file."
+                )
+            if self.checkpoint_cache_dir is not None:
+                raise ValueError(
+                    "checkpoint_cache_dir is not supported with LoRA DCP overlay "
+                    "(lora_checkpoint_path / lora_zero_init)."
+                )
         return self
 
 
@@ -553,6 +622,33 @@ class CheckpointOverrides(ConfigOverrides):
     """If True, use EMA weights. Otherwise, use regular weights."""
     checkpoint_cache_dir: Training[Path | None] = None
     """Directory for caching S3 checkpoints."""
+    lora_checkpoint_path: Training[str | None] = None
+    """Optional trainable-only LoRA DCP checkpoint directory (local or s3://) overlaid onto checkpoint_path."""
+    lora_credential_path: Training[str | None] = None
+    """Optional S3 credentials file for lora_checkpoint_path (defaults to credential_path)."""
+    lora_weights_source: Training[LoRAWeightsSource] = "auto"
+    """Namespace to load from lora_checkpoint_path: 'auto' (follows base EMA preference), 'net', or 'net_ema'."""
+    lora_rank: Training[int | None] = None
+    """Optional LoRA rank override (defaults to the experiment / pipeline config value)."""
+    lora_alpha: Training[float | None] = None
+    """Optional LoRA alpha override (defaults to the experiment / pipeline config value)."""
+    lora_target_modules: Training[str | None] = None
+    """Optional comma-separated LoRA target modules override."""
+    lora_zero_init: Training[bool] = False
+    """Inject zero-initialized LoRA adapters (lora_B = 0) without loading an adapter checkpoint; the adapters then add
+    nothing to the base model."""
+
+    def build_lora_overlay_config(self) -> LoRAOverlayConfig | None:
+        """Build a validated ``LoRAOverlayConfig`` when LoRA overlay or zero-init is requested."""
+        return _build_lora_overlay_from_fields(
+            lora_checkpoint_path=self.lora_checkpoint_path,
+            lora_credential_path=self.lora_credential_path,
+            lora_weights_source=self.lora_weights_source,
+            lora_rank=self.lora_rank,
+            lora_alpha=self.lora_alpha,
+            lora_target_modules=self.lora_target_modules,
+            lora_zero_init=self.lora_zero_init,
+        )
 
     def _build_checkpoint(self, checkpoints: dict[str, CheckpointConfig]):
         # Detect checkpoint type

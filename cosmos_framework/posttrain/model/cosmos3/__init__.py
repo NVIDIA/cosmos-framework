@@ -25,6 +25,7 @@ from cosmos_framework.posttrain.utils.dist import is_dtensor_sharded, run_rank_c
 from cosmos_framework.posttrain.utils.identity import canonical_config_value, canonical_json_sha256, repo_relative_paths
 
 _VISION_ITEM_SEED_DOMAIN: bytes = b"posttrain.cosmos3.vision-item-encode.v1\0"
+_WAN2PT2_TARGET: str = "cosmos_framework.runtime.manifests.wan2pt2.Wan2pt2VAEInterface"
 _ROPE_RUNTIME_ATTRIBUTE_SUFFIXES: tuple[str, ...] = (
     "inv_freq",
     "max_seq_len_cached",
@@ -634,7 +635,18 @@ class Cosmos3FlowPolicy:
     def reference_semantics_identity(self) -> dict[str, int | str]:
         """Identify non-tensor settings that affect encoding, packing, noise, or reference forward."""
         model_config = self.pipeline.config
-        projection = {field: getattr(model_config, field) for field in _REFERENCE_SEMANTIC_CONFIG_FIELDS}
+        projection = canonical_config_value(
+            {field: getattr(model_config, field) for field in _REFERENCE_SEMANTIC_CONFIG_FIELDS}
+        )
+        # LazyCall materializes False, but pre-offload Wan checkpoints have no such key.
+        # Normalize only the projected copy, for both callable and serialized targets.
+        tokenizer = projection["tokenizer"]
+        if (
+            isinstance(tokenizer, dict)
+            and tokenizer.get("_target_") in (_WAN2PT2_TARGET, {"__callable__": _WAN2PT2_TARGET})
+            and tokenizer.get("offload_decoder") is False
+        ):
+            del tokenizer["offload_decoder"]
         rmsnorm_inventory = getattr(self, "_fp32_rmsnorm_inventories", {})
         return {
             "adapter": "posttrain.cosmos3-flow-policy",
@@ -642,7 +654,7 @@ class Cosmos3FlowPolicy:
             "contract_version": 3,
             **({"nft_prediction_mode": self.nft_prediction_mode} if self.nft_prediction_mode != "snapshot" else {}),
             "mot_pipeline_config_sha256": canonical_json_sha256(
-                repo_relative_paths(canonical_config_value(projection)),
+                repo_relative_paths(projection),
                 context="MoT pipeline reference config",
             ),
             "rmsnorm_contract": "recognized-fp32-v1" if rmsnorm_inventory else "native-v1",

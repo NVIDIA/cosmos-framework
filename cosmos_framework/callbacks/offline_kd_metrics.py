@@ -7,7 +7,9 @@ Each step's ``offline_kd_metric_sums`` are summed over its microbatches and WORL
 ``[sum, count]`` report entries); a log line averages those per-step values over the logging window, as
 Megatron's ``training_log``. The KD settings ride in the checkpoint's trainer state as one JSON string (restored by
 ``checkpoint.dcp`` like ``dataset_exposure``); a resume with other settings, KD on -> off included, stops unless
-``kd_change_at_resume`` names the reason (Megatron ``kd_recipe`` check 5). Without KD the callback only does that check.
+``kd_change_at_resume`` names the reason (Megatron ``kd_recipe`` check 5). The settings carry the teacher's content
+identifier (``teacher_identity``) when the KD loader's cache records one, so another teacher of the same plan stops a
+resume and a relocated copy does not. Without KD the callback only does that check.
 A warm start that loads only the weights is not checked.
 """
 
@@ -31,7 +33,10 @@ from cosmos_framework.contracts.offline_kd import (
     reduce_metric_sums,
     resume_changes,
 )
-from cosmos_framework.datasets.reasoner.pack_plan_teacher import build_pack_plan_kd_dataloader
+from cosmos_framework.datasets.reasoner.pack_plan_teacher import (
+    build_pack_plan_kd_dataloader,
+    teacher_identity,
+)
 from cosmos_framework.parallelism import context as distributed
 from cosmos_framework.runtime.logging import log
 
@@ -43,9 +48,36 @@ class OfflineKDMetrics(Callback):
         self._step: torch.Tensor | None = None
         self._window: dict[str, float] = {}
         self._steps = 0
+        self._teacher: tuple[str | None, str] | None = None  # (identifier, root named in the message), read once
 
     def _kd(self) -> OfflineKDConfig | None:
         return offline_kd_config(self.config.model.config.policy)
+
+    def _teacher_info(self) -> tuple[str | None, str]:
+        """(identifier, root named in a stop) of the KD loader's teacher, read once per rank and logged."""
+        if self._teacher is None:
+            loader = getattr(self.config, "dataloader_train", None)
+            if _is_kd_loader(loader):
+                root = loader.get("teacher_root")
+                identity = teacher_identity(loader.get("plan_dir"), root)
+                self._teacher = (identity, root or "the plan's declared root")
+                if distributed.is_rank0():
+                    if identity is None:
+                        log.warning("[offline-kd] the teacher cache records no row-file digests: a resume will not "
+                                    "detect a different teacher")  # fmt: skip
+                    else:
+                        log.info(f"[offline-kd] teacher identity {identity} ({self._teacher[1]})")
+            else:
+                self._teacher = (None, "")
+        return self._teacher
+
+    def _settings(self, kd: OfflineKDConfig) -> dict[str, Any]:
+        """The KD settings with the teacher identifier of the KD loader's root (None without a KD loader or digests)."""
+        return kd.settings() | {"teacher": self._teacher_info()[0]}
+
+    def on_train_start(self, model: Any, iteration: int = 0) -> None:
+        if self._kd() is not None:  # read at start-up on every rank, not first at a checkpoint save hours later
+            self._teacher_info()
 
     def on_training_step_batch_end(
         self,
@@ -91,7 +123,7 @@ class OfflineKDMetrics(Callback):
         kd = self._kd()
         if kd is not None:
             trainer_state = state_dict["trainer"] if "trainer" in state_dict else state_dict
-            trainer_state[STATE_KEY] = json.dumps(kd.settings(), sort_keys=True)
+            trainer_state[STATE_KEY] = json.dumps(self._settings(kd), sort_keys=True)
 
     def on_load_checkpoint(self, model: Any, state_dict: dict[str, Any]) -> None:
         if "iteration" not in state_dict:  # A warm start that restores no trainer state (load_training_state=False).
@@ -101,13 +133,15 @@ class OfflineKDMetrics(Callback):
         if kd is None:
             changes = [f"KD on in the checkpoint's run {encoded}, off now"] if encoded is not None else []
         else:
-            changes = resume_changes(json.loads(encoded) if encoded else None, kd.settings())
+            changes = resume_changes(json.loads(encoded) if encoded else None, self._settings(kd))
         if not changes:
             if reason:
                 log.warning(
                     "[offline-kd] kd_change_at_resume given, but the KD settings equal the checkpoint's: drop it"
                 )
             return
+        if self._teacher is not None:  # name the root this run reads next to a teacher change
+            changes = [f"{c} (now reading {self._teacher[1]})" if c.startswith("teacher ") else c for c in changes]
         change = f"the KD settings differ from the checkpoint's: {'; '.join(changes)}"
         if not reason:
             raise RuntimeError(f"[offline-kd] {change}: set kd_change_at_resume=<reason> to resume anyway")
@@ -124,13 +158,17 @@ KD_LOADER_FIELDS = {
 }
 
 
+def _is_kd_loader(loader: Any) -> bool:
+    target = loader.get("_target_") if isinstance(loader, (dict, DictConfig)) else None
+    name = f"{build_pack_plan_kd_dataloader.__module__}.{build_pack_plan_kd_dataloader.__qualname__}"
+    return target is build_pack_plan_kd_dataloader or target == name
+
+
 def check_kd_loader(loader: Any, policy: Any) -> None:
     """Stop when the KD loader's resolved settings differ from the policy's: the policy is what the recipe check, the
     report and the resume check read, so a loader override (``dataloader_train.max_token_mismatch=-1``) would let the
     reader drop rows that an on-recipe policy forbids. Change the policy field instead (with ``kd_off_recipe``)."""
-    target = loader.get("_target_") if isinstance(loader, (dict, DictConfig)) else None
-    name = f"{build_pack_plan_kd_dataloader.__module__}.{build_pack_plan_kd_dataloader.__qualname__}"
-    if target is not build_pack_plan_kd_dataloader and target != name:
+    if not _is_kd_loader(loader):
         return
     defaults = inspect.signature(build_pack_plan_kd_dataloader).parameters
     differ = [

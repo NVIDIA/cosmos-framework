@@ -1334,7 +1334,10 @@ class SelfForcingDMDExecutor(DMDTrainingBase, InteractiveMoTExecutor):
         input_text_indexes, sequence_plans, gen_data_clean, memory_info, data_resolutions, _ = (
             self._get_training_inputs(data_batch, iteration)
         )
-        sequence_plans = self._sync_transfer_conditioning_plans(sequence_plans, gen_data_clean)
+        # The V2 sensor executor synchronizes the replay clock across HSDP. Its per-view
+        # and whole-sensor conditions belong to the CP owner and must stay sample-local.
+        if "radar" not in getattr(self.pipeline.config, "joint_sensor_modalities", ()):
+            sequence_plans = self._sync_transfer_conditioning_plans(sequence_plans, gen_data_clean)
         if data_resolutions is None:
             data_resolutions = [self.config.resolution] * gen_data_clean.batch_size
         if self.config.sf_rollout_num_pixel_frames is not None:

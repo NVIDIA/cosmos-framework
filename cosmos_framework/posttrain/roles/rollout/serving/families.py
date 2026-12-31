@@ -365,6 +365,25 @@ FAMILIES: dict[str, type[ModelFamily]] = {
 SOURCE_ROOT = Path(__file__).resolve().parents[3]
 
 
+def uses_shared_engine_load(
+    family: type[ModelFamily],
+    *,
+    direct_group_affinity: bool = False,
+    multi_turn_session_routing: str = "consistent_hash",
+    multi_turn_eval_session_routing: str = "consistent_hash",
+    replicas: int | None = None,
+) -> bool:
+    """Return whether serving needs ``SharedEngineLoad`` tracking and worker-0 KV polling."""
+    return (
+        family is SingleTurn
+        or direct_group_affinity
+        or (
+            (replicas is None or replicas > 1)
+            and "least_load" in (multi_turn_session_routing, multi_turn_eval_session_routing)
+        )
+    )
+
+
 def load_family(path: str) -> type[ModelFamily]:
     """The registered family ``path`` names, its own files checked; raises naming the key on any other value."""
     family = FAMILIES.get(path) if isinstance(path, str) else None

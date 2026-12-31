@@ -36,15 +36,18 @@ import re
 from collections.abc import Callable, Generator, MutableMapping
 from dataclasses import dataclass, field
 from functools import cache
+from importlib.metadata import version
 from typing import Any, cast
 
 import torch
 import torch.distributed as dist
+import torch.distributed._functional_collectives as funcol
 import torch.nn as nn
 from torch.distributed.tensor import DTensor, Shard
 
 from cosmos_framework.parallelism.context import get_local_tensor_if_DTensor
 from cosmos_framework.runtime.logging import log
+from cosmos_framework.trainer.optimization.packed_shapes import DenseLayout
 
 # Default regex patterns (matched with ``re.search`` against the dotted parameter
 # name) that force an ``nn.Linear`` weight onto the AdamW side -- i.e. output heads.
@@ -52,6 +55,13 @@ from cosmos_framework.runtime.logging import log
 # alternative names used elsewhere. Users add more (e.g. MoE routers) via
 # ``orthogonalize_skip_patterns``; the two are concatenated into a single check.
 DEFAULT_ORTHOGONALIZE_SKIP_PATTERNS: tuple[str, ...] = (r"lm_head", r"embed_out", r"output_layer")
+
+
+def has_replicas(p: torch.Tensor) -> bool:
+    """A size-one Replicate placement has no peer running a separate update."""
+    return isinstance(p, DTensor) and any(
+        placement.is_replicate() and p.device_mesh.size(mesh_dim=dim) > 1 for dim, placement in enumerate(p.placements)
+    )
 
 
 def split_orthogonalizable_params(
@@ -272,19 +282,62 @@ def _quintic_impl(G: torch.Tensor, steps: int = 5) -> torch.Tensor:  # G: [M,N] 
 _quintic_compiled = torch.compile(_quintic_impl, fullgraph=True)
 
 
+_REQUIRED_DETERMINISTIC_COMPILE_OPTIONS: dict[str, int | bool] = {
+    "deterministic": True,
+    "dynamic_scale_rblock": False,
+    "max_autotune": False,
+    "max_autotune_pointwise": False,
+    "max_autotune_gemm": False,
+    "coordinate_descent_tuning": False,
+    "combo_kernels_autotune": 0,
+    "benchmark_combo_kernel": False,
+    "triton.autotune_pointwise": False,
+    "triton.autotune_cublasLt": False,
+    "triton.multi_kernel": 0,
+    "benchmark_fusion": False,
+}
+_OPTIONAL_DETERMINISTIC_COMPILE_OPTIONS: dict[str, int | bool] = {
+    "max_autotune_reduction": False,
+    "max_autotune_foreach": False,
+    # Older Inductor versions only control FMA via emulate_precision_casts,
+    # which would also change intermediate BF16 rounding.
+    "triton.enable_fp_fusion": False,
+}
+
+
+def deterministic_compile_options() -> dict[str, int | bool]:
+    """Validate the compiler before any in-place momentum or parameter update."""
+    supported = set(torch._inductor.list_options())
+    missing = _REQUIRED_DETERMINISTIC_COMPILE_OPTIONS.keys() - supported
+    if missing:
+        raise RuntimeError(f"PyTorch {torch.__version__} lacks required Inductor options: {', '.join(sorted(missing))}")
+    return {
+        **_REQUIRED_DETERMINISTIC_COMPILE_OPTIONS,
+        **{key: value for key, value in _OPTIONAL_DETERMINISTIC_COMPILE_OPTIONS.items() if key in supported},
+    }
+
+
+def deterministic_compile_signature() -> tuple[str, str, tuple[tuple[str, object], ...]]:
+    """Return comparable compiler versions and options for distributed setup."""
+    options = {**_PRE_NS_COMPILE_OPTIONS, **deterministic_compile_options()}
+    return str(torch.__version__), version("triton"), tuple(sorted(options.items()))
+
+
 @cache
-def _deterministic_reduction(fn: Callable, *, combo: bool = False) -> Callable:
+def _deterministic_reduction(fn: Callable, *, combo: bool = False, static: bool = False) -> Callable:
     # Dynamo can reset the process-wide Inductor flags when it restores ATen state. Put the
     # options on each graph so they survive retracing, without changing unrelated kernels.
     options = dict(_PRE_NS_COMPILE_OPTIONS) if combo else {}
-    options.update(deterministic=True, dynamic_scale_rblock=False)
-    return torch.compile(fn, fullgraph=True, options=options)
+    options.update(deterministic_compile_options())
+    # Only the whole-matrix reductions have a bounded set of layouts. Automatic
+    # shape generalization there can change rounding after a different warmup.
+    return torch.compile(fn, fullgraph=True, dynamic=False if static else None, options=options)
 
 
 def zeropower_via_newtonschulz_quintic(
     G: torch.Tensor, steps: int = 5, *, deterministic: bool = False
 ) -> torch.Tensor:  # G/returns: [...,M,N]
-    kernel = _deterministic_reduction(_quintic_impl) if deterministic else _quintic_compiled
+    kernel = _deterministic_reduction(_quintic_impl, static=True) if deterministic else _quintic_compiled
     return kernel(G, steps)
 
 
@@ -318,13 +371,17 @@ def _compute_pre_ns_update_impl(
     return pre_ns
 
 
-@torch.compile(fullgraph=True)
+_compute_pre_ns_update_compiled = torch.compile(_compute_pre_ns_update_impl, fullgraph=True)
+
+
 def compute_pre_ns_update(
     grad: torch.Tensor,
     momentum_buffer: torch.Tensor,
     momentum: float = 0.95,
     nesterov: bool = True,
     output_dtype: torch.dtype | None = None,
+    *,
+    deterministic: bool = False,
 ) -> torch.Tensor:  # grad/momentum_buffer: [M,N], returns [M,N]
     """
     Compute the pre-Newton-Schulz update (momentum + optional Nesterov).
@@ -338,11 +395,13 @@ def compute_pre_ns_update(
         momentum: Momentum coefficient.
         nesterov: Whether to use Nesterov momentum.
         output_dtype: Optional dtype conversion fused into the compiled update.
+        deterministic: Pin the graph's Inductor scheduling and tuning options.
 
     Returns:
         Pre-NS update tensor (same shape as grad).
     """
-    return _compute_pre_ns_update_impl(grad, momentum_buffer, momentum, nesterov, output_dtype)  # [M,N]
+    kernel = _deterministic_reduction(_compute_pre_ns_update_impl) if deterministic else _compute_pre_ns_update_compiled
+    return kernel(grad, momentum_buffer, momentum, nesterov, output_dtype)  # [M,N]
 
 
 _PRE_NS_COMPILE_OPTIONS: dict[str, str | int | bool | Callable] = {
@@ -358,17 +417,16 @@ _PRE_NS_COMPILE_OPTIONS: dict[str, str | int | bool | Callable] = {
 }
 
 
-@torch.compile(fullgraph=True, options=_PRE_NS_COMPILE_OPTIONS)
-def compute_pre_ns_updates_and_pack(
+def _compute_pre_ns_updates_and_pack_impl(
     grads: list[torch.Tensor],
     momentum_buffers: list[torch.Tensor],
     active_indices: list[int],
     local_param_shard: torch.Tensor,
     actual_batch_size: int,
     batch_capacity: int,
-    momentum: float = 0.95,
-    nesterov: bool = True,
-    output_dtype: torch.dtype = torch.bfloat16,
+    momentum: float,
+    nesterov: bool,
+    output_dtype: torch.dtype,
 ) -> torch.Tensor:  # grads/momentum_buffers/local_param_shard: [M,N] each, returns [S,M,N]
     """Compute active pre-NS updates and pack active, inactive, and padding slots in one graph."""
     pre_ns_updates = [
@@ -382,6 +440,63 @@ def compute_pre_ns_updates_and_pack(
         for index in range(batch_capacity)
     ]  # [M,N] each
     return torch.stack(slots, dim=0)  # [S,M,N]
+
+
+_compute_pre_ns_updates_and_pack_compiled = torch.compile(
+    _compute_pre_ns_updates_and_pack_impl, fullgraph=True, options=_PRE_NS_COMPILE_OPTIONS
+)
+
+
+def compute_pre_ns_updates_and_pack(
+    grads: list[torch.Tensor],
+    momentum_buffers: list[torch.Tensor],
+    active_indices: list[int],
+    local_param_shard: torch.Tensor,
+    actual_batch_size: int,
+    batch_capacity: int,
+    momentum: float = 0.95,
+    nesterov: bool = True,
+    output_dtype: torch.dtype = torch.bfloat16,
+    *,
+    deterministic: bool = False,
+    triton_packed: bool = False,
+    layout: DenseLayout | None = None,
+    dispatch: dict[str, int] | None = None,
+) -> torch.Tensor:  # grads/momentum_buffers/local_param_shard: [M,N] each, returns [S,M,N]
+    if triton_packed:
+        from cosmos_framework.trainer.optimization.prens_prepack2 import execute
+
+        inputs = (
+            grads,
+            momentum_buffers,
+            active_indices,
+            local_param_shard,
+            actual_batch_size,
+            batch_capacity,
+            momentum,
+            nesterov,
+            output_dtype,
+        )
+        if not deterministic:
+            packed = execute(inputs, layout=layout, dispatch=dispatch)
+            if packed is not None:
+                return packed
+    kernel = (
+        _deterministic_reduction(_compute_pre_ns_updates_and_pack_impl, combo=True)
+        if deterministic
+        else _compute_pre_ns_updates_and_pack_compiled
+    )
+    return kernel(
+        grads,
+        momentum_buffers,
+        active_indices,
+        local_param_shard,
+        actual_batch_size,
+        batch_capacity,
+        momentum,
+        nesterov,
+        output_dtype,
+    )  # [S,M,N]
 
 
 def _compute_pre_ns_update_moe_expert_impl(
@@ -412,13 +527,19 @@ def _compute_pre_ns_update_moe_expert_impl(
     return pre_ns, active
 
 
-@torch.compile(fullgraph=True, options=_PRE_NS_COMPILE_OPTIONS)
+_compute_pre_ns_update_moe_expert_compiled = torch.compile(
+    _compute_pre_ns_update_moe_expert_impl, fullgraph=True, options=_PRE_NS_COMPILE_OPTIONS
+)
+
+
 def compute_pre_ns_update_moe_expert(
     grad: torch.Tensor,
     momentum_buffer: torch.Tensor,
     momentum: float = 0.95,
     nesterov: bool = True,
     active: torch.Tensor | None = None,
+    *,
+    deterministic: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:  # grad/momentum_buffer: [E,M,N], active: [E], returns ([E,M,N], [E])
     """
     Per-expert masked momentum for stacked MoE experts.
@@ -447,6 +568,7 @@ def compute_pre_ns_update_moe_expert(
         nesterov: Whether to use Nesterov momentum.
         active: Optional precomputed per-expert mask ``[E]``. ``None`` derives it from
             ``grad``; row-sharded experts pass the mask reduced over their row-shard group.
+        deterministic: Pin the graph's Inductor scheduling and tuning options.
 
     Returns:
         pre_ns: Pre-Newton-Schulz update, shape ``[E, M, N]``.
@@ -456,7 +578,12 @@ def compute_pre_ns_update_moe_expert(
     # element. An expert with no tokens routed produces an exactly-zero gradient
     # slice, so this is an exact "was this expert updated" test. Masked SGD-style
     # momentum keeps inactive experts frozen; see the impl for the arithmetic.
-    return _compute_pre_ns_update_moe_expert_impl(grad, momentum_buffer, momentum, nesterov, active)
+    kernel = (
+        _deterministic_reduction(_compute_pre_ns_update_moe_expert_impl, combo=True)
+        if deterministic
+        else _compute_pre_ns_update_moe_expert_compiled
+    )
+    return kernel(grad, momentum_buffer, momentum, nesterov, active)
 
 
 @torch.compile(fullgraph=True, options=_PRE_NS_COMPILE_OPTIONS)
@@ -520,45 +647,33 @@ def compute_pre_ns_updates_moe_expert(
     return [r[0] for r in results], [r[1] for r in results]
 
 
-def _apply_stacked_expert_update_impl(
-    target: torch.Tensor,
-    ortho: torch.Tensor,
-    active: torch.Tensor,
-    wd_factor: torch.Tensor,
-    neg_adjusted_lr: torch.Tensor,
-    hyperball_radius: torch.Tensor | None = None,
-    hyperball_enabled: torch.Tensor | None = None,
-    normalize_hyperball_update: bool = False,
-    hyperball_eps: float = 1e-8,
-) -> None:  # target/ortho: [E,M,N], active: [E], wd_factor/neg_adjusted_lr: [] scalars
-    """Masked weight decay + scaled update for one matrix, in place on ``target``.
+def sum_over_row_shards(partials: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:  # [...] -> [...]
+    """Sum per-rank FP32 partials over ``group`` in rank order.
 
-    Zeroes inactive experts in ``ortho`` here rather than in the caller: the mask is
-    exactly 0 or 1, so applying it before or after the dtype cast is bit-identical,
-    and doing it inside the graph saves a per-matrix eager multiply and cast.
-
-    Undecorated so it inlines into the compiled batched entry point below.
+    Replicas of a row-shard group run separate communicators, and an all-reduce may sum in a different order on
+    each, so replicated experts could drift apart. Gathering the partials and summing them locally gives every
+    replica the same bits. The partials are a few scalars per expert, so the gather costs the same as the
+    all-reduce it replaces. Functional, so it also traces into compiled graphs.
     """
-    if hyperball_enabled is not None:
-        # The batching wrapper constructs the enable mask and radii together;
-        # the mask is the control signal, while radii may contain placeholders
-        # for vanilla-DION2 entries in a mixed batch.
-        radius = cast(torch.Tensor, hyperball_radius).view(-1, 1, 1)  # [E,1,1]
-        if normalize_hyperball_update:
-            ortho_fp32 = ortho.float()
-            ortho_norm = ortho_fp32.norm(dim=(-2, -1), keepdim=True).clamp_min(hyperball_eps)
-            normalized = ortho_fp32 * (radius / ortho_norm)
-            ortho = torch.where(hyperball_enabled, normalized, ortho_fp32)
+    gathered = funcol.all_gather_tensor(partials.reshape(-1), 0, group)  # [S*K], rank-major
+    return gathered.view(-1, partials.numel()).sum(dim=0).view(partials.shape)  # [...]
 
-    a = active.view(-1, 1, 1).to(target.dtype)  # [E,1,1] in {0, 1}
-    target.mul_(1 - a * wd_factor)  # [E,M,N]
-    target.add_(ortho.to(target.dtype) * a * neg_adjusted_lr)  # [E,M,N]
-    if hyperball_enabled is not None:
-        trial_norm = target.float().norm(dim=(-2, -1), keepdim=True).clamp_min(hyperball_eps)
-        retract = radius / trial_norm
-        retract_active = active.view(-1, 1, 1) & hyperball_enabled
-        retract = torch.where(retract_active, retract, torch.ones_like(retract))
-        target.mul_(retract.to(target.dtype))
+
+def _expert_matrix_norms(
+    matrices: list[torch.Tensor], group: dist.ProcessGroup | None, eps: float
+) -> list[torch.Tensor]:  # each [E,M,N] -> [E,1,1] fp32
+    """Clamped Frobenius norm of each expert matrix of every stacked tensor; summed over ``group`` when it splits
+    the matrices.
+
+    Row-sharded experts (see :func:`expert_row_shard_spec`) hold a slice of each matrix, so the squares
+    are summed over the row-shard group, in one functional collective for the whole list that traces into the
+    compiled apply graph.
+    """
+    if group is None:
+        return [x.float().norm(dim=(-2, -1), keepdim=True).clamp_min(eps) for x in matrices]  # [E,1,1] each
+    sumsq = torch.cat([x.float().square().sum(dim=(-2, -1)) for x in matrices])  # [sum E], this rank's slices
+    norms = sum_over_row_shards(sumsq, group).sqrt().clamp_min(eps)  # [sum E]
+    return [norm.view(-1, 1, 1) for norm in norms.split([x.shape[0] for x in matrices])]  # [E,1,1] each
 
 
 def _apply_stacked_expert_updates(
@@ -571,22 +686,44 @@ def _apply_stacked_expert_updates(
     hyperball_enabled: torch.Tensor | None = None,
     normalize_hyperball_updates: bool = False,
     hyperball_eps: float = 1e-8,
+    norm_group: dist.ProcessGroup | None = None,
 ) -> None:  # targets/orthos: [E,M,N] each, actives: [E] each, wd_factors/neg_adjusted_lrs: [N_mat]
-    """Apply a whole expert-matrix batch in ONE graph (see combo_kernels note above)."""
+    """Apply a whole expert-matrix batch in ONE graph (see combo_kernels note above): per-expert masked weight
+    decay + scaled update, in place on each target, with the optional Hyperball normalization and retraction.
+
+    Zeroes inactive experts in ``ortho`` here rather than in the caller: the mask is
+    exactly 0 or 1, so applying it before or after the dtype cast is bit-identical,
+    and doing it inside the graph saves a per-matrix eager multiply and cast.
+
+    Each matrix's update depends only on its own tensors, so the batch runs phase by phase: the Hyperball norms
+    of all matrices are taken together, one row-shard reduction per phase rather than one per matrix.
+    """
+    radii: list[torch.Tensor] = []
+    enabled: list[torch.Tensor] = []
+    if hyperball_enabled is not None:
+        # The batching wrapper constructs the enable mask and radii together;
+        # the mask is the control signal, while radii may contain placeholders
+        # for vanilla-DION2 entries in a mixed batch.
+        radii = [cast(torch.Tensor, hyperball_radii)[i].view(-1, 1, 1) for i in range(len(targets))]  # [E,1,1] each
+        enabled = [hyperball_enabled[i] for i in range(len(targets))]
+        if normalize_hyperball_updates:
+            orthos_fp32 = [ortho.float() for ortho in orthos]
+            ortho_norms = _expert_matrix_norms(orthos_fp32, norm_group, hyperball_eps)  # [E,1,1] each
+            orthos = [
+                torch.where(on, ortho * (radius / norm), ortho)
+                for ortho, norm, radius, on in zip(orthos_fp32, ortho_norms, radii, enabled)
+            ]
     for i, (target, ortho, active) in enumerate(zip(targets, orthos, actives)):
-        radius = None if hyperball_radii is None else hyperball_radii[i]
-        enabled = None if hyperball_enabled is None else hyperball_enabled[i]
-        _apply_stacked_expert_update_impl(
-            target,
-            ortho,
-            active,
-            wd_factors[i],
-            neg_adjusted_lrs[i],
-            radius,
-            enabled,
-            normalize_hyperball_updates,
-            hyperball_eps,
-        )
+        a = active.view(-1, 1, 1).to(target.dtype)  # [E,1,1] in {0, 1}
+        target.mul_(1 - a * wd_factors[i])  # [E,M,N]
+        target.add_(ortho.to(target.dtype) * a * neg_adjusted_lrs[i])  # [E,M,N]
+    if hyperball_enabled is not None:
+        trial_norms = _expert_matrix_norms(targets, norm_group, hyperball_eps)  # [E,1,1] each
+        for target, active, trial_norm, radius, on in zip(targets, actives, trial_norms, radii, enabled):
+            retract = radius / trial_norm
+            retract_active = active.view(-1, 1, 1) & on
+            retract = torch.where(retract_active, retract, torch.ones_like(retract))
+            target.mul_(retract.to(target.dtype))
 
 
 _apply_stacked_expert_updates_compiled = torch.compile(
@@ -607,6 +744,7 @@ def apply_stacked_expert_updates_batched(
     hyperball_eps: float = 1e-8,
     *,
     deterministic: bool = False,
+    norm_group: dist.ProcessGroup | None = None,
 ) -> None:
     """Batched form of :func:`_apply_stacked_expert_matrix_update`.
 
@@ -627,7 +765,9 @@ def apply_stacked_expert_updates_batched(
 
     When ``hyperball_radii`` is provided, direct-mode update normalization and
     post-step retraction run inside the same compiled graph as the ordinary
-    decay/update math. A ``None`` entry leaves that matrix on vanilla DION2.
+    decay/update math. A ``None`` entry leaves that matrix on vanilla DION2. ``norm_group`` is the
+    row-shard group of row-sharded experts (every matrix of the batch shares it), over which the
+    Hyperball norms are taken; ``None`` when every local expert matrix is whole.
     """
     if not local_params:
         return
@@ -665,7 +805,7 @@ def apply_stacked_expert_updates_batched(
         ).view(-1, 1, 1, 1)
 
     apply = (
-        _deterministic_reduction(_apply_stacked_expert_updates, combo=True)
+        _deterministic_reduction(_apply_stacked_expert_updates, combo=True, static=True)
         if deterministic
         else _apply_stacked_expert_updates_compiled
     )
@@ -679,6 +819,7 @@ def apply_stacked_expert_updates_batched(
         hyperball_enabled,
         normalize_hyperball_updates,
         hyperball_eps,
+        norm_group,
     )
 
     if use_master:
@@ -712,6 +853,8 @@ class _ExpertApplyGroup:
     hyperball_radius_for: Callable[[nn.Parameter, int | None], torch.Tensor | None] | None = None
     normalize_hyperball_updates: bool = False
     hyperball_eps: float = 1e-8
+    # Row-shard group of row-sharded experts, over which the Hyperball norms are taken.
+    norm_group: dist.ProcessGroup | None = None
 
     def add(
         self,
@@ -770,6 +913,7 @@ class _ExpertApplyGroup:
                 hyperball_radii=radii,
                 normalize_hyperball_updates=self.normalize_hyperball_updates,
                 hyperball_eps=self.hyperball_eps,
+                norm_group=self.norm_group,
             )
         if self.post_update is not None:
             for p, local_param, master, active, logical_index in zip(
@@ -1432,6 +1576,7 @@ def _apply_stacked_expert_matrix_update(
             local_param.add_(ortho.to(local_param.dtype) * (-adjusted_lr))
     else:
         radius = context.hyperball_radius_for(p, logical_index)
+        row_shard = context.row_shard_spec_for(p) if context.row_shard_spec_for is not None else None
         apply_stacked_expert_updates_batched(
             [local_param],
             [ortho],
@@ -1444,6 +1589,7 @@ def _apply_stacked_expert_matrix_update(
             context.normalize_hyperball_updates,
             context.hyperball_eps,
             deterministic=context.deterministic_reductions,
+            norm_group=None if row_shard is None else row_shard.process_group,
         )
 
     if context.post_update is not None:
@@ -1469,6 +1615,7 @@ def _step_one_stacked_expert_param(
             prep.momentum,
             momentum=context.momentum,
             nesterov=context.nesterov,
+            deterministic=context.deterministic_reductions,
         )
     else:
         ((group_active,),) = _all_reduce_expert_activity([[prep.local_grad]], row_shard)
@@ -1477,6 +1624,7 @@ def _step_one_stacked_expert_param(
             prep.momentum,
             momentum=context.momentum,
             nesterov=context.nesterov,
+            deterministic=context.deterministic_reductions,
             active=group_active,
         )
     if row_shard is None:
@@ -1944,6 +2092,7 @@ def _step_stacked_moe_megabatch(
             hyperball_radius_for=context.hyperball_radius_for,
             normalize_hyperball_updates=context.normalize_hyperball_updates,
             hyperball_eps=context.hyperball_eps,
+            norm_group=None if row_shard is None else row_shard.process_group,
         )
         up_group = _ExpertApplyGroup(
             update_transform=context.update_transform,
@@ -1951,6 +2100,7 @@ def _step_stacked_moe_megabatch(
             hyperball_radius_for=context.hyperball_radius_for,
             normalize_hyperball_updates=context.normalize_hyperball_updates,
             hyperball_eps=context.hyperball_eps,
+            norm_group=None if row_shard is None else row_shard.process_group,
         )
         down_group = _ExpertApplyGroup(
             update_transform=context.update_transform,
@@ -1958,6 +2108,7 @@ def _step_stacked_moe_megabatch(
             hyperball_radius_for=context.hyperball_radius_for,
             normalize_hyperball_updates=context.normalize_hyperball_updates,
             hyperball_eps=context.hyperball_eps,
+            norm_group=None if row_shard is None else row_shard.process_group,
         )
 
         g_idx = d_idx = 0

@@ -264,12 +264,13 @@ def plan_token_train_batches(
     *,
     n_mini: int,
     train_token_budget: int,
+    token_pack_strategy: str = "long_short",
 ) -> list[list[PerCell]]:
     """Split ``samples`` into ``[mini][micro]`` token-budget packs using ``token_batch_plan``."""
     from cosmos_framework.posttrain.workers.token_batching import token_batch_plan
 
     ranks, dp_world, dp_rank_of = _trainer_dp_map(consumer)
-    plan = token_batch_plan(list(samples), n_mini, dp_world, train_token_budget)
+    plan = token_batch_plan(list(samples), n_mini, dp_world, train_token_budget, strategy=token_pack_strategy)
     return [
         [PerCell(cells={(0, k): [s.ref for s in packs[dp_rank_of[k]]] for k in range(ranks)}) for packs in steps]
         for steps in plan

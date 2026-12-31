@@ -10,6 +10,7 @@ from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLVisionModel
 
 from cosmos_framework.model.attention import hf_attention_cosmos
 from cosmos_framework.runtime.manifests.reasoner_patches import (
+    _VISION_ATTENTION_WARMUP_SHAPES,
     patch_qwen3_vl_vision_attention,
     patch_qwen3_vl_vision_varlen_attention,
     warm_up_qwen3_vl_vision_attention,
@@ -44,8 +45,10 @@ def _record_calls(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
 def test_a_trainable_tower_warms_up_forward_and_backward(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = _record_calls(monkeypatch)
     rng_state = torch.get_rng_state()
-    assert warm_up_qwen3_vl_vision_attention(torch.nn.ModuleList([_tower()]), torch.device("cpu")) == 3
-    assert calls == [True] * 3
+    assert warm_up_qwen3_vl_vision_attention(torch.nn.ModuleList([_tower()]), torch.device("cpu")) == len(
+        _VISION_ATTENTION_WARMUP_SHAPES
+    )
+    assert calls == [True] * len(_VISION_ATTENTION_WARMUP_SHAPES)
     assert torch.equal(torch.get_rng_state(), rng_state), "the warm-up consumed the default RNG"
 
 
@@ -60,8 +63,10 @@ def test_a_tower_trained_only_after_its_blocks_warms_up_forward_only(
     for name, parameter in tower.named_parameters():
         parameter.requires_grad_(trainable is not None and name.startswith(trainable))
     calls = _record_calls(monkeypatch)
-    assert warm_up_qwen3_vl_vision_attention(torch.nn.ModuleList([tower]), torch.device("cpu")) == 3
-    assert calls == [False] * 3
+    assert warm_up_qwen3_vl_vision_attention(torch.nn.ModuleList([tower]), torch.device("cpu")) == len(
+        _VISION_ATTENTION_WARMUP_SHAPES
+    )
+    assert calls == [False] * len(_VISION_ATTENTION_WARMUP_SHAPES)
 
 
 @pytest.mark.parametrize(
@@ -75,7 +80,27 @@ def test_a_trainable_parameter_upstream_of_an_attention_output_needs_the_backwar
         parameter.requires_grad_(name.startswith(trainable))
     calls = _record_calls(monkeypatch)
     warm_up_qwen3_vl_vision_attention(torch.nn.ModuleList([tower]), torch.device("cpu"))
-    assert calls == [True] * 3
+    assert calls == [True] * len(_VISION_ATTENTION_WARMUP_SHAPES)
+
+
+def test_the_warm_up_packs_each_kernel_selecting_shape(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each call packs the frame count and longest frame of one entry: at most and over 256 frames, each with a
+    longest frame on either side of the 128- and 256-patch kernel boundaries."""
+    shapes: list[tuple[int, int]] = []
+
+    def attend(module, query, key, value, *, cu_seq_lens_q, cu_seq_lens_k, max_length_q, max_length_k, **kwargs):
+        lengths = cu_seq_lens_q[1:] - cu_seq_lens_q[:-1]  # [F]
+        assert torch.equal(cu_seq_lens_q, cu_seq_lens_k) and max_length_q == max_length_k
+        assert int(cu_seq_lens_q[-1]) == query.shape[2], "the packed frames must cover the query rows"
+        assert int(lengths.max()) == max_length_q
+        shapes.append((max_length_q, lengths.shape[0]))
+        return (query + key + value).transpose(1, 2), None  # [1,N,H,D]
+
+    monkeypatch.setattr(hf_attention_cosmos, "hf_attention_cosmos", attend)
+    warm_up_qwen3_vl_vision_attention(torch.nn.ModuleList([_tower()]), torch.device("cpu"))
+    assert shapes == list(_VISION_ATTENTION_WARMUP_SHAPES)
+    assert {frames > 256 for _, frames in shapes} == {False, True}
+    assert {(longest > 128) + (longest > 256) for longest, _ in shapes} == {0, 1, 2}
 
 
 def test_an_unpatched_tower_is_not_warmed_up(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -23,6 +23,7 @@ from cosmos_framework.model.mot import inference_text_kv_memory as memory_module
 from cosmos_framework.model.mot.attention.mot_attention import dispatch_attention
 from cosmos_framework.runtime.assembly import TextKVMemoryBindings, text_kv_memory_bindings
 from cosmos_framework.trainer.pipelines.mot import text_kv_reuse
+from cosmos_framework.trainer.pipelines.mot.sampling_batches import SamplingAlignment
 
 pytestmark = [pytest.mark.L0, pytest.mark.CPU]
 
@@ -80,9 +81,7 @@ def _request(
     batched_cfg: bool = False,
     data: Any = None,
     plans: Any = None,
-    shard_group: Any = None,
-    cfgp_group: Any = None,
-    ep_group: Any = None,
+    group: Any = None,
     parallel_dims: Any = None,
 ) -> tuple[text_kv_reuse.TextKVReuse, list[list[int]], list[list[int]]]:
     cond_tokens, uncond_tokens = [[5, 6, 7]], [[5, 2]]
@@ -94,9 +93,7 @@ def _request(
         uncond_tokens=uncond_tokens,
         guidance=guidance,
         batched_cfg=batched_cfg,
-        shard_group=shard_group,
-        cfgp_group=cfgp_group,
-        ep_group=ep_group,
+        alignment=SamplingAlignment(group, torch.device("cpu")),
     )
     return reuse, cond_tokens, uncond_tokens
 
@@ -123,7 +120,8 @@ class _ReduceSpy:
         (False, True, False, True),
         (True, False, False, False),
         (False, False, True, True),
-        (False, True, True, True),
+        # The CFG ranks run different branches: a guidance change would leave one with a cold text cache.
+        (False, True, True, False),
     ],
 )
 def test_text_kv_reuse_parallelism_eligibility(
@@ -132,7 +130,8 @@ def test_text_kv_reuse_parallelism_eligibility(
     dp_shard_enabled: bool,
     expected: bool,
 ) -> None:
-    """The legacy table (omni_mot_model_test.py:1269-1312): CP alone excludes the cache."""
+    """The legacy table (omni_mot_model_test.py:1269-1312): CP excludes the cache, and so does CFG parallelism with
+    a shard group, whose CFG ranks would gather text-only weights on different calls after a guidance change."""
     parallel_dims = SimpleNamespace(cp_enabled=cp_enabled, cfgp_enabled=cfgp_enabled, dp_shard_enabled=dp_shard_enabled)
     assert (
         text_kv_reuse.can_reuse_text_kv(
@@ -168,7 +167,9 @@ def test_text_kv_eligibility_conditions(
     name: str, config: dict[str, Any], plans: list[Any], data: Any, flags: dict[str, Any], expected: bool
 ) -> None:
     options = {"reuse_pack_templates": True, "has_velocity_postprocess": False}
-    parallel_dims = flags.pop("parallel_dims", SimpleNamespace(cp_enabled=False))
+    parallel_dims = flags.pop(
+        "parallel_dims", SimpleNamespace(cp_enabled=False, cfgp_enabled=False, dp_shard_enabled=False)
+    )
     options.update(flags)
     assert text_kv_reuse.can_reuse_text_kv(_config(**config), parallel_dims, plans, data, **options) is expected, name
 
@@ -204,28 +205,6 @@ def test_template_conditions_are_a_subset_of_the_text_kv_conditions() -> None:
             )
             is False
         )
-
-
-# ---- the MIN agreement ---------------------------------------------------------------------------------------
-
-
-def test_all_group_ranks_allow_without_a_group_is_the_local_value(monkeypatch: pytest.MonkeyPatch) -> None:
-    spy = _ReduceSpy()
-    monkeypatch.setattr(torch.distributed, "all_reduce", spy)
-    assert text_kv_reuse.all_group_ranks_allow(True, None, "cpu") is True
-    assert text_kv_reuse.all_group_ranks_allow(False, None, "cpu") is False
-    assert spy.calls == []
-
-
-def test_all_group_ranks_allow_issues_one_uint8_min_on_the_group(monkeypatch: pytest.MonkeyPatch) -> None:
-    group = object()
-    spy = _ReduceSpy(value=0)
-    monkeypatch.setattr(torch.distributed, "all_reduce", spy)
-    assert text_kv_reuse.all_group_ranks_allow(True, group, "cpu") is False  # a peer vetoed
-    assert len(spy.calls) == 1
-    call = spy.calls[0]
-    assert call["op"] is torch.distributed.ReduceOp.MIN
-    assert call["group"] is group and call["dtype"] is torch.uint8 and call["sent"] == [1]
 
 
 # ---- request setup: stacks, selection, scope ------------------------------------------------------------------
@@ -318,52 +297,28 @@ def test_installed_refuses_a_foreign_dispatcher_and_leaves_nothing_installed() -
     assert _dispatchers(net) == [dispatch_attention, context_parallel_dispatch, dispatch_attention]
 
 
-def test_collectives_run_on_the_shard_group_then_the_cfg_parallel_group(monkeypatch: pytest.MonkeyPatch) -> None:
-    shard_group, cfgp_group = object(), object()
+def test_eligibility_is_one_uint8_min_on_the_alignment_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One agreement over every rank that shares forward collectives (the shard group, the CFG-parallel pair and,
+    under EP, every rank), whatever groups the job has."""
+    group = object()
     spy = _ReduceSpy(value=1)
     monkeypatch.setattr(torch.distributed, "all_reduce", spy)
-    reuse, _, _ = _request(_StackedNet(), shard_group=shard_group, cfgp_group=cfgp_group)
+    reuse, _, _ = _request(_StackedNet(), group=group)
     assert reuse.eligible
-    assert [call["group"] for call in spy.calls] == [shard_group, cfgp_group]
-    assert all(call["op"] is torch.distributed.ReduceOp.MIN and call["dtype"] is torch.uint8 for call in spy.calls)
-    assert [call["sent"] for call in spy.calls] == [[1], [1]]
+    assert [(call["group"], call["op"], call["dtype"], call["sent"]) for call in spy.calls] == [
+        (group, torch.distributed.ReduceOp.MIN, torch.uint8, [1])
+    ]
 
 
-def test_collectives_end_with_the_ep_group(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An EP group can span several shard groups: its peers agree after the shard group and the CFG-parallel pair."""
-    shard_group, cfgp_group, ep_group = object(), object(), object()
-    spy = _ReduceSpy(value=1)
-    monkeypatch.setattr(torch.distributed, "all_reduce", spy)
-    reuse, _, _ = _request(_StackedNet(), shard_group=shard_group, cfgp_group=cfgp_group, ep_group=ep_group)
-    assert reuse.eligible
-    assert [call["group"] for call in spy.calls] == [shard_group, cfgp_group, ep_group]
-    assert all(call["op"] is torch.distributed.ReduceOp.MIN and call["dtype"] is torch.uint8 for call in spy.calls)
-
-
-def test_an_ep_peer_veto_turns_an_eligible_rank_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The shard group agrees, but a rank of another shard group in the same EP group cannot reuse: nobody does."""
-    shard_group, ep_group = object(), object()
-
-    def all_reduce(tensor: torch.Tensor, op: Any = None, group: Any = None, async_op: bool = False) -> None:
-        if group is ep_group:
-            tensor.fill_(0)
-
-    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
-    reuse, cond_tokens, _ = _request(_StackedNet(), shard_group=shard_group, ep_group=ep_group)
-    assert not reuse.eligible and reuse.memory_for(cond_tokens) == {}
-
-
-def test_ineligible_request_still_agrees_with_both_groups_and_is_inert(monkeypatch: pytest.MonkeyPatch) -> None:
-    shard_group, cfgp_group = object(), object()
+def test_ineligible_request_still_agrees_and_is_inert(monkeypatch: pytest.MonkeyPatch) -> None:
+    group = object()
     spy = _ReduceSpy(value=0)
     monkeypatch.setattr(torch.distributed, "all_reduce", spy)
     net = _StackedNet()
-    reuse, cond_tokens, uncond_tokens = _request(
-        net, data=_data(batch_size=2), shard_group=shard_group, cfgp_group=cfgp_group
-    )
-    # The original issues both reductions whenever the group exists, whatever the local verdict.
-    assert [call["group"] for call in spy.calls] == [shard_group, cfgp_group]
-    assert [call["sent"] for call in spy.calls] == [[0], [0]]
+    reuse, cond_tokens, uncond_tokens = _request(net, data=_data(batch_size=2), group=group)
+    # The reduction is issued whenever the group exists, whatever the local verdict.
+    assert [call["group"] for call in spy.calls] == [group]
+    assert [call["sent"] for call in spy.calls] == [[0]]
     assert not reuse.eligible and reuse.bindings is None and reuse.layer_count == LAYERS
     assert reuse.memory_for(cond_tokens) == {} and reuse.memory_for(uncond_tokens) == {}
     assert reuse.batched_memory() == {}
@@ -374,7 +329,7 @@ def test_ineligible_request_still_agrees_with_both_groups_and_is_inert(monkeypat
 def test_a_peer_veto_turns_an_eligible_rank_off(monkeypatch: pytest.MonkeyPatch) -> None:
     spy = _ReduceSpy(value=0)
     monkeypatch.setattr(torch.distributed, "all_reduce", spy)
-    reuse, cond_tokens, _ = _request(_StackedNet(), shard_group=object())
+    reuse, cond_tokens, _ = _request(_StackedNet(), group=object())
     assert spy.calls[0]["sent"] == [1] and not reuse.eligible
     assert reuse.memory_for(cond_tokens) == {}
 
@@ -391,7 +346,7 @@ def test_network_without_a_decoder_stack_is_ineligible_before_any_collective(mon
     monkeypatch.setattr(torch.distributed, "all_reduce", spy)
     net = torch.nn.Linear(2, 2)
     assert text_kv_reuse.decoder_layers(net) is None
-    reuse, cond_tokens, uncond_tokens = _request(net, shard_group=object(), cfgp_group=object())
+    reuse, cond_tokens, uncond_tokens = _request(net, group=object())
     assert spy.calls == []
     assert not reuse.eligible and reuse.layer_count == 0 and reuse.bindings is None
     assert reuse.memory_for(cond_tokens) == {} and reuse.memory_for(uncond_tokens) == {}
@@ -399,7 +354,7 @@ def test_network_without_a_decoder_stack_is_ineligible_before_any_collective(mon
     with reuse.installed():
         pass
     assert len(warnings) == 1 and "language_model.model.layers" in warnings[0] and "Linear" in warnings[0]
-    _request(net, shard_group=object())
+    _request(net, group=object())
     assert len(warnings) == 1  # once per process
 
 

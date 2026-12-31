@@ -474,10 +474,12 @@ def test_publication_arms_the_draft_reload_only_for_engines_with_a_draft(specula
         control_timeout=ServingConfig.control_timeout,
         update_timeout=ServingConfig.update_timeout,
         speculative_draft=speculative_draft,
+        speculative_draft_unloaded=speculative_draft,
     )
     proxy = SimpleNamespace(admin_token="admin", config=config, pool=SimpleNamespace(urls=["http://a", "http://b"]))
     with closing(WeightPublication(proxy, "private")) as publication:
         assert [replica.engine.reloads_draft for replica in publication.replicas] == [speculative_draft] * 2
+        assert [replica.engine._draft_unloaded for replica in publication.replicas] == [speculative_draft] * 2
 
 
 @pytest.fixture
@@ -498,6 +500,7 @@ def publication() -> Iterator[WeightPublication]:
             control_timeout=ServingConfig.control_timeout,
             update_timeout=ServingConfig.update_timeout,
             speculative_draft=ServingConfig.speculative_draft,
+            speculative_draft_unloaded=ServingConfig.speculative_draft_unloaded,
         ),
         pool=SimpleNamespace(urls=["http://engine"]),
         admission=admission,

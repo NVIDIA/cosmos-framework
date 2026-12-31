@@ -24,9 +24,13 @@ from cosmos_framework.datasets.generator.multiview.sample_cape import (
     SampleCapePoses,
     resolve_sample_start_poses,
 )
-from cosmos_framework.datasets.generator.multiview.sensor_rig import parse_sensor_rig
+from cosmos_framework.datasets.generator.multiview.sensor_rig import (
+    parse_sensor_rig,
+    read_camera_to_rig_pickle,
+)
 
 SOURCE_CAPE_RIG_KEY = "_cape_rig_json"
+SOURCE_CAPE_CAMERA_RIG_KEY = "_cape_camera_to_rig"
 
 
 class SampleCameraGeometry(Augmentor):
@@ -65,6 +69,7 @@ class SampleCameraGeometry(Augmentor):
         radar_sensor_names = plan.radar_sensor_names if plan is not None and has_radar else None
         source_ids = data.get(SOURCE_STREAM_ID_KEY) or self.stream_ids
         raw_rig = data.pop(SOURCE_CAPE_RIG_KEY, None)
+        camera_rig = data.pop(SOURCE_CAPE_CAMERA_RIG_KEY, None)
         failure = str(source.get("cape_error") or "")
         if source.get("dropout", False):
             failure = "pose_dropout"
@@ -89,6 +94,22 @@ class SampleCameraGeometry(Augmentor):
                 # A malformed nested rig field (for example a null correction)
                 # is invalid optional geometry, not a reason to lose the media.
                 failure = "invalid_rig_asset"
+        elif camera_rig is not None:
+            # The older Action export publishes individual camera-to-vehicle
+            # matrices. Check only the final selection, and retain its common
+            # vehicle origin instead of rebasing these onto the sampled mean.
+            try:
+                record = {
+                    "camera_keys": keys,
+                    "rig_geometry": {
+                        "camera_to_rig": {
+                            key: read_camera_to_rig_pickle(camera_rig[key]) if camera_rig.get(key) is not None else None
+                            for key in keys
+                        }
+                    },
+                }
+            except (ValueError, KeyError, TypeError):
+                failure = "invalid_camera_pose"
         decision = (
             SampleCapePoses(None, failure)
             if failure

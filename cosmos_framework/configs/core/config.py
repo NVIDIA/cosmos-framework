@@ -323,6 +323,17 @@ class CheckpointConfig:
     # the current model.
     keys_to_skip_loading: list[str] = []
 
+    # Substrings selecting the model state this job writes to its checkpoints (a key is saved when it
+    # contains any of them); empty saves the whole model. Meant for adapter training over a frozen base,
+    # e.g. ["lora_", "expert_bias"]: the checkpoint then holds only the adapters (and any other state
+    # training changes), not a copy of the frozen base. On same-job resume the model is first warm-started
+    # from the locked base checkpoint recorded in the completion marker (with `keys_to_skip_loading` and
+    # `load_ema_to_reg`), then the selected keys, optimizer, scheduler and trainer state are restored from
+    # the job's own checkpoint. Requires a DCP `load_path`. The first save refuses a filter that leaves out
+    # a trainable parameter; persistent buffers that training updates (e.g. `expert_bias`, or `router_bias`
+    # with EMA input centering) are not checked and must be listed, or they return to the base values on resume.
+    model_save_key_filter: list[str] = attrs.field(factory=list, kw_only=True)
+
     # Configs for JIT compiling EMA model.
     jit: JITConfig = attrs.field(factory=JITConfig)
 

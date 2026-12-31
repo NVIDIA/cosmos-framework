@@ -419,3 +419,5 @@ def test_fused_projection_multiblock_entropy_and_complement() -> None:
     # Each outer tile mixes multiple inner blocks, including a partial block and token tile.
     for dtype in (torch.float32, torch.bfloat16):
         _compare(torch.device("cuda"), dtype, True, 0.37, "fused", vocabulary=257, vocab_tile=145)
+
+

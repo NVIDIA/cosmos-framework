@@ -42,6 +42,7 @@ from cosmos_framework.datasets.generator.source_positions import (
     SourceTag,
     tag_with_drops,
 )
+from cosmos_framework.datasets.generator.stall_diagnostics import SampleStallWatch
 from cosmos_framework.runtime.logging import log
 
 
@@ -140,6 +141,7 @@ class _AugmentedWithTimingIterator:
         self._yield_drops: bool = yield_drops
         self._consecutive_drops: int = leftover.consecutive_drops
         self._last_resume_cursor: int | None = None
+        self._stall_watch: SampleStallWatch = SampleStallWatch(name=drop_context)
         self._progress_source: str = str(getattr(source, "source_name", drop_context))
         self._rejection_progress: RejectionProgress = RejectionProgress(self._progress_source)
         # Source positions of rejected samples, carried by the next returned sample (``source_positions``). They
@@ -219,112 +221,119 @@ class _AugmentedWithTimingIterator:
 
     def __next__(self) -> dict[str, Any] | None:
         while True:
-            t_start = time.monotonic()
-            with watch_operation("fetch_sample", source=self._progress_source):
-                try:
-                    sample = next(self._source)
-                except StopIteration:
-                    if self._source_positions:
-                        # No sample of this iteration is left to carry the held drops: the next wrapper over the
-                        # source carries them, and continues the counts of samples rejected or failed in a row.
-                        _leave(
-                            self._source_owner,
-                            _Leftover(self._carried_drops, self._consecutive_drops, self._consecutive_errors),
-                            self._drop_context,
-                        )
-                        self._carried_drops = []
-                    raise
-            if sample is None:
-                self._last_resume_cursor = None
-                self._rejection_progress.record("source", time.monotonic() - t_start, "")
-                self._record_drop(source="source yielded None")
-                if self._yield_drops:
-                    return None
-                continue
-            resume_cursor = sample.get(LANCE_SAMPLE_RESUME_CURSOR_KEY)
-            if resume_cursor is not None and not isinstance(resume_cursor, int):
-                raise TypeError(f"{LANCE_SAMPLE_RESUME_CURSOR_KEY} must be an int, got {type(resume_cursor).__name__}.")
-            self._last_resume_cursor = resume_cursor
-            # Taken off before the hooks, which may rebuild the dict, and put back on the returned sample.
-            position_tag = sample.pop(SOURCE_POSITION_KEY, None)
-            if position_tag is not None:
-                self._source_positions = True
-
-            sample_id = str(sample.get("__key__", ""))
-            sample_url = str(sample.get("__url__", ""))
-            # A rejection (None) is an augment drop; an exception, an error drop.
-            drop_reason = DROP_AUGMENT
-            try:
-                with watch_operation("prepare", source=self._progress_source, sample_id=sample_id, url=sample_url):
-                    result = self._prepare(sample) if self._prepare is not None else sample
-            except Exception as error:
-                if position_tag is None:
-                    raise
-                self._drop_failed_sample("prepare", sample_id, error)
-                drop_reason = DROP_AUGMENT_ERROR
-                result = None
-            if result is None:
-                self._carry_drops(position_tag, drop_reason)
-                self._rejection_progress.record("prepare", time.monotonic() - t_start, sample_id)
-                self._record_drop(source="prepare hook returned None")
-                if self._yield_drops:
-                    return None
-                continue
-
-            sample_seed = result.pop(LANCE_SAMPLE_RNG_SEED_KEY, None)
-            result.pop(LANCE_SAMPLE_RESUME_CURSOR_KEY, None)
-            # The row's replay position (``replay_resume``) is metadata, not augmentor input: it rides past the chain,
-            # whose steps may rebuild the sample dict, onto the augmented sample.
-            replay_position = result.pop(LANCE_REPLAY_POSITION_KEY, None)
-            if sample_seed is not None and not isinstance(sample_seed, int):
-                raise TypeError(f"{LANCE_SAMPLE_RNG_SEED_KEY} must be an int, got {type(sample_seed).__name__}.")
-
-            aug_start = time.monotonic()
-            aug_step_times: dict[str, float] = {}
-            rng_context = isolated_sample_rng(sample_seed) if sample_seed is not None else nullcontext()
-            with rng_context:
-                for aug in self._augmentors:
-                    if result is None:
-                        break
-                    step_start = time.monotonic()
-                    step_name = _augmentor_step_name(aug)
+            # A worker stuck on one raw sample dumps its own stacks (a Python watchdog thread, see stall_diagnostics) and names the sample once done.
+            with self._stall_watch as watch:
+                t_start = time.monotonic()
+                with watch_operation("fetch_sample", source=self._progress_source):
                     try:
-                        with watch_operation(
-                            step_name, source=self._progress_source, sample_id=sample_id, url=sample_url
-                        ):
-                            result = aug(result)
-                    except Exception as error:
-                        if position_tag is None:
-                            raise
-                        self._drop_failed_sample(step_name, sample_id, error)
-                        drop_reason = DROP_AUGMENT_ERROR
-                        result = None
-                    aug_step_times[step_name] = time.monotonic() - step_start
-                    if result is None:
-                        self._rejection_progress.record(step_name, time.monotonic() - t_start, sample_id)
-            if result is None:
-                self._carry_drops(position_tag, drop_reason)
-                self._record_drop(source=f"augmentor {_augmentor_step_name(aug)!r} returned None")
-                if self._yield_drops:
-                    return None
-                continue
+                        sample = next(self._source)
+                    except StopIteration:
+                        if self._source_positions:
+                            # No sample of this iteration is left to carry the held drops: the next wrapper over the
+                            # source carries them, and continues the counts of samples rejected or failed in a row.
+                            _leave(
+                                self._source_owner,
+                                _Leftover(self._carried_drops, self._consecutive_drops, self._consecutive_errors),
+                                self._drop_context,
+                            )
+                            self._carried_drops = []
+                        raise
+                if sample is None:
+                    self._last_resume_cursor = None
+                    self._rejection_progress.record("source", time.monotonic() - t_start, "")
+                    self._record_drop(source="source yielded None")
+                    if self._yield_drops:
+                        return None
+                    continue
+                resume_cursor = sample.get(LANCE_SAMPLE_RESUME_CURSOR_KEY)
+                if resume_cursor is not None and not isinstance(resume_cursor, int):
+                    raise TypeError(
+                        f"{LANCE_SAMPLE_RESUME_CURSOR_KEY} must be an int, got {type(resume_cursor).__name__}."
+                    )
+                self._last_resume_cursor = resume_cursor
+                # Taken off before the hooks, which may rebuild the dict, and put back on the returned sample.
+                position_tag = sample.pop(SOURCE_POSITION_KEY, None)
+                if position_tag is not None:
+                    self._source_positions = True
 
-            self._consecutive_drops = 0
-            self._consecutive_errors = 0
-            self._rejection_progress.record(None, 0.0, sample_id)
-            if self._carried_drops:
-                position_tag = tag_with_drops(position_tag, self._carried_drops)
-                self._carried_drops = []
-            if position_tag is not None:
-                result[SOURCE_POSITION_KEY] = position_tag
-            if replay_position is not None:
-                result[LANCE_REPLAY_POSITION_KEY] = replay_position
-            result["_aug_step_times"] = aug_step_times
-            result["_aug_time"] = time.monotonic() - aug_start
-            if "__url__" in result:
-                result["__url__"] = str(result["__url__"])
-            result["_sample_time"] = time.monotonic() - t_start
-            return result
+                sample_id = str(sample.get("__key__", ""))
+                watch.note(key=sample_id, step="prepare")
+                sample_url = str(sample.get("__url__", ""))
+                # A rejection (None) is an augment drop; an exception, an error drop.
+                drop_reason = DROP_AUGMENT
+                try:
+                    with watch_operation("prepare", source=self._progress_source, sample_id=sample_id, url=sample_url):
+                        result = self._prepare(sample) if self._prepare is not None else sample
+                except Exception as error:
+                    if position_tag is None:
+                        raise
+                    self._drop_failed_sample("prepare", sample_id, error)
+                    drop_reason = DROP_AUGMENT_ERROR
+                    result = None
+                if result is None:
+                    self._carry_drops(position_tag, drop_reason)
+                    self._rejection_progress.record("prepare", time.monotonic() - t_start, sample_id)
+                    self._record_drop(source="prepare hook returned None")
+                    if self._yield_drops:
+                        return None
+                    continue
+
+                sample_seed = result.pop(LANCE_SAMPLE_RNG_SEED_KEY, None)
+                result.pop(LANCE_SAMPLE_RESUME_CURSOR_KEY, None)
+                # The row's replay position (``replay_resume``) is metadata, not augmentor input: it rides past the chain,
+                # whose steps may rebuild the sample dict, onto the augmented sample.
+                replay_position = result.pop(LANCE_REPLAY_POSITION_KEY, None)
+                if sample_seed is not None and not isinstance(sample_seed, int):
+                    raise TypeError(f"{LANCE_SAMPLE_RNG_SEED_KEY} must be an int, got {type(sample_seed).__name__}.")
+
+                aug_start = time.monotonic()
+                aug_step_times: dict[str, float] = {}
+                watch.step_times = aug_step_times
+                rng_context = isolated_sample_rng(sample_seed) if sample_seed is not None else nullcontext()
+                with rng_context:
+                    for aug in self._augmentors:
+                        if result is None:
+                            break
+                        step_start = time.monotonic()
+                        step_name = _augmentor_step_name(aug)
+                        watch.note(step=step_name)
+                        try:
+                            with watch_operation(
+                                step_name, source=self._progress_source, sample_id=sample_id, url=sample_url
+                            ):
+                                result = aug(result)
+                        except Exception as error:
+                            if position_tag is None:
+                                raise
+                            self._drop_failed_sample(step_name, sample_id, error)
+                            drop_reason = DROP_AUGMENT_ERROR
+                            result = None
+                        aug_step_times[step_name] = time.monotonic() - step_start
+                        if result is None:
+                            self._rejection_progress.record(step_name, time.monotonic() - t_start, sample_id)
+                if result is None:
+                    self._carry_drops(position_tag, drop_reason)
+                    self._record_drop(source=f"augmentor {_augmentor_step_name(aug)!r} returned None")
+                    if self._yield_drops:
+                        return None
+                    continue
+
+                self._consecutive_drops = 0
+                self._consecutive_errors = 0
+                self._rejection_progress.record(None, 0.0, sample_id)
+                if self._carried_drops:
+                    position_tag = tag_with_drops(position_tag, self._carried_drops)
+                    self._carried_drops = []
+                if position_tag is not None:
+                    result[SOURCE_POSITION_KEY] = position_tag
+                if replay_position is not None:
+                    result[LANCE_REPLAY_POSITION_KEY] = replay_position
+                result["_aug_step_times"] = aug_step_times
+                result["_aug_time"] = time.monotonic() - aug_start
+                if "__url__" in result:
+                    result["__url__"] = str(result["__url__"])
+                result["_sample_time"] = time.monotonic() - t_start
+                return result
 
 
 def iter_augmented_with_timing(

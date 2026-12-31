@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import glob
 import os
-from collections.abc import Iterable, Iterator
+import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -26,6 +27,11 @@ import torch
 from cosmos_framework.posttrain.comm.weight_digest import tensor_digest_metadata
 from cosmos_framework.posttrain.comm.weight_transfer import WeightWitnessSpec
 from cosmos_framework.posttrain.config.speculative import WEIGHTLESS_SPECULATIVE_METHODS
+
+# On a vLLM worker: the speculative draft checkpoint's tensors in host memory, kept by the worker's first reload
+# (`_vllm_reload_draft_weights`), and one record of each reload.
+_DRAFT_HOST_COPY = "_posttrain_draft_host_copy"
+_DRAFT_RELOADS = "_posttrain_draft_reloads"
 
 # Module-level callables keep the vLLM compatibility boundary explicit and work with both the V1
 # in-process client used by Posttrain and the V0 direct-model fallback below.
@@ -394,13 +400,24 @@ def _vllm_reload_draft_weights(worker: Any) -> int:
     does vLLM keep the draft's own embedding and LM head instead of aliasing the target's, which
     this load would otherwise overwrite. Returns the number of tensors loaded, or 0 when the worker
     has no draft module.
+
+    A worker reads the checkpoint once. Its first reload keeps the tensors it read in host memory, on the
+    worker (``_DRAFT_HOST_COPY``): the checkpoint's size a worker, or, of a draft that names the tensors it owns
+    (``owned_weights``, e.g. without those of a module it shares with the target), only those. Every later
+    reload copies them from there to the device and opens no file; a worker without the copy reads the
+    checkpoint. Both go through the draft's own ``load_weights``, so what a reload may write is decided in one
+    place. ``_DRAFT_RELOADS`` on the worker records each reload's source, tensors, bytes and seconds.
     """
     get_draft_model = getattr(worker, "get_draft_model", None)
     draft = get_draft_model() if get_draft_model is not None else None
     if draft is None:
         return 0
+    started = time.perf_counter()
+    kept: list[tuple[str, torch.Tensor]] | None = getattr(worker, _DRAFT_HOST_COPY, None)
+    source = "host memory" if kept is not None else "checkpoint"
     path = worker.vllm_config.speculative_config.draft_model_config.model
-    files = _draft_checkpoint_files(path)
+    # Without a host copy the checkpoint is read: its files are checked first, from their headers.
+    files = _draft_checkpoint_files(path) if kept is None else []
     # The live module is the authority: a routed-expert layer whose checkpoint names escaped the header check.
     routed = _vllm_routed_expert_owner_names(draft)
     if routed:
@@ -408,16 +425,28 @@ def _vllm_reload_draft_weights(worker: Any) -> int:
             f"speculative draft {path!r} has routed-expert modules ({routed[0]!r}); its level-2 reload would skip "
             "vLLM's post-load expert repacking. Use sleep_level=1"
         )
-    from vllm.model_executor.model_loader.weight_utils import safetensors_weights_iterator
+    if kept is None:
+        from vllm.model_executor.model_loader.weight_utils import safetensors_weights_iterator
 
-    loaded = 0
-
-    def counted() -> Iterator[tuple[str, torch.Tensor]]:
-        nonlocal loaded
-        for name, tensor in safetensors_weights_iterator(files, use_tqdm_on_load=False):
-            loaded += 1
-            yield name, tensor
-
+        read = safetensors_weights_iterator(files, use_tqdm_on_load=False)
+        owned = getattr(draft, "owned_weights", None)
+        # Cloned: a tensor the iterator yields may be a view of the mapped file, whose pages a later copy
+        # would read again.
+        kept = [(name, tensor.clone()) for name, tensor in (read if owned is None else owned(read))]
     with torch.no_grad():
-        draft.load_weights(counted())
-    return loaded
+        draft.load_weights(iter(kept))
+    # Kept only once a load from it has succeeded.
+    setattr(worker, _DRAFT_HOST_COPY, kept)
+    reloads = getattr(worker, _DRAFT_RELOADS, None)
+    if reloads is None:
+        reloads = []
+        setattr(worker, _DRAFT_RELOADS, reloads)
+    reloads.append(
+        {
+            "source": source,
+            "tensors": len(kept),
+            "bytes": sum(tensor.numel() * tensor.element_size() for _, tensor in kept),
+            "seconds": time.perf_counter() - started,
+        }
+    )
+    return len(kept)

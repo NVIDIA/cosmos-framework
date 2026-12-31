@@ -1198,13 +1198,13 @@ class VLLMTeacher:
         from cosmos_framework.posttrain.data.packer.agent_episode import load_segment, segment_images
 
         row = mopd_row(trajectory)
-        token_ids = self._validate_token_ids(load_segment(row.recording).token_ids.tolist(), owner="recorded segment")
-        images = segment_images(row.recording)
-        if images and self.text_only:
+        sequence = load_segment(row.recording)
+        token_ids = self._validate_token_ids(sequence.token_ids.tolist(), owner="recorded segment")
+        if sequence.media and self.text_only:
             raise TeacherContractError(
-                f"recorded row {trajectory.id!r} carries {len(images)} image(s); a text-only teacher scores rows "
-                "without media"
+                f"recorded row {trajectory.id!r} carries media; a text-only teacher scores rows without media"
             )
+        images = segment_images(row.recording, sequence=sequence)
         request: dict[str, Any] = {"prompt_token_ids": list(token_ids)}
         if images:
             from PIL import Image

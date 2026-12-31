@@ -464,6 +464,10 @@ def ddp_sync_grad(model: torch.nn.Module, enabled: bool) -> Iterator[None]:
                 return
             from torch.distributed.fsdp import FSDPModule
 
+            from cosmos_framework.parallelism.strategies.fsdp import (
+                ZERO_FILL_UNUSED_WHEN_ALL_REDUCE_IS_DEFERRED,
+            )
+
             for m in model.modules():
                 if not isinstance(m, FSDPModule):
                     continue
@@ -477,6 +481,12 @@ def ddp_sync_grad(model: torch.nn.Module, enabled: bool) -> Iterator[None]:
                     prev = fsdp_param_group.all_reduce_grads
                     fsdp_param_group.all_reduce_grads = enabled
                     fsdp_prev.append((fsdp_param_group, prev))
+                    if not enabled and getattr(fsdp_param_group, ZERO_FILL_UNUSED_WHEN_ALL_REDUCE_IS_DEFERRED, False):
+                        # A deferred all-reduce keeps this group's reduced gradients and adds the next call's to
+                        # them, so every call must reduce the same parameters: the unused ones as zeros. It stays
+                        # on, for the micro-batch that all-reduces adds to the kept result as well. A run that
+                        # never defers (no accumulation) never pays for it.
+                        fsdp_param_group.reduce_scatter_unused_params = True
         yield
     finally:
         if ddp_mutated:

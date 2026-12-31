@@ -97,14 +97,14 @@ def prepare_external_checkpoint_copy(
     expected_provenance: CheckpointProvenance | None = None,
 ) -> ExternalCheckpointCopyPlan:
     """Reserve same-filesystem staging, or reuse an exact prior promotion."""
-    from cosmos_framework.posttrain.checkpoint.worker import join_pending_rank0
+    from cosmos_framework.posttrain.checkpoint.worker import wait_for_pending
     from cosmos_framework.posttrain.utils.dist import broadcast_from_rank0, raise_if_any_rank_failed
 
+    wait_for_pending("external pending-checkpoint copy preparation")
     plan: ExternalCheckpointCopyPlan | None = None
     preparation_error: BaseException | None = None
     if _rank() == 0:
         try:
-            join_pending_rank0()
             plan = _prepare_external_checkpoint_copy_rank0(source_dir, target_dir, expected_provenance)
         except BaseException as error:  # noqa: BLE001 -- every distributed rank must exit together
             preparation_error = error
@@ -154,13 +154,13 @@ def _promote_external_checkpoint_copy_rank0(plan: ExternalCheckpointCopyPlan) ->
 
 def promote_external_checkpoint_copy(plan: ExternalCheckpointCopyPlan) -> None:
     """Atomically promote a complete staged copy and publish its latest pointer."""
-    from cosmos_framework.posttrain.checkpoint.worker import join_pending_rank0
+    from cosmos_framework.posttrain.checkpoint.worker import wait_for_pending
     from cosmos_framework.posttrain.utils.dist import raise_if_any_rank_failed
 
+    wait_for_pending("external pending-checkpoint atomic promotion")
     promotion_error: BaseException | None = None
     if _rank() == 0:
         try:
-            join_pending_rank0()
             _promote_external_checkpoint_copy_rank0(plan)
         except BaseException as error:  # noqa: BLE001 -- every distributed rank must exit together
             promotion_error = error

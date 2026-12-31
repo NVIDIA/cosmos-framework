@@ -167,7 +167,9 @@ def _equal_state(actual: CausalPolicyTrainer, expected: CausalPolicyTrainer) -> 
 
 
 @pytest.mark.parametrize("staged", [False, True], ids=["inline", "precomputed"])
-def test_agent_gspo_windows_match_the_existing_engine(tmp_path: Path, cpu_qwen35: None, staged: bool) -> None:
+def test_agent_gspo_windows_match_the_existing_engine(
+    tmp_path: Path, cpu_qwen35: None, staged: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     config = tiny_qwen3_5_moe_config()
     # The trace fixture records distinct expert IDs across the full uint8 range.
     config.get_text_config().num_experts = 256
@@ -187,6 +189,7 @@ def test_agent_gspo_windows_match_the_existing_engine(tmp_path: Path, cpu_qwen35
     _equal_state(candidate, baseline)
     for window in range(2):
         if staged:
+            monkeypatch.setenv("POSTTRAIN_PERF_DIR", str(tmp_path / "perf"))
             candidate.begin_reference_window(len(chunks))
             for chunk in chunks:
                 candidate.compute_reference_logprobs(copy.deepcopy(chunk))
@@ -197,7 +200,18 @@ def test_agent_gspo_windows_match_the_existing_engine(tmp_path: Path, cpu_qwen35
         results = []
         for chunk in chunks:
             expected = baseline.train(copy.deepcopy(chunk))
-            _equal_metrics(candidate.train(copy.deepcopy(chunk)), expected)
+            actual = candidate.train(copy.deepcopy(chunk))
+            if staged and expected["optim/update_outcome"] == "applied":
+                assert actual.pop("_posttrain_perf") == window + 1
+                perf = candidate.training_performance()
+                assert perf is not None
+                assert perf["step"] == window + 1 and perf["rank"] == 0
+                records = [r.transitions[0].recorded for r in rows]
+                assert perf["input_tokens"] == sum(r.tokens for r in records if r is not None)
+                assert perf["scored_tokens"] == sum(r.trained_tokens for r in records if r is not None)
+                assert perf["optimizer_s"] > 0 and perf["phases_s"]["policy_backward"] > 0
+                assert perf["phases_s"]["reference_forward"] > 0 and perf["phases_s"]["r3_read"] > 0
+            _equal_metrics(actual, expected)
             results.append(expected)
         assert results[-1]["optim/update_outcome"] == "applied"
         # The rows carry a KL term and pinned routing (the probe, last, neither).

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from time import perf_counter
 from typing import Any, Literal
@@ -23,6 +24,7 @@ from cosmos_framework.posttrain.algorithm.primitives.objective import (
     OBJECTIVE_INPUT_PREPARE_S,
     Objective,
 )
+from cosmos_framework.posttrain.integrations.framework_trainer import performance
 from cosmos_framework.posttrain.integrations.framework_trainer.assembly import execution_config
 from cosmos_framework.posttrain.integrations.framework_trainer.executor import ObjectiveExecutor
 from cosmos_framework.posttrain.roles.trainer.factory import backend_objective_identity
@@ -51,6 +53,7 @@ class FrameworkTrainer(CausalPolicyTrainer):
     execution: Trainer
     executor: ObjectiveExecutor
     train_phase_timing: bool
+    policy_rpc_gc: bool
     shard_degree: int
     _pending_metrics: list[PreparedMetrics]
     defer_window_metrics: bool
@@ -63,6 +66,8 @@ class FrameworkTrainer(CausalPolicyTrainer):
         optimizer: Any,
         *,
         train_phase_timing: bool = False,
+        fsdp_local_foreach_clip: bool = False,
+        policy_rpc_gc: bool = False,
         shard_degree: int = 1,
         defer_window_metrics: bool = False,
         **kwargs: Any,
@@ -70,11 +75,14 @@ class FrameworkTrainer(CausalPolicyTrainer):
         super().__init__(model, objective, optimizer, **kwargs)
         self.objective_identity = {**self.objective_identity, **backend_objective_identity("framework")}
         self.train_phase_timing = train_phase_timing
+        self._performance: performance.Update | None = None
+        self._last_performance: dict[str, Any] | None = None
+        self.policy_rpc_gc = policy_rpc_gc
         self.shard_degree = shard_degree
         self._micro_positions = []
         self.defer_window_metrics = defer_window_metrics
         self._pending_metrics = []
-        self.executor = ObjectiveExecutor(self)
+        self.executor = ObjectiveExecutor(self, fsdp_local_foreach_clip=fsdp_local_foreach_clip)
         self.execution = Trainer(execution_config(self.grad_accum), embedded=True)
         self.execution.initialize(
             self._net(),
@@ -105,7 +113,24 @@ class FrameworkTrainer(CausalPolicyTrainer):
         if defer_window_metrics is not None:
             self.defer_window_metrics = defer_window_metrics
 
+    def begin_reference_window(self, n_micro: int) -> None:
+        if os.environ.get("POSTTRAIN_PERF_DIR"):
+            self._performance = performance.Update(self._iter + 1)
+        with performance.observe(self._performance), performance.phase("reference_onload"):
+            super().begin_reference_window(n_micro)
+
+    def compute_reference_logprobs(self, batch: list[Trajectory]) -> None:
+        with performance.observe(self._performance), performance.phase("reference_rpc"):
+            super().compute_reference_logprobs(batch)
+
+    def begin_policy_replay(self) -> None:
+        with performance.observe(self._performance), performance.phase("reference_handoff"):
+            super().begin_policy_replay()
+        if self._performance is not None:
+            self._performance.begin_policy()
+
     def abort_update_window(self) -> None:
+        self._performance = None
         if self._partial_update_error is not None:
             return
         self._pending_metrics.clear()
@@ -119,6 +144,30 @@ class FrameworkTrainer(CausalPolicyTrainer):
             logger.error(f"framework gradient-window cleanup failed: {error}")
 
     def train(self, batch: list[Trajectory]) -> dict[str, Any]:
+        update = self._performance
+        if update is None:
+            return self._policy_rpc(batch)
+        with performance.observe(update), performance.phase("policy_rpc"):
+            report = self._policy_rpc(batch)
+        if report.get("optim/update_outcome") == "applied":
+            self._performance = None
+            self._last_performance = update.finish()
+            report["_posttrain_perf"] = update.step
+        return report
+
+    def training_performance(self) -> dict[str, Any] | None:
+        """The most recent rank-local sample, retrieved separately from reduced train metrics."""
+        return self._last_performance
+
+    def _policy_rpc(self, batch: list[Trajectory]) -> dict[str, Any]:
+        if self.policy_rpc_gc:
+            from cosmos_framework.posttrain.integrations.framework_trainer.policy_gc import policy_rpc
+
+            with policy_rpc(self):
+                return self._train_rpc(batch)
+        return self._train_rpc(batch)
+
+    def _train_rpc(self, batch: list[Trajectory]) -> dict[str, Any]:
         started = perf_counter() if self.train_phase_timing else None
         self._poll_checkpoint_writes()
         self._raise_if_partial_update_poisoned()
@@ -149,6 +198,9 @@ class FrameworkTrainer(CausalPolicyTrainer):
                 self.abort_update_window()
             raise
 
+        if self._performance is not None:
+            for name in ("forward", "backward"):
+                self._performance.add(f"policy_{name}", self.execution.training_timer.results[name][-1])
         if started is None or receipt.outcome == "skipped":
             return self._finish_microbatch(receipt)
         epilogue_start = perf_counter()

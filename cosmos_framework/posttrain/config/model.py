@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import Any, ClassVar
 
 # Model backend identifiers used by the top-level selector and its thin dispatch.
 NATIVE = "native"

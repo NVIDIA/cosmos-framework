@@ -12,6 +12,7 @@ from torch import nn
 
 from cosmos_framework.checkpoint.formats.diffusers import DiffusersSnapshot, modelopt_fp8_scales
 from cosmos_framework.runtime.manifests.mot_hf import build_modelopt_fp8_linear
+from cosmos_framework.runtime.transforms.applied_quantization import mark_applied_quantization
 
 if TYPE_CHECKING:
     from torchao.float8.inference import Float8MMConfig
@@ -101,4 +102,5 @@ def finalize_published_quantization(model: nn.Module, snapshot: DiffusersSnapsho
             or not getattr(module, "_modelopt_weight_loaded", False)
         ):
             raise ValueError(f"Load every ModelOpt FP8 weight before finalizing: {name}")
+    mark_applied_quantization(model, "modelopt_fp8")
     return targets

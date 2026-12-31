@@ -234,8 +234,13 @@ def _batch(forward: _RowInputs | None, *, keep_logits: bool) -> dict[str, Any]:
 
 def row_logits(model: Any, forward: _RowInputs | None) -> torch.Tensor:
     """The policy logits at the row's predicting positions ([1,N,V]), or the probe's ([1,1,V])."""
+    return logits_from_row_batch(model, _batch(forward, keep_logits=True))
+
+
+def logits_from_row_batch(model: Any, batch: dict[str, Any]) -> torch.Tensor:
+    """Dense logits at the selected positions of a recorded row, pack or probe."""
     net = getattr(model, "net", model)
-    batch = _batch(forward, keep_logits=True)
+    expected = int(batch["logits_to_keep"].numel())
     prepared = run_rank_converged(
         lambda: prepare_policy_capability(model, batch),
         "PPO row forward preflight",
@@ -243,7 +248,6 @@ def row_logits(model: Any, forward: _RowInputs | None) -> torch.Tensor:
     )
     output = forward_policy(model, net, prepared)
     logits = output if isinstance(output, torch.Tensor) else output.logits  # [1,K,V]
-    expected = 1 if forward is None else int(forward.predict.numel())
     if tuple(logits.shape[:2]) != (1, expected):
         raise RuntimeError(f"the policy returned logits {tuple(logits.shape)} for {expected} kept positions")
     return logits

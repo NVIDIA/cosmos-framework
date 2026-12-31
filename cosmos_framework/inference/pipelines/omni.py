@@ -170,8 +170,9 @@ class OmniInference:
             inferencer.load_published(setup_args)
         executor = inferencer.executor
         model = getattr(executor, "pipeline", executor)
+        loaded_setup = getattr(inferencer, "_setup_args", None)
         return cls(
-            setup_args=setup_args,
+            setup_args=loaded_setup if isinstance(loaded_setup, OmniSetupArgs) else setup_args,
             model=model,
             guardrails=inferencer.guardrails,
             _timer=inferencer._timer,

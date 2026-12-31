@@ -12,8 +12,7 @@ design (``torchtitan/distributed/activation_checkpoint.py``):
 """
 
 import re
-import types
-from typing import TYPE_CHECKING, Any, Callable, cast
+from typing import TYPE_CHECKING, Any, Callable
 
 import torch
 import torch.nn as nn
@@ -21,7 +20,6 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import Checkpoi
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
     checkpoint_wrapper as ptd_checkpoint_wrapper,
 )
-from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import (
     CPUOffloadPolicy,
     MixedPrecisionPolicy,
@@ -29,8 +27,6 @@ from torch.distributed.fsdp import (
     fully_shard,
     register_fsdp_forward_method,
 )
-from torch.distributed.tensor import Shard
-from torch.distributed.tensor.parallel import parallelize_module
 from torch.utils.checkpoint import (
     CheckpointPolicy,
     create_selective_checkpoint_contexts,
@@ -41,23 +37,16 @@ from cosmos_framework.configs.base.defaults.activation_checkpointing import (
 )
 from cosmos_framework.configs.base.defaults.compile import CompileConfig
 from cosmos_framework.model.attention.activation_marks import enable_marking, is_mark_op
-from cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe import (
-    Qwen3VLMoeTextSparseMoeBlock,
-    record_routing_stats,
-    route_tokens,
-    run_shared_expert,
-)
-from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts import native
+from cosmos_framework.model.reasoner.qwen3_vl_moe.qwen3_vl_moe import Qwen3VLMoeTextSparseMoeBlock
 from cosmos_framework.parallelism.mesh import ParallelDims, fsdp_mesh
 from cosmos_framework.parallelism.strategies.activation_offloading import (
     checkpoint_with_flattened_inputs,
     offload_checkpoint_inputs,
 )
+from cosmos_framework.parallelism.strategies.fsdp import prefetch_neighbor_blocks
 from cosmos_framework.runtime.logging import log
 
 if TYPE_CHECKING:
-    from torch.distributed.fsdp._fully_shard._fsdp_common import ShardPlacementResult
-
     from cosmos_framework.parallelism.strategies.ep_backends import ExpertParallelBackendConfig
 
 
@@ -106,48 +95,6 @@ def uses_moe(block: nn.Module) -> bool:
     return isinstance(block.mlp, Qwen3VLMoeTextSparseMoeBlock)
 
 
-def _expert_shard_placement_fn(
-    block: nn.Module, moe_dp_mesh: DeviceMesh
-) -> "Callable[[nn.Parameter], ShardPlacementResult | None]":
-    """Per-parameter FSDP placement that puts a MoE block's experts on the expert-FSDP mesh.
-
-    Expert parallelism already shards each stacked expert weight on dim 0 (experts) over
-    the EP mesh; FSDP shards its dim 2 (input features: experts are stored output-first,
-    ``gate_up_proj [E,2I,D]`` / ``down_proj [E,D,I]``) over ``moe_mesh["dp_shard"]``. Dim 2,
-    not dim 1, keeps each ``gate_up_proj`` slice's gate and up rows together, which the
-    split gate/up optimizer path needs. Every other
-    parameter returns ``None``, i.e. ``fully_shard``'s default mesh and ``Shard(0)``.
-    """
-    # Imported here, not at module level: per-param FSDP meshes are torch >= 2.12 and not
-    # re-exported publicly, while this module must stay importable on older torch builds
-    # (e.g. the posttrain adapter environment) that never enable expert parallelism.
-    from torch.distributed.fsdp._fully_shard._fsdp_common import FSDPMeshInfo, ShardPlacementResult
-
-    expert_params = {
-        param for experts in (block.mlp.experts, block.mlp_moe_gen.experts) for param in experts.parameters()
-    }
-    # FSDP rejects a ``Shard(2)`` whose dimension the expert-FSDP group does not divide, deep inside
-    # ``fully_shard``; name the constraint here instead (e.g. 24 ranks at EP4 leave a 6-rank group, which
-    # divides neither H=4096 nor I=1536).
-    expert_fsdp_size = moe_dp_mesh.size()
-    for param in expert_params:
-        if param.ndim == 3 and param.shape[2] % expert_fsdp_size != 0:
-            raise ValueError(
-                f"Expert FSDP shards dim 2 of each stacked expert weight over the {expert_fsdp_size}-rank expert-FSDP "
-                f"group (world size / expert_parallel_shard_degree), which must divide it: a weight of shape "
-                f"{tuple(param.shape)} has {param.shape[2]} there. Choose an expert_parallel_shard_degree that leaves "
-                f"a group size dividing the hidden size and the expert intermediate size."
-            )
-    expert_mesh_info = FSDPMeshInfo(mesh=moe_dp_mesh, shard_mesh_dim=0)
-
-    def shard_placement_fn(param: nn.Parameter) -> ShardPlacementResult | None:
-        if param in expert_params:
-            return ShardPlacementResult(placement=Shard(2), mesh_info=expert_mesh_info)
-        return None
-
-    return shard_placement_fn
-
-
 def apply_ep(
     model: nn.Module,
     parallel_dims: ParallelDims,
@@ -173,27 +120,13 @@ def apply_ep(
     if not parallel_dims.ep_enabled:
         return
 
-    from cosmos_framework.parallelism.strategies.expert_parallel import ExpertParallel
+    from cosmos_framework.parallelism.strategies.expert_parallel import parallelize_experts
 
-    ep_mesh = parallel_dims.moe_mesh["ep"]
-
-    # Each experts module gets its own index, which every dispatch checks across the EP group
-    # (see ``ExpertParallelTransport``): all ranks of a group must run the same MoE calls.
-    module_index = 0
-    for _, block in model.model.layers.named_children():
-        if not uses_moe(block):
-            continue
-
-        # Retain native expert modules in place. Legacy experts are adapted with
-        # the same parameter objects, public routing interface and checkpoint names.
-        for mlp in (block.mlp, block.mlp_moe_gen):
-            mlp.experts = native.NativeMoEExperts.from_experts(mlp.experts, top_k=mlp.top_k)
-            parallelize_module(
-                module=mlp.experts,
-                device_mesh=ep_mesh,
-                parallelize_plan=ExpertParallel(module_index, ep_backend_config),
-            )
-            module_index += 1
+    parallelize_experts(
+        (mlp for block in model.model.layers.children() if uses_moe(block) for mlp in (block.mlp, block.mlp_moe_gen)),
+        parallel_dims.moe_mesh["ep"],
+        ep_backend_config,
+    )
 
 
 def make_selective_ac_policy(
@@ -389,88 +322,24 @@ def apply_compile(
             transfer_options.update(torch._inductor.list_mode_options("reduce-overhead"))
         transfer_options["emulate_precision_casts"] = True
     ep_enabled = parallel_dims is not None and parallel_dims.ep_enabled
-
-    # PyTorch 2.12 fullgraph tracing captures scalar outputs without changing global Dynamo config.
-    # The token count of every EP region changes from call to call, also where the rest of the model
-    # compiles static (``compile_dynamic=False``, e.g. AR inference, whose CUDA graphs EP disables):
-    # there automatic dynamic shapes (``None``) recompile once on a new count and then keep the count
-    # symbolic, instead of recompiling for every count until the Dynamo limit.
-    ep_compile_options: dict[str, Any] = dict(
-        fullgraph=True, dynamic=True if config.compile_dynamic else None, options=compile_options or None
-    )
-
-    def ep_compile(fn: Callable[..., Any]) -> Callable[..., Any]:
-        return torch.compile(fn, **ep_compile_options)
-
-    # Under EP a MoE block cannot be compiled whole: the EP transport's dispatch and combine are not
-    # traceable (https://github.com/pytorch/torchtitan/issues/1940). Around them, each MoE call
-    # compiles as two regions: the routing before dispatch (``route_tokens``: padding mask, router,
-    # top-k, combine weights, expert counts) and the local experts after it
-    # (``ep_backends.local_experts``: local weight slices, grouped GEMMs, SwiGLU and, where the
-    # transport hands them over, the row scores). The shared
-    # expert compiles on its own, and so do the training forward's routing statistics
-    # (``record_routing_stats``), which stay out of the routing region so an activation-checkpoint
-    # recompute runs the forward's own routing graph. All are compiled functions, and the attention and RMSNorm
-    # modules compile their forwards in place rather than behind ``OptimizedModule`` wrappers,
-    # so every parameter keeps its name: the optimizers' name patterns (orthogonalization, weight decay,
-    # Hyperball, shared-expert splitting) select the same parameters with and without EP.
-    # The compiled callables live on this model's modules, so other models keep their own options or
-    # eager execution; each starts from the original function, so applying this again does not nest
-    # compiles.
-    compiled_route_fn = compiled_local_experts_fn = compiled_shared_expert_fn = compiled_record_stats_fn = None
-    compiled_static_capacity_experts_fn = None
+    ep_compiler = None
     if ep_enabled:
-        from cosmos_framework.parallelism.strategies.ep_backends import (
-            local_experts,
-            mark_routed_rows_unbacked,
-            static_capacity_experts,
+        from cosmos_framework.parallelism.strategies.expert_parallel import (
+            ExpertParallelRegionCompiler,
         )
-        from cosmos_framework.parallelism.strategies.expert_parallel import ExpertParallelExperts
 
-        compiled_route_fn = ep_compile(route_tokens)
-        compiled_local_experts_fn = mark_routed_rows_unbacked(ep_compile(local_experts))
-        # Sync-free HybridEP's SiLU experts on the static-capacity buffer: the same region, stopping SwiGLU
-        # at the routed rows.
-        compiled_static_capacity_experts_fn = ep_compile(static_capacity_experts)
-        compiled_shared_expert_fn = ep_compile(run_shared_expert)
-        compiled_record_stats_fn = ep_compile(record_routing_stats)
+        # Under EP a MoE block cannot be compiled whole; see ``ExpertParallelRegionCompiler``. The
+        # MoE block's regions are its routing (``route_tokens``: padding mask, router, top-k, combine
+        # weights, expert counts), its shared expert and the training forward's routing statistics
+        # (``record_routing_stats``), which stay out of the routing region so an activation-checkpoint
+        # recompute runs the forward's own routing graph.
+        ep_compiler = ExpertParallelRegionCompiler(dynamic=config.compile_dynamic, options=compile_options or None)
 
     for layer_id, block in model.model.layers.named_children():
-        if ep_enabled and uses_moe(block):
-            if isinstance(block, CheckpointWrapper):
-                _block = block._checkpoint_wrapped_module
-            else:
-                _block = block
-
-            # MoE + EP: compile the attention and RMSNorm modules, the MoE routing, the local
-            # experts and the shared expert individually; the rest of the layer runs eagerly.
-            for submod in _block.children():
-                if isinstance(submod, Qwen3VLMoeTextSparseMoeBlock):
-                    assert compiled_route_fn is not None and compiled_local_experts_fn is not None
-                    assert compiled_shared_expert_fn is not None and compiled_record_stats_fn is not None
-                    submod._route_fn = compiled_route_fn
-                    experts = cast(native.NativeMoEExperts, submod.experts)
-                    # The expert GEMMs are traced inside the local-experts region, not compiled on their own.
-                    experts._run_experts = native._run_experts_grouped_mm
-                    if isinstance(experts, ExpertParallelExperts):
-                        transport = experts.transport
-                        # Every EP transport: all_to_all and HybridEP.
-                        transport.local_experts_fn = compiled_local_experts_fn
-                        if hasattr(transport, "static_capacity_experts_fn"):
-                            # HybridEP, whose sync-free dispatch hands the experts a static-capacity buffer.
-                            transport.static_capacity_experts_fn = compiled_static_capacity_experts_fn
-                    submod._shared_expert_fn = compiled_shared_expert_fn
-                    submod._record_stats_fn = compiled_record_stats_fn
-                else:
-                    # Compile the Attention and RMSNorm forwards in place, keeping the modules and so their
-                    # parameter names. ``nn.Module.compile`` would compile ``_call_impl``, a frame Dynamo
-                    # skips under selective activation checkpointing's dispatch mode; a bound forward
-                    # compiles like the functions above. Binding the class's forward each time keeps a
-                    # second application from compiling the compiled forward.
-                    # The class's forward is compiled unbound and bound as a method: ``copy.deepcopy``
-                    # rebinds a method to the copied module, whereas a compiled bound method would keep
-                    # calling the original module, and so its parameters, from every copy.
-                    submod.forward = types.MethodType(ep_compile(type(submod).forward), submod)
+        if ep_compiler is not None and uses_moe(block):
+            ep_compiler.compile_layer(
+                block._checkpoint_wrapped_module if isinstance(block, CheckpointWrapper) else block
+            )
             model.model.layers.register_module(layer_id, block)
             continue
         compiled_block = torch.compile(
@@ -582,7 +451,12 @@ def apply_fsdp(
             must match the dtype the module's parameters are stored in.
     """
     mesh = fsdp_mesh(parallel_dims)
-    moe_dp_mesh = parallel_dims.moe_mesh["dp_shard"] if parallel_dims.ep_enabled else None
+    moe_mesh = parallel_dims.moe_mesh if parallel_dims.ep_enabled else None
+    if parallel_dims.ep_enabled:
+        from cosmos_framework.parallelism.strategies.expert_parallel import (
+            average_expert_gradients_over_world,
+            expert_shard_placement_fn,
+        )
     num_separate_mlps = 0
     blocks = list(model.model.layers.children())
     block_limit = getattr(parallel_dims, "fsdp_cpu_offload_blocks", None)
@@ -624,7 +498,9 @@ def apply_fsdp(
         # region in the recompute but not always in the forward (the forward prefetches
         # them outside it), and torch rejects the mismatch in backward.
         ep_block = parallel_dims.ep_enabled and uses_moe(block)
-        shard_placement_fn = _expert_shard_placement_fn(block, moe_dp_mesh) if ep_block else None
+        shard_placement_fn = (
+            expert_shard_placement_fn((block.mlp.experts, block.mlp_moe_gen.experts), moe_mesh) if ep_block else None
+        )
 
         if parallel_dims.fsdp_separate_reasoner_mlp:
             # Shard the reasoner MLP first: the block's own unit then excludes its
@@ -648,36 +524,9 @@ def apply_fsdp(
             shard_placement_fn=shard_placement_fn,
         )
         if ep_block:
-            # Dispatch already sums expert gradients over EP ranks. Average them over the
-            # full world rather than only over the smaller expert-FSDP group (which would
-            # scale them by ep). The factor applies to every param group of the unit; the
-            # dense groups average over dp_replicate * dp_shard == world_size by default,
-            # so it leaves their average unchanged.
+            # The dense groups average over dp_replicate * dp_shard == world_size by default too.
             for unit in (block.mlp, block) if parallel_dims.fsdp_separate_reasoner_mlp else (block,):
-                unit.set_gradient_divide_factor(parallel_dims.world_size)
-                # A factor that differs from a group's reduce-scatter size makes FSDP reduce with PREMUL_SUM,
-                # which returns zeros for bf16 on torch 2.13 (nv26.06): those gradients are lost under a
-                # bf16 reduce dtype. Groups that reduce-scatter therefore sum and divide afterwards. A
-                # one-rank shard group (e.g. the experts with ep == world_size) only copies its gradient and
-                # divides it by the factor there, so forcing SUM on it would divide a second time.
-                for param_group in unit._get_fsdp_state()._fsdp_param_groups:
-                    one_rank = param_group.mesh_info.shard_mesh_size == 1
-                    # FSDP reduces in reduce_dtype, else in the gradients' dtype: the compute dtype, else the
-                    # parameters' own. A group without trainable parameters reduces nothing.
-                    trainable = [p.sharded_param for p in param_group.fsdp_params if p.sharded_param.requires_grad]
-                    policy = param_group.mp_policy
-                    reduce_dtype = (
-                        policy.reduce_dtype or policy.param_dtype or trainable[0].dtype if trainable else None
-                    )
-                    # Other dtypes (fp16) always get FSDP's overflow pre/post scaling, whose product is the
-                    # factor; a one-rank group also divides its copy by the factor, so it would divide twice.
-                    if one_rank and reduce_dtype not in (None, torch.float32, torch.bfloat16):
-                        raise ValueError(
-                            f"Expert parallelism does not support FSDP gradient reduction in {reduce_dtype} on "
-                            "one-rank shard groups (e.g. ep == world_size, or dp_shard == 1): FSDP would divide "
-                            "their gradients by the world size twice. Reduce in float32 or bfloat16."
-                        )
-                    param_group.force_sum_reduction_for_comms = not one_rank
+                average_expert_gradients_over_world(unit, parallel_dims.world_size)
 
         setattr(block, "_fsdp_cpu_offloaded", offload_block)
         register_fsdp_forward_method(block, "reasoner_forward")
@@ -690,23 +539,8 @@ def apply_fsdp(
     if not parallel_dims.ep_enabled:
         return
 
-    # --- Explicit prefetch schedule (EP only) ---
-    # Forward: while block[i] computes, prefetch block[i+1]'s parameters.
-    blocks = list(model.model.layers)
-    next_blocks = blocks[1:] + [None]
-
     # A block's unit also gathers its experts, so whole blocks are the only targets.
-    for block, next_block in zip(blocks, next_blocks):
-        if next_block is not None:
-            block.set_modules_to_forward_prefetch([next_block])
-
-    # Backward: while block[i] computes grads, prefetch block[i-1]'s params.
-    reversed_blocks = list(reversed(list(model.model.layers)))
-    prev_reversed_blocks = reversed_blocks[1:] + [None]
-
-    for block, prev_block in zip(reversed_blocks, prev_reversed_blocks):
-        if prev_block is not None:
-            block.set_modules_to_backward_prefetch([prev_block])
+    prefetch_neighbor_blocks(list(model.model.layers))
 
 
 def parallelize_unified_mot(
@@ -744,9 +578,32 @@ def parallelize_unified_mot(
         ep_backend_config: EP communication backend, forwarded to :func:`apply_ep`.
 
     """
+    if (
+        parallel_dims is not None
+        and parallel_dims.ep_enabled
+        and compile_config.enabled
+        and ac_config.mode == "selective"
+    ):
+        # As in the reasoner's ``parallelize``: EP compiles each block's children inside the eager checkpoint, where
+        # a saved op output can sit in a buffer the compiled graph reuses (wrong gradients) or Inductor's first-call
+        # tuning adds ops the forward did not run (a failed backward).
+        raise ValueError(
+            "Compiled expert parallelism does not support selective activation checkpointing; "
+            "set activation_checkpointing.mode='full'"
+        )
     if parallel_dims is not None:
+        # A model whose ``model`` declares ``supports_expert_parallelism = False`` (or, below,
+        # ``supports_context_parallelism = False``) is refused before anything is installed on it.
+        if parallel_dims.ep_enabled and not getattr(model.model, "supports_expert_parallelism", True):
+            raise ValueError(
+                f"{type(model).__name__} does not support expert parallelism; set expert_parallel_shard_degree=1"
+            )
         apply_ep(model, parallel_dims, ep_backend_config)
     if parallel_dims is not None and parallel_dims.cp_enabled:
+        if not getattr(model.model, "supports_context_parallelism", True):
+            raise ValueError(
+                f"{type(model).__name__} does not support context parallelism; set context_parallel_shard_degree=1"
+            )
         if attention_io_layout == "sequence_sharded":
             sequence_cp_installer(model, parallel_dims)
         elif attention_io_layout == "replicated":

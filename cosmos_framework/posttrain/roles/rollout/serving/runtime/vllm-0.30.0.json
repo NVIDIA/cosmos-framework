@@ -5,7 +5,7 @@
   },
   "vllm/entrypoints/scale_out/token_in_token_out/protocol.py": {
     "original_sha256": "d1c2e7736ee6802d6e5008833ecc9f8c2da443cc81be3c37420e42d0ce93acee",
-    "patched_sha256": "75211d750795a04902bdba575a1c30479a9ae7c5f2136d23b0c98c4f3cedb0a8"
+    "patched_sha256": "96b3aa1abc3dfbc3cfffd7d0118faa79755f1fb564c7868f686706496fff0f34"
   },
   "vllm/entrypoints/scale_out/token_in_token_out/mm_features.py": {
     "original_sha256": "38483691c4a8fdc93fa59b7a0686b02e3201dc7034864e09892d29362493c3c1",
@@ -13,7 +13,7 @@
   },
   "vllm/entrypoints/scale_out/token_in_token_out/serving.py": {
     "original_sha256": "2f90ae935dc67cd7918ad2fe41b2835db0ab92ccbd3ca40ebd175d9160d5544a",
-    "patched_sha256": "407e20b23af9ae0afa025bdc94c54acd759bc97f0b06e44bf446a4e195462b34"
+    "patched_sha256": "0979d4f11e0264f697abb2512cef1adfc375708182be4ca043f8ff8b6cc9e194"
   },
   "vllm/entrypoints/scale_out/token_in_token_out/api_router.py": {
     "original_sha256": "e804aaa9f1f1e17eb9c2ea3a0c7f6cd3abeef45d95fade15e0f04a770dbdf4ca",
@@ -21,7 +21,7 @@
   },
   "vllm/entrypoints/scale_out/render/serving.py": {
     "original_sha256": "d7eed5c70208e7a066a1ec99d718fc80b27901f88d4e5b6268aa54d6b681f5cf",
-    "patched_sha256": "b84b8c9f1263c8d39515dac7b6a62961135400685ee3139b1103bed46c1642da"
+    "patched_sha256": "43566b4dea03b2c2c685aaaf16de3f4f689a13451d473dd6172a94725c81371f"
   },
   "vllm/outputs.py": {
     "original_sha256": "346d1f9204a441867efc3af7c5a99d8a70ef0f69fe607dfa8a4a2557a82ca425",

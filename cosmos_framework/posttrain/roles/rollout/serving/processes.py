@@ -27,7 +27,7 @@ from pathlib import Path
 import httpx
 
 from cosmos_framework.posttrain.checkpoint.io import atomic_write_json
-from cosmos_framework.posttrain.config.speculative import carries_draft_weights
+from cosmos_framework.posttrain.config.speculative import carries_draft_weights, uses_block_verification
 from cosmos_framework.posttrain.roles.rollout.serving import suffix_first
 from cosmos_framework.posttrain.roles.rollout.serving.config import (
     PROXY_PORTS,
@@ -35,13 +35,21 @@ from cosmos_framework.posttrain.roles.rollout.serving.config import (
     ServiceHandle,
     ServiceReadiness,
     ServingConfig,
+    draft_installs_rank_exchange,
     single_turn_frontend_sizing,
     speculative_config_argument,
     speculative_method,
 )
-from cosmos_framework.posttrain.roles.rollout.serving.families import DEFAULT_FAMILY, SingleTurn, load_family
+from cosmos_framework.posttrain.roles.rollout.serving.engine_log import EngineLog, close_engine_logs
+from cosmos_framework.posttrain.roles.rollout.serving.families import (
+    DEFAULT_FAMILY,
+    SingleTurn,
+    load_family,
+    uses_shared_engine_load,
+)
 from cosmos_framework.posttrain.roles.rollout.serving.forwarder import Forwarder
 from cosmos_framework.posttrain.roles.rollout.serving.sharding import SharedAdmission, SharedEngineLoad
+from cosmos_framework.posttrain.roles.rollout.serving.tp_ranks import resolve_rank_exchange
 from cosmos_framework.posttrain.utils.ucx_devices import interface_ipv4
 
 # Agent Role actors own process groups that must outlive actor exit long enough to be stopped on stdin
@@ -150,6 +158,23 @@ def _flag(argument: str) -> str:
     return _VLLM_ALIASES.get(flag, flag)
 
 
+def replay_engine_arguments(extra: tuple[str, ...], width: int) -> tuple[str, ...]:
+    """Reserve K+1 scores for Harbor replay. Keep a larger or unlimited user budget."""
+    if not width:
+        return extra
+    for i, arg in enumerate(extra):
+        if _flag(arg) != "--max-logprobs":
+            continue
+        flag, sep, value = arg.partition("=")
+        pos = i if sep else i + 1
+        current = int(value if sep else extra[pos])
+        if current == -1 or current >= width:
+            return extra
+        replacement = f"{flag}={width}" if sep else str(width)
+        return (*extra[:pos], replacement, *extra[pos + 1 :])
+    return (*extra, "--max-logprobs", str(width))
+
+
 def extend_arguments(command: list[str], extra: tuple[str, ...], field: str) -> list[str]:
     """``command`` followed by ``extra``, which may not set a flag ``command`` sets (``--a=b`` sets ``--a``; vLLM
     reads ``_`` in a flag as ``-``)."""
@@ -215,6 +240,22 @@ def set_suffix_first(env: dict[str, str], enabled: bool) -> dict[str, str]:
     return env
 
 
+def rank_exchange_environment(runtime: RuntimeConfig) -> dict[str, str]:
+    """The tensor-parallel rank exchange's mode (``tp_ranks``) for every engine of this service, on every node, as the
+    engine variable that sets it.
+
+    Resolved once from the shared ``runtime.engine_environment`` and set explicitly in each engine's environment, never
+    inherited from a node's own: the ranks of a replica that spans nodes must run one mode, or a rank outside the
+    exchange leaves the others waiting in its broadcasts.
+    """
+    return resolve_rank_exchange(
+        runtime.engine_environment,
+        tensor_parallel_size=runtime.tensor_parallel_size,
+        weight_updates=runtime.weight_updates,
+        draft_installs_exchange=draft_installs_rank_exchange(runtime.engine_arguments),
+    )
+
+
 # Keep the owned servers alive past HTTPX's idle pool lifetime and short inter-step gaps.
 _SERVER_KEEPALIVE_SECONDS = 30
 
@@ -230,7 +271,11 @@ def engine_environment(
     """Keep writable compiler caches private to an engine, separate from installed kernel assets."""
     if "TRITON_CACHE_DIR" in extra:
         raise ValueError("runtime.engine_environment sets TRITON_CACHE_DIR, which disables per-device cache isolation")
-    root = output / "cache" / f"engine-{serving_node_id(replica, node_rank)}"
+    engine = f"engine-{serving_node_id(replica, node_rank)}"
+    if node_root := os.environ.get("POSTTRAIN_NODE_CACHE_ROOT"):
+        root = Path(tempfile.mkdtemp(prefix=engine + "-", dir=node_root))
+    else:
+        root = output / "cache" / engine
     directories = {
         "VLLM_CACHE_ROOT": "vllm",
         "TRITON_HOME": "triton",
@@ -238,6 +283,20 @@ def engine_environment(
         "FLASHINFER_WORKSPACE_BASE": "flashinfer",
         "CUDA_CACHE_PATH": "cuda",
     }
+    if node_root:
+        # Keep Jiterator and extension writes out of the inherited driver directory.
+        for name, leaf in (
+            ("PYTORCH_KERNEL_CACHE_PATH", "torch-kernels"),
+            ("TORCH_EXTENSIONS_DIR", "extensions"),
+            ("NUMBA_CACHE_DIR", "numba"),
+        ):
+            if name not in extra and name not in own:
+                (root / leaf).mkdir(mode=0o700)
+                directories[name] = leaf
+    # Never seed rank-dependent MoE tuning across launches. Honor explicit site overrides.
+    autotune = "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR"
+    if autotune not in extra and autotune not in own:
+        directories[autotune] = f"flashinfer-autotune-{secrets.token_hex(8)}"
     if node_rank is not None:
         directories["HF_HOME"] = "huggingface"
         if taken := sorted(set(extra).intersection(_MP_UNSET_ENV)):
@@ -255,6 +314,7 @@ def engine_environment(
         for key in _MP_UNSET_ENV:
             env.pop(key, None)
     env.setdefault("VLLM_HTTP_TIMEOUT_KEEP_ALIVE", str(_SERVER_KEEPALIVE_SECONDS))
+    env.setdefault("VLLM_LOGGING_LEVEL", "WARNING")
     return env
 
 
@@ -564,6 +624,7 @@ async def run_node(
         asyncio.get_running_loop().add_reader(sys.stdin.fileno(), parent_closed)
     for sig in (signal.SIGTERM, signal.SIGINT):
         asyncio.get_running_loop().add_signal_handler(sig, current.cancel)
+    speculative = speculative_config_argument(runtime.engine_arguments) or {}
     values.update(
         router_url=f"http://127.0.0.1:{runtime.router_port}",
         worker_urls=workers,
@@ -571,8 +632,9 @@ async def run_node(
         tokenizer_path=runtime.model_path,
         weight_updates=runtime.weight_updates,
         routed_experts=runtime.return_routed_experts,
-        speculative_draft=carries_draft_weights(speculative_config_argument(runtime.engine_arguments) or {}),
+        speculative_draft=carries_draft_weights(speculative),
     )
+    values["speculative_draft_unloaded"] = values["speculative_draft"] and runtime.load_format == "dummy"
     if values.get("weight_update_mode") == "retract" and runtime.sleep_level is not None:
         # A sleeping engine frees its KV cache for the trainer: a retract pause would span the whole step.
         raise ValueError("serving.weight_update_mode=retract needs engines that never sleep (runtime.sleep_level)")
@@ -611,9 +673,19 @@ async def run_node(
         media_limits: list[str] = []
     else:
         max_num_seqs = runtime.max_num_seqs
+        policies = (values.get("multi_turn_session_routing"), values.get("multi_turn_eval_session_routing"))
+        if "least_load" in policies and runtime.replicas > 1 and max_num_seqs is not None:
+            # When vLLM sizes the scheduler itself, read the live limit at qualification.
+            values["engine_max_num_seqs"] = max_num_seqs
         scheduler_args = []
         media_limits = ["--limit-mm-per-prompt", json.dumps({"image": runtime.max_images_per_prompt, "video": 2})]
     config = ServingConfig(**values)
+    engine_arguments = replay_engine_arguments(
+        runtime.engine_arguments, config.sampler_top_k if config.sampling_support_replay else 0
+    )
+    # Uvicorn controls HTTP access logs independently of the vLLM logger.
+    if not headless and not any(_flag(arg) == "--uvicorn-log-level" for arg in engine_arguments):
+        engine_arguments = ("--uvicorn-log-level", "warning", *engine_arguments)
     if coordinator:
         # Only the proxy's node reads the interface, once per launch and before any engine starts; an ingress
         # origin (``advertise_url``) replaces it for sandboxes only.
@@ -670,7 +742,13 @@ async def run_node(
             flush=True,
         )
     family.validate_artifact(runtime.model_path)
-    apply_patch(check=True)
+    # A service can receive sampled requests even if its initial probe is greedy.
+    snapshot_supported = apply_patch(
+        check=True,
+        require_r3_snapshot=runtime.requires_r3_patch,
+        require_block_verification=uses_block_verification(speculative),
+    )
+    r3_env = runtime.r3_environment(snapshot_supported=snapshot_supported)
     gpu_ids = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
     if gpu_ids == [""]:
         gpu_ids = [str(i) for i in range(torch.cuda.device_count())]
@@ -701,6 +779,7 @@ async def run_node(
         own.update(VLLM_SERVER_DEV_MODE="1", VLLM_ALLOW_INSECURE_SERIALIZATION="1")
     env = {**os.environ, **own}
     Path(env["TMPDIR"]).mkdir(parents=True, exist_ok=True)
+    tp_rank_exchange = rank_exchange_environment(runtime)
     # Every command and environment is built, its passthrough checked, before any process starts.
     engines = []
     for local_index in range(local_replicas):
@@ -708,6 +787,7 @@ async def run_node(
         worker_env = engine_environment(
             {
                 **own,
+                **r3_env,
                 "CUDA_VISIBLE_DEVICES": ",".join(engine_gpus[local_index]),
                 "AGENT_WORKER_ID": f"{socket.gethostname()}:{runtime.engine_port + i}",
             },
@@ -718,6 +798,7 @@ async def run_node(
         )
         pin_dspark_model_runner(worker_env, runtime.engine_arguments)
         set_suffix_first(worker_env, runtime.suffix_first_speculation)
+        worker_env.update(tp_rank_exchange)
         frontend = (
             ["--headless"]
             if headless
@@ -774,7 +855,7 @@ async def run_node(
             # spread sibling ranges already carry their own stable per-draw seeds.
             seed = engine_seed if family is SingleTurn else engine_seed + i
             command += ["--seed", str(seed)]
-        engines.append((i, extend_arguments(command, runtime.engine_arguments, "engine_arguments"), worker_env))
+        engines.append((i, extend_arguments(command, engine_arguments, "engine_arguments"), worker_env))
     router = extend_arguments(
         [
             "vllm-router",
@@ -795,6 +876,7 @@ async def run_node(
     )
     processes: list[subprocess.Popen] = []
     process_labels: dict[int, str] = {}
+    engine_logs: list[EngineLog] = []
     logs = []
     tasks = []
     listener: socket.socket | None = None
@@ -815,12 +897,14 @@ async def run_node(
     try:
         for i, command, worker_env in engines:
             worker_env.setdefault("VLLM_RPC_BASE_PATH", rpc_directory.name)
-            log = (output / f"engine-{serving_node_id(i, node_rank)}.log").open("a")
-            logs.append(log)
-            process = subprocess.Popen(command, env=worker_env, stdout=log, stderr=subprocess.STDOUT)
+            engine_log = EngineLog(output / f"engine-{serving_node_id(i, node_rank)}.log")
+            engine_logs.append(engine_log)
+            process = engine_log.spawn(command, worker_env)
             processes.append(process)
+            engine_log.start_copy()
             process_labels[process.pid] = (
-                f"engine replica={i} host={socket.gethostname()} pid={process.pid} log={log.name}"
+                f"engine replica={i} host={socket.gethostname()} pid={process.pid} "
+                f"log={engine_log.remote} local={engine_log.local}"
             )
         atomic_write_json(
             str(output / f"node-{node_id}.json"),
@@ -830,11 +914,15 @@ async def run_node(
                 "launch_id": launch_id,
                 "hostname": socket.gethostname(),
                 "source": str(Path(__file__).resolve()),
+                "r3_optimizations": r3_env,
+                "multi_turn_session_routing": config.multi_turn_session_routing,
+                "multi_turn_eval_session_routing": config.multi_turn_eval_session_routing,
                 "workers": [
                     {
                         "replica": first + i,
                         **({} if headless else {"url": workers[first + i]}),
                         "pid": process.pid,
+                        "engine_log": engine_logs[i].metadata,
                         "gpu_ids": engine_gpus[i],
                         "max_num_seqs": max_num_seqs,
                     }
@@ -920,7 +1008,14 @@ async def run_node(
                 ) as gate_file,
                 (
                     tempfile.TemporaryFile(dir="/dev/shm")
-                    if family is SingleTurn and config.processes > 1
+                    if config.processes > 1
+                    and uses_shared_engine_load(
+                        family,
+                        direct_group_affinity=config.direct_group_affinity,
+                        multi_turn_session_routing=config.multi_turn_session_routing,
+                        multi_turn_eval_session_routing=config.multi_turn_eval_session_routing,
+                        replicas=runtime.replicas,
+                    )
                     else nullcontext()
                 ) as load_file,
             ):
@@ -1004,6 +1099,7 @@ async def run_node(
         if listener is not None:
             listener.close()
         _stop_all(processes)
+        close_engine_logs(engine_logs)
         for log in logs:
             log.close()
         rpc_directory.cleanup()

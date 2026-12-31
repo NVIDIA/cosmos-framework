@@ -149,3 +149,31 @@ def test_an_invalid_temperature_is_refused_when_the_service_starts(
 ) -> None:
     with pytest.raises(ValueError, match=message):
         _serving(tmp_path, sampling=sampling, evaluation_sampling=evaluation_sampling)
+
+
+def test_harbor_replay_and_request_precedence(tmp_path: Path) -> None:
+    from cosmos_framework.posttrain.roles.rollout.serving.proxy import AgentProxy
+
+    proxy = object.__new__(AgentProxy)
+    bounded = {"temperature": 0.8, "top_k": 20, "top_p": 0.95}
+    full = {"temperature": 0.9, "top_k": -1, "top_p": 1.0}
+    proxy.config = _serving(tmp_path, weight_updates=True, sampling=bounded, evaluation_sampling=full)
+    assert proxy.config.sampling_support_replay and proxy.config.sampler_top_k == 21
+
+    def resolved(purpose: str) -> tuple[float, int, float]:
+        chat = {"temperature": 0.3, "top_k": 40, "top_p": 0.7}
+        proxy.apply_sampling_and_budget(chat, purpose=purpose, return_sample=False)
+        return chat["temperature"], chat["top_k"], chat["top_p"]
+
+    assert resolved("training") == (0.8, 20, 0.95)
+    assert resolved("evaluation") == (0.9, -1, 1.0)
+    proxy.config = _serving(tmp_path, weight_updates=True, sampling=bounded, evaluation_sampling={"top_p": 1.0})
+    assert resolved("evaluation") == (0.8, 40, 1.0)
+    proxy.config = _serving(tmp_path, weight_updates=True, sampling=bounded)
+    assert resolved("evaluation") == (0.8, 40, 0.7)
+    proxy.config = _serving(tmp_path, weight_updates=True, sampling=full, evaluation_sampling=bounded)
+    assert not proxy.config.sampling_support_replay and proxy.config.sampler_top_k == 0
+    assert resolved("evaluation") == (0.8, 20, 0.95)
+    assert not _serving(tmp_path, sampling=bounded).sampling_support_replay
+    single = "cosmos_framework.posttrain.roles.rollout.serving.families:SingleTurn"
+    assert not _serving(tmp_path, weight_updates=True, model_family=single, sampling=bounded).sampling_support_replay

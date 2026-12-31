@@ -163,6 +163,8 @@ class JointARCache:
         their values (including the unwritten final chunk) are never consumed.
         Controls and conditioned targets stay in the differentiable noisy pass.
         """
+        if self.memory.cape_payload is not None:
+            raise ValueError("Two-pass student replay requires pre-CaPE keys, not a rotated inference cache.")
         selected = memory.selected_clean_gen_token_indexes  # [S_clean]
         assert selected is not None and pack.vision is not None
         assert memory.selected_clean_gen_padded_capacity == selected.numel()

@@ -14,7 +14,7 @@ from __future__ import annotations
 import collections
 import dataclasses
 import math
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, Dict, Mapping, Tuple, get_args
 
@@ -96,14 +96,21 @@ from cosmos_framework.inference.optimization.component_offload import (
     NO_OP_COMPONENT_OFFLOADER,
     NoOpComponentOffloader,
     materialize_inference_net_on_cpu,
+    reject_unsupported_offload_network,
 )
 from cosmos_framework.parallelism.mesh import ParallelDims
-from cosmos_framework.parallelism.strategies.ep_backends import ExpertParallelBackendConfig
+from cosmos_framework.parallelism.strategies.ep_backends import expert_parallel_backend_config
 from cosmos_framework.parallelism.strategies.fsdp_opaque_input import (
     FSDPOpaqueInput,
     holds_grad_tensors,
 )
 from cosmos_framework.runtime.logging import log
+from cosmos_framework.runtime.profiling.flops.omni_mot_inference import (
+    active_generation_flop_stats,
+    is_inference_text_kv_memory,
+    record_uncounted_work,
+    vae_component_guard,
+)
 from cosmos_framework.runtime.profiling.timers import timer
 from cosmos_framework.runtime.transforms.quantization import swap_modelopt_fp8_linears_on_meta
 from cosmos_framework.trainer.pipelines.base import PipelineBase
@@ -119,6 +126,7 @@ if TYPE_CHECKING:
 
     from cosmos_framework.checkpoint.formats.diffusers import DiffusersSnapshot
     from cosmos_framework.trainer.pipelines.mot.config import MoTExecutorConfig, MoTPipelineConfig
+    from cosmos_framework.trainer.trainer import Trainer
 
 
 def _move_packed_sequence(packed: PackedSequence, device: torch.device) -> None:
@@ -408,12 +416,31 @@ class MoTPipeline(PipelineBase):
             getattr(getattr(self.config, "camera_pose", None), "method", "none") == "rotary_cape"
         )
 
+    @staticmethod
+    def training_init_kwargs(config: Any, trainer: Trainer) -> dict[str, Trainer]:
+        """Bind only an explicit training request to the trainer's actual restore source."""
+        return {"trainer": trainer} if config.model.get("edge_lora_frozen_bf16") is True else {}
+
+    def _bind_training_options(self, *, edge_lora_frozen_bf16: bool, trainer: Trainer | None = None) -> None:
+        if edge_lora_frozen_bf16 is False and trainer is None:
+            return
+        if edge_lora_frozen_bf16 is not True or trainer is None or type(self) is not MoTPipeline:
+            raise ValueError("model.edge_lora_frozen_bf16 requires MoT training through scripts.train_experiment")
+        from cosmos_framework.runtime.transforms.edge_lora_storage import EdgeLoraStorage
+
+        self.checkpoint_load_guard: EdgeLoraStorage = EdgeLoraStorage(trainer.checkpointer, trainer.config.optimizer)
+
     def __init__(
         self,
         config: MoTPipelineConfig | InferencePipelineConstruction[MoTPipelineConfig],
         executor_config: MoTExecutorConfig | None = None,
+        **training_options: Any,
     ) -> None:
         super().__init__()
+        # LazyCall publishes every constructor default. Keep runtime state out of
+        # the registered recipe and reject unbound requests or unrelated options.
+        if training_options:
+            self._bind_training_options(**training_options)
         component_loader = None
         if isinstance(config, InferencePipelineConstruction):
             component_loader = config.component_loader
@@ -946,6 +973,8 @@ class MoTPipeline(PipelineBase):
                     lora_rank=self.config.lora_rank,
                     lora_alpha=self.config.lora_alpha,
                     lora_target_modules=self.config.lora_target_modules,
+                    lora_expert_rank=self.config.lora_expert_rank,
+                    lora_expert_alpha=self.config.lora_expert_alpha,
                 )
 
         # Swap ModelOpt FP8 linears BEFORE FSDP wrap and materialization, for the
@@ -968,6 +997,7 @@ class MoTPipeline(PipelineBase):
                 raise ValueError("CPU offload requires mixed_precision_w8a16_cache='none'")
             if self.config.joint_attn_implementation != "two_way" or self.config.video_temporal_causal:
                 raise ValueError("CPU offload requires non-causal two_way attention")
+            reject_unsupported_offload_network(net)
             if not getattr(net.language_model.model, "include_gen_pathway", True):
                 raise ValueError("CPU offload requires a combined reasoner/generator checkpoint")
             if any(layer.self_attn.k_norm_und_for_gen is not None for layer in net.language_model.model.layers):
@@ -978,6 +1008,8 @@ class MoTPipeline(PipelineBase):
         # FSDP2 unit records its parameters' dtype as it is built, so a cast afterwards
         # would leave ``mp_policy.reduce_dtype`` disagreeing with the sharded params.
         net = net.to(dtype=dtype)
+        if (storage := getattr(self, "checkpoint_load_guard", None)) is not None:
+            storage.prepare(net, self.config, mp_policy)
 
         if self.config.parallelism.fsdp_cpu_offload and DEVICE == Device.CUDA:
             # Initialize nonpersistent buffers before FSDP wrapping. Parameters
@@ -996,12 +1028,7 @@ class MoTPipeline(PipelineBase):
         # The EP backend settings apply only with EP on (a HybridEP recipe run at EP1 keeps them unvalidated);
         # configs saved before they existed read the defaults.
         ep_backend_config = (
-            ExpertParallelBackendConfig(
-                backend=getattr(parallelism, "expert_parallel_backend", "all_to_all"),
-                max_tokens_per_rank=getattr(parallelism, "expert_parallel_max_tokens_per_rank", 0),
-                sync_free=getattr(parallelism, "expert_parallel_sync_free", True),
-                capacity_factor=getattr(parallelism, "expert_parallel_capacity_factor", None),
-            )
+            expert_parallel_backend_config(parallelism)
             if self.parallel_dims is not None and self.parallel_dims.ep_enabled
             else None
         )
@@ -1207,6 +1234,9 @@ class MoTPipeline(PipelineBase):
         """Set up the fsdp for the model."""
         self.parallel_dims = ParallelDims(
             ep=self.config.parallelism.expert_parallel_shard_degree,
+            # Configs saved before the expert data-parallel degrees existed lack them; use their defaults.
+            dp_shard_with_ep=getattr(self.config.parallelism, "expert_data_parallel_shard_degree", -1),
+            dp_replicate_with_ep=getattr(self.config.parallelism, "expert_data_parallel_replicate_degree", 1),
             enable_inference_mode=self.config.parallelism.enable_inference_mode,
             fsdp_cpu_offload=self.config.parallelism.fsdp_cpu_offload,
             fsdp_cpu_offload_blocks=getattr(self.config.parallelism, "fsdp_cpu_offload_blocks", None),
@@ -3289,11 +3319,78 @@ class MoTPipeline(PipelineBase):
             # FSDP2's root pre-forward would walk every per-item entry of the pack looking for
             # tensors that require grad, and find none; the network's hook unwraps the holder.
             packed_input = FSDPOpaqueInput(data_batch_packed)
-        out_net = net(
-            packed_seq=packed_input,
-            memory=memory,
-            video_temporal_causal=video_temporal_causal,
-        )
+        # --- Denoiser FLOP accounting (request-scoped, opt-in; no-op without a recorder) ---
+        # Counted here: every inference path (``_velocity``, ``_get_velocity``) reaches the network through denoise.
+        flop_stats = active_generation_flop_stats()
+        if flop_stats is not None:
+            if getattr(self, "_diffusion_cache_begin_step", None) is not None:
+                # The diffusion cache can skip denoiser work on some steps; those skips are not counted here.
+                flop_stats.mark_unsupported("diffusion_cache", "diffusion cache may skip denoiser forwards")
+            for sensor in ("lidar", "radar"):
+                sensor_data = getattr(data_batch_packed, sensor, None)
+                if sensor_data is not None and sensor_data.sequence_indexes is not None:
+                    # The estimator has no LiDAR/radar projection, MLP or attention terms yet.
+                    flop_stats.mark_unsupported(sensor, f"{sensor} generation tokens are not counted")
+            # ``None`` resolves to the network's configured mode, as in ``Cosmos3VFMNetwork.forward``; inference
+            # callers leave it ``None`` on a ``video_temporal_causal`` checkpoint.
+            effective_video_temporal_causal = (
+                bool(getattr(net, "video_temporal_causal", False))
+                if video_temporal_causal is None
+                else bool(video_temporal_causal)
+            )
+            if effective_video_temporal_causal or (memory is not None and not is_inference_text_kv_memory(memory)):
+                # Autoregressive attention reads a KV history whose length this estimator does not see, and a packed
+                # chunk without text carries only generation splits.
+                flop_stats.mark_unsupported(
+                    "autoregressive", "autoregressive attention over a KV history is not modeled"
+                )
+            if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+                flop_stats.mark_unsupported(
+                    "cuda_graph", "this forward runs inside a CUDA graph capture; replays do not pass through denoise"
+                )
+            # Read before the forward: the first forward of a branch fills the cache, later ones reuse it.
+            reasoner_kv_cached = memory is not None and bool(memory.is_gen_only())
+            # Under component offload the first forward prefills the text K/V inside ``net(...)`` (counted by
+            # ``record_text_prefill``), so that forward must not charge the text a second time.
+            text_prefills_before = flop_stats.text_prefill_calls
+            flop_stats.mark_forward_start()
+
+        try:
+            out_net = net(
+                packed_seq=packed_input,
+                memory=memory,
+                video_temporal_causal=video_temporal_causal,
+            )
+        finally:
+            if flop_stats is not None:
+                flop_stats.mark_forward_end()
+        if flop_stats is not None:
+            if flop_stats.text_prefill_calls != text_prefills_before:
+                reasoner_kv_cached = True
+            # The network embeds one timestep and broadcasts it only when packing proved every noisy row shares it
+            # (``_embed_packed_timesteps``); otherwise the embedder runs over every noisy row of each modality.
+            timestep_embedding_rows: int | None = None
+            if not data_batch_packed.uses_single_timestep:
+                timestep_embedding_rows = sum(
+                    len(modality.mse_loss_indexes)
+                    for modality in (data_batch_packed.vision, data_batch_packed.action, data_batch_packed.sound)
+                    if modality is not None
+                )
+            # Counted only after the forward returned: a failed forward executed no complete invocation.
+            flop_stats.record_forward(
+                reasoner_tokens=int(data_batch_packed.text_indexes.shape[0]),
+                vision_tokens=len(data_batch_packed.vision.sequence_indexes) if data_batch_packed.vision else 0,
+                action_tokens=len(data_batch_packed.action.sequence_indexes) if data_batch_packed.action else 0,
+                sound_tokens=len(data_batch_packed.sound.sequence_indexes) if data_batch_packed.sound else 0,
+                # The network projects only noisy rows to predictions; conditioning rows are input-only.
+                vision_pred_tokens=len(data_batch_packed.vision.mse_loss_indexes) if data_batch_packed.vision else 0,
+                action_pred_tokens=len(data_batch_packed.action.mse_loss_indexes) if data_batch_packed.action else 0,
+                sound_pred_tokens=len(data_batch_packed.sound.mse_loss_indexes) if data_batch_packed.sound else 0,
+                timestep_embedding_rows=timestep_embedding_rows,
+                split_lens=data_batch_packed.split_lens,
+                attn_modes=data_batch_packed.attn_modes,
+                reasoner_kv_cached=reasoner_kv_cached,
+            )
         output_dict = dict()
         output_dict["preds_vision"] = out_net["preds_vision"]
         if "preds_lidar" in out_net:
@@ -3312,15 +3409,18 @@ class MoTPipeline(PipelineBase):
 
     @torch.no_grad()
     def encode(self, state: torch.Tensor) -> torch.Tensor:
-        return self.tokenizer_vision_gen.encode(state)
+        with vae_component_guard("vae_encoder"):
+            return self.tokenizer_vision_gen.encode(state)
 
     @torch.no_grad()
     def decode(self, latent: torch.Tensor) -> torch.Tensor:
-        return self.tokenizer_vision_gen.decode(latent)
+        with vae_component_guard("vae_decoder"):
+            return self.tokenizer_vision_gen.decode(latent)
 
     @torch.no_grad()
     def encode_lidar(self, state: torch.Tensor) -> torch.Tensor:
         """Encode a LiDAR range clip with the LiDAR VAE."""
+        record_uncounted_work("lidar_codec", "the LiDAR tokenizer has no FLOP estimator")
         return self._require_lidar_tokenizer().encode(state)
 
     @torch.no_grad()
@@ -3332,6 +3432,7 @@ class MoTPipeline(PipelineBase):
         unit intensity, and a resolved mask, so the visualizers downstream never branch
         on which one is configured.
         """
+        record_uncounted_work("lidar_codec", "the LiDAR tokenizer has no FLOP estimator")
         return self._require_lidar_tokenizer().decode(latent)
 
     def radar_tokenizer_needs_ambiguity(self) -> bool:
@@ -3355,6 +3456,7 @@ class MoTPipeline(PipelineBase):
         refuses to run without it; for V0 / V1 the call is exactly ``encode(state)``. ``role``
         ("map" control / "radar" target) reaches only a tokenizer with per-role latent statistics.
         """
+        record_uncounted_work("radar_codec", "the radar tokenizer has no FLOP estimator")
         tokenizer = self._require_radar_tokenizer()
         role_kwargs = {"role": role} if role is not None and _has_role_latent_stats(tokenizer) else {}
         if not self.radar_tokenizer_needs_ambiguity():
@@ -3378,6 +3480,7 @@ class MoTPipeline(PipelineBase):
         defaults to the radar target (what generation and the KPI dumps decode); it matters
         only for a tokenizer with per-role latent statistics.
         """
+        record_uncounted_work("radar_codec", "the radar tokenizer has no FLOP estimator")
         tokenizer = self._require_radar_tokenizer()
         if _has_role_latent_stats(tokenizer):
             return tokenizer.decode(latent, role=role)
@@ -3423,6 +3526,7 @@ class MoTPipeline(PipelineBase):
                       internally since AVAE expects (B, C, N).
                       Mono audio is duplicated to stereo if the tokenizer expects 2 channels.
         """
+        record_uncounted_work("sound_codec", "the sound tokenizer has no FLOP estimator")
         assert self.tokenizer_sound_gen is not None, "Sound tokenizer not initialized"
         # Ensure correct number of channels (AVAE typically expects stereo)
         expected_channels = self.tokenizer_sound_gen.audio_channels
@@ -3442,6 +3546,7 @@ class MoTPipeline(PipelineBase):
             latent: Sound latent tensor of shape (C, T). A batch dim is added/removed
                     internally since AVAE expects (B, C, T).
         """
+        record_uncounted_work("sound_codec", "the sound tokenizer has no FLOP estimator")
         assert self.tokenizer_sound_gen is not None, "Sound tokenizer not initialized"
         # AVAE expects (B, C, T)
         waveform = self.tokenizer_sound_gen.decode(latent.unsqueeze(0))  # [1,audio_channels,N_samples]
@@ -3497,6 +3602,8 @@ class MoTPipeline(PipelineBase):
         lora_rank: int,
         lora_alpha: int,
         lora_target_modules: str,
+        lora_expert_rank: int = 0,
+        lora_expert_alpha: float = 0.0,
     ) -> torch.nn.Module:
         """Pre-FSDP LoRA injection — see :func:`inject_lora_pre_fsdp` for details."""
         from cosmos_framework.runtime.transforms.lora import inject_lora_pre_fsdp
@@ -3507,6 +3614,8 @@ class MoTPipeline(PipelineBase):
             lora_rank=lora_rank,
             lora_alpha=lora_alpha,
             lora_target_modules=lora_target_modules,
+            lora_expert_rank=lora_expert_rank,
+            lora_expert_alpha=lora_expert_alpha,
         )
 
     def _init_lora_weights_post_materialization(self, network: torch.nn.Module) -> None:
@@ -4303,6 +4412,45 @@ class MoTPipeline(PipelineBase):
         if isinstance(ids_list[0], list):
             return [decode(row, skip_special_tokens=skip_special_tokens) for row in ids_list]
         return decode(ids_list, skip_special_tokens=skip_special_tokens)
+
+    def _unwrap_regular_net(self) -> Any:
+        net: Any = self.net
+        while isinstance(getattr(net, "_orig_mod", None), torch.nn.Module):
+            net = net._orig_mod
+        return net
+
+    @torch.no_grad()
+    def warm_start_post_attention_norm(
+        self,
+        target_layer: int,
+        neighbor_layers: Sequence[int],
+    ) -> None:
+        """Reinitialize regular ``self.net``'s generator post-attention norm weight for ``target_layer``."""
+        self._unwrap_regular_net().warm_start_post_attention_norm(
+            target_layer=target_layer,
+            neighbor_layers=neighbor_layers,
+        )
+
+    def freeze_post_attention_norm(self, target_layer: int) -> bool:
+        """Freeze regular ``self.net``'s generator post-attention norm weight for ``target_layer``."""
+        return bool(self._unwrap_regular_net().freeze_post_attention_norm(target_layer=target_layer))
+
+    @torch.no_grad()
+    def reinit_moe_gen_gate(
+        self,
+        target_layer: int,
+        *,
+        std: float = 0.001,
+        seed: int = 0,
+    ) -> bool:
+        """Reinitialize regular ``self.net``'s generator MoE router gate (and zero ``expert_bias``) for ``target_layer``."""
+        return bool(
+            self._unwrap_regular_net().reinit_moe_gen_gate(
+                target_layer=target_layer,
+                std=std,
+                seed=seed,
+            )
+        )
 
 
 def _get_master_dtype_and_mp_policy(

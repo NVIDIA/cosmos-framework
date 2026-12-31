@@ -268,7 +268,8 @@ def test_the_sample_reaches_the_driver_as_an_ar_request_and_comes_back_as_a_rece
     assert call["control"] is None and call["on_clean_vision_chunk"] is None
     run_call = driver_stubs["run"]
     assert run_call["request"] is request and run_call["frames"] == [{"vision": "frame-0"}, {"vision": "frame-1"}]
-    assert run_call["decode"] is pipeline.decode and run_call["writer"] is True
+    assert run_call["decode"]("latent") == pipeline.decode("latent") and run_call["writer"] is True
+    # decode runs inside the active scope: the wrapper delegates to pipeline.decode
     assert run_call["debug"] is True and isinstance(run_call["content"], dict)  # D-T4-18 pass-through
     assert isinstance(receipt, SampleOutputs) and receipt.status == "success"
     assert receipt.args["name"] == "ar" and receipt.outputs[0].files == [sample.output_dir / "vision.mp4"]
@@ -602,7 +603,8 @@ def test_a_multiview_sample_runs_the_multiview_writer_with_the_text_cache_flag_a
     run = driver_stubs["mv_run"]
     assert "run" not in driver_stubs  # the single-view writer never ran
     assert run["request"].multiview.entries is entries and run["writer"] is True
-    assert run["frames"] == [{"vision": "frame-0"}, {"vision": "frame-1"}] and run["decode"] is pipeline.decode
+    assert run["frames"] == [{"vision": "frame-0"}, {"vision": "frame-1"}]
+    assert run["decode"]("latent") == pipeline.decode("latent")  # the active wrapper delegates to pipeline.decode
     # row 11 (DECLARED): the multiview writer takes the pipeline's replica partitioner (None on this stub pipeline), as legacy's
     # streaming RGB decode read ``model.replica_partitioner`` (inference_simulation.py:215)
     assert run["run_text_guardrail"] is text_guardrail and isinstance(run["content"], dict)
@@ -696,7 +698,8 @@ def test_a_camera_only_sample_of_a_student_without_segmented_prompts_runs_the_ca
     assert events == ["run_caption_chunks"]  # neither the single streaming sample nor a dispatch-level decoder scope
     assert "iter_ar_video" not in driver_stubs and "mv_run" not in driver_stubs
     assert calls["sample"] is sample and calls["entries"] is first
-    assert calls["decode"] is pipeline.decode and calls["writer"] is True and calls["partitioner"] is None
+    assert calls["decode"]("latent") == pipeline.decode("latent")  # the active wrapper delegates to pipeline.decode
+    assert calls["writer"] is True and calls["partitioner"] is None
     assert calls["cached_decoder"] is pipeline.tokenizer_vision_gen.use_cached_decoder
     assert calls["prompt_port"].input_caption_key == "ai_caption" and calls["device"] == "device"
     assert calls["run_text_guardrail"] is text_guardrail
@@ -811,7 +814,8 @@ def test_a_joint_camera_lidar_sample_runs_the_joint_entry_and_the_joint_writer_i
     run = driver_stubs["joint_run"]
     assert run["request"] is request and run["vision_latent"] == "VL" and run["lidar_latent"] == "LL"
     assert run["lidar_control"] is request.multiview.lidar.control  # the entry's receipt of the request's control clip
-    assert run["decode"] is pipeline.decode and run["decode_lidar"] is pipeline.decode_lidar
+    assert run["decode"]("latent") == pipeline.decode("latent")  # the active wrappers delegate to the pipeline
+    assert run["decode_lidar"]("latent") == pipeline.decode_lidar("latent")
     assert run["range_projection"] is request.multiview.lidar.range_projection and run["lidar_fps"] == 10.0
     assert run["writer"] is True and run["caption_chunks"] == [{"frame_start": 0}]
     assert run["rolling_prompt_schedule"] == "sched" and run["run_text_guardrail"] is guardrail and run["kwargs"] == {}
@@ -908,3 +912,173 @@ def test_a_display_range_decoder_is_declared_to_every_writer(
     assert single_view == {"output_range": "[0,1]"}
     assert driver_stubs["mv_run"]["kwargs"]["output_range"] == "[0,1]"
     assert driver_stubs["joint_run"]["kwargs"] == {"output_range": "[0,1]"}
+
+
+def test_the_active_scope_covers_the_model_and_decode_in_one_scope_but_not_the_writer(
+    tmp_path: Path, driver_stubs: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sample = _sample(tmp_path, "tf")
+    student = ar_requests.recognise_causal_student(_document("tf"))
+    assert student is not None
+    trace: list[str] = []
+    depth = 0
+
+    @contextlib.contextmanager
+    def active():
+        nonlocal depth
+        depth += 1
+        trace.append("open")
+        try:
+            yield
+        finally:
+            depth -= 1
+            trace.append("close")
+
+    pipeline = _pipeline()
+    pipeline.decode = lambda latent: trace.append(f"decode@{depth}") or latent
+
+    def frames_run(request, *, frames, decode, writer, debug=False, content=None, guardrail=None):
+        for _ in frames:
+            trace.append(f"consume@{depth}")
+            decode("latent")
+        trace.append(f"write@{depth}")  # the writer, the guardrails and the saving
+        return [request.sample.output_dir / "vision.mp4"]
+
+    monkeypatch.setattr(sys.modules[ar_dispatch.AR_OUTPUTS_MODULE], "run", frames_run)
+    ar_dispatch.run_autoregressive_sample(
+        sample,
+        student=student,
+        setup=_SETUP,
+        settings=_settings("tf"),
+        executor=pipeline,
+        control=None,
+        seed=0,
+        saving=True,
+        timer=lambda name: contextlib.nullcontext(),
+        active=active,
+    )
+    # One scope for the whole iterator, so a device barrier at its end runs once per sample, not per latent frame.
+    assert trace.count("open") == trace.count("close") == 1
+    assert "write@0" in trace and "consume@0" not in trace
+    assert trace.count("consume@1") == 2 and trace.count("decode@1") == 2 and "decode@0" not in trace
+
+
+def test_a_consumer_that_fails_mid_iteration_closes_the_one_active_scope_while_the_traceback_is_alive(
+    tmp_path: Path, driver_stubs: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sample = _sample(tmp_path, "tf")
+    student = ar_requests.recognise_causal_student(_document("tf"))
+    assert student is not None
+    trace: list[str] = []
+
+    @contextlib.contextmanager
+    def active():
+        trace.append("open")
+        try:
+            yield
+        finally:
+            trace.append("close")  # a device barrier runs here, and a failed interval still counts
+
+    def failing_run(request, *, frames, decode, writer, debug=False, content=None, guardrail=None):
+        for _ in frames:
+            raise RuntimeError("decode failed")  # the iterator is left suspended inside its scope
+        return []
+
+    monkeypatch.setattr(sys.modules[ar_dispatch.AR_OUTPUTS_MODULE], "run", failing_run)
+    caught: BaseException | None = None
+    try:
+        ar_dispatch.run_autoregressive_sample(
+            sample,
+            student=student,
+            setup=_SETUP,
+            settings=_settings("tf"),
+            executor=_pipeline(),
+            control=None,
+            seed=0,
+            saving=True,
+            timer=lambda name: contextlib.nullcontext(),
+            active=active,
+        )
+    except RuntimeError as error:
+        caught = error  # keep the exception, and with it the traceback and the writer's frame, alive
+    assert caught is not None and caught.__traceback__ is not None
+    # No garbage collection has run: the dispatch itself must have ended the scope, not the end of the object's life.
+    assert trace == ["open", "close"]
+
+
+def test_a_caption_chunk_that_fails_mid_iteration_closes_its_active_scope_while_the_traceback_is_alive(
+    tmp_path: Path, driver_stubs: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    views = []
+    for camera in ("camera_front_wide_120fov", "camera_cross_left_120fov"):
+        control = tmp_path / f"{camera}.mp4"
+        control.touch()
+        views.append({"camera_key": camera, "control_path": str(control)})
+    settings = _settings("mv_simauto")
+    settings.teacher_forcing_kv_implementation = "multiview_maskless_kv"
+    settings.diffusion_expert_config = SimpleNamespace(base_fps=30, num_view_embeddings=12)
+    settings.rolling_kv_cache_chunks = 2
+    settings.input_caption_key = "ai_caption"
+    student = ar_requests.recognise_causal_student(_document("mv_simauto"), root_config=_root("mv_simauto"))
+    assert student is not None and student.multiview is not None
+    sample = OmniSampleOverrides(
+        name="mv",
+        output_dir=tmp_path / "mv",
+        prompt="A car.",
+        wsm={},
+        multiview={"views": views, "load_caption_from_data": False},
+        num_frames=49,
+        seed=7,
+    ).build_sample(model_config=settings)
+    entries = SimpleNamespace(
+        inputs=SimpleNamespace(
+            num_frames_per_view=49, condition_frame_indexes_vision=[0], share_vision_temporal_positions=True
+        ),
+        control={"stub": "control"},
+        multiview={"stub": "multiview"},
+        captions=SimpleNamespace(captions=["front caption", "left caption"]),
+        sample=sample,
+        plan=SimpleNamespace(chunks=(SimpleNamespace(index=0),)),
+    )
+    trace: list[str] = []
+
+    @contextlib.contextmanager
+    def active():
+        trace.append("open")
+        try:
+            yield
+        finally:
+            trace.append("close")
+
+    def consume(payloads):
+        for _ in payloads:
+            raise RuntimeError("decode failed")  # the decoder fails on the first frame of the chunk
+
+    def run_caption_chunks(chunk_sample, chunk_entries, *, iter_frames, **keywords):
+        # the real loop hands the decoder a generator expression over the driver's iterator (ar_multiview_chunking.py:119)
+        consume(payload for payload in iter_frames(chunk_entries))
+        return []
+
+    chunking = types.ModuleType(ar_dispatch.AR_MULTIVIEW_CHUNKING_MODULE)
+    chunking.run_caption_chunks = run_caption_chunks  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, ar_dispatch.AR_MULTIVIEW_CHUNKING_MODULE, chunking)
+    caught: BaseException | None = None
+    try:
+        ar_dispatch.run_autoregressive_sample(
+            sample,
+            multiview=entries,
+            student=student,
+            setup=_SETUP,
+            settings=settings,
+            executor=SimpleNamespace(pipeline=_pipeline(), device="device"),
+            control=None,
+            seed=0,
+            saving=True,
+            text_guardrail=lambda name, text: None,
+            timer=lambda name: contextlib.nullcontext(),
+            active=active,
+        )
+    except RuntimeError as error:
+        caught = error  # keeps the traceback, and the suspended iterator it references, alive
+    assert caught is not None and caught.__traceback__ is not None
+    assert trace == ["open", "close"]

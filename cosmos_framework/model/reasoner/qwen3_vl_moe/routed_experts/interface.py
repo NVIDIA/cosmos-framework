@@ -38,6 +38,7 @@ from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.contracts impor
 )
 from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.quack_grouped_mm import require_sm100
 from cosmos_framework.runtime.logging import log
+from cosmos_framework.runtime.transforms.applied_quantization import mark_applied_quantization
 
 if TYPE_CHECKING:
     from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.flash_infer_hopper import (
@@ -78,6 +79,10 @@ class MoEExperts(native.NativeMoEExperts):
     ) -> None:
         super().__init__(hidden_size, intermediate_size, num_experts, top_k, activation)
         self.backend_config = backend_config or MoEBackendConfig()
+        if self.backend_config.precision == "nvfp4":
+            # Construction validates that NVFP4 needs the explicit flash_infer_cutlass backend, which raises instead of
+            # falling back, so an NVFP4 expert layer always computes in NVFP4.
+            mark_applied_quantization(self, "nvfp4_moe")
         self.selected_backend = "native"
         self.fallback_reason = None
         self._prepared = None
@@ -116,14 +121,15 @@ class MoEExperts(native.NativeMoEExperts):
 
         Every backend but Hopper MegaMoE only records the choice and prepares lazily on the first forward. Hopper
         MegaMoE hands the loaded weights to ``flash_infer_hopper.reorder_loaded_experts``, which owns its checks and row
-        order. Training-mode experts keep canonical rows. A reordered expert is inference-only: there is no inverse
-        permutation for saving or training.
+        order. Training-mode experts keep canonical rows, and so do experts with attached LoRA adapters: those run
+        on the native path, which reads canonical rows (merged and stripped adapters are reordered like any expert).
+        A reordered expert is inference-only: there is no inverse permutation for saving or training.
         """
         if self._hopper is not None:
             raise RuntimeError("gate_up_proj already holds Hopper rows; a second permutation would scramble them")
         self.close()
         self.backend_config = config
-        if config.backend != "flash_infer_hopper_mega_moe" or self.training:
+        if config.backend != "flash_infer_hopper_mega_moe" or self.training or self.lora_rank > 0:
             return False
         from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.flash_infer_hopper import (
             reorder_loaded_experts,
@@ -277,6 +283,9 @@ class MoEExperts(native.NativeMoEExperts):
         if hopper is not None:
             if self.training or needs_backward:
                 raise RuntimeError(_HOPPER_ROWS_INFERENCE_ONLY)
+            if self.lora_rank > 0:
+                # Adapters attached after the reordering: the native path they need would read kernel-ordered rows.
+                raise RuntimeError("Hopper-ordered experts cannot run LoRA adapters; attach them before the reordering")
             if self.backend_config.backend != hopper.name or self.backend_config.precision != "bf16":
                 raise RuntimeError("Hopper-ordered experts cannot change their backend or precision")
             if hidden_states.shape[0] == 0:
@@ -287,6 +296,8 @@ class MoEExperts(native.NativeMoEExperts):
             or self._requires_native
             or self.backend_config.backend == "native"
             or hidden_states.shape[0] == 0
+            # The accelerated backends pack the expert weights alone; attached LoRA adapters need native.
+            or self.lora_rank > 0
         )
         backend = None if use_native else hopper
         if not use_native and backend is None:
@@ -358,9 +369,10 @@ def configure_moe_grouped_gemm(model: nn.Module, grouped_gemm: str) -> int:
     ``patch_qwen3_vl_moe_grouped_mm_experts`` binds to the native methods, which carry ``native.ROUTED_EXPERTS_MARK``.
     Other models in the process keep their own choice.
 
-    ``"quack_dynamic"`` on a model without routed experts always raises. Where quack cannot run (no CUDA, not SM100,
-    quack-kernels missing), training and inference alike log a warning and keep ``torch._grouped_mm``, so a config
-    that selects quack still runs on other hardware (for example, a quack-trained checkpoint on Hopper).
+    A model without routed experts is left as it is, with an info line: ``"quack_dynamic"`` is the reasoner default,
+    dense models included. Where quack cannot run (no CUDA, not SM100, quack-kernels missing), training and inference
+    alike log a warning and keep ``torch._grouped_mm``, so a config that selects quack still runs on other hardware
+    (for example, a quack-trained checkpoint on Hopper).
     Returns the number of experts modules updated.
     """
     config = MoEBackendConfig(grouped_gemm=grouped_gemm)  # validates the name before anything changes
@@ -369,8 +381,9 @@ def configure_moe_grouped_gemm(model: nn.Module, grouped_gemm: str) -> int:
         for module in model.modules()
         if isinstance(module, native.NativeMoEExperts) or getattr(module, native.ROUTED_EXPERTS_MARK, False) is True
     ]
-    if config.grouped_gemm != "torch" and not experts:
-        raise ValueError(f"MoE grouped_gemm={grouped_gemm!r} needs a model with routed MoE experts")
+    if not experts:  # a dense model: nothing to configure (quack_dynamic is the reasoner default)
+        log.info(f"MoE grouped_gemm={grouped_gemm!r}: model has no routed experts; grouped_gemm setting unused")
+        return 0
     if config.grouped_gemm == "quack_dynamic" and (reason := _quack_unavailable()) is not None:
         log.warning(f"MoE grouped_gemm='quack_dynamic' cannot run here ({reason}); using torch._grouped_mm instead.")
         config = MoEBackendConfig(grouped_gemm="torch")

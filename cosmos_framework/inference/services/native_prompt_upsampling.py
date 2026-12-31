@@ -21,6 +21,7 @@ from cosmos_framework.inference.preprocessing.resolution_presets import (
 )
 from cosmos_framework.inference.services.prompts import build_messages, clean_response
 from cosmos_framework.runtime.logging import log
+from cosmos_framework.runtime.profiling.flops.omni_mot_inference import record_uncounted_work
 
 if TYPE_CHECKING:
     from cosmos_framework.inference.preprocessing.omni_requests import OmniSampleArgs
@@ -300,6 +301,8 @@ def apply_native_prompt_upsampling(
         f"fps={fps}, duration_secs={duration_secs}",
         rank0_only=False,
     )
+    # Standalone ``Inferencer`` runs call this directly, so the FLOP recorder is told here as well as in the executor.
+    record_uncounted_work("prompt_upsampler", "the prompt upsampler (a text generation) has no FLOP estimator")
     upsampled = upsample(
         pipeline,
         captions,

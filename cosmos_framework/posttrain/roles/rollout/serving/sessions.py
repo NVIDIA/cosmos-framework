@@ -18,13 +18,14 @@ import functools
 import hashlib
 import io
 import json
+import os
 import secrets
 import tarfile
 import time
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 from uuid import uuid4
 
 import anyio
@@ -32,13 +33,14 @@ import numpy as np
 
 from cosmos_framework.posttrain.roles.rollout.serving.protocols import NormalizedRequest, reasoning_text, tool_arguments
 from cosmos_framework.posttrain.roles.rollout.serving.rl_export import (
+    image_occurrences,
     input_requests,
     training_input,
     training_segment,
     training_trace,
 )
 from cosmos_framework.posttrain.roles.rollout.serving.sft_export import (
-    sft_segment,
+    recorded_sft_segment,
     sft_trace,
 )
 from cosmos_framework.posttrain.roles.rollout.serving.tito import (
@@ -47,8 +49,10 @@ from cosmos_framework.posttrain.roles.rollout.serving.tito import (
     Tito,
     history_matches,
 )
+from cosmos_framework.posttrain.roles.rollout.serving.tq_export import RoutingRef
 from cosmos_framework.posttrain.roles.rollout.serving.trace_refs import externalize
 from cosmos_framework.posttrain.roles.rollout.serving.types import (
+    STALENESS_ABORTED,
     JsonObject,
     JsonValue,
 )
@@ -57,6 +61,7 @@ from cosmos_framework.posttrain.roles.rollout.serving.vision import INVALID_VISI
 from cosmos_framework.posttrain.utils.unicode import scalar_text
 
 if TYPE_CHECKING:
+    from cosmos_framework.posttrain.roles.rollout.serving.sharding import SharedEngineLoad
     from cosmos_framework.posttrain.roles.rollout.serving.streaming import ProtocolStream
 
 # v3: a failed generation owns no segment and leaves the session open (v2 appended it, then aborted).
@@ -248,15 +253,19 @@ def _take(sink: io.BytesIO) -> bytes:
     return data
 
 
-async def _off_loop(produce: Callable[[], bytes]) -> bytes:
+_T = TypeVar("_T")
+
+
+async def _off_loop(produce: Callable[[], _T]) -> _T:
     # A disconnecting caller must not unlock the session while a worker still reads its buffers.
     operation = asyncio.create_task(asyncio.to_thread(produce))
     with anyio.CancelScope(shield=True):
         try:
-            return await asyncio.shield(operation)
+            await asyncio.shield(operation)
         except asyncio.CancelledError:
             await operation
             raise
+    return operation.result()
 
 
 def routing_npy(routing: np.ndarray) -> bytes:
@@ -264,6 +273,39 @@ def routing_npy(routing: np.ndarray) -> bytes:
     sink = io.BytesIO()
     np.save(sink, routing, allow_pickle=False)
     return sink.getvalue()
+
+
+def _same_json(left: JsonValue, right: JsonValue) -> bool:
+    """Only share exact JSON, never the looser equivalence used to match a tool call."""
+    if left is right:
+        return True
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict) and isinstance(right, dict):
+        return list(left) == list(right) and all(_same_json(v, right[k]) for k, v in left.items())
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(_same_json(a, b) for a, b in zip(left, right, strict=True))
+    if isinstance(left, float):
+        return repr(left) == repr(right)
+    return left == right
+
+
+def _shared_chat(chat: JsonObject, previous: JsonValue) -> JsonObject:
+    """Share unchanged messages and tools within one session, detached from caller-owned inputs."""
+    old = previous if isinstance(previous, dict) else {}
+    prior = old.get("messages")
+    result: JsonObject = {}
+    for key, value in chat.items():
+        if key == "messages" and isinstance(value, list) and isinstance(prior, list):
+            result[key] = [
+                prior[i] if i < len(prior) and _same_json(item, prior[i]) else copy.deepcopy(item)
+                for i, item in enumerate(value)
+            ]
+        elif key in old and _same_json(value, old[key]):
+            result[key] = old[key]
+        else:
+            result[key] = copy.deepcopy(value)
+    return result
 
 
 class Session:
@@ -283,6 +325,19 @@ class Session:
             credentials if credentials is not None else (uuid4().hex, secrets.token_urlsafe(32))
         )
         self.metadata = copy.deepcopy(metadata)
+        # Session-owned one-time SharedEngineLoad slot for Direct group affinity: (group_id_or_None, engine_idx).
+        self._direct_load: tuple[str | None, int] | None = None
+        # Native sessions keep their generation engine across tool calls. Each live upstream owns one slot.
+        self.generation_engine_idx: int | None = None
+        self._generation_load: SharedEngineLoad | None = None
+        self._generation_calls: dict[str, bool] = {}  # task_id -> sent
+        self._tq_receipt: JsonObject | None = None
+        self._sft_receipt: JsonObject | None = None
+        # A client can request the full wire archive after sealing. Only Full TQ
+        # and prepared inline draws rule that out at admission.
+        self._keep_wire = "prepared_prompt_id" not in metadata and self.allows_archive(("requests",))
+        self._wire_bytes: dict[str, int] = {}
+        self._subagent_response_ids: tuple[str, ...] = ()
         self.model = model
         self.state = "OPEN"
         self.aborted = False
@@ -294,7 +349,7 @@ class Session:
         self.inputs: dict[str, JsonObject] = {}
         self.chunks: dict[str, bytearray] = {}
         # Routing replay: every completed generation must hold the engine's routed experts of the positions it
-        # computed, [rows, layers, top_k] from ``routing_start``; published as routing/<request_id>.npy.
+        # computed, [rows, layers, top_k] from ``routing_start``. Only the file path retains .npy data.
         self.routed_experts = routed_experts
         self.routing: dict[str, bytes] = {}
         self._request_count = 0
@@ -328,6 +383,25 @@ class Session:
             return {key: self.intern(item) for key, item in value.items()}
         return value
 
+    def bind_direct_load(self, group_id: str, engine_idx: int) -> None:
+        """Attach one Direct group load reservation to this session for idempotent one-time consumption."""
+        self._direct_load = (group_id, engine_idx)
+
+    @property
+    def direct_load_slot(self) -> tuple[str | None, int] | None:
+        return self._direct_load
+
+    def transfer_direct_load(self, new_engine_idx: int) -> None:
+        """Rebind this session's still-unconsumed Direct load charge to a failover destination engine."""
+        if self._direct_load is not None:
+            self._direct_load = (None, new_engine_idx)
+
+    def take_direct_load(self) -> tuple[str | None, int] | None:
+        """Atomically take and clear this session's Direct load slot so retries never consume twice."""
+        slot = self._direct_load
+        self._direct_load = None
+        return slot
+
     def summary(self) -> JsonObject:
         return {
             "session_id": self.id,
@@ -353,6 +427,7 @@ class Session:
         self.state = "ABORTED"
         self.aborted = True
         self.abort_reason = INVALID_VISION_TOKENS
+        self._unbind_generation()
         self.vision_issue = issue
         current = asyncio.current_task()
         for task in self.tasks.values():
@@ -366,9 +441,48 @@ class Session:
         self.idle.clear()
 
     def release_request(self, task_id: str) -> None:
+        sent = self._generation_calls.pop(task_id, None)
+        if sent is not None:
+            assert self._generation_load is not None and self.generation_engine_idx is not None
+            self._generation_load.finish_generation(
+                self.generation_engine_idx, started=sent, now_idle=not self._generation_calls
+            )
         self.tasks.pop(task_id, None)
         if not self.tasks:
+            if self.state != "OPEN":
+                self._unbind_generation()
             self.idle.set()
+
+    def reserve_generation(self, task_id: str, load: SharedEngineLoad, healthy: Sequence[int] | None) -> int:
+        """Select once per session. No await between rechecking the binding and charging the request."""
+        if task_id not in self.tasks or task_id in self._generation_calls:
+            raise RuntimeError("Generation needs one live, uncharged request")
+        engine = load.reserve_generation(
+            healthy=healthy,
+            replica=self.generation_engine_idx,
+            was_idle=self.generation_engine_idx is not None and not self._generation_calls,
+            session_id=self.id,
+        )
+        self.generation_engine_idx = engine
+        self._generation_load = load
+        self._generation_calls[task_id] = False
+        return engine
+
+    def start_generation(self, task_id: str) -> None:
+        """Transition a pending reservation to active immediately before sending."""
+        assert self._generation_load is not None and self.generation_engine_idx is not None
+        if self._generation_calls.get(task_id) is not False:
+            raise RuntimeError("Generation needs a pending reservation")
+        self._generation_load.start_generation(self.generation_engine_idx)
+        self._generation_calls[task_id] = True
+
+    def _unbind_generation(self) -> None:
+        # Terminal calls can still be draining. Their last release_request clears the binding.
+        if not self.tasks and self.generation_engine_idx is not None:
+            assert self._generation_load is not None
+            self._generation_load.release_idle(self.generation_engine_idx)
+            self.generation_engine_idx = None
+            self._generation_load = None
 
     async def delivered(self) -> None:
         """Wait until no reply is between its sent terminal events and its record.
@@ -440,20 +554,28 @@ class Session:
             del self.contents[request_id]
             self.inputs.pop(request_id, None)
             self.chunks.pop(request_id, None)
+            self._wire_bytes.pop(request_id, None)
 
     def begin(self, prepared: PreparedPrompt, original: JsonObject, request: NormalizedRequest) -> None:
         self.contents[prepared.request_id] = request
         self.outcomes[prepared.request_id] = asyncio.Event()
-        self.inputs[prepared.request_id] = copy.deepcopy(
-            {
-                "client_request": original,
-                "chat": prepared.chat,
-                "token_ids": list(prepared.token_ids),
-                "features": prepared.features,
-                "media": [asdict(m) for m in prepared.rendered.media],
-            }
-        )
-        self.chunks[prepared.request_id] = bytearray()
+        parent = self.inputs.get(prepared.parent_request_id) if prepared.parent_request_id else None
+        chat = _shared_chat(prepared.chat, parent["chat"] if parent else None)
+        client_request: JsonObject
+        if self._keep_wire:
+            client_request = _shared_chat(original, chat)
+            self.chunks[prepared.request_id] = bytearray()
+        else:
+            # A Responses continuation only needs to know if instructions were supplied.
+            client_request = {"instructions": bool(original.get("instructions"))}
+            self._wire_bytes[prepared.request_id] = 0
+        self.inputs[prepared.request_id] = {
+            "client_request": client_request,
+            "chat": chat,
+            "token_ids": list(prepared.token_ids),
+            "features": copy.deepcopy(prepared.features),
+            "media": [asdict(m) for m in prepared.rendered.media],
+        }
         self._request_count += 1
         self.requests[prepared.request_id] = {
             "request_id": prepared.request_id,
@@ -483,7 +605,10 @@ class Session:
                 if raw is not None
                 else json.dumps(chunk, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
             )
-            self.chunks[request_id].extend(encoded.encode("utf-8") + b"\n")
+            if self._keep_wire:
+                self.chunks[request_id].extend(encoded.encode("utf-8") + b"\n")
+            else:
+                self._wire_bytes[request_id] += len(encoded.encode("utf-8")) + 1
         self._received_output_tokens += sum(len(choice.get("token_ids") or []) for choice in chunk.get("choices", []))
         record = self.requests[request_id]
         engine_id = chunk.get("request_id")
@@ -517,7 +642,7 @@ class Session:
         prepared: PreparedPrompt,
         output_ids: list[int],
         logprobs: list[float | None],
-        routing: tuple[int, np.ndarray] | None = None,
+        routing: tuple[int, np.ndarray | RoutingRef] | None = None,
         *,
         weight_version_spans: list[JsonObject],
     ) -> None:
@@ -535,11 +660,13 @@ class Session:
             if routing is None:
                 raise EvidenceError("the generation finished without the routed experts this service records")
             requested, array = routing
+            # RoutingRef.parse already checked the engine's shape and integer dtype.
+            native = isinstance(array, RoutingRef)
             if (
                 requested != start
-                or array.ndim != 3
+                or native != bool(self.metadata.get("tq_collection"))
+                or (not native and (len(array.shape) != 3 or not np.issubdtype(array.dtype, np.integer)))
                 or array.shape[0] != rows
-                or not np.issubdtype(array.dtype, np.integer)
             ):
                 raise EvidenceError(
                     f"routed experts {array.dtype}{list(array.shape)} from position {requested} do not cover this "
@@ -575,7 +702,7 @@ class Session:
         refused: bool = False,
         failure: JsonObject | None = None,
         stream: ProtocolStream | None = None,
-        routing: tuple[int, np.ndarray] | None = None,
+        routing: tuple[int, np.ndarray | RoutingRef] | None = None,
         weight_version_spans: list[JsonObject],
     ) -> None:
         """Record one generation's outcome.
@@ -626,7 +753,7 @@ class Session:
         refused: bool,
         failure: JsonObject | None,
         stream: ProtocolStream | None,
-        routing: tuple[int, np.ndarray] | None,
+        routing: tuple[int, np.ndarray | RoutingRef] | None,
         weight_version_spans: list[JsonObject],
     ) -> None:
         if error is None:
@@ -645,6 +772,9 @@ class Session:
         # New containers, never edits of the stored record and segment: both change only once the update is whole.
         # Their token lists are long, and a deep copy per request would cost the event loop tens of milliseconds.
         record = dict(self.requests[prepared.request_id])
+        # A successful echo has passed check(). Keep the observed length (zero
+        # if absent), so retries and inline samples need no second copy of the IDs.
+        record["prompt_tokens"] = len(record.pop("prompt_token_ids"))
         record.update(
             {
                 "output_token_ids": list(output_ids),
@@ -658,6 +788,8 @@ class Session:
                 "completed_at": time.time(),
             }
         )
+        if error is None and stream is not None and stream.recovered_tool_error:
+            record["recovered_tool_error"] = True
         if error:
             record.update(failure or {})
             record["segment_recorded"] = False
@@ -689,26 +821,62 @@ class Session:
         segment["token_ids"] = expected_prefix + list(output_ids)
         segment["loss_mask"] = segment["loss_mask"] + [0] * len(prepared.context_delta) + [1] * len(output_ids)
         segment["token_logprobs"] = segment["token_logprobs"] + [None] * len(prepared.context_delta) + list(logprobs)
-        if previous is not None and previous["requests"]:
-            self.replies.pop(previous["requests"][-1], None)
+        previous_tail = cast(list[str], previous["requests"])[-1] if previous and previous["requests"] else None
+        if previous_tail is not None:
+            self.replies.pop(previous_tail, None)
+        if "sampling_support_ids" in record:
+            # Both payloads originate in append_support, which verifies every streamed row.
+            part = cast(dict[str, list[int]], record["sampling_support_ids"])
+            if len(part["offsets"]) != len(output_ids) + 1:
+                raise EvidenceError("sampling support rows disagree with generated token count")
+            prior = cast(dict[str, list[int]], segment.get("sampling_support_ids", {"ids": [], "offsets": [0]}))
+            segment["sampling_support_ids"] = cast(
+                JsonObject,
+                {
+                    "ids": prior["ids"] + part["ids"],
+                    "offsets": prior["offsets"] + [len(prior["ids"]) + offset for offset in part["offsets"][1:]],
+                },
+            )
         segment["requests"] = [*segment["requests"], prepared.request_id]
         if routing is not None:
             start, array = routing
-            data = routing_npy(array)
-            piece = {"start": start, "rows": int(array.shape[0]), "sha256": hashlib.sha256(data).hexdigest()}
-            record["routing"] = {
-                **piece,
-                "layers": int(array.shape[1]),
-                "top_k": int(array.shape[2]),
-                "dtype": str(array.dtype),
-            }
+            if isinstance(array, RoutingRef):
+                # The segment owns the only routing descriptor for this TQ request.
+                piece: JsonObject = {
+                    "start": start,
+                    "shape": list(array.shape),
+                    "dtype": array.dtype,
+                    "tq": array.locator,
+                }
+            else:
+                data = routing_npy(array)
+                piece = {"start": start, "rows": int(array.shape[0]), "sha256": hashlib.sha256(data).hexdigest()}
+                self.routing[prepared.request_id] = data
+                record["routing"] = {
+                    **piece,
+                    "layers": int(array.shape[1]),
+                    "top_k": int(array.shape[2]),
+                    "dtype": str(array.dtype),
+                }
             segment["routing"] = [*segment.get("routing", []), {"request_id": prepared.request_id, **piece}]
-            self.routing[prepared.request_id] = data
         record["segment_recorded"] = True
         record["output_offset"] = len(expected_prefix)
         self.segments[prepared.segment_id] = segment
         self.requests[prepared.request_id] = record
-        self.tito.complete(prepared, reply, tuple(output_ids), response_id, finish_reason=finish_reason)
+        chat = self.inputs[prepared.request_id]["chat"]
+        assert isinstance(chat, dict) and isinstance(chat["messages"], list)
+        self.tito.complete(
+            prepared,
+            reply,
+            tuple(output_ids),
+            response_id,
+            finish_reason=finish_reason,
+            owned_messages=chat["messages"],
+        )
+        if previous_tail is not None:
+            # input_requests() keeps each segment tail and sampled failures. Earlier
+            # successful prompts are exact segment prefixes, even across retries.
+            self.inputs[previous_tail]["token_ids"] = None
         request = self.contents.pop(prepared.request_id)
         # A truncated reply is retried from history before it on purpose: never replayed.
         if stream is not None and finish_reason != "length":
@@ -725,7 +893,7 @@ class Session:
             "sample_index": self.metadata["sample_index"],
             **({"prepared_prompt_id": prompt_id} if prompt_id is not None else {}),
             "request_id": request_id,
-            "prompt_token_ids": record["prompt_token_ids"],
+            "prompt_token_ids": self.inputs[request_id]["token_ids"] if record["prompt_tokens"] else [],
             "output_token_ids": record["output_token_ids"],
             "output_logprobs": record["output_logprobs"],
             "weight_version_spans": record["weight_version_spans"],
@@ -746,6 +914,7 @@ class Session:
         await self.idle.wait()
         if self.state == "SEALING":
             self.state = "SEALED"
+            self._unbind_generation()
             for segment in self.segments.values():
                 if segment["status"] == "open":
                     segment["status"] = "completed"
@@ -758,6 +927,7 @@ class Session:
         # call stuck rendering or writing to a client that stopped reading.
         self.state = "ABORTED"
         self.aborted = True
+        self._unbind_generation()
         current = asyncio.current_task()
         tasks = [task for task in self.tasks.values() if task is not current]
         for task in tasks:
@@ -773,14 +943,34 @@ class Session:
             self.state = "ABORTED"
             self.aborted = True
             self.abort_reason = reason
+            self._unbind_generation()
 
-    async def update_events(self, events: list[JsonValue]) -> None:
+    def oldest_weight_version(self) -> int | None:
+        """The oldest weight version of the output recorded so far (the trace summary's, and later the episode's,
+        ``oldest_weight_version``); None before any.
+        A call still running has no spans in its record yet: its tokens count once it is recorded."""
+        return request_span_bounds(list(self.requests.values()), None)[0]
+
+    def abort_for_version_span(self) -> None:
+        """End a live session whose next call would pass ``serving.max_weight_version_span``: ABORTED with
+        ``staleness_aborted``, so training never admits it and every new call is refused. Its running calls finish
+        and are recorded as usual."""
+        if self.state in {"OPEN", "SEALING"}:
+            self.state = "ABORTED"
+            self.aborted = True
+            self.abort_reason = STALENESS_ABORTED
+            self._unbind_generation()
+
+    async def update_events(self, events: list[JsonValue], subagent_ids: tuple[str, ...] = ()) -> None:
         # Callers submit the complete native trajectory; replacing it keeps a retried
         # publication (after a crash before seal) from duplicating events.
         async with self._publication_lock:
             if self.state == "RELEASED":
                 raise ValueError("released sessions cannot accept new events")
+            if self._tq_receipt is not None or self._sft_receipt is not None:
+                raise ValueError("Published trajectory is immutable")
             self.events = copy.deepcopy(events)
+            self._subagent_response_ids = subagent_ids
 
     async def release(self) -> None:
         async with self._publication_lock:
@@ -802,10 +992,12 @@ class Session:
             for buffer in self.chunks.values():
                 buffer.clear()
             self.chunks.clear()
+            self._wire_bytes.clear()
             self.routing.clear()
             self.requests.clear()
             self.segments.clear()
             self.events.clear()
+            self._subagent_response_ids = ()
 
     def _observed_call_ids(self) -> set[str]:
         observed = {
@@ -864,21 +1056,31 @@ class Session:
                     "worker_id": record.get("worker_id"),
                     "error": record.get("error"),
                     "output_tokens": len(record.get("output_token_ids", [])),
-                    "wire_bytes": len(self.chunks.get(record["request_id"], b"")),
+                    "wire_bytes": self._wire_bytes.get(request_id, len(self.chunks.get(request_id, b""))),
                 }
-                for record in self.requests.values()
+                for request_id, record in self.requests.items()
             ],
         }
 
-    def _trace(self) -> JsonObject:
+    def _trace(self, *, sft: bool = False) -> JsonObject:
         requests = []
         for record in self.requests.values():
             if record["status"] in RETRY_MARKERS:
                 requests.append(record)
                 continue
-            published = {key: value for key, value in record.items() if key not in {"prompt_token_ids", "media"}}
-            published["prompt_tokens"] = len(record["prompt_token_ids"])
-            published["media"] = [_published_media(occurrence) for occurrence in record["media"]]
+            published = {
+                key: value for key, value in record.items() if key not in {"prompt_token_ids", "prompt_tokens", "media"}
+            }
+            published["prompt_tokens"] = (
+                record["prompt_tokens"]
+                if "prompt_tokens" in record
+                else len(cast(list[int], record["prompt_token_ids"]))
+            )
+            if self.metadata.get("tq_collection"):
+                # sft_trace consumes the original digests only. RL keeps processed references in the inputs.
+                published["media"] = record["media"] if sft else []
+            else:
+                published["media"] = [_published_media(occurrence) for occurrence in record["media"]]
             requests.append(published)
         return {
             "protocol": TRACE_PROTOCOL,
@@ -910,11 +1112,34 @@ class Session:
                     raise ValueError(f"two different media artifacts publish as media/{name}")
         return files
 
+    def allows_archive(self, parts: tuple[str, ...]) -> bool:
+        """SFT is a separate export. Full TQ never downloads an RL archive."""
+        if not self.metadata.get("tq_collection"):
+            return True
+        return parts == ("sft",) and self.metadata.get("tq_sft") is True
+
+    def _archived_input(self, request_id: str) -> bytes:
+        """Restore one earlier prompt off the event loop without expanding the retained session."""
+        data = self.inputs[request_id]
+        if data["token_ids"] is None:
+            record = self.requests[request_id]
+            # Only a successful append clears the old input, after check() proved
+            # that the segment through output_offset is exactly that input.
+            segment = self.segments[cast(str, record["segment_id"])]
+            ids = cast(list[int], segment["token_ids"])
+            data = {**data, "token_ids": ids[: cast(int, record["output_offset"])]}
+        return _input_bytes(data)
+
     def _trajectory_members(self, parts: tuple[str, ...]) -> Iterator[tuple[str, Callable[[], bytes]]]:
         minimal = "rl" in parts
         sft_only = "sft" in parts
-        trace = self._trace() if (minimal or sft_only) else None
+        trace = self._trace(sft=sft_only) if (minimal or sft_only) else None
+        collection = self.metadata.get("tq_collection")
+        if sft_only and collection:
+            assert trace is not None
+            trace["metadata"] = {k: v for k, v in self.metadata.items() if k not in ("tq_collection", "tq_sft")}
         selected = input_requests(trace) if minimal else set()
+        decoded_images = self.metadata.get("rl_decoded_images") is True
         if "segments" in parts or minimal or sft_only:
             # Files are numbered in creation order, the position in trace.json's segment inventory; the
             # segment_id inside remains the identity request records reference.
@@ -926,13 +1151,15 @@ class Session:
                     continue
                 chat, reply = self.inputs[last]["chat"], self.requests[last]["reply"]
                 if sft_only:
-                    first_chat = self.inputs[segment["requests"][0]]["chat"]
-                    finish_reason = self.requests[last].get("finish_reason")
                     yield (
                         f"segments/{index:06d}.json",
-                        functools.partial(
-                            lambda seg=segment, ch=chat, rep=reply, fch=first_chat, fr=finish_reason: _json(
-                                sft_segment(seg, ch, rep, first_chat=fch, last_finish_reason=fr)
+                        lambda seg=segment: _json(
+                            recorded_sft_segment(
+                                seg,
+                                self.inputs,
+                                self.requests,
+                                _media_bytes,
+                                tq_collection=collection if isinstance(collection, str) else None,
                             )
                         ),
                     )
@@ -945,14 +1172,15 @@ class Session:
         if "atif" in parts:
             yield "atif.json", lambda: _json(self._atif())
         if "requests" in parts:
-            for request_id in (record["request_id"] for record in self._generations()):
-                yield f"requests/{request_id}/input.json", functools.partial(_input_bytes, self.inputs[request_id])
+            for record in self._generations():
+                request_id = cast(str, record["request_id"])
+                yield f"requests/{request_id}/input.json", functools.partial(self._archived_input, request_id)
                 yield f"requests/{request_id}/chunks.jsonl", functools.partial(bytes, self.chunks[request_id])
         if minimal:
             for request_id in sorted(selected):
                 yield (
                     f"requests/{request_id}/input.json",
-                    functools.partial(_json, training_input(self.inputs[request_id])),
+                    functools.partial(_json, training_input(self.inputs[request_id], decoded_images=decoded_images)),
                 )
         if "routing" in parts:
             for request_id, data in self.routing.items():
@@ -962,10 +1190,13 @@ class Session:
         elif minimal:
             media = {}
             for request_id in selected:
-                features = self.inputs[request_id]["features"] or {}
-                for refs in (features.get("kwargs_refs") or {}).values():
-                    for ref in refs:
-                        media[Path(ref["path"]).name] = (ref["path"], ref["sha256"])
+                data = self.inputs[request_id]
+                features = data["features"] or {}
+                references = [ref for refs in (features.get("kwargs_refs") or {}).values() for ref in refs]
+                if decoded_images:
+                    references.extend(ref for _, ref in image_occurrences(data))
+                for ref in references:
+                    media[Path(ref["path"]).name] = (ref["path"], ref["sha256"])
         else:
             media = self._media_files()
         for name, (path, digest) in media.items():
@@ -976,8 +1207,81 @@ class Session:
             lambda: _json(training_trace(trace) if minimal else sft_trace(trace) if sft_only else self._trace()),
         )
 
+    def _publish_sft(self) -> JsonObject:
+        from cosmos_framework.posttrain.roles.rollout.serving.tq_export import publish_sft_snapshot
+
+        collection = self.metadata["tq_collection"]
+        assert isinstance(collection, str)
+        trace = self._trace(sft=True)
+        trace["metadata"] = {k: v for k, v in self.metadata.items() if k not in ("tq_collection", "tq_sft")}
+        media: dict[str, dict] = {}
+        segments = [
+            recorded_sft_segment(segment, self.inputs, self.requests, _media_bytes, snapshot_media=media)
+            for segment in self.segments.values()
+        ]
+        self._sft_receipt = publish_sft_snapshot(collection, sft_trace(trace), segments, media)
+        return self._sft_receipt
+
+    async def publish_sft(self) -> JsonObject:
+        """Keep the same sealed evidence through retries and release only after the snapshot is visible."""
+        if (
+            os.environ.get("POSTTRAIN_ASYNC_PUBLICATION") != "1"
+            or self.metadata.get("purpose") != "training"
+            or not self.metadata.get("tq_collection")
+            or self.metadata.get("tq_sft") is not True
+        ):
+            raise ValueError("Session does not support TQ SFT export")
+        async with self._publication_lock:
+            if self.state != "SEALED":
+                raise ValueError("SFT publication requires a sealed session")
+            await self.idle.wait()
+            if self._sft_receipt is None:
+                return await _off_loop(self._publish_sft)
+            return self._sft_receipt
+
+    def _publish_tq(self) -> JsonObject:
+        from cosmos_framework.posttrain.roles.rollout.serving.tq_export import publish
+
+        trace = training_trace(self._trace())
+        trace["subagent_response_ids"] = list(self._subagent_response_ids)
+        decoded_images = self.metadata.get("rl_decoded_images") is True
+        inputs = {rid: training_input(self.inputs[rid], decoded_images=decoded_images) for rid in input_requests(trace)}
+        segments = [training_segment(segment) for segment in self.segments.values()]
+        uri = publish(trace, segments, inputs)
+        summary = trace_summary(trace)
+        payload = asdict(summary)
+        # FastAPI validates JsonValue before JSON encoding. asdict preserves both tuple levels.
+        payload["version_token_counts"] = [list(pair) for pair in summary.version_token_counts]
+        self._tq_receipt = {
+            "session_id": self.id,
+            "tq_uri": uri,
+            "trace_summary": payload,
+            "complete": trace["state"] == "SEALED" and trace["complete"],
+        }
+        return self._tq_receipt
+
+    async def publish_tq(self, parts: tuple[str, ...]) -> JsonObject:
+        """Retry handover with the same immutable episode URI until the session is released."""
+        if (
+            not self.metadata.get("tq_collection")
+            or self.metadata.get("purpose") != "training"
+            or "rl" not in parts
+            or ("routing" in parts) != self.routed_experts
+            or set(parts) - {"rl", "routing"}
+        ):
+            raise ValueError("Invalid TQ training publication")
+        async with self._publication_lock:
+            if self.state not in {"SEALED", "ABORTED"}:
+                raise ValueError("Session must be sealed or aborted before publication")
+            await self.idle.wait()
+            if self._tq_receipt is not None:
+                return self._tq_receipt
+            return await _off_loop(self._publish_tq)
+
     async def trajectory(self, parts: tuple[str, ...]) -> AsyncIterator[bytes]:
         """Stream the selected parts as one tar archive, holding the session lock until it ends."""
+        if not self.allows_archive(parts):
+            raise ValueError("A volatile trajectory must be published through TQ")
         async with self._publication_lock:
             if self.state not in {"SEALED", "ABORTED"}:
                 raise ValueError(f"session {self.id} is {self.state}; only a sealed or aborted session publishes")
@@ -1129,6 +1433,27 @@ class TraceSummary:
     weight_update_mode: str | None = None
     oldest_version: int | None = None
     newest_version: int | None = None
+    version_token_counts: tuple[tuple[int, int], ...] = ()
+
+
+def request_span_token_counts(requests: Sequence[Mapping[str, Any]]) -> dict[int, int]:
+    """Aggregate output token counts per integer weight version across eligible request records."""
+    counts: dict[int, int] = {}
+    for record in requests:
+        if record.get("status") in RETRY_MARKERS:
+            continue
+        if record.get("status") == "failed" and not record.get("output_token_ids"):
+            continue
+        spans = record.get("weight_version_spans")
+        if isinstance(spans, list):
+            for span in spans:
+                if not isinstance(span, dict):
+                    continue
+                ver = span.get("weight_version")
+                start, end = span.get("start"), span.get("end")
+                if type(ver) is int and type(start) is int and type(end) is int and end > start:
+                    counts[ver] = counts.get(ver, 0) + (end - start)
+    return counts
 
 
 def request_span_bounds(
@@ -1181,6 +1506,7 @@ def trace_summary(trace: Mapping[str, Any]) -> TraceSummary:
     weight_update_mode = mode if isinstance(mode, str) else None
     requests = trace["requests"] if isinstance(trace.get("requests"), list) else ()
     oldest, newest = request_span_bounds(requests, admitted_version)
+    token_counts = tuple(sorted(request_span_token_counts(requests).items()))
     state = trace.get("state")
     abort_reason = trace.get("abort_reason")
     return TraceSummary(
@@ -1190,4 +1516,5 @@ def trace_summary(trace: Mapping[str, Any]) -> TraceSummary:
         weight_update_mode=weight_update_mode,
         oldest_version=oldest,
         newest_version=newest,
+        version_token_counts=token_counts,
     )

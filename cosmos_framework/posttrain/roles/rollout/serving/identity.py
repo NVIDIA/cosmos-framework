@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from cosmos_framework.posttrain.roles.rollout.serving import suffix_first
+from cosmos_framework.posttrain.roles.rollout.serving.config import R3_OPTIMIZATIONS
 from cosmos_framework.posttrain.roles.rollout.serving.types import JsonObject
 
 # The render/generate contract of the patched scale-out server (``runtime/vllm-0.30.0.diff``).
@@ -61,9 +62,12 @@ def _single_turn_engine_hash(config: Any) -> str:
     """Bind the live numerical configuration after vLLM resolved the recipe and CLI overrides."""
     from vllm.config.utils import get_hash_factors, hash_factors, normalize_value
 
+    from cosmos_framework.posttrain.roles.rollout.serving import tp_ranks
     from cosmos_framework.posttrain.utils.provenance import VLLM_NUMERICS_ENV_KEYS
 
     model = config.model_config
+    # The service sets the engine's rank-exchange mode explicitly (``processes.run_node``).
+    tp_rank_exchange = os.environ.get(tp_ranks.ENVIRONMENT) or "off"
     # HF records the local snapshot path on the model config and sometimes its nested text config.
     hf_config = json.loads(
         model.hf_config.to_json_string(use_diff=False),
@@ -116,8 +120,40 @@ def _single_turn_engine_hash(config: Any) -> str:
             # Suffix-first drafting changes the proposed tokens, and so the sampled sequence for a fixed seed,
             # outside vLLM's config; an engine without it keeps the factors it had before the option existed.
             **({"suffix_first": suffix_first.RULE} if os.environ.get(suffix_first.ENVIRONMENT) == "1" else {}),
+            # The rank exchange replaces what ranks other than 0 sampled and drafted (``tp_ranks``); an engine
+            # without it keeps the factors it had before the exchange existed.
+            **({"tp_rank_exchange": tp_rank_exchange} if tp_rank_exchange != "off" else {}),
+            # vLLM's speculative hash covers the draft's graph only; an engine without a draft keeps its factors.
+            **(
+                {"speculative_sampling": _speculative_sampling(config.speculative_config)}
+                if getattr(config, "speculative_config", None) is not None
+                else {}
+            ),
         }
     )
+
+
+def _speculative_sampling(speculative: Any) -> JsonObject:
+    """What changes a speculative engine's sampled tokens and ``SpeculativeConfig.compute_hash`` leaves out (vLLM
+    0.30.0 hashes only the draft's graph): the method, the drafted length, the draft's sampling, the verification and
+    the posttrain draft's truncation (``dspark_conv``)."""
+    from cosmos_framework.posttrain.roles.rollout.serving.dspark_conv import (
+        DRAFT_TOP_K_ENVIRONMENT,
+        DRAFT_TOP_P_ENVIRONMENT,
+    )
+
+    fields = (
+        "method",
+        "num_speculative_tokens",
+        "num_speculative_tokens_per_batch_size",
+        "draft_sample_method",
+        "rejection_sample_method",
+        "enable_adaptive_verification",
+    )
+    return {
+        **{name: getattr(speculative, name, None) for name in fields},
+        "draft_truncation": {name: os.environ.get(name) for name in (DRAFT_TOP_K_ENVIRONMENT, DRAFT_TOP_P_ENVIRONMENT)},
+    }
 
 
 def _files_digest(directory: str, names: tuple[str, ...]) -> str:
@@ -146,6 +182,12 @@ def engine_identity(engine: Any, app_state: Any) -> JsonObject:
         template = online_renderer.renderer.get_tokenizer().chat_template
     # Use the model the engine actually loaded, not the proxy's tokenizer or a served-model alias.
     model_fields: JsonObject = {}
+    scheduler = getattr(engine.vllm_config, "scheduler_config", None)
+    if scheduler is not None and type(getattr(scheduler, "max_num_seqs", None)) is int:
+        model_fields["engine_max_num_seqs"] = scheduler.max_num_seqs
+    if config.enable_return_routed_experts and any(key in os.environ for key in R3_OPTIMIZATIONS.values()):
+        # The node resolved automatic defaults against the image it actually started.
+        model_fields["r3_optimizations"] = {name: os.getenv(key) == "1" for name, key in R3_OPTIMIZATIONS.items()}
     return {
         **model_fields,
         "worker_id": os.environ.get("AGENT_WORKER_ID", socket.gethostname()),

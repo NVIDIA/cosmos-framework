@@ -16,7 +16,7 @@ and its meshes — stays in ``parallelism/mesh.py``.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from functools import partial
 from types import MethodType
 from typing import TYPE_CHECKING, Any, cast
@@ -51,7 +51,11 @@ from cosmos_framework.model.reasoner.qwen3_vl_moe.routed_experts.interface impor
 )
 from cosmos_framework.model.reasoner.qwen35_caption.parallel_spec import qwen35_fp32_decay_modules
 from cosmos_framework.parallelism.mesh import ParallelDims, fsdp_mesh
-from cosmos_framework.parallelism.strategies.fsdp import shard_blocks_then_root
+from cosmos_framework.parallelism.strategies.fsdp import (
+    ZERO_FILL_UNUSED_WHEN_ALL_REDUCE_IS_DEFERRED,
+    prefetch_neighbor_blocks,
+    shard_blocks_then_root,
+)
 from cosmos_framework.parallelism.vlm_context_parallel import (
     sequence_all_to_all_dtensor,
     shard_decoder_inputs,
@@ -92,8 +96,8 @@ def apply_cp(
     size = dist.get_world_size(group)
     if config._attn_implementation != "cosmos":
         raise ValueError("VLM CP requires cosmos attention")
-    if size not in (2, 4, 8, 16):
-        raise NotImplementedError("VLM CP supports degrees 2, 4, 8 and 16")
+    if size not in (2, 4, 8, 16, 32, 64):
+        raise NotImplementedError("VLM CP supports degrees 2, 4, 8, 16, 32 and 64")
     kv_heads = config.num_key_value_heads
     if config.num_attention_heads % size or config.num_attention_heads % kv_heads:
         raise ValueError("Query head count must be divisible by CP and by the KV head count")
@@ -125,6 +129,25 @@ def apply_cp(
     setattr(model.model, "_cosmos_cp_group", group)
     if allow_multimodal and spec.fusion_module is not None:
         setattr(spec.fusion_module, "_cosmos_multimodal_cp_group", group)
+    # The vision forward sees the complete row when the slice is deferred to decoder entry or to the
+    # fusion module; each rank then encodes only the frames of its own token span.
+    if spec.vision_module is not None and (
+        spec.keep_full_inputs or (allow_multimodal and spec.fusion_module is not None)
+    ):
+        setattr(spec.vision_module, "_cosmos_cp_local_vision_group", group)
+    # The audio forward merges audio into the complete row ahead of the decoder-entry slice, so it
+    # likewise encodes only the clips of this rank's token span.
+    if spec.keep_full_inputs and getattr(model.model, "sound_und_model", None) is not None:
+        setattr(model.model, "_cosmos_cp_local_audio_group", group)
+    # Balanced vision: the same complete row, but the row's frames are spread evenly over the group and
+    # an all-to-all returns each visual token to its span. DeepStack towers keep span-local encoding.
+    visual = getattr(spec.vision_module, "visual", None)
+    if (
+        getattr(spec.vision_module, "_cosmos_cp_local_vision_group", None) is group
+        and visual is not None
+        and not getattr(visual, "deepstack_visual_indexes", None)
+    ):
+        setattr(spec.vision_module, "_cosmos_cp_balanced_vision", True)
     for attention in spec.attention_modules:
         setattr(attention, "_cosmos_cp_group", group)
         if kv_repeats > 1:
@@ -139,6 +162,44 @@ def apply_cp(
     )
 
 
+
+
+def _moe_blocks(module: nn.Module) -> list[nn.Module]:
+    """The MoE blocks under ``module`` that expert parallelism shards, in module order.
+
+    A MoE block marks itself by naming the functions it calls around its experts in
+    ``_ep_compiled_regions`` (``ExpertParallelRegionCompiler``): the reasoner's native sparse block, and
+    Qwen3-VL-MoE's once ``patch_qwen3_vl_moe_grouped_mm_experts`` has patched it.
+    """
+    return [submodule for submodule in module.modules() if hasattr(submodule, "_ep_compiled_regions")]
+
+
+def apply_ep(model: HFModel, parallel_dims: ParallelDims, parallelism_config: ParallelismConfig) -> None:
+    """Shard every MoE block's experts over the EP mesh and route their tokens through an EP transport.
+
+    Runs first in :func:`parallelize`, before the checkpoint and compile wrappers. Every rank walks
+    the same module tree, so the experts modules are numbered alike on all ranks of an EP group.
+    """
+    # Imported here: the EP transports import Triton kernels that dense runs need not load.
+    from cosmos_framework.parallelism.strategies.ep_backends import expert_parallel_backend_config
+    from cosmos_framework.parallelism.strategies.expert_parallel import parallelize_experts
+
+    moe_blocks = _moe_blocks(model.model)
+    if not moe_blocks:
+        raise ValueError(
+            f"Expert parallelism needs MoE decoder blocks, but {type(model.model).__name__} has none; "
+            "set expert_parallel_shard_degree=1"
+        )
+    if any(block.experts.top_k >= block.experts.gate_up_proj.shape[0] for block in moe_blocks):  # [E,2I,D], unsharded
+        # Routing every token to every expert selects with a plain top-k that the compiled routing region fails to
+        # compile under dynamic shapes, and no recipe routes that way. Eager EP could run it but is refused too,
+        # so the rule does not depend on whether the model is compiled.
+        raise ValueError(
+            "Expert parallelism needs each token routed to fewer experts than there are (num_experts_per_tok < "
+            "num_experts); set expert_parallel_shard_degree=1"
+        )
+    parallelize_experts(moe_blocks, parallel_dims.moe_mesh["ep"], expert_parallel_backend_config(parallelism_config))
+    log.info(f"parallelize: expert parallelism applied to {len(moe_blocks)} MoE block(s)")
 
 
 def _collect_repeated_blocks(inner: nn.Module) -> tuple[list[_BlockSlot], set[str]]:
@@ -266,7 +327,8 @@ def _whole_encoder_units(model: HFModel) -> list[nn.Module]:
 
 
 def _reshard_after_forward_without_grad(module: nn.Module, args: tuple[Any, ...]) -> None:
-    """Forward pre-hook for a whole encoder unit: reshard after forward only when no backward can follow.
+    """Forward pre-hook for an FSDP unit kept gathered from forward to backward (a whole encoder, or the last decoder
+    layer under expert parallelism): reshard after forward only when no backward can follow.
 
     With grad enabled (training) the unit stays gathered until its backward, which needs the same full weights and would
     otherwise gather them a second time. Without grad (validation) nothing would free them before the next backward,
@@ -412,8 +474,15 @@ def apply_ac(model: HFModel, ac: ActivationCheckpointingConfig) -> list[_BlockSl
     if ac.mode == "none":
         return collected
 
-    wrapped = _replace_blocks(collected, lambda block: _apply_ac_to_transformer_block(block, ac))
-    log.info(f"parallelize: {ac.mode} activation checkpointing applied to {len(wrapped)} block(s)")
+    def wrap(block: nn.Module) -> nn.Module:
+        return _apply_ac_to_transformer_block(block, ac)
+
+    self_checkpointed: list[nn.Module] = []
+    wrapped = _replace_blocks(collected, wrap)
+    log.info(
+        f"parallelize: {ac.mode} activation checkpointing applied to {len(wrapped) - len(self_checkpointed)} block(s)"
+        + (f"; {len(self_checkpointed)} left to their loop's own checkpointing" if self_checkpointed else "")
+    )
     return wrapped
 
 
@@ -477,17 +546,32 @@ def _qwen3_omni_audio_attention_forward(
     return self.out_proj(attn_output)  # [N_audio,D]
 
 
-def apply_compile(slots: list[_BlockSlot], compile_config: CompileConfig | None) -> list[_BlockSlot]:
+
+
+def apply_compile(
+    slots: list[_BlockSlot], compile_config: CompileConfig | None, *, expert_parallel: bool = False
+) -> list[_BlockSlot]:
     """Compile the checkpoint-wrapped blocks before sharding them."""
     if compile_config is None or not compile_config.enabled:
         return slots
 
     compile_kwargs = _compile_kwargs(compile_config)
     compiled_count = 0
+    ep_compiler = None
+    if expert_parallel:
+        from cosmos_framework.parallelism.strategies.expert_parallel import (
+            ExpertParallelRegionCompiler,
+        )
+
+        ep_compiler = ExpertParallelRegionCompiler(dynamic=compile_kwargs["dynamic"], options=compile_kwargs["options"])
 
     def compile_block(block: nn.Module) -> nn.Module:
         nonlocal compiled_count
         decoder: nn.Module = block._checkpoint_wrapped_module if isinstance(block, CheckpointWrapper) else block
+        if ep_compiler is not None and _moe_blocks(decoder):
+            ep_compiler.compile_layer(decoder)
+            compiled_count += 1
+            return block
         block_type = type(decoder).__name__
         audio_flash = False
         if block_type == "Qwen3OmniMoeAudioEncoderLayer":
@@ -659,6 +743,21 @@ def apply_fsdp(
     # swaps each block's __class__ as it goes — any of those defeats a typename match (see
     # _collect_repeated_blocks).
     blocks = [block for _, _, block in reversed(slots) if block not in root_vision_blocks]
+    # With EP, the experts are not FSDP units of their own: the decoder block's unit holds them in a
+    # second parameter group on the expert-FSDP mesh (EP owns dim 0, FSDP shards dim 2), as the MoT
+    # path does.
+    expert_placements: dict[nn.Module, Callable[[nn.Parameter], Any]] = {}
+    if parallel_dims.ep_enabled:
+        from cosmos_framework.parallelism.strategies.expert_parallel import (
+            average_expert_gradients_over_world,
+            expert_shard_placement_fn,
+        )
+
+        for block in blocks:
+            if moe_blocks := _moe_blocks(block):
+                expert_placements[block] = expert_shard_placement_fn(
+                    [moe_block.experts for moe_block in moe_blocks], parallel_dims.moe_mesh
+                )
     ignored_audio_params = _collect_ignored_audio_params(model)
     if parallelism_config.fsdp_whole_encoders:
         # Each encoder as one unit, wrapped before its blocks would be: the unit claims all of its
@@ -692,7 +791,21 @@ def apply_fsdp(
         param_dtype=param_dtype,
         reduce_dtype=reduce_dtype,
         ignored_params=ignored_audio_params or None,
+        shard_placement_fns=expert_placements,
     )
+    for block in expert_placements:
+        # Their other parameters also average over dp_replicate * dp_shard == world_size.
+        average_expert_gradients_over_world(block, parallel_dims.world_size)
+    if expert_placements:
+        # The EP dispatch reads token counts back to the host, so prefetch the decoder layers explicitly
+        # (MoE and dense alike, in forward order): every layer in the lists that hold the MoE layers.
+        decoder_lists = {id(parent) for parent, _, block in slots if block in expert_placements}
+        decoders = [block for parent, _, block in slots if id(parent) in decoder_lists]
+        prefetch_neighbor_blocks(decoders)
+        # Backward starts with the last decoder layer: resharding it after a training forward only makes its
+        # pre-backward all-gather a stall between the loss and the first backward kernel. It stays gathered until
+        # its backward; forwards without grad still reshard, since no backward would free it.
+        decoders[-1].register_forward_pre_hook(_reshard_after_forward_without_grad)
     log.info(f"Wrapped {len(slots)} sub-modules.")
     log.info("parallelize: FSDP2 applied to HFModel.model")
 
@@ -712,7 +825,8 @@ def parallelize(
     Mirrors ``parallelize_unified_mot.parallelize``, including its pass ORDER, which is
     load-bearing rather than incidental:
 
-    0. :func:`apply_cp` attaches shared CP to native decoder interfaces when enabled,
+    0. :func:`apply_ep` shards the MoE experts over the EP mesh when enabled.
+       :func:`apply_cp` attaches shared CP to native decoder interfaces when enabled,
        preserving the integration's existing input-sharding stage.
     1. :func:`apply_ac` collects the repeated blocks while their original type names are
        intact and swaps each for a ``CheckpointWrapper``.
@@ -755,18 +869,30 @@ def parallelize(
                                   ``torch`` with a warning where quack cannot run). ``None`` keeps
                                   ``torch._grouped_mm``.
     """
+    compiled = compile_config is not None and compile_config.enabled
+    if parallel_dims.ep_enabled and compiled and activation_checkpointing.mode == "selective":
+        # Expert parallelism compiles each decoder child on its own inside the eager checkpoint (the dispatch and
+        # combine cannot be traced), so an output the checkpoint saves can sit in a buffer the compiled graph
+        # later reuses, or the recompute can run ops the forward did not (Inductor's first-call tuning); either
+        # gives wrong gradients or a failed backward. Without expert parallelism the compile wraps the checkpoint.
+        raise ValueError(
+            "Compiled expert parallelism does not support selective activation checkpointing; "
+            "set activation_checkpointing.mode='full'"
+        )
+    if parallel_dims.ep_enabled:
+        apply_ep(model, parallel_dims, parallelism_config)
     if parallel_dims.cp_enabled:
         apply_cp(
             model,
             parallel_dims.cp_mesh.get_group(),
             allow_multimodal=allow_multimodal_cp,
-            compile_cp_mesh=parallel_dims.cp_mesh if compile_config is not None and compile_config.enabled else None,
+            compile_cp_mesh=parallel_dims.cp_mesh if compiled else None,
         )
     # Per model: another model in the process keeps its own routed-expert grouped GEMM. Before compile, so the
     # compiled forward sees the choice. Where quack cannot run, it falls back to torch with a warning.
     if moe_config is not None:
         configure_moe_grouped_gemm(model, moe_config.grouped_gemm)
     slots = apply_ac(model, activation_checkpointing)
-    slots = apply_compile(slots, compile_config)
+    slots = apply_compile(slots, compile_config, expert_parallel=parallel_dims.ep_enabled)
     slots = _replace_blocks(slots, model.adapt_block_outputs)
     apply_fsdp(model, slots, parallel_dims, parallelism_config, precision)

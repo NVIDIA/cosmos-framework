@@ -201,9 +201,10 @@ class SamplingOverrides(OverridesBase):
     """Shift in the UniPC sampler. Ignored when sampler='edm'."""
     shift_radar: Training[pydantic.PositiveFloat | None] = None
     """Radar's own UniPC sampling shift for joint camera + radar generation (inference only; training keeps the
-    shared grid). None (default) keeps radar on ``shift``, unless the model's
-    ``rectified_flow_inference_config.shift_radar`` is set. Radar then steps on the same base steps warped by this
-    shift while cameras keep ``shift``. The gain was measured on the legacy radar DiT only and is empirical: training
+    shared grid). Radar steps on the same base steps warped by this shift while cameras and LiDAR keep ``shift``.
+    If omitted, causal inference uses the shared shift. Bidirectional inference uses
+    ``rectified_flow_inference_config.shift_radar`` when configured, or the shared shift otherwise.
+    The gain was measured on the legacy radar DiT only and is empirical: training
     puts every stream on one grid, so sampling sees (camera, radar) timestep pairs it never trained on. Requires
     sampler='unipc'. Admitted on a multiview request to a checkpoint that publishes a radar tokenizer; and the
     request must carry a radar hint: a multiview request without one (camera-only, camera + control hint, camera +
@@ -1285,7 +1286,12 @@ class MultiviewDataOverrides(OverridesBase):
             errors.append('condition_video_keep="last" with camera_given; the clip is read from its first frame')
         if self.lidar is not None and self.lidar.condition_path is not None:
             errors.append("lidar.condition_path with camera_given (the sensors are generated from no clean prefix)")
-        if self.autoregressive:
+        if self.lidar_condition_path is not None or self.num_lidar_condition_frames:
+            errors.append(
+                "LiDAR prefix options lidar_condition_path and num_lidar_condition_frames with camera_given "
+                "(the sensors are generated from no clean prefix)"
+            )
+        if self.autoregressive and self.radar is None:
             errors.append("autoregressive=True with camera_given")
         return errors
 
@@ -1379,7 +1385,7 @@ class MultiviewDataOverrides(OverridesBase):
             (self.is_multiview_transfer and not self.multiview.load_caption_from_data)
             or (
                 is_causal_multiview_config(model_config)
-                and (self.is_multiview_transfer or self.is_joint_cam_lidar_transfer)
+                and (self.is_multiview_transfer or self.is_joint_sensor_transfer)
             )
         )
         if sample_meta.model_mode.is_reasoner:
@@ -2943,7 +2949,7 @@ class InteractiveDataOverrides(OverridesBase):
     autoregressive: bool | None = None
     """If True, use autoregressive per-frame generation. Defaults to model_config.video_temporal_causal."""
     joint_generation: Training[Annotated[bool | None, tyro_arg(constructor=bool)]] = None
-    """Generate joint RGB/LiDAR. Omit to follow the manifest; false ignores LiDAR inputs before downloading."""
+    """Generate joint RGB/LiDAR or RGB/radar. Omit to follow the manifest. False ignores LiDAR inputs and conflicts with radar controls."""
     save_latents: Annotated[bool | None, tyro_arg(constructor=bool)] = None
     """Save causal multiview RGB/joint latents alongside the generated videos."""
     joint_ar_use_persistent_kv: Training[Annotated[bool | None, tyro_arg(constructor=bool)]] = None
@@ -3396,6 +3402,24 @@ class OmniSampleOverrides(
             shift_source="model inference shift",
         )
 
+    def load_custom_defaults(self) -> dict[str, Any]:
+        if self.defaults_file is None:
+            return {}
+        defaults = json.loads(self.defaults_file.read_text())
+        if not isinstance(defaults, dict):
+            raise ValueError(f"Expected a JSON object in defaults file {self.defaults_file}")
+        return defaults
+
+    def requests_radar(self) -> bool:
+        """Identify radar intent before model or media loading, including request defaults."""
+        if self.radar is not None:
+            return True
+        try:
+            return self.load_custom_defaults().get("radar") is not None
+        except ValueError:
+            # Request admission reports invalid defaults or skips the sample.
+            return False
+
     @override
     def build_sample(self, *, model_config: Any) -> OmniSampleArgs:
         if self.caption is not None or (self.multiview is not None and self.multiview.load_caption_from_data):
@@ -3428,7 +3452,7 @@ class OmniSampleOverrides(
         # take precedence. Video editing has its own sampling recipe but retains
         # video2video as its input/output media mode.
         if self.defaults_file is not None:
-            defaults = json.loads(self.defaults_file.read_text())
+            defaults = self.load_custom_defaults()
             # A defaults file is validated outside any chdir, so resolve its relative caption file here.
             neg_file = defaults.get("negative_prompt_file")
             if isinstance(neg_file, str) and not Path(neg_file).expanduser().is_absolute():
@@ -3494,6 +3518,9 @@ class OmniSampleOverrides(
             merged_data["aspect_ratio"] = None
         merged_data = {k: v for k, v in merged_data.items() if k in type(self).model_fields}
         merged = type(self).model_validate(merged_data)
+        # Defaults can encode booleans as strings or integers. Check the validated value.
+        if merged.joint_generation is False and merged.radar is not None and is_causal_multiview_config(model_config):
+            raise ValueError("joint_generation=False conflicts with radar controls on causal checkpoints.")
 
         self.__dict__.update(merged.__dict__)
         self.model_mode = sample_meta.model_mode
@@ -3503,6 +3530,7 @@ class OmniSampleOverrides(
             raise ValueError("Resolution adaptation does not support reasoner or instruction video editing requests.")
         from cosmos_framework.inference.preprocessing.multiview_ar_requests import (
             check_causal_multiview_options,
+            check_causal_radar_shift,
             runs_caption_chunk_loop,
         )
 
@@ -3580,8 +3608,8 @@ class OmniSampleOverrides(
             model_config=model_config,
             requested_num_frames=requested_num_frames,
         )
-        if self.joint_generation and not self.is_joint_cam_lidar_transfer:
-            raise ValueError("Joint generation requires multiview WSM and LiDAR controls.")
+        if self.joint_generation and not self.is_joint_sensor_transfer:
+            raise ValueError("Joint generation requires multiview WSM and LiDAR or radar controls.")
         check_causal_multiview_options(self, model_config)
 
         if high_resolution_capability is not None:
@@ -3618,6 +3646,7 @@ class OmniSampleOverrides(
             key = (model_size, self.resolution)
             if key in self._RESOLUTION_SHIFT_DEFAULTS:
                 self.shift = self._RESOLUTION_SHIFT_DEFAULTS[key]
+        check_causal_radar_shift(self, model_config)
 
         # Engage the in-model (V4.2-template) native upsampler exactly
         # when the user opted into upsampling AND the dense
@@ -3698,6 +3727,26 @@ DEFAULT_CHECKPOINT = _CHECKPOINTS[DEFAULT_CHECKPOINT_NAME]
 DEFAULT_AUTO_CP_SIZE = 32
 
 
+def _latency_cp_size(world_size: int, cfgp_size: int) -> int:
+    return max(1, min(DEFAULT_AUTO_CP_SIZE, world_size // cfgp_size))
+
+
+def _native_radar_cfgp_size(
+    setup: "OmniSetupArgs | OmniSetupOverrides",
+    cfgp_size: int,
+    *,
+    use_torch_compile: bool,
+    experiment_module: str | None,
+) -> int:
+    from cosmos_framework.inference.preprocessing.multiview_ar_requests import causal_radar_cfgp_size
+    from cosmos_framework.runtime.assembly import load_config
+
+    config = load_config(
+        setup.config_file, setup.experiment, overrides=setup.experiment_overrides, experiment_module=experiment_module
+    )
+    return causal_radar_cfgp_size(config.model.config, cfgp_size, use_torch_compile=use_torch_compile)
+
+
 _OmniSetupT = TypeVar("_OmniSetupT", bound="OmniSetupArgs | OmniSetupOverrides")
 
 
@@ -3730,6 +3779,26 @@ def _validate_fsdp_cpu_offload(setup: _OmniSetupT) -> _OmniSetupT:
     return setup
 
 
+def _validate_lora_overlay(setup: _OmniSetupT) -> _OmniSetupT:
+    """Mirror mot_checkpoint LoRA mutual-exclusion rules at setup validation time."""
+    lora_overlay = setup.build_lora_overlay_config()
+    if lora_overlay is None:
+        return setup
+    if setup.quantization_method is not None:
+        raise ValueError("quantization_method is not supported with unmerged LoRA DCP overlay")
+    if setup.fsdp_cpu_offload:
+        raise ValueError("fsdp_cpu_offload is not supported with LoRA DCP overlay")
+    if setup.checkpoint_cache_dir is not None:
+        raise ValueError("checkpoint_cache_dir is not supported with LoRA DCP overlay")
+    if setup.cp_size > 1 and setup.attention_io_layout == "replicated":
+        raise ValueError(
+            "LoRA DCP overlay is not supported with attention_io_layout='replicated' under context parallelism "
+            "(cp_size > 1) because head-sharded output projection bypasses LoraInjectedLinear.forward(); "
+            "use attention_io_layout='sequence_sharded' or cp_size=1."
+        )
+    return setup
+
+
 class OmniSetupArgs(SetupArgs):
     variant: Suppress[Literal["omni"]] = "omni"
     """Discriminator."""
@@ -3738,6 +3807,9 @@ class OmniSetupArgs(SetupArgs):
     sample_overrides: OmniSampleOverrides
 
     sampler: Literal["unipc", "edm"]
+
+    _auto_cfgp: bool = pydantic.PrivateAttr(default=False)
+    _auto_cp: bool = pydantic.PrivateAttr(default=False)
 
     condition_stream_encode: bool = pydantic.Field(
         default=False, json_schema_extra=None if TRAINING and _TRANSFER_AVAILABLE else {"const": False}
@@ -3810,6 +3882,29 @@ class OmniSetupArgs(SetupArgs):
 
     _validate_condition_stream_encode = pydantic.model_validator(mode="after")(_validate_condition_stream_encode)
     _validate_fsdp_cpu_offload = pydantic.model_validator(mode="after")(_validate_fsdp_cpu_offload)
+    _validate_lora_overlay = pydantic.model_validator(mode="after")(_validate_lora_overlay)
+
+    def resolve_native_radar_mesh(
+        self, *, radar_requested: bool, world_size: int, experiment_module: str | None
+    ) -> Self:
+        """Reserve serial CFG on a causal radar checkpoint for future resident requests."""
+        auto_cfgp = self._auto_cfgp and self.cfgp_size > 1
+        if not self.experiment or not (
+            auto_cfgp or (radar_requested and (self.cfgp_size > 1 or self.use_torch_compile))
+        ):
+            return self
+        cfgp_size = _native_radar_cfgp_size(
+            self,
+            0 if auto_cfgp else self.cfgp_size,
+            use_torch_compile=radar_requested and self.use_torch_compile,
+            experiment_module=experiment_module,
+        )
+        if cfgp_size == 0 or cfgp_size == self.cfgp_size:
+            return self
+        cp_size = _latency_cp_size(world_size, cfgp_size) if self._auto_cp else self.cp_size
+        resolved = type(self).model_validate({**dict(self), "cp_size": cp_size, "cfgp_size": cfgp_size})
+        resolved._auto_cfgp, resolved._auto_cp = self._auto_cfgp, self._auto_cp
+        return resolved
 
 
 class OmniSetupOverrides(SetupOverrides):
@@ -3903,6 +3998,7 @@ class OmniSetupOverrides(SetupOverrides):
 
     _validate_condition_stream_encode = pydantic.model_validator(mode="after")(_validate_condition_stream_encode)
     _validate_fsdp_cpu_offload = pydantic.model_validator(mode="after")(_validate_fsdp_cpu_offload)
+    _validate_lora_overlay = pydantic.model_validator(mode="after")(_validate_lora_overlay)
 
     def _apply_sf_dmd_transfer_setup_contract(self) -> None:
         """Pin the SF-DMD Transfer runtime described by the exported student config.
@@ -4009,7 +4105,7 @@ class OmniSetupOverrides(SetupOverrides):
                 case "throughput":
                     self.cp_size = 1
                 case "latency":
-                    self.cp_size = max(1, min(DEFAULT_AUTO_CP_SIZE, world_size // self.cfgp_size))
+                    self.cp_size = _latency_cp_size(world_size, self.cfgp_size)
                 case _:
                     assert_never(self.parallelism_preset)
 
@@ -4034,7 +4130,13 @@ class OmniSetupOverrides(SetupOverrides):
 
     @override
     def build_setup(
-        self, world_size: int | None = None, local_world_size: int | None = None, device_memory_bytes: int | None = None
+        self,
+        world_size: int | None = None,
+        local_world_size: int | None = None,
+        device_memory_bytes: int | None = None,
+        *,
+        resolve_native_radar_mesh: bool = False,
+        experiment_module: str | None = None,
     ) -> OmniSetupArgs:
         self._build_setup()
         self._build_checkpoint(checkpoints=self.CHECKPOINTS)
@@ -4071,10 +4173,26 @@ class OmniSetupOverrides(SetupOverrides):
             ]
             serialized_value = str(value).lower() if isinstance(value, bool) else value
             self.experiment_overrides.append(f"{override_prefix}{serialized_value}")
+        if (
+            resolve_native_radar_mesh
+            and self.checkpoint_type == CheckpointType.DCP
+            and self.config_file_type == ConfigFileType.MODULE
+            and self.experiment
+            and (self.cfgp_size != 1 or self.use_torch_compile)
+        ):
+            self.cfgp_size = _native_radar_cfgp_size(
+                self,
+                self.cfgp_size,
+                use_torch_compile=self.use_torch_compile,
+                experiment_module=experiment_module,
+            )
+        auto_cfgp, auto_cp = self.cfgp_size == 0, self.cp_size == 0
         self._build_parallelism(
             world_size=world_size, local_world_size=local_world_size, device_memory_bytes=device_memory_bytes
         )
-        return self._build(OmniSetupArgs)
+        setup = self._build(OmniSetupArgs)
+        setup._auto_cfgp, setup._auto_cp = auto_cfgp, auto_cp
+        return setup
 
 
 def _get_dp_shard_size(

@@ -31,7 +31,7 @@ from cosmos_framework.configs.base.defaults.spatial_loss import SpatialLossConfi
 from cosmos_framework.configs.core import LazyDict
 from cosmos_framework.configs.core import instantiate as lazy_instantiate
 from cosmos_framework.configs.core.flags import DEVICE
-from cosmos_framework.configs.core.ownership import copy_owned_config
+from cosmos_framework.configs.core.ownership import copy_owned_config, optional_config_value
 from cosmos_framework.contracts.state import MemoryStatePort as MemoryState
 from cosmos_framework.data.generator.conditioning.batch_normalization import (
     normalize_vision_batch_inplace,
@@ -66,6 +66,10 @@ from cosmos_framework.data.sequence_packing.generator.training_template import (
     TrainingPackingTemplate,
     prepare_host_metadata,
 )
+from cosmos_framework.datasets.generator.multiview.wsm_spatial_config import (
+    WSM_GROUPS,
+    make_wsm_spatial_loss_config,
+)
 from cosmos_framework.generation.diffusion.solvers.fixed_step import FixedStepSampler
 from cosmos_framework.generation.diffusion.terminal_noise import (
     place_terminal_noise_mass,
@@ -98,6 +102,10 @@ from cosmos_framework.runtime.assembly import (
 )
 from cosmos_framework.runtime.device import arch_invariant_rand
 from cosmos_framework.runtime.logging import log
+from cosmos_framework.runtime.profiling.flops.omni_mot_inference import (
+    record_uncounted_work,
+    vae_component_guard,
+)
 from cosmos_framework.trainer.executor import Executor
 from cosmos_framework.trainer.pipelines.mot import (
     action_generation,
@@ -139,16 +147,14 @@ from cosmos_framework.trainer.pipelines.mot.ragged_interpolation import (
     ragged_frame_sigmas,
 )
 from cosmos_framework.trainer.pipelines.mot.sampling_batches import (
-    ShardGroup,
-    aligned_steps_for,
+    SamplingAlignment,
     batch_geometry,
     doubled_context,
-    pad_solver_calls,
     split_doubled,
 )
-from cosmos_framework.trainer.pipelines.mot.spatial_loss import build_spatial_loss_components
-from cosmos_framework.trainer.pipelines.mot.text_kv_reuse import (
-    all_group_ranks_allow as _all_group_ranks_allow,
+from cosmos_framework.trainer.pipelines.mot.spatial_loss import (
+    build_spatial_loss_components,
+    build_target_spatial_loss_components,
 )
 
 if TYPE_CHECKING:
@@ -415,16 +421,18 @@ class MoTPipelineExecutor(Executor):
 
     @property
     def inference_mode(self) -> bool:
-        """One mode decision for the configured recipe and published inference executor."""
+        """One mode decision for the configured recipe and published inference executor.
+
+        ``training_step`` reads this every step, and a training ``MoTExecutorConfig`` does not declare
+        ``enable_inference_mode`` (only ``InferenceExecutionConfig`` does), so both reads go through
+        :func:`optional_config_value`.
+        """
+        parallelism = optional_config_value(getattr(self.pipeline, "config", None), "parallelism", None)
         return bool(
-            getattr(
+            optional_config_value(
                 self.config,
                 "enable_inference_mode",
-                getattr(
-                    getattr(getattr(self.pipeline, "config", None), "parallelism", None),
-                    "enable_inference_mode",
-                    False,
-                ),
+                optional_config_value(parallelism, "enable_inference_mode", False),
             )
         )
 
@@ -535,6 +543,7 @@ class MoTPipelineExecutor(Executor):
         sound: Sequence[dict[str, Any] | None] | None = None,
         control: Sequence[Mapping[str, Any] | None] | None = None,
         multiview: Sequence[Mapping[str, Any] | None] | None = None,
+        sampling_calls_remaining: int = 1,
     ) -> list[torch.Tensor] | dict[str, list[torch.Tensor]]:
         """Return ``[1,C,T_latent,H_latent,W_latent]`` per prompt.
 
@@ -578,7 +587,7 @@ class MoTPipelineExecutor(Executor):
         every shard rank as soon as one rank's step is guided (a rank whose own
         step is unguided still returns its conditional velocity), and a rank
         whose solver walks fewer steps than a shard peer pads the difference
-        after its sampler run with discarded calls at its first timestep.
+        after its sampler run with discarded repeats of its last call.
         ``use_batched_cfg`` evaluates both guidance branches of a guided step as
         one forward of twice the items (conditional samples first) instead of
         two forwards; CFG parallelism takes precedence over it.
@@ -606,6 +615,9 @@ class MoTPipelineExecutor(Executor):
         encoded per camera (uint8 pixels normalized view by view), the items carry the rig's view ids, and per-view
         ``captions`` pack one caption per camera (``text_view_ids``) with the negative caption repeated per camera; without a
         ``control`` entry the sample is hint-less and its one vision item is the entry's camera-major ``target`` (G1).
+        ``sampling_calls_remaining`` is the number of sampling calls this request still makes, this one included (a
+        chunked Transfer request makes one per chunk); ranks that share forward collectives agree on it before any
+        forward (``SamplingAlignment.request``).
         """
         with self._sampling_scope(use_ema=use_ema):
             count = len(prompts)
@@ -642,7 +654,6 @@ class MoTPipelineExecutor(Executor):
             if isinstance(sampler, EDMSampler):
                 raise ValueError("Shared vision sampling currently requires the UniPC scheduler.")
             fixed_step = isinstance(sampler, FixedStepSampler)
-            fixed_step_config = sampler if fixed_step else None  # ``aligned_steps_for`` counts its ``t_list``
             if condition_frame_indexes_vision is None:
                 indexes = [[] if image is None else [0] for image in conditions]
             else:
@@ -718,9 +729,10 @@ class MoTPipelineExecutor(Executor):
                     raise ValueError(
                         "Shared temporal positions require the source and target to have the same latent frame count."
                     )
-                encoded = self.pipeline.video_tokenizer.encode(
-                    pixels.to(device=self.pipeline.device, dtype=torch.float32)[None]
-                )
+                with vae_component_guard("vae_encoder"):
+                    encoded = self.pipeline.video_tokenizer.encode(
+                        pixels.to(device=self.pipeline.device, dtype=torch.float32)[None]
+                    )
                 if encoded.shape != (
                     1,
                     self.pipeline.video_tokenizer.latent_ch,
@@ -807,9 +819,10 @@ class MoTPipelineExecutor(Executor):
                         # The original builds the batch by repeating the last conditioning frame.
                         pad = pixels[:, -1:].expand(-1, needed_pixels - pixels.shape[1], -1, -1)
                         pixels = torch.cat([pixels, pad], dim=1)
-                    encoded = self.pipeline.video_tokenizer.encode(
-                        pixels.to(device=self.pipeline.device, dtype=torch.float32)[None]
-                    )
+                    with vae_component_guard("vae_encoder"):
+                        encoded = self.pipeline.video_tokenizer.encode(
+                            pixels.to(device=self.pipeline.device, dtype=torch.float32)[None]
+                        )
                     if encoded.shape != (
                         1,
                         self.pipeline.video_tokenizer.latent_ch,
@@ -857,7 +870,6 @@ class MoTPipelineExecutor(Executor):
             parallel_dims = self.pipeline.parallel_dims
             distributed = parallel_dims is not None and torch.distributed.is_initialized()
             cfgp_group = parallel_dims.cfgp_mesh.get_group() if distributed and parallel_dims.cfgp_enabled else None
-            ep_group = parallel_dims.moe_mesh["ep"].get_group() if distributed and parallel_dims.ep_enabled else None
             if distributed:
                 for enabled, mesh in (
                     (parallel_dims.cp_enabled, parallel_dims.cp_mesh),
@@ -891,33 +903,50 @@ class MoTPipelineExecutor(Executor):
             # legacy omni_mot_model.py:4551-4595 (_action_inference_schedule) and :5210-5266: a model trained with
             # ``independent_action_schedule`` denoises its noisy action block on its own UniPC schedule (``shift_action``)
             # next to the vision schedule (the caller's ``shift``), and the network sees each block's own timestep.
-            # The original model keeps the FSDP shard group's collective sequence aligned with two
-            # reductions on the dp_shard group (ShardGroup); without a shard group both are the
-            # local values.
-            shard_group = ShardGroup.of(distributed, parallel_dims, self.pipeline.device)
-            # Agreed over the shard group before its first collective (the text K/V agreement below): the refusal
-            # depends on this replica's requests, so one replica refusing alone would stall the others.
-            component_schedule = self._agreed_independent_action_schedule(
-                specs, sound_specs, shift=shift, sampler=sampler, shard_group=shard_group
-            )
+            # Ranks that share forward collectives (the FSDP shard group; every rank under EP) run one forward sequence
+            # even when they hold different requests: see SamplingAlignment for its three agreements.
+            alignment = SamplingAlignment.of(parallel_dims, self.pipeline.device)
+            # The schedule can refuse this replica's request (e.g. a WAM request on an ``independent_action_schedule``
+            # checkpoint without ``shift_action``, while another replica runs forward dynamics). The refusal is agreed
+            # in the first agreement below, the same slot on every sampling entry, so a refusing rank never leaves a
+            # peer in the denoiser's collectives.
+            schedule_error: ValueError | None = None
+            component_schedule: ComponentSchedule | None = None
+            try:
+                component_schedule = self._independent_action_schedule(specs, sound_specs, shift=shift, sampler=sampler)
+            except ValueError as error:
+                schedule_error = error
             # Batched CFG evaluates both guidance branches of a guided step as one forward of twice
             # the items (conditional samples first) over doubled plans and data, as the original's
             # fast path did; CFG parallelism takes precedence (the original disabled it at setup).
             # D-T2-1: the original's Transfer entry never requested batched CFG and its fast path needed no
             # postprocess (omni_mot_model.py:4212-4216).
-            # Agreed over the shard group like the other per-request choices: ``auto`` decides per batch from its token
-            # count, so replicas that share an FSDP shard group can ask for different modes, and one replica running
-            # two forwards a step against another's one would misalign the group's collectives.
-            batched_cfg = _all_group_ranks_allow(
+            # Agreed over the alignment group: one doubled forward against two sequential forwards changes the count,
+            # and ``auto`` decides per batch from its token count, so replicas can ask for different modes.
+            # The CFG-parallel split runs one forward per guided step where an active control guidance runs two, so it
+            # is agreed too; without it, the pair runs both branches on each rank.
+            # The original's control-CFG postprocess (transfer.py:1157-1262): targets-only plans / data built once, the
+            # step rule and mix applied in velocity_fn; None without controls or at control_guidance == 1.0.
+            control_cfg = control_generation.control_guidance(controls)
+            schedule_allowed, batched_cfg, cfg_parallel = alignment.request(
+                schedule_error is None,
                 bool(use_batched_cfg) and cfgp_group is None and controls is None,
-                shard_group.group,
-                shard_group.device,
+                cfgp_group is not None and control_cfg is None,
+                calls=sampling_calls_remaining,
             )
+            if schedule_error is not None:
+                raise schedule_error
+            if not schedule_allowed:
+                raise ValueError(
+                    "The action schedule was refused on another rank that shares this request's forward collectives; "
+                    "refusing here too so those collectives stay aligned"
+                )
+            cfgp_group = cfgp_group if cfg_parallel else None
             if batched_cfg:
                 plans_doubled, data_doubled = doubled_context(plans, data)
                 tokens_doubled = cond_tokens + uncond_tokens
-            # Request-local text K/V reuse as the original: eligibility agreed over the shard group, then the
-            # CFG-parallel pair, then the EP group; one cache per guidance branch (a shared one under batched CFG), request-scoped.
+            # Request-local text K/V reuse as the original: eligibility agreed over the alignment group; one cache per
+            # guidance branch (a shared one under batched CFG), request-scoped.
             text_kv = text_kv_reuse.request_reuse(
                 self.pipeline,
                 plans,
@@ -926,9 +955,7 @@ class MoTPipelineExecutor(Executor):
                 uncond_tokens=uncond_tokens,
                 guidance=guidance,
                 batched_cfg=batched_cfg,
-                shard_group=shard_group.group,
-                cfgp_group=cfgp_group,
-                ep_group=ep_group,
+                alignment=alignment,
             )
             # Request-local packed-sequence templates as the original: built once per guidance branch from the same
             # plans / data (the doubled objects for the fused forward), installed for the solver run, their noisy tokens
@@ -943,9 +970,6 @@ class MoTPipelineExecutor(Executor):
                 batched_cfg=batched_cfg,
                 doubled=(plans_doubled, tokens_doubled, data_doubled) if batched_cfg else None,
             )
-            # The original's control-CFG postprocess (transfer.py:1157-1262): targets-only plans / data built once, the
-            # step rule and mix applied in velocity_fn; None without controls or at control_guidance == 1.0.
-            control_cfg = control_generation.control_guidance(controls)
             target_indexes = control_generation.target_item_indexes(items_per_sample) if control_cfg is not None else []
             plans_nc = control_generation.no_control_plans(plans) if control_cfg is not None else plans
             data_nc = (
@@ -1020,7 +1044,7 @@ class MoTPipelineExecutor(Executor):
                     request.wait()
                 return (own, peer_values) if first else (peer_values, own)
 
-            first_timestep: torch.Tensor | None = None
+            last_call: tuple[list[torch.Tensor], torch.Tensor, torch.Tensor | None] | None = None
             # RF-033-3: the original's diffusion-time cache (SeaCache, inference/optimization/diffusion_cache.py) is
             # told each registered solver step and the denoise pathways it will run before the step's forwards
             # (omni_mot_model.py:4312, :4395-4409, :4540-4542); unregistered calls -- the padding calls below --
@@ -1035,10 +1059,9 @@ class MoTPipelineExecutor(Executor):
             def velocity_fn(
                 noise: list[torch.Tensor], timestep: torch.Tensor, action_timestep: torch.Tensor | None = None
             ) -> list[torch.Tensor]:
-                nonlocal first_timestep
+                nonlocal last_call
                 torch.compiler.cudagraph_mark_step_begin()
-                if first_timestep is None:
-                    first_timestep = timestep  # [1,1], the schedule's first value; reused by the padding calls
+                last_call = (noise, timestep, action_timestep)  # repeated by the padding calls
                 # Timesteps are per sample in the packer, not per vision item.
                 timestep = timestep.repeat(count, 1)
                 # The action block's own timestep [1,1] under an independent action schedule (legacy velocity_fn's
@@ -1060,17 +1083,33 @@ class MoTPipelineExecutor(Executor):
                 needs_cfg = guidance != 1.0
                 if needs_cfg and guidance_interval is not None:
                     needs_cfg = guidance_interval[0] < timestep[0].item() < guidance_interval[1]
-                # Every shard rank issues a step's guided forwards as soon as one rank's step is
-                # guided, so the FSDP all-gather sequence stays aligned; a rank whose own step is
+                # Every aligned rank issues a step's guided forwards as soon as one rank's step is
+                # guided, so the forward collectives stay aligned; a rank whose own step is
                 # unguided still returns its conditional velocity, as the original did.
-                any_needs_cfg = shard_group.any(needs_cfg)
+                # transfer.py:1222-1231: an active control guidance refuses text guidance scale 0. Decided before the
+                # step's first forward and agreed with it, so every aligned rank refuses the step together.
+                step_refusal: ValueError | None = None
+                if control_cfg is not None and control_cfg.active(timestep):
+                    try:
+                        control_cfg.effective(guidance if needs_cfg else 1.0)
+                    except ValueError as error:
+                        step_refusal = error
+                any_needs_cfg = alignment.step(
+                    needs_cfg,
+                    len(control_cfg.cfg_branches(timestep)) if control_cfg is not None else 0,
+                    refused=step_refusal is not None,
+                )
+                if step_refusal is not None:
+                    raise step_refusal
+                if alignment.finished:
+                    return []  # every rank's solver has returned: this padding call runs no forward
                 if begin_cache_step is not None and cache_step_index is not None:
                     begin_cache_step(
                         cache_step_index,
                         any_needs_cfg,
                         batched_cfg=batched_cfg,
                         # omni_mot_model.py:4395-4409: no CFG-parallel pathway while a postprocess is present
-                        cfgp_rank=parallel_dims.cfgp_rank if cfgp_group is not None and control_cfg is None else None,
+                        cfgp_rank=parallel_dims.cfgp_rank if cfgp_group is not None else None,
                         cfg_branches=control_cfg.cfg_branches(timestep) if control_cfg is not None else (),
                     )
                 if control_cfg is not None:
@@ -1161,11 +1200,6 @@ class MoTPipelineExecutor(Executor):
                     ]
                 return predicted
 
-            # Every shard rank walks the shard group's maximum solver step count; the difference
-            # is padded after the sampler run with discarded calls (the original ran a second,
-            # discarded solver pass of that length).
-            aligned_steps = aligned_steps_for(num_steps, fixed_step_config)
-            extra = shard_group.max(aligned_steps) - aligned_steps
             options: dict[str, Any] = {"num_steps": num_steps, "shift": float(shift), "seed": list(seed)}
             if fixed_step:
                 # The fixed-step solver walks its configured t_list (num_steps and
@@ -1200,9 +1234,12 @@ class MoTPipelineExecutor(Executor):
                     results = sampler(velocity_fn, initial_noise, step_callback=_step_callback, **options)
                 assert isinstance(results, list)
                 cache_step_index = None  # the padding calls are not registered steps: they bypass caching
-                # Under an independent action schedule the padding calls give the action block the vision timestep;
-                # their velocities are discarded, so only the forward count (the FSDP collective sequence) matters.
-                pad_solver_calls(velocity_fn, results, first_timestep, extra)
+                # Until every aligned rank's solver has returned, repeat this rank's last velocity call and discard
+                # it: only the forward count (the collective sequence) matters.
+                if alignment.group is not None:
+                    assert last_call is not None, "the solver made no velocity call"
+                    padding_call = last_call
+                    alignment.pad(lambda: velocity_fn(*padding_call))
             # Return only generated items: with two items per sample the last one, the only
             # item with noised frames (the original's is_item_generated with an empty plan).
             generated = []
@@ -1215,45 +1252,6 @@ class MoTPipelineExecutor(Executor):
             if actions is not None:
                 result = action_generation.generation_result(generated, results, specs, actions)
             return sound_generation.generation_result(result, sound_states)
-
-    def _agreed_independent_action_schedule(
-        self,
-        specs: Sequence[action_generation.ActionStreamSpec] | None,
-        sound_specs: Sequence[Any] | None,
-        *,
-        shift: float,
-        sampler: UniPCSampler | FixedStepSampler,
-        shard_group: ShardGroup,
-    ) -> ComponentSchedule | None:
-        """:meth:`_independent_action_schedule`, with its refusal made collective-safe across the FSDP shard group.
-
-        Whether a request is refused depends on this replica's own batch (e.g. a WAM request on an
-        ``independent_action_schedule`` checkpoint without ``shift_action``, while another replica runs forward
-        dynamics), so the shard ranks agree on it before any shard collective: if any of them refuses, every one
-        raises instead of the others entering the denoiser's collectives alone. The agreement only runs for a model
-        trained with ``independent_action_schedule`` (training config, identical on every rank), the only case in
-        which this entry can refuse, so other models keep their collective sequence unchanged.
-        """
-        refusal: ValueError | None = None
-        schedule: ComponentSchedule | None = None
-        try:
-            schedule = self._independent_action_schedule(specs, sound_specs, shift=shift, sampler=sampler)
-        except ValueError as error:
-            refusal = error
-        rf_config = self.pipeline.config.rectified_flow_training_config
-        refused_anywhere = (
-            shard_group.any(refusal is not None)
-            if getattr(rf_config, "independent_action_schedule", False)
-            else refusal is not None
-        )
-        if refusal is not None:
-            raise refusal
-        if refused_anywhere:
-            raise ValueError(
-                "Independent action inference was refused on another FSDP shard rank of this request; "
-                "refusing here too so the shard group's collectives stay aligned"
-            )
-        return schedule
 
     def _independent_action_schedule(
         self,
@@ -1844,6 +1842,28 @@ class MoTPipelineExecutor(Executor):
 
         return minimum_packed_tokens
 
+    def _spatial_loss_config(self) -> SpatialLossConfig:
+        config = getattr(self.config, "spatial_loss", None)
+        if config is None:
+            raise ValueError("The batch carries spatial presence masks, but model.config.spatial_loss is unset.")
+        return config if isinstance(config, SpatialLossConfig) else SpatialLossConfig(**config)
+
+    def _target_spatial_components(
+        self, gen_data_clean: GenerationDataClean, presence: Sequence[torch.Tensor | None] | None
+    ) -> list[torch.Tensor | None]:
+        """``config.spatial_loss`` components for the final vision item of each sample with presence.
+
+        Unlike ``build_spatial_loss_components``, the items before the target may be any number of
+        references of other sizes (multi-reference generation); they stay unweighted.
+        """
+        return build_target_spatial_loss_components(
+            gen_data_clean.x0_tokens_vision,
+            gen_data_clean.num_vision_items_per_sample,
+            gen_data_clean.num_views_per_vision_item,
+            self._spatial_loss_config(),
+            presence,
+        )
+
     def _prepare_training_data(
         self,
         data_batch: dict[str, Any],
@@ -1916,7 +1936,7 @@ class MoTPipelineExecutor(Executor):
         # load structured captions, even when the model enables auxiliary losses.
         if auxiliary.roi_weighting_enabled and "caption_auxiliary" in data_batch:
             metadata = data_batch.get("caption_auxiliary")
-            if not isinstance(metadata, list) or not all(isinstance(value, str) for value in metadata):
+            if not isinstance(metadata, list) or not all(value is None or isinstance(value, str) for value in metadata):
                 raise ValueError("Caption auxiliary losses require one JSON metadata string per sample")
             memory_info["caption_auxiliary"] = metadata
         # The outer row follows the same context-parallel payload as its loss.
@@ -1931,18 +1951,45 @@ class MoTPipelineExecutor(Executor):
 
         data_resolutions = vision_data_resolutions(self.config, data_batch, gen_data_clean, sequence_plans)
 
-        spatial_config = getattr(self.config, "spatial_loss", None)
-        if spatial_config is not None:
-            if not isinstance(spatial_config, SpatialLossConfig):
-                spatial_config = SpatialLossConfig(**spatial_config)
-            if SPATIAL_PRESENCE_KEY in data_batch or not spatial_config.allow_unweighted_batches:
-                gen_data_clean.vision_spatial_components = build_spatial_loss_components(
-                    gen_data_clean.x0_tokens_vision,
-                    gen_data_clean.num_vision_items_per_sample,
-                    gen_data_clean.num_views_per_vision_item,
-                    spatial_config,
-                    data_batch.get(SPATIAL_PRESENCE_KEY),
-                )  # list[[G,T,H,W] or None]
+        if SPATIAL_PRESENCE_KEY in data_batch and "caption_auxiliary" not in data_batch:
+            spatial_config = self._spatial_loss_config()
+            gen_data_clean.vision_spatial_components = self._target_spatial_components(
+                gen_data_clean, data_batch[SPATIAL_PRESENCE_KEY]
+            )  # list[[G,T,H,W] or None]
+            memory_info["spatial_loss_group_names"] = tuple(spatial_config.group_names)
+        elif SPATIAL_PRESENCE_KEY in data_batch:
+            # Pool the native masks once on the CP owner, before broadcasting its latents and captions.
+            # Preserve explicitly configured WSM settings; fall back to default WSM weights when config.spatial_loss
+            # is unset or configures a different task's presence masks (e.g. face boxes).
+            configured = getattr(self.config, "spatial_loss", None)
+            if configured is not None and not isinstance(configured, SpatialLossConfig):
+                configured = SpatialLossConfig(**configured)
+            if configured is not None and tuple(configured.group_names) == WSM_GROUPS:
+                wsm_spatial_config = configured
+            else:
+                wsm_spatial_config = make_wsm_spatial_loss_config()
+                wsm_spatial_config.allow_unweighted_batches = True  # VET packs WSM with other transfer controls.
+            gen_data_clean.vision_spatial_components = build_spatial_loss_components(
+                gen_data_clean.x0_tokens_vision,
+                gen_data_clean.num_vision_items_per_sample,
+                gen_data_clean.num_views_per_vision_item,
+                wsm_spatial_config,
+                data_batch[SPATIAL_PRESENCE_KEY],
+            )  # list[[G,V*T,H,W] or None]
+            memory_info["spatial_loss_group_names"] = WSM_GROUPS
+        else:
+            spatial_config = getattr(self.config, "spatial_loss", None)
+            if spatial_config is not None:
+                if not isinstance(spatial_config, SpatialLossConfig):
+                    spatial_config = SpatialLossConfig(**spatial_config)
+                if not spatial_config.allow_unweighted_batches:
+                    gen_data_clean.vision_spatial_components = build_spatial_loss_components(
+                        gen_data_clean.x0_tokens_vision,
+                        gen_data_clean.num_vision_items_per_sample,
+                        gen_data_clean.num_views_per_vision_item,
+                        spatial_config,
+                        None,
+                    )
 
         # Training needs only the encoded latents after memory initialization.
         gen_data_clean.raw_state_vision = None
@@ -2100,6 +2147,21 @@ class MoTPipelineExecutor(Executor):
         self._cp_prepared_training_payload = None
 
     @property
+    def joint_attn_implementation(self) -> str | None:
+        return self.pipeline.config.joint_attn_implementation
+
+    @property
+    def releases_cp_raw_batch_after_preprocessing(self) -> bool:
+        """This executor's own ``release_cp_raw_batch_after_preprocessing``.
+
+        The field defaults to ``model.config.release_cp_raw_batch_after_preprocessing`` and may be overridden on its
+        own; the trainer follows this value, which :meth:`_release_raw_vision_after_tokenization` acts on. The trainer
+        reads it every CP step, so it reads only the declared field: a ``getattr`` default for an undeclared key of the
+        OmegaConf config (as :attr:`inference_mode` does) would keep the step's batch alive until garbage collection.
+        """
+        return bool(self.config.release_cp_raw_batch_after_preprocessing)
+
+    @property
     def supports_sample_only(self) -> bool:
         """Whether skipping the training step leaves the sampled model unchanged.
 
@@ -2240,7 +2302,9 @@ class MoTPipelineExecutor(Executor):
             text, plans, clean, memory, _, _ = local_training_data
             prepare_host_metadata(clean)
             # Alternate MoBA iterations can change their layout; retain live packing there.
-            if prepare_packing_template and not getattr(self.pipeline.config, "enable_moba", False):
+            # Only the interactive causal configs declare enable_moba; read it without an OmegaConf miss on every CP
+            # window (see optional_config_value).
+            if prepare_packing_template and not optional_config_value(self.pipeline.config, "enable_moba", False):
                 frames = (
                     max((item.shape[2] for item in clean.x0_tokens_vision), default=1)
                     if self.pipeline.config.causal_training_strategy == "diffusion_forcing"
@@ -2587,6 +2651,7 @@ class MoTPipelineExecutor(Executor):
             collect_row_stats="_outer_dataloader_row" in memory_info,
             roi_only_components=roi_only_components,
             unweighted_vision_metrics=caption_auxiliary_stats.get("caption_roi_loss_target_fraction", 0.0) > 0,
+            vision_spatial_group_names=memory_info.get("spatial_loss_group_names"),
         )
         losses_dict.update(
             {key: loss.new_tensor(value) for key, value in caption_auxiliary_stats.items()}
@@ -2767,6 +2832,7 @@ class MoTPipelineExecutor(Executor):
         unweighted_vision_metrics: bool = False,
         roi_only_components: bool = False,
         collect_row_stats: bool = False,
+        vision_spatial_group_names: tuple[str, ...] | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Compute flow matching loss and auxiliary load balancing losses.
 
@@ -2892,7 +2958,13 @@ class MoTPipelineExecutor(Executor):
                 if spatial_components is None and not spatial_config.allow_unweighted_batches:
                     raise ValueError("Spatial loss enabled but target-aligned spatial components are missing")
                 if spatial_components is not None and not roi_only_components:
-                    spatial_group_names = tuple(spatial_config.group_names)
+                    spatial_group_names = (
+                        tuple(vision_spatial_group_names)
+                        if vision_spatial_group_names is not None
+                        else tuple(spatial_config.group_names)
+                    )
+            elif spatial_components is not None and not roi_only_components and vision_spatial_group_names is not None:
+                spatial_group_names = tuple(vision_spatial_group_names)
             spatial_metrics: dict[str, torch.Tensor] = {}
             fm_loss_vision, fm_loss_vision_per_instance = compute_flow_matching_loss(
                 pred=out_net["preds_vision"],
@@ -4268,13 +4340,22 @@ class MoTPipelineExecutor(Executor):
         *,
         reuse_pack_templates: bool,
         has_velocity_postprocess: bool,
+        net: torch.nn.Module | None = None,
     ) -> bool:
         """Return rank-local eligibility for request-local text K/V reuse.
+
+        ``net`` is the network the request samples with, when the caller passed one to
+        ``generate_samples_from_batch``; the pipeline's own network otherwise. It is the network the
+        cache is then installed on, so its layers decide whether they can take cached text K/V.
 
         The caller must MIN-reduce this result over every participating FSDP
         and CFG-parallel group before installing the cache.
         """
         if has_velocity_postprocess or not reuse_pack_templates:
+            return False
+        # No decoder stack to inspect is not an opt-out: the installer turns reuse off for such a network itself.
+        layers = text_kv_reuse.decoder_layers(net or getattr(self.pipeline, "net", None))
+        if layers is not None and not text_kv_reuse.layers_support_text_kv_reuse(layers):
             return False
         # The cache was written for one sample per pack. Larger packs use per-sample text offsets
         # and varlen attention, which are opt-in until they are checked for equal results.
@@ -4286,6 +4367,13 @@ class MoTPipelineExecutor(Executor):
         # eligibility: caches stay rank-local. CP changes the attention layout
         # and remains excluded pending separate validation.
         if self.pipeline.parallel_dims is not None and self.pipeline.parallel_dims.cp_enabled:
+            return False
+        # CFG parallelism with a dense shard group (expert FSDP in inference implies one) is excluded: the CFG ranks run
+        # different branches, so a guidance change sends one branch to a cold text cache while its shard peers reuse a
+        # warm one, and only the cold ranks run the text-only modules (a separately sharded reasoner MLP, the
+        # understanding experts) and their weight gathers. Without a shard group no collective spans the two branches.
+        dims = self.pipeline.parallel_dims
+        if dims is not None and dims.cfgp_enabled and dims.dp_shard_enabled:
             return False
         # The ordinary pathway only: "multiview" runs different attention per layer, which this
         # cache has not been validated against, and "three_way" a different pack shape.
@@ -4349,6 +4437,7 @@ class MoTPipelineExecutor(Executor):
         uncond_tokens: list[list[int]],
         skip_text_tokens_for_cfg: bool,
         single_velocity_fn: Callable[[list[list[int]], bool], list[torch.Tensor]],
+        cfg_parallel: bool,
     ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         """Run classifier-free guidance, optionally in parallel via CFG parallelism.
 
@@ -4360,12 +4449,13 @@ class MoTPipelineExecutor(Executor):
             single_velocity_fn: Computes velocity for a given set of tokens.
                 Accepts ``(tokens, skip_text_tokens)`` and returns a list of
                 velocity tensors (one per sample).
+            cfg_parallel: Split the branches across the CFG-parallel pair (agreed over the alignment group).
 
         Returns:
             A tuple ``(cond_v, uncond_v)`` where each element is a list of
             velocity tensors (one per sample).
         """
-        if self.pipeline.parallel_dims is None or not self.pipeline.parallel_dims.cfgp_enabled:
+        if not cfg_parallel or self.pipeline.parallel_dims is None:
             return (
                 single_velocity_fn(cond_tokens, False),
                 single_velocity_fn(uncond_tokens, skip_text_tokens_for_cfg),
@@ -4615,6 +4705,7 @@ class MoTPipelineExecutor(Executor):
         upsample_repetition_penalty: float = 1.0,
         upsample_presence_penalty: float = 0.0,
         upsample_seed: int | None = None,
+        sampling_calls_remaining: int = 1,
         **kwargs,
     ) -> dict[str, list[torch.Tensor]]:
         """
@@ -4705,6 +4796,9 @@ class MoTPipelineExecutor(Executor):
                 generator, so the value has no effect in that case.
                 NOTE: distinct from the per-sample ``seed`` argument
                 above, which seeds the diffusion noise.
+            sampling_calls_remaining (int): Sampling calls this request still makes, this one included (a chunked
+                Transfer request makes one per chunk). Ranks that share forward collectives agree on it before any
+                forward; see ``SamplingAlignment.request``.
 
         Returns:
             Dict with keys:
@@ -4778,6 +4872,10 @@ class MoTPipelineExecutor(Executor):
                 upsample_presence_penalty=upsample_presence_penalty,
                 upsample_seed=upsample_seed,
             )
+            if upsample_task is not None:
+                record_uncounted_work(
+                    "prompt_upsampler", "the prompt upsampler (a text generation) has no FLOP estimator"
+                )
 
             # Prepare all data (initial noise as list of flattened tensors per sample)
             (
@@ -4836,59 +4934,58 @@ class MoTPipelineExecutor(Executor):
                     gen_data_clean=gen_data_clean,
                 )
 
-            # In throughput-preset inference, each FSDP rank can hold a different
-            # sample. Resolve the shard group before selecting the fast path so a
-            # rank-local postprocess/packing difference cannot make peers issue a
-            # different number of model forwards and deadlock collectives.
-            if (
-                self.pipeline.parallel_dims is not None
-                and self.pipeline.parallel_dims.dp_shard_mesh is not None
-                and torch.distributed.is_initialized()
-                and self.pipeline.parallel_dims.dp_shard_mesh.size() > 1
-            ):
-                _dp_shard_group = self.pipeline.parallel_dims.dp_shard_mesh.get_group()
-                _align_device = self.pipeline.tensor_kwargs["device"]
-            else:
-                _dp_shard_group = None
-                _align_device = None
+            # In throughput-preset inference, ranks that share forward collectives can hold
+            # different samples. Resolve their alignment group before selecting the fast path so
+            # a rank-local postprocess/packing difference cannot make peers issue a different
+            # number of model forwards and deadlock collectives (see ``SamplingAlignment``).
+            alignment = SamplingAlignment.of(self.pipeline.parallel_dims, self.pipeline.tensor_kwargs["device"])
 
-            if (
-                self.pipeline.parallel_dims is not None
-                and self.pipeline.parallel_dims.cfgp_enabled
-                and self.pipeline.parallel_dims.cfgp_mesh is not None
-                and torch.distributed.is_initialized()
-                and self.pipeline.parallel_dims.cfgp_mesh.size() > 1
-            ):
-                _cfgp_group = self.pipeline.parallel_dims.cfgp_mesh.get_group()
-                _align_device = self.pipeline.tensor_kwargs["device"]
-            else:
-                _cfgp_group = None
-
-            # With EP, every rank's forwards depend on every other's: the MoE mesh
-            # (expert FSDP x EP) spans the job, EP groups (its rows) exchange tokens and
-            # expert-FSDP groups (its columns) gather expert weights, so rows and columns
-            # connect all ranks. Agreeing over each group in turn is not enough where they
-            # overlap without nesting (e.g. dp_shard 3, ep 4) or where only expert FSDP
-            # links two ranks, so the schedule is agreed over every rank at once.
-            if (
-                self.pipeline.parallel_dims is not None
-                and self.pipeline.parallel_dims.ep_enabled
-                and torch.distributed.is_initialized()
-            ):
-                _moe_group = torch.distributed.group.WORLD
-                _align_device = self.pipeline.tensor_kwargs["device"]
-            else:
-                _moe_group = None
+            # The sampler and the opt-in RGB/action schedule are resolved before the first agreement: the schedule can
+            # refuse this replica's request (e.g. noisy actions under a fixed-step sampler), and that refusal is agreed
+            # in the same slot as on every other sampling entry, so a refusing rank never leaves a peer in the denoiser.
+            sampler = sampler or self.sampler
+            scheduler_type = self.pipeline.config.rectified_flow_inference_config.scheduler_type
+            if isinstance(sampler, FixedStepSampler):
+                num_steps = len(sampler.t_list) - 1
+                shift = 0.0
+            schedule_error: ValueError | None = None
+            component_schedule = None
+            try:
+                shift, component_schedule = self._action_inference_schedule(
+                    data_batch=data_batch,
+                    gen_data_clean=gen_data_clean,
+                    sequence_plans=sequence_plans,
+                    initial_noise=initial_noise,
+                    has_noisy_actions=has_noisy_actions,
+                    shift=shift,
+                    explicit_vision_shift=explicit_vision_shift,
+                    action_shift=action_shift,
+                    scheduler_type=scheduler_type,
+                    sampler=sampler,
+                    velocity_postprocess=velocity_postprocess,
+                )
+            except ValueError as error:
+                schedule_error = error
 
             # Static eligibility for the fused cond+uncond fast path (velocity_fn also
             # requires ``_any_needs_guidance_path`` per step). Keep pack / text-KV alloc in
             # sync with this predicate so we do not build unused 2N resources.
-            batched_cfg_fast_path = _all_group_ranks_allow(
+            # The CFG-parallel split runs one forward per guided step where the postprocess path runs two, so it is
+            # agreed too.
+            cfgp_on = self.pipeline.parallel_dims is not None and self.pipeline.parallel_dims.cfgp_enabled
+            schedule_allowed, batched_cfg_fast_path, cfg_parallel = alignment.request(
+                schedule_error is None,
                 use_batched_cfg and velocity_postprocess is None and not skip_text_tokens_for_cfg,
-                _dp_shard_group,
-                _align_device,
+                cfgp_on and velocity_postprocess is None,
+                calls=sampling_calls_remaining,
             )
-            batched_cfg_fast_path = _all_group_ranks_allow(batched_cfg_fast_path, _moe_group, _align_device)
+            if schedule_error is not None:
+                raise schedule_error
+            if not schedule_allowed:
+                raise ValueError(
+                    "The action schedule was refused on another rank that shares this request's forward "
+                    "collectives; refusing here too so those collectives stay aligned"
+                )
 
             reuse_pack_templates = self._can_reuse_inference_pack_templates(sequence_plans, gen_data_clean)
             cond_packed_sequence_template: PackedSequence | None = None
@@ -4935,68 +5032,20 @@ class MoTPipelineExecutor(Executor):
                 batched_packed_sequence_template.to_cuda()
 
             # Create a velocity function for a single sample (for use with self.sampler).
-            # FSDP collective-sequence alignment (throughput-preset inference).
-            #
-            # In throughput-preset inference each rank holds a different sample,
-            # and different samples can diverge on (a) whether text CFG or a
-            # velocity postprocess hook requires additional forwards, (b) whether
-            # the fused batched path is locally eligible, and (c) ``num_steps``.
-            # Any divergence makes the FSDP allgather sequence misalign across
-            # ranks, deadlocking NCCL at the 30-min watchdog timeout.
-            #
-            # With EP, every rank needs the same alignment: MoE dispatch and combine
-            # run over EP groups, expert weights are gathered over expert-FSDP groups,
-            # and together these connect every rank (see ``_moe_group``). Each alignment
-            # below reduces over the shard group, then, with EP, over every rank.
-            #
-            # We align in three places:
-            #   1. Before velocity_fn: MIN-reduce fused-path eligibility so every
-            #      rank agrees on batched versus sequential CFG.
-            #   2. Inside velocity_fn (per call): all_gather text-CFG flags and
-            #      postprocess counts to detect any guidance need and reject mismatched counts;
-            #      every rank then performs the same forward sequence.
-            #      Ranks whose local decision was "no CFG" return
-            #      ``cond_v`` directly — bit-identical to the original no-CFG path.
-            #   3. Around the sampler call: all_reduce the local num_steps;
-            #      ranks with local < max issue a dummy sampler call with the
-            #      remaining steps to pad the FSDP allgather stream. The
-            #      dummy call's output is discarded; ``latents`` is never
-            #      re-bound.
-            #
-            # Guidance-path alignment is scoped to the FSDP shard group (the only
-            # process group whose model-forward sequence is at risk). Text-KV
-            # eligibility must additionally agree across CFG-parallel peers before
-            # either peer installs the request-local attention dispatch, and across
-            # EP peers: a cached rank skips the understanding tower's MoE layers, so
-            # their EP dispatch and combine too, and an EP group can span several
-            # shard groups (e.g. dp_shard 2, ep 4). With EP this agrees over every
-            # rank (``_moe_group``), since agreeing over each group in turn can leave
-            # peers that share only some groups disagreeing. Expert FSDP is unaffected:
-            # the experts are gathered with their block whether or not that tower runs.
+            # Text-KV eligibility must agree across every aligned rank before any of them installs
+            # the request-local attention dispatch: a cached rank skips the understanding tower's
+            # forwards, so their FSDP all-gathers and, under EP, their MoE dispatch and combine too.
             reuse_text_kv = self._can_reuse_inference_text_kv(
                 sequence_plans,
                 gen_data_clean,
                 reuse_pack_templates=reuse_pack_templates,
                 has_velocity_postprocess=velocity_postprocess is not None,
+                net=net,
             )
-            reuse_text_kv = _all_group_ranks_allow(
-                reuse_text_kv,
-                _dp_shard_group,
-                _align_device,
-            )
-            reuse_text_kv = _all_group_ranks_allow(
-                reuse_text_kv,
-                _cfgp_group,
-                _align_device,
-            )
-            reuse_text_kv = _all_group_ranks_allow(
-                reuse_text_kv,
-                _moe_group,
-                _align_device,
-            )
+            (reuse_text_kv,) = alignment.all_allow(reuse_text_kv)
             prefill_text_kv = getattr(self.pipeline, "_prefill_text_kv", False)
             if prefill_text_kv:
-                if not reuse_text_kv or _dp_shard_group is not None or _cfgp_group is not None:
+                if not reuse_text_kv or alignment.group is not None:
                     raise ValueError("Text K/V prefill requires single-GPU two-way text-KV eligible inference")
                 if self.pipeline.config.compile.use_cuda_graphs:
                     raise ValueError("Text K/V prefill requires CUDA graphs to be disabled")
@@ -5043,6 +5092,10 @@ class MoTPipelineExecutor(Executor):
                     else None
                 )
 
+                last_call: tuple[list[torch.Tensor], torch.Tensor, torch.Tensor | None, torch.Tensor | None] | None = (
+                    None
+                )
+
                 def velocity_fn(
                     noise_x: list[torch.Tensor],
                     timestep: torch.Tensor,
@@ -5051,7 +5104,9 @@ class MoTPipelineExecutor(Executor):
                 ) -> list[torch.Tensor]:
                     # len(noise_x) == B, noise_x[i] is shape (D)
                     # timestep is shape (B, 1)
+                    nonlocal last_call
                     torch.compiler.cudagraph_mark_step_begin()
+                    last_call = (noise_x, timestep, action_timestep, radar_timestep)  # repeated by the padding calls
 
                     assert timestep.ndim == 2, f"timestep must be 2D, got {timestep.shape}"
                     assert timestep.shape == (1, 1), f"timestep must be (1, 1), got {timestep.shape}"
@@ -5104,34 +5159,28 @@ class MoTPipelineExecutor(Executor):
                         t_lo, t_hi = guidance_interval
                         needs_text_cfg = t_lo < timestep[0].item() < t_hi
 
-                    # FSDP alignment: if ANY rank in the shard group needs a second
-                    # forward for text CFG, every rank
-                    # must issue two sequential forwards (or one globally eligible
-                    # batched forward) so the allgather sequence stays aligned.
+                    # Alignment: if ANY aligned rank needs a second forward for text CFG, every rank
+                    # must issue two sequential forwards (or one globally eligible batched forward) so
+                    # the forward collectives stay aligned.
                     # Postprocessors declare extra branches; the sampler owns cache bookkeeping.
                     cfg_branches: tuple[str, ...] = ()
+                    step_refusal: ValueError | None = None
                     if isinstance(velocity_postprocess, VelocityPostprocess):
                         cfg_branches = velocity_postprocess.cfg_branches(timestep)
-                    _any_needs_guidance_path = _any_dp_shard_rank_needs_guidance_path(
-                        needs_text_cfg,
-                        _dp_shard_group,
-                        _align_device,
-                        num_postprocess_forwards=len(cfg_branches),
+                        if velocity_postprocess.check is not None:
+                            try:
+                                velocity_postprocess.check(timestep, guidance if needs_text_cfg else 1.0)
+                            except ValueError as error:
+                                step_refusal = error
+                    _any_needs_guidance_path = alignment.step(
+                        needs_text_cfg, len(cfg_branches), refused=step_refusal is not None
                     )
-                    _any_needs_guidance_path = _any_dp_shard_rank_needs_guidance_path(
-                        _any_needs_guidance_path,
-                        _moe_group,
-                        _align_device,
-                        num_postprocess_forwards=len(cfg_branches),
-                    )
+                    if step_refusal is not None:
+                        raise step_refusal
+                    if alignment.finished:
+                        return noise_x  # every rank's sampler has returned: this padding call runs no forward
                     if diffusion_cache is not None and cache_step_index is not None:
-                        cfgp_rank = (
-                            self.pipeline.parallel_dims.cfgp_rank
-                            if velocity_postprocess is None
-                            and self.pipeline.parallel_dims is not None
-                            and self.pipeline.parallel_dims.cfgp_enabled
-                            else None
-                        )
+                        cfgp_rank = self.pipeline.parallel_dims.cfgp_rank if cfg_parallel else None
                         pathways = _velocity_pathways(
                             _any_needs_guidance_path,
                             cfg_branches=cfg_branches,
@@ -5204,6 +5253,7 @@ class MoTPipelineExecutor(Executor):
                             uncond_tokens=uncond_tokens,
                             skip_text_tokens_for_cfg=skip_text_tokens_for_cfg,
                             single_velocity_fn=_single_velocity_fn,
+                            cfg_parallel=cfg_parallel,
                         )
                         if not needs_text_cfg:
                             # Peers needed CFG so we ran the uncond forward to keep
@@ -5242,59 +5292,13 @@ class MoTPipelineExecutor(Executor):
 
                     return v_pred
 
-                # Run sampler for all samples at once.
-                sampler = sampler or self.sampler
-                scheduler_type = self.pipeline.config.rectified_flow_inference_config.scheduler_type
-                if isinstance(sampler, FixedStepSampler):
-                    num_steps = len(sampler.t_list) - 1
-                    shift = 0.0
-
-                # FSDP collective-sequence alignment (sampler outer loop). See the
-                # large block above the velocity_fn definition for the full
-                # rationale. all_reduce on the local num_steps so every rank knows
-                # the max; below, ranks with local < max issue a dummy sampler call
-                # to pad their FSDP allgather sequence (and their EP all-to-alls).
-                # The min comes back in the same reduction (as the max of -num_steps).
-                _steps_range = [num_steps, -num_steps]
-                for _align_group in (_dp_shard_group, _moe_group):
-                    if _align_group is not None:
-                        _local_steps_t = torch.tensor(_steps_range, device=_align_device, dtype=torch.int32)  # [2]
-                        torch.distributed.all_reduce(
-                            _local_steps_t, op=torch.distributed.ReduceOp.MAX, group=_align_group
-                        )
-                        _steps_range = _local_steps_t.tolist()
-                _max_num_steps, _min_num_steps = _steps_range[0], -_steps_range[1]
-                if isinstance(sampler, FixedStepSampler) and _min_num_steps != _max_num_steps:
-                    # Its steps come from ``t_list`` and it ignores ``num_steps``, so a padding call
-                    # would rerun the whole schedule. Every aligned rank sees the same range and
-                    # raises here, before any of them enters the sampler.
-                    raise ValueError(
-                        "FixedStepSampler cannot pad its schedule, but ranks that share forward collectives "
-                        f"have from {_min_num_steps} to {_max_num_steps} sampling steps. "
-                        "Give every rank the same t_list."
-                    )
-                _extra_num_steps = _max_num_steps - num_steps
-
+                # Run sampler for all samples at once (sampler and schedule resolved before the first agreement).
                 fixed_step_sampler_kwargs = {}
                 if isinstance(sampler, FixedStepSampler):
                     fixed_step_sampler_kwargs = {
                         "condition_reference": condition_reference,
                         "condition_mask": condition_mask,
                     }
-
-                shift, component_schedule = self._action_inference_schedule(
-                    data_batch=data_batch,
-                    gen_data_clean=gen_data_clean,
-                    sequence_plans=sequence_plans,
-                    initial_noise=initial_noise,
-                    has_noisy_actions=has_noisy_actions,
-                    shift=shift,
-                    explicit_vision_shift=explicit_vision_shift,
-                    action_shift=action_shift,
-                    scheduler_type=scheduler_type,
-                    sampler=sampler,
-                    velocity_postprocess=velocity_postprocess,
-                )
 
                 # Component roles bind the sampler's per-component timesteps to velocity_fn's arguments.
                 component_roles: tuple[str, ...] = ("main", "action")
@@ -5393,23 +5397,6 @@ class MoTPipelineExecutor(Executor):
                 try:
                     if isinstance(sampler, FixedStepSampler) or scheduler_type == "unipc":
                         latents = _sample_latents(initial_noise, num_steps, _step_callback)  # B x [N_i]
-                        if _extra_num_steps > 0:
-                            # Unregistered padding calls bypass caching on every shard rank.
-                            cache_step_index = None
-                            # Dummy sampler call to issue (_extra_num_steps × per-step)
-                            # FSDP allgathers; output discarded so `latents` keeps the
-                            # real result captured above. Slow ranks have _extra_num_steps==0
-                            # here, but they're issuing the SAME number of in-sampler
-                            # collectives via their longer real call.
-                            log.debug(
-                                f"FSDP alignment: dummy sampler run with {_extra_num_steps} "
-                                f"extra steps (local={num_steps}, max={_max_num_steps})"
-                            )
-                            if _mixed_precision_runtime is not None:
-                                # Deterministic cheap padding: the FSDP-alignment dummy
-                                # call must not inherit the last real step's W8A16.
-                                _mixed_precision_runtime.set_base_precision()
-                            _ = _sample_latents(latents, _extra_num_steps)  # B x [N_i]
                     else:
                         # EDM Sampler
                         chunk_sizes = [_x.shape[0] for _x in initial_noise]
@@ -5439,48 +5426,20 @@ class MoTPipelineExecutor(Executor):
                             solver_option="2ab",
                             step_callback=_step_callback,
                         )
-                        if _extra_num_steps > 0:
-                            # Unregistered padding calls bypass caching on every shard rank.
-                            cache_step_index = None
-                            # Pad the FSDP allgather sequence with ``_extra_num_steps``
-                            # direct ``x0_fn`` calls instead of a second EDM sampler
-                            # run. Avoids two EDM-specific footguns:
-                            #   (1) ``EDMSampler._forward_impl`` always runs an extra
-                            #       ``sample_clean`` denoiser forward (see
-                            #       ``cosmos_framework/model/vfm/diffusion/samplers/edm.py``).
-                            #       A nested sampler call would add one too many
-                            #       forwards on fast ranks, since the slow rank's
-                            #       single call also pays the ``sample_clean`` cost.
-                            #   (2) ``get_rev_ts(..., num_steps=0)`` divides by zero,
-                            #       producing NaN sigmas. The fix's ``extra==1`` edge
-                            #       case would need num_steps=0 to balance the count.
-                            # Direct ``x0_fn`` calls bypass both: each call routes
-                            # through the same ``velocity_fn`` closure (so the
-                            # per-call CFG all_gather still aligns ranks), issues
-                            # exactly one model forward, and discards its return.
-                            # ``latents`` is the catted single tensor at this point;
-                            # the dummy sigma value is irrelevant for collective
-                            # alignment because the model's allgather sequence is
-                            # determined by tensor shapes, not sigma.
-                            log.debug(
-                                f"FSDP alignment: padding {_extra_num_steps} dummy x0_fn calls "
-                                f"(local={num_steps}, max={_max_num_steps})"
-                            )
-                            if _mixed_precision_runtime is not None:
-                                # Deterministic cheap padding: the FSDP-alignment dummy
-                                # call must not inherit the last real step's W8A16.
-                                _mixed_precision_runtime.set_base_precision()
-                            # ``x0_fn`` expects a sigma in the RF domain (the real EDM
-                            # loop converts raw sigmas via ``sigmas_L / (1 + sigmas_L)``
-                            # at edm.py:174, landing them in ``(0, 1)``). Mirror that
-                            # transform here so the dummy call's timestep stays in the
-                            # same numerical domain as a real sampler step. The exact
-                            # value doesn't matter for collective alignment, only the
-                            # domain.
-                            _dummy_sigma = latents.new_tensor(sigma_max / (1.0 + sigma_max))
-                            for _ in range(_extra_num_steps):
-                                _ = x0_fn(latents, _dummy_sigma)
                         latents = list(torch.split(latents, chunk_sizes, dim=0))
+                    if alignment.group is not None:
+                        # Until every aligned rank's sampler has returned, repeat this rank's last velocity
+                        # call and discard it: only the forward count (the collective sequence) matters, so
+                        # any sampler and step count pads alike. Padding calls are unregistered steps and
+                        # bypass caching.
+                        cache_step_index = None
+                        if _mixed_precision_runtime is not None:
+                            # Deterministic cheap padding: the alignment calls must not inherit the last
+                            # real step's W8A16.
+                            _mixed_precision_runtime.set_base_precision()
+                        assert last_call is not None, "the sampler made no velocity call"
+                        padding_call = last_call
+                        alignment.pad(lambda: velocity_fn(*padding_call))
                 finally:
                     if _mixed_precision_runtime is not None:
                         _mixed_precision_runtime.reset()
@@ -5618,37 +5577,6 @@ _LIDAR_NOISE_DOMAIN_TAG: int = 0x4C494441
 # "RADR" in ASCII: separates joint radar noise from RGB under radar_independent_inference_noise.
 # Changing this value changes all joint radar inference noise.
 _RADAR_NOISE_DOMAIN_TAG: int = 0x52414452
-
-
-def _any_dp_shard_rank_needs_guidance_path(
-    local_needs_guidance_path: bool,
-    dp_shard_group: torch.distributed.ProcessGroup | None,
-    device: torch.device | str | None,
-    num_postprocess_forwards: int = 0,
-) -> bool:
-    """Enter guidance together and reject mismatched extra forwards before any branch runs."""
-    if dp_shard_group is None:
-        return local_needs_guidance_path
-    # Gather guidance flags and forward counts so every shard checks the same schedules.
-    schedule = torch.tensor(
-        [int(local_needs_guidance_path), num_postprocess_forwards],
-        device=device,
-        dtype=torch.int32,
-    )  # [2]
-    gathered = [
-        torch.empty_like(schedule) for _ in range(torch.distributed.get_world_size(dp_shard_group))
-    ]  # list[[2]]
-    torch.distributed.all_gather(gathered, schedule, group=dp_shard_group)  # list[[2]]
-    schedules = [rank_schedule.tolist() for rank_schedule in gathered]
-    forward_counts = [count for _, count in schedules]
-    if len(set(forward_counts)) != 1:
-        raise ValueError(
-            "Ranks of one FSDP shard or EP group have different control-guidance branch schedules: "
-            f"postprocess forward counts by rank are {forward_counts}. "
-            "Use matching control-guidance activation schedules within each dp_shard and EP group "
-            "or place these samples in independent groups."
-        )
-    return any(needs_guidance for needs_guidance, _ in schedules)
 
 
 def _broadcast_seed(seed: list[int], group: dist.ProcessGroup, rank: int) -> list[int]:

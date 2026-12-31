@@ -69,10 +69,76 @@ def test_single_turn_recipe_writes_the_proxy_and_engine_config(tmp_path: Path, m
 
 @pytest.mark.L0
 @pytest.mark.CPU
+def test_single_turn_r3_defaults_and_checkpoint_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from cosmos_framework.posttrain.config.grpo_serving import SingleTurnService
+    from cosmos_framework.posttrain.config.rl import GRPORolloutConfig
+    from cosmos_framework.posttrain.tests.helpers.agent_run_dir import agent_run_dir
+
+    monkeypatch.setenv("POSTTRAIN_CONTAINER_IMAGE", "registry.example/posttrain/core@sha256:" + "a" * 64)
+    template = tmp_path / "service.json"
+    recipe = GRPORolloutConfig(name_or_path=str(tmp_path), service_config=str(template))
+    off = dict(r3_snapshot_target_group_only=False, r3_skip_decode_snapshot=False, engine_core_numa_affinity=False)
+    automatic = dict(off, r3_snapshot_target_group_only=True, r3_skip_decode_snapshot=True)
+    saved = dict(off, r3_skip_decode_snapshot=True, engine_core_numa_affinity=True)
+
+    def resolve(settings: dict, trainer: dict | None = None) -> SingleTurnService:
+        template.write_text(json.dumps({"runtime": settings}))
+        return SingleTurnService.resolve(
+            recipe,
+            replicas=1,
+            offload_cycle=False,
+            out_dir=str(root),
+            record_routed_experts=True,
+            resume_trainer=trainer,
+        )
+
+    with agent_run_dir() as root:
+        fresh = resolve({})
+        assert fresh.r3_checkpoint_settings(snapshot_supported=True) == automatic
+        assert fresh.r3_checkpoint_settings(snapshot_supported=False) == off
+        assert resolve(off).r3_checkpoint_settings(snapshot_supported=True) == off
+        assert resolve({}, {}).r3_checkpoint_settings(snapshot_supported=True) == off
+        assert resolve({"r3_skip_decode_snapshot": True}, {}).r3_checkpoint_settings(snapshot_supported=True) == dict(
+            off, r3_skip_decode_snapshot=True
+        )
+        restored = resolve({}, {"single_turn_r3": saved})
+        wire = json.loads(restored.path.read_text())["runtime"]
+        assert {name: wire[name] for name in saved} == saved
+        assert restored.r3_checkpoint_settings(snapshot_supported=True) == saved
+        with pytest.raises(ValueError, match="require the vLLM R3 snapshot patch"):
+            restored.r3_checkpoint_settings(snapshot_supported=False)
+        for key in saved:
+            with pytest.raises(ValueError, match=key):
+                resolve({key: not saved[key]}, {"single_turn_r3": saved})
+        for invalid in (None, {}, dict(saved, r3_skip_decode_snapshot=1)):
+            with pytest.raises(ValueError, match="Invalid saved R3 scheduler settings"):
+                resolve({}, {"single_turn_r3": invalid})
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_single_turn_service_refuses_controller_owned_routing(tmp_path: Path) -> None:
+    from cosmos_framework.posttrain.config.grpo_serving import SingleTurnService
+    from cosmos_framework.posttrain.config.rl import GRPORolloutConfig
+    from cosmos_framework.posttrain.tests.helpers.agent_run_dir import agent_run_dir
+
+    template = tmp_path / "service.json"
+    recipe = GRPORolloutConfig(name_or_path=str(tmp_path), service_config=str(template))
+    with agent_run_dir() as root:
+        for key in ("multi_turn_session_routing", "multi_turn_eval_session_routing"):
+            template.write_text(json.dumps({"proxy": {key: "consistent_hash"}}))
+            with pytest.raises(ValueError, match=key):
+                SingleTurnService.resolve(recipe, replicas=1, offload_cycle=False, out_dir=str(root))
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
 def test_single_turn_recipe_forwards_the_speculative_config_to_the_served_engine(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from cosmos_framework.posttrain.config.grpo_serving import SingleTurnService
+    from cosmos_framework.posttrain.config.speculative import uses_block_verification
+    from cosmos_framework.posttrain.roles.rollout.serving.config import speculative_config_argument
     from cosmos_framework.posttrain.tests.helpers.agent_run_dir import agent_run_dir
 
     monkeypatch.setenv("POSTTRAIN_CONTAINER_IMAGE", "registry.example/posttrain/core@sha256:" + "a" * 64)
@@ -92,6 +158,23 @@ def test_single_turn_recipe_forwards_the_speculative_config_to_the_served_engine
     arguments = list(service.runtime.engine_arguments)
     assert json.loads(arguments[arguments.index("--speculative-config") + 1]) == speculative
     assert service.runtime.sleep_level == 1
+
+    # Resolve aliases in input order before serializing the recipe for vLLM.
+    for aliases, expected in (
+        ({"rejection_sample_method": "block"}, True),
+        ({"rejection-sample-method": "block"}, True),
+        ({"rejection-sample-method": "standard"}, False),
+        ({"rejection_sample_method": "standard", "rejection-sample-method": "block"}, True),
+        ({"rejection-sample-method": "block", "rejection_sample_method": "standard"}, False),
+    ):
+        rollout = RolloutConfig(name_or_path=str(tmp_path), speculative_config={**speculative, **aliases})
+        with agent_run_dir() as root:
+            service = SingleTurnService.resolve(rollout, replicas=1, offload_cycle=True, out_dir=str(root))
+        forwarded = speculative_config_argument(service.runtime.engine_arguments)
+        assert forwarded is not None
+        assert forwarded == {**speculative, "rejection_sample_method": "block" if expected else "standard"}
+        assert uses_block_verification(rollout.speculative_config) is expected
+        assert uses_block_verification(forwarded) is expected
 
 
 @pytest.mark.L0
@@ -214,6 +297,9 @@ def test_served_grpo_refuses_template_adaptive_verification_that_the_typed_check
     config = SimpleNamespace(algorithm="grpo", grid=SimpleNamespace(backend="ray", gpu_placement="separate"))
     with pytest.raises(ValueError, match="configure speculative decoding with rollout.speculative_config"):
         validate_served_grpo(config, rollout, GRPOConfig(routing_replay="rollout"))
+    template.write_text(json.dumps({"runtime": {"engine_arguments": ["--config", "vllm.yaml"]}}))
+    with pytest.raises(ValueError, match="--config"):
+        validate_served_grpo(config, rollout, GRPOConfig(routing_replay="rollout"))
     # Other engine arguments, including one that shares the --spec prefix, still pass through.
     template.write_text(json.dumps({"runtime": {"engine_arguments": ["--specialize-active-lora"]}}))
     with agent_run_dir() as root:
@@ -286,6 +372,97 @@ def test_served_grpo_refuses_adaptive_verification_with_rollout_routing_replay(
     config = SimpleNamespace(algorithm="grpo", grid=SimpleNamespace(backend="ray", gpu_placement="separate"))
     with pytest.raises(ValueError, match="cannot run with rl.routing_replay=rollout"):
         validate_served_grpo(config, rollout, GRPOConfig(routing_replay="rollout"))
+    # A later hyphenated field overrides the earlier spelling in EngineArgs.
+    override = "on" if adaptive is True else adaptive
+    rollout = RolloutConfig(
+        speculative_config={
+            **rollout.speculative_config,
+            "enable_adaptive_verification": False,
+            "enable-adaptive-verification": override,
+        }
+    )
+    with pytest.raises(ValueError, match="cannot run with rl.routing_replay=rollout"):
+        validate_served_grpo(config, rollout, GRPOConfig(routing_replay="rollout"))
+
+
+def _served_rollout(speculative: dict[str, Any], **fields: object) -> SimpleNamespace:
+    """The rollout fields served GRPO's speculative preflight reads."""
+    return SimpleNamespace(
+        speculative_config=speculative,
+        **{"name_or_path": "/target", "load_format": "auto", "tensor_parallel_size": 1, **fields},
+    )
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_rollout_config_refuses_dspark_adaptive_verification_above_tp_1() -> None:
+    """The in-process engine's ranks run vLLM's V2 runner too: adaptive verification would let each rank pick the
+    positions it verifies from its own draft confidences."""
+    adaptive = {
+        "method": "dspark",
+        "model": "/draft",
+        "num_speculative_tokens": 8,
+        "enable_adaptive_verification": True,
+    }
+    with pytest.raises(ValueError, match="which the ranks do not share"):
+        RolloutConfig(speculative_config=adaptive, tensor_parallel_size=2)
+    assert RolloutConfig(speculative_config=adaptive).tensor_parallel_size == 1
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_served_grpo_preflight_checks_the_draft_against_the_target(tmp_path: Path) -> None:
+    """The recipe check runs the served runtime's draft checks before any service starts: a dspark_conv draft whose
+    target cannot be read is refused there, not first at engine start."""
+    from cosmos_framework.posttrain.config.grpo_serving import _require_rl_compatible_speculation
+    from cosmos_framework.posttrain.roles.rollout.serving.dspark_conv import ARCHITECTURE
+
+    draft, target = tmp_path / "draft", tmp_path / "target"
+    draft.mkdir()
+    target.mkdir()
+    (draft / "config.json").write_text(json.dumps({"architectures": [ARCHITECTURE]}))
+    rollout = _served_rollout({"method": "dspark", "model": str(draft)}, name_or_path=str(target))
+    with pytest.raises(ValueError, match="has no config.json"):
+        _require_rl_compatible_speculation(rollout, SimpleNamespace(routing_replay="off"))
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize(
+    "setting",
+    [
+        pytest.param({"enable-adaptive-verification": True}, id="hyphenated-key"),
+        pytest.param({"enable_adaptive_verification": "yes"}, id="yes-string"),
+    ],
+)
+def test_adaptive_verification_is_read_as_vllm_reads_it(setting: dict) -> None:
+    """vLLM 0.30.0 turns '-' in a key into '_' and parses the flag as a pydantic bool: both spellings enable it, so
+    both are refused with routing replay, and for a DSpark draft at tensor parallel > 1; fixed-length DSpec stays."""
+    from cosmos_framework.posttrain.config.grpo_serving import _require_rl_compatible_speculation
+    from cosmos_framework.posttrain.roles.rollout.serving.config import require_servable_draft
+
+    replay = SimpleNamespace(routing_replay="rollout")
+    adaptive = {"method": "dspark", "model": "/draft", **setting}
+    with pytest.raises(ValueError, match="cannot run with rl.routing_replay=rollout"):
+        _require_rl_compatible_speculation(_served_rollout(adaptive), replay)
+    with pytest.raises(ValueError, match="records no routed experts"):
+        require_servable_draft(adaptive, model_path="/target", load_format="auto", return_routed_experts=True)
+    with pytest.raises(ValueError, match="which the ranks do not share"):
+        require_servable_draft(
+            adaptive, model_path="/target", load_format="auto", return_routed_experts=False, tensor_parallel_size=8
+        )
+    fixed = {"method": "dspark", "model": "/draft", "enable-adaptive-verification": "no"}
+    _require_rl_compatible_speculation(_served_rollout(fixed, tensor_parallel_size=8), replay)
+    require_servable_draft(
+        fixed, model_path="/target", load_format="auto", return_routed_experts=True, tensor_parallel_size=8
+    )
+    with pytest.raises(ValueError, match="must be a boolean"):
+        require_servable_draft(
+            {**fixed, "enable-adaptive-verification": "maybe"},
+            model_path="/target",
+            load_format="auto",
+            return_routed_experts=False,
+        )
 
 
 @pytest.mark.L0
@@ -314,6 +491,9 @@ def test_rollout_config_refuses_dspark_batch_size_draft_lengths_under_cuda_graph
     }
     kwargs = {"enforce_eager": enforce_eager, "compilation_config": compilation, "speculative_config": speculative}
     if refused:
+        with pytest.raises(ValueError, match="num_speculative_tokens_per_batch_size with method=dspark"):
+            RolloutConfig(**kwargs)
+        speculative["num-speculative-tokens-per-batch-size"] = speculative.pop("num_speculative_tokens_per_batch_size")
         with pytest.raises(ValueError, match="num_speculative_tokens_per_batch_size with method=dspark"):
             RolloutConfig(**kwargs)
         return

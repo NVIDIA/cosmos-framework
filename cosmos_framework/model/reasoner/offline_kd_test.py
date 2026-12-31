@@ -14,6 +14,7 @@ from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 from torch.multiprocessing.spawn import spawn
+from torch.utils.checkpoint import checkpoint
 
 from cosmos_framework.configs.base.defaults.reasoner_policy import PolicyConfig
 from cosmos_framework.contracts.offline_kd import (
@@ -31,7 +32,10 @@ from cosmos_framework.model.reasoner.hf_model import HFModel
 from cosmos_framework.model.reasoner.offline_kd import (
     DataDrawCalibration,
     TeacherRows,
+    _add_top_k,
     _kd_terms,
+    _row_log_normalizers,
+    _top_k_mask,
     check_teacher_batch,
     configure_offline_kd,
     fused_offline_kd_loss,
@@ -244,6 +248,38 @@ def test_fp16_logits_stop_the_run() -> None:
         )
 
 
+def test_fp16_autocast_stops_the_run() -> None:
+    """The effective logits dtype is checked, autocast included (review of tracked change, Rohit)."""
+    hidden, weight, targets, p = _case(vocab=64)
+    teacher = _teacher(targets, p.float(), has=torch.ones_like(targets, dtype=torch.bool))
+    with torch.autocast("cpu", dtype=torch.float16), pytest.raises(ValueError, match="FP16 logits are not supported"):
+        fused_offline_kd_loss(hidden[None], targets[None], weight, teacher, OfflineKDConfig(), chunk_size=4)
+
+
+def _empty_shard_worker(rank: int, rendezvous: str) -> None:
+    """Rank 1 has no supervised targets: FP16 must stop it with rank 0, before the loss-count reduction; BF16 runs."""
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
+    try:
+        hidden, weight, targets, p = _case(vocab=64, length=6)
+        if rank == 1:
+            targets = torch.full_like(targets, IGNORE_INDEX)
+        teacher = _teacher(targets, p.float(), has=targets != IGNORE_INDEX)
+        with pytest.raises(ValueError, match="FP16 logits are not supported"):
+            fused_offline_kd_loss(
+                hidden.half()[None], targets[None], weight.half(), teacher, OfflineKDConfig(), chunk_size=4
+            )
+        loss, _ = fused_offline_kd_loss(
+            hidden.bfloat16()[None], targets[None], weight.bfloat16(), teacher, OfflineKDConfig(), chunk_size=4
+        )
+        assert torch.isfinite(loss)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_fp16_stops_every_rank_when_a_shard_has_no_targets(tmp_path: Any) -> None:
+    spawn(_empty_shard_worker, args=(f"file://{tmp_path / 'rendezvous'}",), nprocs=2, join=True)
+
+
 def _one_row(y: int, top: list[int], top_p: list[float], tail: float, draws: list[int], draw_p: float) -> dict:
     """One position's teacher row [1,1,...] from probabilities (FP64 in, FP32 log-probs out, as the loader's)."""
     log = lambda x: torch.tensor(x, dtype=torch.float64).log().float()  # noqa: E731
@@ -329,7 +365,9 @@ def test_t2_rebuilds_the_tile_from_fp32_probabilities() -> None:
                        [1500] * 4, tail / 1900)  # fmt: skip
     config = OfflineKDConfig(alpha=0.5, temperature=2.0, tail="bucket", off_recipe="test")
     dz, _, exact, _ = _bf16_and_exact_gradients(z, 5, teacher, config, torch.ones(2048))
-    torch.testing.assert_close(dz[50], exact[50], rtol=2.0**-7, atol=1e-9)
+    # atol 1e-6 (1/8000 of the 7.9e-3 terms): the FP32 sum inside logsumexp moves the cancelling entry by ~4e-7; the
+    # bug this guards was off by 3.5e-6 (-36%).
+    torch.testing.assert_close(dz[50], exact[50], rtol=2.0**-7, atol=1e-6)
 
 
 @pytest.mark.parametrize("tail", ["bucket", "sampled"])
@@ -374,6 +412,34 @@ def test_rows_too_small_to_fold_are_scaled_whole(tail: str) -> None:
         torch.testing.assert_close(got[n], exact[n], rtol=2.0**-7, atol=2.0**-12 * exact[n].abs().max().item())
 
 
+@pytest.mark.parametrize("peak", [19.0, 20.5])
+def test_a_bucket_row_concentrated_on_y_keeps_the_y_gradient(peak: float) -> None:
+    """Teacher and student both on y = argmax (student tail ~1e-5): the y entry is small, so q_y must come from the exact
+    row normalizers, not from the CE kernel's rounded CE (CPU F.cross_entropy: 5% off). The fix leaves <= 0.16% here;
+    above peak ~22 FP32's ~6e-8 in q_y - 1 dominates (0.6% at 22, 1.3% at 23)."""
+    z = torch.zeros(151936, dtype=torch.bfloat16)
+    z[0] = peak
+    teacher = _one_row(0, list(range(64)), [0.99999] + [1e-5 / 63] * 63, 1e-6, [100] * 4, 1e-11)
+    config = OfflineKDConfig(tail="bucket", off_recipe="test")
+    dz, _, exact, _ = _bf16_and_exact_gradients(z, 0, teacher, config, torch.zeros_like(z))
+    assert (dz[0] - exact[0]).abs() <= 5e-3 * exact[0].abs()
+
+
+def test_a_bucket_row_at_t2_takes_the_target_probability_from_the_row_normalizers() -> None:
+    """Review of tracked change (Shijie): at T 2 the CE part's q_y came from the dense FP32 softmax, whose row sum loses the
+    151935 entries of ~3e-8 next to the peak: q_y 0.996339 vs 0.995125 in FP64 flipped the y gradient's sign."""
+    z = torch.zeros(151936, dtype=torch.bfloat16)
+    z[0] = 17.25
+    b = 6.339425914079059e-6
+    teacher = _one_row(0, list(range(64)), [0.03482589777534699] + [b] * 63, 0.9647747108652153, [100] * 4, b)
+    config = OfflineKDConfig(tail="bucket", temperature=2.0, off_recipe="test")
+    dz, _, exact, _ = _bf16_and_exact_gradients(z, 0, teacher, config, torch.zeros_like(z))
+    assert (dz[0] - exact[0]).abs() <= 1e-2 * exact[0].abs()  # -1.2227e-4 in FP64; +1.2064e-4 before the fix
+    # The ungathered entries (the softmax tile): one bf16 rounding each, not the dense row sum's 1% bias.
+    rest = (dz[200:] - exact[200:]).abs() / exact[200:].abs()
+    assert rest.max() <= 5e-3
+
+
 def test_a_bucket_row_with_zero_row_scale_keeps_finite_gradients() -> None:
     """Review of tracked change (Greptile, Shijie): alpha 1 with the bucket tail gives row_scale = 1 - p_tail / q_tail, exactly 0
     on this row (FP32, as the loss computes it) while the corrections are not. Dividing them by the dtype's tiny
@@ -396,6 +462,258 @@ def test_a_bucket_row_with_zero_row_scale_keeps_finite_gradients() -> None:
     assert torch.isfinite(dh).all() and torch.isfinite(dz).all()
     torch.testing.assert_close(dz[:4], exact[:4], rtol=2.0**-7, atol=1e-9)
     torch.testing.assert_close(dh, exact_h, rtol=2.0**-6, atol=1e-6)
+
+
+@pytest.mark.parametrize(("temperature", "exact_y"), [(1.0, False), (2.0, False), (1.0, True)])
+def test_a_concentrated_bucket_row_is_invariant_to_a_logit_shift(temperature: float, exact_y: bool) -> None:
+    """Review of tracked change (Shijie): the bucket tail q_tail = 1 - exp(logsumexp(s_topk)) of a concentrated student (tail
+    ~1e-6..1e-5) took s = z / T - lse with lse rounded at the max logit, so q_tail was off by up to ~2x and the loss
+    moved under a uniform logit shift (fails on 31ab043fc57). With the row max subtracted first the loss is exactly shift
+    invariant, and q_tail (exact_y: q_r, also outside y) is summed outside the top k, not differenced, so the loss is
+    good to FP32 (exact_y with y near half the mass: test_an_exact_y_remainder_at_the_floor_is_summed_not_differenced).
+    The gradient still subtracts terms ~1 in FP32, so dh[1] = sum(dL/dz) (0 in exact arithmetic) and the gradient gap
+    to FP64 are held to about twice the measured worst (1.3e-2 / 1.4e-7 loss / 1.3e-2; on baf31150bfc: 4.4e-2, 5.8e-3,
+    5.1e-2, the row 1e-7 under the floor excepted; on 31ab043fc57: not shift invariant, 9.7e-2, 2.4e-2 and 0.45). FP32
+    head: z + c is exact."""
+    vocab, y = 2048, 1000
+    teacher = _one_row(y, list(range(64)), [0.5 / 64] * 64, 0.5, [1500] * 4, 0.5 / 1984)
+    if exact_y:
+        teacher["teacher_next_logp"] = torch.tensor([[math.log(0.1)]], dtype=torch.float32)
+    config = OfflineKDConfig(tail="bucket", temperature=temperature, exact_y=exact_y, off_recipe="test")
+    rows = TeacherRows(*(teacher[key][0] for key in ROW_KEYS))
+    ids = torch.cat((torch.tensor([[y]]), rows.topk_ids, rows.sample_ids), 1)
+    for peak in (19.0, 20.5, 21.25, 21.4375):  # student tail 1.1e-5 .. 9.7e-7; 21.4375 sits ~1e-7 below TAIL_FLOOR
+        z = torch.zeros(vocab)
+        z[0] = peak * temperature
+        rz = z.double().requires_grad_()
+        s = torch.log_softmax(rz[None] / temperature, -1).gather(1, ids)
+        kl = _kd_terms(s, rows, torch.tensor([y]), config, None)[0]
+        exact = (1 - config.alpha) * -torch.log_softmax(rz, -1)[y] + config.alpha * temperature**2 * kl.sum()
+        (exact_dz,) = torch.autograd.grad(exact, rz)
+        losses = []
+        for shift in (0.0, -41.0, 40.0, -20.0):
+            w = torch.stack((z + shift, torch.ones(vocab)), 1).requires_grad_()
+            h = torch.tensor([[1.0, 0.0]], requires_grad=True)
+            loss, _ = fused_offline_kd_loss(h[None], torch.tensor([[y]]), w, teacher, config, chunk_size=1)
+            loss.backward()
+            losses.append(loss.item())
+            dz = w.grad[:, 0].double()
+            assert h.grad[0, 1].abs().item() < 3e-2 * dz.abs().sum().item()
+            assert abs(loss.item() - exact.item()) < 1e-6 * exact.item()
+            assert (dz - exact_dz).abs().sum().item() < 3e-2 * exact_dz.abs().sum().item()
+        assert len(set(losses)) == 1, (peak, losses)
+
+
+@pytest.mark.parametrize("temperature", [1.0, 2.0])
+def test_a_bucket_tail_at_the_floor_is_summed_not_differenced(temperature: float) -> None:
+    """Review of tracked change (Shijie, Rohit): q_tail as 1 - (top-k mass) in FP32 is good only to ~1e-7 absolute (32 peaks:
+    ulp(log 32) = 2.4e-7), so this row (FP64 tail 1.16e-6) landed under the 1e-6 floor at T 1 and its tail gradient
+    vanished: summed +1.07e-6 against FP64 -0.0800 (fails on baf31150bfc). The tail is now summed directly. Its top-k
+    entries match FP64 one by one (on c8efdca9f08 at T 1: up to 100% off, now <= 0.54%; Shijie)."""
+    g = torch.Generator().manual_seed(324)
+    top = torch.randperm(151936, generator=g)[:64]
+    z = torch.zeros(151936, dtype=torch.bfloat16)
+    z[top[:32]] = (torch.randn(32, generator=g) * 0.45 + 21.96).bfloat16()
+    y = top[0].item()
+    teacher = _one_row(y, top.tolist(), [0.9 / 64] * 64, 0.1, [-1] * 4, 0.0)
+    config = OfflineKDConfig(alpha=0.8, tail="bucket", temperature=temperature, off_recipe="test")
+    dz, _, exact, _ = _bf16_and_exact_gradients(z, y, teacher, config, torch.zeros_like(z))
+    tail = torch.ones(151936, dtype=torch.bool)
+    tail[top] = False
+    torch.testing.assert_close(dz[tail].sum(), exact[tail].sum(), rtol=1e-2, atol=0)
+    assert (dz - exact).abs().sum() < 3e-2 * exact.abs().sum()
+    torch.testing.assert_close(dz[top], exact[top], rtol=2.0**-7, atol=1e-3 * exact.abs().max().item())
+
+
+def shijie_backward_row() -> tuple[torch.Tensor, int, dict]:
+    """Shijie's tracked change backward row: four peaks, student tail ~1.16e-6 (above the floor), teacher tail 0.3."""
+    z = torch.zeros(151936, dtype=torch.bfloat16)
+    z[:4] = torch.tensor([24.875, 24.25, 23.875, 23.0])
+    p = [0.337, 0.18, 0.124, 0.052] + [0.007 / 60] * 60
+    return z, 0, _one_row(0, list(range(64)), p, 0.3, [65, 66, 67, 68], 0.3 / 151872)
+
+
+@pytest.mark.parametrize("temperature", [1.0, 2.0])
+def test_a_masked_id_takes_its_tail_gradient_whole(temperature: float) -> None:
+    """Review of tracked change (Shijie): the bucket tail -p_r log q_r reads a masked id j (top k; exact_y: y) with the exact
+    dL/dz_j = alpha T p_r softmax(z / T)_j, a small term. Differentiated as 1 - (masked mass), it came out as a difference
+    of terms ~1e5 in FP32: dL/dz_0 -0.00778 against FP64 +0.01666 at T 1 on c8efdca9f08 (per-entry gap up to 147%).
+    Each gathered entry must now match FP64 entry by entry (measured: <= 0.38%, bf16 rounding)."""
+    z, y, teacher = shijie_backward_row()
+    config = OfflineKDConfig(tail="bucket", temperature=temperature, off_recipe="test")
+    dz, _, exact, _ = _bf16_and_exact_gradients(z, y, teacher, config, torch.zeros_like(z))
+    gathered = torch.cat((torch.tensor([y]), teacher["teacher_topk_ids"][0, 0], teacher["teacher_sample_ids"][0, 0]))
+    torch.testing.assert_close(dz[gathered], exact[gathered], rtol=2.0**-7, atol=1e-3 * exact.abs().max().item())
+    assert (dz - exact).abs().sum() < 1e-2 * exact.abs().sum()
+
+
+@pytest.mark.parametrize("exact_y", [False, True])
+def test_rows_near_the_floor_match_fp64_entry_by_entry(exact_y: bool) -> None:
+    """Review of tracked change (Shijie): rows of 1, 4 and 32 peaks with an FP64 student tail of 1e-6 .. 3e-6 (exact_y: y outside
+    the top k holds half the peaks' mass). Every gathered entry must match FP64 and the whole row to L1 1% (fails on
+    c8efdca9f08; over 24 such rows per case, entries were off by up to 136% at T 1 (2.1% exact_y), now <= 0.6%; L1 up to
+    1.7e-2 before, <= 3.2e-3 now)."""
+    vocab, rows = 151936, 4
+    config = OfflineKDConfig(tail="bucket", exact_y=exact_y, off_recipe="test")
+    for peaks in (1, 4, 32):
+        gen = torch.Generator().manual_seed(100 + peaks)
+        z = torch.randn(rows, vocab, generator=gen, dtype=torch.float64)
+        perm = torch.stack([torch.randperm(vocab, generator=gen) for _ in range(rows)])
+        for n in range(rows):
+            q = 1e-6 * (1 + 2 * torch.rand(1, generator=gen).item())
+            z[n, perm[n, :peaks]] = math.log(z[n].exp().sum().item() / q / peaks) + 0.5 * torch.rand(
+                peaks, generator=gen, dtype=torch.float64
+            )
+            z[n, perm[n, :peaks]] += math.log((1 - torch.softmax(z[n], -1)[perm[n, :64]].sum().item()) / q)
+            if exact_y:
+                z[n, perm[n, 64]] = math.log(z[n, perm[n, :peaks]].exp().sum().item())
+        z = z.bfloat16().double()
+        ys = perm[:, 64] if exact_y else perm[:, 0]
+        parts = []
+        for n in range(rows):
+            parts.append(
+                _one_row(ys[n].item(), perm[n, :64].tolist(), [0.9 / 64] * 64, 0.1, [perm[n, 100].item()] * 4, 1e-6)
+            )
+            if exact_y:
+                parts[-1]["teacher_next_logp"] = torch.tensor([[math.log(0.05)]], dtype=torch.float32)
+        teacher = {key: torch.cat([part[key] for part in parts], 1) for key in parts[0]}
+        w = z.t().bfloat16().contiguous().requires_grad_()  # [V, rows]: one-hot hidden n gives logits z[n]
+        h = torch.eye(rows, dtype=torch.bfloat16, requires_grad=True)
+        targets = ys[None].contiguous()
+        loss, _ = fused_offline_kd_loss(h[None], targets, w, teacher, config, chunk_size=3)
+        loss.backward()
+        rz = z.clone().requires_grad_()
+        trows = TeacherRows(*(teacher[key][0] for key in ROW_KEYS))
+        trows = trows._replace(sample_ids=trows.sample_ids[:, :4], sample_logp=trows.sample_logp[:, :4])
+        ids = torch.cat((targets[0][:, None], trows.topk_ids, trows.sample_ids), 1)
+        kl = _kd_terms(torch.log_softmax(rz, -1).gather(1, ids), trows, targets[0], config, None)[0]
+        ce = -torch.log_softmax(rz, -1).gather(1, targets.t())[:, 0]
+        ((1 - config.alpha) * ce + config.alpha * kl).mean().backward()
+        got = w.grad.double().t()
+        for n in range(rows):
+            g, exact = ids[n], rz.grad[n]
+            torch.testing.assert_close(got[n, g], exact[g], rtol=2.0**-7, atol=1e-3 * exact.abs().max().item())
+            assert (got[n] - exact).abs().sum() < 1e-2 * exact.abs().sum(), (peaks, n)
+
+
+BUCKET_IDS = [[0, 1, 2, 3, 4, 5, 6, 7], [3, 3, 5, -1, -1, -1, -1, -1], [-1] * 8, [0, 7, 7, 7, 1, 2, -1, -1]]
+
+
+def bucket_normalizers(logits: torch.Tensor, ids: torch.Tensor, temperature: float) -> tuple[torch.Tensor, ...]:
+    """The loss's bucket path on one tile: mask the top k, the row pass, then add the top k back."""
+    z_topk = logits.float().gather(1, ids.clamp(min=0))
+    tile = logits.clone()
+    tile.scatter_reduce_(1, ids.clamp(min=0), _top_k_mask(ids, tile.dtype), "amin")
+    return _add_top_k(*_row_log_normalizers(tile, temperature), ids, z_topk, temperature)
+
+
+def bucket_normalizers_fp64(logits: torch.Tensor, ids: torch.Tensor, temperature: float) -> tuple[torch.Tensor, ...]:
+    """FP64 ``(m, log_d, lse, q_tail)`` of ``bucket_normalizers`` (q_tail: mass at T off the ids >= 0)."""
+    z = logits.double()
+    m = z.amax(-1)
+    x = z - m[:, None]
+    lse = torch.logsumexp(x / temperature, -1)
+    off = (torch.arange(z.shape[1], device=ids.device) != ids[:, :, None]).all(1)  # -1 equals no column
+    q = ((x / temperature).exp() * off).sum(-1) / lse.exp()
+    return m, torch.logsumexp(x, -1), lse, q
+
+
+@pytest.mark.parametrize("temperature", [1.0, 2.0])
+def test_the_bucket_tail_counts_a_repeated_id_once_and_skips_empty_slots(temperature: float) -> None:
+    """A repeated top-k id is masked and added back once; -1 leaves column 0 alone; a top k listing the whole
+    vocabulary leaves no tail (and no NaN)."""
+    logits = (torch.randn(4, 8, generator=torch.Generator().manual_seed(0)) * 3).bfloat16()
+    ids = torch.tensor(BUCKET_IDS)
+    m, log_d, lse, log_q = bucket_normalizers(logits, ids, temperature)
+    em, elog_d, e_lse, eq = bucket_normalizers_fp64(logits, ids, temperature)
+    torch.testing.assert_close(m.double(), em, rtol=0, atol=0)
+    torch.testing.assert_close(log_d.double(), elog_d, rtol=0, atol=1e-6)
+    torch.testing.assert_close(lse.double(), e_lse, rtol=0, atol=1e-6)
+    torch.testing.assert_close(log_q.exp().double(), eq, rtol=1e-5, atol=0)
+    assert eq[0] == 0 and eq[2] == 1
+
+
+@pytest.mark.parametrize("peaks", [1, 4, 32])
+def test_random_multi_peak_rows_near_the_floor_match_fp64(peaks: int) -> None:
+    """Review of tracked change (Rohit): rows of 1, 4 or 32 peaks within 0.5 of each other, FP64 tail 1.05e-6 .. 7.6e-6. Gaps
+    to FP64: loss <= 1.9e-7, gradient L1 <= 1.03% measured (on baf31150bfc: 1.7e-3 and 13%, rows near the floor)."""
+    vocab, rows = 151936, 6
+    gen = torch.Generator().manual_seed(peaks)
+    z = torch.randn(rows, vocab, generator=gen, dtype=torch.float64)
+    perm = torch.stack([torch.randperm(vocab, generator=gen) for _ in range(rows)])
+    for n, q in enumerate((1.05e-6, 1.05e-6, 1.2e-6, 1.2e-6, 2.3e-6, 7.6e-6)):
+        z[n, perm[n, :peaks]] = math.log(z[n].exp().sum().item() / q / peaks) + 0.5 * torch.rand(
+            peaks, generator=gen, dtype=torch.float64
+        )
+        z[n, perm[n, :peaks]] += math.log((1 - torch.softmax(z[n], -1)[perm[n, :64]].sum().item()) / q)  # tail ~q
+    z = z.bfloat16().double()
+    parts = [
+        _one_row(perm[n, 0].item(), perm[n, :64].tolist(), [0.9 / 64] * 64, 0.1, [perm[n, 100].item()] * 4, 1e-6)
+        for n in range(rows)
+    ]
+    teacher = {key: torch.cat([part[key] for part in parts], 1) for key in parts[0]}
+    config = OfflineKDConfig(tail="bucket", off_recipe="test")
+    w = z.t().bfloat16().contiguous().requires_grad_()  # [V, rows]: one-hot hidden n gives logits z[n]
+    h = torch.eye(rows, dtype=torch.bfloat16, requires_grad=True)
+    targets = perm[:, :1].t().contiguous()
+    loss, _ = fused_offline_kd_loss(h[None], targets, w, teacher, config, chunk_size=4)
+    loss.backward()
+    rz = z.clone().requires_grad_()
+    trows = TeacherRows(*(teacher[key][0] for key in ROW_KEYS))
+    trows = trows._replace(sample_ids=trows.sample_ids[:, :4], sample_logp=trows.sample_logp[:, :4])
+    ids = torch.cat((targets[0][:, None], trows.topk_ids, trows.sample_ids), 1)
+    s = torch.log_softmax(rz, -1).gather(1, ids)
+    kl = _kd_terms(s, trows, targets[0], config, None)[0]
+    exact = ((1 - config.alpha) * -torch.log_softmax(rz, -1).gather(1, targets.t())[:, 0] + config.alpha * kl).mean()
+    exact.backward()
+    torch.testing.assert_close(loss.double(), exact, rtol=1e-6, atol=0)
+    got = w.grad.double().t()
+    for n in range(rows):
+        assert (got[n] - rz.grad[n]).abs().sum() < 2e-2 * rz.grad[n].abs().sum(), n
+
+
+def test_an_exact_y_remainder_at_the_floor_is_summed_not_differenced() -> None:
+    """Review of tracked change (exact_y): y outside the top k holds ~half the student's mass, so q_r = q_tail - q_y, as a
+    difference, is off by ~2e-7 (q_y's rounding) and these rows (FP64 q_r 1.027e-6 .. 1.037e-6) landed under the 1e-6
+    floor: tail gradient +9.8e-7 against FP64 -0.0400, L1 up to 10.1% (fails on 5496d141f7b). y is now masked with the
+    top k, so q_r is summed directly: tail gradient -0.0399, L1 <= 0.93% measured (<= 1.38% over 81 such rows)."""
+    vocab, seeds = 151936, (5034, 5075, 5078, 5079, 5112)
+    z = torch.zeros(len(seeds), vocab, dtype=torch.float64)
+    parts, ys, tails = [], [], []
+    for n, seed in enumerate(seeds):
+        gen = torch.Generator().manual_seed(seed)
+        perm = torch.randperm(vocab, generator=gen)
+        q = 1.0e-6 + 0.15e-6 * torch.rand(1, generator=gen).item()
+        peak = math.log((vocab - 65) / q / 2 / 32)  # 32 peaks with half the mass, y the other half, tail ~q
+        z[n, perm[:32]] = peak + 0.3 * torch.randn(32, generator=gen, dtype=torch.float64)
+        z[n, perm[64]] = math.log(z[n, perm[:32]].exp().sum().item())
+        part = _one_row(perm[64].item(), perm[:64].tolist(), [0.9 / 64] * 64, 0.1, [perm[100].item()] * 4, 1e-6)
+        part["teacher_next_logp"] = torch.tensor([[math.log(0.05)]], dtype=torch.float32)
+        parts.append(part)
+        ys.append(perm[64].item())
+        tail = torch.ones(vocab, dtype=torch.bool)
+        tail[perm[:65]] = False
+        tails.append(tail)
+    z = z.bfloat16().double()
+    teacher = {key: torch.cat([part[key] for part in parts], 1) for key in parts[0]}
+    config = OfflineKDConfig(tail="bucket", exact_y=True, off_recipe="test")
+    w = z.t().bfloat16().contiguous().requires_grad_()  # [V, rows]: one-hot hidden n gives logits z[n]
+    h = torch.eye(len(seeds), dtype=torch.bfloat16, requires_grad=True)
+    targets = torch.tensor([ys])
+    loss, _ = fused_offline_kd_loss(h[None], targets, w, teacher, config, chunk_size=2)
+    loss.backward()
+    rz = z.clone().requires_grad_()
+    trows = TeacherRows(*(teacher[key][0] for key in ROW_KEYS))
+    trows = trows._replace(sample_ids=trows.sample_ids[:, :4], sample_logp=trows.sample_logp[:, :4])
+    s = torch.log_softmax(rz, -1).gather(1, torch.cat((targets[0][:, None], trows.topk_ids, trows.sample_ids), 1))
+    kl = _kd_terms(s, trows, targets[0], config, None)[0]
+    exact = ((1 - config.alpha) * -torch.log_softmax(rz, -1).gather(1, targets.t())[:, 0] + config.alpha * kl).mean()
+    exact.backward()
+    torch.testing.assert_close(loss.double(), exact, rtol=1e-6, atol=0)
+    got = w.grad.double().t()
+    for n, tail in enumerate(tails):
+        torch.testing.assert_close(got[n][tail].sum(), rz.grad[n][tail].sum(), rtol=1e-2, atol=0)
+        assert (got[n] - rz.grad[n]).abs().sum() < 2e-2 * rz.grad[n].abs().sum(), n
 
 
 def test_the_recipe_and_the_batch_guards_stop_the_run() -> None:
@@ -601,12 +919,48 @@ def test_the_executor_trains_kd_on_teacher_batches_and_validates_on_ce(monkeypat
     )
     torch.testing.assert_close(loss, expected)
     torch.testing.assert_close(output["offline_kd_metric_sums"], stats.metric_sums)
+    model.eval()  # Trainer.validate: pipeline.eval() (the stub HFModel cannot run its train())
     val, _ = executor.validation_step(dict(batch), iteration=0)  # no teacher rows: CE, as Megatron's validation
     torch.testing.assert_close(val["val_token_ce_sum"], stats.token_ce_sum)
     val, _ = executor.validation_step(batch | teacher, iteration=0)  # with teacher rows: still CE
     torch.testing.assert_close(val["val_token_ce_sum"], stats.token_ce_sum)
+    model.train()
     with pytest.raises(RuntimeError, match="training microbatch without teacher rows"):
         executor.training_step(dict(batch), iteration=0)
+
+
+def test_the_model_mode_picks_the_objective_under_a_reentrant_checkpoint() -> None:
+    """Review of tracked change (Rohit): a reentrant checkpoint runs the training forward without grad. Under grad-based
+    selection it reported CE while its recomputation trained KD; the mode gives KD in both passes."""
+    torch.manual_seed(0)
+    model = _Native()
+    wrapper = HFModel.__new__(HFModel)
+    nn.Module.__init__(wrapper)
+    wrapper.model, wrapper.hf_config = model, model.config
+    configure_fused_weighted_ce(model, wrapper.fused_weighted_ce_spec(), exponent=0, chunk_size=4)
+    configure_offline_kd(model, wrapper.fused_weighted_ce_spec(), OfflineKDConfig(), **CHUNKED, chunk_size=4)
+    _, _, targets, p = _case(vocab=70, length=10)
+    teacher = _teacher(targets, p.float(), has=torch.ones_like(targets, dtype=torch.bool))
+    ids = torch.randint(70, (1, 10))
+    step = dict(input_ids=ids, labels=targets[None], labels_are_next_token_targets=True)
+
+    def run(anchor: torch.Tensor) -> torch.Tensor:
+        return model(**step, **teacher).loss + 0.0 * anchor.sum()
+
+    model.train()
+    reference = run(torch.zeros(1))
+    reference.backward()
+    head_grad, model.lm_head.weight.grad = model.lm_head.weight.grad.clone(), None
+    with torch.no_grad():
+        ce = model.eval()(**step).loss
+        model.train()
+    loss = checkpoint(run, torch.zeros(1, requires_grad=True), use_reentrant=True)
+    loss.backward()
+    assert torch.equal(loss, reference) and not torch.equal(loss, ce)  # the KD objective is reported
+    assert torch.equal(model.lm_head.weight.grad, head_grad)
+    model.eval()
+    with torch.enable_grad():  # validation under grad still scores CE, and needs no teacher rows
+        torch.testing.assert_close(model(**step).loss, ce, rtol=0, atol=0)
 
 
 def test_the_teacher_log_probs_reach_the_loss_bit_for_bit_through_a_bf16_fsdp_root(
@@ -651,39 +1005,48 @@ def test_the_teacher_log_probs_reach_the_loss_bit_for_bit_through_a_bf16_fsdp_ro
         assert seen[0][key].dtype == torch.float32 and torch.equal(seen[0][key], teacher[key])
 
 
-def _cp_check(cp: int, group: dist.ProcessGroup) -> None:
-    """KD at CP ``cp`` (DP ``4 // cp``) through the KD forward: the WORLD-averaged loss, head and embedding gradients and
-    the summed report equal the dense CP1 KD over the same rows."""
+def _distributed_loss_check(
+    cp: int, group: dist.ProcessGroup | None, *, with_kd: bool, local_microbatch_mean: bool = False
+) -> None:
+    """Compare loss, gradients and reported sums to a single-process reference over the same packs."""
     torch.manual_seed(0)
     model = _Native()
     wrapper = HFModel.__new__(HFModel)
     nn.Module.__init__(wrapper)
     wrapper.model, wrapper.hf_config = model, model.config
-    configure_fused_weighted_ce(model, wrapper.fused_weighted_ce_spec(), exponent=0, chunk_size=3)
-    configure_offline_kd(model, wrapper.fused_weighted_ce_spec(), OfflineKDConfig(), **CHUNKED, chunk_size=3)
+    spec = wrapper.fused_weighted_ce_spec()
+    configure_fused_weighted_ce(model, spec, exponent=0, chunk_size=3, local_microbatch_mean=local_microbatch_mean)
+    if with_kd:
+        configure_offline_kd(
+            model, spec, OfflineKDConfig(), **CHUNKED, chunk_size=3, local_microbatch_mean=local_microbatch_mean
+        )
     boundaries = torch.tensor([0, 5, 16], dtype=torch.int32)  # a document boundary inside a CP shard
     rows = []
     for seed in range(4 // cp):  # one row per DP replica
         _, _, targets, p = _case(vocab=70, length=16, seed=seed)
+        targets[16 - 3 * seed :] = IGNORE_INDEX  # DP ranks must differ in token count to distinguish the two means.
+        targets[8:12] = IGNORE_INDEX  # CP4 rank 2 has no supervised tokens but must join normalization.
         has = torch.ones_like(targets, dtype=torch.bool).index_fill_(0, torch.tensor([7]), False)  # dropped row
         teacher = _teacher(targets, p, has=has)
         teacher["teacher_next_token"][0, 7] = DROPPED_NEXT
         ids = torch.randint(70, (1, 16), generator=torch.Generator().manual_seed(seed))
-        rows.append((ids, targets[None], teacher))
+        rows.append((ids, targets[None], teacher if with_kd else {}))
     inputs = {"labels_are_next_token_targets": True, "cu_seq_lens_q": boundaries}
     parameters = (model.model.weight, model.lm_head.weight)
     with patch.object(offline_kd.dist, "is_initialized", lambda: False):  # the dense reference, no collectives
         outputs = [model(input_ids=ids, labels=targets, **inputs, **teacher) for ids, targets, teacher in rows]
-    counts = [output.stats.objective_denominator.double() for output in outputs]
-    reference = sum(output.loss * count for output, count in zip(outputs, counts, strict=True)) / sum(counts)
+    counts = torch.stack([output.stats.objective_denominator.double() for output in outputs])  # [DP]
+    losses = torch.stack([output.loss.double() for output in outputs])  # [DP]
+    # Production weights each microbatch equally. The default weights it by its valid token count.
+    reference = losses.mean() if local_microbatch_mean else (losses * counts).sum() / counts.sum()  # []
     expected_grads = torch.autograd.grad(reference, parameters)
-    expected_sums = sum(output.stats.metric_sums for output in outputs)
 
-    rank, width = dist.get_rank(group), 16 // cp
+    rank, width = (dist.get_rank(group) if group is not None else 0), 16 // cp
     ids, targets, teacher = rows[dist.get_rank() // cp]
     section = slice(rank * width, (rank + 1) * width)
-    model._cosmos_cp_group = group
-    output = model(input_ids=ids[:, section], labels=targets[:, section], **inputs, **teacher)
+    with patch.object(model, "_cosmos_cp_group", group, create=True):
+        output = model(input_ids=ids[:, section], labels=targets[:, section], **inputs, **teacher)
+    torch.testing.assert_close(output.stats.global_objective_denominator.double(), counts.sum())
     grads = torch.autograd.grad(output.loss, parameters)
     loss = output.loss.detach().clone()  # WORLD means: FSDP averages the gradients over WORLD
     dist.all_reduce(loss)
@@ -692,14 +1055,16 @@ def _cp_check(cp: int, group: dist.ProcessGroup) -> None:
         grad = grad.clone()
         dist.all_reduce(grad)
         torch.testing.assert_close(grad / 4, expected, rtol=2e-5, atol=2e-6)
-    sums = output.stats.metric_sums.clone()
-    dist.all_reduce(sums)
-    torch.testing.assert_close(sums, expected_sums)
+    if with_kd:
+        sums = output.stats.metric_sums.clone()
+        dist.all_reduce(sums)
+        torch.testing.assert_close(sums, sum(o.stats.metric_sums for o in outputs))
     dense = outputs[dist.get_rank() // cp].stats  # per document: the shards' parts add up to the dense row's
     for local, expected in ((output.stats.per_sample_objective_numerator, dense.per_sample_objective_numerator),
                             (output.stats.per_sample_valid_token_count, dense.per_sample_valid_token_count)):  # fmt: skip
         local = local.detach().clone()
-        dist.all_reduce(local, group=group)
+        if group is not None:
+            dist.all_reduce(local, group=group)
         torch.testing.assert_close(local, expected.detach(), rtol=1e-6, atol=1e-6)
 
 
@@ -744,13 +1109,18 @@ def _cp_worker(rank: int, rendezvous: str) -> None:
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=4, timeout=timedelta(seconds=120))
     try:
         pairs = [dist.new_group([0, 1]), dist.new_group([2, 3])]
-        _cp_check(4, dist.group.WORLD)  # CP4
+        _distributed_loss_check(4, dist.group.WORLD, with_kd=True)  # CP4, global token mean
         _cp_coverage_check(dist.group.WORLD)
-        _cp_check(2, pairs[rank // 2])  # DP2 x CP2
-        _dp_cp_coverage_check(pairs[rank // 2])
+        pair = pairs[rank // 2]
+        assert pair is not None and dist.get_world_size(pair) == 2
+        _distributed_loss_check(2, pair, with_kd=True)  # DP2 x CP2, global token mean
+        _dp_cp_coverage_check(pair)
+        for cp, group in ((1, None), (4, dist.group.WORLD), (2, pair)):
+            for with_kd in (False, True):
+                _distributed_loss_check(cp, group, with_kd=with_kd, local_microbatch_mean=True)
     finally:
         dist.destroy_process_group()
 
 
-def test_context_parallel_kd_matches_the_dense_kd(tmp_path: Any) -> None:
+def test_distributed_ce_and_kd_match_the_dense_reference(tmp_path: Any) -> None:
     spawn(_cp_worker, args=(f"file://{tmp_path / 'rendezvous'}",), nprocs=4, join=True)

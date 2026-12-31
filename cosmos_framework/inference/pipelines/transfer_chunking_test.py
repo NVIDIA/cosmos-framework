@@ -155,10 +155,13 @@ def test_two_full_chunks_carry_the_previous_decode_into_the_conditioning_prefix(
     generate, geometry, result = _run(inputs, per_chunk=5)  # chunk_frames 5, stride 4 -> 2 chunks
     assert (geometry.chunk_frames, geometry.stride, geometry.num_chunks) == (5, 4, 2)
     first, second = generate.calls
-    # :2257 seed + chunk_id; only seed and control change between the calls (D-T3-5)
+    # :2257 seed + chunk_id; only seed, control and the remaining call count change between the calls (D-T3-5)
     assert first["seed"] == [SEED] and second["seed"] == [SEED + 1]
-    assert {k: v for k, v in first.items() if k not in ("seed", "control")} == {
-        k: v for k, v in second.items() if k not in ("seed", "control")
+    # Each call tells the executor how many calls the request still makes (SamplingAlignment.request).
+    assert first["sampling_calls_remaining"] == 2 and second["sampling_calls_remaining"] == 1
+    changing = ("seed", "control", "sampling_calls_remaining")
+    assert {k: v for k, v in first.items() if k not in changing} == {
+        k: v for k, v in second.items() if k not in changing
     }
     prev = torch.full((1, 3, 5, 16, 16), 0.25)  # chunk 0's (clamped) decode
     _same_entry(first["control"][0], _expected_entry(inputs, geometry, 0, None, _Sample()))

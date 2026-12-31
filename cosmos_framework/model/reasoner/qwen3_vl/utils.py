@@ -399,6 +399,23 @@ def get_image_features(
     return image_embeds, deepstack_image_embeds
 
 
+def check_placeholder_count(token_mask: torch.Tensor, num_rows: int, what: str) -> None:
+    """Check that ``token_mask`` holds exactly ``num_rows`` placeholder positions.
+
+    In training (gradients enabled) the inputs come from the trusted training pipeline, so the counts are checked
+    on the device: comparing them on the host would wait for the GPU to finish the work queued before them, once per
+    call. Without gradients (inference, validation) a request may be malformed, so the counts are compared on the
+    host and a mismatch raises a recoverable ``ValueError``: a failed device-side assert would invalidate the CUDA
+    context of a worker that serves later requests.
+    """
+    if torch.is_grad_enabled():
+        torch._assert_async(token_mask.sum() == num_rows, f"{what} do not match")
+        return
+    num_tokens = int(token_mask.sum())
+    if num_tokens != num_rows:
+        raise ValueError(f"{what} do not match: tokens: {num_tokens}, features {num_rows}")
+
+
 def get_placeholder_mask(
     model: Any,
     input_ids: Optional[torch.Tensor],  # [B,N]
@@ -420,18 +437,33 @@ def get_placeholder_mask(
         special_image_mask = input_ids == model.config.image_token_id  # [B,N]
         special_video_mask = input_ids == model.config.video_token_id  # [B,N]
 
-    n_image_tokens = special_image_mask.sum()
+    if image_features is not None:
+        check_placeholder_count(special_image_mask, image_features.shape[0], "Image features and image tokens")
     special_image_mask = special_image_mask.unsqueeze(-1).expand_as(inputs_embeds).to(inputs_embeds.device)
-    if image_features is not None and inputs_embeds[special_image_mask].numel() != image_features.numel():
-        raise ValueError(
-            f"Image features and image tokens do not match: tokens: {n_image_tokens}, features {image_features.shape[0]}"
-        )
 
-    n_video_tokens = special_video_mask.sum()
+    if video_features is not None:
+        check_placeholder_count(special_video_mask, video_features.shape[0], "Video features and video tokens")
     special_video_mask = special_video_mask.unsqueeze(-1).expand_as(inputs_embeds).to(inputs_embeds.device)
-    if video_features is not None and inputs_embeds[special_video_mask].numel() != video_features.numel():
-        raise ValueError(
-            f"Videos features and video tokens do not match: tokens: {n_video_tokens}, features {video_features.shape[0]}"
-        )
 
     return special_image_mask, special_video_mask
+
+
+def insert_placeholder_rows(
+    inputs_embeds: torch.Tensor,  # [B,N,C]
+    token_mask: torch.Tensor,  # [B,N] bool
+    rows: torch.Tensor,  # [R,C]
+) -> torch.Tensor:  # [B,N,C]
+    """``inputs_embeds`` with its ``token_mask`` positions replaced by ``rows``, in row-major order.
+
+    Equal, forward and backward, to ``inputs_embeds.masked_scatter(mask, rows)`` with ``mask`` the expanded
+    ``token_mask``, without a host sync: ``masked_scatter``'s backward selects the gradient rows with ``nonzero``,
+    which waits for the GPU. Here the positions come from ``nonzero_static`` sized by the row count, and
+    :func:`check_placeholder_count` checks that ``token_mask`` holds exactly ``R`` positions (on the device in
+    training, recoverably on the host without gradients). ``index_put`` rather than ``index_copy``: autograd keeps
+    only the ``[R]`` positions for backward, where ``index_copy`` would also keep the ``[R,C]`` rows alive until then.
+    """
+    num_rows = rows.shape[0]
+    check_placeholder_count(token_mask, num_rows, "Placeholder tokens and feature rows")
+    index = torch.nonzero_static(token_mask.reshape(-1), size=num_rows).squeeze(1)  # [R]
+    flat = inputs_embeds.reshape(-1, inputs_embeds.shape[-1])  # [B*N,C]
+    return flat.index_put((index,), rows.to(flat.dtype)).view_as(inputs_embeds)

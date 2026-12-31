@@ -12,7 +12,10 @@ from typing import Any
 
 import pytest
 import torch
+from omegaconf import DictConfig
 
+from cosmos_framework.configs.core import LazyCall
+from cosmos_framework.runtime.manifests.wan2pt2 import Wan2pt2VAEInterface
 from cosmos_framework.posttrain.model.cosmos3 import (
     Cosmos3FlowPolicy,
     _Cosmos3FlowCondition,
@@ -208,6 +211,8 @@ def _mot_executor(pipeline: Any, **executor_members: Any) -> Any:
 class _ReferenceSemanticsConfig:
     """Minimal config surface that varies the pipeline's non-tensor timestep scale."""
 
+    tokenizer: DictConfig | None = None
+
     def __init__(self, num_train_timesteps: int) -> None:
         self.rectified_flow_inference_config: dict[str, int] = {
             "num_train_timesteps": num_train_timesteps,
@@ -248,6 +253,26 @@ def test_reference_identity_binds_inference_timestep_scale_config() -> None:
     policy_2000 = Cosmos3FlowPolicy(_mot_executor(_ReferenceSemanticsPipeline(2000)), build_ref=False)
 
     assert policy_1000.reference_semantics_identity() != policy_2000.reference_semantics_identity()
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_wan_decoder_offload_preserves_pre_offload_reference_identity() -> None:
+    pipeline = _ReferenceSemanticsPipeline(1000)
+    policy = Cosmos3FlowPolicy(_mot_executor(pipeline), build_ref=False)
+    wan = LazyCall(Wan2pt2VAEInterface)
+    pipeline.config.tokenizer = wan()
+    del pipeline.config.tokenizer["offload_decoder"]
+    historical = policy.reference_semantics_identity()
+
+    for tokenizer in (wan(), wan(offload_decoder=False)):
+        pipeline.config.tokenizer = tokenizer
+        assert policy.reference_semantics_identity() == historical
+        assert tokenizer.offload_decoder is False
+
+    for tokenizer in (wan(offload_decoder=True), wan(chunk_duration=97)):
+        pipeline.config.tokenizer = tokenizer
+        assert policy.reference_semantics_identity() != historical
 
 
 @pytest.mark.L0

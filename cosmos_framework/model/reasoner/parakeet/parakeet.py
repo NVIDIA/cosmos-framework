@@ -191,6 +191,11 @@ class ParakeetAudioModel(nn.Module):
                 f"{encoder_hidden_size} and {self.projector.input_hidden_size}"
             )
 
+    @property
+    def supports_span_local_audio(self) -> bool:
+        """Training BatchNorm needs statistics across all clips, even those owned by other CP ranks."""
+        return not self.encoder.training
+
     def init_weights(self, buffer_device: torch.device | None = None) -> None:
         """Initialize the fresh projector after meta materialization."""
         self.projector.reset_parameters()

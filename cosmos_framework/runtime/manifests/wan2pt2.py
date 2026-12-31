@@ -74,6 +74,7 @@ class WanVAE(Wan2pt2Codec):
         device=DEVICE,
         temporal_window: int | Mapping[str, int] = 4,
         encode_exact_durations: list[int] | None = None,
+        offload_decoder: bool = False,
     ):
         self.dtype = dtype
         self.device = device
@@ -200,9 +201,36 @@ class WanVAE(Wan2pt2Codec):
         # Loading/synchronizing weights canonicalizes strides; restore the channels-last layouts afterwards.
         self.model.enable_channels_last_encoder()
         self.model.enable_channels_last_decoder()
+        self.offload_decoder = offload_decoder
+        if offload_decoder:
+            self._move_decoder("cpu")
+
+    @torch.inference_mode(False)  # Keep copied weights usable outside inference-mode sampling.
+    def _move_decoder(self, device: str | torch.device) -> None:
+        self.model.conv2.to(device=device)
+        self.model.decoder.to(device=device)
+
+    def decode(self, zs: torch.Tensor, clear_decoder_cache: bool = True) -> torch.Tensor:
+        if not self.offload_decoder:
+            return super().decode(zs, clear_decoder_cache)
+        try:
+            self._move_decoder(zs.device)
+            return super().decode(zs, clear_decoder_cache)
+        except BaseException:
+            self.model.clear_decoder_cache()
+            raise
+        finally:
+            self._move_decoder("cpu")
 
 
 class Wan2pt2VAEInterface(Wan2pt2VAEAdapter, Wan2pt2Decoder, Wan2pt2Compile, VideoTokenizerInterface):
+    """Set ``model.config.tokenizer.offload_decoder=true`` for encode-heavy training.
+
+    The frozen native decoder and conv2 stay on CPU between calls. Each native
+    decode temporarily restores them to the latent device and needs GPU headroom.
+    Cached features stay on that device until the decoder cache is cleared.
+    """
+
     def __init__(
         self,
         bucket_name: str = "",
@@ -228,6 +256,7 @@ class Wan2pt2VAEInterface(Wan2pt2VAEAdapter, Wan2pt2Decoder, Wan2pt2Compile, Vid
         temporal_window: int | None = None,
         encode_bucket_multiple: int | None = None,
         causal: bool = True,
+        offload_decoder: bool = False,
     ):
         # Remove temporal_window and encode_bucket_multiple once they have been
         # removed from the uploaded HuggingFace checkpoint.
@@ -261,6 +290,7 @@ class Wan2pt2VAEInterface(Wan2pt2VAEAdapter, Wan2pt2Decoder, Wan2pt2Compile, Vid
             object_store_credential_path_pretrained=object_store_credential_path_pretrained,
             temporal_window=encode_chunk_frames,
             encode_exact_durations=encode_exact_durations,
+            offload_decoder=offload_decoder,
         )
         # ``None`` selects Wan's native decoder. An installed replacement still
         # shares this Wan VAE instance for encoding model input video.

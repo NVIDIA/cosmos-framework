@@ -71,6 +71,11 @@ run() {  # run <node> <cmd...> in the persistent per-node container (venv source
       "$SIGNAL_PATH_PROBE" "$node" "$POSTTRAIN_SIGNAL_PROBE_DIR" "$POSTTRAIN_SIGNAL_PROBE_TOKEN" \
       "${SIGNAL_PATH_TIMEOUT_SECONDS:-120}"
     # Gate the runner itself: activation, trusted setup and discovery must all wait for visibility.
+    if (( GPUS_PER_NODE > 0 )) && [[ -n "${SLURM_JOB_ID:-}" ]]; then
+      # Slurm can omit non-SLURM variables under --export=NIL. Pass the job
+      # identity with the script only for the long-lived GPU namespace.
+      printf -v probe_command '%sposttrain_gpu_job=%q\n' "$probe_command" "$SLURM_JOB_ID"
+    fi
     payload_runner="$probe_command$payload_runner"
   fi
   # Compile caches (inductor, triton AND vLLM's) default NODE-LOCAL: shared defaults ($TMPDIR on
@@ -81,7 +86,7 @@ run() {  # run <node> <cmd...> in the persistent per-node container (venv source
   # ~/.cache/vllm), so it needs its own default: engines on 256 nodes compiling there at once
   # left an entry without its graph -> FXGraphCacheMiss (2026-09-30).
   # Node-local is always coherent.
-  local command=(srun --overlap --nodes=1 --ntasks=1 -w "$node" "${options[@]}"
+  local command=(srun ${POSTTRAIN_STEP_WCKEY:+"--wckey=$POSTTRAIN_STEP_WCKEY"} --overlap --nodes=1 --ntasks=1 -w "$node" "${options[@]}"
     bash -c "$payload_runner" _ "$CONTAINER_WORKDIR" "${VENV_ACTIVATE:-}" "$head_ip"
     "${RAY_RUNTIME_ENV:-}" "${POSTTRAIN_RUNTIME_ENV:-}" "$*")
   if [ "$RAY_OWNS_CONTAINER" = 1 ] && [ "${RAY_CREATE_CONTAINER:-0}" = 1 ]; then
@@ -94,7 +99,7 @@ run() {  # run <node> <cmd...> in the persistent per-node container (venv source
 run_timed() {  # run_timed <node> <seconds> <cmd...>; bounds srun/container attach too
   local node="$1" seconds="$2"
   shift 2
-  timeout "$seconds" srun --overlap --nodes=1 --ntasks=1 -w "$node" "${container_args[@]}" \
+  timeout "$seconds" srun ${POSTTRAIN_STEP_WCKEY:+"--wckey=$POSTTRAIN_STEP_WCKEY"} --overlap --nodes=1 --ntasks=1 -w "$node" "${container_args[@]}" \
     bash -c "$PAYLOAD_RUNNER" _ "$CONTAINER_WORKDIR" "${VENV_ACTIVATE:-}" "$head_ip" \
     "${RAY_RUNTIME_ENV:-}" "${POSTTRAIN_RUNTIME_ENV:-}" "$*"
 }

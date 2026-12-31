@@ -18,6 +18,7 @@ from typing import Any
 
 from cosmos_framework.datasets.generator.lance.deterministic_pack_preprocessing import (
     align_default_system_prompt_stage,
+    normalize_execution_only_arguments,
 )
 from cosmos_framework.datasets.generator.lance.offline_pack_rollout import (
     canonical_json_sha256,
@@ -106,8 +107,9 @@ def runtime_pack_artifact_identity(
     """Preserve strict cursors; bind opt-in cursors to policies and actual preprocessing."""
     if not allow_augmentor_mismatch and not allow_length_mismatch:
         return artifact_id
-    # Keep the pre-stage cursor identity for the equivalent default prompt policy.
-    augmentor_config = align_default_system_prompt_stage(augmentor_config)
+    # Keep the pre-stage cursor identity for the equivalent default prompt policy, and hash settings that only change
+    # how a stage runs (such as the decoder threads) at their defaults: a cursor stays resumable when only they change.
+    augmentor_config = align_default_system_prompt_stage(normalize_execution_only_arguments(augmentor_config))
     return canonical_json_sha256(
         {
             "artifact_id": artifact_id,

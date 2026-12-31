@@ -19,7 +19,10 @@ from cosmos_framework.model.attention.frontend import (
 )
 from cosmos_framework.model.attention.masks import CausalType
 from cosmos_framework.model.mot.attention.av_rotary_cape import apply_av_cape
-from cosmos_framework.model.mot.attention.multiview_attention import multiview_attention
+from cosmos_framework.model.mot.attention.multiview_attention import (
+    multiview_attention,
+    values_for_generation,
+)
 from cosmos_framework.model.mot.attention.multiview_maskless_attention import MultiviewMasklessPlan
 
 
@@ -271,19 +274,43 @@ def two_way_attention(
     if und_only:
         return from_mode_splits(causal_out, causal_out.new_empty((0, causal_out.shape[-1])), packed_query_states)
 
+    # Wait until reasoner self-attention has used the original text V. Only the
+    # generator queries below read the scaled text alongside the unchanged GEN values.
+    packed_value_states = values_for_generation(packed_value_states)
     full_q, full_q_offsets = get_full_only_seq(packed_query_states)
     max_full_len = packed_query_states["max_full_len"]
 
+    full_out = two_way_generator_attention(
+        full_q, full_q_offsets, max_full_len, packed_key_normalized, packed_value_states, use_varlen=use_varlen
+    )
+    return from_mode_splits(causal_out, full_out, packed_query_states)
+
+
+def two_way_generator_attention(
+    full_q: torch.Tensor,  # [N_full,heads,head_dim], the padded GEN stream
+    full_q_offsets: torch.Tensor,  # [S+1] per-sample GEN offsets from get_full_only_seq
+    max_full_len: int,
+    packed_key_states: SequencePack,  # [N_und+N_gen,kv_heads,head_dim]
+    packed_value_states: SequencePack,  # [N_und+N_gen,kv_heads,head_dim]
+    *,
+    use_varlen: bool,
+) -> torch.Tensor:  # [N_full,heads*head_dim]
+    """The generation half of :func:`two_way_attention`: GEN queries over each sample's ``[text ; GEN]`` keys.
+
+    Split out so that a generation tower can attend over text keys and values produced outside this
+    pack's und tower (``PackedAttentionMoT.forward_generator_with_text_kv``) without computing the
+    causal text pass. ``use_varlen`` must be decided by the caller exactly as :func:`two_way_attention` does.
+    """
     # Same treatment as the causal pass, on the stream this pass keys against. full_q is the
     # padded GEN stream, so absent a pad segment its trailing rows fall outside every
     # cumulative range, and a varlen kernel leaves such rows -- and their dq/dk/dv -- exactly
     # as it found them (flash3 demonstrably does; see
     # ``attention_test.test_varlen_attention_backward_writes_query_grad_rows_past_its_ranges``).
     # Covering them needs a segment on both sides: the query side has one from
-    # get_full_only_seq above, and get_all_seq supplies the matching key-side
+    # get_full_only_seq (``full_q_offsets``), and get_all_seq supplies the matching key-side
     # one -- which is why this pass cannot simply reuse the towers' offsets.
     if use_varlen:
-        sample_k, sample_kv_offsets, max_sample_len = get_all_seq(packed_key_normalized)
+        sample_k, sample_kv_offsets, max_sample_len = get_all_seq(packed_key_states)
         sample_v, _, _ = get_all_seq(packed_value_states)
         full_varlen_kwargs: dict[str, Any] = dict(
             cumulative_seqlen_Q=full_q_offsets,
@@ -303,7 +330,7 @@ def two_way_attention(
         # with the varlen branch: it falls back to get_all_seq_unpadded only
         # for a pack with no pad segment, so on a padded pack it would hand this branch
         # exactly the padded stream ruled out above.
-        sample_k = get_all_seq_unpadded(packed_key_normalized)
+        sample_k = get_all_seq_unpadded(packed_key_states)
         sample_v = get_all_seq_unpadded(packed_value_states)
         full_varlen_kwargs = dict()
 
@@ -315,10 +342,7 @@ def two_way_attention(
     )  # [1,N_full,heads,head_dim]
 
     # [1,N_full,heads,head_dim] -> [N_full,heads,head_dim] -> [N_full,heads*head_dim]
-    full_out = full_res.squeeze(0).flatten(-2, -1)  # type: ignore  # [N_full,heads*head_dim]
-
-    out_all = from_mode_splits(causal_out, full_out, packed_query_states)
-    return out_all
+    return full_res.squeeze(0).flatten(-2, -1)  # type: ignore  # [N_full,heads*head_dim]
 
 
 def three_way_attention(
@@ -440,6 +464,9 @@ def three_way_attention(
             return_lse=True,
         )  # full_sa: [1,N_full,heads,head_dim], full_sa_lse: [1,N_full,heads]
 
+    # Scale only the text cross-attention contribution. Its Q/K logits and hence
+    # the weights used to merge it with GEN self-attention stay unchanged.
+    causal_v, _ = get_causal_seq(values_for_generation(packed_value_states))
     full_ca, full_ca_lse = attention(
         full_q.unsqueeze(0),  # [1,N_full,heads,head_dim]
         causal_k_normalized.unsqueeze(0),  # [1,N_und,heads,head_dim]  normed und K for gen→und
@@ -554,6 +581,9 @@ def multi_control_two_way_attention(
 
     # Unpad to avoid padded rows entering the softmax denominator.
     causal_k_v = causal_k[:n_text]  # [N_text, Hkv, D]
+    # Scale the shared text V once before the control loop. Each pass appends its
+    # own control and noisy values at their original scale.
+    causal_v, _ = get_causal_seq(values_for_generation(packed_value_states))
     causal_v_v = causal_v[:n_text]  # [N_text, Hkv, D]
     full_q_v = full_q[:n_full]  # [N_full, Hq,  D]
     full_k_v = full_k[:n_full]  # [N_full, Hkv, D]

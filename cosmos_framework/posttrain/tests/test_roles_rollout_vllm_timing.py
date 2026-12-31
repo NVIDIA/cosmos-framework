@@ -4,14 +4,18 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
 import pytest
+from starlette.datastructures import Headers
 
 from cosmos_framework.posttrain.roles.rollout import vllm
 from cosmos_framework.posttrain.roles.rollout.engine_metrics import EngineMetrics
+from cosmos_framework.posttrain.roles.rollout.serving import engine_metrics as serving_metrics
 from cosmos_framework.posttrain.schema import Trajectory
 from cosmos_framework.posttrain.utils.profile import ProfileRecord
 
@@ -198,3 +202,153 @@ def test_missing_stat_loggers_disable_engine_metrics_with_one_warning(
     warning.assert_called_once()
     assert "stat_loggers" in warning.call_args.args[0]
     assert body.take_engine_metrics() == {}
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_served_scrape_rotates_on_a_paused_engine_while_a_request_stays_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A retract publication keeps training calls open: a running engine refuses the scrape, a paused one rotates."""
+    monkeypatch.setenv("VLLM_API_KEY", "key")
+    clock = [0.0]
+    monkeypatch.setattr(serving_metrics, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    paused = [False]
+
+    async def is_paused() -> bool:
+        return paused[0]
+
+    loggers: list[EngineMetrics] = []
+    engine = SimpleNamespace(logger_manager=SimpleNamespace(stat_loggers=loggers), is_paused=is_paused)
+    app_ref = SimpleNamespace(state=SimpleNamespace(engine_client=engine))
+    streamed, release = asyncio.Event(), asyncio.Event()
+
+    def generated(tokens: int) -> SimpleNamespace:
+        return SimpleNamespace(
+            num_prompt_tokens=0,
+            num_generation_tokens=tokens,
+            time_to_first_tokens_iter=[],
+            prompt_token_stats=SimpleNamespace(computed=0),
+            num_preempted_reqs=0,
+            finished_requests=[],
+        )
+
+    async def generate(_scope: Any, _receive: Any, send: Any) -> None:
+        clock[0] = 1.0
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]})
+        loggers[0].record(None, generated(5))
+        clock[0] = 2.0
+        await send({"type": "http.response.body", "body": b"a", "more_body": True})
+        streamed.set()
+        await release.wait()
+        clock[0] = 8.0
+        await send({"type": "http.response.body", "body": b"b", "more_body": True})
+        clock[0] = 9.0
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    middleware = serving_metrics.ServingMetricsMiddleware(generate)
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def ignore(_message: Any) -> None:
+        return None
+
+    async def call(path: str, headers: list[tuple[bytes, bytes]], send: Any = ignore) -> None:
+        scope = {"type": "http", "method": "POST", "path": path, "headers": headers, "app": app_ref}
+        await middleware(scope, receive, send)
+
+    async def scrape(at: float) -> tuple[int, dict[str, Any]]:
+        clock[0] = at
+        sent: list[dict[str, Any]] = []
+
+        async def collect(message: dict[str, Any]) -> None:
+            sent.append(message)
+
+        await call(serving_metrics.METRICS_ROUTE, [(b"authorization", b"Bearer key")], collect)
+        return sent[0]["status"], json.loads(b"".join(m.get("body", b"") for m in sent[1:]))
+
+    async def scenario() -> list[tuple[int, dict[str, Any]]]:
+        request = asyncio.ensure_future(call("/inference/v1/generate", [(b"x-posttrain-training", b"1")]))
+        await streamed.wait()
+        answers = [await scrape(5.0)]
+        paused[0] = True
+        answers.append(await scrape(6.0))
+        # Tokens recorded after the rotation belong to the next batch only.
+        loggers[0].record(None, generated(3))
+        release.set()
+        await request
+        paused[0] = False
+        answers.append(await scrape(10.0))
+        return answers
+
+    (refused, _), (status, first), (last_status, second) = asyncio.run(scenario())
+    phases = ("prepare_s", "generate_s", "finalize_s", "output_tokens")
+    assert refused == 409
+    assert status == 200 and [first[key] for key in phases] == [1.0, 1.0, 0.0, 5]
+    assert last_status == 200 and [second[key] for key in phases] == [0.0, 6.0, 1.0, 3]
+    assert loggers == []
+
+    # Paused scrapes split calls without changing the engine's phase or token totals: time whose phase is not known
+    # yet (before the headers, after the last output) is reported by a later scrape, and time a sibling already
+    # reported counts once. Each call is a list of events (time, content type or body or None to close). Cases: a
+    # stream scraped before its headers and after its last output, the same before its headers only, a final-only
+    # call, and two streams whose spans overlap a scrape.
+    stream = (b"content-type", b"text/event-stream")
+    final_only = (b"content-type", b"application/json")
+    cases = (
+        ([[(4.0, stream), (6.0, b"x"), (10.0, None)]], [3.0, 8.0], (4.0, 2.0, 4.0, 4)),
+        ([[(8.0, stream), (9.0, b"x"), (9.0, None)]], [6.0], (8.0, 1.0, 0.0, 4)),
+        ([[(8.0, final_only), (9.0, b"x"), (9.0, None)]], [6.0], (0.0, 9.0, 0.0, 4)),
+        (
+            [[(1.0, stream), (2.0, b"x"), (7.0, b"x"), (8.0, None)], [(1.0, stream), (4.0, b"x"), (4.0, None)]],
+            [5.0],
+            (1.0, 6.0, 1.0, 4),
+        ),
+    )
+
+    async def respond(scope: Any, _receive: Any, send: Any) -> None:
+        go, done, events = calls[int(Headers(scope=scope)["x-call"])]
+        for at, event in events:
+            await go.get()
+            clock[0] = at
+            if isinstance(event, tuple):
+                await send({"type": "http.response.start", "status": 200, "headers": [event]})
+            elif event is not None:
+                await send({"type": "http.response.body", "body": event, "more_body": True})
+            done.put_nowait(None)
+
+    async def run(case_calls: list[Any], pauses: list[float]) -> tuple[float, ...]:
+        calls[:] = [(asyncio.Queue(), asyncio.Queue(), events) for events in case_calls]
+        clock[0] = 0.0
+        requests = [
+            asyncio.ensure_future(
+                call("/inference/v1/generate", [(b"x-posttrain-training", b"1"), (b"x-call", str(i).encode())])
+            )
+            for i in range(len(calls))
+        ]
+        await asyncio.sleep(0)  # the calls arrive at 0 s
+        # Tokens generated before the first scrape count in its step, even when it has no phase time to report yet.
+        loggers[0].record(None, generated(4))
+        steps = sorted(
+            [(at, 0, -1) for at in pauses] + [(at, 1, i) for i, (_, _, ev) in enumerate(calls) for at, _ in ev]
+        )
+        reports = []
+        for at, is_event, i in steps:
+            if is_event:
+                calls[i][0].put_nowait(None)
+                await calls[i][1].get()
+            else:
+                paused[0] = True
+                reports.append((await scrape(at))[1])
+                paused[0] = False
+        await asyncio.gather(*requests)
+        reports.append((await scrape(20.0))[1])
+        totals = tuple(sum(report.get(key, 0) for report in reports) for key in phases)
+        return totals, reports[0]["output_tokens"]
+
+    calls: list[Any] = []
+    for case_calls, pauses, unsplit in cases:
+        totals = []
+        for split in (pauses, []):
+            middleware = serving_metrics.ServingMetricsMiddleware(respond)
+            totals.append(asyncio.run(run(case_calls, split)))
+        assert totals == [(unsplit, 4), (unsplit, 4)]

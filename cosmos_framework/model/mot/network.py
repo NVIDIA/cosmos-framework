@@ -12,6 +12,7 @@ import attrs
 import torch
 from omegaconf import DictConfig, ListConfig, OmegaConf
 from torch import nn
+from torch.distributed.tensor import DTensor, distribute_tensor
 from transformers.configuration_utils import PretrainedConfig
 from transformers.modeling_utils import PreTrainedModel
 
@@ -54,6 +55,7 @@ from cosmos_framework.contracts.state import MemoryStatePort as MemoryState
 from cosmos_framework.model.mot.attention.av_rotary_cape import build_av_cape_payload
 from cosmos_framework.model.mot.attention.mot_attention import AttentionMaskType, SplitInfo
 from cosmos_framework.model.attention.flex.torch_backend import FlexBackend
+from cosmos_framework.model.mot.inference_text_kv_memory import InferenceTextKVMemoryState
 from cosmos_framework.model.mot.modality_activity import (
     ParameterActivityRequirement,
     register_modality_module_activity,
@@ -90,8 +92,61 @@ from cosmos_framework.data.generator.conditioning.rig_view_embedding import (
     build_radar_camera_visibility,
 )
 from cosmos_framework.data.sequence_packing.common.spatial_patch import normalize_spatial_patch_hw
+from cosmos_framework.parallelism.context import get_local_tensor_if_DTensor
 from cosmos_framework.parallelism.strategies.fsdp_opaque_input import unwrap_fsdp_opaque_inputs
 # isort: on
+
+
+class TextValueScale(nn.Module):
+    """One generator-side gain per layer, initialized from paired reasoner V RMS ratios.
+
+    Each layer shares one gain across all text tokens, KV heads and channels.
+    Setting s0[l] = RMS(V_old[l]) / RMS(V_new[l]) matches the old reasoner's text V
+    RMS on the calibration prompts. We keep s0 fixed and learn only the correction delta.
+
+    Fixed mode uses s0 directly. Both learned modes start at delta = 0, so their
+    initial gain and derivative with respect to delta both equal s0. The exponential
+    form s0 * exp(delta) stays positive. The linear form s0 * (1 + delta) reaches
+    zero at delta = -1 and becomes negative below it.
+    """
+
+    s0: torch.Tensor
+    delta: nn.Parameter | None
+
+    def __init__(self, num_layers: int, s0: Sequence[float] | float, parameterization: str) -> None:
+        super().__init__()
+        if parameterization not in ("fixed", "exp", "linear"):
+            raise ValueError(f"Unknown text value scale parameterization: {parameterization}")
+        self.parameterization = parameterization
+        self._initial = (float(s0),) * num_layers if isinstance(s0, (float, int)) else tuple(float(v) for v in s0)
+        if len(self._initial) != num_layers or not all(math.isfinite(v) and v > 0 for v in self._initial):
+            raise ValueError(f"s0 must contain {num_layers} finite, positive text value scales")
+        # A single vector keeps these corrections on the auxiliary AdamW path.
+        # Dion2 reserves its orthogonalized updates for matrix and expert weights.
+        self.delta = None if parameterization == "fixed" else nn.Parameter(torch.zeros(num_layers))
+        # Keep the original calibration with the trained weights for inference.
+        self.register_buffer("s0", torch.tensor(self._initial, dtype=torch.float32))
+        if self.delta is not None:
+            # Encode the formula in a key so DCP can check it before any tensor reads.
+            # Fixed scales are already distinguishable by the absence of delta.
+            self.register_buffer(f"mode_{parameterization}", torch.zeros(1, dtype=torch.uint8))
+
+    def reset_parameters(self, device: torch.device | None = None) -> None:
+        # Rebuild the config-derived buffer after meta construction and to_empty().
+        self.s0 = torch.tensor(self._initial, device=device or self.s0.device, dtype=torch.float32)
+        if self.delta is not None:
+            nn.init.zeros_(self.delta)
+            self.get_buffer(f"mode_{self.parameterization}").zero_()
+
+    def effective_scale(self, delta: torch.Tensor | None) -> torch.Tensor:
+        """Apply the layer corrections to the calibration using a full, unsharded vector."""
+        if delta is None:
+            return self.s0
+        delta = delta.float()
+        return self.s0 * (delta.exp() if self.parameterization == "exp" else 1.0 + delta)
+
+    def forward(self) -> torch.Tensor:
+        return self.effective_scale(self.delta)
 
 
 class Cosmos3VFMNetworkConfig(PretrainedConfig):
@@ -141,8 +196,10 @@ class Cosmos3VFMNetworkConfig(PretrainedConfig):
         lidar_patch_spatial_hw: int | tuple[int, int] | None = None,
         radar_patch_spatial_hw: int | tuple[int, int] | None = None,
         radar_sensor_embedding_slots: int = 0,
+        text_value_scaling: Mapping[str, Any] | None = None,
         **kwargs,
     ):
+        self.text_value_scaling = text_value_scaling
         self.vision_gen = vision_gen
         # Surround radar: one zero-initialised learned row per radar sensor slot (0 = front), added to every token of
         # that sensor's radar items. 0 = off: no module, no parameters, no change.
@@ -313,6 +370,13 @@ class Cosmos3VFMNetwork(PreTrainedModel):
         # rescale timesteps before embedding; avoid hard-coding 1e-3 by computing it from
         # the configured scheduler resolution.
         num_train_timesteps = config.rectified_flow_inference_config.num_train_timesteps
+        # The pipeline config's text value scaling reaches the network config unless network_config_kwargs sets it.
+        network_config_kwargs: dict[str, Any] = dict(getattr(config, "network_config_kwargs", None) or {})
+        if "text_value_scaling" not in network_config_kwargs:
+            text_value_scaling = getattr(config, "text_value_scaling", None)
+            if text_value_scaling is not None:
+                network_config_kwargs["text_value_scaling"] = text_value_scaling
+
         network_config = Cosmos3VFMNetworkConfig(
             vlm_config=language_model.config,
             latent_patch_size=config.diffusion_expert_config.patch_spatial,
@@ -364,7 +428,7 @@ class Cosmos3VFMNetwork(PreTrainedModel):
             sound_dim=config.sound_dim,
             sound_latent_fps=config.sound_latent_fps,
             enable_input_bias=config.enable_input_bias,
-            **dict(getattr(config, "network_config_kwargs", None) or {}),
+            **network_config_kwargs,
             temporal_compression_factor_vision=getattr(config, "temporal_compression_factor_vision", 4),
             temporal_compression_factor_sound=getattr(config, "temporal_compression_factor_sound", 1),
         )
@@ -402,6 +466,12 @@ class Cosmos3VFMNetwork(PreTrainedModel):
         self.num_gen_kv_heads = gen_kv_heads.pop() if gen_kv_heads else self.num_und_kv_heads
         self.head_dim = text_config.head_dim
         self.num_hidden_layers = text_config.num_hidden_layers
+        # The generator optimizer selects delta by matching "moe_gen" in its parameter name.
+        self.text_value_scale_moe_gen: TextValueScale | None = (
+            TextValueScale(self.num_hidden_layers, **config.text_value_scaling)
+            if config.text_value_scaling is not None
+            else None
+        )
         self.attention_io_layout = "sequence_sharded"
         self.predict_text_tokens = config.predict_text_tokens
 
@@ -691,6 +761,9 @@ class Cosmos3VFMNetwork(PreTrainedModel):
         self.parallel_dims = None
 
     def init_weights(self, buffer_device: torch.device | None):
+        if self.text_value_scale_moe_gen is not None:
+            self.text_value_scale_moe_gen.reset_parameters(device=buffer_device)
+
         if self.config.vision_gen or self.config.action_gen or self.config.sound_gen:
             self.time_embedder._init_weights(buffer_device=buffer_device)
 
@@ -2145,6 +2218,10 @@ class Cosmos3VFMNetwork(PreTrainedModel):
         if self.config.sound_gen and "sound" in input_shards:
             self._encode_sound(packed_seq, packed_sequence, target_dtype, *input_shards["sound"])
         input_pack = ownership.pack(packed_sequence)
+        if self.text_value_scale_moe_gen is not None:
+            if memory is not None and not isinstance(memory, InferenceTextKVMemoryState):
+                raise ValueError("Text value scaling supports joint attention and inference text K/V reuse only")
+            input_pack["gen_text_value_scales"] = self.text_value_scale_moe_gen()
         # The independent local streams now own their storage; release the assembly buffer.
         del packed_sequence
         packed_position_ids = ownership.position_ids  # [L] or [3,L] for CP; [N] or [3,N] otherwise
@@ -2233,6 +2310,124 @@ class Cosmos3VFMNetwork(PreTrainedModel):
             output_dict["ce_preds"] = packed_ce_preds
 
         return output_dict
+
+    @torch.no_grad()
+    def warm_start_post_attention_norm(
+        self,
+        target_layer: int,
+        neighbor_layers: Sequence[int],
+    ) -> None:
+        """Reinitialize ``target_layer``'s gen post-attention RMSNorm weight from fp32-averaged ``neighbor_layers``."""
+        resolved_target = int(target_layer)
+        resolved_neighbors = tuple(int(layer) for layer in neighbor_layers)
+        if not resolved_neighbors:
+            raise ValueError("neighbor_layers must not be empty")
+        if resolved_target in resolved_neighbors:
+            raise ValueError(
+                f"target_layer {resolved_target} must not appear in neighbor_layers {list(resolved_neighbors)}"
+            )
+        layers = self.language_model.model.layers
+        target_weight = _post_attention_norm_weight(layers[resolved_target])  # [C]
+        target_local: torch.Tensor = get_local_tensor_if_DTensor(target_weight)  # [C_local]
+        neighbor_locals: list[torch.Tensor] = []
+        for idx in resolved_neighbors:
+            weight = _post_attention_norm_weight(layers[idx])  # [C]
+            if isinstance(target_weight, DTensor):
+                if not isinstance(weight, DTensor) or (
+                    weight.device_mesh != target_weight.device_mesh or weight.placements != target_weight.placements
+                ):
+                    raise ValueError(f"Layer {idx} norm sharding does not match layer {resolved_target}")
+            elif isinstance(weight, DTensor) or weight.shape != target_weight.shape:
+                raise ValueError(f"Layer {idx} norm shape/type does not match layer {resolved_target}")
+            neighbor_local: torch.Tensor = get_local_tensor_if_DTensor(weight)  # [C_local]
+            neighbor_locals.append(neighbor_local.detach().float())  # [C_local]
+        averaged_local = (
+            torch.stack(neighbor_locals, dim=0)  # [K,C_local]
+            .mean(dim=0)  # [C_local]
+            .to(device=target_local.device, dtype=target_local.dtype)  # [C_local]
+        )
+        target_local.copy_(averaged_local)
+
+    def freeze_post_attention_norm(self, target_layer: int) -> bool:
+        """Freeze ``target_layer``'s gen post-attention RMSNorm weight and return whether it was trainable."""
+        target_weight = _post_attention_norm_weight(self.language_model.model.layers[int(target_layer)])  # [C]
+        was_trainable = target_weight.requires_grad
+        target_weight.requires_grad_(False)
+        target_weight.grad = None
+        return was_trainable
+
+    @torch.no_grad()
+    def reinit_moe_gen_gate(
+        self,
+        target_layer: int,
+        *,
+        std: float = 0.001,
+        seed: int = 0,
+    ) -> bool:
+        """Reinitialize ``target_layer``'s gen MoE router gate (and zero ``expert_bias`` if present)."""
+        gate_init_std = float(std)
+        if gate_init_std <= 0.0:
+            raise ValueError(f"std must be positive, got {std}")
+        gate_weight, expert_bias = _moe_gate_weight_and_bias(
+            self.language_model.model.layers[int(target_layer)]
+        )  # ([E,C], [E] | None)
+        gate_local: torch.Tensor = get_local_tensor_if_DTensor(gate_weight)  # [E_local,C_local]
+        generator = torch.Generator(device="cpu").manual_seed(int(seed))
+        full_gate = (
+            torch.randn(tuple(gate_weight.shape), generator=generator, dtype=torch.float32) * gate_init_std
+        )  # [E,C]
+        if isinstance(gate_weight, DTensor):
+            mesh_device = torch.device(gate_weight.device_mesh.device_type)
+            if mesh_device.type == "cuda":
+                mesh_device = torch.device("cuda", torch.cuda.current_device())
+            sharded_gate = distribute_tensor(
+                full_gate.to(device=mesh_device, dtype=gate_local.dtype),  # [E,C]
+                device_mesh=gate_weight.device_mesh,
+                placements=gate_weight.placements,
+            ).to_local()  # [E_local,C_local]
+            gate_local.copy_(sharded_gate.to(device=gate_local.device, dtype=gate_local.dtype))  # [E_local,C_local]
+        else:
+            gate_local.copy_(full_gate.to(device=gate_local.device, dtype=gate_local.dtype))  # [E,C]
+        if expert_bias is not None:
+            bias_local: torch.Tensor = get_local_tensor_if_DTensor(expert_bias)  # [E_local]
+            bias_local.zero_()
+            return True
+        return False
+
+
+def _unwrap_layer(layer: torch.nn.Module) -> torch.nn.Module:
+    while True:
+        orig = getattr(layer, "_orig_mod", None)
+        if isinstance(orig, torch.nn.Module):
+            layer = orig
+            continue
+        wrapped = getattr(layer, "_checkpoint_wrapped_module", None)
+        if isinstance(wrapped, torch.nn.Module):
+            layer = wrapped
+            continue
+        return layer
+
+
+def _post_attention_norm_weight(layer: torch.nn.Module) -> torch.nn.Parameter:  # returns [C]
+    norm = getattr(_unwrap_layer(layer), "post_attention_layernorm_moe_gen")
+    weight = getattr(norm, "weight")
+    if not isinstance(weight, torch.nn.Parameter):
+        raise TypeError(f"Expected Parameter at post_attention_layernorm_moe_gen.weight, got {type(weight)}")
+    return weight  # [C]
+
+
+def _moe_gate_weight_and_bias(
+    layer: torch.nn.Module,
+) -> tuple[torch.nn.Parameter, torch.Tensor | None]:  # returns ([E,C], [E] | None)
+    mlp = _unwrap_layer(getattr(_unwrap_layer(layer), "mlp_moe_gen"))
+    gate = _unwrap_layer(getattr(mlp, "gate"))
+    weight = getattr(gate, "weight")
+    if not isinstance(weight, torch.nn.Parameter):
+        raise TypeError(f"Expected Parameter at mlp_moe_gen.gate.weight, got {type(weight)}")
+    expert_bias = getattr(mlp, "expert_bias", None)
+    if expert_bias is not None and not isinstance(expert_bias, torch.Tensor):
+        raise TypeError(f"Expected Tensor or None at mlp_moe_gen.expert_bias, got {type(expert_bias)}")
+    return weight, expert_bias  # ([E,C], [E] | None)
 
 
 def _annotate_multi_control_ranges(attention_meta: SplitInfo, packed_seq: PackedSequence, *, n_gen: int) -> None:

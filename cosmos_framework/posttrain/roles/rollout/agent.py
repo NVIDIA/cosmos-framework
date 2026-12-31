@@ -165,7 +165,10 @@ class AgentRolloutRole(WeightReceiverBase):
         ):
             proxy = self.config["proxy"]
             control_timeout = proxy.get("control_timeout", ServingConfig.control_timeout)
-            timeout = max(ProxyWeightClient.request_timeouts(proxy)) + control_timeout
+            timeout = (
+                max(*ProxyWeightClient.request_timeouts(proxy), ProxyWeightClient.negotiate_request_timeout(proxy))
+                + control_timeout
+            )
             self._weight_group = dist.new_group(backend="gloo", timeout=timedelta(seconds=timeout))
         if self.runtime.nodes_per_replica > 1 and self.rank == 0 and self._rendezvous is None:
             # Keep the vLLM store separate from the already running actor group. Hold the

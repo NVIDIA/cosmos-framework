@@ -246,3 +246,42 @@ def test_hf_forward_stays_silent_when_nothing_is_dropped(monkeypatch: pytest.Mon
     model(**_model_inputs())
 
     assert messages == []
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_validation_cache_bypasses_span_local_frames(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Different slices of one video can have identical grids and cache keys."""
+
+    class Visual(nn.Module):
+        spatial_merge_size: int = 1
+
+        def forward(self, pixels: torch.Tensor, grid: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor]]:
+            return pixels, [pixels + 1]
+
+    visual = Visual()
+    backbone = _FakeHFBackbone()
+    target = nn.Module()
+    target.visual = visual
+    backbone.model = target
+    wrapper = _hf_model_with(backbone, model_type="qwen3_vl")
+    monkeypatch.setenv("COSMOS_FRAMEWORK_VALIDATION_VIDEO_FEATURE_CACHE_SIZE", "2")
+    wrapper._configure_validation_video_feature_cache()
+    wrapper._cosmos_validation_video_cache_active = True
+    wrapper._cosmos_validation_video_cache_keys = ["same-video"]
+    grid = torch.tensor([[3, 1, 1]])
+    frames = torch.arange(6).view(-1, 1)
+    # The cache is installed before apply_cp attaches the group.
+    monkeypatch.setattr(target, "_cosmos_cp_local_vision_group", object(), raising=False)
+    for pixels in (frames[:3], frames[2:5]):
+        main, layers = visual(pixels, grid)
+        torch.testing.assert_close(main, pixels)
+        torch.testing.assert_close(layers[0], pixels + 1)
+    stats = wrapper.clear_validation_video_feature_cache()
+    assert stats is not None and stats["entries"] == 0
+
+    monkeypatch.delattr(target, "_cosmos_cp_local_vision_group")
+    visual(frames[:3], grid)
+    visual(frames[:3], grid)
+    stats = wrapper.clear_validation_video_feature_cache()
+    assert stats is not None and stats["hits"] == 1

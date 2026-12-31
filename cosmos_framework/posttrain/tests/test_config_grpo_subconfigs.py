@@ -174,3 +174,78 @@ def test_grpo_objective_identity_records_each_loss_semantic() -> None:
     )
     assert sequence.identity["importance_sampling_level"] == "sequence"
     assert set(sequence.identity) == token_level_keys | {"importance_sampling_level"}
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_cispo_recipe_binds_the_surrogate_and_refuses_incompatible_ratios(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataclasses import replace
+
+    from cosmos_framework.posttrain.algorithm.agent_grpo import make_recorded_objective
+    from cosmos_framework.posttrain.config.build import build_objective
+    from cosmos_framework.posttrain.config.config_grpo import PosttrainGRPOConfig
+    from cosmos_framework.posttrain.config.rl import BehaviorCorrectionConfig, ScoreCenteringConfig
+    from cosmos_framework.posttrain.configs import cispo_qwen3b_gsm8k, grpo_qwen3b_gsm8k
+    from cosmos_framework.posttrain.entrypoints.grpo import _validate_online_backend
+    from cosmos_framework.posttrain.tests.helpers.config import skip_recipe_registration
+
+    skip_recipe_registration(monkeypatch, grpo_qwen3b_gsm8k._make_root_config, PosttrainGRPOConfig)
+    cfg = cispo_qwen3b_gsm8k.make_config()
+    rl = replace(cfg.rl)
+    identity = build_objective(rl, "unused", packer=object()).identity
+    assert identity["surrogate"] == cfg.algorithm == "cispo"
+    assert (identity["epsilon_low"], identity["epsilon_high"]) == (1.0, 5.0)
+    assert cfg.rollout.temperature == identity["temperature"] == 1.0
+    assert identity["use_rollout_logprobs_for_loss"]
+    tis = BehaviorCorrectionConfig(mode="tis", tis_clip=6.0)
+    for invalid in (
+        dict(importance_sampling_level="sequence"),
+        dict(lower_bound_ratio=3.0),
+        dict(epsilon_high=float("inf")),
+        dict(behavior_correction=tis),
+        dict(use_rollout_logprobs_for_loss=False),
+    ):
+        with pytest.raises(ValueError, match="CISPO|already clips"):
+            replace(rl, **invalid)
+
+    cfg.rl = replace(
+        rl,
+        use_rollout_logprobs_for_loss=False,
+        score_centering=ScoreCenteringConfig(enabled=True, compose="tis", tis_clip=6.0),
+    )
+    _validate_online_backend(cfg, cfg.rl)
+    assert build_objective(cfg.rl, "unused", packer=object()).identity["score_centering"]["compose"] == "tis"
+
+    cfg.rl = replace(rl, use_rollout_logprobs_for_loss=False, behavior_correction=tis)
+    agent = make_recorded_objective(replace(cfg.rl, loss_type="seq-mean-token-mean"))
+    assert agent.identity["behavior_correction"] == {"mode": "tis", "clip": 6.0}
+    with pytest.raises(ValueError, match="behavior_correction.mode='tis'"):
+        build_objective(cfg.rl, "unused", packer=object())
+    with pytest.raises(ValueError, match="behavior_correction.mode='tis'"):
+        _validate_online_backend(cfg, cfg.rl)
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+def test_cispo_tis_cap_allows_decimal_roundoff_only() -> None:
+    from dataclasses import replace
+
+    from cosmos_framework.posttrain.config.rl import BehaviorCorrectionConfig, ScoreCenteringConfig, validate_cispo
+
+    text = GRPOConfig(
+        grpo_surrogate="cispo",
+        epsilon_low=1.0,
+        epsilon_high=0.14,
+        lower_bound_ratio=0.0,
+        use_rollout_logprobs_for_loss=False,
+        score_centering=ScoreCenteringConfig(enabled=True, compose="tis", tis_clip=1.14),
+    )
+    agent = replace(
+        text,
+        score_centering=ScoreCenteringConfig(),
+        behavior_correction=BehaviorCorrectionConfig(mode="tis", tis_clip=1.14),
+    )
+    validate_cispo(agent, recorded=True)
+    for rl in (text, agent):
+        with pytest.raises(ValueError, match="matching TIS"):
+            replace(rl, epsilon_high=0.14 + 1e-12)

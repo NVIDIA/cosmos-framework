@@ -5,18 +5,34 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlsplit
 
-from cosmos_framework.posttrain.config.speculative import effective_speculative_method
+from cosmos_framework.posttrain.config.speculative import (
+    effective_speculative_method,
+    normalize_speculative_config,
+    warn_block_verification,
+)
 from cosmos_framework.posttrain.roles.rollout.serving import suffix_first
+from cosmos_framework.posttrain.roles.rollout.serving.dspark_conv.preflight import (
+    check_draft_pair,
+    draft_vocabulary_tensors,
+    is_dspark_conv_draft,
+)
 from cosmos_framework.posttrain.roles.rollout.serving.families import DEFAULT_FAMILY, SingleTurn, load_family
-from cosmos_framework.posttrain.roles.rollout.serving.sampling import DEFAULT_SAMPLING, service_temperatures
+from cosmos_framework.posttrain.roles.rollout.serving.sampling import (
+    DEFAULT_SAMPLING,
+    SamplingContract,
+    bounded_top_k,
+    service_temperatures,
+)
 from cosmos_framework.posttrain.roles.rollout.serving.suffix_first.preflight import require_suffix_first_speculation
+from cosmos_framework.posttrain.roles.rollout.serving.tp_ranks import resolve_rank_exchange
 from cosmos_framework.posttrain.roles.rollout.serving.types import JsonObject
 
 # The proxy's default listening ports: the range OCI admits from Lepton's sandboxes (TCP 60000-60100, measured
@@ -24,7 +40,33 @@ from cosmos_framework.posttrain.roles.rollout.serving.types import JsonObject
 # outgoing connection holds may be busy; the proxy skips it.
 PROXY_PORTS = range(60000, 60101)
 WEIGHT_UPDATE_MODES = ("session_drain", "retract")
+MULTI_TURN_ROUTING_POLICIES = ("consistent_hash", "least_load")
+R3_OPTIMIZATIONS = {
+    "r3_snapshot_target_group_only": "POSTTRAIN_R3_TARGET_GROUP",
+    "r3_skip_decode_snapshot": "POSTTRAIN_R3_SKIP_DECODE",
+    "engine_core_numa_affinity": "POSTTRAIN_R3_NUMA",
+}
 REGISTRY_IMAGE = re.compile(r"[a-z0-9][a-z0-9.:-]*/[a-z0-9][a-z0-9._/-]*@sha256:[0-9a-f]{64}")
+
+
+def restore_r3_settings(runtime: dict[str, Any], saved: Mapping[str, bool] | None) -> None:
+    """Restore the previous image's effective choices before resolving new defaults."""
+    if saved is None:
+        # Earlier runs had opt-in switches but no runtime record.
+        for name in R3_OPTIMIZATIONS:
+            if runtime.get(name) is None:
+                runtime[name] = False
+        return
+    if (
+        not isinstance(saved, Mapping)
+        or saved.keys() != R3_OPTIMIZATIONS.keys()
+        or any(type(enabled) is not bool for enabled in saved.values())
+    ):
+        raise ValueError("Invalid saved R3 scheduler settings")
+    for name, enabled in saved.items():
+        if runtime.get(name) is not None and runtime[name] is not enabled:
+            raise ValueError(f"runtime.{name} conflicts with saved R3 scheduler settings")
+    runtime.update(saved)
 
 
 def validate_serving_output_directory(root: Path) -> None:
@@ -72,7 +114,11 @@ class ServingConfig:
     # Retract: the longest a publication may keep admission closed, from the moment it holds calls; past it every
     # held and in-flight call of the publication fails with reason ``publication_timeout``.
     publication_timeout: float = 180.0
-    # Retract: a client stream silent this long while weights publish receives an SSE comment.
+    # Retract: the most weight versions one training session may span (``rl.max_weight_version_span``, derived by the
+    # agent training controller). A call is refused, and its session ends ``staleness_aborted``, when the serving
+    # version is more than this past the oldest version of the session's recorded output. -1 never refuses.
+    max_weight_version_span: int = -1
+    # Minimum interval for SSE comments during hidden decode progress or a retract publication.
     keepalive_interval: float = 15.0
     # Retract: how often a held call and each worker's publication watcher read the shared admission.
     admission_poll_interval: float = 0.05
@@ -85,6 +131,9 @@ class ServingConfig:
     # The engines run a speculative draft with its own weights, which a level-2 sleep discards and the next weights
     # wake reloads (``EngineControl.wake_up``); set from the runtime's ``--speculative-config``.
     speculative_draft: bool = False
+    # Such engines were built with ``runtime.load_format=dummy``: the draft has not read its checkpoint, so every
+    # engine reads it before its first weight stream (``EngineControl.start``).
+    speculative_draft_unloaded: bool = False
     # The proxy URLs the service hands out (controller, agents and their network allowlist) name this interface's
     # IPv4 address, read on the proxy's node at every launch before any engine starts. A node without the interface,
     # or without an IPv4 address on it, fails the launch; the hostname is never a fallback.
@@ -93,6 +142,7 @@ class ServingConfig:
     # derives this limit from the aggregate vLLM sequence budget unless explicitly configured.
     router_max_connections: int = 100
     sampler_top_k: int = 0
+    sampling_support_replay: bool = False
     trust_remote_code: bool = False
     # Private inline draws receive the first token, each interval of tokens, and the terminal.
     # request_timeout applies to the gap between these upstream records.
@@ -107,7 +157,7 @@ class ServingConfig:
     sessions_per_process: int = 64
     processes: int = 1
     forwarder_processes: int = 1
-    # Per-engine vLLM sequence budget used by SingleTurn dynamic load balancing (``SharedEngineLoad``).
+    # Per-engine vLLM sequence budget used by dynamic load balancing (``SharedEngineLoad``).
     engine_max_num_seqs: int | None = None
     # Opt back into pinning each rollout replica to its own engine instead of dynamic SharedEngineLoad balancing.
     static_replica_placement: bool = False
@@ -119,6 +169,18 @@ class ServingConfig:
     # the client echoes with them (``tito._visible``), as LEGO-RL's proxy does for Claude Code, which re-serializes
     # the turns it sends back. Off, every turn matches by its visible content and reasoning.
     tool_turns_by_call_id: bool = False
+    # Deliver undeclared function names and non-object tool arguments as ordinary completed tool calls (with tag-safe
+    # names and ``{"_malformed_arguments": ...}``) instead of refusing with HTTP 502, so agents return recoverable tool
+    # errors while TITO retains the offending tokens and MoE routing inside the trained segment.
+    recover_tool_errors: bool = False
+    # Resolved by the training controller for image teachers that must repeat the engine's preprocessing.
+    rl_decoded_images: bool = False
+    # Resolved by the training controller when Direct group affinity needs SharedEngineLoad tracking and KV polling.
+    direct_group_affinity: bool = False
+    # Resolved from the owning training/evaluation configuration. A standalone
+    # service has no training sources from which to infer a placement policy.
+    multi_turn_session_routing: str = "consistent_hash"
+    multi_turn_eval_session_routing: str = "consistent_hash"
 
     def __post_init__(self) -> None:
         for key in ("model", "revision", "router_url", "admin_token_file"):
@@ -129,6 +191,8 @@ class ServingConfig:
             raise ValueError("serving port or context/output budget is invalid")
         if self.request_timeout <= 0:
             raise ValueError("serving.request_timeout must be positive")
+        if not math.isfinite(self.keepalive_interval) or self.keepalive_interval <= 0:
+            raise ValueError("serving.keepalive_interval must be positive and finite")
         for key in ("abort_timeout", "control_timeout", "update_timeout", "admission_poll_interval"):
             if getattr(self, key) <= 0:
                 raise ValueError(f"serving.{key} must be positive")
@@ -140,8 +204,12 @@ class ServingConfig:
                 raise ValueError("serving.weight_update_mode=retract requires weight updates")
             if not 0 < self.publication_timeout < self.request_timeout:
                 raise ValueError("serving.publication_timeout must be positive and below serving.request_timeout")
-            if not 0 < self.keepalive_interval < self.publication_timeout:
+            if self.keepalive_interval >= self.publication_timeout:
                 raise ValueError("serving.keepalive_interval must be positive and below serving.publication_timeout")
+        if type(self.max_weight_version_span) is not int or self.max_weight_version_span < -1:
+            raise ValueError("serving.max_weight_version_span must be an integer >= -1")
+        if self.max_weight_version_span >= 0 and self.weight_update_mode != "retract":
+            raise ValueError("serving.max_weight_version_span >= 0 requires serving.weight_update_mode=retract")
         if type(self.router_max_connections) is not int or self.router_max_connections < 1:
             raise ValueError("serving.router_max_connections must be a positive integer")
         if type(self.single_turn_stream_interval) is not int or self.single_turn_stream_interval < 1:
@@ -191,7 +259,14 @@ class ServingConfig:
             type(self.engine_max_num_seqs) is not int or self.engine_max_num_seqs < 1
         ):
             raise ValueError("serving.engine_max_num_seqs must be a positive integer")
-        for key in ("clamp_output_budget", "tool_turns_by_call_id", "static_replica_placement"):
+        for key in (
+            "clamp_output_budget",
+            "tool_turns_by_call_id",
+            "recover_tool_errors",
+            "static_replica_placement",
+            "rl_decoded_images",
+            "direct_group_affinity",
+        ):
             if not isinstance(getattr(self, key), bool):
                 raise ValueError(f"serving.{key} must be a bool")
         if not isinstance(self.sampling, dict):
@@ -200,11 +275,31 @@ class ServingConfig:
             not isinstance(self.evaluation_sampling, dict) or not self.evaluation_sampling
         ):
             raise ValueError("serving.evaluation_sampling must be a non-empty object or null")
+        if type(self.sampling_support_replay) is not bool:
+            raise ValueError("sampling_support_replay must be boolean")
+        family = load_family(self.model_family)
+        for name in ("multi_turn_session_routing", "multi_turn_eval_session_routing"):
+            if getattr(self, name) not in MULTI_TURN_ROUTING_POLICIES:
+                raise ValueError(f"{name} must be one of {MULTI_TURN_ROUTING_POLICIES}")
+            if getattr(self, name) == "least_load" and family is SingleTurn:
+                raise ValueError(f"{name}=least_load requires Native sessions")
+        if self.multi_turn_session_routing == "least_load" and self.direct_group_affinity:
+            raise ValueError(
+                "least_load for training requires a Native source, incompatible with direct_group_affinity"
+            )
+        if self.sampling_support_replay or (
+            self.weight_updates and family is not SingleTurn and bounded_top_k(self.sampling)
+        ):
+            SamplingContract.from_agent_proxy(
+                {"sampling_support_replay": True, "sampling": self.sampling, "sampler_top_k": self.sampler_top_k}
+            )
+            object.__setattr__(self, "sampling_support_replay", True)
+            # from_agent_proxy already checked that the JSON value is a positive integer.
+            object.__setattr__(self, "sampler_top_k", cast(int, self.sampling["top_k"]) + 1)
         # Resolved once: every session of the service samples at its purpose's temperature.
         object.__setattr__(self, "_temperatures", service_temperatures(self.sampling, self.evaluation_sampling))
         json.dumps(self.sampling, allow_nan=False)
         json.dumps(self.evaluation_sampling, allow_nan=False)
-        load_family(self.model_family)
 
     @property
     def training_temperature(self) -> float:
@@ -318,11 +413,38 @@ def _option_name(argument: str) -> str:
     return "--" + head.replace("_", "-") + dot + tail
 
 
-_SPECULATIVE_FLAGS = frozenset({"-sc", "--spec-method", "--spec-model", "--spec-tokens"})
+_SPECULATIVE_LONG_FLAGS = ("--speculative-config", "--spec-method", "--spec-model", "--spec-tokens")
 
 
 def _sets_speculation(name: str) -> bool:
-    return name in _SPECULATIVE_FLAGS or name.startswith("--speculative")
+    """Whether vLLM 0.30.0 reads option ``name`` as speculative decoding: ``-sc`` or a long speculative flag, a dotted
+    key of either (``-sc.method``, ``--speculative-config.method``), which its parser merges into the one object, or
+    an abbreviation of a long one (``--specu``: argparse takes any unambiguous prefix of a long option)."""
+    # vLLM merges dotted keys (including -sc.key) and argparse accepts unambiguous
+    # prefixes. Neither may silently override the verifier checked at startup.
+    base = name.partition(".")[0]
+    if base == "-sc" or base.startswith("--speculative"):
+        return True
+    return base.startswith("--sp") and any(flag.startswith(base) for flag in _SPECULATIVE_LONG_FLAGS)
+
+
+# Engine flags of a typed runtime field. The service passes each from its field and only when the field leaves the
+# default (`processes.run_node`), so a passthrough value would reach vLLM while the service's checks and the first
+# publication read the field: --load-format=dummy left a never-sleeping engine's draft unloaded, and routed experts
+# got past the adaptive-verification guard (vLLM 0.30.0).
+_TYPED_ENGINE_FLAGS = {
+    "--load-format": "runtime.load_format",
+    "--enable-return-routed-experts": "runtime.return_routed_experts",
+    "--no-enable-return-routed-experts": "runtime.return_routed_experts",
+}
+
+
+def _typed_field(name: str) -> str | None:
+    """The runtime field whose flag option ``name`` sets: the flag in any spelling or abbreviation (argparse takes
+    any unambiguous prefix of a long option; no other vLLM 0.30.0 option is a prefix of these flags)."""
+    if not name.startswith("--") or len(name) < 3:
+        return None
+    return next((field for flag, field in _TYPED_ENGINE_FLAGS.items() if flag.startswith(name)), None)
 
 
 def speculative_config_argument(arguments: tuple[str, ...] | list[str]) -> dict | None:
@@ -330,10 +452,18 @@ def speculative_config_argument(arguments: tuple[str, ...] | list[str]) -> dict 
 
     Accepts ``--speculative-config`` JSON objects in vLLM's spellings (``--speculative_config``, ``-sc``,
     ``=value``); like vLLM's parser, the last one wins. Refuses the forms vLLM merges into that object
-    (dotted keys, ``--spec-*``), so the method read here is the engine's.
+    (dotted keys of ``-sc`` or ``--speculative-config``, ``--spec-*``) and abbreviations of a long flag
+    (``--specu``), so the config read here is the engine's.
     """
     config = None
     for index, argument in enumerate(arguments):
+        if argument == "--config":
+            # vLLM 0.30.0's FlexibleArgumentParser expands the file into engine arguments (_pull_args_from_config) for
+            # this exact token; "--config" is no engine option, and "--config=..." abbreviates --config-format.
+            raise ValueError(
+                "runtime.engine_arguments cannot pass --config: use one --speculative-config JSON object "
+                "so the service can check the verifier before starting the engine"
+            )
         name = _option_name(argument)
         if not _sets_speculation(name):
             continue
@@ -353,13 +483,66 @@ def speculative_config_argument(arguments: tuple[str, ...] | list[str]) -> dict 
             raise ValueError(f"engine argument {argument!r} needs a JSON object, got {value!r}") from error
         if not isinstance(config, dict):
             raise ValueError(f"engine argument {argument!r} needs a JSON object, got {value!r}")
-    return config
+    return normalize_speculative_config(config) if config is not None else None
 
 
 def speculative_method(arguments: tuple[str, ...] | list[str]) -> str | None:
     """The method the engine runs for the speculative config it receives (`speculative_config_argument`),
     inferred from the draft as vLLM infers it when the config omits ``method`` (`effective_speculative_method`)."""
     return effective_speculative_method(speculative_config_argument(arguments) or {})
+
+
+def draft_installs_rank_exchange(arguments: tuple[str, ...] | list[str]) -> bool:
+    """Only a DSpark Conv draft installs the exchange in its own worker constructor."""
+    speculative = speculative_config_argument(arguments) or {}
+    return is_dspark_conv_draft(speculative.get("model")) and effective_speculative_method(speculative) == "dspark"
+
+
+def require_servable_draft(
+    speculative: Mapping[str, Any] | None,
+    *,
+    model_path: str,
+    load_format: str,
+    return_routed_experts: bool,
+    tensor_parallel_size: int = 1,
+) -> None:
+    """Refuse a speculative draft the runtime's engines could not serve as configured (vLLM 0.30.0).
+
+    * Adaptive verification with recorded routed experts: vLLM drops every completion token's routing row.
+    * Adaptive verification of a DSpark draft at tensor parallel > 1: each rank chooses how many draft positions to
+      verify from its own draft confidences, which the rank exchange (``tp_ranks``) does not share, so ranks can
+      verify different positions of one request.
+    * ``load_format=dummy`` with a draft export that carries its own embedding or LM head: a dummy-built draft
+      shares the target's, and the draft's later read of its checkpoint leaves those shared modules alone, so its
+      own would never be used.
+    * A ``Qwen3DSparkConvModel`` draft and a target that cannot run together (``dspark_conv.preflight``).
+    """
+    if not speculative:
+        return
+    speculative = normalize_speculative_config(speculative)
+    adaptive = speculative.get("enable_adaptive_verification")
+    if adaptive and return_routed_experts:
+        raise ValueError(
+            "the engines' --speculative-config sets enable_adaptive_verification with runtime.return_routed_experts: "
+            "vLLM 0.30.0 then records no routed experts for completion tokens. Disable adaptive verification "
+            "(draft_sample_method=probabilistic with rejection_sample_method=standard is the recommended RL setting)"
+        )
+    if adaptive and tensor_parallel_size > 1 and effective_speculative_method(speculative) == "dspark":
+        raise ValueError(
+            "the engines' --speculative-config sets enable_adaptive_verification for a DSpark draft at "
+            f"runtime.tensor_parallel_size={tensor_parallel_size}: each rank picks the positions it verifies from its "
+            "own draft confidences, which the ranks do not share. Disable adaptive verification"
+        )
+    draft = speculative.get("model")
+    if not isinstance(draft, str) or not Path(draft).is_dir():
+        return
+    if load_format == "dummy" and (own := draft_vocabulary_tensors(draft)):
+        raise ValueError(
+            f"runtime.load_format dummy cannot serve speculative draft {draft!r}, whose export carries its own "
+            f"{own[:3]}: a dummy-built draft shares the target's embedding and LM head. Use load_format auto"
+        )
+    if is_dspark_conv_draft(draft):
+        check_draft_pair(model_path, draft)
 
 
 @dataclass(frozen=True)
@@ -374,7 +557,7 @@ class RuntimeConfig:
     engine_port: int = 18101
     gpu_memory_utilization: float = 0.85
     startup_timeout: float = 1200.0
-    max_images_per_prompt: int = 16
+    max_images_per_prompt: int = 999
     # Single-turn recipes can use the offline vLLM scheduler default for the allocated GPU.
     max_num_seqs: int | None = 4
     # Each engine keeps the raw bytes of recently read processed media objects up to this many bytes.
@@ -411,6 +594,28 @@ class RuntimeConfig:
     # Suffix-first drafting on DSpark engines (``serving.suffix_first``); needs ``weight_updates``, whose worker
     # extension installs it.
     suffix_first_speculation: bool = False
+    # None follows the installed scheduler's capabilities. An explicit True
+    # requires the patch, so unsupported experiments fail before engine launch.
+    r3_snapshot_target_group_only: bool | None = field(default=None, kw_only=True)
+    r3_skip_decode_snapshot: bool | None = field(default=None, kw_only=True)
+    engine_core_numa_affinity: bool = field(default=False, kw_only=True)
+
+    @property
+    def requires_r3_patch(self) -> bool:
+        return any(getattr(self, name) is True for name in R3_OPTIMIZATIONS)
+
+    def r3_settings(self, *, snapshot_supported: bool) -> dict[str, bool]:
+        """Resolve automatic controls once the local vLLM patch chain has been checked."""
+        effective = {}
+        for name in R3_OPTIMIZATIONS:
+            choice = getattr(self, name)
+            effective[name] = self.return_routed_experts and snapshot_supported if choice is None else choice
+        return effective
+
+    def r3_environment(self, *, snapshot_supported: bool) -> dict[str, str]:
+        """Override inherited flags even when a service runs without R3."""
+        settings = self.r3_settings(snapshot_supported=snapshot_supported)
+        return {R3_OPTIMIZATIONS[name]: "1" if enabled else "0" for name, enabled in settings.items()}
 
     def __post_init__(self) -> None:
         if type(self.engine_metrics) is not bool:
@@ -438,6 +643,14 @@ class RuntimeConfig:
             )
         for name in ("engine_arguments", "router_arguments"):
             object.__setattr__(self, name, runtime_arguments(name, getattr(self, name)))
+        typed = sorted(
+            {(argument, field) for argument in self.engine_arguments if (field := _typed_field(_option_name(argument)))}
+        )
+        if typed:
+            raise ValueError(
+                f"runtime.engine_arguments sets {[argument for argument, _ in typed]}; "
+                f"use {sorted({field for _, field in typed})}, which the service's checks read"
+            )
         if self.return_routed_experts and any(
             arg.startswith("-") and arg.split("=", 1)[0].replace("_", "-") == "--kv-offloading-size"
             for arg in self.engine_arguments
@@ -447,8 +660,6 @@ class RuntimeConfig:
                 "configure RoutedExpertsOffloadingConnector with kv_connector_extra_config.cpu_bytes_to_use via "
                 "--kv-transfer-config instead"
             )
-        if not isinstance(self.engine_environment, dict):
-            raise ValueError("runtime.engine_environment must map variable names to values")
         bad = [
             key
             for key, value in self.engine_environment.items()
@@ -457,9 +668,26 @@ class RuntimeConfig:
         if bad:
             raise ValueError(f"runtime.engine_environment {bad!r}: names must be variable names, values strings")
         # Refuses a speculative argument whose method the service could not read as the engine does.
-        speculative_config_argument(self.engine_arguments)
+        speculative = speculative_config_argument(self.engine_arguments)
+        require_servable_draft(
+            speculative,
+            model_path=self.model_path,
+            load_format=self.load_format,
+            return_routed_experts=self.return_routed_experts,
+            tensor_parallel_size=self.tensor_parallel_size,
+        )
+        if self.weight_updates and speculative:
+            warn_block_verification(speculative, setting="runtime.engine_arguments --speculative-config")
         if type(self.suffix_first_speculation) is not bool:
             raise ValueError("runtime.suffix_first_speculation must be a bool")
+        for name, env in R3_OPTIMIZATIONS.items():
+            option = getattr(self, name)
+            if type(option) is not bool and not (option is None and name != "engine_core_numa_affinity"):
+                raise ValueError(f"runtime.{name} must be a bool")
+            if env in self.engine_environment:
+                raise ValueError(f"runtime.engine_environment sets {env}; use runtime.{name}")
+            if getattr(self, name) and not self.return_routed_experts:
+                raise ValueError(f"runtime.{name} requires runtime.return_routed_experts")
         if suffix_first.ENVIRONMENT in self.engine_environment:
             raise ValueError(
                 f"runtime.engine_environment sets {suffix_first.ENVIRONMENT}; use runtime.suffix_first_speculation"
@@ -468,7 +696,7 @@ class RuntimeConfig:
             raise ValueError("runtime.suffix_first_speculation requires runtime.weight_updates (its worker extension)")
         if self.suffix_first_speculation:
             require_suffix_first_speculation(
-                speculative_config_argument(self.engine_arguments),
+                speculative,
                 self.max_num_seqs,
                 setting="runtime.suffix_first_speculation",
                 source="the engines' --speculative-config",
@@ -521,6 +749,16 @@ def runtime_topology(runtime: Mapping[str, Any]) -> tuple[int, int, int]:
     release_staging = runtime.get("release_weight_staging", RuntimeConfig.release_weight_staging)
     if type(weight_updates) is not bool:
         raise ValueError("runtime.weight_updates must be a bool")
+    environment = runtime.get("engine_environment", {})
+    if not isinstance(environment, dict):
+        raise ValueError("runtime.engine_environment must map variable names to values")
+    resolve_rank_exchange(
+        environment,
+        tensor_parallel_size=tp,
+        weight_updates=weight_updates,
+        draft_installs_exchange=tp > 1
+        and draft_installs_rank_exchange(runtime_arguments("engine_arguments", runtime.get("engine_arguments", ()))),
+    )
     if sleep_level is not None and (type(sleep_level) is not int or sleep_level not in (1, 2) or not weight_updates):
         raise ValueError("runtime.sleep_level must be 1 or 2 and requires runtime.weight_updates")
     if type(release_staging) is not bool:
@@ -536,12 +774,24 @@ def agent_serving_topology(
     runtime: Mapping[str, Any], proxy: Mapping[str, Any], *, weight_updates: bool
 ) -> tuple[int, int, int]:
     """Return (replicas, total TP, nodes per replica) for the launcher's and controller's agent service."""
+    for field_name in ("multi_turn_session_routing", "multi_turn_eval_session_routing"):
+        if field_name in proxy:
+            raise ValueError(
+                f"service_config proxy.{field_name} is derived from the training or evaluation configuration"
+            )
     replicas, tp, nodes = runtime_topology(runtime)
     if nodes > 1:
         if runtime.get("weight_updates", RuntimeConfig.weight_updates) is not weight_updates:
             raise ValueError(f"multi-node TP requires runtime.weight_updates={weight_updates} for this agent entry")
-        if proxy.get("weight_update_mode", ServingConfig.weight_update_mode) != "session_drain":
-            raise ValueError("multi-node TP requires proxy.weight_update_mode='session_drain'")
+        mode = proxy.get("weight_update_mode", ServingConfig.weight_update_mode)
+        if mode not in WEIGHT_UPDATE_MODES:
+            raise ValueError(f"serving.weight_update_mode must be one of {WEIGHT_UPDATE_MODES}")
+        if mode == "retract" and (not weight_updates or runtime.get("sleep_level") is not None):
+            raise ValueError(
+                "multi-node TP with proxy.weight_update_mode='retract' requires "
+                "runtime.weight_updates=True without runtime.sleep_level; otherwise use "
+                "proxy.weight_update_mode='session_drain'"
+            )
         if load_family(proxy.get("model_family", DEFAULT_FAMILY)) is SingleTurn:
             raise ValueError("a multi-node agent service cannot use the single-turn family")
     return replicas, tp, nodes
