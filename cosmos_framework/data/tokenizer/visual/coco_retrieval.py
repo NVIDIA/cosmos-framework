@@ -45,7 +45,6 @@ from cosmos_framework.data.tokenizer.visual.tokenizer_data_sources import (
     get_local_eval_dataset_identity,
 )
 
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
