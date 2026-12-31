@@ -171,7 +171,9 @@ tools) can load task-specific instructions for this repo from the bundled
 AgentSkills. Each skill is a self-contained `SKILL.md` that the agent
 invokes automatically when the user's request matches its description.
 
-Find Generate Media, Reasoning, Transfer, NIM, Action and Simulation inference recipes in [the Cosmos skills directory](https://github.com/NVIDIA/cosmos/tree/main/skills). Framework setup and Simulation post-training recipes live in this repository.
+For the open-source Cosmos3 NIM, start with the [serving skill](./.agents/skills/inference/nim-serving/SKILL.md) or choose an [optimization skill](./.agents/skills/optimizations/README.md).
+
+Find Generate Media, Reasoning, Transfer, packaged NIM, Action and Simulation inference recipes in [the Cosmos skills directory](https://github.com/NVIDIA/cosmos/tree/main/skills). Framework setup and Simulation post-training recipes live in this repository.
 
 Framework skills live in [`.agents/skills/`](./.agents/skills) (canonical) and are
 mirrored under [`.claude/skills/`](./.claude/skills) for Claude Code:
@@ -181,7 +183,7 @@ mirrored under [`.claude/skills/`](./.claude/skills) for Claude Code:
 | [`cosmos3-setup`](./.agents/skills/cosmos3-setup/SKILL.md)                       | Installation, environment setup, checkpoint downloads, Docker.                                                                           |
 | [`cosmos3-codebase-nav`](./.agents/skills/cosmos3-codebase-nav/SKILL.md)         | "Where is X" / "where do I change parameter Y" questions across `cosmos_framework/`.                                                     |
 | [`cosmos3-inference`](./.agents/skills/cosmos3-inference/SKILL.md)               | Running offline or online inference, parallelism, sampling parameters.                                                                   |
-| [`cosmos3-serving`](./.agents/skills/cosmos3-serving/SKILL.md)                   | Building, configuring and troubleshooting the Cosmos3 NIM Recipe container in `nim/`.                                                    |
+| [`nim-serving`](./.agents/skills/inference/nim-serving/SKILL.md)                 | Building, configuring and troubleshooting the Cosmos3 NIM Recipe container in `nim/`.                                                    |
 | [`cosmos3-post-training`](./.agents/skills/cosmos3-post-training/SKILL.md)       | SFT post-training end-to-end: data prep, DCP conversion, launch, export.                                                                 |
 | [`cosmos-automl`](./.agents/skills/cosmos-automl/SKILL.md)                       | Reasoner hyperparameter search and GEPA prompt optimization; [main/development-branch setup](./docs/automl.md#installation-from-source). |
 | [`cosmos3-env-troubleshoot`](./.agents/skills/cosmos3-env-troubleshoot/SKILL.md) | Diagnosing install/runtime errors (ImportError, CUDA, Docker, checkpoint failures).                                                      |

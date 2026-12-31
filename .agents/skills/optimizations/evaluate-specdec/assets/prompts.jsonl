@@ -1,0 +1,6 @@
+{"id":"text-short","modality":"text","prompt":"Copy this identifier exactly as your final answer, with no explanation: COSMOS-417","check":"exact","expected":"COSMOS-417"}
+{"id":"text-reason","modality":"text","prompt":"A shelf holds 12 boxes of 7 bolts. After 19 bolts are removed, how many remain? Give one short sentence that includes the number as digits.","check":"number","expected":"65"}
+{"id":"text-json","modality":"text","prompt":"Return only the JSON object with key \"colors\" and value an array of the words red, green and blue in alphabetical order.","check":"json","expected":"{\"colors\":[\"blue\",\"green\",\"red\"]}"}
+{"id":"text-long","modality":"text","prompt":"Explain how a thermostat uses a feedback loop. Include a heating example and a cooling example. Use three paragraphs and about 120 words.","expected":"temperature"}
+{"id":"image-caption","modality":"image","media":"robot_153.jpg","prompt":"Describe the robot's surroundings and the objects near it in two sentences. Mention only what is visible."}
+{"id":"video-caption","modality":"video","media":"video_caption.mp4","prompt":"Describe the actions in this clip in temporal order. Mention a visible change between the start and the end. Use at most three sentences."}

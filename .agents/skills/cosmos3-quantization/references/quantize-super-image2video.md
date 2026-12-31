@@ -11,7 +11,7 @@ Image-to-Video calibration conditions on a clean first frame (a real image, enco
 VAE) and holds it fixed while denoising the rest of the clip — matching how the model is
 served. You provide the conditioning images in the next step.
 
-> **Skill note (not in the source):** this file is the cookbook notebook `quantize_super_image2video.ipynb` (retired into this skill from `.agents/skills/cookbooks/cosmos3/quantization/quantize_super_image2video.ipynb`, cosmos-framework `main` bbd4a67) migrated 1:1: every markdown cell and every code cell in the notebook's order, code cells fenced (`python`; `%%bash` cells as `bash` with the magic line removed), outputs omitted (the committed notebook has none). Paths and links are the notebook's own; SKILL.md says where this skill keeps the assets and what replaces the notebook's working directory.
+> **Skill note (not in the source):** this file is the cookbook notebook `quantize_super_image2video.ipynb` (retired into this skill from the former cookbooks/cosmos3/quantization notebook, cosmos-framework `main` bbd4a67) migrated 1:1: every markdown cell and every code cell in the notebook's order, code cells fenced (`python`; `%%bash` cells as `bash` with the magic line removed), outputs omitted (the committed notebook has none). Paths and links are the notebook's own; SKILL.md says where this skill keeps the assets and what replaces the notebook's working directory.
 
 ## 1. Prerequisites
 
@@ -247,6 +247,8 @@ I2V_COND_DIR = os.environ.get('I2V_COND_DIR')  # e.g. '/data/my_cond_images'
 I2V_COND_DATASET = None if I2V_COND_DIR else 'nemotron_vlm_dataset_v2'
 print('conditioning from:', I2V_COND_DIR or f'dataset {I2V_COND_DATASET}')
 ```
+
+> **Skill note (not in the source):** `quantize_fp8_checkpoint` stages into `<output_dir.parent>/.quantized_transformer_i2v.tmp` and removes an existing `transformer/` during assembly. Do not run the fixed-path `OUTPUT_ROOT / '<name>'` cells below directly on a shared directory; execute Variant 3 in [`../SKILL.md`](../SKILL.md#variant-3--fp8-super-image-to-video-base-and-4-step-distilled-i2v), which allocates a fresh per-run root and guards both paths, and inspect the printed `Exported to:` directory.
 
 ## Cosmos3-Super Image-to-Video (Base)
 

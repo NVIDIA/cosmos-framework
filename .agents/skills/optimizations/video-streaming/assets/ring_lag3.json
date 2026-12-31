@@ -1,0 +1,7 @@
+{
+  "system_prompt": "Each image is one observation. On each turn answer Yes or No about the image exactly three observations before the current one. Was a complete glowing green ring visible on the wrist of the robot arm on the right in that earlier image? A cropped or absent ring counts as No. Ignore the blue light. For the first three images answer No. On image four answer about image one, on image five about image two, and continue with this delay.",
+  "question": "Was the whole green ring visible three observations ago?",
+  "fps": 4,
+  "sampling": {"max_tokens": 2, "temperature": 0, "guided_choice": ["Yes", "No"]},
+  "retention": {"max_video_segments": 4, "max_session_tokens": 7000, "max_text_tokens": null, "reprefill_threshold": 0.7, "eviction_policy": "sliding_window"}
+}

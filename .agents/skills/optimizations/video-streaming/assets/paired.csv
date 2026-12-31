@@ -1,0 +1,17 @@
+clip,frame_index,first_exposed,truth,baseline,candidate,baseline_ms,candidate_ms
+turn,0,0,0,0,0,410,430
+turn,1,0,0,0,0,86,47
+turn,2,0,1,1,1,90,49
+turn,3,0,1,1,1,88,50
+turn,4,0,1,1,1,88,48
+turn,5,1,1,1,0,95,420
+turn,6,0,1,1,0,90,50
+turn,7,0,1,1,1,92,52
+turn,8,0,0,0,1,89,50
+turn,9,0,0,0,0,91,51
+turn,10,0,0,0,0,86,47
+turn,11,0,1,1,1,87,49
+turn,12,0,0,0,0,91,50
+turn,13,0,0,0,0,90,48
+turn,14,0,0,0,0,93,47
+turn,15,0,0,0,0,95,46

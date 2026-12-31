@@ -75,7 +75,7 @@ Start with [the inference package map](./docs/code_structure.md#cosmos_framework
 | ---------------------------------------- | ---------------------------------------------------------------- |
 | Cosmos3 NIM (prebuilt container)         | `.agents/skills/cookbooks/cosmos3/nim/README.md`                 |
 | Cosmos3 NIM Recipe (build your own)      | `nim/README.md`                                                  |
-| Serving skill                            | `.agents/skills/cosmos3-serving/`                                |
+| Serving skill                            | `.agents/skills/inference/nim-serving/`                          |
 | Adapt the recipe to another model or API | `nim/docs/code-structure.md`, then `nim/docs/*-optimizations.md` |
 
 ## Documentation
@@ -90,7 +90,9 @@ Start with [the inference package map](./docs/code_structure.md#cosmos_framework
 
 Agent skills (codebase navigation, env troubleshooting, inference, post-training, setup) live in [`.agents/skills/`](./.agents/skills) and [`.claude/skills/`](./.claude/skills).
 
-Find Generate Media, Reasoning, Transfer, NIM, Action and Simulation inference recipes in [the Cosmos skills directory](https://github.com/NVIDIA/cosmos/tree/main/skills). Framework setup and Simulation post-training recipes live in this repository.
+For the open-source Cosmos3 NIM, use the [serving skill](./.agents/skills/inference/nim-serving/SKILL.md) to build the image and send a first request. The [optimization skills](./.agents/skills/optimizations/README.md) cover Generator attention, quantization, weight offloading and DiT caching, Reasoner video processing, speculative decoding and multi-replica routing.
+
+Find Generate Media, Reasoning, Transfer, packaged NIM, Action and Simulation inference recipes in [the Cosmos skills directory](https://github.com/NVIDIA/cosmos/tree/main/skills). Framework setup and Simulation post-training recipes live in this repository.
 
 ## Common Tasks
 

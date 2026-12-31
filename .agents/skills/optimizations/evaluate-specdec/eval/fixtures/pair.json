@@ -1,0 +1,54 @@
+{
+  "description": "Synthetic arithmetic test, not benchmark evidence. The same question is repeated after warmup. Later candidates exercise mismatched precision, missing counters, and zero denominators.",
+  "runs": [
+    {
+      "method": "none",
+      "length": 0,
+      "identity": {"model": "baseline", "target": "toy", "hardware": "simulated", "precision": "bf16", "runtime": "mock"},
+      "config": {"prompts_sha256": "fixture", "seed": 0, "temperature": 0, "top_p": 1, "max_tokens": 32, "repeat": 1, "warmup": 1, "concurrency": 1},
+      "warmup_requests": [{"id": "a", "tokens": 20, "answer": "Blue", "finish_reason": "stop"}],
+      "requests": [{"id": "a", "modality": "text", "tokens": 20, "expected": "blue", "answer": "Blue", "finish_reason": "stop", "ttft_ms": 100, "tpot_ms": 100, "elapsed_s": 2}],
+      "wall_s": 2
+    },
+    {
+      "method": "dflash",
+      "length": 7,
+      "identity": {"model": "candidate", "target": "toy", "hardware": "simulated", "precision": "bf16", "runtime": "mock", "draft": "toy-draft"},
+      "config": {"prompts_sha256": "fixture", "seed": 0, "temperature": 0, "top_p": 1, "max_tokens": 32, "repeat": 1, "warmup": 1, "concurrency": 1},
+      "warmup_requests": [{"id": "a", "tokens": 20, "answer": "Blue", "finish_reason": "stop"}],
+      "requests": [{"id": "a", "modality": "text", "tokens": 20, "expected": "blue", "answer": "Blue", "finish_reason": "stop", "ttft_ms": 50, "tpot_ms": 50, "elapsed_s": 1}],
+      "wall_s": 1,
+      "before": {"engine0": {"drafts": 20, "draft_tokens": 90, "accepted_tokens": 25}},
+      "after": {"engine0": {"drafts": 26, "draft_tokens": 114, "accepted_tokens": 37}}
+    },
+    {
+      "method": "dflash",
+      "length": 7,
+      "identity": {"model": "candidate", "target": "toy", "hardware": "simulated", "precision": "fp8", "runtime": "mock", "draft": "toy-draft"},
+      "config": {"prompts_sha256": "fixture", "seed": 0, "temperature": 0, "top_p": 1, "max_tokens": 32, "repeat": 1, "warmup": 1, "concurrency": 1},
+      "warmup_requests": [{"id": "a", "tokens": 20, "answer": "Blue", "finish_reason": "stop"}],
+      "requests": [{"id": "a", "modality": "text", "tokens": 20, "expected": "blue", "answer": "Blue", "finish_reason": "stop", "ttft_ms": 50, "tpot_ms": 50, "elapsed_s": 1}],
+      "wall_s": 1
+    },
+    {
+      "method": "dflash",
+      "length": 3,
+      "identity": {"model": "candidate", "target": "toy", "hardware": "simulated", "precision": "bf16", "runtime": "mock", "draft": "toy-draft"},
+      "config": {"prompts_sha256": "fixture", "seed": 0, "temperature": 0, "top_p": 1, "max_tokens": 32, "repeat": 1, "warmup": 1, "concurrency": 1},
+      "warmup_requests": [{"id": "a", "tokens": 10, "answer": "Red", "finish_reason": "stop"}],
+      "requests": [{"id": "a", "modality": "text", "tokens": 10, "expected": "blue", "answer": "Red", "finish_reason": "stop", "ttft_ms": 100, "tpot_ms": 100, "elapsed_s": 1}],
+      "wall_s": 1
+    },
+    {
+      "method": "ngram",
+      "length": 3,
+      "identity": {"model": "lookup", "target": "toy", "hardware": "simulated", "precision": "bf16", "runtime": "mock"},
+      "config": {"prompts_sha256": "fixture", "seed": 0, "temperature": 0, "top_p": 1, "max_tokens": 32, "repeat": 1, "warmup": 1, "concurrency": 1},
+      "warmup_requests": [{"id": "a", "tokens": 20, "answer": "Blue", "finish_reason": "stop"}],
+      "requests": [{"id": "a", "modality": "text", "tokens": 20, "expected": "blue", "answer": "Blue", "finish_reason": "stop", "ttft_ms": 100, "tpot_ms": 100, "elapsed_s": 2}],
+      "wall_s": 2,
+      "before": {"engine0": {"drafts": 2, "draft_tokens": 4, "accepted_tokens": 3}},
+      "after": {"engine0": {"drafts": 2, "draft_tokens": 4, "accepted_tokens": 3}}
+    }
+  ]
+}

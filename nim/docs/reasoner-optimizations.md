@@ -31,6 +31,8 @@ Open `reasoner_video_caption/response.txt` under each output root and compare th
 
 ## Speculative decoding
 
+[Evaluate speculative decoding](../../.agents/skills/optimizations/evaluate-specdec/SKILL.md) to compare latency, throughput and answer quality against the same Reasoner without speculation. If you need a draft for a different checkpoint, [train and export a DFlash drafter](../../.agents/skills/optimizations/train-dflash/SKILL.md).
+
 DFlash uses a draft checkpoint to propose tokens that the target model verifies. N-gram speculation finds candidate continuations in the prompt. How much work either saves depends on how often the target accepts the proposals and how many tokens the request generates.
 
 | Environment variable                                                               | Valid values and default                                                                           | Effect                                                                                              |

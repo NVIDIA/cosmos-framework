@@ -1,0 +1,7 @@
+{
+  "system_prompt": "Answer Yes or No about the current image only. Is a complete glowing green ring visible on the wrist of the robot arm on the right? Answer No if the ring is cut off by the image edge or absent. Ignore the blue light.",
+  "question": "Is the whole green ring visible?",
+  "fps": 4,
+  "sampling": {"max_tokens": 2, "temperature": 0, "guided_choice": ["Yes", "No"]},
+  "retention": {"max_video_segments": 4, "max_session_tokens": 7000, "max_text_tokens": null, "reprefill_threshold": 0.7, "eviction_policy": "sliding_window"}
+}

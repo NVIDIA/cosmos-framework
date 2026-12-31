@@ -1,0 +1,2 @@
+# The eval CI checks this tree out without git-lfs: keep the sample clip a plain blob.
+assets/** -filter -diff -merge -text

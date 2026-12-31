@@ -1,0 +1,13 @@
+{
+  "system_prompt": "You are watching a video stream. Each turn adds one image in time order. Focus on the latest image. Use earlier images only to judge motion. Your earlier captions can be wrong. Recheck details before repeating them. After a scene cut, drop details from the old scene. Describe the main action visible now in one short sentence.",
+  "question": "What is happening in the latest image?",
+  "fps": 2,
+  "retention": {
+    "max_video_segments": 4,
+    "max_text_tokens": null,
+    "max_session_tokens": 7000,
+    "reprefill_threshold": 0.7,
+    "eviction_policy": "sliding_window"
+  },
+  "sampling": {"max_tokens": 48, "temperature": 0}
+}

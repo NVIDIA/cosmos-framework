@@ -1,0 +1,6 @@
+step,positive,negative
+0,full,full
+1,reuse,full
+2,full,reuse
+3,reuse,reuse
+4,full,full
