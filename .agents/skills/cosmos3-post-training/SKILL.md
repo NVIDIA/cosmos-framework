@@ -8,17 +8,18 @@ description: >
   inference with the trained DCP checkpoint, and optionally exporting it to
   Hugging Face safetensors. Use when the user asks how to
   post-train Cosmos3, fine-tune on a custom video dataset, export a
-  trained checkpoint, or
-  invoke one of the recipe launch shells (`launch_sft_vision_nano.sh`,
-  `launch_sft_llava_ov.sh`, `launch_sft_videophy2_nano.sh`,
-  plus the `_super` LoRA variant)
-  — or any question about `cu130-train` / `cu128-train`,
+  trained checkpoint, or troubleshoot the general training toolchain,
+  including `cu130-train` / `cu128-train`,
   `convert_model_to_dcp` / `export_model` / `train`,
   or SFT output paths. For dataset captioning / JSONL assembly, see
   `docs/dataset_jsonl.md`.
 ---
 
 # Cosmos3 Post-Training (SFT)
+
+For a specific training recipe, start with [Generation](../cosmos3-post-train-generation/SKILL.md),
+[Reasoning](../cosmos3-post-train-reasoning/SKILL.md), [Action and forward dynamics](../cosmos3-post-train-action/SKILL.md)
+or [four-step distillation](../cosmos3-distillation-generation/SKILL.md).
 
 ## When to use this skill
 

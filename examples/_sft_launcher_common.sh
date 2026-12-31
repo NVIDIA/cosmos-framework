@@ -34,6 +34,40 @@
 
 set -uo pipefail
 
+# The skill launchers prepare their own topology, inputs and logs. Give them
+# the same output directory convention as the examples without duplicating
+# the trainer's environment setup. Run from the Framework checkout root.
+run_training() {
+    IMAGINAIRE_OUTPUT_ROOT="${IMAGINAIRE_OUTPUT_ROOT:-$OUTPUT_ROOT}"
+    IMAGINAIRE_OUTPUT_ROOT="$IMAGINAIRE_OUTPUT_ROOT" PYTHONPATH=. \
+        "$@"
+}
+
+skill_torchrun() {
+    # A site-wide trainer output override must not redirect a fresh run.
+    # In particular, --no-resume can remove a previous job directory.
+    export PYTHONPATH=".${skill_pythonpath:+:$skill_pythonpath}"
+    "${PYTHON_BIN:-python}" - <<'PYTHON' || return 2
+import os
+from pathlib import Path
+from cosmos_framework.configs.core.config import JobConfig
+
+if Path(JobConfig().path_local).resolve() != Path(os.environ["OUTPUT_ROOT"]).resolve():
+    raise SystemExit("Conflicting trainer output directory. Start a fresh shell and set only OUTPUT_ROOT.")
+PYTHON
+    "${TORCHRUN_BIN:-torchrun}" "$@"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" && "${1:-}" == "--torchrun" ]]; then
+    shift
+    : "${OUTPUT_ROOT:?Set OUTPUT_ROOT to the training output directory}"
+    # Skill launchers can supply a local data adapter on PYTHONPATH.
+    skill_pythonpath="${PYTHONPATH:-}"
+    export OUTPUT_ROOT
+    run_training skill_torchrun "$@"
+    exit $?
+fi
+
 : "${TOML_FILE:?TOML_FILE must be set before sourcing _sft_launcher_common.sh}"
 
 # Repo root = parent of the wrapper's directory (examples/).
@@ -58,7 +92,6 @@ OUTPUT_ROOT="${OUTPUT_ROOT:-$WORKDIR/outputs/train}"
 LOG_DIR="$OUTPUT_ROOT/logs"
 TOML_STEM="$(basename "$TOML_FILE" .toml)"
 LOG_FILE="$LOG_DIR/${LOG_FILENAME:-${TOML_STEM}_sft.log}"
-IMAGINAIRE_OUTPUT_ROOT="${IMAGINAIRE_OUTPUT_ROOT:-$OUTPUT_ROOT}"
 mkdir -p "$LOG_DIR"
 
 echo ">>> $(date '+%H:%M:%S') Checking inputs..."
@@ -95,8 +128,7 @@ TORCHRUN_ARGS=(--nproc_per_node="${NPROC_PER_NODE:-8}" --master_port="${MASTER_P
 [[ -n "${NODE_RANK:-}" ]]   && TORCHRUN_ARGS+=(--node_rank="$NODE_RANK")
 [[ -n "${MASTER_ADDR:-}" ]] && TORCHRUN_ARGS+=(--master_addr="$MASTER_ADDR")
 
-IMAGINAIRE_OUTPUT_ROOT="$IMAGINAIRE_OUTPUT_ROOT" PYTHONPATH=. \
-    torchrun "${TORCHRUN_ARGS[@]}" -m cosmos_framework.scripts.train \
+run_training torchrun "${TORCHRUN_ARGS[@]}" -m cosmos_framework.scripts.train \
     --sft-toml="$TOML_FILE" \
     "${TRAILING_ARGS[@]}" \
     2>&1 | tee "$LOG_FILE"

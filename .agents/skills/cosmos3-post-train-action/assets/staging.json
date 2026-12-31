@@ -1,0 +1,45 @@
+{
+  "description": "Synthetic file inventory for launch planning only. Paths relative to the recipe data directory. No data or weights.",
+  "files": [
+    "droid_plus_lerobot_640x360_20260412/success/meta/info.json",
+    "droid_filters/keep_ranges_1_0_1.json",
+    "Cosmos3-DROID/success/meta/info.json",
+    "Cosmos3-DROID/failure/lab-a/meta/info.json",
+    "LIBERO_LeRobot_v3/libero_10/meta/info.json",
+    "LIBERO_LeRobot_v3/libero_goal/meta/info.json",
+    "LIBERO_LeRobot_v3/libero_object/meta/info.json",
+    "LIBERO_LeRobot_v3/libero_spatial/meta/info.json",
+    "robocasa_v30/CloseBlenderLid/2026-01-01/lerobot/meta/tasks.parquet",
+    "robocasa_v30/CloseFridge/2026-01-01/lerobot/meta/tasks.parquet",
+    "robocasa_v30/CloseToasterOvenDoor/2026-01-01/lerobot/meta/tasks.parquet",
+    "robocasa_v30/CoffeeSetupMug/2026-01-01/lerobot/meta/tasks.parquet",
+    "robocasa_v30/NavigateKitchen/2026-01-01/lerobot/meta/tasks.parquet",
+    "robocasa_v30/OpenCabinet/2026-01-01/lerobot/meta/tasks.parquet",
+    "robocasa_v30/OpenDrawer/2026-01-01/lerobot/meta/tasks.parquet",
+    "robocasa_v30/OpenStandMixerHead/2026-01-01/lerobot/meta/tasks.parquet",
+    "robocasa_v30/PickPlaceCounterToCabinet/2026-01-01/lerobot/meta/tasks.parquet",
+    "robocasa_v30/PickPlaceCounterToStove/2026-01-01/lerobot/meta/tasks.parquet",
+    "robocasa_v30/PickPlaceDrawerToCounter/2026-01-01/lerobot/meta/tasks.parquet",
+    "robocasa_v30/PickPlaceSinkToCounter/2026-01-01/lerobot/meta/tasks.parquet",
+    "robocasa_v30/PickPlaceToasterToCounter/2026-01-01/lerobot/meta/tasks.parquet",
+    "robocasa_v30/SlideDishwasherRack/2026-01-01/lerobot/meta/tasks.parquet",
+    "robocasa_v30/TurnOffStove/2026-01-01/lerobot/meta/tasks.parquet",
+    "robocasa_v30/TurnOnElectricKettle/2026-01-01/lerobot/meta/tasks.parquet",
+    "robocasa_v30/TurnOnMicrowave/2026-01-01/lerobot/meta/tasks.parquet",
+    "robocasa_v30/TurnOnSinkFaucet/2026-01-01/lerobot/meta/tasks.parquet"
+  ],
+  "filter": {
+    "https://example.org/recordings/day-1/episode-1/recordings/MP4--sample.mp4": [
+      [
+        0,
+        40
+      ]
+    ],
+    "day-2/episode-2": [
+      [
+        10,
+        50
+      ]
+    ]
+  }
+}

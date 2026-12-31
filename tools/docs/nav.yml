@@ -66,7 +66,7 @@ nav:
           - Sim-Bimanual:
               - Check training data: bimanual_data_preflight.md
               - Stages 0-3 ↗: https://github.com/NVIDIA/cosmos-framework/blob/main/.agents/skills/cosmos3-post-train-simulation-bimanual/SKILL.md
-          - Super four-step (DMD2): skills/cookbooks/cosmos3/generator/audiovisual/distill/README.md
+          - Super four-step (DMD2): skills/cosmos3-distillation-generation/SKILL.md
       - RL:
           - Overview: posttrain/index.md
           - Quickstart: posttrain/howto/run-posttrain.md

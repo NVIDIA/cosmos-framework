@@ -115,7 +115,7 @@ def test_droid_launchers_forward_filter_configuration(
         env["DROID_FILTER_SOURCE_PREFIX"] = "s3://example-bucket/data"
     if success_as_root:
         env["DATASET_PATH"] = env["DROID_ROOT"] = str(dataset / "success")
-    directory = ".agents/skills/cookbooks/cosmos3/generator/action/finetune" if cookbook else "examples"
+    directory = ".agents/skills/cosmos3-post-train-action/references/finetune" if cookbook else "examples"
     result = subprocess.run(
         ["bash", str(root / directory / "launch_sft_action_policy_droid_nano.sh")],
         cwd=root,
