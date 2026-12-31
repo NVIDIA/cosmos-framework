@@ -835,17 +835,20 @@ def wrap_dataset(
         name: str = entry["name"]
         dataset: Dataset | IterableDataset = entry["dataset"]
         ratio: float = float(entry.get("ratio", 1))
-        resolution: str | None = entry.get("resolution", None)
-        if resolution is not None:
-            res_key = str(resolution) if isinstance(resolution, int) else resolution
+        # Keep the ``resolution`` argument intact: it is the fallback for every entry.
+        entry_resolution: str | None = entry.get("resolution", None)
+        if entry_resolution is None:
+            entry_resolution = resolution
+        if entry_resolution is not None:
+            res_key = str(entry_resolution) if isinstance(entry_resolution, int) else entry_resolution
             if res_key not in VIDEO_RES_SIZE_INFO:
                 raise ValueError(
-                    f"Resolution '{resolution}' for dataset '{name}' not found in VIDEO_RES_SIZE_INFO. "
+                    f"Resolution '{entry_resolution}' for dataset '{name}' not found in VIDEO_RES_SIZE_INFO. "
                     f"Available: {list(VIDEO_RES_SIZE_INFO.keys())}"
                 )
         if not isinstance(dataset, IterableDataset):
             dataset = MapToIterableAdapter(dataset)
-        datasets.append({"name": name, "dataset": dataset, "ratio": ratio, "resolution": resolution})
+        datasets.append({"name": name, "dataset": dataset, "ratio": ratio, "resolution": entry_resolution})
 
     # ------------------------------------------------------------------
     # Build the transform pipeline (resolution supplied at call time)
