@@ -86,7 +86,7 @@ def get_ngc_env(level: ClusterEnvInfo = ClusterEnvInfo.BASIC) -> Dict[str, str]:
     elif level == ClusterEnvInfo.DETAILED:
         return {k: os.environ[k] for k in os.environ if k.startswith("NGC_")}
     elif level == ClusterEnvInfo.ALL:
-        return {k: v for k, v in os.environ}
+        return {k: v for k, v in os.environ.items()}
     else:
         raise ValueError(f"Unknown level {level}")
 
