@@ -43,12 +43,15 @@ def validate_qwen3_vl_attention_chunk_budgets(
     if model_type not in {"qwen3_vl", "qwen3_vl_moe"} or attn_implementation != "cosmos":
         return
     from cosmos_framework.model.attention.backends import BACKEND_CHECK_MAP
-
     from cosmos_framework.model.attention.support.environment import filter_attention_backends
 
-    if filter_attention_backends(list(BACKEND_CHECK_MAP)) == ["flash4"] and (
-        vision_max_padded_tokens != 0 or decoder_max_padded_tokens != 0
-    ):
+    backends = filter_attention_backends(
+        [b for b in BACKEND_CHECK_MAP if b != "sdpa"],
+        opt_in_backends=("sdpa",),
+    )
+    # sdpa can't run packed (variable-length) attention, so it doesn't count as a packed backend.
+    packed_backends = [b for b in backends if b != "sdpa"]
+    if packed_backends == ["flash4"] and (vision_max_padded_tokens != 0 or decoder_max_padded_tokens != 0):
         raise ValueError(
             "COSMOS_ATTN_BACKENDS=flash4 requires attention chunking to be disabled. "
             "Set both vision and decoder max_padded_tokens budgets to 0 "
