@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+# Standalone Linux / Python 3.12 example. Run from the source checkout in a
+# dedicated environment. The repository's default Transformers 4 pin conflicts.
+# Use the CPU-capable PyPI build on Linux Arm64.
+torch==2.10.0
+-r runtime.txt

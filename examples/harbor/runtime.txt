@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: OpenMDW-1.1
+# Standalone Linux / Python 3.12 example. Run from the source checkout in a
+# dedicated environment. The repository's default Transformers 4 pin conflicts.
+harbor==0.24.0
+transformers==5.17.0
+tokenizers==0.23.2
+safetensors==0.8.0
+# Imported by the public Posttrain, training and local I/O modules.
+anyio==4.15.1
+attrs==26.1.0
+imageio==2.37.3
+loguru==0.7.3
+numpy==2.1.0
+nvidia-ml-py==13.610.43
+omegaconf==2.3.1
+packaging==26.3
+pandas==3.0.3
+pillow==11.3.0
+pydantic==2.13.5
+PyYAML==6.0.3
+# Local CPU contract tests.
+pytest==9.1.1
