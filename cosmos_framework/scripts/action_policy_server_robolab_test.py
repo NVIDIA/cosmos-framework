@@ -844,3 +844,54 @@ def test_place_observation_video_nonzero_tail_returned_unchanged() -> None:
     video[:, 3] = 7
     out = robolab_server._place_observation_video(video, torch.device("cpu"))
     assert out is video
+
+
+def test_libero_server_json_prompt_matches_the_training_prompt() -> None:
+    """A multi-camera eval request gets the JSON prompt the LIBERO concat_view recipe trains on."""
+    import json
+    from types import SimpleNamespace
+
+    from cosmos_framework.datasets.generator.action.utils.transforms import ActionTransformPipeline
+    from cosmos_framework.simulation.libero.closed_loop_eval import _augment_task_prompt_with_viewpoint
+
+    libero_server, _ = _load_http_policy_servers()
+    task = "put the black bowl on the plate"
+    chunk, fps = 4, 20
+
+    # Training: a LIBEROLeRobotDataset concat_view sample through the recipe's JSON-prompt transform.
+    sample = {
+        "ai_caption": task,
+        "video": torch.zeros((3, chunk + 1, 256, 512), dtype=torch.uint8),  # [C,T,H,W]
+        "action": torch.zeros((chunk, 10), dtype=torch.float32),  # [T,D]
+        "conditioning_fps": torch.tensor(fps, dtype=torch.long),  # []
+        "mode": "wam",
+        "domain_id": torch.tensor(0, dtype=torch.long),  # []
+        "viewpoint": "concat_view",
+        "idle_frames": torch.tensor(0, dtype=torch.long),  # []
+        "additional_view_description": (
+            "The left half shows the third-person view; the right half shows the wrist-mounted camera."
+        ),
+    }
+    trained = ActionTransformPipeline(format_prompt_as_json=True, append_idle_frames=True)(sample, None)
+
+    # Serving: the eval client appends the viewpoint sentences to the task before sending it.
+    service = object.__new__(libero_server.ActionModelService)
+    service.cfg = SimpleNamespace(fps=fps, action_chunk_size=chunk, max_action_dim=64)
+    service._prompt_json_formatter = libero_server.ActionPromptJsonFormatter(caption_key="ai_caption")
+    served = libero_server.ActionModelService._build_json_prompt(
+        service,
+        _augment_task_prompt_with_viewpoint(task, ["agentview", "wrist"]),
+        video=trained["video"],
+        image_size=trained["image_size"],
+    )
+
+    assert json.loads(served) == trained["ai_caption"]
+    assert served == json.dumps(trained["ai_caption"])
+    # A single-camera request carries no viewpoint sentence and is formatted as before.
+    single = libero_server.ActionModelService._build_json_prompt(
+        service, task, video=trained["video"], image_size=trained["image_size"]
+    )
+    assert json.loads(single)["actions"][0]["description"] == f"{task}."
+    assert json.loads(single)["cinematography"]["framing"] == (
+        "This video contains concatenated views from multiple camera perspectives."
+    )
