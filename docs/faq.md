@@ -258,6 +258,29 @@ torchrun --nproc-per-node=8 --master-port=29501 -m cosmos_framework.scripts.infe
 
 Any free port works (e.g. `29501`, `29510`); give each concurrent job on the same node a distinct port. Alternatively, `--rdzv-endpoint=localhost:0` lets `torchrun` auto-pick a free port.
 
+### Q: On a GB300 (Grace) system, model loading and the first video save are much slower than expected
+
+On Grace-based systems such as GB300, the Linux kernel option `init_on_alloc=1` can make Cosmos runs much slower. With this option the kernel fills every newly allocated memory page with zeros, which slows down large GPU memory allocations (model startup) and the first large GPU-to-CPU copy in a run (for example the video save). Ubuntu kernels turn it on by default.
+
+Check whether it is on:
+
+```shell
+sudo dmesg | grep "mem auto-init"   # "heap alloc:on" means init_on_alloc is enabled
+```
+
+To turn it off, add `init_on_alloc=0` to the kernel boot options and reboot:
+
+```shell
+# In /etc/default/grub, append init_on_alloc=0 to GRUB_CMDLINE_LINUX_DEFAULT, then:
+sudo update-grub
+sudo reboot
+grep -o "init_on_alloc=0" /proc/cmdline   # confirm after the reboot
+```
+
+On one GB300 system, Cosmos3-Super text2video (93 frames, 480p) went from about 104 s to about 66 s per run. GPU memory allocation went from about 11 GB/s to about 190 GB/s, and the video save went from about 25 s to under 1 s.
+
+> **Note:** `init_on_alloc` is a security hardening option: with it off, newly allocated memory is not cleared first and can still hold old data. Turn it off only on machines where that is acceptable, such as a dedicated GPU workstation or server.
+
 ---
 
 ## Training
