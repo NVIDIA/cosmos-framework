@@ -133,8 +133,7 @@ class FractalLeRobotDataset(ActionBaseDataset):
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
         mode = self._choose_mode()
-        idx = int(idx)
-        row_idx = idx * self._sample_stride
+        row_idx = self._window_starts[int(idx)]
         observation_rows = self._rows[row_idx : row_idx + self._chunk_length + 1]
         action_rows = observation_rows[: self._chunk_length]
 

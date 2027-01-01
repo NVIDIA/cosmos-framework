@@ -81,6 +81,7 @@ class ActionBaseDataset(ABC, Dataset):
         # subclasses that build their own compact index (e.g. DROIDLeRobotDataset)
         # never touch it, so they must not pay for it at construction.
         self._rows_cache: list[dict[str, Any]] | None = None
+        self._window_starts_cache: list[int] | None = None
 
     @property
     def fps(self) -> float:
@@ -232,5 +233,29 @@ class ActionBaseDataset(ABC, Dataset):
             )
         return self._rows_cache
 
+    @property
+    def _window_starts(self) -> list[int]:
+        """Row index of every sample: the first of ``chunk_length + 1`` frames from one episode.
+
+        ``_rows`` is flat across episodes, so a window starting in the last
+        ``chunk_length`` frames of an episode would run into the next one and pair
+        this episode's video with the next episode's states. Only starts that leave
+        the whole window inside their episode are listed; ``sample_stride`` steps
+        from each episode's first frame. Built lazily on first access, like ``_rows``.
+        """
+        if self._window_starts_cache is None:
+            rows = self._rows
+            starts: list[int] = []
+            episode_start = 0
+            while episode_start < len(rows):
+                episode_index = int(rows[episode_start]["episode_index"])
+                episode_end = episode_start + 1
+                while episode_end < len(rows) and int(rows[episode_end]["episode_index"]) == episode_index:
+                    episode_end += 1
+                starts.extend(range(episode_start, episode_end - self._chunk_length, self._sample_stride))
+                episode_start = episode_end
+            self._window_starts_cache = starts
+        return self._window_starts_cache
+
     def __len__(self) -> int:
-        return max(0, (len(self._rows) - self._chunk_length + self._sample_stride - 1) // self._sample_stride)
+        return len(self._window_starts)
