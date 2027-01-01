@@ -672,7 +672,7 @@ class ActionModelService:
         self._req_id = 0
 
         self.append_duration_fps = _extract_bool_from_config(
-            self.experiment_config, "append_duration_fps", default=True
+            self.experiment_config, "append_duration_fps_timestamps", default=True
         )
         self.append_resolution_info = _extract_bool_from_config(
             self.experiment_config, "append_resolution_info", default=True
@@ -688,7 +688,9 @@ class ActionModelService:
                 self.experiment_config, "format_prompt_as_json", default=False
             )
         self._prompt_json_formatter = (
-            ActionPromptJsonFormatter(caption_key="ai_caption") if self.format_prompt_as_json else None
+            ActionPromptJsonFormatter(caption_key="ai_caption", append_duration_fps_timestamps=self.append_duration_fps)
+            if self.format_prompt_as_json
+            else None
         )
         log.info(
             f"[action-server] prompt augmentation: "
