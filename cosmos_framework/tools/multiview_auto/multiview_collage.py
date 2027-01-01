@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import json
 import math
 import re
 import shutil
@@ -18,7 +19,11 @@ import subprocess
 from pathlib import Path
 
 _VIEW_RE = re.compile(r"^(?P<kind>vision|control)_view(?P<idx>\d+)_(?P<camera>.+)\.mp4$")
-_FFMPEG_SIZE_RE = re.compile(r"(\d{2,5})x(\d{2,5})")
+# ffmpeg's input banner: a stream header, the video size after the pixel format, and the
+# rotation it applies on decode (side data on FFmpeg 5+, a ``rotate`` tag before that).
+_FFMPEG_STREAM_RE = re.compile(r"^\s*Stream #\S+")
+_FFMPEG_VIDEO_SIZE_RE = re.compile(r": Video: .*?, (\d+)x(\d+)")
+_FFMPEG_ROTATION_RE = re.compile(r"rotation of (-?\d+(?:\.\d+)?) degrees|^\s*rotate\s*: (-?\d+)\s*$", re.IGNORECASE)
 MAX_GIF_BYTES = 10 * 1024 * 1024
 _GIF_FPS_CANDIDATES = (12.0, 10.0, 8.0)
 _GIF_MIN_WIDTH = 160
@@ -233,16 +238,56 @@ def _ffmpeg() -> str:
     return imageio_ffmpeg.get_ffmpeg_exe()
 
 
+def _upright(width: int, height: int, rotation: float) -> tuple[int, int]:
+    """Frame size after ffmpeg applies the stream's display rotation, as it does on decode."""
+    return (height, width) if round(abs(rotation)) % 180 == 90 else (width, height)
+
+
 def _parse_ffprobe_size(out: str) -> tuple[int, int] | None:
-    """First ``width,height`` record of ffprobe csv output, or None when there is none."""
-    for line in out.splitlines():
-        fields = line.strip().split(",")
-        if len(fields) == 2 and all(field.isdigit() for field in fields):
-            return int(fields[0]), int(fields[1])
-    return None
+    """Upright ``(width, height)`` of the first stream in ffprobe JSON, or None when there is none."""
+    try:
+        streams = json.loads(out or "{}").get("streams") or []
+    except (json.JSONDecodeError, AttributeError):
+        return None
+    if not streams:
+        return None
+    stream = streams[0]
+    width, height = stream.get("width"), stream.get("height")
+    if not (isinstance(width, int) and isinstance(height, int) and width > 0 and height > 0):
+        return None
+    rotation = stream.get("tags", {}).get("rotate", 0)
+    for side_data in stream.get("side_data_list", []):
+        rotation = side_data.get("rotation", rotation)
+    try:
+        return _upright(width, height, float(rotation))
+    except (TypeError, ValueError):
+        return _upright(width, height, 0)
+
+
+def _parse_ffmpeg_size(err: str) -> tuple[int, int] | None:
+    """Upright size of the first video stream in ``ffmpeg -i`` output, or None when there is none.
+
+    Only that stream's own lines are read, so a size in the file path or in another stream's
+    metadata is never mistaken for it.
+    """
+    size: tuple[int, int] | None = None
+    rotation = 0.0
+    for line in err.splitlines():
+        if size is None:
+            match = _FFMPEG_VIDEO_SIZE_RE.search(line) if _FFMPEG_STREAM_RE.match(line) else None
+            if match is not None:
+                size = int(match.group(1)), int(match.group(2))
+            continue
+        if _FFMPEG_STREAM_RE.match(line) or not line.startswith(" "):
+            break
+        match = _FFMPEG_ROTATION_RE.search(line)
+        if match is not None:
+            rotation = float(match.group(1) or match.group(2))
+    return None if size is None else _upright(*size, rotation)
 
 
 def _video_size(path: Path) -> tuple[int, int]:
+    """Size of the frames ffmpeg decodes from ``path``: the coded size turned by any display rotation."""
     probe = shutil.which("ffprobe")
     if probe:
         out = subprocess.run(
@@ -253,9 +298,9 @@ def _video_size(path: Path) -> tuple[int, int]:
                 "-select_streams",
                 "v:0",
                 "-show_entries",
-                "stream=width,height",
+                "stream=width,height:stream_tags=rotate:stream_side_data=rotation",
                 "-of",
-                "csv=p=0",
+                "json",
                 str(path),
             ],
             check=False,
@@ -265,13 +310,13 @@ def _video_size(path: Path) -> tuple[int, int]:
         size = _parse_ffprobe_size(out)
         if size is not None:
             return size
-        # '-select_streams v:0' on a file with no video stream exits 0 with empty stdout, so
+        # '-select_streams v:0' on a file with no video stream exits 0 with no stream, so
         # fall through to the ffmpeg probe, whose error names the offending file.
     err = subprocess.run([_ffmpeg(), "-i", str(path)], capture_output=True, text=True).stderr
-    match = _FFMPEG_SIZE_RE.search(err)
-    if match is None:
+    size = _parse_ffmpeg_size(err)
+    if size is None:
         raise RuntimeError(f"Could not read video size from {path}")
-    return int(match.group(1)), int(match.group(2))
+    return size
 
 
 def find_sample_dirs(root: Path) -> list[Path]:
