@@ -39,9 +39,12 @@ Notebook/JupyterLab version conflict. A clean installation remains unverified.
 Run these checks in the same Bash session from the repository root.
 Require a clean dependency check, working CUDA extensions, both FFmpeg tools
 and four visible GPUs with NCCL. Resolve any conflicts before launching.
-The recipe tests below also require pytest 9 or newer for `.pytest.toml`.
+The CPU tests use pytest 9 and the repository's `pytest-xdist` hook. If
+your training environment lacks these test dependencies, install them
+in the active virtual environment before running the checks.
 
 ```bash
+python -m pip install 'pytest>=9,<10' 'pytest-xdist==3.8.0'
 export PYTHONPATH="$PWD"
 python -m pip check
 command -v ffmpeg && command -v ffprobe
