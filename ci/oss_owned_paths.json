@@ -137,6 +137,8 @@
     "cosmos_framework/configs/base/experiment/sft/models/super_model_config.py",
     "cosmos_framework/configs/base/experiment/sft/vision_sft_edge.py",
     "cosmos_framework/configs/base/experiment/sft/vision_sft_nano.py",
+    "cosmos_framework/configs/base/experiment/sft/vision_sft_qwen30b_ep.py",
+    "cosmos_framework/configs/base/experiment/sft/vision_sft_qwen30b_ep_test.py",
     "cosmos_framework/configs/base/experiment/sft/vision_sft_super.py",
     "cosmos_framework/configs/base/reasoner/defaults/checkpointer.py",
     "cosmos_framework/configs/base/reasoner/defaults/vlm_policy_test.py",
