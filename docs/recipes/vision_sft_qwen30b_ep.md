@@ -15,19 +15,47 @@ install Torch 2.10. They cannot run this EP recipe. On Linux ARM64,
 built for Torch 2.10. It can fail to import with Torch 2.13. The cuSPARSELt
 wheel can also fail platform validation.
 
-For reference, the four-GB200 smoke run used a prepared ARM64 environment
-with Python 3.12.3, Torch `2.13.0a0+8145d630e8.nv26.06`, CUDA 13.3, NCCL
-2.30.5, TE `2.16.0+4220403e`, Transformers 4.57.6 and TorchCodec
-`0.14.0+9f9ed92`. The [NGC 26.06 base](../setup.md#recommended-base-image)
-is a starting point. Preserve its matching Torch and CUDA extensions when
-adding Framework dependencies. Install compatible attention kernels, FFmpeg
-shared libraries, and `ffprobe` and `ffmpeg` on `PATH`. Verify your environment
-before training. Run the commands in one Bash session from the repository root.
+### Tested environment
+
+The two-step EP2 smoke test ran on four GB200s in a prepared ARM64 SquashFS
+image (file SHA-256
+`00afc8a243daecfd178e20316062bc4a70bb937f01af6ccebe136cc9f9a0d86b`).
+We have no verified public OCI tag or registry digest for that image.
+The [NGC 26.06 base](../setup.md#recommended-base-image) is a starting point
+for building a compatible environment.
+
+The image included Python 3.12.3, Torch `2.13.0a0+8145d630e8.nv26.06`,
+CUDA 13.3, NCCL 2.30.5, TE `2.16.0+4220403e`, Transformers **4.57.1**
+and TorchCodec `0.14.0+9f9ed92`. We ran from the checkout with no additional
+package installs. The separate eight-step comparison and checkpoint test
+used a temporary Python path with Transformers **4.57.6**.
+
+Both smoke steps completed, but the job failed dependency validation.
+`python -m pip check` reported six pre-existing DINOv2 conflicts and one
+Notebook/JupyterLab version conflict. A clean installation remains unverified.
+
+### Preflight
+
+Run these checks in the same Bash session from the repository root.
+Require a clean dependency check, working CUDA extensions, both FFmpeg tools
+and four visible GPUs with NCCL. Resolve any conflicts before launching.
+The recipe tests below also require pytest 9 or newer for `.pytest.toml`.
 
 ```bash
-uv pip check --python "$(python -c 'import sys; print(sys.executable)')"
-python -c 'from torchcodec.decoders import VideoDecoder'
-python -c 'import transformer_engine.pytorch'
+export PYTHONPATH="$PWD"
+python -m pip check
+command -v ffmpeg && command -v ffprobe
+python - <<'PY'
+import torch
+import transformer_engine.pytorch
+import transformers
+from torchcodec.decoders import VideoDecoder
+
+print(torch.__version__, transformers.__version__, torch.version.cuda)
+if torch.cuda.device_count() != 4 or not torch.distributed.is_nccl_available():
+    raise SystemExit("Expose four GPUs and install an NCCL-enabled PyTorch build.")
+print(torch.cuda.nccl.version())
+PY
 ```
 
 ## Stage the inputs
@@ -83,12 +111,26 @@ the three revisions and manifest digest with the run.
 
 ## Check the configuration
 
+Decode a staged clip, then check the training entry point. The pinned clip
+has 87 frames and the first frame has shape `(3, 256, 256)`. Require a
+successful dry run and six passing CPU tests.
+
 ```bash
+python - <<'PY'
+import os
+from pathlib import Path
+from torchcodec.decoders import VideoDecoder
+
+clip = Path(os.environ["DATASET_PATH"]) / "train/videos/episode_000015_clip000.mp4"
+video = VideoDecoder(str(clip), device="cpu")
+print(len(video), tuple(video[0].shape))
+PY
+
 experiment=vision_sft_qwen30b_ep
 args=(--config=cosmos_framework/configs/base/config.py
       --experiment-module="cosmos_framework.configs.base.experiment.sft.$experiment")
 python -m cosmos_framework.scripts.training.train "${args[@]}" --dryrun -- experiment="$experiment"
-python -m pytest -q -m 'L0 and CPU' "cosmos_framework/configs/base/experiment/sft/${experiment}_test.py"
+python -m pytest -q -o addopts= -m 'L0 and CPU' "cosmos_framework/configs/base/experiment/sft/${experiment}_test.py"
 ```
 
 Check the resolved model, both local Qwen paths and the EP degree. The loader
@@ -104,7 +146,15 @@ state and temporary gathers. A dry run checks configuration only. The first upda
 starts at zero learning rate. Check later updates for parameter changes.
 
 ```bash
-launch=(torchrun --standalone --nproc-per-node=4 -m cosmos_framework.scripts.training.train)
+launch=(python -m torch.distributed.run --standalone --nproc-per-node=4 -m cosmos_framework.scripts.training.train)
+"${launch[@]}" "${args[@]}" -- experiment="$experiment" trainer.max_iter=2 checkpoint.save_on_train_end=false
+```
+
+Expect two updates with finite losses and no checkpoint. To test restart,
+first verify that the job directory under `$root/runs` has no checkpoint
+from a previous trial. Then run the following commands in order.
+
+```bash
 "${launch[@]}" "${args[@]}" -- experiment="$experiment" trainer.max_iter=20
 "${launch[@]}" "${args[@]}" -- experiment="$experiment" trainer.max_iter=25
 ```
@@ -116,6 +166,8 @@ step 20 and continues through step 25. A final save at step 25 can prevent a
 subsequent restart from replaying steps 21–25. The iterable loader does not
 guarantee exact sample replay.
 
+## Compare EP layouts
+
 The default EP2 setup uses all-to-all, 64 of 128 experts per rank and two-way
 expert FSDP. Dense parameters use four-way FSDP with one replica and CP1.
 For an EP1 reference, append `model.config.parallelism.expert_parallel_shard_degree=1`
@@ -125,3 +177,20 @@ controls in a new output root and check actual sample IDs before comparing
 loss, gradient norms, peak memory and steady-state throughput. The IterSpeed
 callback reports a local loss. Aggregate both microsteps across all ranks for
 a run-level comparison.
+
+### Repeatability and numerical parity
+
+We measured full predictions separately from the CLI loss logs on four
+GB200s at [`0c8ebb70`](https://github.com/NVIDIA/cosmos-framework/commit/0c8ebb70775ac2ae513befa7c2a700938b61b97d).
+
+- **Same layout.** Two default EP2 launches (Transformers 4.57.6) differed by
+  11.93% relative L2 at step 1, using the first launch as reference.
+  In a separate trial (4.57.1), we set `export PYTHONHASHSEED=42` and passed
+  `--deterministic` before the `--` separator. All 24 prediction digests
+  matched across two EP2 launches over three steps.
+- **Different layouts.** In that deterministic trial, EP4 matched EP2 for
+  two steps. At step 3, after the first nonzero learning-rate update,
+  predictions differed by 14.57% relative L2 against EP2 despite matched inputs.
+
+Similar short-run losses cannot establish parity across layouts. A prediction
+difference alone does not identify a training bug.
